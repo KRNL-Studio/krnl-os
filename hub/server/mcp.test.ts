@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { ConvexError } from 'convex/values';
 import { handleMcp, MCP_VERSION, type McpDependencies, type McpPrincipal } from './mcp';
 import { configuredMcpOrigin, validRedirect } from './mcpConfig';
+import { createTools } from '../public/agent/atlas-tools.mjs';
 
 const principal: McpPrincipal = {
   grantId: 'test-grant',
@@ -339,4 +340,17 @@ test('a write grant gets the board tools a person can use; a read grant only rea
   const old = await handleMcp(modern('tools/call', { name: 'board_create', arguments: { name: 'Plan', theme: 'marker' } }), deps);
   expect((await old!.json()).result.isError).toBeUndefined();
   expect(deps.call).toHaveBeenCalledWith(expect.anything(), 'board_create', { name: 'Plan', theme: 'marker' });
+});
+
+test('an agent’s tools that write never say they only add, and a read that some calls make write is not read-only', async () => {
+  const agentTools = [tool('issues'), tool('db_property_remove', false)];
+  const deps = fixture({ agentTools, authenticate: vi.fn(async () => ({ kind: 'agent' as const, tokenHash: 'key-hash', agent: 'codex@test', scope: 'write' as const })) });
+  const listed = (await (await handleMcp(modern('tools/list'), deps))!.json()).result.tools;
+  expect(listed.map((t: { name: string; annotations: Record<string, boolean> }) => [t.name, t.annotations.readOnlyHint, t.annotations.destructiveHint])).toEqual([
+    ['issues', true, false],
+    ['db_property_remove', false, true],
+  ]);
+  // db_query stores formula values first when asked to prepare, and a row page takes a new body.
+  const catalogue = createTools();
+  expect(['db_query', 'db_row_page', 'db_schema'].map((action) => catalogue.find((t) => t.action === action)!.readOnly)).toEqual([false, false, true]);
 });

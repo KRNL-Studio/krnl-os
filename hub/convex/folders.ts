@@ -112,11 +112,15 @@ export const create = mutation({
   },
 });
 
-/** A folder the signed-in member may organise. */
-async function organisable(ctx: MutationCtx, folderId: Id<'folders'>) {
+/** The signed-in member, for a folder's workspace. */
+async function signedIn(ctx: MutationCtx, folderId: Id<'folders'>) {
   const row = await ctx.db.get('folders', folderId);
   if (!row) fail('not_found', 'No such folder');
-  const me = await requireMember(ctx, row.workspaceId);
+  return await requireMember(ctx, row.workspaceId);
+}
+
+/** A folder `me` may organise. */
+async function organisable(ctx: MutationCtx, me: Doc<'members'>, folderId: Id<'folders'>) {
   const ac = access(ctx, me);
   const f = await visibleFolder(ac, folderId);
   if (!canOrganise(await ac.perms(f.projectId))) fail('forbidden', 'You need edit access in this project to change folders');
@@ -128,47 +132,67 @@ export const rename = mutation({
   args: { folderId: v.id('folders'), name: v.string() },
   returns: v.null(),
   handler: async (ctx, { folderId, name }) => {
-    await organisable(ctx, folderId);
-    await ctx.db.patch('folders', folderId, { name: cleanName(name) });
+    await renameFolder(ctx, await signedIn(ctx, folderId), folderId, name);
     return null;
   },
 });
+
+/** Rename a folder, as the app and the agent API both do it. */
+export async function renameFolder(ctx: MutationCtx, me: Doc<'members'>, folderId: Id<'folders'>, name: string) {
+  await organisable(ctx, me, folderId);
+  await ctx.db.patch('folders', folderId, { name: cleanName(name) });
+}
 
 /** Nest a folder in another (or, with parentId null, at the top of the project), placed just before `before`. */
 export const move = mutation({
   args: { folderId: v.id('folders'), parentId: v.union(v.id('folders'), v.null()), before: v.optional(v.id('folders')) },
   returns: v.null(),
   handler: async (ctx, { folderId, parentId, before }) => {
-    const { f, me, ac, all } = await organisable(ctx, folderId);
-    const to = parentId ?? undefined;
-    if (to) {
-      await visibleFolder(ac, to, f.projectId);
-      for (let x = all.get(to), i = 0; x && i <= MAX_DEPTH; x = x.parentId ? all.get(x.parentId) : undefined, i++) {
-        if (x._id === f._id) fail('bad_request', 'A folder cannot go inside itself');
-      }
-      const height = (id: Id<'folders'>): number => 1 + Math.max(0, ...[...all.values()].filter((c) => c.parentId === id).map((c) => height(c._id)));
-      if (depthOf(all, to) + height(f._id) > MAX_DEPTH) fail('bad_request', 'Folders go twenty deep at most');
-    }
-    if (to !== f.parentId && !isAdmin(me) && audienceChanges(all, new Map(all).set(f._id, { ...f, parentId: to }))) {
-      fail('forbidden', ASK_AN_ADMIN);
-    }
-    const list = siblings(all, f.projectId, to).filter((x) => x._id !== f._id);
-    const at = before ? list.findIndex((x) => x._id === before) : -1;
-    list.splice(at < 0 ? list.length : at, 0, { ...f, parentId: to });
-    for (const [i, x] of list.entries()) {
-      if (x._id === f._id) await ctx.db.patch('folders', f._id, { parentId: to, order: i + 1 });
-      else if (x.order !== i + 1) await ctx.db.patch('folders', x._id, { order: i + 1 });
-    }
+    await moveFolder(ctx, await signedIn(ctx, folderId), folderId, parentId, before);
     return null;
   },
 });
+
+/** Move a folder, as the app and the agent API both do it. Only an owner or admin may change who can see what
+ *  is in it by moving it. */
+export async function moveFolder(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  folderId: Id<'folders'>,
+  parentId: Id<'folders'> | null,
+  before?: Id<'folders'>,
+) {
+  const { f, ac, all } = await organisable(ctx, me, folderId);
+  const to = parentId ?? undefined;
+  if (to) {
+    await visibleFolder(ac, to, f.projectId);
+    for (let x = all.get(to), i = 0; x && i <= MAX_DEPTH; x = x.parentId ? all.get(x.parentId) : undefined, i++) {
+      if (x._id === f._id) fail('bad_request', 'A folder cannot go inside itself');
+    }
+    const height = (id: Id<'folders'>): number => 1 + Math.max(0, ...[...all.values()].filter((c) => c.parentId === id).map((c) => height(c._id)));
+    if (depthOf(all, to) + height(f._id) > MAX_DEPTH) fail('bad_request', 'Folders go twenty deep at most');
+  }
+  if (to !== f.parentId && !isAdmin(me) && audienceChanges(all, new Map(all).set(f._id, { ...f, parentId: to }))) {
+    fail('forbidden', ASK_AN_ADMIN);
+  }
+  const list = siblings(all, f.projectId, to).filter((x) => x._id !== f._id);
+  const at = before ? list.findIndex((x) => x._id === before) : -1;
+  // Another folder than one beside where it goes used to put it last, unsaid.
+  if (before && at < 0) fail('bad_request', 'before names another folder in the parent it goes to');
+  list.splice(at < 0 ? list.length : at, 0, { ...f, parentId: to });
+  for (const [i, x] of list.entries()) {
+    if (x._id === f._id) await ctx.db.patch('folders', f._id, { parentId: to, order: i + 1 });
+    else if (x.order !== i + 1) await ctx.db.patch('folders', x._id, { order: i + 1 });
+  }
+}
 
 /** Restrict a folder to some members (owners and admins always see it), or with null open it to the project again. */
 export const setAccess = mutation({
   args: { folderId: v.id('folders'), members: v.union(v.array(v.id('members')), v.null()) },
   returns: v.null(),
   handler: async (ctx, { folderId, members }) => {
-    const { f, me, all } = await organisable(ctx, folderId);
+    const me = await signedIn(ctx, folderId);
+    const { f, all } = await organisable(ctx, me, folderId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can choose who sees a folder');
     if (members === null) {
       await ctx.db.patch('folders', folderId, { restrictedTo: undefined });
@@ -201,44 +225,47 @@ export const setAccess = mutation({
 export const remove = mutation({
   args: { folderId: v.id('folders') },
   returns: v.object({ moved: v.number() }),
-  handler: async (ctx, { folderId }) => {
-    const { f, me, all } = await organisable(ctx, folderId);
-    if (!isAdmin(me)) {
-      // Its contents take its parent's audience, and its folders hang from its parent.
-      const after = new Map(all);
-      after.delete(f._id);
-      for (const c of siblings(all, f.projectId, f._id)) after.set(c._id, { ...c, parentId: f.parentId });
-      if (!sameAudience(audienceOf(all, f._id), audienceOf(all, f.parentId)) || audienceChanges(all, after)) fail('forbidden', ASK_AN_ADMIN);
-    }
-    const up = f.parentId;
-    let moved = 0;
-    let order = (siblings(all, f.projectId, up).slice(-1)[0]?.order ?? 0) + 1;
-    for (const c of siblings(all, f.projectId, f._id)) {
-      await ctx.db.patch('folders', c._id, { parentId: up, order: order++ });
-      moved++;
-    }
-    // What is filed in this folder, read by its own folder id: the rest of the project is irrelevant.
-    const issues = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
-    const channels = await ctx.db.query('channels').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
-    const docs = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
-    const boards = await ctx.db.query('boards').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
-    const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
-    if ([issues, channels, docs, boards, databases].some((rows) => rows.length > FOLDER_CONTENTS)) {
-      fail('bad_request', 'This folder holds too much to delete at once; move some of it out first');
-    }
-    for (const i of issues) {
-      await ctx.db.patch('issues', i._id, { folderId: up });
-      await touchIssue(ctx, i._id);
-    }
-    for (const c of channels) await ctx.db.patch('channels', c._id, { folderId: up });
-    for (const d of docs) await ctx.db.patch('docs', d._id, { folderId: up });
-    for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
-    for (const d of databases) await ctx.db.patch('databases', d._id, { folderId: up });
-    moved += issues.length + channels.length + docs.length + boards.length + databases.length;
-    await ctx.db.delete('folders', f._id);
-    return { moved };
-  },
+  handler: async (ctx, { folderId }) => removeFolder(ctx, await signedIn(ctx, folderId), folderId),
 });
+
+/** Delete a folder, as the app and the agent API both do it. Returns how many things moved up to its parent. */
+export async function removeFolder(ctx: MutationCtx, me: Doc<'members'>, folderId: Id<'folders'>) {
+  const { f, all } = await organisable(ctx, me, folderId);
+  if (!isAdmin(me)) {
+    // Its contents take its parent's audience, and its folders hang from its parent.
+    const after = new Map(all);
+    after.delete(f._id);
+    for (const c of siblings(all, f.projectId, f._id)) after.set(c._id, { ...c, parentId: f.parentId });
+    if (!sameAudience(audienceOf(all, f._id), audienceOf(all, f.parentId)) || audienceChanges(all, after)) fail('forbidden', ASK_AN_ADMIN);
+  }
+  const up = f.parentId;
+  let moved = 0;
+  let order = (siblings(all, f.projectId, up).slice(-1)[0]?.order ?? 0) + 1;
+  for (const c of siblings(all, f.projectId, f._id)) {
+    await ctx.db.patch('folders', c._id, { parentId: up, order: order++ });
+    moved++;
+  }
+  // What is filed in this folder, read by its own folder id: the rest of the project is irrelevant.
+  const issues = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+  const channels = await ctx.db.query('channels').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+  const docs = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+  const boards = await ctx.db.query('boards').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+  const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+  if ([issues, channels, docs, boards, databases].some((rows) => rows.length > FOLDER_CONTENTS)) {
+    fail('bad_request', 'This folder holds too much to delete at once; move some of it out first');
+  }
+  for (const i of issues) {
+    await ctx.db.patch('issues', i._id, { folderId: up });
+    await touchIssue(ctx, i._id);
+  }
+  for (const c of channels) await ctx.db.patch('channels', c._id, { folderId: up });
+  for (const d of docs) await ctx.db.patch('docs', d._id, { folderId: up });
+  for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
+  for (const d of databases) await ctx.db.patch('databases', d._id, { folderId: up });
+  moved += issues.length + channels.length + docs.length + boards.length + databases.length;
+  await ctx.db.delete('folders', f._id);
+  return { moved };
+}
 
 /** Where something about an issue or channel may be said: a channel no wider than any of the
  *  folders given. The preferred channel, else one filed in one of those folders, else the

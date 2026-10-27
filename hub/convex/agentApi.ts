@@ -16,27 +16,27 @@ import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { archivedText, assertCanWrite, postMessage, removeMessage } from './messages';
+import { archivedText, assertCanWrite, editMessage, postMessage, removeMessage } from './messages';
 import { deciderFor, deleteForeverFor } from './deleteForever';
 import type { Target } from './deleteForever';
-import { commentOn, createIssue, shown, updateIssue, validPriority } from './issues';
+import { commentOn, createIssue, moveIssueFor, shown, updateIssue, validPriority } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
-import { createDoc } from './docs';
+import { createDoc, updateDoc } from './docs';
 import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
-import { createBoard } from './boards';
+import { createBoard, updateBoard } from './boards';
 import { replayBoard, type BoardNode } from './lib/boardOps';
 import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX_BOARD, newLookups, readBoard, rid, type PartLookups, type NewCard } from './lib/agentBoards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
-import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
-import { defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
+import { channelWithin, createFolder, fileItem, moveFolder, removeFolder, renameFolder, visibleFolder, type ItemKind } from './folders';
+import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { linksOf } from './github';
-import { closestProject, insertProject, projectNamed, workspaceProjects } from './lib/projectKeys';
+import { closestProject, insertProject, KEY_MAX, projectNamed, workspaceProjects } from './lib/projectKeys';
 import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
 import { branchName } from '../shared/branchName';
@@ -71,6 +71,29 @@ const str = (a: Args, k: string, max = 20000) => {
   return fits(k, x, max);
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+/** The project a call names beside an item. Null is refused, not read as none: the item would be found anyway, in
+ *  whatever project it is. */
+/** Something a call may leave out to name nothing. Given, it names one: null and empty text are refused, never read
+ *  as left out (KOB-9: a project or before of null or "" was dropped unsaid). */
+const optionalRef = (a: Args, k: string, max = 20000) => {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'string' || !x) fail('bad_request', `${k} must name one; leave it out to name none`);
+  return fits(k, x, max);
+};
+const projectArg = (a: Args) => optionalRef(a, 'project');
+/** The fields each entry of issue_add's issues takes. */
+const ISSUE_ENTRY = ['project', 'title', 'description', 'assignee', 'priority', 'due', 'labels', 'status', 'folder', 'create_project'];
+/** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
+ *  other types are refused as the app refuses them, and the limit counts what the app keeps: by default what is left
+ *  once trimmed, or what `kept` makes of it for a field the app cleans another way. */
+const newText = (a: Args, k: string, max: number, kept = (x: string) => x.trim()) => {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'string') fail('bad_request', `${k} must be text`);
+  fits(k, kept(x), max);
+  return x;
+};
 /** Text the kit fills in by itself (its device name, version, log tail), cut to fit as before: an old
  *  kit cannot be changed, and refusing a long host name would stop every poll from that runner. */
 const clip = (a: Args, k: string, max: number) => str(a, k, Infinity)?.slice(0, max);
@@ -103,6 +126,13 @@ function labelsArg(a: Args): string[] | undefined {
   return a.labels;
 }
 
+/** A true or false a call may leave out. Null is refused, so a field sent empty never reads as its default. */
+function bool(a: Args, k: string): boolean | undefined {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'boolean') fail('bad_request', `${k} must be true or false; got ${shown(x)}`);
+  return x;
+}
 function flag(a: Args, k: string, otherwise = false): boolean {
   const x = a[k];
   if (x === undefined || x === null) return otherwise;
@@ -395,6 +425,10 @@ async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) 
 }
 
 /** A folder in a project, by id, path ("Marketing / Campaigns") or a name only one folder has. */
+/** The database and row a call names by id; one in another workspace is checked, and refused, by rowFor. */
+const databaseRef = (ctx: Ctx, a: Args) => ctx.db.normalizeId('databases', need(a, 'database')) ?? fail('not_found', 'No such database');
+const rowRef = (ctx: Ctx, a: Args) => ctx.db.normalizeId('databaseRows', need(a, 'row')) ?? fail('not_found', 'No such row');
+
 export async function folderFor(ac: Access, project: Doc<'projects'> | undefined, ref: string | undefined) {
   if (!ref) return undefined;
   const all = await ac.folders();
@@ -607,8 +641,17 @@ function addCardsAndArrows(w: BoardWriter, fresh: NewCard[], arrows: { from: unk
 
 /** The board a call names, by id or by name. A name must be one board: two boards of that name are
  *  refused, so an agent never writes to the wrong one. */
+/** An item found by its id, checked against the project the call names too: one that is not its own is refused, not
+ *  ignored. Called once the caller is known to see the item, so the refusal tells nothing new. */
+async function inProject(ctx: Ctx, me: Doc<'members'>, projectRef: string | undefined, item: { projectId?: Id<'projects'> }, what: string) {
+  const project = await projectFor(ctx, me, projectRef);
+  if (project && item.projectId !== project._id) fail('bad_request', `That ${what} is not in ${project.name}`);
+}
+
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
   const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
+  // Read first, so a project that is not text is refused when the id finds the board too.
+  const projectRef = projectArg(a);
   const id = ctx.db.normalizeId('boards', ref);
   const ac = access(ctx, me);
   // One it cannot see is answered exactly as one that does not exist.
@@ -616,7 +659,7 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
     !!x && x.workspaceId === me.workspaceId && !x.archived && (await ac.can(x, 'boards', 'view'));
   let b = id ? await ctx.db.get('boards', id) : null;
   if (!b) {
-    const project = await projectFor(ctx, me, str(a, 'project'));
+    const project = await projectFor(ctx, me, projectRef);
     const lower = ref.trim().toLowerCase();
     const named = await takeVisible(
       ctx.db.query('boards').withIndex('by_workspaceId_and_projectId_and_archived', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id).eq('archived', false)),
@@ -630,6 +673,7 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
     b = named.rows[0] ?? null;
   }
   if (!b || !(await sees(b))) fail('not_found', `No board "${ref}". The boards tool lists them.`);
+  if (id) await inProject(ctx, me, projectRef, b, 'board');
   if (need === 'edit' && !(await ac.can(b, 'boards', 'edit'))) fail('forbidden', 'This agent cannot edit that board');
   return b;
 }
@@ -803,7 +847,7 @@ function knowledgeText(a: Args, key: string, max: number, required = false): str
 function knowledgeEnum<T extends string>(a: Args, key: string, values: readonly T[]): T | undefined {
   const value = a[key];
   if (value === undefined) return undefined;
-  if (typeof value !== 'string' || !values.includes(value as T)) fail('bad_request', `Invalid ${key}`);
+  if (typeof value !== 'string' || !values.includes(value as T)) fail('bad_request', `Invalid ${key}: use ${values.join(', ')}`);
   return value as T;
 }
 function knowledgePagination(a: Args) {
@@ -843,7 +887,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     return databaseAction(ctx, me, 'db_create', { ...a, projectId: project?._id, folderId: folder?._id });
   },
-  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_property_add'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
+  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_row_page', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_form_save', 'db_form_delete', 'db_view_save', 'db_view_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
     const { databaseAction } = await import('./databaseAgent');
     return databaseAction(ctx, me, action, a);
   }])),
@@ -906,11 +950,26 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (a.sourceUrl !== undefined && a.sourceUrl !== null && (typeof a.sourceUrl !== 'string' || a.sourceUrl.length > 4000)) fail('bad_request', 'Invalid sourceUrl');
     let supersededBy: Id<'docs'> | null | undefined;
     if (a.supersededBy === null) supersededBy = null;
-    else if (a.supersededBy !== undefined) supersededBy = (await docFor(ctx, me, { id: knowledgeText(a, 'supersededBy', 200, true)!, project: a.project }))._id;
+    else if (a.supersededBy !== undefined) {
+      // A successor named by title is looked for in the project given; one given by id may be in any the agent sees.
+      const next = knowledgeText(a, 'supersededBy', 200, true)!;
+      supersededBy = (await docFor(ctx, me, ctx.db.normalizeId('docs', next) ? { id: next } : { id: next, project: a.project }))._id;
+    }
     await updateMetadataFor(ctx, me, { docId: doc._id, docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES),
       expectedRevision: a.expectedRevision,
       status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags,
       reviewDueAt: a.reviewDueAt, sourceUrl: a.sourceUrl, supersededBy });
+    return { ok: true, docId: doc._id };
+  },
+
+  /** Takes an attachment off a document, as the page's file list does. A file the page still shows stays until it
+   *  is taken out of the page. */
+  async doc_file_remove(ctx, me, a) {
+    const { detachFile } = await import('./filesAccess');
+    const doc = await docFor(ctx, me, a);
+    const storageId = ctx.db.system.normalizeId('_storage', knowledgeText(a, 'storageId', 100, true)!);
+    if (!storageId) fail('not_found', 'That file is not attached to this page');
+    await detachFile(ctx, me, { docId: doc._id, storageId });
     return { ok: true, docId: doc._id };
   },
 
@@ -1004,10 +1063,26 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async done(ctx, me, a) {
+    const done = bool(a, 'done') ?? true;
+    if (a.ids !== undefined) {
+      // Many at once, as the app's "mark all done" does: only your own items that are still open move.
+      if (a.id !== undefined) fail('bad_request', 'Give id or ids, not both');
+      if (!done) fail('bad_request', 'ids marks items done. Put one back with id and done: false.');
+      const ids = (Array.isArray(a.ids) ? a.ids : fail('bad_request', 'ids must be a list of inbox item IDs')).map(
+        (x) => (typeof x === 'string' && ctx.db.normalizeId('notifications', x)) || fail('bad_request', `No such inbox item: ${shown(x)}`),
+      );
+      const { markManyDoneFor } = await import('./inbox');
+      return { ok: true, done: (await markManyDoneFor(ctx, me, ids)).moved };
+    }
     const id = ctx.db.normalizeId('notifications', need(a, 'id'));
     const n = id ? await ctx.db.get('notifications', id) : null;
     if (!n || n.recipientId !== me._id) fail('not_found', 'No such inbox item');
-    await ctx.db.patch('notifications', n._id, { doneAt: Date.now(), readAt: Date.now() });
+    // done: false puts a handled item back in the inbox, as the app's Reopen does.
+    await ctx.db.patch(
+      'notifications',
+      n._id,
+      done ? { doneAt: Date.now(), readAt: Date.now(), snoozedUntil: undefined } : { doneAt: undefined },
+    );
     return { ok: true };
   },
 
@@ -1222,6 +1297,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const made = [];
     // The whole call is one transaction: a refusal part way through files none of the batch.
     for (const [n, item] of items.entries()) {
+      // Each entry is checked as the call is: a misspelt field was merged in and dropped, and the issue filed without it.
+      if (batch) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) fail('bad_request', `issues[${n}] must be an object`);
+        const odd = Object.keys(item).filter((k) => !ISSUE_ENTRY.includes(k));
+        if (odd.length) fail('bad_request', `issues[${n}] takes ${ISSUE_ENTRY.join(', ')}; not ${odd.join(', ')}`);
+      }
       const merged = { ...a, ...item };
       try {
         // A new project only when asked for: a mistyped name must not become one.
@@ -1259,6 +1340,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const labels = labelsArg(a);
     const description = str(a, 'description');
     const descriptionRevision = descriptionGuard(a, i, description, await issueKey(ctx, i));
+    // Its place in its column, as a drag on the board sets it: right after one issue there, or right before one.
+    // null or "" names no issue, so it is refused, not read as no move while the rest of the call goes through.
+    const afterRef = optionalRef(a, 'after', 200);
+    const beforeRef = optionalRef(a, 'before', 200);
+    const after = afterRef ? await issueFor(ctx, me, afterRef) : undefined;
+    const before = beforeRef ? await issueFor(ctx, me, beforeRef) : undefined;
+    if (after && before) fail('bad_request', 'Give after or before, not both');
     if (claim) {
       if (openQueueJob(i)) await claimWork(ctx, me, i._id);
       else {
@@ -1285,6 +1373,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       dueDate: a.due === null ? null : str(a, 'due', 10),
       labels,
     });
+    const beside = after ?? before;
+    if (beside) {
+      const now = (await ctx.db.get('issues', i._id))!;
+      if (beside.projectId !== now.projectId || beside.status !== now.status)
+        fail('bad_request', `${(await issueOut(ctx, beside, access(ctx, me))).key} is in another column. Place an issue beside one with the same status.`);
+      // moveIssueFor takes the card that ends up above it, or the one below.
+      await moveIssueFor(ctx, me, now, now.status, after?._id, before?._id);
+    }
     const comment = str(a, 'comment');
     if (comment) await commentOn(ctx, me, i._id, await linkMentions(ctx, me, comment));
     const out = await issueOut(ctx, (await ctx.db.get('issues', i._id))!, access(ctx, me));
@@ -1323,6 +1419,28 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       out.push({ id: p._id, name: p.name, key: p.key, status: p.status, description: p.description, ...(repos.length ? { repos } : {}) });
     }
     return out;
+  },
+
+  /** Renames a project, changes its key, colour or description, or sets its status, as its settings page does. */
+  async project_update(ctx, me, a) {
+    const { updateProjectFor } = await import('./projects');
+    const project = (await projectFor(ctx, me, need(a, 'project', 200)))!;
+    if (['name', 'key', 'color', 'description', 'status'].every((f) => a[f] === undefined))
+      fail('bad_request', 'Give a name, key, color, description or status');
+    // The app's own limits, so nothing is cut without saying. A key keeps only its letters and digits there, once in
+    // capitals (ß becomes SS), and a description is kept as it is, spaces and all.
+    const key = newText(a, 'key', 50);
+    if (key !== undefined && key.toUpperCase().replace(/[^A-Z0-9]/g, '').length > KEY_MAX)
+      fail('bad_request', `key has more than ${KEY_MAX} letters and digits; the limit is ${KEY_MAX}`);
+    await updateProjectFor(ctx, me, project, {
+      name: newText(a, 'name', 80),
+      key,
+      color: newText(a, 'color', 20),
+      description: newText(a, 'description', 2000, (x) => x),
+      status: knowledgeEnum(a, 'status', ['active', 'paused', 'done', 'archived'] as const),
+    });
+    const now = (await ctx.db.get('projects', project._id))!;
+    return { id: now._id, name: now.name, key: now.key, color: now.color, description: now.description, status: now.status };
   },
 
   async project_add(ctx, me, a) {
@@ -1415,18 +1533,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async runs(ctx, me, a) {
     const to = await memberFor(ctx, me, str(a, 'to'));
     const statusIn = str(a, 'status', 20);
-    const rows: Doc<'runs'>[] = [];
+    // Only runs this agent may see: agents access to their project, and what they are about open to it (lib/access.ts
+    // runVisible). Runs it cannot see are passed over without using up the 20, as runs.list does.
+    const ac = access(ctx, me);
+    const seen: Doc<'runs'>[] = [];
     for (const s of ['queued', 'running', 'done', 'failed', 'cancelled'] as const) {
       if (statusIn && statusIn !== s) continue;
       // Asking for one agent reads that agent's runs, so other agents' newer runs cannot push them out of the limit.
       const newest = to
         ? ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', to._id).eq('status', s))
         : ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s));
-      rows.push(...(await newest.order('desc').take(20)));
+      seen.push(...(await takeVisible(newest.order('desc'), 20, (r) => ac.runVisible(r), 500)).rows);
     }
-    // Only runs this agent may see: agents access to their project, and what they are about open to it (lib/access.ts runVisible).
-    const ac = access(ctx, me);
-    const seen = await filterAsync(rows, (r) => ac.runVisible(r));
     return Promise.all(
       seen
         .filter((r) => !to || r.agentId === to._id)
@@ -1465,22 +1583,91 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { id, path: folderPath(new Map([...(await ac.folders()), [id, (await ctx.db.get('folders', id))!]]), id), project: project.name };
   },
 
-  /** File an issue, doc, board or channel in a folder of its project; folder "" (or none) takes it out. */
+  async db_row_comments(ctx, me, a) {
+    const { rowFor, rowComments } = await import('./databasePages');
+    const { database, row } = await rowFor(ctx, me, databaseRef(ctx, a), rowRef(ctx, a));
+    const page = await rowComments(ctx, me, database, row._id, str(a, 'cursor'));
+    return {
+      comments: page.page.map((c) => ({ id: c._id, author: c.author, text: c.body, at: c._creationTime, canRemove: c.canRemove })),
+      nextCursor: page.isDone ? null : page.continueCursor,
+    };
+  },
+
+  async db_row_comment(ctx, me, a) {
+    const { rowFor, commentOnRow } = await import('./databasePages');
+    const { row } = await rowFor(ctx, me, databaseRef(ctx, a), rowRef(ctx, a), 'comment');
+    return { id: await commentOnRow(ctx, me, row, need(a, 'text', 10_000)) };
+  },
+
+  async db_row_comment_delete(ctx, me, a) {
+    const { removeRowComment } = await import('./databasePages');
+    const id = ctx.db.normalizeId('databaseComments', need(a, 'id'));
+    const c = id ? await ctx.db.get('databaseComments', id) : null;
+    if (!c || c.workspaceId !== me.workspaceId) fail('not_found', 'No such comment');
+    await removeRowComment(ctx, me, c);
+    return { ok: true };
+  },
+
+  /** Rename a folder, or move it: into another (parent), to the top of its project (parent ""), or before a sibling. */
+  async folder_update(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const ac = access(ctx, me);
+    const folder = (await folderFor(ac, project, need(a, 'folder', 200)))!;
+    const name = newText(a, 'name', 60, (x) => x.trim().replace(/\s+/g, ' '));
+    const moving = a.parent !== undefined || a.before !== undefined;
+    if (name === undefined && !moving) fail('bad_request', 'Give a new name, a parent or before');
+    if (name !== undefined) await renameFolder(ctx, me, folder._id, name);
+    if (moving) {
+      const parent =
+        a.parent === undefined ? (folder.parentId ?? null) : a.parent === null || a.parent === '' ? null : (await folderFor(ac, project, need(a, 'parent', 200)))!._id;
+      const before = await folderFor(ac, project, optionalRef(a, 'before', 200));
+      await moveFolder(ctx, me, folder._id, parent, before?._id);
+    }
+    // The folder list is read once a request, so the folder as it is now goes over it.
+    const now = (await ctx.db.get('folders', folder._id))!;
+    return { id: folder._id, path: folderPath(new Map([...(await ac.folders()), [folder._id, now]]), folder._id), project: project.name };
+  },
+
+  /** Delete a folder; what is in it moves up to its parent. */
+  async folder_delete(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const folder = (await folderFor(access(ctx, me), project, need(a, 'folder', 200)))!;
+    return await removeFolder(ctx, me, folder._id);
+  },
+
+  /** File an issue, doc, board, channel or database in a folder of its project; folder "" takes it out. */
   async file(ctx, me, a) {
-    const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel'];
-    const kind = kinds.find((k) => str(a, k)) ?? fail('bad_request', 'Give one of issue, doc, board or channel');
-    const ref = str(a, kind, 200)!;
-    const project = await projectFor(ctx, me, str(a, 'project'));
+    // Left out, a folder once took the item out of its folder. Taking it out is said with "".
+    if (typeof a.folder !== 'string') fail('bad_request', 'Give folder: a folder of its project, or "" to take it out');
+    const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel', 'database'];
+    // A selector given as null or "" is refused, not skipped: the call once filed the other one and said nothing.
+    const given = kinds.filter((k) => a[k] !== undefined);
+    // One thing a call: a second would be left where it is, unsaid.
+    if (given.length > 1) fail('bad_request', `File one thing a call; not ${given.join(' and ')}`);
+    const kind = given[0] ?? fail('bad_request', 'Give one of issue, doc, board, channel or database');
+    const ref = optionalRef(a, kind, 200)!;
+    const project = await projectFor(ctx, me, projectArg(a));
     let id: string;
     if (kind === 'issue') id = (await issueFor(ctx, me, ref))._id;
     else if (kind === 'doc') id = (await docFor(ctx, me, { id: ref, project: project?._id }))._id;
     else if (kind === 'board') id = (await boardFor(ctx, me, { id: ref, project: project?._id }, 'view'))._id;
+    else if (kind === 'database') {
+      const { databaseFor } = await import('./databases');
+      id = (await databaseFor(ctx, me, ctx.db.normalizeId('databases', ref) ?? fail('not_found', 'No such database')))._id;
+    }
     else {
       const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)).take(100);
       id = (ctx.db.normalizeId('channels', ref) ?? rows.find((c) => c.name === ref.replace(/^#/, ''))?._id) ?? fail('not_found', `No channel "${ref}"`);
+      // Found by id, it is seen as the other kinds are before anything about it is said: one it cannot see is missing.
+      const channel = await ctx.db.get('channels', id as Id<'channels'>);
+      const ac = access(ctx, me);
+      if (!channel || channel.workspaceId !== me.workspaceId || !(await ac.open(channel.folderId)) || !(await ac.can(channel, 'chat', 'view')))
+        fail('not_found', `No channel "${ref}"`);
     }
     const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels', database: 'databases' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
     const home = item?.projectId ? (await ctx.db.get('projects', item.projectId)) ?? undefined : undefined;
+    // The folder is looked for in the item's own project, so a project that is not it is a mistake, not a choice.
+    if (project && home?._id !== project._id) fail('bad_request', `That ${kind} is in ${home?.name ?? 'no project'}, not ${project.name}`);
     const ac = access(ctx, me);
     const folder = await folderFor(ac, home, str(a, 'folder', 200));
     await fileItem(ctx, me, kind, id, folder?._id);
@@ -1823,10 +2010,61 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (tail !== undefined || beat || started) await ctx.db.patch('runs', run._id, { ...(tail !== undefined ? { tail } : {}), ...(beat ? { heartbeatAt: now } : {}), ...(started ? { unstarted: undefined } : {}) });
     return { status: run.status, acted: !!run.actedAt };
   },
+
+  async message_edit(ctx, me, a) {
+    const id = ctx.db.normalizeId('messages', need(a, 'id'));
+    const m = id ? await ctx.db.get('messages', id) : null;
+    const channel = m && m.workspaceId === me.workspaceId ? await ctx.db.get('channels', m.channelId) : null;
+    if (!m || !channel) fail('not_found', 'No such message');
+    // editMessage trims, then holds the app's limit.
+    const { notTold } = await editMessage(ctx, me, m, channel, await linkMentions(ctx, me, need(a, 'text', Infinity)));
+    return {
+      ok: true,
+      ...(notTold.length ? { notTold: notTold.map((x) => x.name), notToldWhy: 'They cannot see this channel, so they were not told.' } : {}),
+    };
+  },
+
+  async run_cancel(ctx, me, a) {
+    const id = ctx.db.normalizeId('runs', need(a, 'id'));
+    const run = id ? await ctx.db.get('runs', id) : null;
+    if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
+    return { cancelled: await cancelRun(ctx, me, run) };
+  },
+
+  async board_update(ctx, me, a) {
+    const archived = bool(a, 'archived');
+    // Read here too, as boardFor reads it: a restore by id never reaches boardFor.
+    const projectRef = projectArg(a);
+    // An archived board is found by its id alone, to restore it, and only where this agent could see it.
+    const id = ctx.db.normalizeId('boards', need(a, 'id'));
+    const shelved = id && archived === false ? await ctx.db.get('boards', id) : null;
+    const restoring = shelved?.archived && shelved.workspaceId === me.workspaceId && (await access(ctx, me).can(shelved, 'boards', 'view'));
+    if (restoring) await inProject(ctx, me, projectRef, shelved, 'board');
+    const board = restoring ? shelved : await boardFor(ctx, me, a, 'edit');
+    // An empty name is passed on, and becomes the default name as it does in the app.
+    await updateBoard(ctx, me, board, { name: newText(a, 'name', 120), archived });
+    const after = (await ctx.db.get('boards', board._id))!;
+    return { id: after._id, name: after.name, archived: after.archived };
+  },
+
+  async doc_update(ctx, me, a) {
+    const doc = await docFor(ctx, me, a);
+    await updateDoc(ctx, me, doc, {
+      // A database row's page names its row, which takes a longer title than a page does.
+      title: newText(a, 'title', doc.databaseRowId ? 2000 : 200),
+      icon: a.icon === null ? null : newText(a, 'icon', Infinity, (x) => x),
+      archived: bool(a, 'archived'),
+      font: knowledgeEnum(a, 'font', ['default', 'sans', 'serif'] as const),
+    });
+    const after = (await ctx.db.get('docs', doc._id))!;
+    return { id: after._id, title: after.title, icon: after.icon ?? null, font: after.font ?? 'default', archived: after.archived };
+  },
 };
 
 export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { creating?: boolean } = {}): Promise<Doc<'docs'>> {
   const ref = need(a, 'id');
+  // Read first, so a project that is not text is refused when the id finds the doc too.
+  const projectRef = projectArg(a);
   const ac = access(ctx, me);
   const sees = async (x: Doc<'docs'>) => x.workspaceId === me.workspaceId && atLeast((await ac.at(await ac.docPlace(x))).docs, 'view');
   const id = ctx.db.normalizeId('docs', ref);
@@ -1835,9 +2073,10 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
   if (id) {
     const doc = await ctx.db.get('docs', id);
     if (!doc || !(await sees(doc))) return missing();
+    await inProject(ctx, me, projectRef, doc, 'doc');
     return doc;
   }
-  const project = await projectFor(ctx, me, str(a, 'project'));
+  const project = await projectFor(ctx, me, projectRef);
   const choose = async (rows: Doc<'docs'>[]) => {
     const matches = rows.filter((doc) => doc.projectId === project?._id);
     const visible = await filterAsync(matches, async (doc) => !doc.archived && await sees(doc));
@@ -1895,12 +2134,16 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
+export const READ_ACTIONS = new Set(['work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.
-export function databasePageWrite(action: string, args: unknown) {
-  return action === 'db_row_page' && !!args && typeof args === 'object' && ('markdown' in args || 'blocks' in args);
+/** A read action whose call writes, so it goes the write path: a row page's new body, or a query that stores
+ *  formula and rollup values first. */
+export function readThatWrites(action: string, args: unknown) {
+  if (!args || typeof args !== 'object') return false;
+  if (action === 'db_row_page') return 'markdown' in args || 'blocks' in args;
+  return action === 'db_query' && (args as Args).prepare === true;
 }
 const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
 const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet', 'board_create', 'board_add', 'board_edit']);
@@ -1909,7 +2152,8 @@ export async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: strin
   const principal = await principalFor(ctx, tokenHash);
   if (!principal) fail('unauthorized', 'OAuth access token is invalid or expired');
   if (args.workspaceId !== undefined && args.workspaceId !== principal.workspaceId) fail('forbidden', 'This OAuth token belongs to another workspace');
-  if (!edit && databasePageWrite(action, args)) fail('forbidden', 'Page writes require the write path');
+  if (!edit && readThatWrites(action, args))
+    fail('forbidden', action === 'db_query' ? 'Remote MCP cannot prepare a query. Save a view with this filter in the app.' : 'Page writes require the write path');
   if (!(edit ? REMOTE_WRITE_ACTIONS : REMOTE_READ_ACTIONS).has(action)) fail('forbidden', 'This operation is unavailable through remote MCP');
   if (edit && principal.scope !== 'write') fail('forbidden', 'OAuth write scope is required');
   if (action === 'doc_metadata' && args.status === 'approved') fail('forbidden', 'A person must approve knowledge in KRNL OS');
@@ -1934,7 +2178,7 @@ export const remoteCall = internalMutation({
 
 /** The body of `read`: null when the agent has not called before (then `call` creates it). */
 export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args }: CallArgs) {
-  if (!READ_ACTIONS.has(action) || databasePageWrite(action, args)) fail('bad_request', `"${action}" is not a read`);
+  if (!READ_ACTIONS.has(action) || readThatWrites(action, args)) fail('bad_request', `"${action}" is not a read`);
   const caller = await callerFor(ctx, tokenHash, agent);
   const { me } = caller;
   if (!me) return { needsMember: true as const };

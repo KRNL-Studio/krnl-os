@@ -29,7 +29,50 @@ const LABEL = '[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]{0,61}[\\p{L}\\p{N}])?';
 const EMAIL = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${LABEL}(?:\\.${LABEL})+$`, 'u');
 export const validEmail = (value: string) => value.length <= 254 && EMAIL.test(value);
 
-export function validateProperties(properties: Property[]) {
+/** A formula's bindings: names to property ids, every one text. */
+const textIds = (x: unknown) =>
+  x == null || (typeof x === 'object' && !Array.isArray(x) && Object.values(x).every((id) => typeof id === 'string'));
+
+/** The same JSON value, whatever order its keys are in. */
+const canonical = (x: unknown): unknown =>
+  Array.isArray(x)
+    ? x.map(canonical)
+    : x && typeof x === 'object'
+      ? Object.fromEntries(
+          Object.entries(x)
+            .sort(([a], [b]) => (a < b ? -1 : 1))
+            .map(([k, v]) => [k, canonical(v)]),
+        )
+      : x;
+const sameSettings = (a: Property | undefined, b: Property) =>
+  !!a && a.type === b.type && JSON.stringify(canonical(a.settings ?? null)) === JSON.stringify(canonical(b.settings ?? null));
+
+/** Settings checked since KOB-9, each naming its field. Only a property whose settings change is checked: one saved
+ *  before them stays as it is, so changing another property never fails on it. */
+function checkSettingTypes(p: Property) {
+  const s = p.settings;
+  // A flag that is not true or false can read as the opposite of what it says: the text "false" is true.
+  for (const flag of ['relative', 'hideWhenEmpty', 'pinned']) {
+    const value = (s as Record<string, unknown> | undefined)?.[flag];
+    if (value != null && typeof value !== 'boolean') fail('bad_request', `${p.name}: ${flag} is true or false`);
+  }
+  if (s?.prefix != null && typeof s.prefix !== 'string') fail('bad_request', `${p.name}: an ID prefix is text`);
+  // Null too: left out, a relation is two-way, so null would read as true.
+  if (s?.relation?.twoWay !== undefined && typeof s.relation.twoWay !== 'boolean')
+    fail('bad_request', `${p.name}: relation.twoWay is true or false`);
+  if (s?.relation?.pairedPropertyId != null && typeof s.relation.pairedPropertyId !== 'string')
+    fail('bad_request', `${p.name}: relation.pairedPropertyId is a property ID, as text`);
+  if (s?.rollup?.propertyId != null && typeof s.rollup.propertyId !== 'string')
+    fail('bad_request', `${p.name}: rollup.propertyId is a property ID, as text`);
+  if (s?.formula && typeof s.formula.expression !== 'string') fail('bad_request', `${p.name}: formula.expression is text`);
+  for (const field of ['bindings', 'relatedBindings'] as const)
+    if (s?.formula && !textIds(s.formula[field]))
+      fail('bad_request', `${p.name}: formula.${field} maps names to property IDs, each as text`);
+}
+
+/** Checks a whole schema. `before` is the schema it replaces, so settings it already had are not checked again by
+ *  rules newer than they are. */
+export function validateProperties(properties: Property[], before?: Property[]) {
   if (
     !Array.isArray(properties) ||
     properties.length > 100 ||
@@ -50,7 +93,13 @@ export function validateProperties(properties: Property[]) {
       fail('bad_request', 'Invalid or duplicate property');
     ids.add(p.id);
     names.add(p.name.toLowerCase());
+    // A name that is another property's ID could be read as either by an agent naming one. Only a new or changed name
+    // is checked, so a database saved before this rule still saves.
+    const was = before?.find((b) => b.id === p.id);
+    const taken = was?.name === p.name ? undefined : properties.find((q) => q !== p && q.id === p.name);
+    if (taken) fail('bad_request', `${p.name} is the ID of the property ${taken.name}. Give this property another name.`);
     const s = p.settings;
+    if (!sameSettings(before?.find((b) => b.id === p.id), p)) checkSettingTypes(p);
     if (p.type === 'formula') {
       if (!s?.formula || !['number', 'text', 'date', 'checkbox'].includes(s.formula.resultType))
         fail('bad_request', 'Choose a formula result type');
@@ -101,6 +150,11 @@ export function validateProperties(properties: Property[]) {
           (o.group && !['todo', 'in_progress', 'done'].includes(o.group))
         )
           fail('bad_request', 'Invalid option');
+      for (const o of s.options) {
+        if (was?.settings?.options?.some((w) => w.id === o.id && w.name === o.name)) continue;
+        const other = s.options.find((x) => x !== o && x.id === o.name);
+        if (other) fail('bad_request', `${o.name} is the ID of the option ${other.name} in ${p.name}. Give this option another name.`);
+      }
     }
   }
 }
@@ -308,10 +362,19 @@ export function validateConfig(properties: Property[], config: ViewConfig & { to
     if (id && property(id).type !== 'date') fail('bad_request', 'Choose a date property');
   if (config.settings?.dateProperty && config.settings.dateProperty === config.settings.endDateProperty)
     fail('bad_request', 'Choose different start and end properties');
-  if (config.settings?.timelineZoom && !['day', 'week', 'month', 'quarter'].includes(config.settings.timelineZoom))
+  // Null is a setting left unset, as the app reads it, so a view saved with one still saves. Anything else,
+  // false or an empty text included, is checked: a timeline zoomed to false drew at NaN.
+  if (config.settings?.timelineZoom != null && !['day', 'week', 'month', 'quarter'].includes(config.settings.timelineZoom))
     fail('bad_request', 'Invalid timeline zoom');
-  if (config.settings?.timelineTable !== undefined && typeof config.settings.timelineTable !== 'boolean')
+  if (config.settings?.timelineTable != null && typeof config.settings.timelineTable !== 'boolean')
     fail('bad_request', 'Invalid timeline table');
+  // A gallery with another card size worked out its columns as NaN.
+  if (config.settings?.cardSize != null && !['small', 'medium', 'large'].includes(config.settings.cardSize))
+    fail('bad_request', 'Invalid card size');
+  if (config.settings?.calendarMode != null && !['month', 'week'].includes(config.settings.calendarMode))
+    fail('bad_request', 'Invalid calendar mode');
+  const showEmpty = (config.settings as { showEmptyGroups?: unknown } | undefined)?.showEmptyGroups;
+  if (showEmpty != null && typeof showEmpty !== 'boolean') fail('bad_request', 'Invalid empty group setting');
 }
 
 export function cleanConfig(properties: Property[], config: ViewConfig): ViewConfig {

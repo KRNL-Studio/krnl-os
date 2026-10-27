@@ -5,6 +5,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import schema from './schema';
 import { access, assertCanAt, atLeast, currentMembers, fail, foldersOf, memberOf, requireMember, UNRESOLVED, type Place } from './lib/access';
+import { ICON_MAX } from '../shared/databases';
 import { directoryOf } from './lib/directory';
 import { readsOnOwn } from './lib/docMentions';
 import { takeVisible } from './lib/scan';
@@ -218,15 +219,6 @@ export const create = mutation({
   },
 });
 
-async function editable(ctx: MutationCtx, docId: Id<'docs'>) {
-  const doc = await ctx.db.get('docs', docId);
-  if (!doc) fail('not_found', 'No such doc');
-  const me = await requireMember(ctx, doc.workspaceId);
-  const ac = access(ctx, me);
-  await assertCanAt(ctx, me, await ac.docPlace(doc), 'docs', 'edit', 'doc');
-  return { doc, me };
-}
-
 const MAX_ARCHIVED_SUBPAGES = 1000;
 
 /**
@@ -270,50 +262,65 @@ export const update = mutation({
     font: v.optional(v.union(v.literal('default'), v.literal('sans'), v.literal('serif'))),
   },
   returns: v.null(),
-  handler: async (ctx, { docId, title, icon, archived, font }) => {
-    const { doc, me } = await editable(ctx, docId);
-    if (doc.databaseTemplateId && (title !== undefined || archived !== undefined)) fail('bad_request', 'Use template settings');
-    if (doc.databaseRowId && (title !== undefined || archived !== undefined)) {
-      const { databaseFor, updateFor } = await import('./databases');
-      const row = await ctx.db.get('databaseRows', doc.databaseRowId);
-      if (!row) fail('not_found', 'No such row');
-      const database = await databaseFor(ctx, me, row.databaseId, 'edit');
-      const property = database.properties.find((p) => p.type === 'title')!;
-      await updateFor(ctx, me, database, row._id, title !== undefined ? { [property.id]: title.trim().slice(0, 2000) || 'Untitled' } : {}, crypto.randomUUID(), undefined, archived);
-      title = undefined;
-      archived = undefined;
-    }
-    const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
-    if (title !== undefined) {
-      patch.title = title.trim().slice(0, 200) || 'Untitled';
-      // A rename is not an edit of the reviewed content: approval stands. The import baseline still
-      // ends, so a source can no longer replace a page whose title a person has changed.
-      if (patch.title !== doc.title) {
-        patch.sourceRevision = undefined;
-        patch.sourceBaseVersion = undefined;
-      }
-    }
-    if (icon !== undefined) patch.icon = icon ?? undefined;
-    if (archived !== undefined) patch.archived = archived;
-    if (archived !== undefined && archived !== doc.archived) {
-      await archiveSubpages(ctx, doc, archived);
-      if (!archived) {
-        patch.archivedWith = undefined;
-        // A subpage restored while its page stays archived moves to the top, where its page was filed.
-        const parent = doc.parentId ? await ctx.db.get('docs', doc.parentId) : null;
-        if (doc.parentId && (!parent || parent.archived)) {
-          const place = parent ? await access(ctx, me).docPlace(parent) : null;
-          patch.parentId = undefined;
-          patch.folderId = place && place.folderId !== UNRESOLVED ? place.folderId : undefined;
-        }
-      }
-    }
-    // Presentation only: no revision, and review status stands.
-    if (font !== undefined) patch.font = font === 'default' ? undefined : font;
-    await ctx.db.patch('docs', docId, patch);
+  handler: async (ctx, { docId, ...change }) => {
+    const doc = await ctx.db.get('docs', docId);
+    if (!doc) fail('not_found', 'No such doc');
+    await updateDoc(ctx, await requireMember(ctx, doc.workspaceId), doc, change);
     return null;
   },
 });
+
+/** Rename a page, set its icon or font, or archive or restore it with its subpages, as the app and the agent API
+ *  both do it: with edit access to docs where it is. A database row's page renames and archives its row. */
+export async function updateDoc(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  doc: Doc<'docs'>,
+  { title, icon, archived, font }: { title?: string; icon?: string | null; archived?: boolean; font?: 'default' | 'sans' | 'serif' },
+) {
+  const docId = doc._id;
+  await assertCanAt(ctx, me, await access(ctx, me).docPlace(doc), 'docs', 'edit', 'doc');
+  if (doc.databaseTemplateId && (title !== undefined || archived !== undefined)) fail('bad_request', 'Use template settings');
+  if (doc.databaseRowId && (title !== undefined || archived !== undefined)) {
+    const { databaseFor, updateFor } = await import('./databases');
+    const row = await ctx.db.get('databaseRows', doc.databaseRowId);
+    if (!row) fail('not_found', 'No such row');
+    const database = await databaseFor(ctx, me, row.databaseId, 'edit');
+    const property = database.properties.find((p) => p.type === 'title')!;
+    await updateFor(ctx, me, database, row._id, title !== undefined ? { [property.id]: title.trim().slice(0, 2000) || 'Untitled' } : {}, crypto.randomUUID(), undefined, archived);
+    title = undefined;
+    archived = undefined;
+  }
+  const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
+  if (title !== undefined) {
+    patch.title = title.trim().slice(0, 200) || 'Untitled';
+    // A rename is not an edit of the reviewed content: approval stands. The import baseline still
+    // ends, so a source can no longer replace a page whose title a person has changed.
+    if (patch.title !== doc.title) {
+      patch.sourceRevision = undefined;
+      patch.sourceBaseVersion = undefined;
+    }
+  }
+  if (icon != null && icon.length > ICON_MAX) fail('bad_request', `An icon is at most ${ICON_MAX} characters`);
+  if (icon !== undefined) patch.icon = icon ?? undefined;
+  if (archived !== undefined) patch.archived = archived;
+  if (archived !== undefined && archived !== doc.archived) {
+    await archiveSubpages(ctx, doc, archived);
+    if (!archived) {
+      patch.archivedWith = undefined;
+      // A subpage restored while its page stays archived moves to the top, where its page was filed.
+      const parent = doc.parentId ? await ctx.db.get('docs', doc.parentId) : null;
+      if (doc.parentId && (!parent || parent.archived)) {
+        const place = parent ? await access(ctx, me).docPlace(parent) : null;
+        patch.parentId = undefined;
+        patch.folderId = place && place.folderId !== UNRESOLVED ? place.folderId : undefined;
+      }
+    }
+  }
+  // Presentation only: no revision, and review status stands.
+  if (font !== undefined) patch.font = font === 'default' ? undefined : font;
+  await ctx.db.patch('docs', docId, patch);
+}
 
 export const revisions = query({
   args: { docId: v.id('docs') },
