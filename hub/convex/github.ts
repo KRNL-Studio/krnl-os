@@ -534,9 +534,19 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
   };
   const { finishes, partOf } = pullKeys(d.branch, d.title, d.body);
   // "Refs" by any key an issue has had holds it back, even one from a project no longer connected here: it can only
-  // ever stop an issue finishing. Finishing needs a connected project.
-  const everywhere = await Promise.all([...new Set(places.map((p) => p.project.workspaceId))].map((w) => workspaceProjects(ctx, w)));
-  const only = await issuesOf(partOf, everywhere.flat());
+  // ever stop an issue finishing. Finishing needs a connected project. A key an issue had before it moved is found as
+  // it was then, whatever its old project is called now.
+  const workspaces = [...new Set(places.map((p) => p.project.workspaceId))];
+  const everywhere = await Promise.all(workspaces.map((w) => workspaceProjects(ctx, w)));
+  // The connected projects too: a workspace's list stops at 500 projects.
+  const only = await issuesOf(partOf, [...new Map([...everywhere.flat(), ...places.map((p) => p.project)].map((p) => [p._id, p])).values()]);
+  for (const workspaceId of workspaces)
+    for (const key of partOf)
+      for (const moved of await ctx.db
+        .query('issueMoves')
+        .withIndex('by_workspaceId_and_key', (q) => q.eq('workspaceId', workspaceId).eq('key', key))
+        .take(10))
+        only.add(moved.issueId);
   const finishing = new Set([...(await issuesOf(finishes, places.map((p) => p.project)))].filter((id) => !only.has(id)));
   const linked = new Set<Id<'issues'>>();
   const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean; closes: boolean }[] = [];

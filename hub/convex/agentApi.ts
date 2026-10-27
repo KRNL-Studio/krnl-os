@@ -770,6 +770,12 @@ async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
   await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: WITHHELD });
   await notify(ctx, run.requestedBy, { workspaceId: run.workspaceId, kind: 'run', actorId: agent._id, title: `${agent.name} did not start`, preview: WITHHELD, runId: run._id });
+  // A run given several issues is held to its first. The others still the agent's are given to it again, in runs
+  // of their own place, each checked again as it is made.
+  const { batchLeft, onAgentGivenIssues } = await import('./lib/agentHooks');
+  const left = await batchLeft(ctx, run);
+  const by = left.length ? await ctx.db.get('members', run.requestedBy) : null;
+  if (by && !by.removed) await onAgentGivenIssues(ctx, { agent, by, issues: left });
 }
 
 /** A repeated claim with the nonce that won the run: the same win, with new secrets. The old token and release

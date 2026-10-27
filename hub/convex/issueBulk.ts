@@ -20,7 +20,7 @@ import { visibleFolder } from './folders';
 import { addActivity } from './lib/issueActivity';
 import { queueHolds } from './lib/workQueueState';
 import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
-import { BULK_MAX } from '../shared/bulk';
+import { BULK_MAX, MOVE_MAX } from '../shared/bulk';
 
 // Changing many issues at once (KOB-52). Each issue is changed as it would be alone, with its own checks and its own
 // lines on its activity; one that cannot be changed is skipped and said why, and never fails the rest.
@@ -158,7 +158,8 @@ export const undo = mutation({
         skipped.push({ issueId, reason: reason(e) });
       }
     }
-    await tellAll(ctx, me, told);
+    // Undo starts no run: nobody was asked about one (an agent given its issues back hears in its inbox).
+    await tellAll(ctx, me, told, false);
     return { restored, kept, skipped };
   },
 });
@@ -206,23 +207,18 @@ const WIDER = 'More people would see it there, which only an owner or admin can 
 /** The most GitHub links one move takes with its issues. At 5000, 500 issues took longer than a request may. */
 const LINKS_MOVED = 1000;
 
-/** Moves one issue to `folderId` in `project`, as `me`, whose rights there are checked already. It takes the
- *  project's next number, and its old key keeps finding it (lib/issueKeys.ts). Its activity, description history and
- *  files go with it, and so do its GitHub links where that project is connected to their repository. An assignee who
- *  cannot see it there is taken off. `audience` says who can see issues at a place. */
-async function moveIssue(
+/** The issue, if `me` may move it to `folderId` in `project`; otherwise the reason it stays, as a refusal. */
+async function movable(
   ctx: MutationCtx,
   me: Doc<'members'>,
   issueId: Id<'issues'>,
-  projectId: Id<'projects'>,
+  project: Doc<'projects'>,
   folderId: Id<'folders'> | undefined,
   audience: ReturnType<typeof audiences>,
-  repos: Doc<'githubRepos'>[],
 ) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-  const project = (await ctx.db.get('projects', projectId))!;
   if (issue.projectId === project._id) fail('bad_request', `it is in ${project.name} already`);
   if (await queueHolds(ctx, issue)) fail('conflict', 'it is part of open Work queue jobs');
   if (
@@ -234,10 +230,26 @@ async function moveIssue(
     fail('bad_request', 'it was pinned on a site, which stays in its project');
   if (!isAdmin(me)) {
     const here = await audience(issue.projectId, issue.folderId);
-    const wanted = await audience(projectId, folderId);
+    const wanted = await audience(project._id, folderId);
     // Its own code: the person may edit it, so the reason can be said in full.
     if (!here || !wanted || [...wanted].some((m) => !here.has(m))) fail('wider', WIDER);
   }
+  return issue;
+}
+
+/** Moves one issue to `folderId` in `project`, once `movable` has said it may go. It takes the project's next
+ *  number, and its old key keeps finding it (lib/issueKeys.ts). Its activity, description history and files go with
+ *  it, and so do its GitHub links where that project is connected to their repository. An assignee who cannot see it
+ *  there is taken off. */
+async function moveIssue(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  issue: Doc<'issues'>,
+  projectId: Id<'projects'>,
+  folderId: Id<'folders'> | undefined,
+  repos: Doc<'githubRepos'>[],
+) {
+  const project = (await ctx.db.get('projects', projectId))!;
   const from = (await ctx.db.get('projects', issue.projectId))!;
   const number = project.nextIssueNumber;
   await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
@@ -257,6 +269,7 @@ async function moveIssue(
     projectId: from._id,
     number: issue.number,
     issueId: issue._id,
+    key: `${from.key.toUpperCase()}-${issue.number}`,
   });
   const key = `${project.key}-${number}`;
   await ctx.db.patch('issues', issue._id, {
@@ -300,22 +313,30 @@ export const move = mutation({
       fail('bad_request', `${project.name} is archived. Restore it to move issues into it.`);
     if (folderId) await visibleFolder(access(ctx, me), folderId, project._id);
     await assertCanAt(ctx, me, { projectId, folderId }, 'issues', 'edit');
+    const ids = idsOf(issueIds);
+    if (ids.length > MOVE_MAX) fail('bad_request', `Move at most ${MOVE_MAX} issues at once, not ${ids.length}`);
     const audience = audiences(ctx, me.workspaceId);
     const repos = await ctx.db
       .query('githubRepos')
       .withIndex('by_projectId', (q) => q.eq('projectId', projectId))
       .take(100);
+    // What may go is decided first, so an issue that stays (held by the Work queue, say) counts for nothing below.
+    const going: Doc<'issues'>[] = [];
+    const skipped: Skip[] = [];
+    for (const issueId of ids) {
+      try {
+        going.push(await movable(ctx, me, issueId, project, folderId, audience));
+      } catch (e) {
+        skipped.push({ issueId, reason: reason(e) });
+      }
+    }
     // Each link that goes with its issue is written, so a move takes at most so many, counted before anything moves.
-    // Only issues the person may move are counted, so the answer says nothing of one they cannot see.
     if (repos.length) {
-      const ac = access(ctx, me);
       let links = 0;
-      for (const issueId of idsOf(issueIds)) {
-        const issue = await ctx.db.get('issues', issueId);
-        if (!issue || issue.workspaceId !== me.workspaceId || !(await ac.can(issue, 'issues', 'edit'))) continue;
+      for (const issue of going) {
         const rows = await ctx.db
           .query('githubLinks')
-          .withIndex('by_issueId', (q) => q.eq('issueId', issueId))
+          .withIndex('by_issueId', (q) => q.eq('issueId', issue._id))
           .take(LINKS_MOVED + 1 - links);
         links += rows.length;
         if (links > LINKS_MOVED)
@@ -326,12 +347,11 @@ export const move = mutation({
       }
     }
     const moved: { issueId: Id<'issues'>; key: string }[] = [];
-    const skipped: Skip[] = [];
-    for (const issueId of idsOf(issueIds)) {
+    for (const issue of going) {
       try {
-        moved.push({ issueId, key: await moveIssue(ctx, me, issueId, projectId, folderId, audience, repos) });
+        moved.push({ issueId: issue._id, key: await moveIssue(ctx, me, issue, projectId, folderId, repos) });
       } catch (e) {
-        skipped.push({ issueId, reason: reason(e) });
+        skipped.push({ issueId: issue._id, reason: reason(e) });
       }
     }
     return { moved, skipped };

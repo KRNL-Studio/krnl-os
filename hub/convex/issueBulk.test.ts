@@ -487,6 +487,15 @@ test('a pull request keeps its links up to date after the issue moves, and its o
   await w.t.mutation(internal.github.ingest, { delivery: 'refs-open', event: refs });
   await w.t.mutation(internal.github.ingest, { delivery: 'refs-merge', event: { ...refs, ...merged } });
   expect((await w.issue(later)).issue.status).not.toBe('done');
+  // And after its old project is given another key.
+  const renamed = (await w.file('Moved, then Vale renamed')).id;
+  const [{ key: there }] = (await w.owner.mutation(api.issueBulk.move, { issueIds: [renamed], projectId: w.ops })).moved;
+  const was = `VAL-${(await w.t.run((ctx) => ctx.db.query('issueMoves').withIndex('by_issueId', (q) => q.eq('issueId', renamed)).unique()))!.number}`;
+  await w.owner.mutation(api.projects.update, { projectId: w.vale, key: 'NEW' });
+  const rest = { ...pull(501, 'acme/app', 13, 'Rest of it'), body: `Refs ${was}`, branch: `${there.toLowerCase()}-work` };
+  await w.t.mutation(internal.github.ingest, { delivery: 'rest-open', event: rest });
+  await w.t.mutation(internal.github.ingest, { delivery: 'rest-merge', event: { ...rest, ...merged } });
+  expect((await w.issue(renamed)).issue.status).not.toBe('done');
 
   // A move takes at most 1000 links with its issues, counted before anything moves.
   const busy = (await w.file('Linked a lot')).id;
@@ -512,4 +521,133 @@ test('an assignment that would start more runs than the person agreed to is refu
   expect(await w.runsOf(w.ids.lead)).toHaveLength(0);
   expect(await assign(2)).toMatchObject({ updated: 2 });
   expect(await w.runsOf(w.ids.lead)).toHaveLength(2);
+});
+
+test('a done notice counts only the issues its reader can still see', async () => {
+  const w = await world();
+  const shut = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Private' });
+  await w.owner.mutation(api.folders.setAccess, { folderId: shut, members: [w.ids.rohit] });
+  const ids: Id<'issues'>[] = [];
+  for (let n = 1; n <= 11; n++) ids.push((await w.file(`Hers ${n}`, { by: w.priya })).id);
+  // The eleventh is hidden from Priya, and comes after the ten a notice names.
+  await w.owner.mutation(api.folders.file, { kind: 'issue', id: ids[10], folderId: shut });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: ids, status: 'done' });
+  const [item] = (await w.inbox(w.priya)).map((i) => i.n);
+  expect(item.title).toBe('10 of your issues are done');
+  expect(item.preview).not.toContain('VAL-11');
+});
+
+test('Undo gives an agent its issues back without starting a run', async () => {
+  const w = await world();
+  const shelf = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Shelf' });
+  const ids = [(await w.file('Here')).id, (await w.file('There', { folderId: shelf })).id];
+  await w.t.run(async (ctx) => {
+    for (const id of ids) await ctx.db.patch('issues', id, { assigneeId: w.ids.lead });
+  });
+  const given = await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: ids, assigneeId: w.ids.priya });
+  expect(await w.owner.mutation(api.issueBulk.undo, { workspaceId: w.ws, items: given.undo })).toMatchObject({ restored: 2 });
+  expect((await w.issue(ids[1])).issue.assigneeId).toBe(w.ids.lead);
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(0);
+});
+
+test('words about any issue of a batch reach the run that has it, however the batches overlap', async () => {
+  const w = await world();
+  const [a, b, c] = [(await w.file('A')).id, (await w.file('B')).id, (await w.file('C')).id];
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
+  const [run] = await w.runsOf(w.ids.lead);
+  expect(run.issueId).toBe(a);
+  // A comment on B while the batch waits joins it.
+  await w.owner.mutation(api.issues.comment, { issueId: b, body: `<@${w.ids.lead}> B first, please` });
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(1);
+  expect((await w.runsOf(w.ids.lead))[0].prompt).toContain('B first, please');
+  // B again, with C: the run that has B takes C too, and words about C then reach it.
+  await w.owner.mutation(api.issues.update, { issueId: b, assigneeId: w.ids.priya });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [b, c], assigneeId: w.ids.lead });
+  await w.owner.mutation(api.issues.comment, { issueId: c, body: `<@${w.ids.lead}> and C` });
+  const runs = await w.runsOf(w.ids.lead);
+  expect(runs).toHaveLength(1);
+  expect(runs[0].prompt).toContain('VAL-3');
+  expect(runs[0].prompt).toContain('and C');
+  // Once it is running, a comment on B waits for it rather than working B alongside.
+  expect(await w.agent('lead@mac', 'run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true })).toMatchObject({ won: true });
+  await w.owner.mutation(api.issues.comment, { issueId: b, body: `<@${w.ids.lead}> one more thing` });
+  const [next] = await w.runsOf(w.ids.lead);
+  expect(next.afterRunId).toBe(run._id);
+});
+
+test('a batch run that cannot start for its first issue gives the others to the agent again', async () => {
+  const w = await world();
+  const shut = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Private' });
+  await w.owner.mutation(api.folders.setAccess, { folderId: shut, members: [w.ids.rohit] });
+  const [a, b] = [(await w.file('A')).id, (await w.file('B')).id];
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
+  const [batch] = await w.runsOf(w.ids.lead);
+  await w.owner.mutation(api.folders.file, { kind: 'issue', id: a, folderId: shut });
+  await w.agent('lead@mac', 'runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true });
+  expect((await w.t.run((ctx) => ctx.db.get('runs', batch._id)))!.status).toBe('failed');
+  const runs = await w.runsOf(w.ids.lead);
+  expect(runs.map((r) => r.issueId)).toEqual([b]);
+  expect(runs[0].prompt).not.toContain('VAL-1');
+});
+
+test('a run waiting behind a full one is found however many other runs its agent has waiting', async () => {
+  const w = await world();
+  const a = (await w.file('Busy')).id;
+  await w.owner.mutation(api.issues.update, { issueId: a, assigneeId: w.ids.lead });
+  const [full] = await w.runsOf(w.ids.lead);
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('runs', full._id, { prompt: `${full.prompt}\n\n${'f'.repeat(39_990 - full.prompt.length)}` });
+    const { _id: _, _creationTime: __, issueId: ___, ...rest } = full;
+    for (let n = 0; n < 49; n++) await ctx.db.insert('runs', { ...rest, prompt: `Something else ${n}` });
+  });
+  const again = async () => {
+    await w.owner.mutation(api.issues.update, { issueId: a, assigneeId: w.ids.priya });
+    await w.owner.mutation(api.issues.update, { issueId: a, assigneeId: w.ids.lead });
+  };
+  await again();
+  await again();
+  const forA = await w.t.run((ctx) =>
+    ctx.db
+      .query('runs')
+      .withIndex('by_issueId_and_agentId_and_status', (q) => q.eq('issueId', a).eq('agentId', w.ids.lead).eq('status', 'queued'))
+      .take(10),
+  );
+  expect(forA).toHaveLength(2);
+  expect(forA.find((r) => r._id !== full._id)!.afterRunId).toBe(full._id);
+});
+
+test('a held issue with many links is skipped, and the rest still move', async () => {
+  const w = await world();
+  const [held, free] = [(await w.file('Held')).id, (await w.file('Free')).id];
+  await w.t.run(async (ctx) => {
+    const queue = { dependsOn: [], reviewerId: w.ids.rohit, budgetMinutes: 30, maxAttempts: 1, attempts: 0, revision: 1, state: 'queued' as const };
+    await ctx.db.patch('issues', held, { workQueue: queue });
+    const link = { workspaceId: w.ws, projectId: w.vale, issueId: held, repoId: 501, repo: 'acme/app', kind: 'pull' as const, state: 'open' as const, title: 'Linked', url: 'https://github.com/acme/app/pull/1', at: Date.now() };
+    for (let n = 0; n < 1001; n++) await ctx.db.insert('githubLinks', { ...link, number: n + 1 });
+    // Links are counted only when the project they go to is connected to a repository.
+    await ctx.db.insert('githubRepos', { workspaceId: w.ws, projectId: w.ops, installationId: 77, repoId: 501, fullName: 'acme/app', defaultBranch: 'main', private: true, automation: true, addedBy: w.ids.rohit });
+  });
+  expect(await w.owner.mutation(api.issueBulk.move, { issueIds: [held, free], projectId: w.ops })).toEqual({
+    moved: [{ issueId: free, key: 'OPS-1' }],
+    skipped: [{ issueId: held, reason: 'it is part of open Work queue jobs' }],
+  });
+});
+
+test('dropping a card back where it was keeps Undo, and so does a hundred at a time', async () => {
+  const w = await world();
+  const ids = [(await w.file('One')).id, (await w.file('Two')).id, (await w.file('Three')).id];
+  const set = await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [ids[1]], priority: 2 });
+  const ranks = await w.t.run(async (ctx) => Promise.all(ids.map(async (id) => (await ctx.db.get('issues', id))!.rank)));
+  // Two is between the others, whichever way new cards are added.
+  const above = ids[ranks[0] < ranks[1] ? 0 : 2];
+  await w.owner.mutation(api.issues.move, { issueId: ids[1], status: 'todo', before: above });
+  expect(await w.owner.mutation(api.issueBulk.undo, { workspaceId: w.ws, items: set.undo })).toMatchObject({ restored: 1, kept: 0 });
+  // A move takes at most a hundred issues a call; the app sends more in parts.
+  const many = await w.t.run(async (ctx) => {
+    const { _id: _, _creationTime: __, ...one } = (await ctx.db.get('issues', ids[0]))!;
+    const out = [...ids];
+    for (let n = 4; n <= 101; n++) out.push(await ctx.db.insert('issues', { ...one, number: n, title: `Issue ${n}`, rank: n * 1024 }));
+    return out;
+  });
+  await expect(w.owner.mutation(api.issueBulk.move, { issueIds: many, projectId: w.ops })).rejects.toThrow(/at most 100 issues at once/);
 });

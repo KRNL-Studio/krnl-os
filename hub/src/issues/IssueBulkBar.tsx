@@ -18,7 +18,7 @@ import { SelectionBar } from '@/components/SelectionBar';
 import { useWorkspace } from '@/shell/workspace';
 import { useFolders } from '@/folders/model';
 import { errorText } from '@/lib/errors';
-import { BULK_MAX } from '../../shared/bulk';
+import { BULK_MAX, MOVE_MAX } from '../../shared/bulk';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon } from './meta';
 import { AssigneePicker } from './pickers';
 
@@ -100,14 +100,23 @@ export function IssueBulkBar({
   const moveTo = async (target: Id<'projects'>, folderId: Id<'folders'> | undefined) => {
     setWorking(true);
     const name = w.projects.find((p) => p.project._id === target)?.project.name ?? 'the project';
+    // A hundred a call (MOVE_MAX). A move sends no notices, so splitting it changes nothing anyone is told.
+    const moved: { issueId: Id<'issues'>; key: string }[] = [];
+    const skipped: Awaited<ReturnType<typeof move>>['skipped'] = [];
     try {
-      const { moved, skipped } = await move({ issueIds, projectId: target, folderId });
+      for (let i = 0; i < issueIds.length; i += MOVE_MAX) {
+        const part = await move({ issueIds: issueIds.slice(i, i + MOVE_MAX), projectId: target, folderId });
+        moved.push(...part.moved);
+        skipped.push(...part.skipped);
+      }
       if (moved.length) onClear();
       if (!moved.length && !skipped.length) return;
       const title = `Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}`;
       toast.success(title, skipped.length ? { description: skippedText(skipped, keys) } : undefined);
     } catch (e) {
-      toast.error(errorText(e));
+      // Those moved before a call failed stay moved, and the person is told so.
+      if (moved.length) onClear();
+      toast.error(moved.length ? `Moved ${issues(moved.length)} to ${name}, then stopped` : errorText(e), moved.length ? { description: errorText(e) } : undefined);
     } finally {
       setWorking(false);
     }

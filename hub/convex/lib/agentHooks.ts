@@ -86,23 +86,30 @@ export async function onAgentAddressed(
 
   // One run at a time per agent per conversation. A mention while one waits to start joins it; one
   // while it is running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
-  const same = (r: Doc<'runs'>) => (a.issueId && r.issueId === a.issueId) || (a.rootId && (r.threadId === a.rootId || (r.channelId === a.channel?._id && r.prompt.includes(a.rootId))));
+  const issueIds = a.batch ? a.batch.map((i) => i._id) : a.issueId ? [a.issueId] : [];
+  const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id });
   // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their order.
-  const { rows: waiting } = await takeVisible(ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'queued')), 50, (r) => !!same(r), 50);
-  const queued: Doc<'runs'> | undefined = waiting[waiting.length - 1];
-  const running = (await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'running')).take(50)).find(same);
+  const newest = (status: Doc<'runs'>['status']) =>
+    live.filter((r) => r.status === status).sort((x, y) => y._creationTime - x._creationTime)[0] as Doc<'runs'> | undefined;
+  const waiting = newest('queued');
+  const running = newest('running');
+  // Words about an issue join only a run about the same place: a run about several issues is seen by its first
+  // one's folder, and one of them may have moved since. Otherwise the new run waits for that one.
+  const queued = waiting && (await samePlace(ctx, waiting, issue)) ? waiting : undefined;
   const heard = (runId: Id<'runs'>, preview: string) =>
     notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id, title: `${a.agent.name} has your message`, preview, runId, issueId: a.issueId, channelId: a.channel?._id, messageId: a.messageId });
   // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
   const joined = queued && said && !queued.prompt.endsWith(said) ? `${queued.prompt}\n\n${a.by.name} added:\n\n${said}` : queued?.prompt;
   if (queued && joined !== undefined && joined.length <= JOINED_MAX) {
     if (joined !== queued.prompt) await ctx.db.patch('runs', queued._id, { prompt: joined });
+    await cover(ctx, queued, a.batch);
     await heard(queued._id, 'It was added to the run waiting to start.');
     return;
   }
   if (!prompt) return;
-  // It waits for the run before it in this conversation: the one too full to join, or the one running.
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: queued?._id ?? running?._id });
+  // It waits for the run before it in this conversation: the one waiting, or the one running.
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id });
+  if (typeof result === 'string') await cover(ctx, (await ctx.db.get('runs', result))!, a.batch);
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {
     // Never wider than the issue it is about (see folders.ts, channelWithin).
@@ -125,6 +132,80 @@ export async function onAgentAddressed(
 
 /** The longest prompt a waiting run grows to as more is added to it. */
 const JOINED_MAX = 40_000;
+
+/** This agent's runs waiting or going in a conversation: about one of these issues (as its first or another of a
+ *  batch), or in this thread. Read by index, so however many other runs the agent has waiting, none is missed. */
+async function conversationRuns(
+  ctx: MutationCtx,
+  agentId: Id<'members'>,
+  c: { issueIds: Id<'issues'>[]; rootId?: Id<'messages'>; channelId?: Id<'channels'> },
+) {
+  const found = new Map<Id<'runs'>, Doc<'runs'>>();
+  const live = (r: Doc<'runs'> | null): r is Doc<'runs'> =>
+    !!r && r.agentId === agentId && (r.status === 'queued' || r.status === 'running');
+  for (const issueId of c.issueIds) {
+    for (const status of ['queued', 'running'] as const)
+      for (const r of await ctx.db
+        .query('runs')
+        .withIndex('by_issueId_and_agentId_and_status', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
+        .take(50))
+        found.set(r._id, r);
+    const { rows } = await takeVisible(
+      ctx.db.query('runIssues').withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issueId).eq('agentId', agentId)).order('desc'),
+      50,
+      async (x) => live(await ctx.db.get('runs', x.runId)),
+      500,
+    );
+    for (const x of rows) found.set(x.runId, (await ctx.db.get('runs', x.runId))!);
+  }
+  if (c.rootId) {
+    const rootId = c.rootId;
+    const { rows } = await takeVisible(ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', rootId)).order('desc'), 50, live, 500);
+    for (const r of rows) found.set(r._id, r);
+    // A run the summon tool started names its thread only in its prompt.
+    for (const status of ['queued', 'running'] as const) {
+      const named = await takeVisible(
+        ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agentId).eq('status', status)),
+        50,
+        (r) => r.channelId === c.channelId && r.prompt.includes(rootId),
+        50,
+      );
+      for (const r of named.rows) found.set(r._id, r);
+    }
+  }
+  return [...found.values()];
+}
+
+/** Whether words about `issue` may join `run`: it is about that issue, or its first issue is in the same place. */
+async function samePlace(ctx: MutationCtx, run: Doc<'runs'>, issue: Doc<'issues'> | null) {
+  if (!issue || run.issueId === issue._id) return true;
+  const first = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
+  return !!first && first.projectId === issue.projectId && (first.folderId ?? null) === (issue.folderId ?? null);
+}
+
+/** Files the issues of a batch under the run that takes them, besides its first, so the next mention finds it. */
+async function cover(ctx: MutationCtx, run: Doc<'runs'>, batch?: Doc<'issues'>[]) {
+  for (const issue of batch ?? []) {
+    if (issue._id === run.issueId) continue;
+    const there = await ctx.db
+      .query('runIssues')
+      .withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issue._id).eq('agentId', run.agentId))
+      .order('desc')
+      .first();
+    if (there?.runId !== run._id) await ctx.db.insert('runIssues', { workspaceId: run.workspaceId, runId: run._id, agentId: run.agentId, issueId: issue._id });
+  }
+}
+
+/** The issues a failed run about several was given besides its first, that are still its agent's (KOB-52). */
+export async function batchLeft(ctx: MutationCtx, run: Doc<'runs'>): Promise<Doc<'issues'>[]> {
+  const rows = await ctx.db.query('runIssues').withIndex('by_runId', (q) => q.eq('runId', run._id)).take(500);
+  const out: Doc<'issues'>[] = [];
+  for (const x of rows) {
+    const issue = await ctx.db.get('issues', x.issueId);
+    if (issue && issue.assigneeId === run.agentId && issue._id !== run.issueId) out.push(issue);
+  }
+  return out;
+}
 
 /** An agent was given several issues at once (KOB-52). It gets one run for the issues in each project and folder,
  *  naming them all by key, so a run never carries what one folder's audience can see into another's. Each run is

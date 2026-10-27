@@ -378,6 +378,11 @@ export const cascade: Record<TableNames, Entry> = {
     ],
   },
 
+  runIssues: {
+    export: leftOut('which issues a run was given at once; the run names them in its prompt'),
+    parents: [under('runs', 'by_runId', 'runId'), under('issues', 'by_issueId_and_agentId', 'issueId')],
+  },
+
   // A person's own History: nothing in it belongs to a workspace.
   historySessions: { export: ownRows(), parents: [under('users', 'by_userId_and_endedAt', 'userId')] },
   historyNodes: {

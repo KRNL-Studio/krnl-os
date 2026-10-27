@@ -350,13 +350,14 @@ export function runsToStart(me: Doc<'members'>, told: Told) {
 }
 
 /** Each person given issues hears once, and an agent given several gets one run for them (onAgentGivenIssues).
- *  Whoever filed issues now done hears once. One issue is told as it is when changed alone. */
-export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told) {
+ *  Whoever filed issues now done hears once. One issue is told as it is when changed alone. With `runs` false
+ *  (an Undo), an agent given its issues back is told in its inbox and starts no run nobody asked for. */
+export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told, runs = true) {
   const assigned = grouped(told.assigned, (t) => t.assignee._id);
   for (const given of assigned.values()) {
     const { assignee } = given[0];
     if (given.length === 1) {
-      await tellAssignee(ctx, me, given[0].issue, given[0].key, assignee);
+      await tellAssignee(ctx, me, given[0].issue, given[0].key, assignee, runs);
       continue;
     }
     await notify(ctx, assignee._id, {
@@ -367,14 +368,21 @@ export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told) 
       preview: `${me.name} assigned ${assignee._id === me._id ? 'themselves' : 'you'} ${keysText(given.map((t) => t.key))}`,
       issueIds: named(given),
     });
-    if (assignee.kind === 'agent' && assignee._id !== me._id)
+    if (runs && assignee.kind === 'agent' && assignee._id !== me._id)
       await onAgentGivenIssues(ctx, { agent: assignee, by: me, issues: given.map((t) => t.issue).filter((i) => !openQueueJob(i)) });
   }
   const done = grouped(
     told.done.filter((t) => t.issue.creatorId !== me._id),
     (t) => t.issue.creatorId,
   );
-  for (const [creatorId, finished] of done) {
+  for (const [creatorId, all] of done) {
+    const creator = await ctx.db.get('members', creatorId);
+    if (!creator || creator.removed) continue;
+    // Only the issues they can still see are counted: a count must not tell of one they cannot.
+    const theirs = access(ctx, creator);
+    const finished: typeof all = [];
+    for (const t of all) if (await theirs.can(t.issue, 'issues', 'view')) finished.push(t);
+    if (!finished.length) continue;
     const one = finished.length === 1 ? finished[0] : null;
     await notify(ctx, creatorId, {
       workspaceId: me.workspaceId,
@@ -388,7 +396,7 @@ export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told) 
   }
 }
 
-async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string, assignee: Doc<'members'>) {
+async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string, assignee: Doc<'members'>, runs = true) {
   await notify(ctx, assignee._id, {
     workspaceId: issue.workspaceId,
     kind: 'assigned',
@@ -397,7 +405,7 @@ async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'is
     preview: `${me.name} assigned this to ${assignee._id === me._id ? 'themselves' : 'you'}`,
     issueId: issue._id,
   });
-  if (assignee.kind === 'agent' && assignee._id !== me._id && !openQueueJob(issue)) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
+  if (runs && assignee.kind === 'agent' && assignee._id !== me._id && !openQueueJob(issue)) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
 }
 
 export type CreateIssueArgs = {
@@ -762,6 +770,8 @@ export const move = mutation({
         ? [await neighbour(ctx, issue, below, false), below]
         : [null, null];
     if (!upper && !lower) return null;
+    // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
+    if (status === issue.status && (!upper || upper.rank < issue.rank) && (!lower || issue.rank < lower.rank)) return null;
     const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
     // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
     if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });

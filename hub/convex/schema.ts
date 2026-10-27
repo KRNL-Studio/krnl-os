@@ -567,9 +567,11 @@ export default defineSchema({
     projectId: v.id('projects'),
     number: v.number(),
     issueId: v.id('issues'),
+    key: v.optional(v.string()), // the key it had there, as it was then (VAL-1), so a later key change there loses nothing
   })
     .index('by_projectId_and_number', ['projectId', 'number'])
-    .index('by_issueId', ['issueId']),
+    .index('by_issueId', ['issueId'])
+    .index('by_workspaceId_and_key', ['workspaceId', 'key']),
 
   // Comments and history on an issue, oldest first.
   // Descriptions an issue had before, newest revision last, so an overwrite can be undone.
@@ -1135,6 +1137,7 @@ export default defineSchema({
     ])
     .index('by_tokenHash', ['tokenHash'])
     .index('by_issueId', ['issueId'])
+    .index('by_issueId_and_agentId_and_status', ['issueId', 'agentId', 'status'])
     .index('by_threadId', ['threadId'])
     .index('by_chainRootId', ['chainRootId'])
     .index('by_requesterKeyId', ['requesterKeyId'])
@@ -1146,6 +1149,17 @@ export default defineSchema({
      same issue) resumes its CLI session on the device, with its memory, instead of starting fresh.
      Only for exactly the same audience: the same accountable people and the same folder, on the same
      device with the same owner (lib/sessions.ts). */
+  /* The issues a run given several at once is about, besides the first (runs.issueId), so a mention or another
+     batch on any of them joins that run or waits for it, as one on its first issue does (KOB-52). */
+  runIssues: defineTable({
+    workspaceId: v.id('workspaces'),
+    runId: v.id('runs'),
+    agentId: v.id('members'),
+    issueId: v.id('issues'),
+  })
+    .index('by_issueId_and_agentId', ['issueId', 'agentId'])
+    .index('by_runId', ['runId']),
+
   agentSessions: defineTable({
     workspaceId: v.id('workspaces'),
     agentId: v.id('members'),
