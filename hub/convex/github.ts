@@ -442,15 +442,15 @@ async function connected(
   installationId: number,
   repo: { id: number; fullName: string; defaultBranch?: string; private?: boolean },
 ) {
+  // A project being deleted is passed over while walking, so it never takes the place of one still here (KOB-35).
   const { rows } = await takeVisible(
     ctx.db.query('githubRepos').withIndex('by_repoId', (q) => q.eq('repoId', repo.id)),
     50,
-    (r) => r.installationId === installationId,
+    async (r) => r.installationId === installationId && !!(await liveProject(ctx, r.projectId)),
   );
   const out: Connected[] = [];
   for (const row of rows) {
-    const project = await liveProject(ctx, row.projectId);
-    if (!project) continue;
+    const project = (await liveProject(ctx, row.projectId))!;
     const patch: Partial<Doc<'githubRepos'>> = {};
     if (row.fullName !== repo.fullName) patch.fullName = repo.fullName;
     if (repo.defaultBranch && row.defaultBranch !== repo.defaultBranch) patch.defaultBranch = repo.defaultBranch;

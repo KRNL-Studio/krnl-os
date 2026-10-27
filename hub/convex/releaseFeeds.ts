@@ -5,7 +5,7 @@ import type { Id } from './_generated/dataModel';
 import type { MutationCtx } from './_generated/server';
 import { fail, liveProject } from './lib/access';
 import type { Digest } from './lib/github';
-import { dropFeed, FEEDS_PER_REPO, QUEUE_MAX, queued } from './lib/releaseFeeds';
+import { dropFeed, FEEDS_PER_REPO, QUEUE_MAX, queued, SENDING_MS } from './lib/releaseFeeds';
 import { takeVisible } from './lib/scan';
 import { remote, unseal } from './lib/whatChanged';
 import { linksOf, rights } from './whatChanged';
@@ -276,7 +276,8 @@ type Link = { projectId: Id<'projects'>; productId: string; origin: string; cred
 /**
  * One queued change and where it goes, read again with the product's link and sealed credential each time it is
  * sent: null once it is sent or stopped, `gone` when its feed or link went first. It gives the try LEASE to answer;
- * after that the sweep sends it again.
+ * after that the sweep sends it again. The try is kept as on its way until it is answered, so the project is not
+ * deleted while it may still arrive.
  */
 export const begin = internalMutation({
   args: { queueId: v.id('releaseFeedQueue') },
@@ -288,22 +289,20 @@ export const begin = internalMutation({
     const project = feed && (await liveProject(ctx, feed.projectId));
     const link = project && linksOf(project).find((l) => l.productId === feed.productId);
     if (!feed || !link) return { gone: true as const };
-    // A change to the project's products goes first: an unlink must not have a change still on its way behind it. The
-    // sweep sends this once that change is done.
     const now = Date.now();
-    const held = project.whatChangedLease;
-    if (held && held.until > now) {
-      await ctx.db.patch('releaseFeedQueue', row._id, { due: held.until });
-      return null;
-    }
-    await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE, sentAt: now });
+    await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE });
+    const sendId = await ctx.db.insert('releaseSends', {
+      workspaceId: row.workspaceId,
+      projectId: feed.projectId,
+      until: now + SENDING_MS,
+    });
     const to: Link = {
       projectId: feed.projectId,
       productId: feed.productId,
       origin: link.origin,
       credential: link.credential,
     };
-    return { link: to, capture: row.capture as Capture };
+    return { link: to, capture: row.capture as Capture, sendId };
   },
 });
 
@@ -348,6 +347,7 @@ export const forward = internalAction({
     const said = await call(t.link, 'github.capture', { capture: t.capture });
     await ctx.runMutation(internal.releaseFeeds.answered, {
       queueId,
+      sendId: t.sendId,
       at: Date.now(),
       ...(said.ok
         ? { ok: true, message: delivered(said.data), again: false }
@@ -368,9 +368,20 @@ export const forget = internalMutation({
 
 /** What what changed? said about one change: sent, tried again later, or stopped. */
 export const answered = internalMutation({
-  args: { queueId: v.id('releaseFeedQueue'), at: v.number(), ok: v.boolean(), message: v.string(), again: v.boolean() },
+  args: {
+    queueId: v.id('releaseFeedQueue'),
+    sendId: v.id('releaseSends'),
+    at: v.number(),
+    ok: v.boolean(),
+    message: v.string(),
+    again: v.boolean(),
+  },
   returns: v.null(),
   handler: async (ctx, a) => {
+    // An answer, either way, means what changed? is done with it. A try that timed out or could not connect may still
+    // be going there, so it stays on its way until SENDING_MS has passed.
+    if ((a.ok || !a.again) && (await ctx.db.get('releaseSends', a.sendId)))
+      await ctx.db.delete('releaseSends', a.sendId);
     const row = await ctx.db.get('releaseFeedQueue', a.queueId);
     if (!row || row.state !== 'waiting') return null;
     let message = a.message;
@@ -379,7 +390,6 @@ export const answered = internalMutation({
       await ctx.db.patch('releaseFeedQueue', row._id, {
         tries: row.tries + 1,
         due: Date.now() + RETRIES[row.tries] + LEASE,
-        sentAt: undefined,
       });
       await ctx.scheduler.runAfter(RETRIES[row.tries], internal.releaseFeeds.forward, { queueId: row._id });
       message = `${a.message} Trying again ${RETRY_WORDS[row.tries]}.`;
@@ -427,6 +437,11 @@ export const sweep = internalMutation({
       await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE });
       await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
     }
+    for (const send of await ctx.db
+      .query('releaseSends')
+      .withIndex('by_until', (q) => q.lt('until', now))
+      .take(SWEPT))
+      await ctx.db.delete('releaseSends', send._id);
     return lost.length;
   },
 });
