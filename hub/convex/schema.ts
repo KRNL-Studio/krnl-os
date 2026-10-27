@@ -1070,6 +1070,9 @@ export default defineSchema({
     agentId: v.id('members'),
     requestedBy: v.id('members'),
     afterRunId: v.optional(v.id('runs')), // waits for this run to end (a follow-up in the same conversation)
+    // Its place among its agent's runs (KOB-52): one waits only for one before it, and a follow-up comes after the run
+    // it follows. Servers' clocks differ, so creation times alone could have two runs each wait for the other.
+    order: v.optional(v.number()),
     starterId: v.optional(v.id('members')), // quota starter: the requesting human or requesting agent's device owner
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing
@@ -1137,7 +1140,7 @@ export default defineSchema({
     ])
     .index('by_tokenHash', ['tokenHash'])
     .index('by_issueId', ['issueId'])
-    .index('by_issueId_and_agentId_and_status', ['issueId', 'agentId', 'status'])
+    .index('by_issueId_and_agentId_and_status_and_order', ['issueId', 'agentId', 'status', 'order'])
     .index('by_threadId', ['threadId'])
     .index('by_chainRootId', ['chainRootId'])
     .index('by_requesterKeyId', ['requesterKeyId'])
@@ -1156,8 +1159,9 @@ export default defineSchema({
     runId: v.id('runs'),
     agentId: v.id('members'),
     issueId: v.id('issues'),
+    runOrder: v.number(), // the run's order, so a run reads only rows of runs before it
   })
-    .index('by_issueId_and_agentId', ['issueId', 'agentId'])
+    .index('by_issueId_and_agentId_and_runOrder', ['issueId', 'agentId', 'runOrder'])
     .index('by_runId', ['runId']),
 
   agentSessions: defineTable({

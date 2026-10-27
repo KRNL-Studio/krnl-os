@@ -3,7 +3,7 @@ import type { Doc, Id } from '../_generated/dataModel';
 import { access, atLeast, foldersOf, lets, permsFor } from './access';
 import { BULK_MAX } from '../../shared/bulk';
 import { mentionIds, plain } from './mentions';
-import { summon } from '../runs';
+import { comesBefore, orderOf, summon } from '../runs';
 import { channelWithin } from '../folders';
 import { notify } from './notify';
 import { noteReply } from './threads';
@@ -75,10 +75,12 @@ export async function onAgentAddressed(
       said = plain(a.comment, names);
       prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with issue_comment {id: "${key}"}.`;
     } else if (a.batch) {
-      // By key alone: the agent reads each with issue, which checks what it may see then. A title in the prompt would
-      // stay there for anyone who can see the run, after its issue is moved somewhere they cannot see.
+      // By key and ID alone: the agent reads each with issue, which checks what it may see then. A title in the prompt
+      // would stay there for anyone who can see the run, after its issue is moved somewhere they cannot see. It works
+      // from the ID, since a key names another issue once its project's key is given to another project.
       said = a.batch.map((i) => `${project.key}-${i.number}`).join(', ');
-      prompt = `${a.by.name} assigned you ${a.batch.length} issues in ${project.name}: ${said}.\n\nRead each with issue {id: "${key}"}, and work through them.`;
+      const list = a.batch.map((i) => `${project.key}-${i.number} (${i._id})`).join(', ');
+      prompt = `${a.by.name} assigned you ${a.batch.length} issues in ${project.name}: ${list}.\n\nRead each with issue {id}, giving the ID in brackets, and work through them.`;
     } else {
       said = `${key}: ${issue.title}`;
       prompt = `${a.by.name} assigned you ${key}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
@@ -91,7 +93,7 @@ export async function onAgentAddressed(
   const live = await conversationRuns(ctx, a.agent._id, { issueIds, rootId: a.rootId, channelId: a.channel?._id });
   // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their order.
   const newest = (status: Doc<'runs'>['status']) =>
-    live.filter((r) => r.status === status).sort((x, y) => y._creationTime - x._creationTime)[0] as Doc<'runs'> | undefined;
+    live.filter((r) => r.status === status).sort((x, y) => (comesBefore(x, y) ? 1 : -1))[0] as Doc<'runs'> | undefined;
   const waiting = newest('queued');
   const running = newest('running');
   // Words join a waiting run only about its own issue or thread. A run about several issues is seen by its first
@@ -149,12 +151,12 @@ async function conversationRuns(
     for (const status of ['queued', 'running'] as const)
       for (const r of await ctx.db
         .query('runs')
-        .withIndex('by_issueId_and_agentId_and_status', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
+        .withIndex('by_issueId_and_agentId_and_status_and_order', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
         .order('desc')
         .take(50))
         found.set(r._id, r);
     const { rows } = await takeVisible(
-      ctx.db.query('runIssues').withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issueId).eq('agentId', agentId)).order('desc'),
+      ctx.db.query('runIssues').withIndex('by_issueId_and_agentId_and_runOrder', (q) => q.eq('issueId', issueId).eq('agentId', agentId)).order('desc'),
       50,
       async (x) => !!(await liveRunOf(ctx, x)),
       500,
@@ -194,34 +196,36 @@ async function cover(ctx: MutationCtx, runId: Id<'runs'>, batch: Doc<'issues'>[]
   const run = (await ctx.db.get('runs', runId))!;
   for (const issue of batch)
     if (issue._id !== run.issueId)
-      await ctx.db.insert('runIssues', { workspaceId: run.workspaceId, runId, agentId: run.agentId, issueId: issue._id });
+      await ctx.db.insert('runIssues', { workspaceId: run.workspaceId, runId, agentId: run.agentId, issueId: issue._id, runOrder: orderOf(run) });
 }
 
-/** Whether another run of this run's agent is on one of its issues: one going, or an older one waiting. The run waits
- *  for it, so an agent never works an issue in two runs at once, however the second came about (KOB-52). */
+/** Whether another run of this run's agent is on one of its issues: one going, or one before it waiting. The run
+ *  waits for it, so an agent never works an issue in two runs at once, however the second came about (KOB-52). Every
+ *  check orders runs the same way (comesBefore), so two never wait for each other. */
 export async function onIssueOfAnother(ctx: MutationCtx, run: Doc<'runs'>) {
   const mine = run.issueId ? [run.issueId] : [];
   for (const x of await ctx.db.query('runIssues').withIndex('by_runId', (q) => q.eq('runId', run._id)).take(BULK_MAX))
     mine.push(x.issueId);
   const ahead = (r: Doc<'runs'> | null) =>
-    !!r && r._id !== run._id && (r.status === 'running' || (r.status === 'queued' && r._creationTime < run._creationTime));
+    !!r && r._id !== run._id && (r.status === 'running' || (r.status === 'queued' && comesBefore(r, run)));
+  const order = orderOf(run);
   for (const issueId of mine) {
-    for (const status of ['queued', 'running'] as const) {
-      // The oldest: a waiting run is ahead only if older than this one, and any going run is.
-      const first = await ctx.db
-        .query('runs')
-        .withIndex('by_issueId_and_agentId_and_status', (q) => q.eq('issueId', issueId).eq('agentId', run.agentId).eq('status', status))
-        .first();
-      if (ahead(first)) return true;
-    }
-    // Only rows older than this run are read: a newer run on the issue waits for this one, not this for it, however
-    // many there are. Rows of ended runs are removed as they are passed, so a walk that runs out of budget waits, and
-    // the next check goes further.
+    const runs = (status: 'queued' | 'running') =>
+      ctx.db.query('runs').withIndex('by_issueId_and_agentId_and_status_and_order', (q) => q.eq('issueId', issueId).eq('agentId', run.agentId).eq('status', status));
+    if (await runs('running').first()) return true;
+    // Only runs and rows up to this run's order are read: a later one waits for this, however many there are. Nearly
+    // every one read is before it, and rows of ended runs are removed as they are passed, so a walk that runs out of
+    // budget waits, and the next check goes further.
     let read = 0;
-    for await (const x of ctx.db.query('runIssues').withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issueId).eq('agentId', run.agentId))) {
-      if (x._creationTime > run._creationTime) break;
+    for await (const r of ctx.db
+      .query('runs')
+      .withIndex('by_issueId_and_agentId_and_status_and_order', (q) => q.eq('issueId', issueId).eq('agentId', run.agentId).eq('status', 'queued').lte('order', order)))
+      if (ahead(r) || ++read >= 500) return true;
+    read = 0;
+    for await (const x of ctx.db
+      .query('runIssues')
+      .withIndex('by_issueId_and_agentId_and_runOrder', (q) => q.eq('issueId', issueId).eq('agentId', run.agentId).lte('runOrder', order)))
       if (ahead(await liveRunOf(ctx, x)) || ++read >= 500) return true;
-    }
   }
   return false;
 }
@@ -241,23 +245,49 @@ export async function batchLeft(ctx: MutationCtx, run: Doc<'runs'>, by: Doc<'mem
   return out;
 }
 
-/** Whether a run of this agent waits or goes on this issue, as its first or another of a batch. */
+/** Whether a run of this agent waits or goes on this issue, as its first or another of a batch. One past the read
+ *  budget counts as none: the issue is named as left, since a run given it again only waits behind one there, and
+ *  an issue left unsaid is lost. */
 async function onAnyRun(ctx: MutationCtx, agentId: Id<'members'>, issueId: Id<'issues'>) {
   for (const status of ['queued', 'running'] as const)
     if (
       await ctx.db
         .query('runs')
-        .withIndex('by_issueId_and_agentId_and_status', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
+        .withIndex('by_issueId_and_agentId_and_status_and_order', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
         .first()
     )
       return true;
-  const { rows, truncated } = await takeVisible(
-    ctx.db.query('runIssues').withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issueId).eq('agentId', agentId)),
+  const { rows } = await takeVisible(
+    ctx.db.query('runIssues').withIndex('by_issueId_and_agentId_and_runOrder', (q) => q.eq('issueId', issueId).eq('agentId', agentId)),
     1,
     async (x) => !!(await liveRunOf(ctx, x)),
     500,
   );
-  return rows.length > 0 || truncated;
+  return rows.length > 0;
+}
+
+/** Tells whoever gave a batch run that ended before it started which of its other issues are left with no run, apart
+ *  from the run, which follows its first issue and may be out of their sight. Starting runs here would start more
+ *  than they agreed to, as them. Nothing for a run about one issue. */
+export async function tellLeft(ctx: MutationCtx, run: Doc<'runs'>) {
+  const by = await ctx.db.get('members', run.requestedBy);
+  const agent = await ctx.db.get('members', run.agentId);
+  const left = by && !by.removed && agent ? await batchLeft(ctx, run, by) : [];
+  if (!left.length) return;
+  // The notice names five, and goes out of sight with any of them, as a notice about an issue does.
+  const named = left.slice(0, 5);
+  const keys = await Promise.all(named.map(async (i) => `${(await ctx.db.get('projects', i.projectId))!.key}-${i.number}`));
+  const one = left.length === 1;
+  await notify(ctx, run.requestedBy, {
+    workspaceId: run.workspaceId,
+    kind: 'run',
+    actorId: agent!._id,
+    title: `${agent!.name} has no run for ${one ? keys[0] : `${left.length} issues`}`,
+    // The way to start one first: a long list is what a preview cuts.
+    preview: `To start one, unassign ${one ? 'it' : 'them'} and assign ${one ? 'it' : 'them'} again: ${keys.join(', ')}${left.length > keys.length ? ` and ${left.length - keys.length} more` : ''}`,
+    // One opens its issue; several, their project's issues.
+    ...(one ? { issueId: named[0]._id } : { issueIds: named.map((i) => i._id) }),
+  });
 }
 
 /** An agent was given several issues at once (KOB-52). It gets one run for the issues in each project and folder,

@@ -378,7 +378,7 @@ export const cascade: Record<TableNames, Entry> = {
 
   runIssues: {
     export: leftOut('which issues a run was given at once; the run names them in its prompt'),
-    parents: [under('runs', 'by_runId', 'runId'), under('issues', 'by_issueId_and_agentId', 'issueId')],
+    parents: [under('runs', 'by_runId', 'runId'), under('issues', 'by_issueId_and_agentId_and_runOrder', 'issueId')],
   },
 
   // A person's own History: nothing in it belongs to a workspace.

@@ -774,26 +774,9 @@ async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
   await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: WITHHELD });
   await notify(ctx, run.requestedBy, { workspaceId: run.workspaceId, kind: 'run', actorId: agent._id, title: `${agent.name} did not start`, preview: WITHHELD, runId: run._id });
-  // A run given several issues is held to its first. The others still the agent's, with no other run on them, are
-  // left without one. Whoever gave them is told which, apart from the run, which they may no longer see. Starting runs
-  // here would start more than they agreed to, as them, in the middle of a device's poll.
-  const { batchLeft } = await import('./lib/agentHooks');
-  const by = await ctx.db.get('members', run.requestedBy);
-  const left = by && !by.removed ? await batchLeft(ctx, run, by) : [];
-  if (!left.length) return;
-  // The notice names five, and goes out of sight with any of them, as a notice about an issue does.
-  const named = left.slice(0, 5);
-  const keys = await Promise.all(named.map(async (i) => `${(await ctx.db.get('projects', i.projectId))!.key}-${i.number}`));
-  const one = left.length === 1;
-  await notify(ctx, run.requestedBy, {
-    workspaceId: run.workspaceId,
-    kind: 'run',
-    actorId: agent._id,
-    title: `${agent.name} has no run for ${one ? keys[0] : `${left.length} issues`}`,
-    // The way to start one first: a long list is what a preview cuts.
-    preview: `To start one, unassign ${one ? 'it' : 'them'} and assign ${one ? 'it' : 'them'} again: ${keys.join(', ')}${left.length > keys.length ? ` and ${left.length - keys.length} more` : ''}`,
-    issueIds: named.map((i) => i._id),
-  });
+  // A run given several issues is held to its first. The others are told of apart, in the middle of a device's poll.
+  const { tellLeft } = await import('./lib/agentHooks');
+  await tellLeft(ctx, run);
 }
 
 /** A repeated claim with the nonce that won the run: the same win, with new secrets. The old token and release

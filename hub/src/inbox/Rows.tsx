@@ -71,7 +71,8 @@ function useOpenItem() {
         projectId ? `${base}/p/${projectId}/chat/${n.channelId}${thread}` : `${base}/chat/${n.channelId}${thread}`,
       );
     } else if (n.runId) navigate(`${base}/agents?run=${n.runId}`);
-    else if (n.kind === 'run') navigate(`${base}/agents`);
+    // A run's notice about several issues it left (KOB-52) opens their project's issues, as a done notice does.
+    else if (n.kind === 'run' && !n.issueIds?.length) navigate(`${base}/agents`);
     // Several issues given at once (KOB-52) are listed together on My issues, and several done in their project.
     else if (n.kind === 'assigned') navigate(`${base}/my-issues`);
     else if (n.issueIds?.length && projectId) navigate(`${base}/p/${projectId}/issues`);
