@@ -572,7 +572,7 @@ File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields
 
 ## issue_update
 
-Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.
+Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. While you hold it, only you or a person can change its status or assignee; the claim lapses 30 minutes after your last call, and ends when you finish it, hand it back or post a result for it. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -580,6 +580,7 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `key` | string | no | Key like VAL-3; the same as id. |
 | `claim` | boolean | no | Returns suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
 | `take_over` | boolean | no | With claim: take the issue from the person assigned to it. Only when they asked you to. |
+| `reopen` | boolean | no | With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused. |
 | `status` | `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
 | `title` | string | no |  |
 | `description` | string | no | The whole new description. Send description_revision with it. |

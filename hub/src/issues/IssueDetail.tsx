@@ -36,6 +36,24 @@ import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 
+/** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
+function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt: number } }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(tick);
+  }, []);
+  // The holder is the assignee, shown just above, so the session is what this adds.
+  const who = claim.session ? `Session ${claim.session}` : claim.by;
+  if (now >= claim.lapsesAt) return <span className="text-muted-foreground" title={`Was held by ${claim.by}`}>Claim lapsed</span>;
+  return (
+    <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+      <span className="truncate">{who}</span>
+      <span className="text-sm text-muted-foreground">lapses in {formatDistanceToNowStrict(claim.lapsesAt)}</span>
+    </span>
+  );
+}
+
 /** Keyed by issue, so one issue's drafts and editor state never carry over to another. */
 export function IssueDetail() {
   const { issueId } = useParams();
@@ -125,6 +143,12 @@ function IssueDetailView() {
             <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
             <dt className="text-muted-foreground">Assignee</dt>
             <dd><AssigneePicker projectId={issue.projectId} folderId={issue.folderId} value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
+            {data.claim && (
+              <>
+                <dt className="text-muted-foreground">Claim</dt>
+                <dd className="min-w-0"><ClaimState claim={data.claim} /></dd>
+              </>
+            )}
             {(folders.folders.length > 0 || issue.folderId) && (
               <>
                 <dt className="text-muted-foreground">Folder</dt>

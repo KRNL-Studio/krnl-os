@@ -69,14 +69,14 @@ export async function sessionSeen(ctx: MutationCtx, me: Doc<'members'>, key: Doc
   });
 }
 
-/** Called by the agent API before the action itself, so reads (which cannot write) note the session too. */
+/** Called by the agent API before the action itself, so reads (which cannot write) note the session too. Returns the
+ *  session, for the action to act as (a claim belongs to a session, KOB-14). */
 export const seen = internalMutation({
   args: { tokenHash: v.string(), agent: v.string(), session: SESSION },
-  returns: v.null(),
+  returns: v.union(v.id('liveSessions'), v.null()),
   handler: async (ctx, { tokenHash, agent, session }) => {
     const { caller, me } = await agentFor(ctx, tokenHash, agent);
-    if (!caller.run) await sessionSeen(ctx, me, caller.key, session);
-    return null;
+    return caller.run ? null : await sessionSeen(ctx, me, caller.key, session);
   },
 });
 

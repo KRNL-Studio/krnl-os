@@ -84,6 +84,13 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
   `lau-1-write-launch-checklist`, and toasts "Branch name copied". Grant the page
   `clipboard-read` and `clipboard-write` to read it back. An agent's `issue_update {claim: true}`
   returns the same string as `suggested_branch`.
+- **Claims (KOB-14).** After an agent's `issue_update {claim: true}`, the properties show a `Claim`
+  row under Assignee: `Session <handle>` (or the agent's name when it sent no session) and
+  "lapses in 30 minutes". Another agent's status or assignee change is refused with a message
+  naming the holder and the lapse time. To see "Claim lapsed" without waiting, move the session's
+  `lastSeenAt`, the agent's `agentStatus.lastSeen` and the issue's `claim.at` back 31 minutes in
+  this checkout's verify schema. An agent's change does not reach an open issue page live here:
+  reload it.
 
 ## Gotchas
 

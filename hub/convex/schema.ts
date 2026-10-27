@@ -534,6 +534,9 @@ export default defineSchema({
         reviewNote: v.optional(v.string()),
       }),
     ),
+    // The agent working on it, and from which session (KOB-14, convex/lib/claims.ts). Kept after it lapses, so the
+    // issue can say so.
+    claim: v.optional(v.object({ memberId: v.id('members'), sessionId: v.optional(v.id('liveSessions')), at: v.number() })),
     dueDate: v.optional(v.string()), // YYYY-MM-DD
     labels: v.array(v.string()),
     rank: v.number(), // order within a status column

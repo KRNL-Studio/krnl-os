@@ -59,7 +59,7 @@ export const dispatch = internalAction({
       const tool = TOOL_OF.get(action);
       const unknown = tool && args && typeof args === 'object' && !Array.isArray(args) ? unknownApiArguments(tool, args) : [];
       if (tool && unknown.length) return { error: { code: 'bad_request', message: unknownArgumentsError(tool, unknown) }, status: 400 };
-      if (session) await ctx.runMutation(internal.liveSessions.seen, { tokenHash, agent, session });
+      const sessionId = session ? ((await ctx.runMutation(internal.liveSessions.seen, { tokenHash, agent, session })) ?? undefined) : undefined;
       if (action === 'db_import_sheet') {
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);
@@ -78,7 +78,7 @@ export const dispatch = internalAction({
         const r = await ctx.runQuery(internal.agentApi.read, call);
         if (!r.needsMember) return { result: r.result };
       }
-      const result = await ctx.runMutation(internal.agentApi.call, call);
+      const result = await ctx.runMutation(internal.agentApi.call, { ...call, ...(sessionId ? { sessionId } : {}) });
       if (action === 'summon' && result && typeof result === 'object' && 'error' in result) {
         const refusal = result as { error: { code: string; message: string } };
         return { error: refusal.error, status: AGENT_STATUS[refusal.error.code] ?? 400 };

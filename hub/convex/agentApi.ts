@@ -35,6 +35,8 @@ import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
+import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
+import { CLAIM_LAPSE_MS } from '../shared/claims';
 import { linksOf } from './github';
 import { closestProject, insertProject, KEY_MAX, projectNamed, workspaceProjects } from './lib/projectKeys';
 import { claimsOf } from './lib/media';
@@ -211,6 +213,8 @@ export async function readAgentMember(ctx: QueryCtx, tokenHash: string, name: st
 
 /** Where handleCall passes the run whose token made the call, under a key no client argument can set. */
 const VERIFIED_RUN = '__verifiedRun';
+// The interactive session calling (liveSessions.ts), from the session the dispatcher noted, never from the arguments.
+const VERIFIED_SESSION = '__verifiedSession';
 
 const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
 
@@ -485,7 +489,14 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
     ...(i.folderId ? { folder: folderPath(await ac.folders(), i.folderId) } : {}),
     description: i.description,
     description_revision: i.descriptionRevision ?? 0,
+    ...(i.claim ? { claim: await claimOut(ctx, i.claim) } : {}),
   };
+}
+
+/** Who holds an issue's claim and when it lapses (KOB-14). */
+async function claimOut(ctx: QueryCtx, claim: NonNullable<Doc<'issues'>['claim']>) {
+  const lapsesAt = await claimLapsesAt(ctx, claim);
+  return { ...(await claimHolder(ctx, claim)), lapses_at: new Date(lapsesAt).toISOString(), lapsed: Date.now() >= lapsesAt };
 }
 
 /** A project's connected GitHub repositories (docs/github.md), so an agent knows where the code is. */
@@ -1128,6 +1139,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
     const { id, reach } = await postMessage(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
+    // A result is the end of the work, so its claim goes (KOB-14).
+    if (kind === 'result' && issue?.claim?.memberId === me._id) await ctx.db.patch('issues', issue._id, { claim: undefined });
     // Say who it missed, so the agent can ask someone who can see the channel instead.
     return {
       id,
@@ -1347,18 +1360,27 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const after = afterRef ? await issueFor(ctx, me, afterRef) : undefined;
     const before = beforeRef ? await issueFor(ctx, me, beforeRef) : undefined;
     if (after && before) fail('bad_request', 'Give after or before, not both');
+    const sessionId = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
     if (claim) {
       if (openQueueJob(i)) await claimWork(ctx, me, i._id);
       else {
+        // Finished work is not picked up again by accident.
+        if ((i.status === 'done' || i.status === 'canceled') && !flag(a, 'reopen'))
+          fail('conflict', `This issue is ${i.status === 'done' ? 'done' : 'canceled'}. Pass reopen: true to claim it and move it back to In progress.`);
         const holder = i.assigneeId ? await ctx.db.get('members', i.assigneeId) : null;
-        if (holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
-          fail('conflict', `${holder.name} already holds this issue`);
+        // An agent that claimed before claims were recorded holds it while it is still heard from.
+        if (!i.claim && holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
+          const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', holder._id)).unique();
+          if (status && Date.now() - status.lastSeen < CLAIM_LAPSE_MS) fail('conflict', `${holder.name} already holds this issue`);
         }
         // A person's issue is theirs until they hand it over, or the agent says plainly that it takes it.
         if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && !takeOver) {
           fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
         }
-        await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress' });
+        // Checked here as well as in updateIssue, which sees no change when another session of this agent holds it.
+        if (i.claim) await assertMayMoveClaimed(ctx, me, i.claim, sessionId);
+        await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress', sessionId });
+        await ctx.db.patch('issues', i._id, { claim: { memberId: me._id, ...(sessionId ? { sessionId } : {}), at: Date.now() } });
       }
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
     }
@@ -1372,6 +1394,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
       dueDate: a.due === null ? null : str(a, 'due', 10),
       labels,
+      sessionId,
     });
     const beside = after ?? before;
     if (beside) {
@@ -2110,10 +2133,10 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
   return legacyMatch ?? missing();
 }
 
-type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown };
+type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown; sessionId?: Id<'liveSessions'> };
 
 /** The body of `call`, exported so tests can measure what one call reads and writes. */
-export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: CallArgs) {
+export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, sessionId }: CallArgs) {
   const fn = ACTIONS[action];
   if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
@@ -2123,7 +2146,7 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: C
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
   // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
   // posts is recorded against that run.
-  return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id });
+  return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id, [VERIFIED_SESSION]: caller.run ? undefined : sessionId });
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing
@@ -2195,7 +2218,7 @@ export const read = internalQuery({
 
 /** Everything except doc writes, which need the Node converter (see http.ts). */
 export const call = internalMutation({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), sessionId: v.optional(v.id('liveSessions')) },
   returns: v.any(),
   handler: (ctx, a) => handleCall(ctx, a),
 });
