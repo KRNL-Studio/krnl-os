@@ -114,9 +114,13 @@ export function IssueBulkBar({
       const title = `Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}`;
       toast.success(title, skipped.length ? { description: skippedText(skipped, keys) } : undefined);
     } catch (e) {
-      // Those moved before a call failed stay moved, and the person is told so.
-      if (moved.length) onClear();
-      toast.error(moved.length ? `Moved ${issues(moved.length)} to ${name}, then stopped` : errorText(e), moved.length ? { description: errorText(e) } : undefined);
+      // Those moved before a call failed stay moved, and the person is told so, with what was skipped. The rest stay
+      // selected (moved ones leave this list), to try again.
+      if (!moved.length && !skipped.length) toast.error(errorText(e));
+      else
+        toast.error(`Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}, then stopped`, {
+          description: [errorText(e), skipped.length ? skippedText(skipped, keys) : ''].filter(Boolean).join(' '),
+        });
     } finally {
       setWorking(false);
     }

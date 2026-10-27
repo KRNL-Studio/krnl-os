@@ -359,13 +359,14 @@ test('a run for many issues names every one, by key alone, and one too long to a
   expect(runs.find((r) => r._id === run._id)!.prompt).toBe(full);
   const second = runs.find((r) => r._id !== run._id)!;
   expect(second.prompt).toContain('Rohit assigned you 3 issues in Vale: VAL-1, VAL-2, VAL-3.');
-  // It waits for the full one, so the agent never works VAL-1 in two runs at once, and the next to come joins it.
+  // It waits for the full one, so the agent never works VAL-1 in two runs at once. A batch never joins a run, so the
+  // next one waits behind this one in turn.
   expect(second.afterRunId).toBe(run._id);
   await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: issueIds.slice(0, 3), assigneeId: w.ids.priya });
   await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: issueIds.slice(0, 3), assigneeId: w.ids.lead });
   const after = await w.runsOf(w.ids.lead);
-  expect(after).toHaveLength(2);
-  expect(after.find((r) => r._id === second._id)!.prompt).toContain('Rohit added:');
+  expect(after).toHaveLength(3);
+  expect(after.find((r) => r._id !== run._id && r._id !== second._id)!.afterRunId).toBe(second._id);
 });
 
 test('who may see a moved issue is decided by lasting access, not by a run that narrows an agent for now', async () => {
@@ -496,6 +497,13 @@ test('a pull request keeps its links up to date after the issue moves, and its o
   await w.t.mutation(internal.github.ingest, { delivery: 'rest-open', event: rest });
   await w.t.mutation(internal.github.ingest, { delivery: 'rest-merge', event: { ...rest, ...merged } });
   expect((await w.issue(renamed)).issue.status).not.toBe('done');
+  // Once another project takes that key, it names that project's issues, as everywhere else, and holds this one back no more.
+  const valley = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Valley' });
+  await w.owner.mutation(api.projects.update, { projectId: valley, key: 'VAL' });
+  const all = { ...pull(501, 'acme/app', 14, 'All of it'), body: `Refs ${was}`, branch: `${there.toLowerCase()}-done` };
+  await w.t.mutation(internal.github.ingest, { delivery: 'all-open', event: all });
+  await w.t.mutation(internal.github.ingest, { delivery: 'all-merge', event: { ...all, ...merged } });
+  expect((await w.issue(renamed)).issue.status).toBe('done');
 
   // A move takes at most 1000 links with its issues, counted before anything moves.
   const busy = (await w.file('Linked a lot')).id;
@@ -550,32 +558,71 @@ test('Undo gives an agent its issues back without starting a run', async () => {
   expect(await w.runsOf(w.ids.lead)).toHaveLength(0);
 });
 
-test('words about any issue of a batch reach the run that has it, however the batches overlap', async () => {
+test('words about one issue of a batch get a run of their own, which waits for the batch', async () => {
   const w = await world();
   const [a, b, c] = [(await w.file('A')).id, (await w.file('B')).id, (await w.file('C')).id];
   await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
-  const [run] = await w.runsOf(w.ids.lead);
-  expect(run.issueId).toBe(a);
-  // A comment on B while the batch waits joins it.
-  await w.owner.mutation(api.issues.comment, { issueId: b, body: `<@${w.ids.lead}> B first, please` });
-  expect(await w.runsOf(w.ids.lead)).toHaveLength(1);
-  expect((await w.runsOf(w.ids.lead))[0].prompt).toContain('B first, please');
-  // B again, with C: the run that has B takes C too, and words about C then reach it.
+  const [batch] = await w.runsOf(w.ids.lead);
+  expect(batch.issueId).toBe(a);
+  // Words about A, its first issue, join it. Words about B do not: who sees the batch follows A, and B may move.
+  await w.owner.mutation(api.issues.comment, { issueId: a, body: `<@${w.ids.lead}> A first, please` });
+  await w.owner.mutation(api.issues.comment, { issueId: b, body: `<@${w.ids.lead}> B is urgent` });
+  const runs = await w.runsOf(w.ids.lead);
+  expect(runs).toHaveLength(2);
+  const joined = runs.find((r) => r._id === batch._id)!;
+  expect(joined.prompt).toContain('A first, please');
+  expect(joined.prompt).not.toContain('B is urgent');
+  const forB = runs.find((r) => r._id !== batch._id)!;
+  expect(forB).toMatchObject({ issueId: b, afterRunId: batch._id });
+  // An overlapping batch waits too, behind the newest run on its issues.
   await w.owner.mutation(api.issues.update, { issueId: b, assigneeId: w.ids.priya });
   await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [b, c], assigneeId: w.ids.lead });
-  await w.owner.mutation(api.issues.comment, { issueId: c, body: `<@${w.ids.lead}> and C` });
-  const runs = await w.runsOf(w.ids.lead);
-  expect(runs).toHaveLength(1);
-  expect(runs[0].prompt).toContain('VAL-3');
-  expect(runs[0].prompt).toContain('and C');
-  // Once it is running, a comment on B waits for it rather than working B alongside.
-  expect(await w.agent('lead@mac', 'run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true })).toMatchObject({ won: true });
-  await w.owner.mutation(api.issues.comment, { issueId: b, body: `<@${w.ids.lead}> one more thing` });
-  const [next] = await w.runsOf(w.ids.lead);
-  expect(next.afterRunId).toBe(run._id);
+  const third = (await w.runsOf(w.ids.lead)).find((r) => r._id !== batch._id && r._id !== forB._id)!;
+  expect(third.afterRunId).toBe(forB._id);
 });
 
-test('a batch run that cannot start for its first issue gives the others to the agent again', async () => {
+test('a run never starts while another run of its agent is on one of its issues, however it came to be made', async () => {
+  const w = await world();
+  const [a, b] = [(await w.file('A')).id, (await w.file('B')).id];
+  const claim = (id: Id<'runs'>) => w.agent('lead@mac', 'run_claim', { id, device: 'mac', runner: 'r1', hold: true });
+  const runOf = (id: Id<'runs'>) => w.t.run((ctx) => ctx.db.get('runs', id));
+  // A run for A is going and one for B waits. Then both are given again, together.
+  await w.owner.mutation(api.issues.update, { issueId: a, assigneeId: w.ids.lead });
+  const [forA] = await w.runsOf(w.ids.lead);
+  expect(await claim(forA._id)).toMatchObject({ won: true });
+  await w.owner.mutation(api.issues.update, { issueId: b, assigneeId: w.ids.lead });
+  const [forB] = await w.runsOf(w.ids.lead);
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.priya });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
+  const both = (await w.runsOf(w.ids.lead)).find((r) => r._id !== forB._id)!;
+  expect(both.afterRunId).toBe(forB._id);
+  // The run for B ends. The batch still waits, for the one going on A.
+  await w.t.run((ctx) => ctx.db.patch('runs', forB._id, { status: 'cancelled', endedAt: Date.now() }));
+  expect(await claim(both._id)).toMatchObject({ won: false, status: 'queued' });
+  expect((await runOf(both._id))!.waiting).toBe('Waiting for another run of this agent on the same issue to end.');
+
+  // A run on B waits for an older one waiting on B, found past any number of rows of runs that have ended.
+  const ended = await w.t.run(async (ctx) => {
+    const { _id: _, _creationTime: __, ...rest } = forB;
+    return ctx.db.insert('runs', { ...rest, status: 'cancelled', endedAt: Date.now() });
+  });
+  await w.t.run(async (ctx) => {
+    for (let n = 0; n < 501; n++) await ctx.db.insert('runIssues', { workspaceId: w.ws, runId: ended, agentId: w.ids.lead, issueId: b });
+  });
+  await w.t.run((ctx) => ctx.db.patch('runs', forA._id, { status: 'done', endedAt: Date.now() }));
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [b], assigneeId: w.ids.priya });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [b], assigneeId: w.ids.lead });
+  const later = (await w.runsOf(w.ids.lead)).find((r) => r._id !== both._id)!;
+  await w.t.run((ctx) => ctx.db.patch('runs', later._id, { afterRunId: undefined }));
+  // The rows read before the budget runs out are cleared, so the next check gets to the batch.
+  for (let n = 0; n < 2; n++) expect(await claim(later._id)).toMatchObject({ won: false, status: 'queued' });
+  expect(await w.t.run((ctx) => ctx.db.query('runIssues').withIndex('by_runId', (q) => q.eq('runId', ended)).take(10))).toEqual([]);
+  // Once the batch has ended, it starts.
+  await w.t.run((ctx) => ctx.db.patch('runs', both._id, { status: 'cancelled', endedAt: Date.now() }));
+  expect(await claim(later._id)).toMatchObject({ won: true });
+});
+
+test('a batch run that cannot start for its first issue tells whoever gave it which others are left', async () => {
   const w = await world();
   const shut = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Private' });
   await w.owner.mutation(api.folders.setAccess, { folderId: shut, members: [w.ids.rohit] });
@@ -585,9 +632,31 @@ test('a batch run that cannot start for its first issue gives the others to the 
   await w.owner.mutation(api.folders.file, { kind: 'issue', id: a, folderId: shut });
   await w.agent('lead@mac', 'runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true });
   expect((await w.t.run((ctx) => ctx.db.get('runs', batch._id)))!.status).toBe('failed');
-  const runs = await w.runsOf(w.ids.lead);
-  expect(runs.map((r) => r.issueId)).toEqual([b]);
-  expect(runs[0].prompt).not.toContain('VAL-1');
+  // No run starts that nobody confirmed: Rohit is told, and gives B again if he wants.
+  expect(await w.runsOf(w.ids.lead)).toEqual([]);
+  const told = (await w.inbox(w.owner)).map((i) => i.n).find((n) => n.title === 'lead@mac did not start')!;
+  expect(told.preview).toContain('VAL-2 is still assigned to it with no run: assign it again to start one.');
+});
+
+test('a batch withheld when its giver can no longer see its issues names none of them, and the poll goes on', async () => {
+  const w = await world();
+  await w.owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { allowed: [w.ids.priya], dailyLimit: 20, overrides: [] } });
+  const team = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Team' });
+  await w.owner.mutation(api.folders.setAccess, { folderId: team, members: [w.ids.rohit, w.ids.lead] });
+  const [a, b] = [(await w.file('A')).id, (await w.file('B')).id];
+  await w.priya.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
+  const [batch] = await w.runsOf(w.ids.lead);
+  for (const id of [a, b]) await w.owner.mutation(api.folders.file, { kind: 'issue', id, folderId: team });
+  await w.agent('lead@mac', 'runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true });
+  expect((await w.t.run((ctx) => ctx.db.get('runs', batch._id)))!.status).toBe('failed');
+  // The notice is hers alone, and names nothing she cannot see.
+  const told = await w.t.run((ctx) =>
+    ctx.db
+      .query('notifications')
+      .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', w.ids.priya))
+      .take(10),
+  );
+  expect(told.find((n) => n.title === 'lead@mac did not start')!.preview).not.toContain('VAL-');
 });
 
 test('a run waiting behind a full one is found however many other runs its agent has waiting', async () => {

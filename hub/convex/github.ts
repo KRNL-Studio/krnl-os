@@ -539,14 +539,20 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
   const workspaces = [...new Set(places.map((p) => p.project.workspaceId))];
   const everywhere = await Promise.all(workspaces.map((w) => workspaceProjects(ctx, w)));
   // The connected projects too: a workspace's list stops at 500 projects.
-  const only = await issuesOf(partOf, [...new Map([...everywhere.flat(), ...places.map((p) => p.project)].map((p) => [p._id, p])).values()]);
+  const known = [...new Map([...everywhere.flat(), ...places.map((p) => p.project)].map((p) => [p._id, p])).values()];
+  const only = await issuesOf(partOf, known);
+  // A key a project has now names its issue there, as it does everywhere else. Only one no project has now is read as
+  // an old key. Past the 500-project list, an old key may hold back an issue too, which can only keep it open.
+  const current = new Set(known.map((p) => p.key.toUpperCase()));
   for (const workspaceId of workspaces)
-    for (const key of partOf)
+    for (const key of partOf) {
+      if (current.has(/^(.+)-\d+$/.exec(key)?.[1] ?? '')) continue;
       for (const moved of await ctx.db
         .query('issueMoves')
         .withIndex('by_workspaceId_and_key', (q) => q.eq('workspaceId', workspaceId).eq('key', key))
         .take(10))
         only.add(moved.issueId);
+    }
   const finishing = new Set([...(await issuesOf(finishes, places.map((p) => p.project)))].filter((id) => !only.has(id)));
   const linked = new Set<Id<'issues'>>();
   const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean; closes: boolean }[] = [];
