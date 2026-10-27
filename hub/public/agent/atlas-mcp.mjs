@@ -69,6 +69,45 @@ async function call(name, args) {
   return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
 }
 
+const realOr = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+
+/** A local file to upload, read only once its size is known. A link, a folder or a device is refused, and so is
+ *  anything in the kit's own folder, which holds its key: what is uploaded is shared with the workspace. */
+function readLocal(file, max, tooBig) {
+  let real;
+  try {
+    if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`${file} is a link. Name the file itself.`);
+    real = fs.realpathSync(file);
+  } catch (error) {
+    throw error.code ? new Error(`Cannot read ${file} (${error.code})`) : error;
+  }
+  if (real === realOr(CONFIG_PATH) || real.startsWith(realOr(path.join(os.homedir(), '.atlas')) + path.sep))
+    throw new Error(`${file} is the kit's own config or in its folder, which hold its key. Nothing was uploaded.`);
+  let fd;
+  try {
+    // Not blocking, so a named pipe is refused rather than waited on.
+    fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    throw new Error(error.code === 'ELOOP' ? `${file} is a link. Name the file itself.` : `Cannot read ${file} (${error.code})`);
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${file} is not a file`);
+    if (st.size > max) throw new Error(tooBig);
+    const bytes = fs.readFileSync(fd);
+    if (bytes.length > max) throw new Error(tooBig);
+    return bytes;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 
 /** Upload a local image to a signed link for the board, then place it as a card. */
@@ -76,8 +115,7 @@ async function boardImage({ path: file, ...rest }, agent) {
   if (typeof file !== 'string' || !file) throw new Error('path is required');
   const type = IMAGE_TYPES[path.extname(file).toLowerCase()];
   if (!type) throw new Error('Use a .png, .jpg, .gif or .webp file');
-  const bytes = fs.readFileSync(file);
-  if (bytes.length > 4 * 1024 * 1024) throw new Error('Images are limited to 4 MB; resize or crop it first');
+  const bytes = readLocal(file, 4 * 1024 * 1024, 'Images are limited to 4 MB; resize or crop it first');
   const { url } = await api('board_upload_url', { id: rest.id, project: rest.project }, agent);
   const res = await fetch(url, { method: 'POST', headers: { 'content-type': type }, body: bytes, signal: AbortSignal.timeout(60_000) });
   const up = await res.json().catch(() => ({}));
@@ -90,9 +128,8 @@ const FILE_TYPES = { ...IMAGE_TYPES, '.pdf': 'application/pdf', '.txt': 'text/pl
 /** Upload a local file to a row's page, the one place a row's files live, then add it to the row's files property. */
 async function rowFile({ path: file, ...rest }, agent) {
   if (typeof file !== 'string' || !file) throw new Error('path is required');
-  const bytes = fs.readFileSync(file);
+  const bytes = readLocal(file, 100 * 1024 * 1024, 'Files are limited to 100 MB');
   if (!bytes.length) throw new Error('Choose a file with content');
-  if (bytes.length > 100 * 1024 * 1024) throw new Error('Files are limited to 100 MB');
   const { pageId } = await api('db_row_files', { database: rest.database, row: rest.row }, agent);
   const { uploadAttachment } = await import('./atlas-knowledge.mjs');
   const contentType = FILE_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';

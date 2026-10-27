@@ -176,6 +176,8 @@ const TO_BUILD: Record<string, string> = {
   'members.setAccess': 'Roles: set what someone can reach in a project',
   'members.setRole': "Roles: change someone's role",
   'messages.shareMention': 'let someone a message mentioned into its channel',
+  'releaseFeeds.retry': 'Releases: send again the changes a repository stopped sending (owners and admins)',
+  'releaseFeeds.set': 'Releases: choose what a repository sends to a linked product (owners and admins)',
   'rooms.createCode': 'Invites: make a room code',
   'rooms.revokeCode': 'Invites: revoke a room code',
   'whatChanged.captureIssue': 'Releases: capture a finished issue for the changelog',
