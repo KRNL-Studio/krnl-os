@@ -8,11 +8,12 @@ the agent API: `POST /api/agent` with the device key as a Bearer token and `{"ag
 body. An agent can do what its rights in the workspace allow, and nothing more. What is kept to people on
 purpose, and why, is listed in hub/tests/agent-parity.test.ts.
 
-The remote MCP server (for ChatGPT and other clients that connect with OAuth, docs/remote-mcp.md) offers the
-tools marked below, plus `search` and `fetch`. A run gets every tool except those that read the device
-owner's history.
+The remote MCP server (for ChatGPT and other clients that connect with OAuth, docs/remote-mcp.md) offers a
+person who connects as themselves the tools marked below, plus `search` and `fetch`. An assistant connected
+as an agent, or with an agent key, is an agent there too: it gets every tool except those that read local
+files or the owner's history. A run gets every tool except those that read the device owner's history.
 
-| Tool | Reads or writes | Remote MCP | In a run |
+| Tool | Reads or writes | Remote MCP, as a person | In a run |
 | --- | --- | --- | --- |
 | [`db_list`](#db_list) | reads | read | yes |
 | [`db_templates`](#db_templates) | reads | read | yes |
@@ -250,7 +251,7 @@ Make a database template, or change one (template). name and values are its pres
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
 | `template` | string | no | Template name or ID from db_templates. |
-| `name` | string | no |  |
+| `name` | string | no | At most 100 characters, once trimmed. |
 | `values` | object | no |  |
 
 ## db_template_duplicate
@@ -677,7 +678,7 @@ Rename a folder, or move it: into another folder (parent), to the top of its pro
 | --- | --- | --- | --- |
 | `project` | string | yes |  |
 | `folder` | string | yes | Folder path, like "Marketing / Campaigns", or id. |
-| `name` | string | no | The new name. |
+| `name` | string | no | The new name: at most 60 characters, once runs of spaces are made one. |
 | `parent` | string or null | no | Path of the folder to move it into; "" or null for the top of the project. |
 | `before` | string | no | Path of the sibling to place it before. |
 
@@ -692,7 +693,7 @@ Delete a folder. Nothing in it is lost: its folders and everything filed in it m
 
 ## file
 
-Put one issue, doc, board or channel in a folder of its project. folder "" takes it out.
+Put one issue, doc, board, channel or database in a folder of its project. folder "" takes it out.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -700,6 +701,7 @@ Put one issue, doc, board or channel in a folder of its project. folder "" takes
 | `doc` | string | no | Doc id or title. |
 | `board` | string | no | Board id or name. |
 | `channel` | string | no | Channel name; give project too. |
+| `database` | string | no | Database ID from db_list. |
 | `project` | string | no |  |
 | `folder` | string | yes |  |
 
@@ -841,7 +843,7 @@ Rename a board, archive it (it leaves the boards list), or restore an archived o
 | --- | --- | --- | --- |
 | `id` | string | yes | Board id or name; an archived board only by id. |
 | `project` | string | no |  |
-| `name` | string | no | The new name. |
+| `name` | string | no | The new name: at most 120 characters, once trimmed. |
 | `archived` | boolean | no |  |
 
 ## search_history
@@ -956,7 +958,7 @@ Rename a page, set its icon or font, or archive or restore it. Archiving takes i
 | --- | --- | --- | --- |
 | `id` | string | yes | Document id, or title for a page that is not archived. |
 | `project` | string | no |  |
-| `title` | string | no | At most 200 characters, or 2000 for a database row's page. |
+| `title` | string | no | At most 200 characters once trimmed, or 2000 for a database row's page. |
 | `icon` | string or null | no | An emoji; null removes it. |
 | `font` | `default` or `sans` or `serif` | no |  |
 | `archived` | boolean | no |  |

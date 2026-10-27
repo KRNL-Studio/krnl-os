@@ -312,6 +312,13 @@ export function validateConfig(properties: Property[], config: ViewConfig & { to
     fail('bad_request', 'Invalid timeline zoom');
   if (config.settings?.timelineTable !== undefined && typeof config.settings.timelineTable !== 'boolean')
     fail('bad_request', 'Invalid timeline table');
+  // A gallery with another card size worked out its columns as NaN.
+  if (config.settings?.cardSize !== undefined && !['small', 'medium', 'large'].includes(config.settings.cardSize))
+    fail('bad_request', 'Invalid card size');
+  if (config.settings?.calendarMode !== undefined && !['month', 'week'].includes(config.settings.calendarMode))
+    fail('bad_request', 'Invalid calendar mode');
+  const showEmpty = (config.settings as { showEmptyGroups?: unknown } | undefined)?.showEmptyGroups;
+  if (showEmpty !== undefined && typeof showEmpty !== 'boolean') fail('bad_request', 'Invalid empty group setting');
 }
 
 export function cleanConfig(properties: Property[], config: ViewConfig): ViewConfig {

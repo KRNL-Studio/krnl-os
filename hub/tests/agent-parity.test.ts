@@ -36,7 +36,6 @@ const AGENT: Record<string, string> = {
   'channels.create': 'channel_add',
   'databases.create': 'db_create',
   'databases.ensurePage': 'db_row_files',
-  'databases.properties': 'db_property_update',
   'databases.saveView': 'db_view_save',
   'databases.prepareView': 'db_query',
   'databases.deleteView': 'db_view_delete',
@@ -167,6 +166,8 @@ const PEOPLE: Record<string, string> = {
 const TO_BUILD: Record<string, string> = {
   'channels.setArchived': 'Chat: archive or restore a channel (owners and admins)',
   'channels.update': 'Chat: rename a channel or set its topic',
+  'databases.properties':
+    'Databases: change several properties in one step, such as swapping two names (db_property_update changes one at a time)',
   'deleteForever.remove':
     'Delete forever: issues, channels and archived projects too (delete_forever takes docs, databases and boards)',
   'devmode.archiveSite': 'Dev mode sites: remove one',

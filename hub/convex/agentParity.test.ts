@@ -15,7 +15,7 @@ async function workspace(t: ReturnType<typeof setup>, person: string, name: stri
     t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
   const memberId = async (who: string) =>
     (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === who)!.member._id;
-  return { owner, workspaceId, call, memberId };
+  return { owner, workspaceId, call, memberId, tokenHash };
 }
 
 test('an agent edits its own message, tells who it newly mentions, and edits nobody else’s', async () => {
@@ -1295,6 +1295,13 @@ test('db_list finds every database it may show, however many archived ones come 
   });
   const last = await owner.mutation(api.databases.create, { workspaceId, name: 'Last' });
   expect((await call('codex@test', 'db_list')).map((d: any) => d.id)).toEqual([first, last]);
+
+  // It reads at most 5000, and says so rather than leave one out.
+  await t.run(async (ctx: any) => {
+    const { _id: _, _creationTime: __, ...copy } = await ctx.db.get('databases', first);
+    for (let i = 0; i < 4000; i++) await ctx.db.insert('databases', { ...copy, name: `Older ${i}`, archived: true });
+  });
+  await expect(call('codex@test', 'db_list')).rejects.toThrow(/too many databases here to list them all at once/);
 });
 
 test('a run from a channel in a project being deleted for good cannot be cancelled by its id', async () => {
@@ -1325,4 +1332,118 @@ test('runs an agent cannot see never push one it can out of its list', async () 
     await owner.action(api.runs.start, { agentId: runner, prompt: `Private ${i}`, projectId, issueId: hidden.id });
   const listed = (await call('codex@test', 'runs')).map((r: any) => r.id);
   expect(listed).toEqual([seen]);
+});
+
+test('a field a tool does not take is refused over HTTP as over MCP, before anything changes', async () => {
+  const t = setup();
+  const { owner, workspaceId, tokenHash } = await workspace(t, 'Rohit', 'KRNL');
+  const send = (action: string, args: object) =>
+    t.action(internal.agentDispatch.dispatch, { tokenHash, agent: 'codex@test', action, args }) as Promise<any>;
+  const id = await owner.mutation(api.boards.create, { workspaceId, name: 'Before' });
+
+  expect(await send('board_update', { id, name: 'After', archive: true })).toEqual({
+    error: { code: 'bad_request', message: expect.stringMatching(/^board_update does not take "archive"\. It takes: id, project, name, archived\.$/) },
+    status: 400,
+  });
+  expect(await t.run(async (ctx: any) => ctx.db.get('boards', id))).toMatchObject({ name: 'Before' });
+  expect(await send('board_update', { id, name: 'After', archived: true })).toMatchObject({ result: { name: 'After', archived: true } });
+  // What kits already installed send by themselves still goes through, and so do the runner's own actions.
+  expect(await send('messages', { limit: 5, max_text: 2000 })).toHaveProperty('result');
+  expect(await send('checkin', { doing: 'runner check' })).toHaveProperty('result');
+});
+
+test('a template name, a conversion and an icon take what the app takes, and refuse what it refuses', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+
+  // A name is trimmed before its 100 characters are counted, as databaseTemplates.save counts them.
+  const pad = ' '.repeat(110);
+  const { id: template } = await call('codex@test', 'db_template_save', { database, name: `${pad}From app${pad}` });
+  expect(await t.run(async (ctx: any) => ctx.db.get('databaseTemplates', template))).toMatchObject({ name: 'From app' });
+
+  // A conversion asked for again as it started carries on: its options keep the ids they were given.
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'text' } });
+  await call('codex@test', 'db_rows_add', { database, rows: Array.from({ length: 101 }, (_, i) => ({ Name: `Bug ${i}`, Stage: 'Open' })) });
+  const conversion = () => t.run(async (ctx: any) => (await ctx.db.get('databases', database)).conversion);
+  await expect(
+    call('codex@test', 'db_property_convert', { database, property: 'Stage', type: 'select', batch_id: false }),
+  ).rejects.toThrow(/batch_id carries on a conversion with its cursor/);
+  expect(await conversion() ?? null).toBeNull();
+  const asked = { database, property: 'Stage', type: 'select', settings: { options: ['Open', 'Closed'] } };
+  const first = await call('codex@test', 'db_property_convert', asked);
+  expect(first.done).toBe(false);
+  expect(await call('codex@test', 'db_property_convert', { ...asked, cursor: first.cursor, batch_id: first.batch_id })).toMatchObject({ done: true });
+  expect(await conversion() ?? null).toBeNull();
+
+  // One icon limit for pages and databases, for a person and an agent, and an empty icon is kept as the app keeps it.
+  const page = await owner.mutation(api.docs.create, { workspaceId, title: 'Plan' });
+  await expect(owner.mutation(api.docs.update, { docId: page, icon: 'x'.repeat(33) })).rejects.toThrow(/at most 32 characters/);
+  await expect(call('codex@test', 'doc_update', { id: page, icon: 'x'.repeat(33) })).rejects.toThrow(/at most 32 characters/);
+  expect(await call('codex@test', 'doc_update', { id: page, icon: '' })).toMatchObject({ icon: '' });
+  expect(await t.run(async (ctx: any) => ctx.db.get('docs', page))).toMatchObject({ icon: '' });
+});
+
+test('a misspelt or impossible setting or option is refused, for a person as for an agent', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'status', settings: { options: ['Open'] } } });
+
+  await expect(call('codex@test', 'db_view_save', { database, name: 'Cards', type: 'gallery', settings: { cardSize: 'giant' } })).rejects.toThrow(/Invalid card size/);
+  await expect(
+    owner.mutation(api.databases.saveView, { databaseId: database, name: 'Cards', type: 'gallery', config: { settings: { cardSize: 'giant' } } }),
+  ).rejects.toThrow(/Invalid card size/);
+  await expect(call('codex@test', 'db_view_save', { database, name: 'Cards', type: 'gallery', settings: { cardsize: 'small' } })).rejects.toThrow(
+    /settings takes .*cardSize.*; not cardsize/,
+  );
+  await expect(call('codex@test', 'db_view_save', { database, name: 'Month', type: 'calendar', settings: { calendarMode: 'year' } })).rejects.toThrow(/Invalid calendar mode/);
+  expect(await call('codex@test', 'db_view_save', { database, name: 'Cards', type: 'gallery', settings: { cardSize: 'small' } })).toHaveProperty('id');
+
+  await expect(
+    call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { options: ['Open', { name: 'Shipped', gruop: 'done' }] } }),
+  ).rejects.toThrow(/An option takes id, name, color, group; not gruop/);
+  await expect(
+    call('codex@test', 'db_property_add', { database, property: { name: 'Kind', type: 'select', settings: { options: [{ name: 'Bug', colour: 'red' }] } } }),
+  ).rejects.toThrow(/An option takes id, name, color, group; not colour/);
+  await call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { options: ['Open', { name: 'Shipped', group: 'done' }] } });
+  const stage = (await call('codex@test', 'db_schema', { database })).properties.find((p: any) => p.name === 'Stage');
+  expect(stage.settings.options.map((o: any) => [o.name, o.group])).toEqual([['Open', 'todo'], ['Shipped', 'done']]);
+});
+
+test('an agent files a database in a folder of its project and takes it out, as a person moves one', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const folder = await call('codex@test', 'folder_add', { project: 'Launch', name: 'Research' });
+  const database = await owner.mutation(api.databases.create, { workspaceId, projectId, name: 'Venues' });
+  const filed = async () => (await t.run(async (ctx: any) => ctx.db.get('databases', database))).folderId;
+
+  expect(await call('codex@test', 'file', { database, folder: 'Research' })).toEqual({ ok: true, database, folder: 'Research' });
+  expect(await filed()).toBe(folder.id);
+  await call('codex@test', 'file', { database, folder: '' });
+  expect(await filed()).toBeUndefined();
+
+  const elsewhere = await workspace(t, 'Priya', 'Private');
+  const hidden = await elsewhere.owner.mutation(api.databases.create, { workspaceId: elsewhere.workspaceId, name: 'Private' });
+  await expect(call('codex@test', 'file', { database: hidden, folder: '' })).rejects.toThrow(/No such database/);
+});
+
+test('rows are chosen one way at a time, and per-row edits carry their own values', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Tasks' });
+  const [one, two] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One' }, { Name: 'Two' }] })).ids;
+  const name = async (id: string) => (await t.run(async (ctx: any) => ctx.db.get('databaseRows', id))).values;
+
+  await expect(
+    call('codex@test', 'db_rows_update', { database, row_ids: [one], filters: { property: 'Name', op: 'equals', value: 'Two' }, values: { Name: 'Changed' } }),
+  ).rejects.toThrow(/Choose rows with one of edits, row_ids or filters; not row_ids and filters/);
+  await expect(
+    call('codex@test', 'db_rows_update', { database, edits: [{ id: two, values: { Name: 'Changed' } }], row_ids: [two] }),
+  ).rejects.toThrow(/not edits and row_ids/);
+  await expect(
+    call('codex@test', 'db_rows_update', { database, edits: [{ id: two, archived: true }], values: { Name: 'Changed' } }),
+  ).rejects.toThrow(/Each edit has its own values/);
+  expect(JSON.stringify([await name(one), await name(two)])).not.toContain('Changed');
 });

@@ -4,6 +4,7 @@ import { internal } from './_generated/api';
 import { READ_ACTIONS, readThatWrites } from './agentApi';
 import { limiter } from './agentLimits';
 import { REVOKED_CONNECTION } from './lib/access';
+import { createTools, unknownApiArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
 
 export const AGENT_STATUS: Record<string, number> = {
   bad_request: 400,
@@ -14,6 +15,9 @@ export const AGENT_STATUS: Record<string, number> = {
   rate_limited: 429,
   timeout: 504,
 };
+
+/** The tool behind each action, so a call over HTTP is held to the arguments its tool takes, as one over MCP is. */
+const TOOL_OF = new Map(createTools().map((t) => [t.action, t]));
 
 const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
 
@@ -41,6 +45,11 @@ export const dispatch = internalAction({
       if (grantTokenHash !== undefined && !(await ctx.runQuery(internal.mcpOAuth.agentGrant, { grantTokenHash, keyTokenHash: tokenHash }))) {
         return { error: { code: 'forbidden', message: REVOKED_CONNECTION }, status: 403 };
       }
+      // A misspelt field is refused before anything is done, never ignored (KOB-69): `archive: true` used to rename
+      // a board and leave it unarchived.
+      const tool = TOOL_OF.get(action);
+      const unknown = tool && args && typeof args === 'object' && !Array.isArray(args) ? unknownApiArguments(tool, args) : [];
+      if (tool && unknown.length) return { error: { code: 'bad_request', message: unknownArgumentsError(tool, unknown) }, status: 400 };
       if (action === 'db_import_sheet') {
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);

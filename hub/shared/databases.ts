@@ -178,8 +178,8 @@ export type ViewResult = {
 export const DATABASE_NAME_MAX = 200;
 /** The longest description a database may have. */
 export const DATABASE_DESCRIPTION_MAX = 5000;
-/** The longest icon a database may have: an emoji, or a short name. */
-export const DATABASE_ICON_MAX = 32;
+/** The longest icon a page or a database may have: an emoji, or a short name. */
+export const ICON_MAX = 32;
 /** Group metadata is capped at this many groups per view response. */
 export const groupLimit = 200;
 /** Text in a group key, and each text in a list key, is cut to this many characters (code points). */

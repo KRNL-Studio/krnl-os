@@ -1591,16 +1591,20 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return await removeFolder(ctx, me, folder._id);
   },
 
-  /** File an issue, doc, board or channel in a folder of its project; folder "" (or none) takes it out. */
+  /** File an issue, doc, board, channel or database in a folder of its project; folder "" (or none) takes it out. */
   async file(ctx, me, a) {
-    const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel'];
-    const kind = kinds.find((k) => str(a, k)) ?? fail('bad_request', 'Give one of issue, doc, board or channel');
+    const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel', 'database'];
+    const kind = kinds.find((k) => str(a, k)) ?? fail('bad_request', 'Give one of issue, doc, board, channel or database');
     const ref = str(a, kind, 200)!;
     const project = await projectFor(ctx, me, str(a, 'project'));
     let id: string;
     if (kind === 'issue') id = (await issueFor(ctx, me, ref))._id;
     else if (kind === 'doc') id = (await docFor(ctx, me, { id: ref, project: project?._id }))._id;
     else if (kind === 'board') id = (await boardFor(ctx, me, { id: ref, project: project?._id }, 'view'))._id;
+    else if (kind === 'database') {
+      const { databaseFor } = await import('./databases');
+      id = (await databaseFor(ctx, me, ctx.db.normalizeId('databases', ref) ?? fail('not_found', 'No such database')))._id;
+    }
     else {
       const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)).take(100);
       id = (ctx.db.normalizeId('channels', ref) ?? rows.find((c) => c.name === ref.replace(/^#/, ''))?._id) ?? fail('not_found', `No channel "${ref}"`);
@@ -1988,7 +1992,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await updateDoc(ctx, me, doc, {
       // A database row's page names its row, which takes a longer title than a page does.
       title: newText(a, 'title', doc.databaseRowId ? 2000 : 200),
-      icon: a.icon === null ? null : str(a, 'icon', 32),
+      icon: a.icon === null ? null : newText(a, 'icon', Infinity, (x) => x),
       archived: bool(a, 'archived'),
       font: knowledgeEnum(a, 'font', ['default', 'sans', 'serif'] as const),
     });

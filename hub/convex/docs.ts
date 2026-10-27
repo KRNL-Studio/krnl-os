@@ -5,6 +5,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import schema from './schema';
 import { access, assertCanAt, atLeast, currentMembers, fail, foldersOf, memberOf, requireMember, UNRESOLVED, type Place } from './lib/access';
+import { ICON_MAX } from '../shared/databases';
 import { directoryOf } from './lib/directory';
 import { readsOnOwn } from './lib/docMentions';
 import { takeVisible } from './lib/scan';
@@ -300,6 +301,7 @@ export async function updateDoc(
       patch.sourceBaseVersion = undefined;
     }
   }
+  if (icon != null && icon.length > ICON_MAX) fail('bad_request', `An icon is at most ${ICON_MAX} characters`);
   if (icon !== undefined) patch.icon = icon ?? undefined;
   if (archived !== undefined) patch.archived = archived;
   if (archived !== undefined && archived !== doc.archived) {

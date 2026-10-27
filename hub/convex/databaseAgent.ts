@@ -216,6 +216,10 @@ function requestFor(properties: Property[], a: Args, members: Doc<'members'>[]):
 const VIEW_TYPES = ['table', 'board', 'list', 'gallery', 'calendar', 'timeline'] as const;
 /** Settings that name a property. An agent names it, or gives its ID. */
 const PROPERTY_SETTINGS = ['swimlane', 'dateProperty', 'coverProperty', 'endDateProperty'];
+const VIEW_SETTINGS = [...PROPERTY_SETTINGS, 'cardSize', 'calendarMode', 'timelineZoom', 'timelineTable', 'showEmptyGroups'];
+/** What a choice option has. A misspelt one (`gruop`) is refused, so an option never lands in the wrong group. */
+const OPTION_KEYS = ['id', 'name', 'color', 'group'];
+type Option = NonNullable<NonNullable<Property['settings']>['options']>[number];
 /** A saved view's settings from an agent's call, laid over the ones it has. Properties go by name or ID, filters and
  *  sorts as db_query takes them, and null clears a setting. */
 function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[], base: ViewConfig): ViewConfig {
@@ -252,7 +256,7 @@ function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[
   });
   if (given('settings')) {
     const settings: Record<string, unknown> = { ...base.settings };
-    for (const [key, value] of Object.entries(object(a.settings)))
+    for (const [key, value] of Object.entries(onlyKnown(a.settings, 'settings', VIEW_SETTINGS)))
       if (value === null) delete settings[key];
       else settings[key] = PROPERTY_SETTINGS.includes(key) ? propertyFor(properties, value).id : value;
     config.settings = settings;
@@ -309,7 +313,7 @@ function propertyInput(raw: unknown): Property {
                   options: options.map((o, i) =>
                     typeof o === 'string'
                       ? { id: `o${i}`, name: o, color: '#3b82f6', ...(p.type === 'status' ? { group: 'todo' } : {}) }
-                      : o,
+                      : (onlyKnown(o, 'An option', OPTION_KEYS) as Option),
                   ),
                 }
               : {}),
@@ -339,7 +343,7 @@ function changedProperty(p: Property, a: Args): Property {
             ...(options
               ? {
                   options: options.map((o) => {
-                    const given = typeof o === 'string' ? { name: o } : object(o);
+                    const given = typeof o === 'string' ? { name: o } : onlyKnown(o, 'An option', OPTION_KEYS);
                     const name = text(given.name, 'Option name');
                     const same =
                       had.find((x) => x.id === given.id) ?? had.find((x) => x.name.toLowerCase() === name.toLowerCase());
@@ -398,10 +402,13 @@ async function targetSnapshot(row: Doc<'databaseRows'>, reachesSubitems: boolean
   );
 }
 
+/** The most databases db_list reads, archived and hidden ones included. */
+const LIST_READ = 5000;
+
 export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, action: string, a: Args): Promise<unknown> {
   if (action === 'db_list') {
     const ac = access(ctx, me);
-    const { rows } = await takeVisible(
+    const { rows, truncated } = await takeVisible(
       a.projectId
         ? ctx.db
             .query('databases')
@@ -411,7 +418,11 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
         : ctx.db.query('databases').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId)),
       1000,
       async (d) => !d.archived && (await ac.can(d, 'docs', 'view')),
+      LIST_READ,
     );
+    // Archived and hidden databases are read too, so a long-lived workspace could make a list as slow as it likes.
+    if (truncated && rows.length < 1000)
+      fail('bad_request', 'There are too many databases here to list them all at once. Give a project to list its own.');
     return rows.map((d) => ({ id: d._id, name: d.name, rowCount: d.rowCount, projectId: d.projectId, folderId: d.folderId }));
   }
   if (action === 'db_create') {
@@ -460,7 +471,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
         a.values === undefined
           ? ((existing?.values ?? {}) as Values)
           : presetsFor(database.properties, a.values, members, templates.hasToken);
-      const name = a.name === undefined ? (existing?.name ?? fail('bad_request', 'Give the template a name')) : text(a.name, 'Name');
+      const name = a.name === undefined ? (existing?.name ?? fail('bad_request', 'Give the template a name')) : words(a.name, 'Name');
       return { id: await templates.saveTemplateFor(ctx, me, database, { templateId: existing?._id, name, values }) };
     }
     if (action === 'db_template_duplicate') {
@@ -647,12 +658,13 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_property_convert') {
     const going = database.conversion;
-    /** The property as this call asks for it to be. */
-    const asked = () => {
+    /** The property as this call asks for it to be. Asked again of a conversion that is going, it is laid over the
+     *  target that conversion has, so the options it named keep the ids they were given then. */
+    const asked = (going?: Property) => {
       const old = propertyFor(database.properties, a.property);
       const type = text(a.type, 'Property type') as Property['type'];
       if (type === old.type) fail('bad_request', `${old.name} is a ${type} property already`);
-      const typed = { ...old, type };
+      const typed = going?.id === old.id && going.type === type ? going : { ...old, type };
       return a.name === undefined && a.settings === undefined ? typed : changedProperty(typed, { ...a, type: undefined });
     };
     let target: Property;
@@ -664,10 +676,12 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       // It carries on as it started. A call that asks for something else is refused, not quietly read as the same.
       if (
         [a.property, a.type, a.name, a.settings].some((x) => x !== undefined) &&
-        (a.property === undefined || a.type === undefined || stableSerialize(asked()) !== stableSerialize(target))
+        (a.property === undefined || a.type === undefined || stableSerialize(asked(target)) !== stableSerialize(target))
       )
         fail('conflict', `This conversion makes ${target.name} a ${target.type} property. Carry it on with only its cursor and batch_id, or cancel it first.`);
     } else {
+      if (a.batch_id !== undefined)
+        fail('bad_request', 'batch_id carries on a conversion with its cursor. Leave both out to start one.');
       target = asked();
       batchId = crypto.randomUUID();
     }
@@ -779,6 +793,10 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (action !== 'db_rows_update') fail('bad_request', 'Unknown database action');
   const dryRun = a.dry_run !== undefined && yesNo(a.dry_run, 'dry_run');
   if (dryRun && a.confirmation !== undefined) fail('bad_request', 'dry_run previews and confirmation applies; give one of them');
+  // One way of choosing rows: a filter given beside row IDs used to be dropped, and the named rows changed anyway.
+  const ways = (['edits', 'row_ids', 'filters'] as const).filter((k) => a[k] !== undefined);
+  if (ways.length > 1) fail('bad_request', `Choose rows with one of edits, row_ids or filters; not ${ways.join(' and ')}`);
+  if (a.edits !== undefined && a.values !== undefined) fail('bad_request', 'Each edit has its own values; give values only with row_ids or filters');
   const perRow =
     a.edits === undefined
       ? undefined

@@ -39,11 +39,12 @@ function page() {
     'body. An agent can do what its rights in the workspace allow, and nothing more. What is kept to people on',
     'purpose, and why, is listed in hub/tests/agent-parity.test.ts.',
     '',
-    'The remote MCP server (for ChatGPT and other clients that connect with OAuth, docs/remote-mcp.md) offers the',
-    'tools marked below, plus `search` and `fetch`. A run gets every tool except those that read the device',
-    "owner's history.",
+    'The remote MCP server (for ChatGPT and other clients that connect with OAuth, docs/remote-mcp.md) offers a',
+    'person who connects as themselves the tools marked below, plus `search` and `fetch`. An assistant connected',
+    'as an agent, or with an agent key, is an agent there too: it gets every tool except those that read local',
+    "files or the owner's history. A run gets every tool except those that read the device owner's history.",
     '',
-    '| Tool | Reads or writes | Remote MCP | In a run |',
+    '| Tool | Reads or writes | Remote MCP, as a person | In a run |',
     '| --- | --- | --- | --- |',
     ...tools.map(
       (t) =>

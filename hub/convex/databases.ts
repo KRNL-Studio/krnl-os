@@ -25,7 +25,7 @@ import {
   type ViewConfig,
   type ViewRequest,
   DATABASE_DESCRIPTION_MAX,
-  DATABASE_ICON_MAX,
+  ICON_MAX,
   DATABASE_NAME_MAX,
 } from '../shared/databases';
 import {
@@ -1340,7 +1340,7 @@ export async function updateDatabase(
     patch.name = name.trim() || 'Untitled database';
   }
   if (icon !== undefined) {
-    if (icon.length > DATABASE_ICON_MAX) fail('bad_request', `A database icon is at most ${DATABASE_ICON_MAX} characters`);
+    if (icon.length > ICON_MAX) fail('bad_request', `A database icon is at most ${ICON_MAX} characters`);
     patch.icon = icon;
   }
   if (description !== undefined) {
