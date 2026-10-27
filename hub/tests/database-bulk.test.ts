@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { bulkBatches, bulkEditable, toggleChecked } from '../src/databases/bulk';
+import { bulkBatches, bulkEditable } from '../src/databases/bulk';
+import { toggleChecked } from '../src/lib/selection';
 import type { Property } from '../shared/databases';
 
 describe('bulk row actions', () => {

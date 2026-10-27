@@ -178,6 +178,11 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   const names = listed.result.tools.map((tool: { name: string }) => tool.name);
   expect(names).toContain('doc_read');
   expect(names).not.toContain('db_import_sheet');
+  // A person's connection cannot store a query's formula values, so its db_query neither takes nor suggests prepare.
+  const query = listed.result.tools.find((tool: { name: string }) => tool.name === 'db_query');
+  expect(query.inputSchema.properties).not.toHaveProperty('prepare');
+  expect(query.description).not.toContain('prepare');
+  expect(query.description).toContain('open a view with that filter in KRNL OS once');
   expect(JSON.stringify(listed)).not.toContain('atlas_'); // the old names answer but are never listed
   const writable = (await (await mcp(write.access_token, 'tools/list')).json()).result.tools;
   expect(writable.find((tool: { name: string }) => tool.name === 'db_import_sheet').annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });

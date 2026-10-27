@@ -24,6 +24,9 @@ import {
   type Values,
   type ViewConfig,
   type ViewRequest,
+  DATABASE_DESCRIPTION_MAX,
+  ICON_MAX,
+  DATABASE_NAME_MAX,
 } from '../shared/databases';
 import {
   databaseProfiler,
@@ -654,78 +657,103 @@ export const appendFiles = mutation({
     batchId: v.optional(v.string()),
   },
   returns: v.any(),
-  handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId, 'edit');
-    const property = database.properties.find((p) => p.id === a.propertyId);
-    if (!property || property.type !== 'files') fail('bad_request', 'Choose a files property');
-    if (a.storageIds.length < 1 || a.storageIds.length > 200 || a.storageIds.some((id) => !id)) fail('bad_request', 'Add 1–200 files');
-    const row = await ctx.db.get('databaseRows', a.rowId);
-    if (!row || row.databaseId !== a.databaseId || row.archived) fail('not_found', 'No such row');
-    const current = Array.isArray(row.values[a.propertyId]) ? (row.values[a.propertyId] as string[]) : [];
-    const added = a.storageIds.filter((id, i) => !current.includes(id) && a.storageIds.indexOf(id) === i);
-    const batchId = a.batchId ?? crypto.randomUUID();
-    if (added.length) await updateFor(ctx, me, database, a.rowId, { [a.propertyId]: [...current, ...added] }, batchId);
-    return { batchId };
+  handler: async (ctx, { databaseId, ...a }) => {
+    const { me, database } = await signed(ctx, databaseId, 'edit');
+    return appendFilesFor(ctx, me, database, a);
   },
 });
+/** Needs edit access, which the caller has checked. Each file must be an attachment of the row's page. */
+export async function appendFilesFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  a: { rowId: Id<'databaseRows'>; propertyId: string; storageIds: string[]; batchId?: string },
+) {
+  const property = database.properties.find((p) => p.id === a.propertyId);
+  if (!property || property.type !== 'files') fail('bad_request', 'Choose a files property');
+  if (a.storageIds.length < 1 || a.storageIds.length > 200 || a.storageIds.some((id) => !id)) fail('bad_request', 'Add 1–200 files');
+  const row = await ctx.db.get('databaseRows', a.rowId);
+  if (!row || row.databaseId !== database._id || row.archived) fail('not_found', 'No such row');
+  const current = Array.isArray(row.values[a.propertyId]) ? (row.values[a.propertyId] as string[]) : [];
+  const added = a.storageIds.filter((id, i) => !current.includes(id) && a.storageIds.indexOf(id) === i);
+  const batchId = a.batchId ?? crypto.randomUUID();
+  if (added.length) await updateFor(ctx, me, database, a.rowId, { [a.propertyId]: [...current, ...added] }, batchId);
+  return { batchId };
+}
+const viewType = v.union(
+  v.literal('table'),
+  v.literal('board'),
+  v.literal('list'),
+  v.literal('gallery'),
+  v.literal('calendar'),
+  v.literal('timeline'),
+);
 export const saveView = mutation({
   args: {
     databaseId: v.id('databases'),
     viewId: v.optional(v.id('databaseViews')),
     name: v.string(),
-    type: v.union(
-      v.literal('table'),
-      v.literal('board'),
-      v.literal('list'),
-      v.literal('gallery'),
-      v.literal('calendar'),
-      v.literal('timeline'),
-    ),
+    type: viewType,
     config: v.any(),
     visibility: v.optional(v.union(v.literal('shared'), v.literal('personal'))),
   },
   returns: v.id('databaseViews'),
-  handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId);
-    validateConfig(database.properties, a.config as ViewConfig);
-    if (a.config.filters)
-      a.config = { ...a.config, filters: await resolveRelationFilters(ctx, me, database.properties, a.config.filters) };
-    const views = await viewsOf(ctx, a.databaseId);
-    if (a.viewId) {
-      const existing = views.find((view) => view._id === a.viewId && visibleView(view, me));
-      if (!existing) fail('not_found', 'No such view');
-      const visibility = a.visibility ?? existing.visibility ?? 'shared';
-      if (existing.visibility !== 'personal' || visibility !== 'personal')
-        await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-      await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
-      await storeComputed(ctx, database, computedReferences(database.properties, a.config));
-      await ctx.db.patch('databaseViews', a.viewId, {
-        name: a.name.slice(0, 100),
-        type: a.type,
-        config: a.config,
-        visibility,
-        createdBy: existing.createdBy ?? me._id,
-      });
-      await syncStoredComputed(ctx, a.databaseId);
-      return a.viewId;
-    }
-    const visibility = a.visibility ?? 'shared';
-    if (visibility === 'shared') await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-    if (views.length >= MAX_VIEWS) fail('bad_request', `Use at most ${MAX_VIEWS} views`);
+  handler: async (ctx, { databaseId, ...view }) => {
+    const { me, database } = await signed(ctx, databaseId);
+    return saveViewFor(ctx, me, database, view);
+  },
+});
+/** Makes or changes a view. Anyone who can see the database keeps personal views; shared ones need edit access. */
+export async function saveViewFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  a: {
+    viewId?: Id<'databaseViews'>;
+    name: string;
+    type: Doc<'databaseViews'>['type'];
+    config: ViewConfig;
+    visibility?: 'shared' | 'personal';
+  },
+) {
+  validateConfig(database.properties, a.config);
+  if (a.config.filters)
+    a.config = { ...a.config, filters: await resolveRelationFilters(ctx, me, database.properties, a.config.filters) };
+  const views = await viewsOf(ctx, database._id);
+  if (a.viewId) {
+    const existing = views.find((view) => view._id === a.viewId && visibleView(view, me));
+    if (!existing) fail('not_found', 'No such view');
+    const visibility = a.visibility ?? existing.visibility ?? 'shared';
+    if (existing.visibility !== 'personal' || visibility !== 'personal')
+      await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
     await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
     await storeComputed(ctx, database, computedReferences(database.properties, a.config));
-    return ctx.db.insert('databaseViews', {
-      databaseId: a.databaseId,
-      workspaceId: database.workspaceId,
-      name: a.name.slice(0, 100) || a.type,
+    await ctx.db.patch('databaseViews', a.viewId, {
+      name: a.name.slice(0, 100),
       type: a.type,
       config: a.config,
       visibility,
-      createdBy: me._id,
-      order: views.length,
+      createdBy: existing.createdBy ?? me._id,
     });
-  },
-});
+    await syncStoredComputed(ctx, database._id);
+    return a.viewId;
+  }
+  const visibility = a.visibility ?? 'shared';
+  if (visibility === 'shared') await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
+  if (views.length >= MAX_VIEWS) fail('bad_request', `Use at most ${MAX_VIEWS} views`);
+  await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
+  await storeComputed(ctx, database, computedReferences(database.properties, a.config));
+  return ctx.db.insert('databaseViews', {
+    databaseId: database._id,
+    workspaceId: database.workspaceId,
+    name: a.name.slice(0, 100) || a.type,
+    type: a.type,
+    config: a.config,
+    visibility,
+    createdBy: me._id,
+    order: views.length,
+  });
+}
 const choiceTypes = ['select', 'status', 'multi_select'];
 /** The option ids that a schema change removes, by property. */
 function removedOptions(before: Property[], after: Property[]) {
@@ -811,7 +839,7 @@ export async function propertiesFor(
   properties: Property[],
 ) {
   const database = await databaseFor(ctx, me, databaseId, 'edit');
-  validateProperties(properties);
+  validateProperties(properties, database.properties);
   if (
     database.properties.some((p) => p.type === 'title' && !properties.some((n) => n.id === p.id && n.type === 'title'))
   )
@@ -869,104 +897,114 @@ export const convertProperty = mutation({
     batchId: v.string(),
   },
   returns: v.any(),
-  handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId, 'edit');
-    const old = database.properties.find((p) => p.id === a.property.id);
-    if (!old || old.type === 'title' || old.type === 'relation' || a.property.type === 'relation')
-      fail('bad_request', 'Cannot convert this property');
-    const nextProperties = database.properties.map((p) => (p.id === old.id ? a.property : p));
-    validateProperties(nextProperties);
-    await validateComputed(ctx, me, { ...database, properties: nextProperties });
-    if (
-      database.conversion &&
-      (database.conversion.batchId !== a.batchId ||
-        database.conversion.cursor !== (a.cursor ?? null) ||
-        stableSerialize(database.conversion.target) !== stableSerialize(a.property))
-    )
-      fail('conflict', 'Another conversion is in progress');
-    if (!database.conversion && a.cursor) fail('conflict', 'Conversion has not started');
-    const page = await ctx.db
-      .query('databaseRows')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .paginate({ numItems: 100, cursor: a.cursor ?? null });
-    let cleared = 0;
-    const changes: Record<string, unknown>[] = [];
-    const rows: Record<string, unknown>[] = [];
-    const convertedRows = computed(old.type) ? await computeRows(ctx, me, database, page.page) : page.page;
-    for (const row of convertedRows) {
-      const before = row.values[old.id] ?? null;
-      let after: unknown = null;
-      if (computed(a.property.type)) after = null;
-      else if (automatic(a.property.type))
-        after = automaticValues({ ...database, properties: [a.property] }, row, {})[old.id];
-      else if (before !== null) {
-        try {
-          after = validateCell(a.property, parseCell(displayValue(before, old), a.property));
-        } catch {
-          cleared++;
-        }
-        // A converted person or file must pass the checks an ordinary write makes, or it is cleared.
-        if (after !== null)
-          try {
-            await references(
-              ctx,
-              me,
-              [a.property],
-              { [a.property.id]: after } as Values,
-              row.pageId as Id<'docs'> | undefined,
-            );
-          } catch (error) {
-            // Only a validation failure clears a value; any other fault must not drop data silently.
-            if (!(error && typeof error === 'object' && Symbol.for('ConvexError') in error)) throw error;
-            after = null;
-            cleared++;
-          }
-      }
-      const values = { ...row.values, [old.id]: after };
-      rows.push({
-        ...page.page.find((original) => original._id === row._id)!,
-        pendingConversion: {
-          propertyId: old.id,
-          batchId: a.batchId,
-          value: after,
-          searchText: searchText(nextProperties, values),
-        },
-      });
-      changes.push({
-        workspaceId: me.workspaceId,
-        databaseId: database._id,
-        rowId: row._id,
-        propertyId: old.id,
-        before,
-        after,
-        by: me._id,
-        at: Date.now(),
-        batchId: a.batchId,
-        pending: true,
-      });
-    }
-    await replaceDocuments('databaseRows', rows);
-    await insertDocuments('databaseChanges', changes);
-    if (page.isDone) {
-      await finishPropertyConversion(database._id, a.batchId, old.id, me._id, nextProperties);
-      await syncViews(ctx, database._id, nextProperties);
-      const { prunePresets } = await import('./databaseTemplates');
-      await prunePresets(ctx, me, database._id, nextProperties);
-      await ctx.db.patch('databases', database._id, {
-        properties: nextProperties,
-        computedRelations: computedRelations(nextProperties),
-        conversion: undefined,
-      });
-      if (computed(a.property.type)) await clearDatabaseComputed(database._id, [a.property.id]);
-      await syncStoredComputed(ctx, database._id);
-      await refreshDatabaseComputed(ctx, database._id);
-    } else
-      await ctx.db.patch('databases', database._id, {
-        conversion: { propertyId: old.id, target: a.property, batchId: a.batchId, cursor: page.continueCursor },
-      });
-    return { cursor: page.isDone ? null : page.continueCursor, cleared };
+  handler: async (ctx, { databaseId, ...a }) => {
+    const { me, database } = await signed(ctx, databaseId, 'edit');
+    return convertPropertyFor(ctx, me, database, a);
   },
 });
+/** Converts the next hundred rows of a property to its new type. The database stays locked to other property changes
+ *  until the last page, or until the conversion is cancelled. Needs edit access, which the caller has checked. */
+export async function convertPropertyFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  a: { property: Property; cursor?: string; batchId: string },
+) {
+  const old = database.properties.find((p) => p.id === a.property.id);
+  if (!old || old.type === 'title' || old.type === 'relation' || a.property.type === 'relation')
+    fail('bad_request', 'Cannot convert this property');
+  const nextProperties = database.properties.map((p) => (p.id === old.id ? a.property : p));
+  validateProperties(nextProperties, database.properties);
+  await validateComputed(ctx, me, { ...database, properties: nextProperties });
+  if (
+    database.conversion &&
+    (database.conversion.batchId !== a.batchId ||
+      database.conversion.cursor !== (a.cursor ?? null) ||
+      stableSerialize(database.conversion.target) !== stableSerialize(a.property))
+  )
+    fail('conflict', 'Another conversion is in progress');
+  if (!database.conversion && a.cursor) fail('conflict', 'Conversion has not started');
+  const page = await ctx.db
+    .query('databaseRows')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id))
+    .paginate({ numItems: 100, cursor: a.cursor ?? null });
+  let cleared = 0;
+  const changes: Record<string, unknown>[] = [];
+  const rows: Record<string, unknown>[] = [];
+  const convertedRows = computed(old.type) ? await computeRows(ctx, me, database, page.page) : page.page;
+  for (const row of convertedRows) {
+    const before = row.values[old.id] ?? null;
+    let after: unknown = null;
+    if (computed(a.property.type)) after = null;
+    else if (automatic(a.property.type))
+      after = automaticValues({ ...database, properties: [a.property] }, row, {})[old.id];
+    else if (before !== null) {
+      try {
+        after = validateCell(a.property, parseCell(displayValue(before, old), a.property));
+      } catch {
+        cleared++;
+      }
+      // A converted person or file must pass the checks an ordinary write makes, or it is cleared.
+      if (after !== null)
+        try {
+          await references(
+            ctx,
+            me,
+            [a.property],
+            { [a.property.id]: after } as Values,
+            row.pageId as Id<'docs'> | undefined,
+          );
+        } catch (error) {
+          // Only a validation failure clears a value; any other fault must not drop data silently.
+          if (!(error && typeof error === 'object' && Symbol.for('ConvexError') in error)) throw error;
+          after = null;
+          cleared++;
+        }
+    }
+    const values = { ...row.values, [old.id]: after };
+    rows.push({
+      ...page.page.find((original) => original._id === row._id)!,
+      pendingConversion: {
+        propertyId: old.id,
+        batchId: a.batchId,
+        value: after,
+        searchText: searchText(nextProperties, values),
+      },
+    });
+    changes.push({
+      workspaceId: me.workspaceId,
+      databaseId: database._id,
+      rowId: row._id,
+      propertyId: old.id,
+      before,
+      after,
+      by: me._id,
+      at: Date.now(),
+      batchId: a.batchId,
+      pending: true,
+    });
+  }
+  await replaceDocuments('databaseRows', rows);
+  await insertDocuments('databaseChanges', changes);
+  if (page.isDone) {
+    await finishPropertyConversion(database._id, a.batchId, old.id, me._id, nextProperties);
+    await syncViews(ctx, database._id, nextProperties);
+    const { prunePresets } = await import('./databaseTemplates');
+    await prunePresets(ctx, me, database._id, nextProperties);
+    await ctx.db.patch('databases', database._id, {
+      properties: nextProperties,
+      computedRelations: computedRelations(nextProperties),
+      conversion: undefined,
+    });
+    if (computed(a.property.type)) await clearDatabaseComputed(database._id, [a.property.id]);
+    await syncStoredComputed(ctx, database._id);
+    await refreshDatabaseComputed(ctx, database._id);
+  } else
+    await ctx.db.patch('databases', database._id, {
+      conversion: { propertyId: old.id, target: a.property, batchId: a.batchId, cursor: page.continueCursor },
+    });
+  return { cursor: page.isDone ? null : page.continueCursor, cleared };
+}
 /**
  * Stops a paused or failing conversion. The property keeps its old type and every value, and the database
  * unlocks at once. The values staged for the conversion are cleared in the background.
@@ -976,15 +1014,18 @@ export const cancelConversion = mutation({
   returns: v.null(),
   handler: async (ctx, a) => {
     const { database } = await signed(ctx, a.databaseId, 'edit');
-    if (!database.conversion) return null;
-    await ctx.db.patch('databases', database._id, { conversion: undefined });
-    await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
-      databaseId: database._id,
-      batchId: database.conversion.batchId,
-    });
+    await cancelConversionFor(ctx, database);
     return null;
   },
 });
+export async function cancelConversionFor(ctx: MutationCtx, database: Doc<'databases'>) {
+  if (!database.conversion) return;
+  await ctx.db.patch('databases', database._id, { conversion: undefined });
+  await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
+    databaseId: database._id,
+    batchId: database.conversion.batchId,
+  });
+}
 /** Clears what a cancelled conversion staged, a page at a time: first its pending changes, then its rows. */
 export const discardConversion = internalMutation({
   args: { databaseId: v.id('databases'), batchId: v.string(), rows: v.optional(v.boolean()), cursor: v.optional(v.string()) },
@@ -1102,6 +1143,8 @@ export const undo = mutation({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId, 'edit');
+    // A conversion writes the values it staged when it finishes, so a value put back now would be lost again.
+    if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
     let restored = 0;
     if (!a.cursor && !database.properties.some((p) => p.type === 'relation')) {
       const creations = await archiveCreatedRows(database._id, a.batchId, a.undoId, me._id, database.properties);
@@ -1278,31 +1321,62 @@ export const update = mutation({
     description: v.optional(v.string()),
   },
   returns: v.null(),
-  handler: async (ctx, a) => {
-    await signed(ctx, a.databaseId, 'edit');
-    const { databaseId, ...fields } = a;
-    await ctx.db.patch('databases', databaseId, fields);
+  handler: async (ctx, { databaseId, ...change }) => {
+    const { me, database } = await signed(ctx, databaseId);
+    await updateDatabase(ctx, me, database, change);
     return null;
   },
 });
+/** Rename a database, or set its icon or description, as the app and the agent API both do it: with edit access to
+ *  docs where it is. */
+export async function updateDatabase(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  { name, icon, description }: { name?: string; icon?: string; description?: string },
+) {
+  await assertCanAt(ctx, me, database, 'docs', 'edit', 'database');
+  const patch: Partial<Doc<'databases'>> = {};
+  if (name !== undefined) {
+    if (name.trim().length > DATABASE_NAME_MAX) fail('bad_request', `A database name is at most ${DATABASE_NAME_MAX} characters`);
+    patch.name = name.trim() || 'Untitled database';
+  }
+  if (icon !== undefined) {
+    if (icon.length > ICON_MAX) fail('bad_request', `A database icon is at most ${ICON_MAX} characters`);
+    patch.icon = icon;
+  }
+  if (description !== undefined) {
+    if (description.length > DATABASE_DESCRIPTION_MAX)
+      fail('bad_request', `A database description is at most ${DATABASE_DESCRIPTION_MAX} characters`);
+    patch.description = description;
+  }
+  await ctx.db.patch('databases', database._id, patch);
+}
 export const deleteView = mutation({
   args: { databaseId: v.id('databases'), viewId: v.id('databaseViews') },
   returns: v.null(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const views = await viewsOf(ctx, a.databaseId);
-    const view = views.find((v) => v._id === a.viewId && visibleView(v, me));
-    if (!view) fail('not_found', 'No such view');
-    if (view.visibility !== 'personal') {
-      await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-      if (views.filter((v) => v.visibility !== 'personal').length < 2)
-        fail('bad_request', 'Keep at least one shared view');
-    }
-    await ctx.db.delete('databaseViews', a.viewId);
-    await syncStoredComputed(ctx, a.databaseId);
+    await deleteViewFor(ctx, me, database, a.viewId);
     return null;
   },
 });
+export async function deleteViewFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  viewId: Id<'databaseViews'>,
+) {
+  const views = await viewsOf(ctx, database._id);
+  const view = views.find((v) => v._id === viewId && visibleView(v, me));
+  if (!view) fail('not_found', 'No such view');
+  if (view.visibility !== 'personal') {
+    await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
+    if (views.filter((v) => v.visibility !== 'personal').length < 2) fail('bad_request', 'Keep at least one shared view');
+  }
+  await ctx.db.delete('databaseViews', viewId);
+  await syncStoredComputed(ctx, database._id);
+}
 
 export const open = query({
   args: { databaseId: v.id('databases') },

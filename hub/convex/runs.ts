@@ -160,6 +160,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const where = root ? await ctx.db.get('channels', root.channelId) : asked;
   const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), placeFolderId: where?.folderId, issueFolderId: issue?.folderId });
   const resume = session && !a.fresh ? await sessionToResume(ctx, agent._id, device, session) : undefined;
+  const after = a.afterRunId ? await ctx.db.get('runs', a.afterRunId) : null;
   const runId = await ctx.db.insert('runs', {
     workspaceId: by.workspaceId,
     agentId: agent._id,
@@ -174,6 +175,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     channelId,
     cwd: a.cwd?.slice(0, 500),
     afterRunId: a.afterRunId,
+    order: Math.max(Date.now(), after ? orderOf(after) + 0.001 : 0),
     parentRunId: chain.parentRunId,
     depth: chain.depth || undefined,
     threadId: chain.threadId,
@@ -190,6 +192,12 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   await ctx.scheduler.runAfter(QUEUE_CHECK_MS, internal.runs.checkQueued, { runId });
   return runId;
 }
+
+/** A run's place among its agent's runs (KOB-52). Runs from before it was kept go by when they were made. */
+export const orderOf = (r: Doc<'runs'>) => r.order ?? r._creationTime;
+/** Whether run `x` comes before run `y`: by order, and two of one order by ID, so every check agrees. */
+export const comesBefore = (x: Doc<'runs'>, y: Doc<'runs'>) =>
+  orderOf(x) < orderOf(y) || (orderOf(x) === orderOf(y) && x._id < y._id);
 
 /** How often a queued run checks that its device is still there, and how long a device may be silent. */
 export const QUEUE_CHECK_MS = 30 * 60_000;
@@ -211,6 +219,8 @@ export async function failQueued(ctx: MutationCtx, run: Doc<'runs'>, why: string
     issueId: run.issueId,
     channelId: run.channelId,
   });
+  const { tellLeft } = await import('./lib/agentHooks');
+  await tellLeft(ctx, run);
 }
 
 /** Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone quiet. */
@@ -275,20 +285,26 @@ export const cancel = mutation({
   handler: async (ctx, { runId }) => {
     const run = await ctx.db.get('runs', runId);
     if (!run) fail('not_found', 'No such run');
-    const me = await requireMember(ctx, run.workspaceId);
-    const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
-    // A run about something in a folder I cannot open is not there for me, whatever my project access. The
-    // device's owner keeps the recovery authority it has in `release`.
-    if (key?.createdBy !== me._id && !(await reach(ctx, me).runFoldersOpen(run))) fail('not_found', 'No such run');
-    await assertCan(ctx, me, run.projectId, 'agents', 'edit');
-    if (run.status !== 'queued' && run.status !== 'running') return null;
-    // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were
-    // marked as held (in flight at a deploy) is marked now, so it keeps its device held once it is not running.
-    const mark = run.status === 'running' && !run.heldOn && key && foreignRun(run, key) && heldRun(run) ? { heldOn: key._id, foreignHold: true } : {};
-    await ctx.db.patch('runs', runId, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined, ...mark });
+    await cancelRun(ctx, await requireMember(ctx, run.workspaceId), run);
     return null;
   },
 });
+
+/** Cancel a queued or running run, as the app and the agent API both do it. Returns whether it was going. */
+export async function cancelRun(ctx: MutationCtx, me: Doc<'members'>, run: Doc<'runs'>) {
+  const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
+  // A run I could not see in the list is not there for me: one about something in a folder I cannot open, or in a
+  // project I cannot reach, such as a channel's project being deleted for good. The device's owner keeps the
+  // recovery authority it has in `release`.
+  if (key?.createdBy !== me._id && !(await reach(ctx, me).runVisible(run))) fail('not_found', 'No such run');
+  await assertCan(ctx, me, run.projectId, 'agents', 'edit');
+  if (run.status !== 'queued' && run.status !== 'running') return false;
+  // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were
+  // marked as held (in flight at a deploy) is marked now, so it keeps its device held once it is not running.
+  const mark = run.status === 'running' && !run.heldOn && key && foreignRun(run, key) && heldRun(run) ? { heldOn: key._id, foreignHold: true } : {};
+  await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined, ...mark });
+  return true;
+}
 
 /** The device's owner lets go of a run its device is still held to: one whose runner was stopped or
  *  killed, or whose process left something going, so it was never let go of. Only its owner may, from

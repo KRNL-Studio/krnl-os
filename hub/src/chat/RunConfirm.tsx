@@ -18,11 +18,15 @@ export function RunConfirm({
   confirmLabel,
   backLabel = 'Back to message',
   description = 'Nothing is sent until you confirm. Back keeps your message as it is.',
+  runsEach,
   onConfirm,
   onBack,
 }: {
   open: boolean;
   agents: Candidate[];
+  /** Runs each agent may start, for issues given at once (KOB-52): one per folder. An issue that cannot be changed,
+   *  or that the agent cannot see, starts none, so this is said as "at most". */
+  runsEach?: number;
   /** What confirming does: "Send", "Save", "Assign" or "Create". */
   confirmLabel: string;
   backLabel?: string;
@@ -35,7 +39,9 @@ export function RunConfirm({
   // Where each agent runs: a named agent's device is its host's, which its name does not say.
   const availability = useRunAvailability();
   const confirm = () => onConfirm(agents.filter((a) => quiet.has(a.id)).map((a) => a.id));
-  const many = agents.length > 1;
+  const each = runsEach ?? 1;
+  const runs = agents.length * each;
+  const upTo = each > 1 ? 'up to ' : '';
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onBack()}>
@@ -50,7 +56,7 @@ export function RunConfirm({
         }}
       >
         <DialogHeader>
-          <DialogTitle>{many ? `Start ${agents.length} runs?` : 'Start a run?'}</DialogTitle>
+          <DialogTitle>{runs > 1 ? `Start ${upTo}${runs} runs?` : 'Start a run?'}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <ul className="space-y-3">
@@ -60,13 +66,15 @@ export function RunConfirm({
             return (
               <li key={a.id} className="space-y-1.5">
                 <p>
-                  This starts a run of <b className="font-semibold">{own}</b>
+                  This starts{' '}
+                  {runsEach === undefined ? 'a run' : each > 1 ? `up to ${each} runs` : 'at most one run'} of{' '}
+                  <b className="font-semibold">{own}</b>
                   {device && (
                     <>
                       {' '}on <b className="font-semibold">{device}</b>
                     </>
                   )}
-                  .
+                  {each > 1 && ', one for each folder the issues are in'}.
                 </p>
                 <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
                   <Checkbox
@@ -93,7 +101,7 @@ export function RunConfirm({
             {backLabel}
           </Button>
           <Button ref={confirmButton} type="button" onClick={confirm}>
-            {confirmLabel} and start {many ? `${agents.length} runs` : 'run'}
+            {confirmLabel} and start {runs > 1 ? `${upTo}${runs} runs` : 'run'}
           </Button>
         </DialogFooter>
       </DialogContent>

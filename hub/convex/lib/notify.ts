@@ -19,6 +19,7 @@ export async function notify(
     preview?: string;
     messageId?: Id<'messages'>;
     issueId?: Id<'issues'>;
+    issueIds?: Id<'issues'>[];
     docId?: Id<'docs'>;
     blockId?: string;
     runId?: Id<'runs'>;

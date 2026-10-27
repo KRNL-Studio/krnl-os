@@ -172,6 +172,10 @@ export const cascade: Record<TableNames, Entry> = {
       under('runs', 'by_runId', 'runId'),
       under('channels', 'by_channelId', 'channelId'),
     ],
+    references: {
+      issueIds:
+        'the issues a grouped notice names (KOB-52); one that is gone hides it from the inbox (access.ts, seesNotice), and it goes with its recipient',
+    },
   },
 
   // Projects, and the folders that group what is in them.
@@ -225,6 +229,9 @@ export const cascade: Record<TableNames, Entry> = {
   issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
   issueActivity: { export: sharedRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
   issueMedia: { export: workspaceRows(), files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
+  // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the key
+  // still holds a pull request that only refers to it (github.ts).
+  issueMoves: { export: workspaceRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
   // A person's saved filters go with their project; they point at no issue.
   issueViews: {
     export: leftOut("a person's saved filters and sort for a list: settings, private to their owner, with no content"),
@@ -371,6 +378,11 @@ export const cascade: Record<TableNames, Entry> = {
       under('channels', 'by_channelId', 'channelId'),
       under('messages', 'by_threadId', 'threadId'),
     ],
+  },
+
+  runIssues: {
+    export: leftOut('which issues a run was given at once; the run names them in its prompt'),
+    parents: [under('runs', 'by_runId', 'runId'), under('issues', 'by_issueId_and_agentId_and_runOrder', 'issueId')],
   },
 
   // A person's own History: nothing in it belongs to a workspace.

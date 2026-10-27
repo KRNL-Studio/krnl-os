@@ -1,10 +1,11 @@
 import { v, ConvexError } from 'convex/values';
 import { internalAction } from './_generated/server';
 import { internal } from './_generated/api';
-import { READ_ACTIONS, databasePageWrite } from './agentApi';
+import { READ_ACTIONS, readThatWrites } from './agentApi';
 import { limiter } from './agentLimits';
 import { REVOKED_CONNECTION } from './lib/access';
 import { SESSION } from './liveSessions';
+import { createTools, unknownApiArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
 
 export const AGENT_STATUS: Record<string, number> = {
   bad_request: 400,
@@ -15,6 +16,9 @@ export const AGENT_STATUS: Record<string, number> = {
   rate_limited: 429,
   timeout: 504,
 };
+
+/** The tool behind each action, so a call over HTTP is held to the arguments its tool takes, as one over MCP is. */
+const TOOL_OF = new Map(createTools().map((t) => [t.action, t]));
 
 const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
 
@@ -50,6 +54,11 @@ export const dispatch = internalAction({
       if (grantTokenHash !== undefined && !(await ctx.runQuery(internal.mcpOAuth.agentGrant, { grantTokenHash, keyTokenHash: tokenHash }))) {
         return { error: { code: 'forbidden', message: REVOKED_CONNECTION }, status: 403 };
       }
+      // A misspelt field is refused before anything is done, never ignored (KOB-69): `archive: true` used to rename
+      // a board and leave it unarchived.
+      const tool = TOOL_OF.get(action);
+      const unknown = tool && args && typeof args === 'object' && !Array.isArray(args) ? unknownApiArguments(tool, args) : [];
+      if (tool && unknown.length) return { error: { code: 'bad_request', message: unknownArgumentsError(tool, unknown) }, status: 400 };
       if (session) await ctx.runMutation(internal.liveSessions.seen, { tokenHash, agent, session });
       if (action === 'db_import_sheet') {
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
@@ -62,7 +71,7 @@ export const dispatch = internalAction({
         return { result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       const call = { tokenHash, agent, action, args: args ?? {} };
-      if (READ_ACTIONS.has(action) && !databasePageWrite(action, args)) {
+      if (READ_ACTIONS.has(action) && !readThatWrites(action, args)) {
         // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
         if (!ok) return limited(retryAfter, true);

@@ -130,11 +130,11 @@ export async function prepareRelations(
     if (target._id === database._id) next.push(paired);
     else {
       const targetProperties = [...target.properties, paired];
-      validateProperties(targetProperties);
+      validateProperties(targetProperties, target.properties);
       await ctx.db.patch('databases', target._id, { properties: targetProperties });
     }
   }
-  validateProperties(next);
+  validateProperties(next, database.properties);
   return next;
 }
 

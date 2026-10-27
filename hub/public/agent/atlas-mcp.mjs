@@ -73,8 +73,51 @@ async function call(name, args) {
   const { agent, ...rest } = args || {};
   const who = (agent || DEFAULT_AGENT).trim();
   if (tool.action === 'board_image') return JSON.stringify(await boardImage(rest, who), null, 2);
+  if (tool.action === 'db_row_file') return JSON.stringify(await rowFile(rest, who), null, 2);
   const result = await api(tool.action, rest, who);
   return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+}
+
+const realOr = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+
+/** A local file to upload, read only once its size is known. A link, a folder or a device is refused, and so is
+ *  anything in the kit's own folder, which holds its key: what is uploaded is shared with the workspace. */
+function readLocal(file, max, tooBig) {
+  let real;
+  try {
+    if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`${file} is a link. Name the file itself.`);
+    real = fs.realpathSync(file);
+  } catch (error) {
+    throw error.code ? new Error(`Cannot read ${file} (${error.code})`) : error;
+  }
+  if (real === realOr(CONFIG_PATH) || real.startsWith(realOr(path.join(os.homedir(), '.atlas')) + path.sep))
+    throw new Error(`${file} is the kit's own config or in its folder, which hold its key. Nothing was uploaded.`);
+  let fd;
+  try {
+    // Not blocking, so a named pipe is refused rather than waited on.
+    fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    throw new Error(error.code === 'ELOOP' ? `${file} is a link. Name the file itself.` : `Cannot read ${file} (${error.code})`);
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${file} is not a file`);
+    if (st.size > max) throw new Error(tooBig);
+    // Never more than its size and one byte, so a file that grows while it is read is caught, not read to its end.
+    const bytes = Buffer.alloc(st.size + 1);
+    let got = 0;
+    for (let n; got < bytes.length && (n = fs.readSync(fd, bytes, got, bytes.length - got, got)) > 0; ) got += n;
+    if (got !== st.size) throw new Error(`${file} changed while it was read. Try again once it is finished.`);
+    return bytes.subarray(0, got);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
@@ -84,13 +127,26 @@ async function boardImage({ path: file, ...rest }, agent) {
   if (typeof file !== 'string' || !file) throw new Error('path is required');
   const type = IMAGE_TYPES[path.extname(file).toLowerCase()];
   if (!type) throw new Error('Use a .png, .jpg, .gif or .webp file');
-  const bytes = fs.readFileSync(file);
-  if (bytes.length > 4 * 1024 * 1024) throw new Error('Images are limited to 4 MB; resize or crop it first');
+  const bytes = readLocal(file, 4 * 1024 * 1024, 'Images are limited to 4 MB; resize or crop it first');
   const { url } = await api('board_upload_url', { id: rest.id, project: rest.project }, agent);
   const res = await fetch(url, { method: 'POST', headers: { 'content-type': type }, body: bytes, signal: AbortSignal.timeout(60_000) });
   const up = await res.json().catch(() => ({}));
   if (!res.ok || !up.storageId) throw new Error(up.error || `Upload failed (HTTP ${res.status})`);
   return api('board_image', { ...rest, storageId: up.storageId }, agent);
+}
+
+const FILE_TYPES = { ...IMAGE_TYPES, '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json', '.zip': 'application/zip' };
+
+/** Upload a local file to a row's page, the one place a row's files live, then add it to the row's files property. */
+async function rowFile({ path: file, ...rest }, agent) {
+  if (typeof file !== 'string' || !file) throw new Error('path is required');
+  const bytes = readLocal(file, 100 * 1024 * 1024, 'Files are limited to 100 MB');
+  if (!bytes.length) throw new Error('Choose a file with content');
+  const { pageId } = await api('db_row_files', { database: rest.database, row: rest.row, property: rest.property }, agent);
+  const { uploadAttachment } = await import('./atlas-knowledge.mjs');
+  const contentType = FILE_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
+  const up = await uploadAttachment({ url: URL_, key: KEY, agent }, bytes, { name: path.basename(file), contentType }, { docId: pageId });
+  return api('db_row_files', { ...rest, files: [up.storageId] }, agent);
 }
 
 // ------------------------------------------------------------ transport

@@ -57,73 +57,90 @@ export const save = mutation({
     dailyLimit: v.optional(v.number()),
   },
   returns: v.id('databaseForms'),
-  handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId, true);
-    if (
-      !a.name.trim() ||
-      a.name.length > 100 ||
-      a.fields.length > 100 ||
-      new Set(a.fields.map((f) => f.propertyId)).size !== a.fields.length ||
-      a.thankYou.length > 2000
-    )
-      fail('bad_request', 'Invalid form');
-    for (const f of a.fields) {
-      const p = database.properties.find((p) => p.id === f.propertyId);
-      if (!p || !publicTypes.includes(p.type) || !f.label.trim() || f.label.length > 200 || f.help.length > 1000)
-        fail('bad_request', 'Invalid form field');
-    }
-    if (a.fields.some((f) => Object.prototype.hasOwnProperty.call(a.defaults ?? {}, f.propertyId)))
-      fail('bad_request', 'Defaults belong to hidden properties');
-    validateValues(database.properties, a.defaults);
-    if (
-      database.properties.some((p) => p.type === 'files' && Array.isArray(a.defaults[p.id]) && a.defaults[p.id].length)
-    )
-      fail('bad_request', 'Forms cannot preset files');
-    if (a.redirect) {
-      try {
-        if (!['http:', 'https:'].includes(new URL(a.redirect).protocol) || a.redirect.length > 2000) throw new Error();
-      } catch {
-        fail('bad_request', 'Use an http or https redirect');
-      }
-    }
-    if (
-      a.dailyLimit !== undefined &&
-      (!Number.isInteger(a.dailyLimit) || a.dailyLimit < 1 || a.dailyLimit > FORM_DAILY_MAX)
-    )
-      fail('bad_request', `Allow between 1 and ${FORM_DAILY_MAX.toLocaleString('en-GB')} responses a day`);
-    const patch = {
-      name: a.name.trim(),
-      fields: a.fields,
-      defaults: a.defaults,
-      thankYou: a.thankYou || 'Thank you. Your response has been received.',
-      redirect: a.redirect || undefined,
-    };
-    const dailyLimit = a.dailyLimit;
-    const forms = await listFormsFor(ctx, me, a.databaseId);
-    if (a.formId) {
-      const form = forms.find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
-      // Leaving the limit out keeps the one the form has.
-      await ctx.db.patch('databaseForms', form._id, { ...patch, dailyLimit: dailyLimit ?? form.dailyLimit });
-      await ctx.db.patch('members', form.actorId, { name: `Form: ${patch.name}` });
-      return form._id;
-    }
-    if (forms.length >= 50) fail('bad_request', 'Use at most 50 forms');
-    const actorId = await ctx.db.insert('members', {
-      workspaceId: me.workspaceId,
-      name: `Form: ${patch.name}`,
-      kind: 'agent',
-      role: 'member',
-    });
-    return ctx.db.insert('databaseForms', {
-      workspaceId: me.workspaceId,
-      databaseId: a.databaseId,
-      ...patch,
-      dailyLimit,
-      enabled: false,
-      actorId,
-    });
+  handler: async (ctx, { databaseId, ...a }) => {
+    const { me, database } = await signed(ctx, databaseId, true);
+    return saveFormFor(ctx, me, database, a);
   },
 });
+export type FormInput = {
+  formId?: Id<'databaseForms'>;
+  name: string;
+  fields: FormField[];
+  defaults: Values;
+  thankYou: string;
+  redirect?: string;
+  dailyLimit?: number;
+};
+/** Makes or changes a form. It starts unpublished: publishing it is a person's to do. Needs edit access, which the
+ *  caller has checked. */
+export async function saveFormFor(ctx: MutationCtx, me: Doc<'members'>, database: Doc<'databases'>, a: FormInput) {
+  if (
+    !a.name.trim() ||
+    a.name.length > 100 ||
+    a.fields.length > 100 ||
+    new Set(a.fields.map((f) => f.propertyId)).size !== a.fields.length ||
+    a.thankYou.length > 2000
+  )
+    fail('bad_request', 'Invalid form');
+  for (const f of a.fields) {
+    const p = database.properties.find((p) => p.id === f.propertyId);
+    if (!p || !publicTypes.includes(p.type) || !f.label.trim() || f.label.length > 200 || f.help.length > 1000)
+      fail('bad_request', 'Invalid form field');
+  }
+  if (a.fields.some((f) => Object.prototype.hasOwnProperty.call(a.defaults ?? {}, f.propertyId)))
+    fail('bad_request', 'Defaults belong to hidden properties');
+  validateValues(database.properties, a.defaults);
+  if (
+    database.properties.some((p) => {
+      const preset = a.defaults[p.id];
+      return p.type === 'files' && Array.isArray(preset) && preset.length > 0;
+    })
+  )
+    fail('bad_request', 'Forms cannot preset files');
+  if (a.redirect) {
+    try {
+      if (!['http:', 'https:'].includes(new URL(a.redirect).protocol) || a.redirect.length > 2000) throw new Error();
+    } catch {
+      fail('bad_request', 'Use an http or https redirect');
+    }
+  }
+  if (
+    a.dailyLimit !== undefined &&
+    (!Number.isInteger(a.dailyLimit) || a.dailyLimit < 1 || a.dailyLimit > FORM_DAILY_MAX)
+  )
+    fail('bad_request', `Allow between 1 and ${FORM_DAILY_MAX.toLocaleString('en-GB')} responses a day`);
+  const patch = {
+    name: a.name.trim(),
+    fields: a.fields,
+    defaults: a.defaults,
+    thankYou: a.thankYou || 'Thank you. Your response has been received.',
+    redirect: a.redirect || undefined,
+  };
+  const dailyLimit = a.dailyLimit;
+  const forms = await listFormsFor(ctx, me, database._id);
+  if (a.formId) {
+    const form = forms.find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
+    // Leaving the limit out keeps the one the form has.
+    await ctx.db.patch('databaseForms', form._id, { ...patch, dailyLimit: dailyLimit ?? form.dailyLimit });
+    await ctx.db.patch('members', form.actorId, { name: `Form: ${patch.name}` });
+    return form._id;
+  }
+  if (forms.length >= 50) fail('bad_request', 'Use at most 50 forms');
+  const actorId = await ctx.db.insert('members', {
+    workspaceId: me.workspaceId,
+    name: `Form: ${patch.name}`,
+    kind: 'agent',
+    role: 'member',
+  });
+  return ctx.db.insert('databaseForms', {
+    workspaceId: me.workspaceId,
+    databaseId: database._id,
+    ...patch,
+    dailyLimit,
+    enabled: false,
+    actorId,
+  });
+}
 export const publish = mutation({
   args: {
     databaseId: v.id('databases'),
@@ -154,14 +171,22 @@ export const remove = mutation({
   args: { databaseId: v.id('databases'), formId: v.id('databaseForms') },
   returns: v.null(),
   handler: async (ctx, a) => {
-    const { me } = await signed(ctx, a.databaseId, true);
-    const form =
-      (await listFormsFor(ctx, me, a.databaseId)).find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
-    await ctx.db.delete('databaseForms', form._id);
-    await ctx.db.patch('members', form.actorId, { removed: true });
+    const { me, database } = await signed(ctx, a.databaseId, true);
+    await removeFormFor(ctx, me, database, a.formId);
     return null;
   },
 });
+export async function removeFormFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  formId: Id<'databaseForms'>,
+) {
+  const form =
+    (await listFormsFor(ctx, me, database._id)).find((f) => f._id === formId) ?? fail('not_found', 'No such form');
+  await ctx.db.delete('databaseForms', form._id);
+  await ctx.db.patch('members', form.actorId, { removed: true });
+}
 export const watch = mutation({
   args: { databaseId: v.id('databases'), watching: v.boolean() },
   returns: v.null(),

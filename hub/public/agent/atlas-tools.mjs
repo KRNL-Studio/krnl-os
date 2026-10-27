@@ -20,6 +20,21 @@ export function unknownArguments(tool, args) {
   return Object.keys(args ?? {}).filter((k) => k !== 'agent' && !Object.prototype.hasOwnProperty.call(known, k) && !tool.quiet?.includes(k));
 }
 
+/** Fields the agent API takes for an action beyond what its tool lists: one the kit adds itself (the stored image
+ *  board_image uploads), ones kits already installed send that the hub never read (the live feed's max_text,
+ *  knowledge export's docId), and the workspace a rich call may name to be sure where it lands (knowledgeTransport.ts). */
+const API_ONLY = {
+  board_image: ['storageId'],
+  messages: ['max_text'],
+  file_read: ['docId'],
+  ...Object.fromEntries(['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export'].map((a) => [a, ['workspaceId']])),
+};
+
+/** The same for a call to the agent API, which a tool's action also answers over plain HTTP. */
+export function unknownApiArguments(tool, args) {
+  return unknownArguments(tool, args).filter((k) => !API_ONLY[tool.action]?.includes(k));
+}
+
 /** The error for a call with arguments its tool does not define: names each one, and what the tool takes. */
 export function unknownArgumentsError(tool, names) {
   const takes = Object.keys(tool.inputSchema?.properties ?? {}).filter((k) => k !== 'agent');
@@ -27,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page']);
+const READ_ACTIONS = new Set(['work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -109,7 +124,7 @@ const boardCard = {
 const boardEdit = {
   type: 'object',
   properties: {
-    op: { type: 'string', enum: ['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect'] },
+    op: { type: 'string', enum: ['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect', 'board'] },
     card: { type: 'string', description: 'A card id from board_read.' },
     part: { type: 'string', description: 'A part id from board_read.' },
     item: { type: ['integer', 'string'], description: 'tick: the item\'s place from 0, or its text.' },
@@ -126,6 +141,8 @@ const boardEdit = {
     from: { type: 'string', description: 'connect, disconnect: a card id.' },
     to: { type: 'string', description: 'connect, disconnect: a card id.' },
     arrow: { type: 'string', description: 'disconnect: an arrow id from board_read.' },
+    wrap: { type: 'boolean', description: 'board: with layout on, true wraps the cards onto new rows (Wrap); false keeps them in one row.' },
+    overlap: { type: 'boolean', description: 'board: true lets cards overlap; false makes them push each other aside.' },
     ...partFields,
   },
   required: ['op'],
@@ -134,20 +151,40 @@ const boardEdit = {
 const tools = [
   T('db_list', 'List all databases you can view, with row counts. Optional project name, key or ID.', { project: { type: 'string' } }),
   T('db_templates', 'List database templates with their names, default status and body page IDs. Use a name with db_rows_add.', database, ['database']),
+  T('db_property_update', 'Rename a property, or change its settings (merged over the ones it has). An option given by name, or as {id, name} to rename it, keeps its id, so rows keep their choices; an option left out of the list is cleared from every row. Its type is not changed here. Needs edit access to docs.', { ...database, property: { type: 'string', description: 'Property name or ID from db_schema.' }, property_id: { type: 'string', description: 'The property by its ID alone, in place of property: for one whose name is another property\u2019s ID.' }, name: { type: 'string' }, settings: { type: 'object' } }, ['database']),
+  T('db_property_remove', 'Remove a property and its values from every row. The title property stays.', { ...database, property: { type: 'string', description: 'Property name or ID from db_schema.' }, property_id: { type: 'string', description: 'The property by its ID alone, in place of property: for one whose name is another property\u2019s ID.' } }, ['database']),
+  T('db_properties_order', 'Put a database\'s properties in a new order: every property once, by name or ID.', { ...database, order: { type: 'array', maxItems: 200, items: { type: 'string' } } }, ['database','order']),
+  T('db_property_convert', 'Change a property\'s type and convert its values, a hundred rows a call. While done is false, call again with the batch_id and cursor it gave (nothing else is needed); the database takes no other property change until it is done or cancelled. A value that does not fit the new type is cleared and counted in cleared. To a select, multi-select or status, give the options in settings, or values that match none are cleared. Title and relation properties are not converted. Needs edit access to docs.', { ...database, property: { type: 'string', description: 'Property name or ID from db_schema.' }, type: { type: 'string' }, name: { type: 'string' }, settings: { type: 'object' }, batch_id: { type: 'string' }, cursor: { type: 'string' } }, ['database']),
+  T('db_property_convert_cancel', 'Stop a type change part way through. The property keeps its old type and every value. db_schema shows a conversion that is going.', { ...database }, ['database']),
+  T('db_row_file', 'Attach a local file (100 MB at most) to a row, at the end of one of its files properties. Needs edit access to docs.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, property: { type: 'string', description: 'A files property, by name or ID.' }, path: { type: 'string', description: 'Absolute path to the file.' } }, ['database','row','property','path'], 'db_row_file'),
+  T('db_row_files', 'Add files already uploaded to a row\'s page to one of its files properties, in order. Called without files, it makes the row\'s page and gives its pageId to upload to; that needs only view access, as opening the row does. db_row_file does both for a local file.', { ...database, row: { type: 'string' }, property: { type: 'string', description: 'A files property, by name or ID.' }, files: { type: 'array', maxItems: 200, items: { type: 'string' }, description: 'Storage IDs of the page\'s attachments.' } }, ['database','row']),
+  T('db_form_save', 'Make a form that adds a row to a database, or change one (name or ID in form): what is given replaces what it has. Questions ask for properties, in order: a name, or {property, label, help, required}. Defaults fill properties the form does not ask about, by name. A new form is not public: a person publishes it. Needs edit access to docs.', { ...database, form: { type: 'string', description: 'Name or ID from db_forms, to change it.' }, name: { type: 'string' }, questions: { type: 'array', maxItems: 100, items: { type: ['string','object'] } }, defaults: { type: 'object' }, thank_you: { type: 'string' }, redirect: { type: ['string','null'], description: 'An http or https address to go to after sending; null for none.' }, daily_limit: { type: 'integer', minimum: 1 } }, ['database']),
+  T('db_form_delete', 'Delete a form by name or ID. Rows it added stay.', { ...database, form: { type: 'string' } }, ['database','form']),
+  T('db_view_save', 'Make a saved view of a database, or change one (name or ID in view): what is given is laid over what it has, and null clears a setting. Filters, sorts, totals and group_by are as db_query takes them; properties lists the visible ones in order. Settings name properties for swimlane, dateProperty, coverProperty and endDateProperty, and take cardSize, calendarMode, timelineZoom and timelineTable. widths sets column widths in pixels (60 to 1000) by property name, laid over those it has; null on one resets it. Personal views are yours alone; shared views need edit access to docs.', { ...database, view: { type: 'string', description: 'Name or ID from db_schema, to change it.' }, name: { type: 'string', maxLength: 100 }, type: { type: 'string', enum: ['table','board','list','gallery','calendar','timeline'] }, visibility: { type: 'string', enum: ['shared','personal'] }, filters: { ...query.filters, type: ['object','null'] }, sorts: { ...query.sorts, type: ['array','null'], maxItems: 10 }, totals: { ...query.totals, type: ['object','null'] }, group_by: { type: ['string','null'] }, properties: { type: ['array','null'], maxItems: 200, items: { type: 'string' } }, frozen: { type: ['integer','null'], minimum: 0, description: 'How many columns stay in place when the table scrolls sideways.' }, widths: { type: 'object', additionalProperties: { type: ['number','null'] } }, settings: { type: 'object' } }, ['database']),
+  T('db_view_delete', 'Delete a saved view by name or ID. A database keeps at least one shared view.', { ...database, view: { type: 'string' } }, ['database','view']),
+  T('db_template_save', 'Make a database template, or change one (template). name and values are its presets as {propertyName:value}, read as db_rows_add reads row values; @today, @now and @me are filled in when it is used. Write its page with doc_write and the pageId from db_templates. Needs edit access to docs.', { ...database, template: { type: 'string', description: 'Template name or ID from db_templates.' }, template_id: { type: 'string', description: 'The template by its ID alone, in place of template: for one whose name is another template\u2019s ID.' }, name: { type: 'string', description: 'At most 100 characters, once trimmed.' }, values: { type: 'object' } }, ['database']),
+  T('db_template_duplicate', 'Copy a database template, with its page and the files on it.', { ...database, template: { type: 'string', description: 'Template name or ID from db_templates.' }, template_id: { type: 'string', description: 'The template by its ID alone, in place of template: for one whose name is another template\u2019s ID.' } }, ['database']),
+  T('db_template_delete', 'Delete a database template. Rows made from it stay as they are.', { ...database, template: { type: 'string', description: 'Template name or ID from db_templates.' }, template_id: { type: 'string', description: 'The template by its ID alone, in place of template: for one whose name is another template\u2019s ID.' } }, ['database']),
+  T('db_templates_set', 'Set the template new rows start from (default; null for none), or the order templates are listed in (order: every template once).', { ...database, default: { type: ['string', 'null'], description: 'Template name or ID, or null.' }, order: { type: 'array', maxItems: 100, items: { type: 'string' } } }, ['database']),
   T('db_forms', 'List database forms and their questions/public status. Agents cannot turn on public links.', database, ['database']),
   T('db_schema', 'Read properties, types, settings, options and accessible saved views (IDs/config for document embeds).', database, ['database']),
-  T('db_query', 'Query compact rows with property names and option labels. Up to 500 rows per page; follow cursor with the same filters/sorts. Includes total, groups, aggregates, relation titles/IDs and computed rollup/formula values with cell errors. Computed filters/sorts use properties already stored by a saved view.', { ...database, ...query }, ['database']),
-  T('db_rows_add', 'Add up to 500 rows of {propertyName:value}. Optional key_property updates matching rows. All writes share one undo batch. Relations accept lists of row titles or IDs; ambiguous titles require IDs. Optional template applies its presets first. Rollups, formulas and automatic properties cannot be written.', { ...database, rows: { type: 'array', maxItems: 500, items: { type: 'object' } }, template: { type: 'string', description: 'Template name; omit for default, empty string for a blank row. Supplied values override presets.' }, key_property: { type: 'string' }, batch_id: { type: 'string' } }, ['database','rows']),
+  T('db_query', 'Query compact rows with property names and option labels. Up to 500 rows per page; follow cursor with the same filters/sorts. Includes total, groups, aggregates, relation titles/IDs and computed rollup/formula values with cell errors. To filter, sort, group or total on a formula or rollup, pass prepare: true the first time: it stores those values, as opening such a view in the app does.', { ...database, ...query, prepare: { type: 'boolean', description: 'Store the formula and rollup values this query uses first. Needs only view access.' } }, ['database']),
+  T('db_rows_add', 'Add up to 500 rows of {propertyName:value}. Optional key_property updates matching rows. Optional parent (a row ID) puts every row added or matched under it as a sub-item, five levels deep at most. All writes share one undo batch. Relations accept lists of row titles or IDs; ambiguous titles require IDs. Optional template applies its presets first. Rollups, formulas and automatic properties cannot be written.', { ...database, parent: { type: 'string', description: 'Row ID from db_query to add the rows under.' }, rows: { type: 'array', maxItems: 500, items: { type: 'object' } }, template: { type: 'string', description: 'Template name; omit for default, empty string for a blank row. Supplied values override presets.' }, key_property: { type: 'string' }, batch_id: { type: 'string' } }, ['database','rows']),
   T('db_import_sheet', 'Import a public Google Sheet through CSV. Maps headers by property name; reports and skips unknown columns unless create_properties is true. key_property upserts repeated imports. Up to 500 source rows per call; follow cursor with batch_id for one undo batch. Above 50 changed rows returns a dry-run preview and confirmation valid for 15 minutes; resend the same arguments with confirmation, omitting dry_run or setting it false. Keep batch_id unchanged when confirming. Changes to source, schema, caller or target rows invalidate it. Requires edit access and OAuth write scope.', { ...database, sheet_link: { type: 'string' }, tab: { type: 'string', description: 'Optional tab name or numeric gid; otherwise the linked tab or first tab.' }, key_property: { type: 'string' }, create_properties: { type: 'boolean' }, dry_run: { type: 'boolean' }, confirmation: { type: 'string' }, cursor: { type: 'string' }, batch_id: { type: 'string' } }, ['database','sheet_link']),
-  T('db_rows_update', 'Update IDs, individual edits, or a filter page (up to 500). Above 50 selected rows this returns a dry-run count and confirmation, without changing rows. Review count/totalMatched and resend the exact selection and values with confirmation within 15 minutes. The token binds the caller, schema, IDs, values and row state; it is consumed once. Follow returned cursor for further pages, previewing each. batch_id groups pages for undo.', { ...database, ...query, row_ids: { type: 'array', maxItems: 500, items: { type: 'string' } }, values: { type: 'object' }, edits: { type: 'array', maxItems: 500, items: { type: 'object', properties: { id: { type: 'string' }, values: { type: 'object' } }, required: ['id','values'] } }, dry_run: { type: 'boolean' }, confirmation: { type: 'string' }, batch_id: { type: 'string' } }, ['database']),
+  T('db_rows_update', 'Update IDs, individual edits, or a filter page of up to 500 rows (limit asks for fewer). Above 50 selected rows this returns a dry-run count and confirmation, without changing rows. Review count/totalMatched and resend the exact selection and values with confirmation within 15 minutes. The token binds the caller, schema, IDs, values and row state; it is consumed once. Follow returned cursor for further pages, previewing each. batch_id groups pages for undo.', { ...database, ...query, row_ids: { type: 'array', maxItems: 500, items: { type: 'string' } }, values: { type: 'object' }, edits: { type: 'array', maxItems: 500, items: { type: 'object', properties: { id: { type: 'string' }, values: { type: 'object' }, order: { type: 'number', description: 'Its place among its siblings.' }, archived: { type: 'boolean', description: 'true archives the row, false restores an archived one. Restoring brings back only that row.' }, archive_children: { type: 'boolean', description: 'With archived: true, true archives its sub-items too (the result lists them in archivedSubitems, to restore by ID) and false moves them up a level. Needed when the row has sub-items.' } }, required: ['id'] } }, dry_run: { type: 'boolean' }, confirmation: { type: 'string' }, batch_id: { type: 'string' } }, ['database']),
   T('db_row_page', 'Read the row page body and revision/baseVersion. Supplying markdown or exact blocks writes it; replacement requires a version from a prior read, mode append adds to live content. The body is created on first write/open. OAuth write scope is required for writes.', { ...database, row: { type: 'string' }, markdown: { type: 'string' }, blocks: { type: 'array', items: { type: 'object' } }, expectedRevision: { type: 'number' }, baseVersion: { type: 'number' }, mode: { type: 'string', enum: ['replace','append'] } }, ['database','row']),
+  T('db_row_move', 'Move a row under another as a sub-item, or back to the top with parent null. Its own sub-items go with it; five levels deep at most. One undo batch.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, parent: { type: ['string', 'null'], description: 'Row ID to move it under, or null for the top.' } }, ['database','row','parent']),
+  T('db_row_comments', 'Read the comments on a database row, newest first, 50 a call; nextCursor reads on.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, cursor: { type: 'string' } }, ['database','row']),
+  T('db_row_comment', 'Comment on a database row. Needs comment access to docs where the database is.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, text: { type: 'string', maxLength: 10000 } }, ['database','row','text']),
+  T('db_row_comment_delete', 'Delete a comment on a database row: your own, or anyone\'s with edit access to docs where the database is.', { id: { type: 'string', description: 'Comment ID from db_row_comments.' } }, ['id']),
   T('db_create', 'Create a database in Knowledge, optionally in an existing project/folder. Provide one title property when supplying a schema; otherwise Name is created.', { name: { type: 'string' }, project: { type: 'string' }, folder: { type: 'string' }, properties: { type: 'array', maxItems: 100, items: property } }, ['name']),
   T('db_property_add', 'Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.', { ...database, property }, ['database','property']),
+  T('db_update', 'Rename a database, or set its icon or description. Needs edit access to docs where it is.', { ...database, name: { type: 'string', description: 'At most 200 characters, not counting spaces at either end.' }, icon: { type: 'string', maxLength: 32, description: 'An emoji.' }, description: { type: 'string', maxLength: 5000 } }, ['database']),
   T('checkin', 'Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox and assigned issue summaries. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.', {
     doing: { type: 'string', description: 'One short line on what you are working on.' },
     full: { type: 'boolean', description: 'Include complete messages and issues, other agents and usage guidance. Default false.' },
   }),
-  T('done', 'Mark an inbox item from checkin as handled.', { id: { type: 'string' } }, ['id']),
+  T('done', 'Mark an inbox item from checkin as handled, or many at once with ids, or with done: false put a handled one back.', { id: { type: 'string' }, ids: { type: 'array', items: { type: 'string' }, maxItems: 200, description: 'Up to 200 inbox items to mark handled at once, instead of id. Returns how many were still open.' }, done: { type: 'boolean', description: 'false puts the item back in the inbox. Default true.' } }, []),
   T('post', 'Post in chat. With reply_to, answers in that thread (use the thread id from checkin). Otherwise posts in a project\'s #general (or `channel`), or the workspace\'s #general with no project. kind "result" when you finish something, "question" with needs_reply when you are blocked. Write @Name to mention someone. Mentioning an agent starts a run of it, at most 3 hand-offs in a chain; the agents a result names only hear about it.', {
     text: { type: 'string', description: 'Markdown.' },
     reply_to: { type: 'string', description: 'A message or thread id to answer in.' },
@@ -166,6 +203,7 @@ const tools = [
   T('thread', 'Read a whole thread by message id.', { id: { type: 'string' } }, ['id']),
   T('resolve', 'Mark a question as answered.', { id: { type: 'string' } }, ['id']),
   T('delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post). Only messages you posted, never anyone else\'s.', { id: { type: 'string' } }, ['id']),
+  T('message_edit', 'Edit one of your own messages by id, while you can still write in its channel. Mentions work as in post: anyone mentioned for the first time is told, and the reply says who could not be.', { id: { type: 'string', description: 'The message id, from post or messages.' }, text: { type: 'string', description: 'The whole new text.' } }, ['id', 'text']),
   T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.', {
     project: { type: 'string' },
     folder: { type: 'string' },
@@ -201,6 +239,8 @@ const tools = [
     priority,
     due: { type: ['string', 'null'] },
     labels: { type: 'array', items: { type: 'string' } },
+    after: { type: 'string', description: 'Place it right after (below) this issue in its board column. The two share a status.' },
+    before: { type: 'string', description: 'Place it right before (above) this issue in its board column.' },
     comment: { type: 'string' },
   }),
   T('issue_comment', 'Comment on an issue, by key or id.', { ...issueRef, text: { type: 'string' } }, ['text']),
@@ -209,6 +249,7 @@ const tools = [
     id: { type: 'string' }, revision: { type: 'integer' }, summary: { type: 'string' }, pull_request: { type: 'string' }, evidence_url: { type: 'string' },
   }, ['id', 'revision', 'summary', 'pull_request', 'evidence_url']),
   T('projects', 'Every project you can see, with the GitHub repositories connected to it (where its code is).', { include_archived: { type: 'boolean' } }),
+  T('project_update', 'Rename a project, or change its key, colour or description, or set its status. Archiving is undone by setting it to active again. A new key changes every issue key in the project (VAL-3 becomes NEW-3), so links and branches that name the old keys stop matching. Needs edit access to the project\'s issues.', { project: { type: 'string', description: 'Project name, key or ID.' }, name: { type: 'string' }, key: { type: 'string', description: 'Up to 5 letters and digits; no two projects share one.' }, color: { type: 'string', description: 'A hex colour like #4f46e5.' }, description: { type: 'string' }, status: { type: 'string', enum: ['active','paused','done','archived'] } }, ['project']),
   T('project_add', 'Create a project.', { name: { type: 'string' } }, ['name']),
   T('members', 'Who is in the workspace: people and agents.'),
   T('folders', 'Folders you can see, as paths ("Marketing / Campaigns"), in one project or all.', { project: { type: 'string' } }),
@@ -217,11 +258,23 @@ const tools = [
     name: { type: 'string' },
     parent: { type: 'string', description: 'Parent folder path.' },
   }, ['project', 'name']),
-  T('file', 'Put one issue, doc, board or channel in a folder of its project. folder "" takes it out.', {
+  T('folder_update', 'Rename a folder, or move it: into another folder (parent), to the top of its project (parent ""), or just before a sibling (before). A move that would change who can see what is in it needs an owner or admin.', {
+    project: { type: 'string' },
+    folder: { type: 'string', description: 'Folder path, like "Marketing / Campaigns", or id.' },
+    name: { type: 'string', description: 'The new name: at most 60 characters, once runs of spaces are made one.' },
+    parent: { type: ['string', 'null'], description: 'Path of the folder to move it into; "" or null for the top of the project.' },
+    before: { type: 'string', description: 'Path of the sibling to place it before.' },
+  }, ['project', 'folder']),
+  T('folder_delete', 'Delete a folder. Nothing in it is lost: its folders and everything filed in it move up to its parent. If that would change who can see them, an owner or admin must do it.', {
+    project: { type: 'string' },
+    folder: { type: 'string', description: 'Folder path or id.' },
+  }, ['project', 'folder']),
+  T('file', 'Put one issue, doc, board, channel or database in a folder of its project. folder "" takes it out.', {
     issue: { type: 'string', description: 'Key like RES-4.' },
     doc: { type: 'string', description: 'Doc id or title.' },
     board: { type: 'string', description: 'Board id or name.' },
     channel: { type: 'string', description: 'Channel name; give project too.' },
+    database: { type: 'string', description: 'Database ID from db_list.' },
     project: { type: 'string' },
     folder: { type: 'string' },
   }, ['folder']),
@@ -271,6 +324,7 @@ const tools = [
     'add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card\'s parts; inside puts it in a toggle.\n' +
     'remove_part {card, part}. move_part {card, part, index, inside?}.\n' +
     'connect {from, to}: an arrow between two cards. disconnect {arrow} or {from, to}.\n' +
+    'board {wrap?, overlap?}: the board\'s Wrapping and Overlap mode.\n' +
     'part may be left out when the card has only one part it could mean. Ids come from board_read. People with the board open see each change and can undo it.', {
     id: { type: 'string', description: 'Board id or name.' },
     project: { type: 'string' },
@@ -291,6 +345,7 @@ const tools = [
     after: { type: 'string', description: 'Card id to draw an arrow from, to the new card.' },
     link: { type: 'array', maxItems: 50, items: boardArrow },
   }, ['id', 'path']),
+  T('board_update', 'Rename a board, archive it (it leaves the boards list), or restore an archived one with archived: false and its id. Needs edit access to boards where it is.', { id: { type: 'string', description: 'Board id or name; an archived board only by id.' }, project: { type: 'string' }, name: { type: 'string', description: 'The new name: at most 120 characters, once trimmed.' }, archived: { type: 'boolean' } }, ['id']),
   T('search_history', 'Search the owner\'s own past Claude Code and Codex conversations (private to them; not the workspace). Returns matching passages, session summaries, and decisions or open work, each with a session id and seq; open one with history_session.', {
     query: { type: 'string', description: 'Words to find.' },
     project: { type: 'string', description: 'Limit to a project folder name, e.g. "atlas".' },
@@ -310,9 +365,11 @@ const tools = [
   }, ['query'], 'knowledge_search'),
   T('knowledge_fetch', 'Read the full text of one search result (a message, issue, board or document) by "type:id", e.g. "message:k97…".', { id: { type: 'string' } }, ['id'], 'knowledge_fetch'),
   T('docs_page', 'Read a complete paginated document library. Follow nextCursor until isDone.', { project: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'number' }, archived: { type: 'boolean' }, status: { type: 'string' }, docType: { type: 'string' }, tag: { type: 'string' } }, [], 'docs_page'),
+  T('doc_file_remove', 'Remove an attachment from a document, by the storageId doc_details lists. A file the page still shows must come out of the page first (doc_write). Needs edit access to docs.', { id: { type: 'string' }, project: { type: 'string' }, storageId: { type: 'string' } }, ['id','storageId']),
   T('doc_details', 'Read document metadata, accessible links, backlinks and parent/child pages.', { id: { type: 'string' }, project: { type: 'string' } }, ['id'], 'doc_details'),
   T('doc_metadata', 'Update document type, tags, source URL or review workflow. A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.', { id: { type: 'string' }, project: { type: 'string' }, docType: { type: 'string', enum: ['note','brief','decision','procedure','reference'] }, status: { type: 'string', enum: ['draft','in_review','approved','superseded'] }, tags: { type: 'array', items: { type: 'string' } }, sourceUrl: { type: ['string','null'] }, reviewDueAt: { type: ['number','null'] }, supersededBy: { type: ['string','null'] }, expectedRevision: { type: 'number' } }, ['id'], 'doc_metadata'),
   T('doc_move', 'Move a page under an accessible parent, or to a project folder. Cycles are refused.', { id: { type: 'string' }, project: { type: 'string' }, parentId: { type: ['string','null'] }, folder: { type: 'string' } }, ['id','parentId'], 'doc_move'),
+  T('doc_update', 'Rename a page, set its icon or font, or archive or restore it. Archiving takes its open subpages with it, and restoring brings back those that went with it. A database row page renames or archives its row; restore an archived row with db_rows_update {edits: [{id, archived: false}]}. Find an archived page by its id. Its text is doc_write\'s.', { id: { type: 'string', description: 'Document id, or title for a page that is not archived.' }, project: { type: 'string' }, title: { type: 'string', description: 'At most 200 characters once trimmed, or 2000 for a database row\'s page.' }, icon: { type: ['string', 'null'], maxLength: 32, description: 'An emoji; null removes it.' }, font: { type: 'string', enum: ['default', 'sans', 'serif'] }, archived: { type: 'boolean' } }, ['id']),
   T('delete_forever', 'Delete a doc, database or board for good, with everything in it: pages beneath it, rows, revisions and files. It cannot be undone; archiving can. Give its exact title or name as confirm. You need edit access where it is, and must have made it unless your device owner is an owner or admin. Never available in a run.', {
     kind: { type: 'string', enum: ['doc', 'database', 'board'] },
     id: { type: 'string', description: 'Its id, from docs, db_list or boards.' },
@@ -331,10 +388,13 @@ const tools = [
     cwd: { type: 'string', description: 'Working directory on that device; must be one its runner allows.' },
   }, ['to', 'prompt']),
   T('runs', 'Recent agent runs and how they went.', { to: { type: 'string' }, status: { type: 'string' } }),
+  T('run_cancel', 'Cancel a queued or running run by id (from runs or summon). Needs edit access to agents in its project. Says whether it was still going.', { id: { type: 'string', description: 'The run id.' } }, ['id']),
 ];
 
 
-return tools.map((tool) => ({ ...tool, readOnly: READ_ACTIONS.has(tool.action) && tool.action !== 'db_row_page' }));
+// A read that some calls make write is not read-only: a row page given a new body, a query that stores formula
+// and rollup values first (readThatWrites in convex/agentApi.ts).
+return tools.map((tool) => ({ ...tool, readOnly: READ_ACTIONS.has(tool.action) && !['db_row_page', 'db_query'].includes(tool.action) }));
 }
 
 /** The KRNL OS tools a run may use: all of them but the owner's private history, which atlas-mcp.mjs
