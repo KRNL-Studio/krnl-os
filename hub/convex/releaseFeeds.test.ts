@@ -4,7 +4,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { linksOf } from './whatChanged';
-import { seal } from './lib/whatChanged';
+import { seal, unseal } from './lib/whatChanged';
 import { dropRepo, sending } from './lib/releaseFeeds';
 import { sha256 } from './keys';
 
@@ -72,7 +72,8 @@ async function world() {
     commands.push(body.command);
     if (body.command !== 'github.capture')
       return Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } });
-    expect(new Headers(init.headers).get('authorization')).toBe('Bearer scoped-secret');
+    // The product's token, or the one that replaces it when the product is enabled again.
+    expect(['Bearer scoped-secret', 'Bearer rotated-secret']).toContain(new Headers(init.headers).get('authorization'));
     sent.push(body);
     return Response.json(state.reply);
   });
@@ -544,18 +545,20 @@ test('a change refused while its product is re-enabled goes again with the new t
   const link = async () => linksOf((await w.t.run((ctx) => ctx.db.get('projects', w.projectId)))!)[0];
   // Re-enabling revokes the old token before the new one is saved.
   const until = Date.now() + 60_000;
-  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'enabling', until } }));
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'enabling', until, productId: 'tool-product' } }),
+  );
   w.state.reply = refused;
   await w.send('pull_request', merged());
   const [row] = await w.queue();
-  expect(row).toMatchObject({ state: 'waiting', tries: 0 });
+  expect(row).toMatchObject({ state: 'waiting', tries: 0, relinks: 1 });
   expect(row.due).toBeGreaterThanOrEqual(until);
   // The new token is saved, and the change goes with it.
   const saved = await link();
   await w.t.run((ctx) =>
     ctx.db.patch('projects', w.projectId, {
       whatChangedLease: undefined,
-      whatChanged: [{ ...saved, credential: seal('scoped-secret', w.projectId) }],
+      whatChanged: [{ ...saved, credential: seal('rotated-secret', w.projectId) }],
     }),
   );
   w.state.reply = CAPTURED;
@@ -576,7 +579,7 @@ test('a change refused while its product is re-enabled goes again with the new t
   await w.t.mutation(internal.releaseFeeds.answered, {
     queueId,
     sendId,
-    used: await sha256(old.credential),
+    used: await sha256(unseal(old.credential, w.projectId)),
     at: Date.now(),
     ok: false,
     again: false,
@@ -586,6 +589,46 @@ test('a change refused while its product is re-enabled goes again with the new t
   // Its next try was refused with the token it holds now, so it stops as any refusal does.
   expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({ state: 'stopped', tries: 0 });
   expect(w.sent).toHaveLength(3);
+});
+
+test('a refusal goes again only for its own product’s new token, and only three times (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  w.state.reply = { ok: false, error: { code: 'unauthorized', message: 'That token was revoked.' } };
+  const lease = (productId?: string) =>
+    w.t.run((ctx) =>
+      ctx.db.patch('projects', w.projectId, {
+        whatChangedLease: { id: 'other', until: Date.now() + 60_000, productId },
+      }),
+    );
+  const once = async () => {
+    const queueId = await waiting(w);
+    await w.tryAgain(queueId);
+    return (await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId)))!;
+  };
+  // Enabling another product, or one the project does not have yet, leaves this one's token alone.
+  await lease('another-product');
+  expect(await once()).toMatchObject({ state: 'stopped' });
+  await lease(undefined);
+  expect(await once()).toMatchObject({ state: 'stopped' });
+  // The same token sealed again is not a new one.
+  await w.t.run(async (ctx) => {
+    const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
+    await ctx.db.patch('projects', w.projectId, {
+      whatChangedLease: undefined,
+      whatChanged: [{ ...link, credential: seal('scoped-secret', w.projectId) }],
+    });
+  });
+  expect(await once()).toMatchObject({ state: 'stopped' });
+  // Its own product's token being replaced, again and again, sends it again three times at most.
+  await lease('tool-product');
+  const queueId = await waiting(w);
+  for (let i = 0; i < 4; i++) await w.tryAgain(queueId);
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({
+    state: 'stopped',
+    tries: 0,
+    relinks: 3,
+  });
 });
 
 test("a change to the project's products holds nothing up on its way to what changed? (KOB-35)", async () => {

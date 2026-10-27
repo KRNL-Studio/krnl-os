@@ -30,6 +30,8 @@ const LEASE = 15 * 60_000;
 const SWEPT = 50;
 /** Finished tries the sweep forgets at a time: far more than five minutes of sending leaves. */
 const SENDS_SWEPT = 1000;
+/** How many times one change goes again because its product's token was being replaced. */
+const RELINKS = 3;
 /** How long to wait before each try after the first, while what changed? cannot be reached. */
 const RETRIES = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 8 * 60 * 60_000];
 const RETRY_WORDS = ['in a minute', 'in 5 minutes', 'in 30 minutes', 'in 2 hours', 'in 8 hours'];
@@ -352,7 +354,7 @@ export const forward = internalAction({
       queueId,
       sendId: t.sendId,
       // Which token it went with, so a refusal of one since replaced is sent again with the new one.
-      used: await sha256(t.link.credential),
+      used: await sha256(unseal(t.link.credential, t.link.projectId)),
       at: Date.now(),
       ...(said.ok
         ? { ok: true, message: delivered(said.data), again: false }
@@ -391,12 +393,16 @@ export const answered = internalMutation({
     const row = await ctx.db.get('releaseFeedQueue', a.queueId);
     if (!row || row.state !== 'waiting') return null;
     let message = a.message;
-    const changing = a.ok || a.again ? undefined : await linkChanging(ctx, row.feedId, a.used);
+    const relinks = row.relinks ?? 0;
+    const changing = a.ok || a.again || relinks >= RELINKS ? undefined : await linkChanging(ctx, row.feedId, a.used);
     if (a.ok) await ctx.db.delete('releaseFeedQueue', row._id);
     else if (changing !== undefined) {
-      // Refused while the product's link was changing, or with a token that has since been replaced: re-enabling a
-      // product revokes its old token before saving the new one. It goes again with the new link and counts as no try.
-      await ctx.db.patch('releaseFeedQueue', row._id, { due: Date.now() + changing + LEASE });
+      // Refused while its product's token was being replaced, or with a token since replaced: re-enabling a product
+      // revokes its old token before saving the new one. It goes again with the new one and counts as no try.
+      await ctx.db.patch('releaseFeedQueue', row._id, {
+        due: Date.now() + changing + LEASE,
+        relinks: relinks + 1,
+      });
       await ctx.scheduler.runAfter(changing, internal.releaseFeeds.forward, { queueId: row._id });
       message = `${a.message} Its link to what changed? was changing, so it goes again with the new one.`;
     } else if (a.again && row.tries < RETRIES.length) {
@@ -412,16 +418,16 @@ export const answered = internalMutation({
   },
 });
 
-/** How long until a change can go again with the product's link as it now is, when that link is changing or changed
- *  after the try began: until the change to it is done, or now. Undefined when the link is as it was. */
+/** How long until a change can go again with its product's token as it now is, when that token is being replaced or
+ *  was replaced after the try began: until the change to it is done, or now. Undefined when it is the same token. */
 async function linkChanging(ctx: MutationCtx, feedId: Id<'releaseFeeds'>, used: string) {
   const feed = await ctx.db.get('releaseFeeds', feedId);
   const project = feed && (await liveProject(ctx, feed.projectId));
   if (!feed || !project) return undefined;
   const held = project.whatChangedLease;
-  if (held && held.until > Date.now()) return held.until - Date.now();
+  if (held && held.until > Date.now() && held.productId === feed.productId) return held.until - Date.now();
   const link = linksOf(project).find((l) => l.productId === feed.productId);
-  return link && (await sha256(link.credential)) !== used ? 0 : undefined;
+  return link && (await sha256(unseal(link.credential, project._id))) !== used ? 0 : undefined;
 }
 
 /** Sends again every change a repository stopped trying to send to the product. Owners and admins only. */

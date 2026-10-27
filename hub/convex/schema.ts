@@ -344,7 +344,8 @@ export default defineSchema({
     // is one object rather than a list; `linksOf` (whatChanged.ts) reads both, and every save writes a list.
     whatChanged: v.optional(v.union(whatChangedLink, v.array(whatChangedLink))),
     // The change to those links going on now, if any (whatChanged.ts claim): one at a time per project.
-    whatChangedLease: v.optional(v.object({ id: v.string(), until: v.number() })),
+    // `productId` is the product it changes, when that is one the project has already (KOB-35).
+    whatChangedLease: v.optional(v.object({ id: v.string(), until: v.number(), productId: v.optional(v.string()) })),
     workspaceId: v.id('workspaces'),
     name: v.string(),
     key: v.string(), // issue prefix: "VAL" -> VAL-12
@@ -726,6 +727,8 @@ export default defineSchema({
     // When a waiting change is next due to be sent: its try, or its retry, plus time for that try to finish. A try that
     // was lost (its job failed with the server) is sent again by the sweep once this has passed.
     due: v.number(),
+    // How many times it went again because its product's token was being replaced (KOB-35), at most RELINKS.
+    relinks: v.optional(v.number()),
   })
     .index('by_feedId_and_state', ['feedId', 'state'])
     .index('by_state_and_due', ['state', 'due']),
