@@ -982,8 +982,9 @@ document.addEventListener('load', e => {
  * because a drag is intent.
  */
 function reflow(force = false) {
-  // "Push cards aside" off means cards may sit on each other; only Tidy separates them then.
-  if (Atlas.board.push === false && !force) return;
+  // Only cards that grew push (settleLoose). This pass once separated every overlap after any change, so a card
+  // dropped over another on purpose was shoved off it by the next edit (KOB-82). Tidy still separates them all.
+  if (!force) { settleLoose(Atlas.board.cards); return; }
   const cards = Atlas.board.cards;
   const overlapX = (a, b) => a.x < b.x + (b._w || 0) && a.x + (a._w || 0) > b.x;
 
@@ -1051,7 +1052,8 @@ function flowedIds() {
 /* Loose cards, the ones with no arrows, are furniture: the flow steers round them
    and never moves them. One that grows, as a picture loads or as you write in it,
    would grow over the loose card beneath it, so those, and only those, are pushed
-   down, the way growth pushes on a board with the layout off. Nothing moves for a
+   down. With the layout off every card is furniture, and this runs on all of them
+   (reflow). Nothing moves for a
    card that has not grown since the last layout, and nothing moves at all on a
    board where cards may overlap. */
 const laidHeight = new WeakMap();
@@ -1320,6 +1322,10 @@ function flowLayout() {
 
 /** Is the board holding itself in the flow layout? */
 const flowOn = () => Atlas.board?.flow !== false;
+/* A drag moves only the cards you picked (KOB-82): cards that slid aside and stayed there were cards nobody moved.
+   A board can ask for the old shove with "Dragging pushes cards aside". Growth, as a card fills up, still pushes
+   down unless the board said cards may overlap (push: false). */
+const dragPushes = () => Atlas.board?.push === true;
 
 /* Whether a long chain wraps to a band below, or just keeps going right.
  *
@@ -1589,6 +1595,21 @@ function nearestCard(from, dir) {
     if (!best || score < best.score) best = { c, score };
   }
   return best?.c ?? null;
+}
+
+/* Cards land where they are dropped, always (KOB-81). With the layout on, a connected card's place is the layout's,
+   so it once jumped back on release, after the drag had looked allowed. Now dropping a connected card turns the
+   layout off in the same undo step: the board stays as the layout left it, the card stays where it was dropped,
+   and nothing else moves. A loose card is the layout's furniture, so it moves with the layout left on. */
+function dropCards(moves, label) {
+  const release = flowOn() && moves.some(m => flowedIds().has(m.cardId));
+  if (!release) {
+    Atlas.apply({ type: 'moveCards', moves }, { reflow: flowOn(), label });
+    return;
+  }
+  Atlas.apply({ type: 'batch', ops: [{ type: 'setBoard', patch: { flow: false } }, { type: 'moveCards', moves }] },
+              { reflow: false, label });
+  flash('Layout is off, so cards stay where you put them. Turn it on to arrange them along the arrows again.');
 }
 
 /** Lay the board out once, by hand. */
@@ -2662,9 +2683,11 @@ function boardPanel() {
   </div>
 
   <div class="sec">
-    <div class="field"><label for="pushSwitch" class="wide">Push cards aside</label>
-      ${switchHTML(b.push !== false, 'id="pushSwitch" data-act="togglePush"', 'Push cards aside')}</div>
-    <div class="muted">While you drag, the cards in the way move. Turn it off to stack cards.</div>
+    <div class="field"><label for="pushSwitch" class="wide">Dragging pushes cards aside</label>
+      ${switchHTML(dragPushes(), 'id="pushSwitch" data-act="togglePush"', 'Dragging pushes cards aside')}</div>
+    <div class="muted">${dragPushes()
+      ? 'While you drag, the cards in the way move, and stay moved.'
+      : 'A drag moves only the cards you picked. Cards may overlap while you arrange them.'}</div>
   </div>
 
   <div class="sec">
@@ -2990,8 +3013,8 @@ const MENU = {
   undo: () => Atlas.undo(),
   present: () => Present.start(),
   togglePush: () => {
-    Atlas.apply({ type: 'setBoard', patch: { push: Atlas.board.push === false } }, { label: 'Overlap mode' });
-    flash(Atlas.board.push !== false ? 'Cards push each other aside' : 'Cards may overlap');
+    Atlas.apply({ type: 'setBoard', patch: { push: !dragPushes() } }, { label: 'Overlap mode' });
+    flash(dragPushes() ? 'Dragging a card pushes the cards in its way aside' : 'A drag moves only the cards you picked');
   },
   toggleWrap: () => {
     const on = !wrapOn();
@@ -3617,11 +3640,14 @@ function wire() {
   });
 
   /* How many presses in a row this one is. Safari puts it on the pointer event;
-     Chrome always says 0, which left double-click doing nothing there. */
+     Chrome always says 0, which left double-click doing nothing there. Only a double
+     means anything, so a press after one starts a new count: counted on, a second
+     double-click soon after the first, in the same place, was presses 3 and 4 and
+     made no card (KOB-79). */
   let lastPress = { t: -1e9, x: 0, y: 0, n: 0 };
   const pressCount = e => {
     const near = Math.hypot(e.clientX - lastPress.x, e.clientY - lastPress.y) < 6;
-    const n = e.detail || (near && e.timeStamp - lastPress.t < 450 ? lastPress.n + 1 : 1);
+    const n = e.detail || (near && e.timeStamp - lastPress.t < 450 && lastPress.n === 1 ? 2 : 1);
     lastPress = { t: e.timeStamp, x: e.clientX, y: e.clientY, n };
     return n;
   };
@@ -3870,7 +3896,7 @@ function wire() {
         if (c && p) { c.x = p.x + mx; c.y = p.y + my; paintCard(id); lifted.push(c); }
       }
       // The group shoves its neighbours aside as one rigid piece, as a single card does.
-      if (Atlas.board.push !== false) {
+      if (dragPushes()) {
         const now = pushNeighbours(lifted, startPositions, pushAxis);
         for (const id of pushedNow) if (!now.has(id)) paintCard(id);
         for (const id of now) paintCard(id);
@@ -3884,7 +3910,7 @@ function wire() {
       target.x = Math.round(start.x + dx / camera.z);
       target.y = Math.round(start.y + dy / camera.z);
       paintCard(target.id);
-      if (Atlas.board.push !== false) {
+      if (dragPushes()) {
         const now = pushNeighbours(target, startPositions, pushAxis);
         // Cards that were shoved a moment ago and are clear now have been put
         // back in the model, so their DOM has to follow them home.
@@ -3983,50 +4009,32 @@ function wire() {
         // A click on one of them, without dragging, picks that one on its own.
         Atlas.select(target.id, null);
       } else {
-        // The group lands where it was dropped, with what it shoved. With the layout
-        // on, connected cards stay where the layout holds them.
-        const held = flowOn() ? flowedIds() : new Set();
+        // The group lands where it was dropped, with anything it shoved.
         const finals = [];
         for (const [id, p] of startPositions) {
           const c = Atlas.card(id);
           if (!c || (c.x === p.x && c.y === p.y)) continue;
-          if (!held.has(id)) finals.push({ cardId: id, x: c.x, y: c.y });
+          finals.push({ cardId: id, x: c.x, y: c.y });
           c.x = p.x; c.y = p.y;
         }
-        if (finals.length) Atlas.apply({ type: 'moveCards', moves: finals }, { reflow: flowOn(), label: 'Move cards' });
+        if (finals.length) dropCards(finals, 'Move cards');
         else { positionAll(); renderArrows(); }
-        if ([...group].some(id => held.has(id))) flash('The layout holds connected cards. Switch to free placement to move them.');
       }
     }
 
     if (mode === 'move' && target) {
-      // With the flow on, a connected card does not have a position of its own to
-      // change: the layout decides. A loose note does, so it keeps where you drop
-      // it and the layout reflows around its new spot.
-      const held = flowOn() && flowedIds().has(target.id);
-      if (held) {
+      const finals = Atlas.board.cards
+        .filter(c => startPositions.has(c.id))
+        .map(c => ({ cardId: c.id, x: c.x, y: c.y }))
+        .filter(m => { const p = startPositions.get(m.cardId); return p.x !== m.x || p.y !== m.y; });
+
+      if (finals.length) {
         for (const [id, p] of startPositions) {
           const c = Atlas.card(id);
           if (c) { c.x = p.x; c.y = p.y; }
         }
-        positionAll(); renderArrows();
-        flash('The layout holds connected cards. Switch to free placement to move it.');
-      } else {
-        const finals = Atlas.board.cards
-          .filter(c => startPositions.has(c.id))
-          .map(c => ({ cardId: c.id, x: c.x, y: c.y }))
-          .filter(m => { const p = startPositions.get(m.cardId); return p.x !== m.x || p.y !== m.y; });
-
-        if (finals.length) {
-          for (const [id, p] of startPositions) {
-            const c = Atlas.card(id);
-            if (c) { c.x = p.x; c.y = p.y; }
-          }
-          // A drag is intent: place it exactly there. In free placement nothing
-          // reflows around it; in the flow, the bands move aside for it.
-          Atlas.apply({ type: 'moveCards', moves: finals },
-                      { reflow: flowOn(), label: 'Move card' });
-        }
+        // A drag is intent: place it exactly there.
+        dropCards(finals, 'Move card');
       }
     }
     if (mode?.startsWith('rz') && target) {
