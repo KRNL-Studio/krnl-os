@@ -219,6 +219,17 @@ const tools = [
     name: { type: 'string' },
     parent: { type: 'string', description: 'Parent folder path.' },
   }, ['project', 'name']),
+  T('folder_update', 'Rename a folder, or move it: into another folder (parent), to the top of its project (parent ""), or just before a sibling (before). A move that would change who can see what is in it needs an owner or admin.', {
+    project: { type: 'string' },
+    folder: { type: 'string', description: 'Folder path, like "Marketing / Campaigns", or id.' },
+    name: { type: 'string', maxLength: 60, description: 'The new name.' },
+    parent: { type: ['string', 'null'], description: 'Path of the folder to move it into; "" or null for the top of the project.' },
+    before: { type: 'string', description: 'Path of the sibling to place it before.' },
+  }, ['project', 'folder']),
+  T('folder_delete', 'Delete a folder. Nothing in it is lost: its folders and everything filed in it move up to its parent. If that would change who can see them, an owner or admin must do it.', {
+    project: { type: 'string' },
+    folder: { type: 'string', description: 'Folder path or id.' },
+  }, ['project', 'folder']),
   T('file', 'Put one issue, doc, board or channel in a folder of its project. folder "" takes it out.', {
     issue: { type: 'string', description: 'Key like RES-4.' },
     doc: { type: 'string', description: 'Doc id or title.' },

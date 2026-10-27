@@ -26,7 +26,7 @@ import { replayBoard, type BoardNode } from './lib/boardOps';
 import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX_BOARD, newLookups, readBoard, rid, type PartLookups, type NewCard } from './lib/agentBoards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
-import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
+import { channelWithin, createFolder, fileItem, moveFolder, removeFolder, renameFolder, visibleFolder, type ItemKind } from './folders';
 import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
@@ -1440,6 +1440,33 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const parent = await folderFor(ac, project, str(a, 'parent', 200));
     const id = await createFolder(ctx, me, { projectId: project._id, parentId: parent?._id, name: need(a, 'name', 60) });
     return { id, path: folderPath(new Map([...(await ac.folders()), [id, (await ctx.db.get('folders', id))!]]), id), project: project.name };
+  },
+
+  /** Rename a folder, or move it: into another (parent), to the top of its project (parent ""), or before a sibling. */
+  async folder_update(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const ac = access(ctx, me);
+    const folder = (await folderFor(ac, project, need(a, 'folder', 200)))!;
+    const name = str(a, 'name', 60);
+    const moving = a.parent !== undefined || given(a.before);
+    if (name === undefined && !moving) fail('bad_request', 'Give a new name, a parent or before');
+    if (name !== undefined) await renameFolder(ctx, me, folder._id, name);
+    if (moving) {
+      const parent =
+        a.parent === undefined ? (folder.parentId ?? null) : a.parent === null || a.parent === '' ? null : (await folderFor(ac, project, need(a, 'parent', 200)))!._id;
+      const before = await folderFor(ac, project, str(a, 'before', 200));
+      await moveFolder(ctx, me, folder._id, parent, before?._id);
+    }
+    // The folder list is read once a request, so the folder as it is now goes over it.
+    const now = (await ctx.db.get('folders', folder._id))!;
+    return { id: folder._id, path: folderPath(new Map([...(await ac.folders()), [folder._id, now]]), folder._id), project: project.name };
+  },
+
+  /** Delete a folder; what is in it moves up to its parent. */
+  async folder_delete(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const folder = (await folderFor(access(ctx, me), project, need(a, 'folder', 200)))!;
+    return await removeFolder(ctx, me, folder._id);
   },
 
   /** File an issue, doc, board or channel in a folder of its project; folder "" (or none) takes it out. */

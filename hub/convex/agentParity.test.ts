@@ -190,3 +190,62 @@ test('an agent renames a database and sets its icon and description, with edit a
   const names = await t.run(async (ctx: any) => [(await ctx.db.get('databases', database)).name, (await ctx.db.get('databases', hidden)).name]);
   expect(names).toEqual(['Roadmap', 'Private']);
 });
+
+test('an agent renames, moves and deletes folders, and never changes who can see what is in them', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const add = (name: string, parent?: string) => call('codex@test', 'folder_add', { project: 'Launch', name, parent });
+  const marketing = await add('Marketing');
+  await add('Campaigns', 'Marketing');
+  const archive = await add('Archive');
+  const folder = (id: string) => t.run(async (ctx: any) => ctx.db.get('folders', id));
+
+  expect(await call('codex@test', 'folder_update', { project: 'Launch', folder: 'Marketing / Campaigns', name: 'Launches' })).toMatchObject({
+    path: 'Marketing / Launches',
+  });
+  expect(await call('codex@test', 'folder_update', { project: 'Launch', folder: 'Marketing / Launches', parent: '' })).toMatchObject({
+    path: 'Launches',
+  });
+  expect(await call('codex@test', 'folder_update', { project: 'Launch', folder: 'Launches', parent: 'Archive' })).toMatchObject({
+    path: 'Archive / Launches',
+  });
+  await call('codex@test', 'folder_update', { project: 'Launch', folder: 'Archive', before: 'Marketing' });
+  expect((await folder(archive.id)).order).toBeLessThan((await folder(marketing.id)).order);
+  await expect(call('codex@test', 'folder_update', { project: 'Launch', folder: 'Archive' })).rejects.toThrow(/Give a new name/);
+  await expect(call('codex@test', 'folder_update', { project: 'Launch', folder: 'Archive', parent: 'Archive / Launches' })).rejects.toThrow(
+    /cannot go inside itself/,
+  );
+
+  // Deleting a folder loses nothing: what was filed in it moves up.
+  const page = await owner.mutation(api.docs.create, { workspaceId, projectId, folderId: archive.id, title: 'Old plan' });
+  expect(await call('codex@test', 'folder_delete', { project: 'Launch', folder: 'Archive' })).toEqual({ moved: 2 });
+  expect(await folder(archive.id)).toBeNull();
+  expect((await t.run(async (ctx: any) => ctx.db.get('docs', page))).folderId).toBeUndefined();
+
+  // Moving out of a restricted folder, or deleting it, would show its contents to more people.
+  const secret = await add('Hiring', 'Marketing');
+  await owner.mutation(api.folders.setAccess, {
+    folderId: marketing.id,
+    members: [await memberId('Rohit'), await memberId('codex@test')],
+  });
+  await expect(call('codex@test', 'folder_update', { project: 'Launch', folder: 'Marketing / Hiring', parent: '' })).rejects.toThrow(
+    /only an owner or admin/,
+  );
+  await expect(call('codex@test', 'folder_delete', { project: 'Launch', folder: 'Marketing' })).rejects.toThrow(/only an owner or admin/);
+  expect((await folder(secret.id)).parentId).toBe(marketing.id);
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'view' },
+  });
+  await expect(call('codex@test', 'folder_update', { project: 'Launch', folder: 'Launches', name: 'Mine' })).rejects.toThrow(
+    /edit access in this project/,
+  );
+
+  const elsewhere = await workspace(t, 'Priya', 'Private');
+  await elsewhere.owner.mutation(api.projects.create, { workspaceId: elsewhere.workspaceId, name: 'Launch' });
+  const hidden = await elsewhere.call('codex@priya', 'folder_add', { project: 'Launch', name: 'Private' });
+  await expect(call('claude@test', 'folder_delete', { project: 'Launch', folder: hidden.id })).rejects.toThrow(/No folder/);
+  expect(await folder(hidden.id)).not.toBeNull();
+});

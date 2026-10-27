@@ -46,6 +46,8 @@ owner's history.
 | [`members`](#members) | reads | no | yes |
 | [`folders`](#folders) | reads | read | yes |
 | [`folder_add`](#folder_add) | writes | no | yes |
+| [`folder_update`](#folder_update) | writes | no | yes |
+| [`folder_delete`](#folder_delete) | writes | no | yes |
 | [`file`](#file) | writes | no | yes |
 | [`channel_add`](#channel_add) | writes | no | yes |
 | [`docs`](#docs) | reads | read | yes |
@@ -422,6 +424,27 @@ Add a folder to a project; parent nests it in another.
 | `project` | string | yes |  |
 | `name` | string | yes |  |
 | `parent` | string | no | Parent folder path. |
+
+## folder_update
+
+Rename a folder, or move it: into another folder (parent), to the top of its project (parent ""), or just before a sibling (before). A move that would change who can see what is in it needs an owner or admin.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `folder` | string | yes | Folder path, like "Marketing / Campaigns", or id. |
+| `name` | string | no | The new name. |
+| `parent` | string or null | no | Path of the folder to move it into; "" or null for the top of the project. |
+| `before` | string | no | Path of the sibling to place it before. |
+
+## folder_delete
+
+Delete a folder. Nothing in it is lost: its folders and everything filed in it move up to its parent. If that would change who can see them, an owner or admin must do it.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `folder` | string | yes | Folder path or id. |
 
 ## file
 
