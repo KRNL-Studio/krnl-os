@@ -466,12 +466,15 @@ async function linkChanging(
   // finds the product by its address, or one an earlier version began.
   const held = project.whatChangedLease;
   if (held && held.until > Date.now() && (!held.productId || held.productId === feed.productId))
-    return { wait: held.until - Date.now(), change: `lease ${held.id}` };
+    return { wait: held.until - Date.now(), change: held.id };
   const link = linksOf(project).find((l) => l.productId === feed.productId);
   const open = link && opened(link.credential, project._id);
   if (!open || !('token' in open)) return undefined;
   const now = await destination(link.origin, open.token);
-  return now !== used ? { wait: 0, change: `link ${now}` } : undefined;
+  // A saved link is named by the change that saved it, as that change was named while it went on, so the two are one
+  // change, and a link back to an earlier address is a new one. A link saved before changes were named goes by where
+  // it goes.
+  return now !== used ? { wait: 0, change: link.change ?? `link ${now}` } : undefined;
 }
 
 /** Sends again every change a repository stopped trying to send to the product. Owners and admins only. */

@@ -134,6 +134,9 @@ export const whatChangedLink = v.object({
   workspaceId: v.optional(v.string()),
   name: v.optional(v.string()),
   slug: v.optional(v.string()),
+  // The change to the project's links that saved this one (its lease id), so a try refused while it was being
+  // replaced counts that change once, before and after it is saved (releaseFeeds.ts, KOB-35).
+  change: v.optional(v.string()),
 });
 
 export default defineSchema({

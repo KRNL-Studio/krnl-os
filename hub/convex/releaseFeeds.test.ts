@@ -711,6 +711,91 @@ test('one change to the link counts once, however many tries it refuses, even at
   }
 });
 
+/** The product's link saved with `token` by the change holding `lease`, which then ends, as enabling it again does. */
+const relinked = async (w: Awaited<ReturnType<typeof world>>, lease: string, token: string) => {
+  await w.t.mutation(internal.whatChanged.save, {
+    projectId: w.projectId,
+    lease,
+    changedThere: true,
+    put: { origin: 'https://changes.example.com', productId: 'tool-product', credential: seal(token, w.projectId) },
+  });
+  await w.t.mutation(internal.whatChanged.release, { projectId: w.projectId, lease });
+};
+/** A try that went with `token` refused, as a revoked token is. */
+const refusedWith = async (
+  w: Awaited<ReturnType<typeof world>>,
+  queueId: Id<'releaseFeedQueue'>,
+  sendId: Id<'releaseSends'>,
+  token: string,
+) =>
+  w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId,
+    used: await sha256(`https://changes.example.com\n${token}`),
+    at: Date.now(),
+    ok: false,
+    again: false,
+    message: 'That token was revoked.',
+  });
+const holding = (w: Awaited<ReturnType<typeof world>>, id: string, productId?: string) =>
+  w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id, until: Date.now() + 60_000, productId } }),
+  );
+
+test('a change to the link is the same change once it is saved, so tries refused either side count once (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  let token = 'scoped-secret';
+  for (const productId of ['tool-product', undefined]) {
+    const lease = productId ? 'named' : 'unnamed';
+    await holding(w, lease, productId);
+    const queueId = await waiting(w);
+    // Two earlier changes have used two of its three.
+    await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { relinks: 2 }));
+    // The sweep's try is refused while the token is being replaced.
+    await refusedWith(w, queueId, await begun(w, queueId), token);
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    // A late job begins with the old token, and is refused once the new one is saved and the change is over.
+    const late = await begun(w, queueId);
+    const old = token;
+    token = token === 'scoped-secret' ? 'rotated-secret' : 'scoped-secret';
+    await relinked(w, lease, token);
+    await refusedWith(w, queueId, late, old);
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    // The resend the change scheduled, for when it ended, goes with the new token.
+    await w.tryAgain(queueId);
+    expect(await row(queueId)).toBeNull();
+  }
+});
+
+test('each change to the link counts, even one back to a token it had before (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  const queueId = await waiting(w);
+  // A try is refused because the token was replaced after it began. Its resend cannot reach what changed?, so it
+  // waits a minute.
+  w.state.reply = UNREACHABLE;
+  const first = await begun(w, queueId);
+  await holding(w, 'first', 'tool-product');
+  await relinked(w, 'first', 'rotated-secret');
+  await refusedWith(w, queueId, first, 'scoped-secret');
+  await w.finish();
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', tries: 1, relinks: 1 });
+  // The token goes back, a try begins with it, and the token is replaced with the first new one again.
+  await holding(w, 'second', 'tool-product');
+  await relinked(w, 'second', 'scoped-secret');
+  const next = await begun(w, queueId);
+  await holding(w, 'third', 'tool-product');
+  await relinked(w, 'third', 'rotated-secret');
+  // That is a new change, so it goes again at once rather than waiting for the minute or the sweep.
+  w.state.reply = CAPTURED;
+  await refusedWith(w, queueId, next, 'scoped-secret');
+  await w.finish();
+  expect(await row(queueId)).toBeNull();
+});
+
 test('a change that got there is settled even after a newer try stopped it (KOB-35)', async () => {
   const w = await world();
   await w.choose('pulls');
