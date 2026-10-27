@@ -100,9 +100,12 @@ function readLocal(file, max, tooBig) {
     const st = fs.fstatSync(fd);
     if (!st.isFile()) throw new Error(`${file} is not a file`);
     if (st.size > max) throw new Error(tooBig);
-    const bytes = fs.readFileSync(fd);
-    if (bytes.length > max) throw new Error(tooBig);
-    return bytes;
+    // Never more than its size and one byte, so a file that grows while it is read is caught, not read to its end.
+    const bytes = Buffer.alloc(st.size + 1);
+    let got = 0;
+    for (let n; got < bytes.length && (n = fs.readSync(fd, bytes, got, bytes.length - got, got)) > 0; ) got += n;
+    if (got !== st.size) throw new Error(`${file} changed while it was read. Try again once it is finished.`);
+    return bytes.subarray(0, got);
   } finally {
     fs.closeSync(fd);
   }
@@ -130,7 +133,7 @@ async function rowFile({ path: file, ...rest }, agent) {
   if (typeof file !== 'string' || !file) throw new Error('path is required');
   const bytes = readLocal(file, 100 * 1024 * 1024, 'Files are limited to 100 MB');
   if (!bytes.length) throw new Error('Choose a file with content');
-  const { pageId } = await api('db_row_files', { database: rest.database, row: rest.row }, agent);
+  const { pageId } = await api('db_row_files', { database: rest.database, row: rest.row, property: rest.property }, agent);
   const { uploadAttachment } = await import('./atlas-knowledge.mjs');
   const contentType = FILE_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
   const up = await uploadAttachment({ url: URL_, key: KEY, agent }, bytes, { name: path.basename(file), contentType }, { docId: pageId });

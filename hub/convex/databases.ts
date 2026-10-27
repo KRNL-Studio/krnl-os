@@ -24,6 +24,7 @@ import {
   type Values,
   type ViewConfig,
   type ViewRequest,
+  DATABASE_NAME_MAX,
 } from '../shared/databases';
 import {
   databaseProfiler,
@@ -1325,7 +1326,10 @@ export async function updateDatabase(
 ) {
   await assertCanAt(ctx, me, database, 'docs', 'edit', 'database');
   const patch: Partial<Doc<'databases'>> = {};
-  if (name !== undefined) patch.name = name.trim().slice(0, 200) || 'Untitled database';
+  if (name !== undefined) {
+    if (name.trim().length > DATABASE_NAME_MAX) fail('bad_request', `A database name is at most ${DATABASE_NAME_MAX} characters`);
+    patch.name = name.trim() || 'Untitled database';
+  }
   if (icon !== undefined) patch.icon = icon;
   if (description !== undefined) patch.description = description;
   await ctx.db.patch('databases', database._id, patch);

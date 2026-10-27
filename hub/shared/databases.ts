@@ -174,6 +174,8 @@ export type ViewResult = {
   groupsTruncated: boolean;
   aggregates: Record<string, number | null>;
 };
+/** The longest name a database may have. */
+export const DATABASE_NAME_MAX = 200;
 /** Group metadata is capped at this many groups per view response. */
 export const groupLimit = 200;
 /** Text in a group key, and each text in a list key, is cut to this many characters (code points). */

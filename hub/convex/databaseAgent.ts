@@ -46,6 +46,19 @@ type Ctx = QueryCtx | MutationCtx;
 type Args = Record<string, unknown>;
 const text = (value: unknown, label: string) =>
   typeof value === 'string' && value.length <= 200 ? value : fail('bad_request', `${label} must be text`);
+/** Text the function it is passed to checks the length of, as it does for the app. */
+const words = (value: unknown, label: string) =>
+  typeof value === 'string' ? value : fail('bad_request', `${label} must be text`);
+const yesNo = (value: unknown, label: string) =>
+  typeof value === 'boolean' ? value : fail('bad_request', `${label} must be true or false`);
+/** The one of `all` that `ref` names, by id or by name. A name more than one has is refused, never guessed. */
+function named<T extends { _id: string; name: string }>(all: T[], ref: string, what: string, list: string): T {
+  const byId = all.find((x) => x._id === ref);
+  if (byId) return byId;
+  const matches = all.filter((x) => x.name.toLowerCase() === ref.toLowerCase());
+  if (matches.length > 1) fail('bad_request', `${matches.length} ${what}s are called ${ref}. Use its ID from ${list}.`);
+  return matches[0] ?? fail('not_found', `No ${what} ${ref}`);
+}
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -223,7 +236,7 @@ function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[
     for (const [key, value] of Object.entries(object(a.settings)))
       if (value === null) delete settings[key];
       else settings[key] = PROPERTY_SETTINGS.includes(key) ? propertyFor(properties, value).id : value;
-    config.settings = settings as ViewConfig['settings'];
+    config.settings = settings;
   }
   return config;
 }
@@ -322,7 +335,7 @@ function changedProperty(p: Property, a: Args): Property {
           },
         }
       : {}),
-  } as Property;
+  };
 }
 /** A cell as an agent reads it: options by label, everything else as stored. */
 function shown(property: Property | undefined, value: CellValue | undefined): CellValue {
@@ -435,12 +448,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     const forms = await import('./databaseForms');
     const all = await forms.listFormsFor(ctx, me, database._id);
     const ref = a.form === undefined ? undefined : text(a.form, 'Form');
-    const form =
-      ref === undefined
-        ? undefined
-        : (all.find((f) => f._id === ref) ??
-          all.find((f) => f.name.toLowerCase() === ref.toLowerCase()) ??
-          fail('not_found', `No form ${ref}`));
+    const form = ref === undefined ? undefined : named(all, ref, 'form', 'db_forms');
     if (action === 'db_form_delete') {
       if (!form) fail('bad_request', 'Name the form to delete');
       await forms.removeFormFor(ctx, me, database, form._id);
@@ -455,19 +463,23 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
             const property = propertyFor(database.properties, question.property);
             return {
               propertyId: property.id,
-              label: question.label === undefined ? property.name : text(question.label, 'Question label'),
-              help: question.help === undefined ? '' : text(question.help, 'Question help'),
-              required: question.required === true,
+              label: question.label === undefined ? property.name : words(question.label, 'Question label'),
+              help: question.help === undefined ? '' : words(question.help, 'Question help'),
+              required: question.required === undefined ? false : yesNo(question.required, 'required'),
             };
           });
     const id = await forms.saveFormFor(ctx, me, database, {
       formId: form?._id,
-      name: a.name === undefined ? (form?.name ?? fail('bad_request', 'Give the form a name')) : text(a.name, 'Form name'),
+      name: a.name === undefined ? (form?.name ?? fail('bad_request', 'Give the form a name')) : words(a.name, 'Form name'),
       fields,
       defaults: a.defaults === undefined ? (form?.defaults ?? {}) : valuesFor(database.properties, a.defaults, members),
-      thankYou: a.thank_you === undefined ? (form?.thankYou ?? '') : text(a.thank_you, 'Thank-you message'),
-      redirect: a.redirect === undefined ? form?.redirect : a.redirect === null ? undefined : text(a.redirect, 'Redirect'),
-      dailyLimit: a.daily_limit === undefined ? undefined : Number(a.daily_limit),
+      thankYou: a.thank_you === undefined ? (form?.thankYou ?? '') : words(a.thank_you, 'Thank-you message'),
+      redirect: a.redirect === undefined ? form?.redirect : a.redirect === null ? undefined : words(a.redirect, 'Redirect'),
+      // Left out, saveFormFor keeps the limit the form has.
+      dailyLimit:
+        a.daily_limit === undefined || typeof a.daily_limit === 'number'
+          ? a.daily_limit
+          : fail('bad_request', 'daily_limit must be a number of responses a day'),
     });
     return formShown(database, (await ctx.db.get('databaseForms', id))!);
   }
@@ -562,8 +574,13 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_row_files') {
     const rowId = ctx.db.normalizeId('databaseRows', text(a.row, 'Row')) ?? fail('not_found', 'No such row');
-    // Without files it makes the row's page, the one place a row's files are uploaded to.
-    if (a.files === undefined) return { pageId: await ensurePageFor(ctx, me, database._id, rowId) };
+    // Without files it makes the row's page, the one place a row's files are uploaded to. A property given then is
+    // checked first, so nothing is uploaded for a call that would be refused after.
+    if (a.files === undefined) {
+      if (a.property !== undefined && propertyFor(database.properties, a.property).type !== 'files')
+        fail('bad_request', 'Choose a files property');
+      return { pageId: await ensurePageFor(ctx, me, database._id, rowId) };
+    }
     const property = propertyFor(database.properties, a.property);
     if (!Array.isArray(a.files)) fail('bad_request', 'files must be a list of storage IDs');
     return appendFilesFor(ctx, me, database, {
@@ -574,18 +591,28 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_property_convert') {
     const going = database.conversion;
-    let target: Property;
-    let batchId: string;
-    if (a.cursor !== undefined) {
-      if (!going || going.batchId !== a.batch_id) fail('conflict', 'No such conversion is going; start it again');
-      target = going.target as Property;
-      batchId = going.batchId;
-    } else {
+    /** The property as this call asks for it to be. */
+    const asked = () => {
       const old = propertyFor(database.properties, a.property);
       const type = text(a.type, 'Property type') as Property['type'];
       if (type === old.type) fail('bad_request', `${old.name} is a ${type} property already`);
       const typed = { ...old, type };
-      target = a.name === undefined && a.settings === undefined ? typed : changedProperty(typed, { ...a, type: undefined });
+      return a.name === undefined && a.settings === undefined ? typed : changedProperty(typed, { ...a, type: undefined });
+    };
+    let target: Property;
+    let batchId: string;
+    if (a.cursor !== undefined) {
+      if (!going || going.batchId !== a.batch_id) fail('conflict', 'No such conversion is going; start it again');
+      target = going.target;
+      batchId = going.batchId;
+      // It carries on as it started. A call that asks for something else is refused, not quietly read as the same.
+      if (
+        [a.property, a.type, a.name, a.settings].some((x) => x !== undefined) &&
+        (a.property === undefined || a.type === undefined || stableSerialize(asked()) !== stableSerialize(target))
+      )
+        fail('conflict', `This conversion makes ${target.name} a ${target.type} property. Carry it on with only its cursor and batch_id, or cancel it first.`);
+    } else {
+      target = asked();
       batchId = crypto.randomUUID();
     }
     const page = await convertPropertyFor(ctx, me, database, {
@@ -603,12 +630,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (action === 'db_view_save' || action === 'db_view_delete') {
     const views = (await viewsOf(ctx, database._id)).filter((view) => visibleView(view, me));
     const ref = a.view === undefined ? undefined : text(a.view, 'View');
-    const view =
-      ref === undefined
-        ? undefined
-        : (views.find((x) => x._id === ref) ??
-          views.find((x) => x.name.toLowerCase() === ref.toLowerCase()) ??
-          fail('not_found', `No view ${ref}`));
+    const view = ref === undefined ? undefined : named(views, ref, 'view', 'db_schema');
     if (action === 'db_view_delete') {
       if (!view) fail('bad_request', 'Name the view to delete');
       await deleteViewFor(ctx, me, database, view._id);
@@ -707,7 +729,14 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
             const edit = object(e);
             const id = ctx.db.normalizeId('databaseRows', text(edit.id, 'Row ID'));
             if (!id) fail('bad_request', 'Invalid row ID');
-            return { id, values: valuesFor(database.properties, edit.values, members) };
+            const order = edit.order === undefined ? undefined : typeof edit.order === 'number' ? edit.order : fail('bad_request', 'order must be a number');
+            return {
+              id,
+              values: edit.values === undefined ? {} : valuesFor(database.properties, edit.values, members),
+              order,
+              archived: edit.archived === undefined ? undefined : yesNo(edit.archived, 'archived'),
+              archiveChildren: edit.archive_children === undefined ? undefined : yesNo(edit.archive_children, 'archive_children'),
+            };
           },
         );
   if (perRow)
@@ -726,6 +755,9 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
           (raw) => ctx.db.normalizeId('databaseRows', text(raw, 'Row ID')) ?? fail('bad_request', 'Invalid row ID'),
         ));
   if (ids && new Set(ids).size !== ids.length) fail('bad_request', 'Use each row once');
+  // A restore names archived rows; updateFor refuses any other change to one.
+  const withArchived = perRow?.some((e) => e.archived === false);
+  const edit = (rowId: string) => perRow?.find((e) => e.id === rowId);
   if (!ids && a.filters === undefined) fail('bad_request', 'Choose row_ids, edits, or filters');
   const request = ids ? undefined : { ...requestFor(database.properties, a, members), limit: 500 };
   const signature = await sha256(
@@ -752,6 +784,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       fail('conflict', 'Preview this exact update again');
     const current = (await databaseRowsFor(database._id, database.properties, {
       rowIds: approval.targets.map((r) => r.rowId),
+      withArchived,
     })) as Doc<'databaseRows'>[];
     const snapshots = new Map(
       await Promise.all(current.map(async (row) => [row._id, await rowSnapshot(row)] as const)),
@@ -767,8 +800,11 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
         me,
         database,
         row._id,
-        perRow?.find((e) => e.id === row._id)?.values ?? common!,
+        edit(row._id)?.values ?? common!,
         approval.batchId,
+        edit(row._id)?.order,
+        edit(row._id)?.archived,
+        edit(row._id)?.archiveChildren,
       );
     await ctx.db.delete('databaseConfirmations', approval._id);
     return {
@@ -780,7 +816,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   const page = ids
     ? {
-        rows: (await databaseRowsFor(database._id, database.properties, { rowIds: ids })) as Doc<'databaseRows'>[],
+        rows: (await databaseRowsFor(database._id, database.properties, { rowIds: ids, withArchived })) as Doc<'databaseRows'>[],
         cursor: null,
         total: ids.length,
       }
@@ -798,6 +834,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       (
         (await databaseRowsFor(database._id, database.properties, {
           rowIds: page.rows.map((row) => row._id),
+          withArchived,
         })) as Doc<'databaseRows'>[]
       ).map((row) => [row._id, row]),
     );
@@ -834,8 +871,11 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       me,
       database,
       row._id as Id<'databaseRows'>,
-      perRow?.find((e) => e.id === row._id)?.values ?? common!,
+      edit(row._id)?.values ?? common!,
       batchId,
+      edit(row._id)?.order,
+      edit(row._id)?.archived,
+      edit(row._id)?.archiveChildren,
     );
   return { updated: page.rows.length, totalMatched: page.total, cursor: page.cursor, batchId };
 }

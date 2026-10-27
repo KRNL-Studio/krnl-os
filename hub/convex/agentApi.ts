@@ -1327,10 +1327,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // Empty text is passed on as given, so an empty name or key is refused as the app refuses it.
     const given = (k: string, max: number) => (a[k] === undefined ? undefined : (str(a, k, max) ?? ''));
     await updateProjectFor(ctx, me, project, {
-      name: given('name', 200),
+      // The app's own limits, so nothing is cut without saying.
+      name: given('name', 80),
       key: given('key', 50),
       color: given('color', 20),
-      description: given('description', 5000),
+      description: given('description', 2000),
       status: knowledgeEnum(a, 'status', ['active', 'paused', 'done', 'archived'] as const),
     });
     const now = (await ctx.db.get('projects', project._id))!;
@@ -1914,7 +1915,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       shelved?.archived && shelved.workspaceId === me.workspaceId && (await access(ctx, me).can(shelved, 'boards', 'view'))
         ? shelved
         : await boardFor(ctx, me, a, 'edit');
-    await updateBoard(ctx, me, board, { name: str(a, 'name', 120), archived });
+    // An empty name is passed on, and becomes the default name as it does in the app.
+    await updateBoard(ctx, me, board, { name: a.name === undefined ? undefined : (str(a, 'name', 120) ?? ''), archived });
     const after = (await ctx.db.get('boards', board._id))!;
     return { id: after._id, name: after.name, archived: after.archived };
   },
@@ -1922,7 +1924,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async doc_update(ctx, me, a) {
     const doc = await docFor(ctx, me, a);
     await updateDoc(ctx, me, doc, {
-      title: str(a, 'title', 200),
+      title: a.title === undefined ? undefined : (str(a, 'title', 200) ?? ''),
       icon: a.icon === null ? null : str(a, 'icon', 32),
       archived: given(a.archived) ? flag(a, 'archived') : undefined,
       font: knowledgeEnum(a, 'font', ['default', 'sans', 'serif'] as const),

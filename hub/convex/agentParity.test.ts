@@ -866,3 +866,156 @@ test('an agent renames a project, changes its key, archives and restores it, wit
   ]);
   expect(names).toEqual(['Launch 2027', 'Secret']);
 });
+
+// Terra's first review of KOB-9 (27 Oct): each test failed before its fix.
+
+test('a form takes the text the app takes, refuses what is not true, false or a number, and keeps what is left out', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Forms' });
+  const form = await call('codex@test', 'db_form_save', {
+    database,
+    name: 'Sign up',
+    questions: [{ property: 'Name', help: 'h'.repeat(250) }],
+    thank_you: 't'.repeat(250),
+    redirect: `https://example.com/${'r'.repeat(220)}`,
+    daily_limit: 20,
+  });
+  expect(form.questions[0].help).toHaveLength(250);
+  expect(form.thankYou).toHaveLength(250);
+  await expect(
+    call('codex@test', 'db_form_save', { database, name: 'X', questions: [{ property: 'Name', required: 'true' }] }),
+  ).rejects.toThrow(/required must be true or false/);
+  await expect(call('codex@test', 'db_form_save', { database, form: form.id, daily_limit: true })).rejects.toThrow(
+    /daily_limit must be a number/,
+  );
+  const renamed = await call('codex@test', 'db_form_save', { database, form: form.id, name: 'Enquiries' });
+  expect(renamed.dailyLimit).toBe(20);
+});
+
+test('an empty name or title becomes the default, as in the app, and a project is refused rather than cut', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const board = await owner.mutation(api.boards.create, { workspaceId, name: 'Board' });
+  const doc = await owner.mutation(api.docs.create, { workspaceId, title: 'Document' });
+  expect((await call('codex@test', 'board_update', { id: board, name: '' })).name).toBe('Untitled board');
+  expect((await call('codex@test', 'doc_update', { id: doc, title: '' })).title).toBe('Untitled');
+
+  const project = await owner.mutation(api.projects.create, { workspaceId, name: 'Project' });
+  await expect(call('codex@test', 'project_update', { project, name: 'n'.repeat(81) })).rejects.toThrow(
+    /name is 81 characters; the limit is 80/,
+  );
+  await expect(call('codex@test', 'project_update', { project, description: 'd'.repeat(2001) })).rejects.toThrow(
+    /description is 2,001 characters; the limit is 2,000/,
+  );
+});
+
+test('a database name over 200 characters is refused, for a person as for an agent', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Database' });
+  await expect(owner.mutation(api.databases.update, { databaseId, name: 'n'.repeat(201) })).rejects.toThrow(
+    /at most 200 characters/,
+  );
+  await owner.mutation(api.databases.update, { databaseId, name: `  ${'n'.repeat(200)}  ` });
+  expect((await t.run(async (ctx: any) => ctx.db.get('databases', databaseId))).name).toBe('n'.repeat(200));
+  await expect(call('codex@test', 'db_update', { database: databaseId, name: 'n'.repeat(201) })).rejects.toThrow(
+    /at most 200 characters/,
+  );
+});
+
+test('an agent archives, orders and restores rows as the app does, and changes nothing else in an archived one', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Rows' });
+  const [row] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Row' }] })).ids;
+  const get = () => t.run(async (ctx: any) => ctx.db.get('databaseRows', row));
+
+  await call('codex@test', 'db_rows_update', { database, edits: [{ id: row, order: 123 }] });
+  expect((await get()).order).toBe(123);
+  await call('codex@test', 'db_rows_update', { database, edits: [{ id: row, archived: true }] });
+  expect((await get()).archived).toBe(true);
+  await expect(
+    call('codex@test', 'db_rows_update', { database, edits: [{ id: row, values: { Name: 'Changed' } }] }),
+  ).rejects.toThrow(/unavailable/);
+  await call('codex@test', 'db_rows_update', { database, edits: [{ id: row, archived: false }] });
+  expect((await get()).archived).toBe(false);
+  await expect(call('codex@test', 'db_rows_update', { database, edits: [{ id: row, archived: 'no' }] })).rejects.toThrow(
+    /archived must be true or false/,
+  );
+});
+
+test('a form or view named by a name more than one has is refused, and nothing is deleted', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Ambiguous' });
+  const data = {
+    databaseId,
+    name: 'Sign up',
+    fields: [{ propertyId: 'title', label: 'Name', help: '', required: true }],
+    defaults: {},
+    thankYou: '',
+  };
+  const first = await owner.mutation(api.databaseForms.save, data);
+  await owner.mutation(api.databaseForms.save, data);
+  await expect(call('codex@test', 'db_form_delete', { database: databaseId, form: 'sign up' })).rejects.toThrow(
+    /2 forms are called sign up\. Use its ID from db_forms/,
+  );
+  expect(await owner.query(api.databaseForms.list, { databaseId })).toHaveLength(2);
+  expect(await call('codex@test', 'db_form_delete', { database: databaseId, form: first })).toEqual({ ok: true });
+
+  await owner.mutation(api.databases.saveView, { databaseId, name: 'Table', type: 'table', config: {} });
+  const views = async () => (await owner.query(api.databases.open, { databaseId })).views.length;
+  const before = await views();
+  await expect(call('codex@test', 'db_view_delete', { database: databaseId, view: 'Table' })).rejects.toThrow(
+    /views are called Table/,
+  );
+  expect(await views()).toBe(before);
+});
+
+test('a conversion carries on only as it started: another property or type with its cursor is refused', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Conversion' });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'text' } });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Other', type: 'text' } });
+  await call('codex@test', 'db_rows_add', {
+    database,
+    rows: Array.from({ length: 101 }, (_, i) => ({ Name: `Row ${i}`, Stage: '10', Other: '20' })),
+  });
+  const first = await call('codex@test', 'db_property_convert', { database, property: 'Stage', type: 'number' });
+  expect(first.done).toBe(false);
+  const going = { database, cursor: first.cursor, batch_id: first.batch_id };
+  await expect(call('codex@test', 'db_property_convert', { ...going, property: 'Other', type: 'checkbox' })).rejects.toThrow(
+    /makes Stage a number property\. Carry it on with only its cursor and batch_id/,
+  );
+  await expect(call('codex@test', 'db_property_convert', { ...going, type: 'number' })).rejects.toThrow(/Carry it on/);
+  // The same call again, with its cursor, carries on.
+  const last = await call('codex@test', 'db_property_convert', { ...going, property: 'Stage', type: 'number' });
+  expect(last.done).toBe(true);
+  const types = Object.fromEntries((await call('codex@test', 'db_schema', { database })).properties.map((p: any) => [p.name, p.type]));
+  expect(types).toMatchObject({ Stage: 'number', Other: 'text' });
+});
+
+test('a message an agent cannot see is gone to it, before anything says whose it is', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Private' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Restricted' });
+  const channelId = await owner.mutation(api.channels.create, { workspaceId, projectId, folderId, name: 'private' });
+  const message = await owner.mutation(api.messages.send, { channelId, body: 'Only for some' });
+  await owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  await call('codex@test', 'checkin');
+  await expect(call('codex@test', 'message_edit', { id: message, text: 'Changed' })).rejects.toThrow(/That message is gone/);
+});
+
+test("db_row_files checks the property before the page is made, so a refused upload leaves nothing behind", async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Files' });
+  const [row] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Row' }] })).ids;
+  await expect(call('codex@test', 'db_row_files', { database, row, property: 'Name' })).rejects.toThrow(
+    /Choose a files property/,
+  );
+  expect((await t.run(async (ctx: any) => ctx.db.get('databaseRows', row))).pageId).toBeUndefined();
+});

@@ -379,6 +379,8 @@ export const edit = mutation({
  *  channel. Returns who the new mentions did not reach. */
 export async function editMessage(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'messages'>, channel: Doc<'channels'>, body: string) {
   const id = m._id;
+  // One you cannot see is gone, before anything says whose it is.
+  if (!atLeast((await permsAt(ctx, me, channel)).chat, 'view')) fail('not_found', 'That message is gone');
   if (m.authorId !== me._id) fail('forbidden', 'You can only edit your own messages');
   if (isDeleted(m)) fail('bad_request', 'That message was deleted, so it cannot be edited');
   await assertCanWrite(ctx, me, m);

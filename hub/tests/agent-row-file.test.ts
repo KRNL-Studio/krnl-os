@@ -94,7 +94,7 @@ test("the device kit uploads a local file to a row's page and adds it to the row
     'POST /api/agent',
   ]);
   expect(seen.every((s) => s.auth === 'Bearer device-key')).toBe(true);
-  expect(JSON.parse(seen[0].body).args).toEqual({ database: 'db-1', row: 'row-1' });
+  expect(JSON.parse(seen[0].body).args).toEqual({ database: 'db-1', row: 'row-1', property: 'Files' });
   expect(JSON.parse(seen[1].body)).toMatchObject({
     docId: 'page-1',
     name: 'report.pdf',

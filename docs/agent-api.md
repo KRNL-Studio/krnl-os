@@ -942,7 +942,7 @@ Move a page under an accessible parent, or to a project folder. Cycles are refus
 
 ## doc_update
 
-Rename a page, set its icon or font, or archive or restore it. Archiving takes its open subpages with it, and restoring brings back those that went with it. A database row page renames or archives its row. Find an archived page by its id. Its text is doc_write's.
+Rename a page, set its icon or font, or archive or restore it. Archiving takes its open subpages with it, and restoring brings back those that went with it. A database row page renames or archives its row; restore an archived row with db_rows_update {edits: [{id, archived: false}]}. Find an archived page by its id. Its text is doc_write's.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
