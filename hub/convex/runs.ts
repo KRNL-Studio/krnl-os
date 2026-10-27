@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, requireMember, sealedRun, starterFor, widens } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
@@ -114,6 +114,8 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what it cannot see.
   const asked = channelId ? await ctx.db.get('channels', channelId) : null;
   if (channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
+  // A project being deleted for good takes no run, whichever of its issues, channels or itself the run is about (KOB-35).
+  for (const p of [a.projectId, issue?.projectId, asked?.projectId]) if (p && !(await liveProject(ctx, p))) fail('not_found', 'No such project');
   const folders = await reach(ctx, by).folders();
   if (!(await lets(ctx, folders, issue?.folderId, agent)) || !(await lets(ctx, folders, asked?.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this is in`);
   if (parent?.issueId) {

@@ -269,7 +269,6 @@ export async function starterFor(ctx: Ctx, by: Doc<'members'>) {
 /** Everything a member can do in a project (or, with no project, workspace-wide). An agent gets
  *  no more than its device owner and its runs' starters could do. */
 export async function permsFor(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
-  if (projectId && !(await liveProject(ctx, projectId))) return NONE;
   let p = await ownPerms(ctx, m, projectId);
   for (const s of await partiesOf(ctx, m)) p = minPerms(p, s ? await ownPerms(ctx, s, projectId) : NONE);
   return p;
@@ -283,7 +282,7 @@ export async function liveProject(ctx: Ctx, projectId: Id<'projects'>) {
 }
 
 async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
-  if (m.removed) return NONE;
+  if (m.removed || (projectId && !(await liveProject(ctx, projectId)))) return NONE;
   // An agent never gets more than its device key allows, whatever its grants say.
   if (m.agent?.keyId) {
     const key = await ctx.db.get('apiKeys', m.agent.keyId);

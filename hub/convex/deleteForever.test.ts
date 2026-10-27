@@ -587,6 +587,56 @@ test('a project being deleted is closed: nothing is read from, added to or linke
   expect(await priya.query(api.docs.list, { workspaceId: ws, projectId: vale })).toBeNull();
 }, 120_000);
 
+test('a project being deleted takes no run, even one asked for by its channel alone (KOB-35)', async () => {
+  const { t, owner, ws, vale, general, settle, gone } = await world();
+  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'Laptop' });
+  const agent = 'claude-code@laptop';
+  await t.mutation(internal.agentApi.call, { tokenHash: await sha256(key), agent, action: 'checkin', args: {} });
+  const agentId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === agent)!
+    .member._id;
+  // Enough beneath #general that it outlasts the first batch.
+  await t.run(async (ctx) => {
+    const me = (await ctx.db.query('members').collect()).find((m) => m.name === 'Rohit')!._id;
+    for (let i = 0; i < PURGE_BATCH + 1; i++)
+      await ctx.db.insert('notifications', {
+        workspaceId: ws,
+        recipientId: me,
+        kind: 'mention',
+        channelId: general,
+        title: `Note ${i}`,
+      });
+  });
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  const target = { kind: 'project' as const, id: vale };
+  const real = appModules.deletions;
+  // The next batch fails, so the deletion stops part way, with the project still there.
+  appModules.deletions = async () => {
+    const module = (await real()) as typeof import('./deletions');
+    const step = new Proxy(module.step, {
+      get: (to, key) =>
+        key === '_handler'
+          ? () => {
+              throw new Error('A batch that failed');
+            }
+          : Reflect.get(to, key),
+    });
+    return { ...module, step };
+  };
+  try {
+    expect(await owner.mutation(api.deleteForever.remove, { target, confirm: 'Vale' })).toEqual({ done: false });
+    await settle();
+  } finally {
+    appModules.deletions = real;
+  }
+  expect(await gone('channels', general)).toBe(false);
+  await expect(
+    owner.action(api.runs.start, { agentId, channelId: general, prompt: 'Sum up the channel' }),
+  ).rejects.toThrow(/No such project/);
+  await owner.mutation(api.deleteForever.remove, { target, confirm: 'Vale' });
+  await settle();
+  expect(await gone('projects', vale)).toBe(true);
+}, 120_000);
+
 test('a mention in a channel that is then archived leaves the inbox and the unread count (KOB-35)', async () => {
   const { owner, priya, ws, vale } = await world();
   const chan = await owner.mutation(api.channels.create, { workspaceId: ws, projectId: vale, name: 'old-room' });
