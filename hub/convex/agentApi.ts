@@ -40,6 +40,7 @@ import { closestProject, insertProject, projectNamed, workspaceProjects } from '
 import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
 import { branchName } from '../shared/branchName';
+import { issueAt } from './lib/issueKeys';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -370,8 +371,8 @@ async function findIssue(ctx: Ctx, me: Doc<'members'>, ref: string) {
       fail('conflict', `${m[1].toUpperCase()} is the key of more than one project: ${sharing.map((x) => x.name).join(', ')}. Use the issue's id, or rename a key in project settings.`);
     const p = sharing[0];
     if (p) {
-      const i = await ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', p._id).eq('number', Number(m[2]))).unique();
-      if (i) return i;
+      const i = await issueAt(ctx, p._id, Number(m[2]));
+      if (i && i.workspaceId === me.workspaceId) return i;
     }
   }
   return null;
@@ -719,11 +720,15 @@ async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
 const OLD_KIT = "Waiting for this device's kit to update: its runner is older than sealed runs.";
 const SHARED = 'Waiting for another run on this device to end.';
 const FOLLOWS = 'Waiting for its run before it in this conversation to end.';
+const SAME_ISSUE = 'Waiting for another run of this agent on the same issue to end.';
 
-/** Whether a follow-up run must still wait: the run it comes after has not ended. */
+/** Why a run must still wait for another, if it must: the run it comes after has not ended, or another run of its
+ *  agent is on one of its issues. */
 async function stillBehind(ctx: Ctx, run: Doc<'runs'>) {
   const before = run.afterRunId ? await ctx.db.get('runs', run.afterRunId) : null;
-  return !!before && (before.status === 'queued' || before.status === 'running');
+  if (before && (before.status === 'queued' || before.status === 'running')) return FOLLOWS;
+  const { onIssueOfAnother } = await import('./lib/agentHooks');
+  return (await onIssueOfAnother(ctx, run)) ? SAME_ISSUE : null;
 }
 
 /** Say why a queued run is not handed over yet; written only when that changes. */
@@ -769,6 +774,9 @@ async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
   await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: WITHHELD });
   await notify(ctx, run.requestedBy, { workspaceId: run.workspaceId, kind: 'run', actorId: agent._id, title: `${agent.name} did not start`, preview: WITHHELD, runId: run._id });
+  // A run given several issues is held to its first. The others are told of apart, in the middle of a device's poll.
+  const { tellLeft } = await import('./lib/agentHooks');
+  await tellLeft(ctx, run);
 }
 
 /** A repeated claim with the nonce that won the run: the same win, with new secrets. The old token and release
@@ -1672,8 +1680,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
               return false;
             }
             if (await refuseMovedRun(ctx, key, r)) return false;
-            if (await stillBehind(ctx, r)) {
-              await waitFor(ctx, r, FOLLOWS);
+            const behind = await stillBehind(ctx, r);
+            if (behind) {
+              await waitFor(ctx, r, behind);
               return false;
             }
             if (!sealed && foreignRun(r, key)) {
@@ -1748,8 +1757,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await ctx.db.patch('runs', run._id, { resume: undefined });
       return { won: false, status: 'queued' };
     }
-    if (await stillBehind(ctx, run)) {
-      await waitFor(ctx, run, FOLLOWS);
+    const behind = await stillBehind(ctx, run);
+    if (behind) {
+      await waitFor(ctx, run, behind);
       return { won: false, status: 'queued' };
     }
     if (a.hold !== true && foreignRun(run, key)) {

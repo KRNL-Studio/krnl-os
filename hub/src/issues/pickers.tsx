@@ -18,6 +18,7 @@ import { useNoRun } from '@/agents/useRunAvailability';
 import { cn } from '@/lib/utils';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
 import { rowAction } from '@/lib/labels';
+import { Button } from '@/components/ui/button';
 
 const trigger = 'inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted';
 
@@ -72,6 +73,8 @@ export function AssigneePicker({
   folderId,
   row,
   askBeforeRun = true,
+  label,
+  runsFor,
 }: {
   value: { _id: string; name: string; kind: 'human' | 'agent'; avatarUrl?: string } | undefined;
   /** The issue this picker is on, when it repeats down a list. */
@@ -84,6 +87,11 @@ export function AssigneePicker({
   folderId?: Id<'folders'>;
   /** False when nothing starts on picking: a new issue asks when it is created. */
   askBeforeRun?: boolean;
+  /** Shown on the trigger instead of the assignee, for many issues at once (KOB-52): nothing is ticked. */
+  label?: string;
+  /** How many runs picking this agent may start, for many issues at once: one per folder they are in, not counting
+   *  ones it has already. None means nothing to ask. */
+  runsFor?: (agentId: string) => number;
 }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<{ agent: Candidate; open: boolean; n: number } | null>(null);
@@ -95,20 +103,26 @@ export function AssigneePicker({
   // Also only while the menu is open; until it answers, picking an agent asks.
   const noRun = useNoRun(projectId, askBeforeRun && open);
   const pick = (p: Candidate) => {
-    if (askBeforeRun && asksBeforeAssigning(p, value?._id, skippedAgents(), noRun)) setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
+    if (askBeforeRun && (runsFor?.(p.id) ?? 1) > 0 && asksBeforeAssigning(p, value?._id, skippedAgents(), noRun)) setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
     else onChange(p.id as Id<'members'>);
   };
   return (
     <>
       <DropdownMenu open={open} onOpenChange={setOpen}>
-        <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48')} aria-label={rowAction(value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone', row)}>
-          {value ? <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size={20} /> : <UserRound className="size-4 text-muted-foreground" />}
-          {!compact && <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>}
-        </DropdownMenuTrigger>
+        {label ? (
+          <DropdownMenuTrigger disabled={disabled} render={<Button size="sm" variant="ghost" />}>
+            {label}
+          </DropdownMenuTrigger>
+        ) : (
+          <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48')} aria-label={rowAction(value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone', row)}>
+            {value ? <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size={20} /> : <UserRound className="size-4 text-muted-foreground" />}
+            {!compact && <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>}
+          </DropdownMenuTrigger>
+        )}
         <DropdownMenuContent align="start" className="max-h-80 w-56 overflow-y-auto">
           <DropdownMenuItem onClick={() => onChange(null)}>
             <UserRound className="text-muted-foreground" /> Unassigned
-            {!value && <Check className="ml-auto" />}
+            {!value && !label && <Check className="ml-auto" />}
           </DropdownMenuItem>
           {projectId && open && allowed === undefined && <p className="px-2 py-1.5 text-xs text-muted-foreground">Checking who can see it…</p>}
           {people.map((p) => (
@@ -126,9 +140,10 @@ export function AssigneePicker({
           key={asking.n}
           open={asking.open}
           agents={[asking.agent]}
+          runsEach={runsFor?.(asking.agent.id)}
           confirmLabel="Assign"
           backLabel="Cancel"
-          description={`Nothing changes until you confirm. Cancel leaves the issue ${value ? `with ${value.name}` : 'unassigned'}.`}
+          description={label ? 'Nothing changes until you confirm. Cancel leaves the issues as they are.' : `Nothing changes until you confirm. Cancel leaves the issue ${value ? `with ${value.name}` : 'unassigned'}.`}
           onBack={() => setAsking((a) => a && { ...a, open: false })}
           onConfirm={(dontAsk) => {
             skipAgents(dontAsk);

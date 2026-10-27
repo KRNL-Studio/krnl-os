@@ -540,6 +540,7 @@ export default defineSchema({
     completedAt: v.optional(v.number()),
     createdAt: v.optional(v.number()), // imported issues keep their original date
     updatedAt: v.optional(v.number()), // the last line written on its activity; missing on issues nobody has touched since
+    revision: v.optional(v.number()), // raised by each activity line, filing and move in its column: Undo keeps an issue changed since (issueBulk.ts)
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
@@ -558,6 +559,18 @@ export default defineSchema({
     name: v.string(),
     view: issueViewShape,
   }).index('by_projectId_and_memberId', ['projectId', 'memberId']),
+
+  // Where an issue was before it moved to another project, so its old key (KOB-5) still finds it (KOB-52). A project
+  // never gives a number out twice, so an old key names one issue for good.
+  issueMoves: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    number: v.number(),
+    issueId: v.id('issues'),
+    key: v.optional(v.string()), // the key it had there, as it was then (VAL-1), so a later key change there loses nothing
+  })
+    .index('by_projectId_and_number', ['projectId', 'number'])
+    .index('by_issueId', ['issueId']),
 
   // Comments and history on an issue, oldest first.
   // Descriptions an issue had before, newest revision last, so an overwrite can be undone.
@@ -776,6 +789,7 @@ export default defineSchema({
     at: v.number(), // when it last changed on GitHub
   })
     .index('by_issueId', ['issueId'])
+    .index('by_issueId_and_repoId', ['issueId', 'repoId'])
     .index('by_repoId_and_kind_and_number', ['repoId', 'kind', 'number'])
     .index('by_repoId_and_sha', ['repoId', 'sha'])
     .index('by_projectId_and_repoId_and_mergedAt', ['projectId', 'repoId', 'mergedAt']),
@@ -1056,6 +1070,9 @@ export default defineSchema({
     agentId: v.id('members'),
     requestedBy: v.id('members'),
     afterRunId: v.optional(v.id('runs')), // waits for this run to end (a follow-up in the same conversation)
+    // Its place among its agent's runs (KOB-52): one waits only for one before it, and a follow-up comes after the run
+    // it follows. Servers' clocks differ, so creation times alone could have two runs each wait for the other.
+    order: v.optional(v.number()),
     starterId: v.optional(v.id('members')), // quota starter: the requesting human or requesting agent's device owner
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing
@@ -1123,6 +1140,7 @@ export default defineSchema({
     ])
     .index('by_tokenHash', ['tokenHash'])
     .index('by_issueId', ['issueId'])
+    .index('by_issueId_and_agentId_and_status_and_order', ['issueId', 'agentId', 'status', 'order'])
     .index('by_threadId', ['threadId'])
     .index('by_chainRootId', ['chainRootId'])
     .index('by_requesterKeyId', ['requesterKeyId'])
@@ -1134,6 +1152,18 @@ export default defineSchema({
      same issue) resumes its CLI session on the device, with its memory, instead of starting fresh.
      Only for exactly the same audience: the same accountable people and the same folder, on the same
      device with the same owner (lib/sessions.ts). */
+  /* The issues a run given several at once is about, besides the first (runs.issueId), so a mention or another
+     batch on any of them joins that run or waits for it, as one on its first issue does (KOB-52). */
+  runIssues: defineTable({
+    workspaceId: v.id('workspaces'),
+    runId: v.id('runs'),
+    agentId: v.id('members'),
+    issueId: v.id('issues'),
+    runOrder: v.number(), // the run's order, so a run reads only rows of runs before it
+  })
+    .index('by_issueId_and_agentId_and_runOrder', ['issueId', 'agentId', 'runOrder'])
+    .index('by_runId', ['runId']),
+
   agentSessions: defineTable({
     workspaceId: v.id('workspaces'),
     agentId: v.id('members'),
@@ -1218,6 +1248,8 @@ export default defineSchema({
     preview: v.optional(v.string()),
     messageId: v.optional(v.id('messages')),
     issueId: v.optional(v.id('issues')),
+    // A notice about several issues at once (KOB-52) names up to ten; the inbox shows it only while all are in sight.
+    issueIds: v.optional(v.array(v.id('issues'))),
     docId: v.optional(v.id('docs')),
     // The block of the page a mention is in (KOB-60): the page opens there.
     blockId: v.optional(v.string()),

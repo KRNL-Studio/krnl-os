@@ -281,6 +281,16 @@ export async function liveProject(ctx: Ctx, projectId: Id<'projects'>) {
   return project && !project.deletingAt ? project : null;
 }
 
+/** What a member may reach in a project for good: their own grants and, for an agent, its device owner's too. Runs
+ *  are not counted: they narrow an agent only while they last. Folders are checked apart (lets). For deciding who
+ *  could see an issue once it has moved (KOB-52). */
+export async function lastingPerms(ctx: Ctx, m: Doc<'members'>, projectId: Id<'projects'>): Promise<Perms> {
+  const p = await ownPerms(ctx, m, projectId);
+  if (m.kind !== 'agent') return p;
+  const owner = (await deviceFor(ctx, m))?.owner;
+  return owner ? minPerms(p, await ownPerms(ctx, owner, projectId)) : NONE;
+}
+
 async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
   if (m.removed || (projectId && !(await liveProject(ctx, projectId)))) return NONE;
   // An agent never gets more than its device key allows, whatever its grants say.
@@ -571,8 +581,8 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     /** Whether an inbox item still points at something this member can see now: each thing it names, in its
      *  own feature and folder. A thing that cannot be found fails closed. */
     seesNotice: async (n: Doc<'notifications'>) => {
-      if (n.issueId) {
-        const i = await ctx.db.get('issues', n.issueId);
+      for (const id of n.issueId ? [n.issueId, ...(n.issueIds ?? [])] : (n.issueIds ?? [])) {
+        const i = await ctx.db.get('issues', id);
         if (!i || !(await a.can({ projectId: i.projectId, folderId: i.folderId }, 'issues', 'view'))) return false;
       }
       let channelId = n.channelId;

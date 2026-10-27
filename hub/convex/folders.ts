@@ -40,6 +40,7 @@ import { shownStatus } from '../shared/knowledgeStatus';
 import { deviceFor } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
 import { queueHolds } from './lib/workQueueState';
+import { touchIssue } from './lib/issueActivity';
 
 export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'), v.literal('database'));
 export type ItemKind = 'channel' | 'issue' | 'doc' | 'board' | 'database';
@@ -225,7 +226,10 @@ export const remove = mutation({
     if ([issues, channels, docs, boards, databases].some((rows) => rows.length > FOLDER_CONTENTS)) {
       fail('bad_request', 'This folder holds too much to delete at once; move some of it out first');
     }
-    for (const i of issues) await ctx.db.patch('issues', i._id, { folderId: up });
+    for (const i of issues) {
+      await ctx.db.patch('issues', i._id, { folderId: up });
+      await touchIssue(ctx, i._id);
+    }
     for (const c of channels) await ctx.db.patch('channels', c._id, { folderId: up });
     for (const d of docs) await ctx.db.patch('docs', d._id, { folderId: up });
     for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
@@ -300,7 +304,10 @@ export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemK
   const all = await ac.folders();
   if (!isAdmin(me) && !sameAudience(audienceOf(all, item.folderId), audienceOf(all, folderId))) fail('forbidden', ASK_AN_ADMIN);
   if (kind === 'channel') await ctx.db.patch('channels', item._id as Id<'channels'>, { folderId });
-  else if (kind === 'issue') await ctx.db.patch('issues', item._id as Id<'issues'>, { folderId });
+  else if (kind === 'issue') {
+    await ctx.db.patch('issues', item._id as Id<'issues'>, { folderId });
+    await touchIssue(ctx, item._id as Id<'issues'>);
+  }
   else if (kind === 'doc') await ctx.db.patch('docs', item._id as Id<'docs'>, { folderId });
   else if (kind === 'database') await ctx.db.patch('databases', item._id as Id<'databases'>, { folderId });
   else await ctx.db.patch('boards', item._id as Id<'boards'>, { folderId });
