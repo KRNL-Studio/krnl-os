@@ -908,6 +908,17 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { ok: true, docId: doc._id };
   },
 
+  /** Takes an attachment off a document, as the page's file list does. A file the page still shows stays until it
+   *  is taken out of the page. */
+  async doc_file_remove(ctx, me, a) {
+    const { detachFile } = await import('./filesAccess');
+    const doc = await docFor(ctx, me, a);
+    const storageId = ctx.db.system.normalizeId('_storage', knowledgeText(a, 'storageId', 100, true)!);
+    if (!storageId) fail('not_found', 'That file is not attached to this page');
+    await detachFile(ctx, me, { docId: doc._id, storageId });
+    return { ok: true, docId: doc._id };
+  },
+
   async doc_move(ctx, me, a) {
     const { moveFor } = await import('./knowledge');
     const doc = await docFor(ctx, me, a);
@@ -929,7 +940,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async file_read(ctx, me, a) {
     const { readFileFor } = await import('./filesAccess');
-    const id = ctx.db.normalizeId('_storage' as never, knowledgeText(a, 'storageId', 100, true)!) as Id<'_storage'> | null;
+    // A storage id is a system table's: only db.system can normalise it.
+    const id = ctx.db.system.normalizeId('_storage', knowledgeText(a, 'storageId', 100, true)!);
     if (!id) fail('not_found', 'No such file');
     return readFileFor(ctx, me, { storageId: id });
   },

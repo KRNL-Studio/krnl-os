@@ -84,6 +84,7 @@ owner's history.
 | [`knowledge_search`](#knowledge_search) | reads | read | yes |
 | [`knowledge_fetch`](#knowledge_fetch) | reads | read | yes |
 | [`docs_page`](#docs_page) | reads | read | yes |
+| [`doc_file_remove`](#doc_file_remove) | writes | no | yes |
 | [`doc_details`](#doc_details) | reads | read | yes |
 | [`doc_metadata`](#doc_metadata) | writes | write | yes |
 | [`doc_move`](#doc_move) | writes | write | yes |
@@ -878,6 +879,16 @@ Read a complete paginated document library. Follow nextCursor until isDone.
 | `status` | string | no |  |
 | `docType` | string | no |  |
 | `tag` | string | no |  |
+
+## doc_file_remove
+
+Remove an attachment from a document, by the storageId doc_details lists. A file the page still shows must come out of the page first (doc_write). Needs edit access to docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | yes |  |
+| `project` | string | no |  |
+| `storageId` | string | yes |  |
 
 ## doc_details
 

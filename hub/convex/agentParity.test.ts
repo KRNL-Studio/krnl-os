@@ -739,3 +739,67 @@ test('an agent makes, changes and deletes a database form, which stays unpublish
   expect(await call('claude@test', 'db_forms', { database })).toEqual([]);
   expect((await t.run(async (ctx: any) => ctx.db.get('members', actor))).removed).toBe(true);
 });
+
+test('an agent removes an attachment from a document', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Launch plan' });
+  await call('codex@test', 'doc_details', { id: docId });
+  const agent = await memberId('codex@test');
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL!, { onnotice: () => {} });
+  try {
+    const attach = async (name: string) => {
+      await sql`insert into ${sql(t.schema)}.files(id, content, content_type, size) values (${name}, ${Buffer.from('pdf')}, 'application/pdf', 3)`;
+      return t.run(async (ctx: any) => {
+        const storageId = await recordUpload({
+          path: name,
+          store: 'postgres',
+          key: name,
+          workspaceId,
+          owner: 'unused-owner',
+          size: 3,
+          sha256: 'test',
+          contentType: 'application/pdf',
+        });
+        await ctx.db.insert('docMedia', {
+          workspaceId,
+          docId,
+          storageId,
+          name,
+          size: 3,
+          contentType: 'application/pdf',
+          createdBy: agent,
+        });
+        return storageId;
+      });
+    };
+    const claims = (storageId: string) =>
+      t.run(async (ctx: any) =>
+        ctx.db
+          .query('docMedia')
+          .withIndex('by_storageId', (q: any) => q.eq('storageId', storageId))
+          .take(1),
+      );
+    const brief = await attach('doc-file-a');
+    expect(await claims(brief)).toHaveLength(1);
+    expect(await call('codex@test', 'doc_file_remove', { id: docId, storageId: brief })).toEqual({ ok: true, docId });
+    expect(await claims(brief)).toEqual([]);
+    await expect(call('codex@test', 'doc_file_remove', { id: docId, storageId: brief })).rejects.toThrow(
+      /not attached to this page/,
+    );
+    await expect(call('codex@test', 'doc_file_remove', { id: docId, storageId: 'nope' })).rejects.toThrow(
+      /not attached to this page/,
+    );
+    const kept = await attach('doc-file-b');
+    // file_read normalises a storage id the same way: it used to throw on every call.
+    expect(await call('claude@test', 'file_read', { storageId: kept })).toMatchObject({ url: expect.any(String) });
+    await owner.mutation(api.members.setAccess, {
+      memberId: agent,
+      perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+    });
+    await expect(call('codex@test', 'doc_file_remove', { id: docId, storageId: kept })).rejects.toThrow(/edit access/i);
+    expect(await claims(kept)).toHaveLength(1);
+  } finally {
+    await sql.end();
+  }
+});

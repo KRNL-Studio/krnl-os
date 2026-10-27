@@ -45,6 +45,7 @@ const AGENT: Record<string, string> = {
   'databases.appendFiles': 'db_row_files',
   'databaseForms.save': 'db_form_save',
   'databaseForms.remove': 'db_form_delete',
+  'filesAccess.detach': 'doc_file_remove',
   'databases.rowsAdd': 'db_rows_add',
   'databases.rowsUpdate': 'db_rows_update',
   'databasePages.comment': 'db_row_comment',
@@ -163,7 +164,6 @@ const PEOPLE: Record<string, string> = {
 const TO_BUILD: Record<string, string> = {
   'devmode.archiveSite': 'Dev mode sites: remove one',
   'devmode.saveSite': 'Dev mode sites: add and change one',
-  'filesAccess.detach': 'remove an attachment from a doc',
   'folders.setAccess': 'restrict a folder to some members',
   'github.availableRepos': 'GitHub: list the repositories the installation can reach',
   'github.importIssues': "GitHub: copy a repository's open issues into a project",
