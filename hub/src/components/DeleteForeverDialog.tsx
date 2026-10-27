@@ -112,8 +112,12 @@ function Confirm({
       </>
     );
 
-  const { name, refused, goes, files, more, pages, stays } = preview;
+  const { name, refused, goes, files, more, pages, stays, deleting } = preview;
   const matches = typed.trim() === name.trim();
+  // A project already being deleted: still going (the server refuses to start it twice), or stopped part way, when
+  // confirming carries it on.
+  const going = deleting && !!refused;
+  const resuming = deleting && !refused;
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matches || busy) return;
@@ -135,20 +139,32 @@ function Confirm({
   return (
     <form onSubmit={submit} className="grid gap-4">
       <DialogHeader>
-        <DialogTitle className="break-words">Delete “{name}” forever?</DialogTitle>
+        <DialogTitle className="break-words">
+          {going
+            ? `“${name}” is being deleted for good`
+            : resuming
+              ? `Finish deleting “${name}”?`
+              : `Delete “${name}” forever?`}
+        </DialogTitle>
         <DialogDescription>
-          {refused ? 'You cannot delete this for good.' : 'This cannot be undone. Archiving can, if you are not sure.'}
+          {going
+            ? 'It carries on by itself, and cannot be stopped or undone.'
+            : resuming
+              ? 'Deleting it for good started and stopped part way. What went is gone for good; finishing deletes the rest.'
+              : refused
+                ? 'You cannot delete this for good.'
+                : 'This cannot be undone. Archiving can, if you are not sure.'}
         </DialogDescription>
       </DialogHeader>
       {before}
-      {refused ? (
+      {going ? null : refused ? (
         <p role="alert" className="text-sm text-destructive">
           {refused}
         </p>
       ) : (
         <>
           <div className="grid gap-1.5 text-sm">
-            <p className="font-medium">What goes with it</p>
+            <p className="font-medium">{resuming ? 'What is left' : 'What goes with it'}</p>
             {goes.length || files ? (
               <ul className="list-disc space-y-0.5 pl-5 text-muted-foreground">
                 {goes.map((g) => (
@@ -212,7 +228,7 @@ function Confirm({
         </Button>
         {!refused && (
           <Button type="submit" variant="destructive" disabled={!matches || busy}>
-            {busy ? 'Deleting…' : 'Delete forever'}
+            {busy ? 'Deleting…' : resuming ? 'Finish deleting' : 'Delete forever'}
           </Button>
         )}
       </DialogFooter>
