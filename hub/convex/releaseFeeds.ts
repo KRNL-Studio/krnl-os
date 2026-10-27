@@ -295,12 +295,12 @@ export const begin = internalMutation({
     const link = project && linksOf(project).find((l) => l.productId === feed.productId);
     if (!feed || !link) return { gone: true as const };
     const now = Date.now();
-    await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE });
     const sendId = await ctx.db.insert('releaseSends', {
       workspaceId: row.workspaceId,
       projectId: feed.projectId,
       until: now + SENDING_MS,
     });
+    await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE, sendId });
     const to: Link = {
       projectId: feed.projectId,
       productId: feed.productId,
@@ -411,6 +411,9 @@ export const answered = internalMutation({
       await ctx.db.delete('releaseSends', a.sendId);
     const row = await ctx.db.get('releaseFeedQueue', a.queueId);
     if (!row || row.state !== 'waiting') return null;
+    // A try a newer one followed is done with once it answers, unless it got the change there: the newer one's answer
+    // decides, so two tries refused during one change to the link count once and cannot stop it between them.
+    if (!a.ok && row.sendId && row.sendId !== a.sendId) return null;
     let message = a.message;
     const relinks = row.relinks ?? 0;
     const changing = a.ok || a.again || relinks >= RELINKS ? undefined : await linkChanging(ctx, row.feedId, a.used);
