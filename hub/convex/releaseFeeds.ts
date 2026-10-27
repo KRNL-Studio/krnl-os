@@ -211,13 +211,15 @@ export async function forwardToReleases(ctx: MutationCtx, d: Extract<Digest, { k
   // The default branch GitHub signed into this delivery, which already follows a rename. The one saved here is
   // updated only after this delivery (github.onPush), so it is the fallback.
   let branch = d.repo.defaultBranch;
-  if (!branch && d.kind === 'push')
-    branch = (
-      await ctx.db
-        .query('githubRepos')
-        .withIndex('by_repoId', (q) => q.eq('repoId', d.repo.id))
-        .first()
-    )?.defaultBranch;
+  if (!branch && d.kind === 'push') {
+    // Saved by the installation that sent it, for a project still here: one being deleted is no longer kept current.
+    const { rows } = await takeVisible(
+      ctx.db.query('githubRepos').withIndex('by_repoId', (q) => q.eq('repoId', d.repo.id)),
+      1,
+      async (r) => r.installationId === d.installationId && !!(await liveProject(ctx, r.projectId)),
+    );
+    branch = rows[0]?.defaultBranch;
+  }
   const capture = captureOf(d, branch ?? '');
   if (capture)
     await queueFeeds(ctx, {
@@ -286,7 +288,15 @@ export const begin = internalMutation({
     const project = feed && (await liveProject(ctx, feed.projectId));
     const link = project && linksOf(project).find((l) => l.productId === feed.productId);
     if (!feed || !link) return { gone: true as const };
-    await ctx.db.patch('releaseFeedQueue', row._id, { due: Date.now() + LEASE });
+    // A change to the project's products goes first: an unlink must not have a change still on its way behind it. The
+    // sweep sends this once that change is done.
+    const now = Date.now();
+    const held = project.whatChangedLease;
+    if (held && held.until > now) {
+      await ctx.db.patch('releaseFeedQueue', row._id, { due: held.until });
+      return null;
+    }
+    await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE, sentAt: now });
     const to: Link = {
       projectId: feed.projectId,
       productId: feed.productId,
@@ -369,6 +379,7 @@ export const answered = internalMutation({
       await ctx.db.patch('releaseFeedQueue', row._id, {
         tries: row.tries + 1,
         due: Date.now() + RETRIES[row.tries] + LEASE,
+        sentAt: undefined,
       });
       await ctx.scheduler.runAfter(RETRIES[row.tries], internal.releaseFeeds.forward, { queueId: row._id });
       message = `${a.message} Trying again ${RETRY_WORDS[row.tries]}.`;
