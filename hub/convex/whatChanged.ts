@@ -189,7 +189,8 @@ export const save = internalMutation({
     const held = project.whatChangedLease;
     if (held?.id !== lease || held.until <= Date.now()) fail('conflict', BUSY);
     let links = linksOf(project).filter((l) => l.productId !== drop);
-    if (put) links = links.some((l) => l.productId === put.productId) ? links.map((l) => (l.productId === put.productId ? put : l)) : [...links, put];
+    const saved = put && { ...put, change: lease };
+    if (saved) links = links.some((l) => l.productId === saved.productId) ? links.map((l) => (l.productId === saved.productId ? saved : l)) : [...links, saved];
     if (links.length > MAX_PRODUCTS) fail('bad_request', TOO_MANY);
     await ctx.db.patch('projects', projectId, { whatChanged: links.length ? links : undefined });
     if (drop && !links.some((l) => l.productId === drop)) await dropProductFeeds(ctx, projectId, drop);

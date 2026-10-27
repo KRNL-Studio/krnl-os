@@ -282,7 +282,7 @@ test('Enable makes the product and token, and saves the link as a manual link is
   });
   const [token] = w.standin.liveTokens();
   const link = await w.stored();
-  expect(link).toEqual({ origin: CHANGES, productId: made.productId, credential: expect.any(String), tokenId: token.id, workspaceId: w.personal, name: 'Cube Arena', slug: 'cube-arena' });
+  expect(link).toEqual({ origin: CHANGES, productId: made.productId, credential: expect.any(String), tokenId: token.id, workspaceId: w.personal, name: 'Cube Arena', slug: 'cube-arena', change: expect.any(String) });
   // Sealed as a manual link is, and bound to the project.
   expect(link.credential).not.toContain(token.token);
   expect(unseal(link.credential, w.projectId)).toBe(token.token);
