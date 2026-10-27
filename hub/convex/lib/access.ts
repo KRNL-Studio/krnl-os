@@ -456,6 +456,16 @@ export function folderPath(folders: Map<Id<'folders'>, Doc<'folders'>>, folderId
  *  workspace's folders are read once, however many things are checked. */
 export function access(ctx: Ctx, m: Doc<'members'>) {
   const perms = new Map<string, Promise<Perms>>();
+  // The issues and channels runs come from, each read once however many runs name it.
+  const sources = new Map<string, Promise<Doc<'issues'> | Doc<'channels'> | null>>();
+  /** A run's issue or channel: undefined when it names none, null when it has gone. */
+  const source = (run: Doc<'runs'>, kind: 'issue' | 'channel') => {
+    const id = kind === 'issue' ? run.issueId : run.channelId;
+    if (!id) return Promise.resolve(undefined);
+    let got = sources.get(id);
+    if (!got) sources.set(id, (got = kind === 'issue' ? ctx.db.get('issues', run.issueId!) : ctx.db.get('channels', run.channelId!)));
+    return got;
+  };
   let folders: ReturnType<typeof foldersOf> | null = null;
   let closed: Promise<{ all: boolean; ids: Set<Id<'folders'>> }> | null = null;
   const a = {
@@ -539,13 +549,9 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
      *  shut out of a folder, so they keep seeing (and stopping) such runs. */
     runFoldersOpen: async (run: Doc<'runs'>) => {
       if ((await a.closed()).all) return true;
-      if (run.issueId) {
-        const i = await ctx.db.get('issues', run.issueId);
-        if (!i || !(await a.open(i.folderId))) return false;
-      }
-      if (run.channelId) {
-        const c = await ctx.db.get('channels', run.channelId);
-        if (!c || !(await a.open(c.folderId))) return false;
+      for (const kind of ['issue', 'channel'] as const) {
+        const from = await source(run, kind);
+        if (from === null || (from && !(await a.open(from.folderId)))) return false;
       }
       return true;
     },
@@ -553,8 +559,10 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
      *  are in (a run asked for from a channel names no project of its own), and its sources open to them. The
      *  browser and the agent API both ask this, so they cannot disagree. */
     runVisible: async (run: Doc<'runs'>) => {
-      const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
-      const channel = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
+      // Its own project first, which settles most refusals without reading where the run came from.
+      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false;
+      const issue = await source(run, 'issue');
+      const channel = await source(run, 'channel');
       const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
       for (const projectId of projects.size ? projects : [undefined])
         if (!(await a.can({ projectId }, 'agents', 'view'))) return false;
