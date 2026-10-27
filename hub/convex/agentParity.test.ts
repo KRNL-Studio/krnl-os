@@ -678,3 +678,64 @@ test("an agent adds files on a row's page to its files property, and only those"
     await sql.end();
   }
 });
+
+test('an agent makes, changes and deletes a database form, which stays unpublished', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Leads' });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Email', type: 'email' } });
+  await call('codex@test', 'db_property_add', {
+    database,
+    property: { name: 'Stage', type: 'select', settings: { options: ['New', 'Called'] } },
+  });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Owner', type: 'person' } });
+
+  const form = await call('codex@test', 'db_form_save', {
+    database,
+    name: 'Sign up',
+    questions: ['Name', { property: 'email', label: 'Your email', required: true }],
+    defaults: { Stage: 'New' },
+    thank_you: 'Thanks, we will be in touch.',
+    redirect: 'https://example.com/thanks',
+  });
+  expect(form).toMatchObject({
+    name: 'Sign up',
+    public: false,
+    questions: [
+      { property: 'Name', label: 'Name', help: '', required: false },
+      { property: 'Email', label: 'Your email', help: '', required: true },
+    ],
+    defaults: { Stage: 'New' },
+    thankYou: 'Thanks, we will be in touch.',
+    redirect: 'https://example.com/thanks',
+  });
+  expect(await call('claude@test', 'db_forms', { database })).toEqual([form]);
+
+  // A change replaces only what it gives, and null takes the redirect away.
+  const changed = await call('codex@test', 'db_form_save', { database, form: 'sign up', name: 'Enquiries', redirect: null });
+  expect(changed).toMatchObject({ id: form.id, name: 'Enquiries', questions: form.questions, defaults: { Stage: 'New' } });
+  expect(changed.redirect).toBeUndefined();
+  const actor = (await t.run(async (ctx: any) => ctx.db.get('databaseForms', form.id))).actorId;
+  expect((await t.run(async (ctx: any) => ctx.db.get('members', actor))).name).toBe('Form: Enquiries');
+
+  await expect(call('codex@test', 'db_form_save', { database, name: 'Empty' })).rejects.toThrow(/its questions/);
+  await expect(call('codex@test', 'db_form_save', { database, name: 'X', questions: ['Missing'] })).rejects.toThrow(
+    /No property Missing/,
+  );
+  await expect(call('codex@test', 'db_form_save', { database, name: 'X', questions: ['Owner'] })).rejects.toThrow(
+    /Invalid form field/,
+  );
+  await expect(
+    call('codex@test', 'db_form_save', { database, form: form.id, redirect: 'ftp://example.com' }),
+  ).rejects.toThrow(/http or https/);
+  await expect(call('codex@test', 'db_form_delete', { database, form: 'Nope' })).rejects.toThrow(/No form Nope/);
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_form_delete', { database, form: form.id })).rejects.toThrow(/edit access to docs/);
+  expect(await call('claude@test', 'db_form_delete', { database, form: 'Enquiries' })).toEqual({ ok: true });
+  expect(await call('claude@test', 'db_forms', { database })).toEqual([]);
+  expect((await t.run(async (ctx: any) => ctx.db.get('members', actor))).removed).toBe(true);
+});

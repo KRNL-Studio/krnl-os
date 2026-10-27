@@ -227,6 +227,27 @@ function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[
   }
   return config;
 }
+/** A form as an agent reads it: questions by property name. Publishing one is a person's to do. */
+const formShown = (database: Doc<'databases'>, f: Doc<'databaseForms'>) => ({
+  id: f._id,
+  name: f.name,
+  public: f.enabled,
+  questions: f.fields.map((field) => ({
+    property: database.properties.find((p) => p.id === field.propertyId)?.name,
+    label: field.label,
+    help: field.help,
+    required: field.required,
+  })),
+  defaults: Object.fromEntries(
+    Object.entries(f.defaults ?? {}).map(([id, value]) => {
+      const property = database.properties.find((p) => p.id === id);
+      return [property?.name ?? id, property ? shown(property, value as CellValue) : value];
+    }),
+  ),
+  thankYou: f.thankYou,
+  redirect: f.redirect,
+  dailyLimit: f.dailyLimit,
+});
 const viewShown = (view: Doc<'databaseViews'>) => ({
   id: view._id,
   name: view.name,
@@ -360,7 +381,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_form_save', 'db_form_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
@@ -408,16 +429,47 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_forms') {
     const { listFormsFor } = await import('./databaseForms');
-    return (await listFormsFor(ctx, me, database._id)).map((f) => ({
-      id: f._id,
-      name: f.name,
-      public: f.enabled,
-      questions: f.fields.map((field) => ({
-        property: database.properties.find((p) => p.id === field.propertyId)?.name,
-        label: field.label,
-        required: field.required,
-      })),
-    }));
+    return (await listFormsFor(ctx, me, database._id)).map((f) => formShown(database, f));
+  }
+  if (action === 'db_form_save' || action === 'db_form_delete') {
+    const forms = await import('./databaseForms');
+    const all = await forms.listFormsFor(ctx, me, database._id);
+    const ref = a.form === undefined ? undefined : text(a.form, 'Form');
+    const form =
+      ref === undefined
+        ? undefined
+        : (all.find((f) => f._id === ref) ??
+          all.find((f) => f.name.toLowerCase() === ref.toLowerCase()) ??
+          fail('not_found', `No form ${ref}`));
+    if (action === 'db_form_delete') {
+      if (!form) fail('bad_request', 'Name the form to delete');
+      await forms.removeFormFor(ctx, me, database, form._id);
+      return { ok: true };
+    }
+    if (!form && a.questions === undefined) fail('bad_request', 'Give a new form its questions');
+    const fields =
+      a.questions === undefined
+        ? form!.fields
+        : (Array.isArray(a.questions) ? a.questions : fail('bad_request', 'questions must be a list')).map((q) => {
+            const question = typeof q === 'string' ? { property: q } : object(q);
+            const property = propertyFor(database.properties, question.property);
+            return {
+              propertyId: property.id,
+              label: question.label === undefined ? property.name : text(question.label, 'Question label'),
+              help: question.help === undefined ? '' : text(question.help, 'Question help'),
+              required: question.required === true,
+            };
+          });
+    const id = await forms.saveFormFor(ctx, me, database, {
+      formId: form?._id,
+      name: a.name === undefined ? (form?.name ?? fail('bad_request', 'Give the form a name')) : text(a.name, 'Form name'),
+      fields,
+      defaults: a.defaults === undefined ? (form?.defaults ?? {}) : valuesFor(database.properties, a.defaults, members),
+      thankYou: a.thank_you === undefined ? (form?.thankYou ?? '') : text(a.thank_you, 'Thank-you message'),
+      redirect: a.redirect === undefined ? form?.redirect : a.redirect === null ? undefined : text(a.redirect, 'Redirect'),
+      dailyLimit: a.daily_limit === undefined ? undefined : Number(a.daily_limit),
+    });
+    return formShown(database, (await ctx.db.get('databaseForms', id))!);
   }
   if (action === 'db_schema') {
     const views = await viewsOf(ctx, database._id);

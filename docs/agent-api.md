@@ -23,6 +23,8 @@ owner's history.
 | [`db_property_convert_cancel`](#db_property_convert_cancel) | writes | no | yes |
 | [`db_row_file`](#db_row_file) | writes | no | yes |
 | [`db_row_files`](#db_row_files) | writes | no | yes |
+| [`db_form_save`](#db_form_save) | writes | no | yes |
+| [`db_form_delete`](#db_form_delete) | writes | no | yes |
 | [`db_view_save`](#db_view_save) | writes | no | yes |
 | [`db_view_delete`](#db_view_delete) | writes | no | yes |
 | [`db_template_save`](#db_template_save) | writes | no | yes |
@@ -183,6 +185,30 @@ Add files already uploaded to a row's page to one of its files properties, in or
 | `row` | string | yes |  |
 | `property` | string | no | A files property, by name or ID. |
 | `files` | list of string | no | Storage IDs of the page's attachments. |
+
+## db_form_save
+
+Make a form that adds a row to a database, or change one (name or ID in form): what is given replaces what it has. Questions ask for properties, in order: a name, or {property, label, help, required}. Defaults fill properties the form does not ask about, by name. A new form is not public: a person publishes it. Needs edit access to docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `form` | string | no | Name or ID from db_forms, to change it. |
+| `name` | string | no |  |
+| `questions` | list of string or object | no |  |
+| `defaults` | object | no |  |
+| `thank_you` | string | no |  |
+| `redirect` | string or null | no | An http or https address to go to after sending; null for none. |
+| `daily_limit` | integer | no |  |
+
+## db_form_delete
+
+Delete a form by name or ID. Rows it added stay.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `form` | string | yes |  |
 
 ## db_view_save
 
