@@ -41,7 +41,7 @@ export const MCP_VERSIONS = [MCP_VERSION, '2025-11-25', '2025-06-18', '2025-03-2
 const SERVER_INFO = { name: 'krnl-os', title: 'KRNL OS', version: '1.0.0' };
 /** Whether a call's name is this tool's: its own name, or an old one. */
 const isNamed = (tool: McpTool, name: unknown) => tool.name === name || (typeof name === 'string' && !!tool.aliases?.includes(name));
-const READ_ACTIONS = new Set([
+export const READ_ACTIONS = new Set([
   'search',
   'fetch',
   'knowledge_search',
@@ -61,7 +61,7 @@ const READ_ACTIONS = new Set([
   'board_read',
   'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page',
 ]);
-const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet', 'board_create', 'board_add', 'board_edit']);
+export const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet', 'board_create', 'board_add', 'board_edit']);
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const implementation = (value: unknown): value is Record<string, unknown> =>
