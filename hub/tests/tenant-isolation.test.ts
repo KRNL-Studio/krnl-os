@@ -23,6 +23,8 @@ import { setup, signIn } from './setup';
 const CANARY = 'ZX9TENANTA';
 /** A word that A's titles also hold and that callers use as a search or filter text, so a search finds something to refuse. */
 const FIND = 'ZX9FINDA';
+/** The what changed? product workspace A's project links. */
+const FEED_PRODUCT = 'product-a';
 
 type Validator = {
   type: string;
@@ -112,6 +114,9 @@ const ARGS: Record<string, { why: string; args: (pool: Pool) => Record<string, u
   'historyWeb:importedCounts': { why: 'takes the tool a session came from', args: () => ({ source: 'claude' }) },
   'knowledge:importDocument': { why: 'wants exactly one of markdown or blocks', args: () => ({ markdown: FIND }) },
   'presence:room': { why: 'takes a workspace id as the room name', args: (p) => ({ roomId: p.workspaces }) },
+  'releaseFeeds:list': { why: 'wants a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT }) },
+  'releaseFeeds:set': { why: 'wants a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos, mode: 'pushes' }) },
+  'releaseFeeds:retry': { why: 'wants a repository that sends to a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos }) },
 };
 
 /** What a call left behind or brought back, for `judge`. */
@@ -324,6 +329,11 @@ async function seed() {
       automation: false,
       addedBy: hostId,
     });
+    // A linked what changed? product and what the repository sends it (KOB-44). The credential is not a real seal.
+    await ctx.db.patch('projects', projectId, {
+      whatChanged: [{ origin: 'https://changes.example', productId: FEED_PRODUCT, credential: 'not-sealed', tokenId: 'token', workspaceId: 'workspace', name: `Product ${CANARY}`, slug: 'product' }],
+    });
+    await ctx.db.insert('releaseFeeds', { workspaceId, projectId, productId: FEED_PRODUCT, githubRepoId, repoId: 1, mode: 'pulls', addedBy: hostId });
     const mcpGrantId = await ctx.db.insert('mcpGrants', {
       clientId: `client-${CANARY}`,
       userId,

@@ -54,6 +54,7 @@ export const appModules: Record<string, Loader> = {
   projects: () => import('../convex/projects'),
   prosemirror: () => import('../convex/prosemirror'),
   publicLimits: () => import('../convex/publicLimits'),
+  releaseFeeds: () => import('../convex/releaseFeeds'),
   revisionMaintenance: () => import('../convex/revisionMaintenance'),
   rooms: () => import('../convex/rooms'),
   runLimits: () => import('../convex/runLimits'),

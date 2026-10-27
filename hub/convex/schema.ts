@@ -697,6 +697,39 @@ export default defineSchema({
     .index('by_projectId', ['projectId'])
     .index('by_installationId', ['installationId']),
 
+  // What a connected repository sends to one of its project's what changed? products, through the GitHub App (KOB-44):
+  // its merged pull requests or its pushes. `last` is how the latest one went, for the Releases page.
+  releaseFeeds: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    productId: v.string(),
+    githubRepoId: v.id('githubRepos'),
+    repoId: v.number(),
+    mode: v.union(v.literal('pulls'), v.literal('pushes')),
+    addedBy: v.id('members'),
+    last: v.optional(v.object({ at: v.number(), ok: v.boolean(), message: v.string() })),
+  })
+    .index('by_repoId', ['repoId'])
+    .index('by_projectId_and_productId', ['projectId', 'productId'])
+    .index('by_githubRepoId_and_productId', ['githubRepoId', 'productId']),
+
+  // A change on its way from the GitHub App to a what changed? product (KOB-44). Tried again when what changed? could not
+  // be reached, and kept once it stops, for Send again.
+  releaseFeedQueue: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    feedId: v.id('releaseFeeds'),
+    // what changed?'s capture shape, built by releaseFeeds.captureOf from a signed GitHub delivery.
+    capture: v.any(),
+    state: v.union(v.literal('waiting'), v.literal('stopped')),
+    tries: v.number(),
+    // When a waiting change is next due to be sent: its try, or its retry, plus time for that try to finish. A try that
+    // was lost (its job failed with the server) is sent again by the sweep once this has passed.
+    due: v.number(),
+  })
+    .index('by_feedId_and_state', ['feedId', 'state'])
+    .index('by_state_and_due', ['state', 'due']),
+
   // A pull request, commit or imported GitHub issue linked to an Atlas issue.
   githubLinks: defineTable({
     workspaceId: v.id('workspaces'),
