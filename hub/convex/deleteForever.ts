@@ -206,6 +206,14 @@ const preview = v.object({
   pages: v.array(v.string()),
   /** What stays, said plainly. */
   stays: v.array(v.string()),
+  /** A project's what changed? links, for an owner or admin to unlink first. Only they are told. */
+  links: v.optional(
+    v.array(
+      v.object({ productId: v.string(), name: v.union(v.string(), v.null()), slug: v.union(v.string(), v.null()) }),
+    ),
+  ),
+  /** A project that is being deleted for good already. */
+  deleting: v.optional(v.boolean()),
 });
 
 const STAYS: Partial<Record<Target['kind'], string[]>> = {
@@ -220,7 +228,7 @@ const STAYS: Partial<Record<Target['kind'], string[]>> = {
 export const whatGoes = query({
   args: { target },
   returns: v.union(v.null(), preview),
-  handler: async (ctx, { target: t }) => {
+  handler: async (ctx, { target: t }): Promise<Infer<typeof preview> | null> => {
     const item = await itemOf(ctx, t);
     if (!item) return null;
     const me = await requireMember(ctx, item.workspaceId).catch(() => null);
@@ -231,11 +239,38 @@ export const whatGoes = query({
     } catch (e) {
       refused = (e as { data?: { message?: string } }).data?.message ?? 'You cannot delete this for good';
     }
+    // A project's dialog settles its links first, and stops offering to once it is going. It reads them here, from a
+    // query that says so rather than failing when another tab starts the deletion.
+    const project = t.kind === 'project' ? (item.row as Doc<'projects'>) : undefined;
+    const settle = project
+      ? {
+          deleting: project.deletingAt !== undefined,
+          ...(isAdmin(await deciderFor(ctx, me))
+            ? {
+                links: linksOf(project).map((l) => ({
+                  productId: l.productId,
+                  name: l.name ?? null,
+                  slug: l.slug ?? null,
+                })),
+              }
+            : {}),
+        }
+      : {};
     // The count walks beneath the thing whatever folders shut the reader out of, so only someone who may delete
     // it is told what it holds: an owner or admin for a project, who sees every folder; edit access where it is
     // for the rest, whose contents are filed where it is.
     if (refused)
-      return { kind: t.kind, name: item.name, refused, goes: [], files: 0, more: false, pages: [], stays: [] };
+      return {
+        kind: t.kind,
+        name: item.name,
+        refused,
+        goes: [],
+        files: 0,
+        more: false,
+        pages: [],
+        stays: [],
+        ...settle,
+      };
     const counted = await census(ctx, t);
     let other = 0;
     const goes: { count: number; words: string }[] = [];
@@ -254,6 +289,7 @@ export const whatGoes = query({
       more: counted.more,
       pages: counted.pages,
       stays: STAYS[t.kind] ?? [],
+      ...settle,
     };
   },
 });

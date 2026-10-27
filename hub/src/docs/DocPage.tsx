@@ -246,7 +246,7 @@ function DocumentPage() {
         <Empty
           title="This doc is archived"
           action={
-            <div className="flex gap-2">
+            <div className="flex flex-wrap justify-center gap-2">
               {canEdit && (
                 <Button
                   disabled={busy}

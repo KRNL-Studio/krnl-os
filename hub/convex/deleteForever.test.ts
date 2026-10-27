@@ -598,6 +598,32 @@ test('a move into a project is marked on it, so it is neither deleted nor refile
   expect((await t.run((ctx) => ctx.db.get('projects', ridge)))!.movingIn).toBeUndefined();
 }, 120_000);
 
+test('a project’s preview lists its what changed? links to owners and admins only, and none of their secrets (KOB-35)', async () => {
+  const { t, owner, priya, vale } = await world();
+  const target = { kind: 'project' as const, id: vale };
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  await t.run((ctx) =>
+    ctx.db.patch('projects', vale, {
+      whatChanged: [
+        {
+          origin: 'https://changes.example',
+          productId: 'p1',
+          credential: 'sealed-secret',
+          tokenId: 't1',
+          name: 'Vale app',
+        },
+      ],
+    }),
+  );
+  const seen = await owner.query(api.deleteForever.whatGoes, { target });
+  expect(seen).toMatchObject({ deleting: false, links: [{ productId: 'p1', name: 'Vale app', slug: null }] });
+  expect(seen!.refused).toMatch(/Unlink/);
+  expect(JSON.stringify(seen)).not.toMatch(/sealed-secret|t1|changes\.example/);
+  const refused = await priya.query(api.deleteForever.whatGoes, { target });
+  expect(refused!.refused).toMatch(/Only an owner or admin/);
+  expect(refused!.links).toBeUndefined();
+});
+
 test('a project being deleted is closed: nothing is read from, added to or linked in it (KOB-35)', async () => {
   const { t, owner, priya, ws, vale } = await world();
   await crowded(t, ws, vale, PURGE_BATCH);
@@ -613,6 +639,8 @@ test('a project being deleted is closed: nothing is read from, added to or linke
       ctx.runMutation(api.channels.create, { workspaceId: ws, projectId: vale, name: 'late' }),
     ).rejects.toThrow();
     await expect(ctx.runQuery(api.whatChanged.status, { projectId: vale })).rejects.toThrow(/No such project/);
+    // The dialog's preview says so instead of failing, so a page open on it stays up (KOB-35).
+    expect(await ctx.runQuery(api.deleteForever.whatGoes, { target })).toMatchObject({ deleting: true, links: [] });
     const w = await ctx.runQuery(api.workspaces.get, { workspaceId: ws });
     expect(w!.projects.find((p) => p.project._id === vale)!.perms.docs).toBe('none');
   });
