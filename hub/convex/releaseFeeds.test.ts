@@ -651,6 +651,36 @@ test('a refusal goes again only for its own product’s new token, and only thre
   });
 });
 
+test('tries that overlap answer once between them, and one that got the change there settles it (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  // A late job and the sweep's try in its place are both refused while the product's token is replaced.
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, {
+      whatChangedLease: { id: 'enabling', until: Date.now() + 60_000, productId: 'tool-product' },
+    }),
+  );
+  const queueId = await waiting(w);
+  const late = await begun(w, queueId);
+  const latest = await begun(w, queueId);
+  await answer(w, queueId, latest, { ok: false, again: false });
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 1 });
+  await answer(w, queueId, late, { ok: false, again: false });
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 1 });
+  // A refusal that comes once the change to the link is over does not stop a try begun after it.
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: undefined }));
+  const next = await begun(w, queueId);
+  await answer(w, queueId, late, { ok: false, again: false });
+  await answer(w, queueId, latest, { ok: false, again: true });
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', tries: 0, relinks: 1, sendId: next });
+  expect(await sends(w)).toHaveLength(1);
+  // Whichever try got it there, the change is sent.
+  await begun(w, queueId);
+  await answer(w, queueId, next, { ok: true, again: false });
+  expect(await row(queueId)).toBeNull();
+});
+
 test('a change whose link cannot be read stops and says why, and is not left for the sweep (KOB-35)', async () => {
   const w = await world();
   await w.choose('pulls');

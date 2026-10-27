@@ -729,6 +729,9 @@ export default defineSchema({
     due: v.number(),
     // How many times it went again because its product's token was being replaced (KOB-35), at most RELINKS.
     relinks: v.optional(v.number()),
+    // Its latest try. A late job and the sweep's try in its place can both be on their way, and only the latest one's
+    // refusal decides what happens next.
+    sendId: v.optional(v.id('releaseSends')),
   })
     .index('by_feedId_and_state', ['feedId', 'state'])
     .index('by_state_and_due', ['state', 'due']),
