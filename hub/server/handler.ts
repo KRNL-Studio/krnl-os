@@ -133,13 +133,17 @@ const KNOWLEDGE_PAIR: McpTool[] = [
   },
 ];
 
+/** Tools the device kit runs itself, because they read a local file. */
+const LOCAL_FILE_TOOLS = new Set(['board_image', 'db_row_file']);
 /** For an agent: search/fetch and the kit's whole catalog, named by the key or the connection instead
- *  of an `agent` argument. Not the image upload, which reads a local file, nor the owner's history. */
+ *  of an `agent` argument. Not the uploads, which read a local file, nor the owner's history. */
 let agentCatalog: McpTool[] | null = null;
 function agentTools(): McpTool[] {
   return (agentCatalog ??= [
     ...KNOWLEDGE_PAIR,
-    ...createTools().filter((tool) => tool.action !== 'board_image' && !/history/.test(tool.action)).map(withoutAgentArg),
+    ...createTools()
+      .filter((tool) => !LOCAL_FILE_TOOLS.has(tool.action) && !/history/.test(tool.action))
+      .map(withoutAgentArg),
   ]);
 }
 

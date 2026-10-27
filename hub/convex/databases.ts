@@ -647,20 +647,29 @@ export const appendFiles = mutation({
     batchId: v.optional(v.string()),
   },
   returns: v.any(),
-  handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId, 'edit');
-    const property = database.properties.find((p) => p.id === a.propertyId);
-    if (!property || property.type !== 'files') fail('bad_request', 'Choose a files property');
-    if (a.storageIds.length < 1 || a.storageIds.length > 200 || a.storageIds.some((id) => !id)) fail('bad_request', 'Add 1–200 files');
-    const row = await ctx.db.get('databaseRows', a.rowId);
-    if (!row || row.databaseId !== a.databaseId || row.archived) fail('not_found', 'No such row');
-    const current = Array.isArray(row.values[a.propertyId]) ? (row.values[a.propertyId] as string[]) : [];
-    const added = a.storageIds.filter((id, i) => !current.includes(id) && a.storageIds.indexOf(id) === i);
-    const batchId = a.batchId ?? crypto.randomUUID();
-    if (added.length) await updateFor(ctx, me, database, a.rowId, { [a.propertyId]: [...current, ...added] }, batchId);
-    return { batchId };
+  handler: async (ctx, { databaseId, ...a }) => {
+    const { me, database } = await signed(ctx, databaseId, 'edit');
+    return appendFilesFor(ctx, me, database, a);
   },
 });
+/** Needs edit access, which the caller has checked. Each file must be an attachment of the row's page. */
+export async function appendFilesFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  a: { rowId: Id<'databaseRows'>; propertyId: string; storageIds: string[]; batchId?: string },
+) {
+  const property = database.properties.find((p) => p.id === a.propertyId);
+  if (!property || property.type !== 'files') fail('bad_request', 'Choose a files property');
+  if (a.storageIds.length < 1 || a.storageIds.length > 200 || a.storageIds.some((id) => !id)) fail('bad_request', 'Add 1–200 files');
+  const row = await ctx.db.get('databaseRows', a.rowId);
+  if (!row || row.databaseId !== database._id || row.archived) fail('not_found', 'No such row');
+  const current = Array.isArray(row.values[a.propertyId]) ? (row.values[a.propertyId] as string[]) : [];
+  const added = a.storageIds.filter((id, i) => !current.includes(id) && a.storageIds.indexOf(id) === i);
+  const batchId = a.batchId ?? crypto.randomUUID();
+  if (added.length) await updateFor(ctx, me, database, a.rowId, { [a.propertyId]: [...current, ...added] }, batchId);
+  return { batchId };
+}
 const viewType = v.union(
   v.literal('table'),
   v.literal('board'),

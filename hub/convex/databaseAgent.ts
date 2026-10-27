@@ -22,6 +22,7 @@ import {
   deleteViewFor,
   convertPropertyFor,
   cancelConversionFor,
+  appendFilesFor,
 } from './databases';
 import { resolveRelations } from './lib/databaseRelations';
 import { setParentFor } from './databaseSubitems';
@@ -359,7 +360,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
@@ -506,6 +507,18 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     });
     const after = (await ctx.db.get('databases', database._id))!;
     return { id: after._id, name: after.name, icon: after.icon ?? null, description: after.description };
+  }
+  if (action === 'db_row_files') {
+    const rowId = ctx.db.normalizeId('databaseRows', text(a.row, 'Row')) ?? fail('not_found', 'No such row');
+    // Without files it makes the row's page, the one place a row's files are uploaded to.
+    if (a.files === undefined) return { pageId: await ensurePageFor(ctx, me, database._id, rowId) };
+    const property = propertyFor(database.properties, a.property);
+    if (!Array.isArray(a.files)) fail('bad_request', 'files must be a list of storage IDs');
+    return appendFilesFor(ctx, me, database, {
+      rowId,
+      propertyId: property.id,
+      storageIds: a.files.map((id) => text(id, 'Storage ID')),
+    });
   }
   if (action === 'db_property_convert') {
     const going = database.conversion;

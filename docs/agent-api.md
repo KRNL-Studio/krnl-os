@@ -21,6 +21,8 @@ owner's history.
 | [`db_properties_order`](#db_properties_order) | writes | no | yes |
 | [`db_property_convert`](#db_property_convert) | writes | no | yes |
 | [`db_property_convert_cancel`](#db_property_convert_cancel) | writes | no | yes |
+| [`db_row_file`](#db_row_file) | writes | no | yes |
+| [`db_row_files`](#db_row_files) | writes | no | yes |
 | [`db_view_save`](#db_view_save) | writes | no | yes |
 | [`db_view_delete`](#db_view_delete) | writes | no | yes |
 | [`db_template_save`](#db_template_save) | writes | no | yes |
@@ -159,6 +161,28 @@ Stop a type change part way through. The property keeps its old type and every v
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
+
+## db_row_file
+
+Attach a local file (100 MB at most) to a row, at the end of one of its files properties. Needs edit access to docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `row` | string | yes | Row ID from db_query. |
+| `property` | string | yes | A files property, by name or ID. |
+| `path` | string | yes | Absolute path to the file. |
+
+## db_row_files
+
+Add files already uploaded to a row's page to one of its files properties, in order. Called without files, it makes the row's page and gives its pageId to upload to. db_row_file does both for a local file.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `row` | string | yes |  |
+| `property` | string | no | A files property, by name or ID. |
+| `files` | list of string | no | Storage IDs of the page's attachments. |
 
 ## db_view_save
 

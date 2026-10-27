@@ -3,6 +3,8 @@ import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
+import postgres from 'postgres';
+import { recordUpload } from '../server/engine/runtime';
 
 async function workspace(t: ReturnType<typeof setup>, person: string, name: string) {
   const owner = await signIn(t, person);
@@ -601,4 +603,78 @@ test('an agent converts a property to a new type a page at a time, and can stop 
     /edit access to docs/,
   );
   await expect(call('codex@test', 'db_property_convert_cancel', { database })).rejects.toThrow(/edit access to docs/);
+});
+
+test("an agent adds files on a row's page to its files property, and only those", async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Screens', type: 'files' } });
+  const {
+    ids: [row, other],
+  } = await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Crash' }, { Name: 'Typo' }] });
+
+  // Without files it makes the row's page, the one place its files are uploaded to.
+  const { pageId } = await call('codex@test', 'db_row_files', { database, row });
+  expect((await t.run(async (ctx: any) => ctx.db.get('docs', pageId))).databaseRowId).toBe(row);
+  expect((await call('codex@test', 'db_row_files', { database, row })).pageId).toBe(pageId);
+  const { pageId: otherPage } = await call('codex@test', 'db_row_files', { database, row: other });
+
+  const creator = await memberId('codex@test');
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL!, { onnotice: () => {} });
+  try {
+    const attach = async (name: string, docId: string) => {
+      await sql`insert into ${sql(t.schema)}.files(id, content, content_type, size) values (${name}, ${Buffer.from('img')}, 'image/png', 3)`;
+      return t.run(async (ctx: any) => {
+        const storageId = await recordUpload({
+          path: name,
+          store: 'postgres',
+          key: name,
+          workspaceId,
+          owner: 'unused-owner',
+          size: 3,
+          sha256: 'test',
+          contentType: 'image/png',
+        });
+        await ctx.db.insert('docMedia', {
+          workspaceId,
+          docId,
+          storageId,
+          name,
+          size: 3,
+          contentType: 'image/png',
+          createdBy: creator,
+        });
+        return storageId;
+      });
+    };
+    const first = await attach('agent-file-a', pageId);
+    const second = await attach('agent-file-b', pageId);
+    const elsewhere = await attach('agent-file-c', otherPage);
+    expect(await call('codex@test', 'db_row_files', { database, row, property: 'Screens', files: [first] })).toMatchObject({
+      batchId: expect.any(String),
+    });
+    await call('codex@test', 'db_row_files', { database, row, property: 'screens', files: [second, first] });
+    const values = async () => (await t.run(async (ctx: any) => ctx.db.get('databaseRows', row))).values;
+    const screens = (await t.run(async (ctx: any) => ctx.db.get('databases', database))).properties.find(
+      (p: any) => p.name === 'Screens',
+    ).id;
+    expect((await values())[screens]).toEqual([first, second]);
+    await expect(
+      call('codex@test', 'db_row_files', { database, row, property: 'Screens', files: [elsewhere] }),
+    ).rejects.toThrow(/Attach files to this row page first/);
+    await expect(
+      call('codex@test', 'db_row_files', { database, row, property: 'Name', files: [first] }),
+    ).rejects.toThrow(/Choose a files property/);
+    await expect(call('codex@test', 'db_row_files', { database, row: 'nope', property: 'Screens', files: [first] })).rejects.toThrow(
+      /No such row/,
+    );
+    await owner.mutation(api.members.setAccess, {
+      memberId: creator,
+      perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+    });
+    await expect(call('codex@test', 'db_row_files', { database, row })).rejects.toThrow(/edit access to docs/);
+  } finally {
+    await sql.end();
+  }
 });

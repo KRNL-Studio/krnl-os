@@ -64,6 +64,7 @@ async function call(name, args) {
   const { agent, ...rest } = args || {};
   const who = (agent || DEFAULT_AGENT).trim();
   if (tool.action === 'board_image') return JSON.stringify(await boardImage(rest, who), null, 2);
+  if (tool.action === 'db_row_file') return JSON.stringify(await rowFile(rest, who), null, 2);
   const result = await api(tool.action, rest, who);
   return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
 }
@@ -82,6 +83,21 @@ async function boardImage({ path: file, ...rest }, agent) {
   const up = await res.json().catch(() => ({}));
   if (!res.ok || !up.storageId) throw new Error(up.error || `Upload failed (HTTP ${res.status})`);
   return api('board_image', { ...rest, storageId: up.storageId }, agent);
+}
+
+const FILE_TYPES = { ...IMAGE_TYPES, '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json', '.zip': 'application/zip' };
+
+/** Upload a local file to a row's page, the one place a row's files live, then add it to the row's files property. */
+async function rowFile({ path: file, ...rest }, agent) {
+  if (typeof file !== 'string' || !file) throw new Error('path is required');
+  const bytes = fs.readFileSync(file);
+  if (!bytes.length) throw new Error('Choose a file with content');
+  if (bytes.length > 100 * 1024 * 1024) throw new Error('Files are limited to 100 MB');
+  const { pageId } = await api('db_row_files', { database: rest.database, row: rest.row }, agent);
+  const { uploadAttachment } = await import('./atlas-knowledge.mjs');
+  const contentType = FILE_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
+  const up = await uploadAttachment({ url: URL_, key: KEY, agent }, bytes, { name: path.basename(file), contentType }, { docId: pageId });
+  return api('db_row_files', { ...rest, files: [up.storageId] }, agent);
 }
 
 // ------------------------------------------------------------ transport

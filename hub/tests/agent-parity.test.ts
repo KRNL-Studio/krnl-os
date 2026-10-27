@@ -42,6 +42,7 @@ const AGENT: Record<string, string> = {
   'databases.deleteView': 'db_view_delete',
   'databases.convertProperty': 'db_property_convert',
   'databases.cancelConversion': 'db_property_convert_cancel',
+  'databases.appendFiles': 'db_row_files',
   'databases.rowsAdd': 'db_rows_add',
   'databases.rowsUpdate': 'db_rows_update',
   'databasePages.comment': 'db_row_comment',
@@ -160,7 +161,6 @@ const PEOPLE: Record<string, string> = {
 const TO_BUILD: Record<string, string> = {
   'databaseForms.remove': 'delete a form',
   'databaseForms.save': 'make and change a form',
-  'databases.appendFiles': 'attach files to a row',
   'devmode.archiveSite': 'Dev mode sites: remove one',
   'devmode.saveSite': 'Dev mode sites: add and change one',
   'filesAccess.detach': 'remove an attachment from a doc',
