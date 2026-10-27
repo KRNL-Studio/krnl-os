@@ -3,10 +3,12 @@ name: Uptime
 # Checks that KRNL OS and the what changed? service answer, and keeps one open issue labelled
 # `outage` while either does not.
 #
-# It ships manual-only: start it from the Actions tab (Run workflow). The schedule is commented out
-# on purpose. On a private repository every run bills a whole minute, and every 15 minutes is about
-# 2,900 minutes a month for this alone, so where it runs is still to be decided. To turn it on, uncomment
-# the schedule below.
+# It is manual-only: start it from the Actions tab (Run workflow), or `gh workflow run uptime.yml`. Rohit
+# chose that on 28 Oct (KOB-39): on a private repository every run bills a whole minute, and every 15
+# minutes is about 2,900 minutes a month for this alone. The schedule below stays commented out.
+#
+# To prove it works, run it twice with also_check set to an address that never answers (an outage issue
+# opens on the second), then once without (the issue closes).
 #
 # It needs no secrets, no checkout and only public addresses, so the file can move to a public status
 # repository (where Actions minutes are free) unchanged. It uses only the token GitHub gives each run.
@@ -18,6 +20,11 @@ name: Uptime
 #   - A run where everything answers comments on the open issue and closes it.
 on:
   workflow_dispatch:
+    inputs:
+      also_check:
+        description: 'One more address to check, such as one that never answers, to prove an outage opens the issue'
+        required: false
+        default: ''
   # schedule:
   #   - cron: '*/15 * * * *'
 
@@ -41,6 +48,7 @@ jobs:
       TARGETS: |
         https://os.krnl.studio/api/health
         https://changes.krnl.studio
+        ${{ inputs.also_check }}
     steps:
       - name: Check the addresses
         id: probe
