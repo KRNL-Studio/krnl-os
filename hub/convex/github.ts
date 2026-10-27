@@ -10,6 +10,7 @@ import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
+import { issueAt } from './lib/issueKeys';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
 import { finishedKeys, githubConfig, gh, hasDoneWhen, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
@@ -461,17 +462,16 @@ async function connected(
   return out;
 }
 
-/** The issues named by keys, in the projects connected to the repository. A key elsewhere links nothing. */
+/** The issues named by keys, in the projects connected to the repository. A key elsewhere links nothing. An old key
+ *  of an issue that moved to another project links it only if that project is connected too. */
 async function named(ctx: MutationCtx, places: Connected[], texts: (string | undefined)[]) {
   const out: { issue: Doc<'issues'>; place: Connected }[] = [];
   for (const { key, number } of issueKeys(...texts)) {
     for (const place of places) {
       if (place.project.key !== key) continue;
-      const issue = await ctx.db
-        .query('issues')
-        .withIndex('by_projectId_and_number', (q) => q.eq('projectId', place.project._id).eq('number', number))
-        .first();
-      if (issue) out.push({ issue, place });
+      const issue = await issueAt(ctx, place.project._id, number);
+      const now = issue && places.find((p) => p.project._id === issue.projectId);
+      if (issue && now && !out.some((o) => o.issue._id === issue._id)) out.push({ issue, place: now });
     }
   }
   return out;

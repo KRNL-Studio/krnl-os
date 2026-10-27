@@ -9,7 +9,7 @@ import { directoryOf } from './lib/directory';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
-import { onAgentAddressed } from './lib/agentHooks';
+import { onAgentAddressed, onAgentGivenIssues } from './lib/agentHooks';
 import { takeVisible } from './lib/scan';
 import { addActivity } from './lib/issueActivity';
 import { cleanFilter, matchesFilter } from '../shared/issueView';
@@ -271,7 +271,7 @@ export const activity = query({
   },
 });
 
-async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status) {
+export async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status) {
   const last = await ctx.db
     .query('issues')
     .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status))
@@ -281,7 +281,7 @@ async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status
 }
 
 /** Someone an issue can be given to: in the workspace, and able to see the issue where it is filed. */
-async function validAssignee(ctx: QueryCtx, project: Doc<'projects'>, folderId: Id<'folders'> | undefined, id: Id<'members'> | undefined) {
+export async function validAssignee(ctx: QueryCtx, project: Doc<'projects'>, folderId: Id<'folders'> | undefined, id: Id<'members'> | undefined) {
   if (!id) return undefined;
   const m = await ctx.db.get('members', id);
   if (!m || m.workspaceId !== project.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
@@ -315,6 +315,62 @@ export const assignable = query({
     return out;
   },
 });
+
+/** What a change to many issues at once tells people. `tellAll` sends it when the change is done: one item each,
+ *  rather than one an issue (KOB-52). */
+export type Told = {
+  assigned: { assignee: Doc<'members'>; issue: Doc<'issues'>; key: string }[];
+  done: { issue: Doc<'issues'>; key: string }[];
+};
+
+/** `items` by `key`, each group in the order it came. */
+function grouped<T, K>(items: T[], key: (t: T) => K) {
+  const out = new Map<K, T[]>();
+  for (const t of items) out.set(key(t), [...(out.get(key(t)) ?? []), t]);
+  return out;
+}
+
+/** Keys to quote in one item: the first ten, and how many more. */
+function keysText(keys: string[]) {
+  return keys.length > 10 ? `${keys.slice(0, 10).join(', ')} and ${keys.length - 10} more` : keys.join(', ');
+}
+
+/** Each person given issues hears once, and an agent given several gets one run for them (onAgentGivenIssues).
+ *  Whoever filed issues now done hears once. One issue is told as it is when changed alone. */
+export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told) {
+  const assigned = grouped(told.assigned, (t) => t.assignee._id);
+  for (const given of assigned.values()) {
+    const { assignee } = given[0];
+    if (given.length === 1) {
+      await tellAssignee(ctx, me, given[0].issue, given[0].key, assignee);
+      continue;
+    }
+    await notify(ctx, assignee._id, {
+      workspaceId: me.workspaceId,
+      kind: 'assigned',
+      actorId: me._id,
+      title: `${given.length} issues`,
+      preview: `${me.name} assigned ${assignee._id === me._id ? 'themselves' : 'you'} ${keysText(given.map((t) => t.key))}`,
+    });
+    if (assignee.kind === 'agent' && assignee._id !== me._id)
+      await onAgentGivenIssues(ctx, { agent: assignee, by: me, issues: given.map((t) => t.issue).filter((i) => !openQueueJob(i)) });
+  }
+  const done = grouped(
+    told.done.filter((t) => t.issue.creatorId !== me._id),
+    (t) => t.issue.creatorId,
+  );
+  for (const [creatorId, finished] of done) {
+    const one = finished.length === 1 ? finished[0] : null;
+    await notify(ctx, creatorId, {
+      workspaceId: me.workspaceId,
+      kind: 'comment',
+      actorId: me._id,
+      title: one ? `${one.key} ${one.issue.title}` : `${finished.length} of your issues are done`,
+      preview: one ? `${me.name} marked it done` : `${me.name} marked ${keysText(finished.map((t) => t.key))} done`,
+      issueId: one?.issue._id,
+    });
+  }
+}
 
 async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string, assignee: Doc<'members'>) {
   await notify(ctx, assignee._id, {
@@ -432,8 +488,16 @@ export type UpdateIssueArgs = {
   labels?: string[];
 };
 
-/** Change an issue as a member. Each visible change is written to the activity. */
-export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, a: UpdateIssueArgs, fromQueue = false) {
+/** Change an issue as a member. Each visible change is written to the activity. With `told`, whoever should hear of it
+ *  is noted there for `tellAll`, so a change to many issues tells each person once. */
+export async function updateIssue(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  issueId: Id<'issues'>,
+  a: UpdateIssueArgs,
+  fromQueue = false,
+  told?: Told,
+) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
@@ -497,6 +561,11 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
 
   const updated = (await ctx.db.get('issues', issueId))!;
   const key = `${project.key}-${issue.number}`;
+  if (told) {
+    if (newAssignee) told.assigned.push({ assignee: newAssignee, issue: updated, key });
+    if (patch.status === 'done') told.done.push({ issue: updated, key });
+    return;
+  }
   if (newAssignee) await tellAssignee(ctx, me, updated, key, newAssignee);
   // Whoever filed it hears when it is finished.
   if (patch.status === 'done' && issue.creatorId !== me._id) {

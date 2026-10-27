@@ -167,6 +167,7 @@ describe('what each root takes with it', () => {
       'githubLinks',
       'githubRepos',
       'grants',
+      'issueMoves',
       'issueViews',
       'issues',
       'pins',

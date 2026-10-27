@@ -38,6 +38,7 @@ import { closestProject, insertProject, projectNamed, workspaceProjects } from '
 import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
 import { branchName } from '../shared/branchName';
+import { issueAt } from './lib/issueKeys';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -368,8 +369,8 @@ async function findIssue(ctx: Ctx, me: Doc<'members'>, ref: string) {
       fail('conflict', `${m[1].toUpperCase()} is the key of more than one project: ${sharing.map((x) => x.name).join(', ')}. Use the issue's id, or rename a key in project settings.`);
     const p = sharing[0];
     if (p) {
-      const i = await ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', p._id).eq('number', Number(m[2]))).unique();
-      if (i) return i;
+      const i = await issueAt(ctx, p._id, Number(m[2]));
+      if (i && i.workspaceId === me.workspaceId) return i;
     }
   }
   return null;

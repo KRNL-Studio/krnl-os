@@ -146,6 +146,8 @@ export const readers: { [T in TableNames]?: Reader<T> } = {
     },
   },
   issueActivity: { mine: (a, x) => a.kind === 'comment' && a.authorId === x.me._id },
+  // Reached through the project the key was in, so the issue is checked where it is now.
+  issueMoves: { sees: (m, x) => x.issueOk(m.issueId) },
   issueMedia: { file: (m) => ({ storageId: m.storageId, name: m.name }) },
   sites: { sees: async (s, x) => !s.archived && (await x.issuesOpen(s.projectId)) },
   githubRepos: { sees: (r, x) => x.issuesOpen(r.projectId) },

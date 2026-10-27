@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 
 // Ticking rows to act on several at once, one model for every list (KOB-52).
 
@@ -29,19 +29,23 @@ export function toggleChecked(
 export function useChecked() {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const anchor = useRef<number | null>(null);
-  return {
-    checked,
-    /** Checks or unchecks the row at `index` of `ids` (an empty id is a row that cannot be checked). */
-    toggle: (ids: readonly string[], index: number, range: boolean) => {
-      // Read the anchor now: the state updater runs later, after the anchor has moved to this row.
-      const from = anchor.current;
-      setChecked((current) => toggleChecked(current, ids, index, from, range));
-      anchor.current = index;
-    },
-    all: (ids: readonly string[]) => setChecked(new Set(ids)),
-    clear: () => {
-      setChecked(new Set());
-      anchor.current = null;
-    },
-  };
+  // The same functions every render, so a key handler that uses them is not bound again each time.
+  const act = useMemo(
+    () => ({
+      /** Checks or unchecks the row at `index` of `ids` (an empty id is a row that cannot be checked). */
+      toggle: (ids: readonly string[], index: number, range: boolean) => {
+        // Read the anchor now: the state updater runs later, after the anchor has moved to this row.
+        const from = anchor.current;
+        setChecked((current) => toggleChecked(current, ids, index, from, range));
+        anchor.current = index;
+      },
+      all: (ids: readonly string[]) => setChecked(new Set(ids)),
+      clear: () => {
+        setChecked(new Set());
+        anchor.current = null;
+      },
+    }),
+    [],
+  );
+  return { checked, ...act };
 }

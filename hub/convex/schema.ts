@@ -536,6 +536,17 @@ export default defineSchema({
     view: issueViewShape,
   }).index('by_projectId_and_memberId', ['projectId', 'memberId']),
 
+  // Where an issue was before it moved to another project, so its old key (KOB-5) still finds it (KOB-52). A project
+  // never gives a number out twice, so an old key names one issue for good.
+  issueMoves: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    number: v.number(),
+    issueId: v.id('issues'),
+  })
+    .index('by_projectId_and_number', ['projectId', 'number'])
+    .index('by_issueId', ['issueId']),
+
   // Comments and history on an issue, oldest first.
   // Descriptions an issue had before, newest revision last, so an overwrite can be undone.
   issueDescriptions: defineTable({

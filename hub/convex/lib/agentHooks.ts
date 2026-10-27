@@ -23,6 +23,8 @@ export async function onAgentAddressed(
     issueId?: Id<'issues'>;
     /** The comment on the issue that mentioned it, when it was one. */
     comment?: string;
+    /** Every issue it was given at once, in the issue's project and folder, the issue first (onAgentGivenIssues). */
+    batch?: Doc<'issues'>[];
   },
 ) {
   // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off,
@@ -70,6 +72,9 @@ export async function onAgentAddressed(
       }
       said = plain(a.comment, names);
       prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with issue_comment {id: "${key}"}.`;
+    } else if (a.batch) {
+      said = a.batch.map((i) => `${project.key}-${i.number}: ${i.title}`).join('\n');
+      prompt = `${a.by.name} assigned you ${a.batch.length} issues in ${project.name}:\n\n${said}\n\nRead each with issue {id: "${key}"}, and work through them.`;
     } else {
       said = `${key}: ${issue.title}`;
       prompt = `${a.by.name} assigned you ${key}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
@@ -108,4 +113,17 @@ export async function onAgentAddressed(
     await notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id,
       title: `${a.agent.name} could not start`, preview: result.error.message, channelId, messageId, issueId: a.issueId });
   }
+}
+
+/** An agent was given several issues at once (KOB-52). It gets one run for the issues in each project and folder,
+ *  listing them all, so a run never carries what one folder's audience can see into another's. Each run is about the
+ *  first issue of its folder, which decides who can see the run. One issue alone is addressed as usual. */
+export async function onAgentGivenIssues(ctx: MutationCtx, a: { agent: Doc<'members'>; by: Doc<'members'>; issues: Doc<'issues'>[] }) {
+  const places = new Map<string, Doc<'issues'>[]>();
+  for (const i of a.issues) {
+    const place = `${i.projectId}/${i.folderId ?? ''}`;
+    places.set(place, [...(places.get(place) ?? []), i]);
+  }
+  for (const issues of places.values())
+    await onAgentAddressed(ctx, { agent: a.agent, by: a.by, issueId: issues[0]._id, batch: issues.length > 1 ? issues : undefined });
 }

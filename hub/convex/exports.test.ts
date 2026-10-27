@@ -499,6 +499,7 @@ async function world() {
       url: 'https://github.com/a/b/pull/1',
       at: 1,
     });
+    await ctx.db.insert('issueMoves', { workspaceId: W, projectId: P1, number: 900, issueId: issue1.id });
     await ctx.db.insert('changelogEntries', {
       workspaceId: W,
       projectId: P1,

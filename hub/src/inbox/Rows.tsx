@@ -72,6 +72,8 @@ function useOpenItem() {
       );
     } else if (n.runId) navigate(`${base}/agents?run=${n.runId}`);
     else if (n.kind === 'run') navigate(`${base}/agents`);
+    // Several issues given at once (KOB-52) are listed together on My issues.
+    else if (n.kind === 'assigned') navigate(`${base}/my-issues`);
   };
 }
 

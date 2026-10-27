@@ -216,6 +216,11 @@ export const cascade: Record<TableNames, Entry> = {
   issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
   issueActivity: { export: sharedRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
   issueMedia: { export: workspaceRows(), files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
+  // An old key of an issue that moved: it goes with the issue, and with the project the key was in.
+  issueMoves: {
+    export: workspaceRows(),
+    parents: [under('issues', 'by_issueId', 'issueId'), under('projects', 'by_projectId_and_number', 'projectId')],
+  },
   // A person's saved filters go with their project; they point at no issue.
   issueViews: {
     export: leftOut("a person's saved filters and sort for a list: settings, private to their owner, with no content"),

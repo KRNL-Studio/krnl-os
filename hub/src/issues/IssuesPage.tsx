@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
@@ -26,6 +26,8 @@ import { FolderChip } from '@/folders/FolderUI';
 import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
 import { modalOpen, onControl, pageKey } from '@/lib/keys';
 import { WorkQueue } from './WorkQueue';
+import { IssueBulkBar } from './IssueBulkBar';
+import { useChecked } from '@/lib/selection';
 import { FilterBar, FilterSheet } from './IssueFilters';
 import { useIssueView } from './useIssueView';
 import { PIN_LABEL } from '../../convex/lib/devmode';
@@ -72,6 +74,9 @@ export function IssuesPage() {
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const search = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
+  const { checked, toggle, clear: clearChecked } = useChecked();
+  // A phone row opens its issue when tapped, so ticking rows there is a mode of its own.
+  const [selecting, setSelecting] = useState(false);
   const base = `/w/${w.workspace._id}/p/${projectId}/issues`;
   const change = (patch: Partial<IssueView>) => {
     setCursor(0);
@@ -101,6 +106,14 @@ export function IssuesPage() {
   // The rows on screen, in the order they are drawn: by status, then as sorted. J and K walk this.
   const shown = useMemo(() => STATUSES.flatMap((s) => (folded[s] ? [] : listRows.filter((r) => r.issue.status === s))), [listRows, folded]);
   const at = Math.max(0, Math.min(cursor, shown.length - 1));
+  // Ticked issues still in the list: one filtered out, or gone, is not acted on (KOB-52).
+  const checkedRows = rows.filter((r) => checked.has(r.issue._id));
+  const shownIds = useMemo(() => shown.map((r) => r.issue._id), [shown]);
+  const boardIds = STATUSES.flatMap((s) => rows.filter((r) => r.issue.status === s)).map((r) => r.issue._id);
+  const stopSelecting = useCallback(() => {
+    clearChecked();
+    setSelecting(false);
+  }, [clearChecked]);
 
   useEffect(() => {
     try { localStorage.setItem(VIEW_KEY, view); } catch { /* ignore */ }
@@ -117,10 +130,12 @@ export function IssuesPage() {
       else if (view === 'list' && (key === 'j' || (e.key === 'ArrowDown' && !control))) { e.preventDefault(); setCursor(Math.min(shown.length - 1, at + 1)); }
       else if (view === 'list' && (key === 'k' || (e.key === 'ArrowUp' && !control))) { e.preventDefault(); setCursor(Math.max(0, at - 1)); }
       else if (view === 'list' && e.key === 'Enter' && !control && shown[at]) { e.preventDefault(); navigate(`${base}/${shown[at].issue._id}`); }
+      else if (view === 'list' && key === 'x' && data?.canEdit && shown[at]) { e.preventDefault(); toggle(shownIds, at, false); }
+      else if (e.key === 'Escape' && checked.size) { e.preventDefault(); stopSelecting(); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [data?.canEdit, view, shown, at, navigate, base]);
+  }, [data?.canEdit, view, shown, at, navigate, base, checked.size, toggle, shownIds, stopSelecting]);
 
   const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled').length;
   const more = () => setClosedLimit((n) => n + CLOSED_PAGE);
@@ -146,6 +161,11 @@ export function IssuesPage() {
         <span className="text-base text-muted-foreground">{open} open</span>
         {data?.truncated && <span className="text-xs text-muted-foreground">Open columns show their first 1,000 issues.</span>}
         </>}
+        {mobile && view === 'list' && data?.canEdit && (
+          <Button variant="outline" size="sm" aria-pressed={selecting} onClick={() => (selecting ? stopSelecting() : setSelecting(true))}>
+            {selecting ? 'Done' : 'Select'}
+          </Button>
+        )}
         {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }, { value: 'queue', label: 'Work queue' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
@@ -158,6 +178,7 @@ export function IssuesPage() {
         </div>
       </div>
 
+      <div className="relative flex min-h-0 flex-1 flex-col">
       {data === undefined ? (
         <p className="p-6 text-base text-muted-foreground">Loading…</p>
       ) : data === null ? (
@@ -176,10 +197,19 @@ export function IssuesPage() {
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
-        <ListView rows={listRows} canEdit={data.canEdit} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} />
+        <ListView rows={listRows} canEdit={data.canEdit} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} checked={checked} onCheck={(i, range) => toggle(shownIds, i, range)} selecting={selecting} />
       ) : (
-        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} />
+        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
       )}
+      {data?.canEdit && view !== 'queue' && checkedRows.length > 0 && (
+        <IssueBulkBar
+          projectId={projectId as Id<'projects'>}
+          checked={checkedRows.map((r) => ({ id: r.issue._id, key: r.key }))}
+          labels={data.labels.map((l) => l.label)}
+          onClear={stopSelecting}
+        />
+      )}
+      </div>
 
       <NewIssueDialog
         projectId={projectId as Id<'projects'>}
@@ -211,6 +241,9 @@ function ListView({
   onMore,
   sorted,
   busy,
+  checked,
+  onCheck,
+  selecting,
 }: {
   rows: readonly Row[];
   columns: Columns;
@@ -228,13 +261,18 @@ function ListView({
   sorted: boolean;
   /** A newer answer is on its way. */
   busy: boolean;
+  /** The ticked issues, and ticking the row drawn at an index; with `range` (Shift), from the last one ticked. */
+  checked: ReadonlySet<string>;
+  onCheck: (index: number, range: boolean) => void;
+  /** Phone rows tick instead of opening. */
+  selecting: boolean;
 }) {
   const act = useIssueActions();
   const navigate = useNavigate();
   const mobile = useIsMobile();
   let index = -1;
   return (
-    <div className={cn('min-h-0 flex-1 overflow-y-auto transition-opacity', busy && 'opacity-60')} role="region" aria-label="Issues" aria-busy={busy}>
+    <div className={cn('min-h-0 flex-1 overflow-y-auto transition-opacity', busy && 'opacity-60')} role="region" aria-label="Issues" aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
       {STATUSES.map((s) => {
         const group = rows.filter((r) => r.issue.status === s);
         if (!group.length) return null;
@@ -271,16 +309,28 @@ function ListView({
                 index++;
                 const i = index;
                 const selected = i === cursor;
+                const meta = (
+                  <span className="phone-issue-meta">
+                    <PriorityIcon priority={r.issue.priority} />
+                    <span className="font-mono text-xs tabular-nums">{r.key}</span>
+                    <StatusIcon status={r.issue.status} />
+                    <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-36" />
+                    {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
+                  </span>
+                );
+                if (mobile && selecting) return (
+                  <label key={r.issue._id} className={cn('phone-issue-row phone-issue-pick', checked.has(r.issue._id) && 'bg-accent')}>
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <input type="checkbox" className="size-4 shrink-0 accent-primary" aria-label={`Select ${r.key}`} checked={checked.has(r.issue._id)} onChange={() => onCheck(i, false)} />
+                      <span className="phone-list-title">{r.issue.title}</span>
+                    </span>
+                    {meta}
+                  </label>
+                );
                 if (mobile) return (
                   <Link key={r.issue._id} to={`${base}/${r.issue._id}`} className="phone-issue-row">
                     <span className="phone-list-title">{r.issue.title}</span>
-                    <span className="phone-issue-meta">
-                      <PriorityIcon priority={r.issue.priority} />
-                      <span className="font-mono text-xs tabular-nums">{r.key}</span>
-                      <StatusIcon status={r.issue.status} />
-                      <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-36" />
-                      {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
-                    </span>
+                    {meta}
                   </Link>
                 );
                 return (
@@ -289,9 +339,20 @@ function ListView({
                     role="group"
                     aria-label={`${r.key}: ${r.issue.title}`}
                     {...dragProps({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }, canEdit)}
-                    className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-sm transition-colors hover:bg-muted/45', selected && 'bg-accent')}
+                    data-select-row
+                    className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-sm transition-colors hover:bg-muted/45', (selected || checked.has(r.issue._id)) && 'bg-accent')}
                     onMouseEnter={() => setCursor(i)}
                   >
+                    {canEdit && (
+                      <input
+                        type="checkbox"
+                        className="select-check"
+                        aria-label={`Select ${r.key}`}
+                        checked={checked.has(r.issue._id)}
+                        onChange={() => undefined}
+                        onClick={(e) => onCheck(i, e.shiftKey)}
+                      />
+                    )}
                     <PriorityPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
                     <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-xs text-muted-foreground tabular-nums">{r.key}</span>
                     <StatusPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
@@ -314,13 +375,13 @@ function ListView({
         );
       })}
       <p className="hidden px-3 py-3 text-xs text-muted-foreground md:block">
-        <Kbd>J</Kbd> <Kbd>K</Kbd> move · <Kbd>Enter</Kbd> open · <Kbd>C</Kbd> new · <Kbd>/</Kbd> filter
+        <Kbd>J</Kbd> <Kbd>K</Kbd> move · <Kbd>Enter</Kbd> open · <Kbd>X</Kbd> select · <Kbd>C</Kbd> new · <Kbd>/</Kbd> filter
       </p>
     </div>
   );
 }
 
-function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore, busy }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void; busy: boolean }) {
+function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore, busy, checked, onCheck }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void; busy: boolean; checked: ReadonlySet<string>; onCheck: (id: Id<'issues'>, range: boolean) => void }) {
   const move = useMoveIssue();
   const navigate = useNavigate();
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
@@ -339,7 +400,7 @@ function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore, busy }: 
   };
 
   return (
-    <div className={cn('issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3 transition-opacity', busy && 'opacity-60')} aria-busy={busy}>
+    <div className={cn('issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3 transition-opacity', busy && 'opacity-60')} aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
       {STATUSES.map((s) => {
         const column = rows.filter((r) => r.issue.status === s);
         return (
@@ -396,9 +457,20 @@ function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore, busy }: 
                     e.stopPropagation();
                     drop(s, over?.status === s ? over.index : i);
                   }}
-                  className={cn('rounded-lg bg-card p-3 shadow-raised transition-shadow', dragging === r.issue._id && 'opacity-40', canEdit && 'cursor-grab active:cursor-grabbing')}
+                  data-select-row
+                  className={cn('rounded-lg bg-card p-3 shadow-raised transition-shadow', dragging === r.issue._id && 'opacity-40', canEdit && 'cursor-grab active:cursor-grabbing', checked.has(r.issue._id) && 'outline-2 outline-primary/60')}
                 >
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    {canEdit && (
+                      <input
+                        type="checkbox"
+                        className="select-check"
+                        aria-label={`Select ${r.key}`}
+                        checked={checked.has(r.issue._id)}
+                        onChange={() => undefined}
+                        onClick={(e) => onCheck(r.issue._id, e.shiftKey)}
+                      />
+                    )}
                     <span className="font-mono text-2xs tabular-nums">{r.key}</span>
                     <span className="ml-auto">
                       {r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} />}
