@@ -925,7 +925,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async file_read(ctx, me, a) {
     const { readFileFor } = await import('./filesAccess');
-    const id = ctx.db.normalizeId('_storage' as never, knowledgeText(a, 'storageId', 100, true)!) as Id<'_storage'> | null;
+    // A storage id belongs to a system table, which only db.system can normalise.
+    const id = ctx.db.system.normalizeId('_storage', knowledgeText(a, 'storageId', 100, true)!);
     if (!id) fail('not_found', 'No such file');
     return readFileFor(ctx, me, { storageId: id });
   },
