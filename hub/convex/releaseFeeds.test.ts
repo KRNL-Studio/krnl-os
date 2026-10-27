@@ -64,9 +64,12 @@ async function world() {
   // what changed?: github.capture answers with `reply`, and a link with the product. `commands` is every command sent.
   const sent: Sent[] = [];
   const commands: string[] = [];
+  const origins: string[] = [];
   const state = { reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown };
   vi.stubGlobal('fetch', async (url: unknown, init: RequestInit) => {
-    if (!String(url).startsWith('https://changes.example.com/')) throw new Error(`unexpected fetch ${String(url)}`);
+    const origin = new URL(String(url)).origin;
+    if (!['https://changes.example.com', 'https://other.example.com'].includes(origin))
+      throw new Error(`unexpected fetch ${String(url)}`);
     if (typeof init.body !== 'string') throw new Error('Expected JSON request body');
     const body = JSON.parse(init.body);
     commands.push(body.command);
@@ -75,6 +78,7 @@ async function world() {
     // The product's token, or the one that replaces it when the product is enabled again.
     expect(['Bearer scoped-secret', 'Bearer rotated-secret']).toContain(new Headers(init.headers).get('authorization'));
     sent.push(body);
+    origins.push(origin);
     return Response.json(state.reply);
   });
   await owner.action(api.whatChanged.link, {
@@ -138,6 +142,7 @@ async function world() {
     repoId,
     sent,
     commands,
+    origins,
     state,
     send,
     choose,
@@ -456,7 +461,8 @@ const answer = (
     message: 'Said.',
     ...said,
   });
-const going = (w: Awaited<ReturnType<typeof world>>) => w.t.run((ctx) => sending(ctx, w.projectId));
+const going = (w: Awaited<ReturnType<typeof world>>) =>
+  w.t.run(async (ctx) => (await sending(ctx, w.projectId)) !== undefined);
 const sends = (w: Awaited<ReturnType<typeof world>>) => w.t.run((ctx) => ctx.db.query('releaseSends').take(10));
 /** Every try, and every hold, as if what changed? could no longer be reached by any of them. */
 const expire = (w: Awaited<ReturnType<typeof world>>) =>
@@ -516,7 +522,8 @@ test('each try of a change holds until what changed? answers that one, whatever 
     await answer(w, queueId, second, { ok: false, again: false });
     const [hold] = await sends(w);
     expect(await ids()).toEqual([hold._id]);
-    expect(hold.until).toBeGreaterThan(Date.now() + 80_000);
+    // As long as what changed?'s server may go on with a try: Vercel lets it run 800 seconds at most.
+    expect(hold.until).toBeGreaterThan(Date.now() + 840_000);
     await expire(w);
     expect(await going(w)).toBe(false);
   }
@@ -579,7 +586,7 @@ test('a change refused while its product is re-enabled goes again with the new t
   await w.t.mutation(internal.releaseFeeds.answered, {
     queueId,
     sendId,
-    used: await sha256(unseal(old.credential, w.projectId)),
+    used: await sha256(`${old.origin}\n${unseal(old.credential, w.projectId)}`),
     at: Date.now(),
     ok: false,
     again: false,
@@ -606,11 +613,12 @@ test('a refusal goes again only for its own product’s new token, and only thre
     await w.tryAgain(queueId);
     return (await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId)))!;
   };
-  // Enabling another product, or one the project does not have yet, leaves this one's token alone.
+  // Enabling another product leaves this one's token alone.
   await lease('another-product');
   expect(await once()).toMatchObject({ state: 'stopped' });
+  // An enable that names no product may find this one by its address and replace its token, so it waits for that.
   await lease(undefined);
-  expect(await once()).toMatchObject({ state: 'stopped' });
+  expect(await once()).toMatchObject({ state: 'waiting', tries: 0, relinks: 1 });
   // The same token sealed again is not a new one.
   await w.t.run(async (ctx) => {
     const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
@@ -629,6 +637,83 @@ test('a refusal goes again only for its own product’s new token, and only thre
     tries: 0,
     relinks: 3,
   });
+  // Send again starts it afresh, and the token being replaced again sends it again.
+  await w.owner.mutation(api.releaseFeeds.retry, {
+    projectId: w.projectId,
+    productId: 'tool-product',
+    githubRepoId: w.repoId,
+  });
+  await w.finish();
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({
+    state: 'waiting',
+    tries: 0,
+    relinks: 1,
+  });
+});
+
+test('a change whose link cannot be read stops and says why, and is not left for the sweep (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const relink = (credential: string) =>
+    w.t.run(async (ctx) => {
+      const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
+      await ctx.db.patch('projects', w.projectId, { whatChanged: [{ ...link, credential }] });
+    });
+  const row = async (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  const last = async () => (await w.feeds())!.repos[0].last;
+
+  // Sealed for another project, its token is never read, so nothing is sent.
+  await relink(seal('scoped-secret', 'another-project'));
+  const queueId = await waiting(w);
+  await w.tryAgain(queueId);
+  expect(await row(queueId)).toMatchObject({ state: 'stopped', tries: 0 });
+  expect(await last()).toMatchObject({ ok: false, message: expect.stringMatching(/could not read its link/) });
+  expect(await sends(w)).toEqual([]);
+
+  // With no encryption key, it says that.
+  await relink(seal('scoped-secret', w.projectId));
+  delete process.env.WHAT_CHANGED_ENCRYPTION_KEY;
+  const next = await waiting(w);
+  await w.tryAgain(next);
+  expect(await row(next)).toMatchObject({ state: 'stopped' });
+  expect(await last()).toMatchObject({ message: expect.stringMatching(/encryption is not configured/) });
+  expect(w.sent).toEqual([]);
+
+  // A refusal answered once the link can no longer be read is settled all the same.
+  process.env.WHAT_CHANGED_ENCRYPTION_KEY = ENV.WHAT_CHANGED_ENCRYPTION_KEY;
+  const third = await waiting(w);
+  const sendId = await begun(w, third);
+  await relink(seal('scoped-secret', 'another-project'));
+  await answer(w, third, sendId, { ok: false, again: false });
+  expect(await row(third)).toMatchObject({ state: 'stopped' });
+  expect(await sends(w)).toEqual([]);
+});
+
+test('a refusal from the address a product was moved away from goes again to its new one (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  process.env.WHAT_CHANGED_ORIGINS = 'https://changes.example.com,https://other.example.com';
+  w.state.reply = { ok: false, error: { code: 'unauthorized', message: 'That token was revoked.' } };
+  const queueId = await waiting(w);
+  const sendId = await begun(w, queueId);
+  // The product is linked again at another address that takes the same token.
+  await w.t.run(async (ctx) => {
+    const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
+    await ctx.db.patch('projects', w.projectId, { whatChanged: [{ ...link, origin: 'https://other.example.com' }] });
+  });
+  await w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId,
+    used: await sha256('https://changes.example.com\nscoped-secret'),
+    at: Date.now(),
+    ok: false,
+    again: false,
+    message: 'That token was revoked.',
+  });
+  w.state.reply = CAPTURED;
+  await w.finish();
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toBeNull();
+  expect(w.origins).toEqual(['https://other.example.com']);
 });
 
 test("a change to the project's products holds nothing up on its way to what changed? (KOB-35)", async () => {

@@ -313,10 +313,24 @@ export const begin = internalMutation({
 
 type Said = { ok: true; data: unknown } | { ok: false; again: boolean; message: string };
 
-/** One command to the product's what changed?, as GitHub, and what it said. */
-async function call(t: Link, command: string, args: Record<string, unknown>): Promise<Said> {
+/** The product's token, or why it cannot be read: the encryption key is missing or was changed, or the credential is
+ *  sealed for another project. */
+function opened(credential: string, projectId: string): { token: string } | { message: string } {
   try {
-    const result = await remote(t.origin, unseal(t.credential, t.projectId), {
+    return { token: unseal(credential, projectId) };
+  } catch (e) {
+    const said = e instanceof ConvexError ? (e.data as { message?: string }) : undefined;
+    return { message: said?.message ?? 'KRNL OS could not read its link to what changed?. Link the product again.' };
+  }
+}
+
+/** Where a try went, as one hash of the product's address and token. */
+const destination = (origin: string, token: string) => sha256(`${origin}\n${token}`);
+
+/** One command to the product's what changed?, as GitHub, and what it said. */
+async function call(t: Link, token: string, command: string, args: Record<string, unknown>): Promise<Said> {
+  try {
+    const result = await remote(t.origin, token, {
       command,
       args: { ...args, productId: t.productId },
       productId: t.productId,
@@ -349,12 +363,17 @@ export const forward = internalAction({
       await ctx.runMutation(internal.releaseFeeds.forget, { queueId });
       return null;
     }
-    const said = await call(t.link, 'github.capture', { capture: t.capture });
+    // A token that cannot be read is not sent, and nothing left waiting would read it any better.
+    const open = opened(t.link.credential, t.link.projectId);
+    const said: Said =
+      'token' in open
+        ? await call(t.link, open.token, 'github.capture', { capture: t.capture })
+        : { ok: false, again: false, message: open.message };
     await ctx.runMutation(internal.releaseFeeds.answered, {
       queueId,
       sendId: t.sendId,
-      // Which token it went with, so a refusal of one since replaced is sent again with the new one.
-      used: await sha256(unseal(t.link.credential, t.link.projectId)),
+      // Where it went, so a refusal from a link since replaced is sent again with the new one.
+      used: 'token' in open ? await destination(t.link.origin, open.token) : '',
       at: Date.now(),
       ...(said.ok
         ? { ok: true, message: delivered(said.data), again: false }
@@ -418,16 +437,21 @@ export const answered = internalMutation({
   },
 });
 
-/** How long until a change can go again with its product's token as it now is, when that token is being replaced or
- *  was replaced after the try began: until the change to it is done, or now. Undefined when it is the same token. */
+/** How long until a change can go again with its product's link as it now is, when that link is being replaced or
+ *  was replaced after the try began: until the change to it is done, or now. Undefined when it is the same link, or
+ *  one that cannot be read. */
 async function linkChanging(ctx: MutationCtx, feedId: Id<'releaseFeeds'>, used: string) {
   const feed = await ctx.db.get('releaseFeeds', feedId);
   const project = feed && (await liveProject(ctx, feed.projectId));
   if (!feed || !project) return undefined;
+  // A lease names the product whose link it changes. One that names none may still replace this one's: an enable that
+  // finds the product by its address, or one an earlier version began.
   const held = project.whatChangedLease;
-  if (held && held.until > Date.now() && held.productId === feed.productId) return held.until - Date.now();
+  if (held && held.until > Date.now() && (!held.productId || held.productId === feed.productId))
+    return held.until - Date.now();
   const link = linksOf(project).find((l) => l.productId === feed.productId);
-  return link && (await sha256(unseal(link.credential, project._id))) !== used ? 0 : undefined;
+  const open = link && opened(link.credential, project._id);
+  return open && 'token' in open && (await destination(link.origin, open.token)) !== used ? 0 : undefined;
 }
 
 /** Sends again every change a repository stopped trying to send to the product. Owners and admins only. */
@@ -446,7 +470,12 @@ export const retry = mutation({
     if (!feed || feed.projectId !== a.projectId) fail('not_found', 'That repository sends nothing to this product');
     const rows = await queued(ctx, feed._id, 'stopped');
     for (const row of rows) {
-      await ctx.db.patch('releaseFeedQueue', row._id, { state: 'waiting', tries: 0, due: Date.now() + LEASE });
+      await ctx.db.patch('releaseFeedQueue', row._id, {
+        state: 'waiting',
+        tries: 0,
+        relinks: 0,
+        due: Date.now() + LEASE,
+      });
       await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
     }
     return rows.length;
