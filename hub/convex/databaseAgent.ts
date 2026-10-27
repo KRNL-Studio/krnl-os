@@ -14,6 +14,7 @@ import {
   ensurePageFor,
   propertiesFor,
   queryFor,
+  updateDatabase,
   updateFor,
   viewsOf,
   visibleView,
@@ -250,7 +251,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_rows_add', 'db_rows_update', 'db_property_add'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_property_add'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
@@ -340,6 +341,20 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       a.batch_id === undefined ? undefined : text(a.batch_id, 'Batch ID'),
       a.template === undefined ? undefined : text(a.template, 'Template'),
     );
+  }
+  if (action === 'db_update') {
+    const optional = (key: string, label: string, max: number) => {
+      const value = a[key];
+      if (value === undefined) return undefined;
+      return typeof value === 'string' && value.length <= max ? value : fail('bad_request', `${label} must be text, at most ${max} characters`);
+    };
+    await updateDatabase(ctx, me, database, {
+      name: optional('name', 'Name', 200),
+      icon: optional('icon', 'Icon', 32),
+      description: optional('description', 'Description', 5000),
+    });
+    const after = (await ctx.db.get('databases', database._id))!;
+    return { id: after._id, name: after.name, icon: after.icon ?? null, description: after.description };
   }
   if (action === 'db_property_add') {
     const property = propertyInput(a.property);

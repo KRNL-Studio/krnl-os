@@ -92,3 +92,101 @@ test('an agent cancels a run it may manage once, and no run it may not', async (
   await expect(call('claude@test', 'run_cancel', { id: 'not-an-id' })).rejects.toThrow(/No such run/);
   expect(await status(hidden)).toBe('queued');
 });
+
+test('an agent renames, archives and restores a board it may edit, and finds an archived one only by its id', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const id = await owner.mutation(api.boards.create, { workspaceId, name: 'Launch map' });
+  const archived = async () => (await t.run(async (ctx: any) => ctx.db.get('boards', id))).archived;
+
+  expect(await call('codex@test', 'board_update', { id, name: '  Launch plan  ' })).toEqual({
+    id,
+    name: 'Launch plan',
+    archived: false,
+  });
+  expect(await call('codex@test', 'board_update', { id: 'Launch plan', archived: true })).toMatchObject({ archived: true });
+  await expect(call('codex@test', 'board_update', { id: 'Launch plan', archived: false })).rejects.toThrow(/No board/);
+  expect(await call('codex@test', 'board_update', { id, archived: false })).toMatchObject({ archived: false });
+  expect(await archived()).toBe(false);
+  await expect(call('codex@test', 'board_update', { id, archived: 'yes' })).rejects.toThrow(/archived must be true or false/);
+
+  // Seeing boards is not enough to change one, archived or not.
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'view', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'board_update', { id, name: 'Mine now' })).rejects.toThrow(/cannot edit/);
+  await call('claude@test', 'board_update', { id, archived: true });
+  await expect(call('codex@test', 'board_update', { id, archived: false })).rejects.toThrow(/edit access to boards/);
+  expect(await archived()).toBe(true);
+
+  const elsewhere = await workspace(t, 'Priya', 'Private');
+  const hidden = await elsewhere.owner.mutation(api.boards.create, { workspaceId: elsewhere.workspaceId, name: 'Private' });
+  await expect(call('claude@test', 'board_update', { id: hidden, name: 'Taken' })).rejects.toThrow(/No board/);
+  await elsewhere.call('codex@priya', 'board_update', { id: hidden, archived: true });
+  await expect(call('claude@test', 'board_update', { id: hidden, archived: false })).rejects.toThrow(/No board/);
+  expect((await t.run(async (ctx: any) => ctx.db.get('boards', hidden))).name).toBe('Private');
+});
+
+test('an agent renames a page, sets its icon and font, and archives and restores it with its subpages', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const page = await owner.mutation(api.docs.create, { workspaceId, title: 'Launch plan' });
+  const sub = await owner.mutation(api.docs.create, { workspaceId, parentId: page, title: 'Venues' });
+  const row = async (id: string) => t.run(async (ctx: any) => ctx.db.get('docs', id));
+
+  expect(await call('codex@test', 'doc_update', { id: page, title: 'Launch brief', icon: '🚀', font: 'serif' })).toEqual({
+    id: page,
+    title: 'Launch brief',
+    icon: '🚀',
+    font: 'serif',
+    archived: false,
+  });
+  expect(await call('codex@test', 'doc_update', { id: page, icon: null, font: 'default' })).toMatchObject({
+    icon: null,
+    font: 'default',
+  });
+  await expect(call('codex@test', 'doc_update', { id: page, font: 'comic' })).rejects.toThrow(/Invalid font/);
+
+  expect(await call('codex@test', 'doc_update', { id: 'Launch brief', archived: true })).toMatchObject({ archived: true });
+  expect((await row(sub)).archived).toBe(true);
+  await expect(call('codex@test', 'doc_update', { id: 'Launch brief', archived: false })).rejects.toThrow(/No doc/);
+  await call('codex@test', 'doc_update', { id: page, archived: false });
+  expect([(await row(page)).archived, (await row(sub)).archived]).toEqual([false, false]);
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'view', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'doc_update', { id: page, title: 'Mine now' })).rejects.toThrow(/edit access to docs/);
+  expect((await row(page)).title).toBe('Launch brief');
+
+  const elsewhere = await workspace(t, 'Priya', 'Private');
+  const hidden = await elsewhere.owner.mutation(api.docs.create, { workspaceId: elsewhere.workspaceId, title: 'Private' });
+  await expect(call('claude@test', 'doc_update', { id: hidden, archived: true })).rejects.toThrow(/No doc/);
+  expect((await row(hidden)).archived).toBe(false);
+});
+
+test('an agent renames a database and sets its icon and description, with edit access to docs only', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Launches' });
+
+  expect(
+    await call('codex@test', 'db_update', { database, name: '  Roadmap  ', icon: '🗺️', description: 'What ships when' }),
+  ).toEqual({ id: database, name: 'Roadmap', icon: '🗺️', description: 'What ships when' });
+  await expect(call('codex@test', 'db_update', { database, name: 'x'.repeat(201) })).rejects.toThrow(/at most 200/);
+  await expect(call('codex@test', 'db_update', { database, icon: 7 })).rejects.toThrow(/Icon must be text/);
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'view', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_update', { database, name: 'Mine now' })).rejects.toThrow(/edit access to docs/);
+
+  const elsewhere = await workspace(t, 'Priya', 'Private');
+  const hidden = await elsewhere.owner.mutation(api.databases.create, { workspaceId: elsewhere.workspaceId, name: 'Private' });
+  await expect(call('claude@test', 'db_update', { database: hidden, name: 'Taken' })).rejects.toThrow(/No such database/);
+  const names = await t.run(async (ctx: any) => [(await ctx.db.get('databases', database)).name, (await ctx.db.get('databases', hidden)).name]);
+  expect(names).toEqual(['Roadmap', 'Private']);
+});

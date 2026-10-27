@@ -250,18 +250,27 @@ export const saveSnapshot = mutation({
 export const update = mutation({
   args: { boardId: v.id('boards'), name: v.optional(v.string()), archived: v.optional(v.boolean()) },
   returns: v.null(),
-  handler: async (ctx, { boardId, name, archived }) => {
+  handler: async (ctx, { boardId, ...change }) => {
     const board = await ctx.db.get('boards', boardId);
     if (!board) fail('not_found', 'No such board');
-    const me = await requireMember(ctx, board.workspaceId);
-    await assertCanAt(ctx, me, board, 'boards', 'edit', 'board');
-    const patch: Partial<Doc<'boards'>> = { updatedAt: Date.now(), updatedBy: me._id };
-    if (name !== undefined) patch.name = name.trim().slice(0, 120) || 'Untitled board';
-    if (archived !== undefined) patch.archived = archived;
-    await ctx.db.patch('boards', boardId, patch);
+    await updateBoard(ctx, await requireMember(ctx, board.workspaceId), board, change);
     return null;
   },
 });
+
+/** Rename, archive or restore a board, as the app and the agent API both do it: with edit access to boards there. */
+export async function updateBoard(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  board: Doc<'boards'>,
+  { name, archived }: { name?: string; archived?: boolean },
+) {
+  await assertCanAt(ctx, me, board, 'boards', 'edit', 'board');
+  const patch: Partial<Doc<'boards'>> = { updatedAt: Date.now(), updatedBy: me._id };
+  if (name !== undefined) patch.name = name.trim().slice(0, 120) || 'Untitled board';
+  if (archived !== undefined) patch.archived = archived;
+  await ctx.db.patch('boards', board._id, patch);
+}
 
 // ------------------------------------------------------------ media
 

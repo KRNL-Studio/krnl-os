@@ -25,6 +25,7 @@ owner's history.
 | [`db_row_page`](#db_row_page) | writes | write | yes |
 | [`db_create`](#db_create) | writes | write | yes |
 | [`db_property_add`](#db_property_add) | writes | write | yes |
+| [`db_update`](#db_update) | writes | no | yes |
 | [`checkin`](#checkin) | writes | no | yes |
 | [`done`](#done) | writes | no | yes |
 | [`post`](#post) | writes | no | yes |
@@ -56,6 +57,7 @@ owner's history.
 | [`board_add`](#board_add) | writes | write | yes |
 | [`board_edit`](#board_edit) | writes | write | yes |
 | [`board_image`](#board_image) | writes | no | yes |
+| [`board_update`](#board_update) | writes | no | yes |
 | [`search_history`](#search_history) | reads | no | no |
 | [`history_session`](#history_session) | reads | no | no |
 | [`knowledge_search`](#knowledge_search) | reads | read | yes |
@@ -64,6 +66,7 @@ owner's history.
 | [`doc_details`](#doc_details) | reads | read | yes |
 | [`doc_metadata`](#doc_metadata) | writes | write | yes |
 | [`doc_move`](#doc_move) | writes | write | yes |
+| [`doc_update`](#doc_update) | writes | no | yes |
 | [`doc_revisions`](#doc_revisions) | reads | read | yes |
 | [`doc_restore`](#doc_restore) | writes | write | yes |
 | [`knowledge_import`](#knowledge_import) | writes | write | yes |
@@ -202,6 +205,17 @@ Add a typed property with a stable ID. Supports relation (settings.relation.data
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
 | `property` | object | yes |  |
+
+## db_update
+
+Rename a database, or set its icon or description. Needs edit access to docs where it is.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `name` | string | no |  |
+| `icon` | string | no | An emoji. |
+| `description` | string | no |  |
 
 ## checkin
 
@@ -551,6 +565,17 @@ Put a picture (a screenshot, a diagram) on a board as a new card with an optiona
 | `after` | string | no | Card id to draw an arrow from, to the new card. |
 | `link` | list of object | no |  |
 
+## board_update
+
+Rename a board, archive it (it leaves the boards list), or restore an archived one with archived: false and its id. Needs edit access to boards where it is.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | yes | Board id or name; an archived board only by id. |
+| `project` | string | no |  |
+| `name` | string | no | The new name. |
+| `archived` | boolean | no |  |
+
 ## search_history
 
 Search the owner's own past Claude Code and Codex conversations (private to them; not the workspace). Returns matching passages, session summaries, and decisions or open work, each with a session id and seq; open one with history_session.
@@ -644,6 +669,19 @@ Move a page under an accessible parent, or to a project folder. Cycles are refus
 | `project` | string | no |  |
 | `parentId` | string or null | yes |  |
 | `folder` | string | no |  |
+
+## doc_update
+
+Rename a page, set its icon or font, or archive or restore it. Archiving takes its open subpages with it, and restoring brings back those that went with it. A database row page renames or archives its row. Find an archived page by its id. Its text is doc_write's.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | yes | Document id, or title for a page that is not archived. |
+| `project` | string | no |  |
+| `title` | string | no |  |
+| `icon` | string or null | no | An emoji; null removes it. |
+| `font` | `default` or `sans` or `serif` | no |  |
+| `archived` | boolean | no |  |
 
 ## doc_revisions
 

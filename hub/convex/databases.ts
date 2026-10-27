@@ -1271,13 +1271,27 @@ export const update = mutation({
     description: v.optional(v.string()),
   },
   returns: v.null(),
-  handler: async (ctx, a) => {
-    await signed(ctx, a.databaseId, 'edit');
-    const { databaseId, ...fields } = a;
-    await ctx.db.patch('databases', databaseId, fields);
+  handler: async (ctx, { databaseId, ...change }) => {
+    const { me, database } = await signed(ctx, databaseId);
+    await updateDatabase(ctx, me, database, change);
     return null;
   },
 });
+/** Rename a database, or set its icon or description, as the app and the agent API both do it: with edit access to
+ *  docs where it is. */
+export async function updateDatabase(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  { name, icon, description }: { name?: string; icon?: string; description?: string },
+) {
+  await assertCanAt(ctx, me, database, 'docs', 'edit', 'database');
+  const patch: Partial<Doc<'databases'>> = {};
+  if (name !== undefined) patch.name = name.trim().slice(0, 200) || 'Untitled database';
+  if (icon !== undefined) patch.icon = icon;
+  if (description !== undefined) patch.description = description;
+  await ctx.db.patch('databases', database._id, patch);
+}
 export const deleteView = mutation({
   args: { databaseId: v.id('databases'), viewId: v.id('databaseViews') },
   returns: v.null(),

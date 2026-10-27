@@ -31,6 +31,7 @@ const AGENT: Record<string, string> = {
   'boards.addMedia': 'board_image',
   'boards.appendOps': 'board_edit',
   'boards.create': 'board_create',
+  'boards.update': 'board_update',
   'boards.uploadUrl': 'board_image',
   'channels.create': 'channel_add',
   'databases.create': 'db_create',
@@ -38,8 +39,10 @@ const AGENT: Record<string, string> = {
   'databases.rowsAdd': 'db_rows_add',
   'databases.rowsUpdate': 'db_rows_update',
   'databaseSheets.load': 'db_import_sheet',
+  'databases.update': 'db_update',
   'docs.create': 'doc_write',
   'docs.restore': 'doc_restore',
+  'docs.update': 'doc_update',
   'docs.write': 'doc_write',
   'folders.create': 'folder_add',
   'folders.file': 'file',
@@ -138,7 +141,6 @@ const PEOPLE: Record<string, string> = {
 
 /** What KOB-9 has still to give agents. Each entry says what is missing. */
 const TO_BUILD: Record<string, string> = {
-  'boards.update': 'rename, archive and restore a board',
   'databaseForms.remove': 'delete a form',
   'databaseForms.save': 'make and change a form',
   'databasePages.comment': 'comment on a database row',
@@ -156,10 +158,8 @@ const TO_BUILD: Record<string, string> = {
   'databases.prepareView': 'make and change a saved view',
   'databases.properties': 'rename, reorder and remove properties (db_property_add only adds)',
   'databases.saveView': 'make and change a saved view',
-  'databases.update': 'rename, archive and restore a database',
   'devmode.archiveSite': 'Dev mode sites: remove one',
   'devmode.saveSite': 'Dev mode sites: add and change one',
-  'docs.update': 'rename, archive and restore a doc, and set its icon and font',
   'filesAccess.detach': 'remove an attachment from a doc',
   'folders.move': 'move a folder',
   'folders.remove': 'delete a folder',

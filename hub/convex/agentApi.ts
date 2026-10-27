@@ -19,9 +19,9 @@ import { limiter } from './agentLimits';
 import { assertCanWrite, editMessage, postMessage, removeMessage } from './messages';
 import { commentOn, createIssue, shown, updateIssue, validPriority } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
-import { createDoc } from './docs';
+import { createDoc, updateDoc } from './docs';
 import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
-import { createBoard } from './boards';
+import { createBoard, updateBoard } from './boards';
 import { replayBoard, type BoardNode } from './lib/boardOps';
 import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX_BOARD, newLookups, readBoard, rid, type PartLookups, type NewCard } from './lib/agentBoards';
 import { mintUploadUrl } from '../server/engine/runtime';
@@ -833,7 +833,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     return databaseAction(ctx, me, 'db_create', { ...a, projectId: project?._id, folderId: folder?._id });
   },
-  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_property_add'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
+  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_property_add'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
     const { databaseAction } = await import('./databaseAgent');
     return databaseAction(ctx, me, action, a);
   }])),
@@ -1816,6 +1816,32 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const run = id ? await ctx.db.get('runs', id) : null;
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     return { cancelled: await cancelRun(ctx, me, run) };
+  },
+
+  async board_update(ctx, me, a) {
+    const archived = given(a.archived) ? flag(a, 'archived') : undefined;
+    // An archived board is found by its id alone, to restore it, and only where this agent could see it.
+    const id = ctx.db.normalizeId('boards', need(a, 'id'));
+    const shelved = id && archived === false ? await ctx.db.get('boards', id) : null;
+    const board =
+      shelved?.archived && shelved.workspaceId === me.workspaceId && (await access(ctx, me).can(shelved, 'boards', 'view'))
+        ? shelved
+        : await boardFor(ctx, me, a, 'edit');
+    await updateBoard(ctx, me, board, { name: str(a, 'name', 120), archived });
+    const after = (await ctx.db.get('boards', board._id))!;
+    return { id: after._id, name: after.name, archived: after.archived };
+  },
+
+  async doc_update(ctx, me, a) {
+    const doc = await docFor(ctx, me, a);
+    await updateDoc(ctx, me, doc, {
+      title: str(a, 'title', 200),
+      icon: a.icon === null ? null : str(a, 'icon', 32),
+      archived: given(a.archived) ? flag(a, 'archived') : undefined,
+      font: knowledgeEnum(a, 'font', ['default', 'sans', 'serif'] as const),
+    });
+    const after = (await ctx.db.get('docs', doc._id))!;
+    return { id: after._id, title: after.title, icon: after.icon ?? null, font: after.font ?? 'default', archived: after.archived };
   },
 };
 
