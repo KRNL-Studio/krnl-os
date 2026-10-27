@@ -17,7 +17,7 @@ async function world() {
   const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
   const priya = await signIn(t, 'Priya');
   await priya.mutation(api.rooms.enter, { code: display });
-  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
+  const { key, id: keyId } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
   const tokenHash = await sha256(key);
   const agent = (name: string, action: string, args: Record<string, unknown> = {}) =>
     t.mutation(internal.agentApi.call, { tokenHash, agent: name, action, args }) as Promise<any>;
@@ -40,10 +40,10 @@ async function world() {
         .withIndex('by_agentId_and_status', (q) => q.eq('agentId', agentId).eq('status', 'queued'))
         .take(20),
     );
-  return { t, owner, priya, ws, vale, ops, ids, agent, file, issue, lines, inbox, runsOf };
+  return { t, owner, priya, ws, vale, ops, ids, keyId, agent, file, issue, lines, inbox, runsOf };
 }
 
-test('many issues change at once, each as if alone, and Undo puts back what nobody changed since', async () => {
+test('many issues change at once, each as if alone, and Undo puts back each one nobody has touched since', async () => {
   const w = await world();
   const issues = [await w.file('One'), await w.file('Two'), await w.file('Three')];
   const ids = issues.map((i) => i.id);
@@ -69,14 +69,16 @@ test('many issues change at once, each as if alone, and Undo puts back what nobo
     'moved it from Todo to In progress',
   ]);
 
-  // Someone changes one issue's priority afterwards. Undo keeps that and puts back the rest.
+  // Someone changes one issue's priority afterwards. Undo keeps that issue as it is, all three of its changes, and
+  // puts back the rest.
   await w.owner.mutation(api.issues.update, { issueId: ids[1], priority: 1 });
   expect(await w.priya.mutation(api.issueBulk.undo, { workspaceId: w.ws, items: set.undo })).toEqual({
-    restored: 3,
-    kept: 1,
+    restored: 2,
+    kept: 3,
     skipped: [],
   });
-  expect((await w.issue(ids[1])).issue).toMatchObject({ status: 'todo', priority: 1, labels: [] });
+  expect((await w.issue(ids[1])).issue).toMatchObject({ status: 'in_progress', priority: 1, labels: ['launch'] });
+  expect((await w.issue(ids[0])).issue).toMatchObject({ status: 'todo', priority: 0, labels: [] });
   expect((await w.issue(ids[2])).issue).toMatchObject({ status: 'todo', priority: 0, labels: ['web', 'ios'] });
 
   await expect(w.priya.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: ids })).rejects.toThrow(
@@ -249,4 +251,199 @@ test('anyone but an admin moves issues only where nobody new would see them', as
   expect(await w.lines(two.id)).toContain('unassigned Priya, who cannot see it in Ops');
   // Nobody moves an issue they cannot edit, or into a project they cannot edit.
   await expect(client.mutation(api.issueBulk.move, { issueIds: [one.id], projectId: w.ops })).rejects.toThrow();
+});
+
+test('Undo keeps an issue anyone has touched since, even back to the same value or with look-alike labels', async () => {
+  const w = await world();
+  const a = await w.file('Labels');
+  await w.owner.mutation(api.issues.update, { issueId: a.id, labels: ['a', 'b'] });
+  const labelled = await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a.id], addLabels: ['c'] });
+  await w.owner.mutation(api.issues.update, { issueId: a.id, labels: ['a', 'b,c'] });
+  expect(await w.owner.mutation(api.issueBulk.undo, { workspaceId: w.ws, items: labelled.undo })).toMatchObject({
+    restored: 0,
+    kept: 1,
+  });
+  expect((await w.issue(a.id)).issue.labels).toEqual(['a', 'b,c']);
+
+  const b = await w.file('Priority');
+  const raised = await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [b.id], priority: 2 });
+  await w.priya.mutation(api.issues.update, { issueId: b.id, priority: 1 });
+  await w.priya.mutation(api.issues.update, { issueId: b.id, priority: 2 });
+  expect(await w.owner.mutation(api.issueBulk.undo, { workspaceId: w.ws, items: raised.undo })).toMatchObject({
+    restored: 0,
+    kept: 1,
+  });
+  expect((await w.issue(b.id)).issue.priority).toBe(2);
+});
+
+test('Undo says the same of an issue someone cannot see as of one that is gone, whatever they guess', async () => {
+  const w = await world();
+  const shut = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Private' });
+  await w.owner.mutation(api.folders.setAccess, { folderId: shut, members: [w.ids.rohit] });
+  const hidden = await w.owner.mutation(api.issues.create, { projectId: w.vale, folderId: shut, title: 'Private', priority: 2 });
+  const f = { status: 'todo' as const, priority: 0, assigneeId: null, dueDate: null, labels: [] as string[] };
+  const probe = (issueId: Id<'issues'>, priority: number) =>
+    w.priya.mutation(api.issueBulk.undo, {
+      workspaceId: w.ws,
+      items: [{ issueId, before: f, after: { ...f, priority }, at: 0 }],
+    });
+  const refused = { restored: 0, kept: 0, skipped: [{ issueId: hidden.id, reason: 'you can’t edit it' }] };
+  expect(await probe(hidden.id, 1)).toEqual(refused);
+  expect(await probe(hidden.id, 2)).toEqual(refused);
+  await w.owner.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: hidden.id }, confirm: hidden.key });
+  expect(await probe(hidden.id, 2)).toEqual(refused);
+});
+
+test('a grouped notice goes from the inbox once its reader cannot see an issue it names', async () => {
+  const w = await world();
+  const shut = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Private' });
+  await w.owner.mutation(api.folders.setAccess, { folderId: shut, members: [w.ids.rohit] });
+  // Assigned to Priya together, then one is filed where she cannot see it.
+  const given = [(await w.file('First')).id, (await w.file('Second')).id];
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: given, assigneeId: w.ids.priya });
+  expect((await w.inbox(w.priya)).map((i) => i.n.title)).toEqual(['2 issues']);
+  await w.owner.mutation(api.folders.file, { kind: 'issue', id: given[1], folderId: shut });
+  expect(await w.inbox(w.priya)).toEqual([]);
+  // Filed by Priya, hidden from her, then marked done together: she is told nothing about them.
+  const hers = [(await w.file('Third', { by: w.priya })).id, (await w.file('Fourth', { by: w.priya })).id];
+  for (const id of hers) await w.owner.mutation(api.folders.file, { kind: 'issue', id, folderId: shut });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: hers, status: 'done' });
+  expect(await w.inbox(w.priya)).toEqual([]);
+});
+
+test('a run about several issues is seen only by someone who can see each of them, after one moves too', async () => {
+  const w = await world();
+  // Priya sees Vale, its issues and its runs, and nothing of Ops.
+  const none = { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } as const;
+  await w.owner.mutation(api.members.setAccess, { memberId: w.ids.priya, perms: none });
+  await w.owner.mutation(api.members.setAccess, {
+    memberId: w.ids.priya,
+    projectId: w.vale,
+    perms: { ...none, issues: 'edit', agents: 'view' },
+  });
+  const given = [(await w.file('Public item')).id, (await w.file('Secret acquisition')).id];
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: given, assigneeId: w.ids.lead });
+  const runs = () => w.priya.query(api.runs.list, { workspaceId: w.ws });
+  expect((await runs()).map((r) => r.run.issueIds)).toEqual([given]);
+  const shut = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Private' });
+  await w.owner.mutation(api.folders.setAccess, { folderId: shut, members: [w.ids.rohit, w.ids.lead] });
+  await w.owner.mutation(api.folders.file, { kind: 'issue', id: given[1], folderId: shut });
+  expect(await runs()).toEqual([]);
+  // Moved to a project she cannot see, it still names the issue, so she still cannot see the run.
+  await w.owner.mutation(api.folders.file, { kind: 'issue', id: given[1], folderId: null });
+  expect(await runs()).toHaveLength(1);
+  expect((await w.owner.mutation(api.issueBulk.move, { issueIds: [given[1]], projectId: w.ops })).skipped).toEqual([]);
+  expect(await w.priya.query(api.issues.get, { issueId: given[1] })).toBeNull();
+  expect(await runs()).toEqual([]);
+});
+
+test('every issue given at once reaches the run, by key when their titles would not fit', async () => {
+  const w = await world();
+  const first = await w.file('Seed');
+  const issueIds = await w.t.run(async (ctx) => {
+    const one = (await ctx.db.get('issues', first.id))!;
+    const out = [one._id];
+    for (let n = 2; n <= 100; n++) {
+      const { _id: _, _creationTime: __, ...rest } = one;
+      out.push(await ctx.db.insert('issues', { ...rest, number: n, title: `Item ${n} ${'x'.repeat(270)}`, rank: n * 1024 }));
+    }
+    return out;
+  });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds, assigneeId: w.ids.lead });
+  const [run] = await w.runsOf(w.ids.lead);
+  expect(run.prompt).toContain('Rohit assigned you 100 issues in Vale:\n\nVAL-1, VAL-2, VAL-3');
+  expect(run.prompt).toContain('VAL-100\n\nRead each with issue {id: "VAL-1"}, and work through them.');
+  expect(run.prompt).not.toContain('Item 2');
+});
+
+test('who may see a moved issue is decided by lasting access, not by a run that narrows an agent for now', async () => {
+  const w = await world();
+  const sam = await signIn(w.t, 'Sam');
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
+  await sam.mutation(api.rooms.enter, { code: display });
+  const samId = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member.name === 'Sam')!
+    .member._id;
+  const none = { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } as const;
+  // lead@mac sees Ops's issues and nothing of Vale's. Sam can start its runs, and sees Vale's issues only.
+  await w.owner.mutation(api.members.setAccess, { memberId: w.ids.lead, perms: none });
+  await w.owner.mutation(api.members.setAccess, { memberId: w.ids.lead, projectId: w.ops, perms: { ...none, issues: 'view' } });
+  await w.owner.mutation(api.members.setAccess, { memberId: samId, perms: { ...none, agents: 'edit' } });
+  await w.owner.mutation(api.members.setAccess, { memberId: samId, projectId: w.vale, perms: { ...none, issues: 'view' } });
+  await w.owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { allowed: [samId], dailyLimit: 20, overrides: [] } });
+  const secret = await w.file('Confidential source');
+  // While Sam's run holds the device, lead@mac can see nothing of Ops. Moving there still lets it in later.
+  const run = await sam.action(api.runs.start, { agentId: w.ids.lead, prompt: 'Look around' });
+  expect(await w.agent('lead@mac', 'run_claim', { id: run, device: 'mac', runner: 'r1', hold: true })).toMatchObject({
+    won: true,
+  });
+  expect(await w.priya.mutation(api.issueBulk.move, { issueIds: [secret.id], projectId: w.ops })).toEqual({
+    moved: [],
+    skipped: [
+      { issueId: secret.id, reason: 'More people would see it there, which only an owner or admin can allow. Ask an admin.' },
+    ],
+  });
+});
+
+test('a move compares at most 2000 members, people and agents counted together', async () => {
+  const w = await world();
+  const one = await w.file('Bounded');
+  await w.t.run(async (ctx) => {
+    const { _id: _h, _creationTime: _ht, userId: _u, ...human } = (await ctx.db.get('members', w.ids.priya))!;
+    const { _id: _a, _creationTime: _at, ...agent } = (await ctx.db.get('members', w.ids.lead))!;
+    // With Rohit, Priya and lead@mac, 2002 in all: neither kind alone is over.
+    for (let i = 0; i < 999; i++) await ctx.db.insert('members', { ...human, name: `Person ${i}` });
+    for (let i = 0; i < 1000; i++) await ctx.db.insert('members', { ...agent, name: `agent${i}@mac` });
+  });
+  expect((await w.priya.mutation(api.issueBulk.move, { issueIds: [one.id], projectId: w.ops })).skipped).toEqual([
+    { issueId: one.id, reason: 'More people would see it there, which only an owner or admin can allow. Ask an admin.' },
+  ]);
+});
+
+test('a pull request keeps its links up to date after the issue moves, and its old key still finishes it', async () => {
+  const w = await world();
+  const both = (await w.file('Tracked in both')).id;
+  const left = (await w.file('Tracked here only')).id;
+  const repo = (repoId: number, fullName: string) => ({
+    workspaceId: w.ws,
+    installationId: 77,
+    repoId,
+    fullName,
+    defaultBranch: 'main',
+    private: true,
+    automation: true,
+    addedBy: w.ids.rohit,
+  });
+  await w.t.run(async (ctx) => {
+    for (const projectId of [w.vale, w.ops]) await ctx.db.insert('githubRepos', { ...repo(501, 'acme/app'), projectId });
+    await ctx.db.insert('githubRepos', { ...repo(502, 'acme/site'), projectId: w.vale });
+  });
+  const pull = (repoId: number, fullName: string, number: number, title: string) => ({
+    kind: 'pull' as const,
+    installationId: 77,
+    repo: { id: repoId, fullName, defaultBranch: 'main', private: true },
+    action: 'opened',
+    number,
+    title,
+    body: '',
+    url: `https://github.com/${fullName}/pull/${number}`,
+    author: 'test',
+    branch: `b-${number}`,
+    headSha: 'abc',
+    state: 'open' as const,
+    at: Date.now(),
+  });
+  const app = pull(501, 'acme/app', 9, 'VAL-1: tracked');
+  const site = pull(502, 'acme/site', 4, 'VAL-2: tracked');
+  await w.t.mutation(internal.github.ingest, { delivery: 'app-open', event: app });
+  await w.t.mutation(internal.github.ingest, { delivery: 'site-open', event: site });
+  await w.owner.mutation(api.issueBulk.move, { issueIds: [both, left], projectId: w.ops });
+  const merged = { action: 'closed', state: 'merged' as const, mergedAt: Date.now() };
+  await w.t.mutation(internal.github.ingest, { delivery: 'app-merge', event: { ...app, ...merged } });
+  await w.t.mutation(internal.github.ingest, { delivery: 'site-merge', event: { ...site, ...merged } });
+  // Ops is connected to acme/app too, so the merge says VAL-1 is done, now OPS-1.
+  expect((await w.issue(both)).issue.status).toBe('done');
+  expect(await w.owner.query(api.github.issueLinks, { issueId: both })).toMatchObject([{ state: 'merged' }]);
+  // Ops is not connected to acme/site: the link still follows the pull request, and the issue is left as it is.
+  expect(await w.owner.query(api.github.issueLinks, { issueId: left })).toMatchObject([{ state: 'merged' }]);
+  expect((await w.issue(left)).issue.status).not.toBe('done');
 });

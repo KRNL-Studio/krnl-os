@@ -3,10 +3,21 @@ import { mutation } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, currentMembers, fail, isAdmin, requireMember } from './lib/access';
+import {
+  access,
+  assertCanAt,
+  atLeast,
+  currentMembers,
+  fail,
+  foldersOf,
+  isAdmin,
+  lastingPerms,
+  lets,
+  requireMember,
+  type Perms,
+} from './lib/access';
 import { visibleFolder } from './folders';
 import { addActivity } from './lib/issueActivity';
-import { takeVisible } from './lib/scan';
 import { queueHolds } from './lib/workQueueState';
 import { nextRank, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
 import { BULK_MAX } from '../shared/bulk';
@@ -35,7 +46,10 @@ const fieldsOf = (i: Doc<'issues'>): Fields => ({
   labels: i.labels,
 });
 const same = (a: Fields[keyof Fields], b: Fields[keyof Fields]) =>
-  Array.isArray(a) && Array.isArray(b) ? a.join() === b.join() : a === b;
+  Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => x === b[i]) : a === b;
+/** One issue's part of a bulk change, for Undo: its fields before and after, and when it was last updated after. */
+const undoItem = v.object({ issueId: v.id('issues'), before: fields, after: fields, at: v.number() });
+type UndoItem = typeof undoItem.type;
 
 /** Why one issue of many was left as it was: what changing it alone would have said, though never more than that
  *  the person cannot edit it. Anything but a refusal is a fault, and fails the whole call. */
@@ -68,7 +82,7 @@ export const update = mutation({
   returns: v.object({
     updated: v.number(),
     skipped: v.array(skip),
-    undo: v.array(v.object({ issueId: v.id('issues'), before: fields, after: fields })),
+    undo: v.array(undoItem),
   }),
   handler: async (ctx, { workspaceId, issueIds, addLabels, removeLabels, ...set }) => {
     const me = await requireMember(ctx, workspaceId);
@@ -77,7 +91,7 @@ export const update = mutation({
     const off = new Set((removeLabels ?? []).map((l) => l.trim().toLowerCase()));
     const told: Told = { assigned: [], done: [] };
     const skipped: Skip[] = [];
-    const undo: { issueId: Id<'issues'>; before: Fields; after: Fields }[] = [];
+    const undo: UndoItem[] = [];
     for (const issueId of idsOf(issueIds)) {
       const was = await ctx.db.get('issues', issueId);
       const change: UpdateIssueArgs = { ...set };
@@ -92,18 +106,21 @@ export const update = mutation({
       const now = (await ctx.db.get('issues', issueId))!;
       const before = fieldsOf(was!);
       const after = fieldsOf(now);
-      if (FIELDS.some((f) => !same(before[f], after[f]))) undo.push({ issueId, before, after });
+      if (FIELDS.some((f) => !same(before[f], after[f]))) undo.push({ issueId, before, after, at: 0 });
     }
     await tellAll(ctx, me, told);
+    // Read once everything this change does is done: an assignment's run can write on an issue's activity too.
+    for (const item of undo) item.at = (await ctx.db.get('issues', item.issueId))!.updatedAt ?? 0;
     return { updated: undo.length, skipped, undo };
   },
 });
 
-/** Puts back what a bulk change set, issue by issue. Something changed since on an issue is kept, and counted. */
+/** Puts back what a bulk change set, issue by issue, through the same updateIssue, so it can do no more than changing
+ *  the issue would. An issue anything has happened on since is kept as it is, and counted. */
 export const undo = mutation({
   args: {
     workspaceId: v.id('workspaces'),
-    items: v.array(v.object({ issueId: v.id('issues'), before: fields, after: fields })),
+    items: v.array(undoItem),
   },
   returns: v.object({ restored: v.number(), kept: v.number(), skipped: v.array(skip) }),
   handler: async (ctx, { workspaceId, items }) => {
@@ -113,19 +130,22 @@ export const undo = mutation({
     const skipped: Skip[] = [];
     let restored = 0;
     let kept = 0;
-    for (const { issueId, before, after } of items) {
+    const ac = access(ctx, me);
+    for (const { issueId, before, after, at } of items) {
       const issue = await ctx.db.get('issues', issueId);
-      if (!issue) {
-        skipped.push({ issueId, reason: 'it was deleted' });
+      // Nothing about an issue is read before the person is known to be able to change it, and a missing issue is
+      // refused in the same words, so Undo says nothing about one they cannot see.
+      if (!issue || issue.workspaceId !== me.workspaceId || !(await ac.can(issue, 'issues', 'edit'))) {
+        skipped.push({ issueId, reason: 'you can’t edit it' });
         continue;
       }
-      const now = fieldsOf(issue);
-      const back: UpdateIssueArgs = {};
-      for (const f of FIELDS) {
-        if (same(before[f], after[f])) continue;
-        if (same(now[f], after[f])) Object.assign(back, { [f]: before[f] });
-        else kept++;
+      const changed = FIELDS.filter((f) => !same(before[f], after[f]));
+      // A field changed away and back again looks untouched, so any later activity on the issue keeps all of it.
+      if ((issue.updatedAt ?? 0) !== at || changed.some((f) => !same(fieldsOf(issue)[f], after[f]))) {
+        kept += changed.length;
+        continue;
       }
+      const back: UpdateIssueArgs = Object.fromEntries(changed.map((f) => [f, before[f]]));
       if (!Object.keys(back).length) continue;
       try {
         await updateIssue(ctx, me, issueId, back, false, told);
@@ -139,46 +159,56 @@ export const undo = mutation({
   },
 });
 
-/** The most members whose access a move compares. A workspace bigger than this moves issues across projects only
- *  through an owner or admin. */
+/** The most members, people and agents together, whose access a move compares. A workspace bigger than this moves
+ *  issues across projects only through an owner or admin. */
 const VIEWERS_READ = 2000;
 
-/** Everyone who can see issues filed at a place, or null when there are too many members to tell. */
-async function viewers(
-  ctx: QueryCtx,
-  workspaceId: Id<'workspaces'>,
-  projectId: Id<'projects'>,
-  folderId: Id<'folders'> | undefined,
-) {
-  const out = new Set<Id<'members'>>();
-  for (const kind of ['human', 'agent'] as const) {
-    const { rows, truncated } = await takeVisible(
-      currentMembers(ctx, workspaceId, kind),
-      VIEWERS_READ,
-      async (m) => {
-        const theirs = access(ctx, m);
-        return atLeast((await theirs.perms(projectId)).issues, 'view') && (await theirs.open(folderId));
-      },
-      VIEWERS_READ,
-    );
-    if (truncated) return null;
-    for (const m of rows) out.add(m._id);
-  }
-  return out;
+/** Who can see issues filed at a place, for each place one move compares, from one read of the members: by their
+ *  lasting access, with no run counted, since a run narrows an agent only while it lasts and a moved issue stays
+ *  moved. A place resolves to null when there are more members than a move compares, or folders than can be read. */
+function audiences(ctx: QueryCtx, workspaceId: Id<'workspaces'>) {
+  let everyone: Promise<Doc<'members'>[] | null> | undefined;
+  const perms = new Map<string, Promise<Perms>>();
+  const places = new Map<string, Promise<Set<Id<'members'>> | null>>();
+  const members = () =>
+    (everyone ??= (async () => {
+      const out: Doc<'members'>[] = [];
+      for (const kind of ['human', 'agent'] as const)
+        out.push(...(await currentMembers(ctx, workspaceId, kind).take(VIEWERS_READ + 1 - out.length)));
+      return out.length > VIEWERS_READ ? null : out;
+    })());
+  const at = async (projectId: Id<'projects'>, folderId: Id<'folders'> | undefined) => {
+    const all = await members();
+    const folders = await foldersOf(ctx, workspaceId);
+    if (!all || folders.truncated) return null;
+    const out = new Set<Id<'members'>>();
+    for (const m of all) {
+      const key = `${m._id}/${projectId}`;
+      if (!perms.has(key)) perms.set(key, lastingPerms(ctx, m, projectId));
+      if (atLeast((await perms.get(key)!).issues, 'view') && (await lets(ctx, folders, folderId, m))) out.add(m._id);
+    }
+    return out;
+  };
+  return (projectId: Id<'projects'>, folderId: Id<'folders'> | undefined) => {
+    const key = `${projectId}/${folderId ?? ''}`;
+    if (!places.has(key)) places.set(key, at(projectId, folderId));
+    return places.get(key)!;
+  };
 }
 
 const WIDER = 'More people would see it there, which only an owner or admin can allow. Ask an admin.';
 
 /** Moves one issue to `folderId` in `project`, as `me`, whose rights there are checked already. It takes the
- *  project's next number, and its old key keeps finding it (lib/issueKeys.ts). Its activity, description history, files
- *  and GitHub links go with it; an assignee who cannot see it there is taken off. `there` is who can see it there. */
+ *  project's next number, and its old key keeps finding it (lib/issueKeys.ts). Its activity, description history and
+ *  files go with it; its GitHub links stay with the repository connection they came through, which keeps them up to
+ *  date (github.ts). An assignee who cannot see it there is taken off. `audience` says who can see issues at a place. */
 async function moveIssue(
   ctx: MutationCtx,
   me: Doc<'members'>,
   issueId: Id<'issues'>,
   projectId: Id<'projects'>,
   folderId: Id<'folders'> | undefined,
-  there: () => Promise<Set<Id<'members'>> | null>,
+  audience: ReturnType<typeof audiences>,
 ) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
@@ -194,8 +224,8 @@ async function moveIssue(
   )
     fail('bad_request', 'it was pinned on a site, which stays in its project');
   if (!isAdmin(me)) {
-    const here = await viewers(ctx, me.workspaceId, issue.projectId, issue.folderId);
-    const wanted = await there();
+    const here = await audience(issue.projectId, issue.folderId);
+    const wanted = await audience(projectId, folderId);
     // Its own code: the person may edit it, so the reason can be said in full.
     if (!here || !wanted || [...wanted].some((m) => !here.has(m))) fail('wider', WIDER);
   }
@@ -227,8 +257,6 @@ async function moveIssue(
     rank: await nextRank(ctx, project._id, issue.status),
     assigneeId,
   });
-  for await (const link of ctx.db.query('githubLinks').withIndex('by_issueId', (q) => q.eq('issueId', issue._id)))
-    await ctx.db.patch('githubLinks', link._id, { projectId: project._id });
   await addActivity(ctx, issue._id, {
     authorId: me._id,
     kind: 'change',
@@ -256,13 +284,12 @@ export const move = mutation({
       fail('bad_request', `${project.name} is archived. Restore it to move issues into it.`);
     if (folderId) await visibleFolder(access(ctx, me), folderId, project._id);
     await assertCanAt(ctx, me, { projectId, folderId }, 'issues', 'edit');
-    let wanted: Promise<Set<Id<'members'>> | null> | undefined;
-    const there = () => (wanted ??= viewers(ctx, me.workspaceId, projectId, folderId));
+    const audience = audiences(ctx, me.workspaceId);
     const moved: { issueId: Id<'issues'>; key: string }[] = [];
     const skipped: Skip[] = [];
     for (const issueId of idsOf(issueIds)) {
       try {
-        moved.push({ issueId, key: await moveIssue(ctx, me, issueId, projectId, folderId, there) });
+        moved.push({ issueId, key: await moveIssue(ctx, me, issueId, projectId, folderId, audience) });
       } catch (e) {
         skipped.push({ issueId, reason: reason(e) });
       }

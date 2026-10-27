@@ -1074,6 +1074,8 @@ export default defineSchema({
     prompt: v.string(),
     projectId: v.optional(v.id('projects')),
     issueId: v.optional(v.id('issues')),
+    // Every issue a run for several at once names (KOB-52), issueId among them; it is seen only by who can see each.
+    issueIds: v.optional(v.array(v.id('issues'))),
     channelId: v.optional(v.id('channels')),
     cwd: v.optional(v.string()),
     // Hand-offs between agents (runs.ts, chainFor): the run whose agent started this one, how many
@@ -1229,6 +1231,8 @@ export default defineSchema({
     preview: v.optional(v.string()),
     messageId: v.optional(v.id('messages')),
     issueId: v.optional(v.id('issues')),
+    // A notice about several issues at once (KOB-52) names up to ten; the inbox shows it only while all are in sight.
+    issueIds: v.optional(v.array(v.id('issues'))),
     docId: v.optional(v.id('docs')),
     // The block of the page a mention is in (KOB-60): the page opens there.
     blockId: v.optional(v.string()),

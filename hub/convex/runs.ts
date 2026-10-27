@@ -88,6 +88,8 @@ export type SummonArgs = {
   prompt: string;
   projectId?: Id<'projects'>;
   issueId?: Id<'issues'>;
+  /** Every issue the prompt names, when it is about several (lib/agentHooks.ts, onAgentGivenIssues). */
+  issueIds?: Id<'issues'>[];
   channelId?: Id<'channels'>;
   cwd?: string;
   /** The thread a mention came from: its root message. */
@@ -171,6 +173,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     prompt: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key, chain.depth) + prompt,
     projectId,
     issueId: a.issueId,
+    issueIds: a.issueIds,
     channelId,
     cwd: a.cwd?.slice(0, 500),
     afterRunId: a.afterRunId,

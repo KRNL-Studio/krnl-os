@@ -74,6 +74,7 @@ export function AssigneePicker({
   row,
   askBeforeRun = true,
   label,
+  runs,
 }: {
   value: { _id: string; name: string; kind: 'human' | 'agent'; avatarUrl?: string } | undefined;
   /** The issue this picker is on, when it repeats down a list. */
@@ -88,6 +89,8 @@ export function AssigneePicker({
   askBeforeRun?: boolean;
   /** Shown on the trigger instead of the assignee, for many issues at once (KOB-52): nothing is ticked. */
   label?: string;
+  /** How many runs picking an agent starts, for many issues at once: one per folder they are in. */
+  runs?: number;
 }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<{ agent: Candidate; open: boolean; n: number } | null>(null);
@@ -136,6 +139,7 @@ export function AssigneePicker({
           key={asking.n}
           open={asking.open}
           agents={[asking.agent]}
+          runsEach={runs}
           confirmLabel="Assign"
           backLabel="Cancel"
           description={label ? 'Nothing changes until you confirm. Cancel leaves the issues as they are.' : `Nothing changes until you confirm. Cancel leaves the issue ${value ? `with ${value.name}` : 'unassigned'}.`}

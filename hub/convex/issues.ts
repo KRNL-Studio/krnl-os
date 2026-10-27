@@ -330,10 +330,18 @@ function grouped<T, K>(items: T[], key: (t: T) => K) {
   return out;
 }
 
+/** How many issues one item names by key; the rest are counted. */
+const KEYS_NAMED = 10;
+
 /** Keys to quote in one item: the first ten, and how many more. */
 function keysText(keys: string[]) {
-  return keys.length > 10 ? `${keys.slice(0, 10).join(', ')} and ${keys.length - 10} more` : keys.join(', ');
+  return keys.length > KEYS_NAMED
+    ? `${keys.slice(0, KEYS_NAMED).join(', ')} and ${keys.length - KEYS_NAMED} more`
+    : keys.join(', ');
 }
+
+/** The issues an item names by key, so the inbox shows it only to someone who can still see each (access.ts, seesNotice). */
+const named = (items: { issue: Doc<'issues'> }[]) => items.slice(0, KEYS_NAMED).map((t) => t.issue._id);
 
 /** Each person given issues hears once, and an agent given several gets one run for them (onAgentGivenIssues).
  *  Whoever filed issues now done hears once. One issue is told as it is when changed alone. */
@@ -351,6 +359,7 @@ export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told) 
       actorId: me._id,
       title: `${given.length} issues`,
       preview: `${me.name} assigned ${assignee._id === me._id ? 'themselves' : 'you'} ${keysText(given.map((t) => t.key))}`,
+      issueIds: named(given),
     });
     if (assignee.kind === 'agent' && assignee._id !== me._id)
       await onAgentGivenIssues(ctx, { agent: assignee, by: me, issues: given.map((t) => t.issue).filter((i) => !openQueueJob(i)) });
@@ -368,6 +377,7 @@ export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told) 
       title: one ? `${one.key} ${one.issue.title}` : `${finished.length} of your issues are done`,
       preview: one ? `${me.name} marked it done` : `${me.name} marked ${keysText(finished.map((t) => t.key))} done`,
       issueId: one?.issue._id,
+      issueIds: one ? undefined : named(finished),
     });
   }
 }
@@ -550,7 +560,7 @@ export async function updateIssue(
   }
   if (a.labels !== undefined) {
     const next = cleanLabels(a.labels);
-    if (next.join() !== issue.labels.join()) {
+    if (next.length !== issue.labels.length || next.some((l, i) => l !== issue.labels[i])) {
       patch.labels = next;
       changes.push(next.length ? `set labels to ${next.join(', ')}` : 'removed the labels');
     }

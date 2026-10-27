@@ -168,6 +168,10 @@ export const cascade: Record<TableNames, Entry> = {
       under('runs', 'by_runId', 'runId'),
       under('channels', 'by_channelId', 'channelId'),
     ],
+    references: {
+      issueIds:
+        'the issues a grouped notice names (KOB-52); one that is gone hides it from the inbox (access.ts, seesNotice), and it goes with its recipient',
+    },
   },
 
   // Projects, and the folders that group what is in them.
@@ -372,6 +376,10 @@ export const cascade: Record<TableNames, Entry> = {
       under('channels', 'by_channelId', 'channelId'),
       under('messages', 'by_threadId', 'threadId'),
     ],
+    references: {
+      issueIds:
+        'the other issues a run about several names (KOB-52); one that is gone hides the run (access.ts, runVisible), and it goes with its first, issueId',
+    },
   },
 
   // A person's own History: nothing in it belongs to a workspace.

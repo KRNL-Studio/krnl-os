@@ -25,7 +25,7 @@ import { AssigneePicker } from './pickers';
 type Change = Omit<FunctionArgs<typeof api.issueBulk.update>, 'workspaceId' | 'issueIds'>;
 type Undo = FunctionReturnType<typeof api.issueBulk.update>['undo'];
 type Skipped = FunctionReturnType<typeof api.issueBulk.update>['skipped'];
-type Checked = { id: Id<'issues'>; key: string };
+type Checked = { id: Id<'issues'>; key: string; folderId?: Id<'folders'> };
 
 const issues = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'issue' : 'issues'}`;
 
@@ -42,7 +42,8 @@ function skippedText(skipped: Skipped, keys: Map<string, string>) {
 }
 
 /** Acts on the checked issues of a list or board at once (KOB-52): status, priority, assignee, due date, labels, or a
- *  move to another project. Each change says what it did and what it skipped, and can be undone, except a move. */
+ *  move to another project. Each change says what it did and what it skipped, and can be undone, except a move.
+ *  One change is one call, so its notices and agent runs are grouped once; more than BULK_MAX issues are refused. */
 export function IssueBulkBar({
   projectId,
   checked,
@@ -59,77 +60,62 @@ export function IssueBulkBar({
   const update = useMutation(api.issueBulk.update);
   const undo = useMutation(api.issueBulk.undo);
   const move = useMutation(api.issueBulk.move);
-  const [busy, setBusy] = useState(false);
+  const [working, setWorking] = useState(false);
+  const tooMany = checked.length > BULK_MAX;
+  const busy = working || tooMany;
   const keys = new Map<string, string>(checked.map((c) => [c.id, c.key]));
-  const ids = checked.map((c) => c.id);
-  const pieces = <T,>(all: T[]) =>
-    Array.from({ length: Math.ceil(all.length / BULK_MAX) }, (_, i) => all.slice(i * BULK_MAX, (i + 1) * BULK_MAX));
+  const issueIds = checked.map((c) => c.id);
+  // An agent given issues in several folders starts a run in each (lib/agentHooks.ts, onAgentGivenIssues).
+  const folders = new Set(checked.map((c) => c.folderId ?? '')).size;
 
   const putBack = async (items: Undo) => {
-    let kept = 0;
-    let skipped: Skipped = [];
-    for (const part of pieces(items)) {
-      const r = await undo({ workspaceId: w.workspace._id, items: part });
-      kept += r.kept;
-      skipped = [...skipped, ...r.skipped];
-    }
+    const { kept, skipped } = await undo({ workspaceId: w.workspace._id, items });
     const later = kept ? ` ${kept} later ${kept === 1 ? 'change' : 'changes'} kept.` : '';
     toast.success(`Undone.${later}`, skipped.length ? { description: skippedText(skipped, keys) } : undefined);
   };
 
   const run = async (change: Change) => {
-    setBusy(true);
-    let updated = 0;
-    let skipped: Skipped = [];
-    let items: Undo = [];
+    setWorking(true);
     try {
-      for (const part of pieces(ids)) {
-        const r = await update({ workspaceId: w.workspace._id, issueIds: part, ...change });
-        updated += r.updated;
-        skipped = [...skipped, ...r.skipped];
-        items = [...items, ...r.undo];
-      }
+      const { updated, skipped, undo: items } = await update({ workspaceId: w.workspace._id, issueIds, ...change });
+      if (!updated && !skipped.length) return;
+      const title = skipped.length
+        ? `Updated ${issues(updated)}, skipped ${skipped.length}`
+        : `Updated ${issues(updated)}`;
+      toast.success(title, {
+        description: skipped.length ? skippedText(skipped, keys) : undefined,
+        action: items.length
+          ? { label: 'Undo', onClick: () => void putBack(items).catch((e) => toast.error(errorText(e))) }
+          : undefined,
+      });
     } catch (e) {
       toast.error(errorText(e));
     } finally {
-      setBusy(false);
+      setWorking(false);
     }
-    if (!updated && !skipped.length) return;
-    const title = skipped.length
-      ? `Updated ${issues(updated)}, skipped ${skipped.length}`
-      : `Updated ${issues(updated)}`;
-    toast.success(title, {
-      description: skipped.length ? skippedText(skipped, keys) : undefined,
-      action: items.length
-        ? { label: 'Undo', onClick: () => void putBack(items).catch((e) => toast.error(errorText(e))) }
-        : undefined,
-    });
   };
 
   const moveTo = async (target: Id<'projects'>, folderId: Id<'folders'> | undefined) => {
-    setBusy(true);
+    setWorking(true);
     const name = w.projects.find((p) => p.project._id === target)?.project.name ?? 'the project';
-    let moved = 0;
-    let skipped: Skipped = [];
     try {
-      for (const part of pieces(ids)) {
-        const r = await move({ issueIds: part, projectId: target, folderId });
-        moved += r.moved.length;
-        skipped = [...skipped, ...r.skipped];
-      }
+      const { moved, skipped } = await move({ issueIds, projectId: target, folderId });
+      if (moved.length) onClear();
+      if (!moved.length && !skipped.length) return;
+      const title = `Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}`;
+      toast.success(title, skipped.length ? { description: skippedText(skipped, keys) } : undefined);
     } catch (e) {
       toast.error(errorText(e));
     } finally {
-      setBusy(false);
+      setWorking(false);
     }
-    if (moved) onClear();
-    if (!moved && !skipped.length) return;
-    const title = `Moved ${issues(moved)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}`;
-    toast.success(title, skipped.length ? { description: skippedText(skipped, keys) } : undefined);
   };
 
   return (
     <SelectionBar count={checked.length} label="Selected issues" onClear={onClear}>
+      {tooMany && (
+        <span className="text-xs text-muted-foreground">Select at most {BULK_MAX} to change them at once</span>
+      )}
       <DropdownMenu>
         <DropdownMenuTrigger disabled={busy} render={<Button size="sm" variant="ghost" />}>
           Status
@@ -158,6 +144,7 @@ export function IssueBulkBar({
         label="Assignee"
         value={undefined}
         projectId={projectId}
+        runs={folders}
         disabled={busy}
         onChange={(assigneeId) => void run({ assigneeId })}
       />

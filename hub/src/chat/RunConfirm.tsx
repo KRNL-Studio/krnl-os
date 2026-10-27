@@ -18,11 +18,14 @@ export function RunConfirm({
   confirmLabel,
   backLabel = 'Back to message',
   description = 'Nothing is sent until you confirm. Back keeps your message as it is.',
+  runsEach = 1,
   onConfirm,
   onBack,
 }: {
   open: boolean;
   agents: Candidate[];
+  /** Runs each agent starts: one per folder, for issues in several folders given at once (KOB-52). */
+  runsEach?: number;
   /** What confirming does: "Send", "Save", "Assign" or "Create". */
   confirmLabel: string;
   backLabel?: string;
@@ -35,7 +38,7 @@ export function RunConfirm({
   // Where each agent runs: a named agent's device is its host's, which its name does not say.
   const availability = useRunAvailability();
   const confirm = () => onConfirm(agents.filter((a) => quiet.has(a.id)).map((a) => a.id));
-  const many = agents.length > 1;
+  const runs = agents.length * runsEach;
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onBack()}>
@@ -50,7 +53,7 @@ export function RunConfirm({
         }}
       >
         <DialogHeader>
-          <DialogTitle>{many ? `Start ${agents.length} runs?` : 'Start a run?'}</DialogTitle>
+          <DialogTitle>{runs > 1 ? `Start ${runs} runs?` : 'Start a run?'}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <ul className="space-y-3">
@@ -60,13 +63,13 @@ export function RunConfirm({
             return (
               <li key={a.id} className="space-y-1.5">
                 <p>
-                  This starts a run of <b className="font-semibold">{own}</b>
+                  This starts {runsEach > 1 ? `${runsEach} runs` : 'a run'} of <b className="font-semibold">{own}</b>
                   {device && (
                     <>
                       {' '}on <b className="font-semibold">{device}</b>
                     </>
                   )}
-                  .
+                  {runsEach > 1 && ', one for each folder the issues are in'}.
                 </p>
                 <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
                   <Checkbox
@@ -93,7 +96,7 @@ export function RunConfirm({
             {backLabel}
           </Button>
           <Button ref={confirmButton} type="button" onClick={confirm}>
-            {confirmLabel} and start {many ? `${agents.length} runs` : 'run'}
+            {confirmLabel} and start {runs > 1 ? `${runs} runs` : 'run'}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -517,24 +517,33 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
     (l) => byProject.has(l.projectId),
   );
   const ref = `${d.repo.fullName}#${d.number}`;
-  // What the pull request says now decides whether it finishes an issue, for links made earlier too.
-  const finishing = finishedKeys(d.branch, d.title, d.body);
-  const finishes = (place: Connected, number: number) => finishing.has(`${place.project.key.toUpperCase()}-${number}`);
+  // What the pull request says now decides whether it finishes an issue, for links made earlier too. A key names the
+  // issue it was given to, so the old key of an issue that has moved (KOB-52) finishes it where it is now.
+  const finishing = new Set<Id<'issues'>>();
+  for (const k of finishedKeys(d.branch, d.title, d.body)) {
+    const [, key, number] = /^(.+)-(\d+)$/.exec(k) ?? [];
+    for (const place of places) {
+      const issue = place.project.key.toUpperCase() === key ? await issueAt(ctx, place.project._id, Number(number)) : null;
+      if (issue) finishing.add(issue._id);
+    }
+  }
   const linked = new Set<Id<'issues'>>();
   const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean; closes: boolean }[] = [];
   for (const l of had) {
     const issue = await ctx.db.get('issues', l.issueId);
     if (!issue) continue;
-    const place = byProject.get(l.projectId)!;
-    const closes = finishes(place, issue.number);
+    const closes = finishing.has(issue._id);
+    // A link keeps the project whose connection made it, so it keeps up after its issue moves elsewhere. Only the
+    // project the issue is in now moves the issue, by its own rules, and only if it is connected here too.
     await ctx.db.patch('githubLinks', l._id, { ...fields, closes, checks: l.headSha === d.headSha ? l.checks : undefined });
     linked.add(l.issueId);
-    targets.push({ issueId: l.issueId, place, fresh: false, closes });
+    const place = byProject.get(issue.projectId);
+    if (place) targets.push({ issueId: l.issueId, place, fresh: false, closes });
   }
   for (const { issue, place } of await named(ctx, places, [d.branch, d.title, d.body])) {
     if (linked.has(issue._id)) continue;
     linked.add(issue._id);
-    const closes = finishes(place, issue.number);
+    const closes = finishing.has(issue._id);
     await ctx.db.insert('githubLinks', {
       workspaceId: issue.workspaceId,
       projectId: issue.projectId,
