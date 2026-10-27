@@ -231,7 +231,7 @@ Make a saved view of a database, or change one (name or ID in view): what is giv
 | `group_by` | string or null | no |  |
 | `properties` | array or null | no |  |
 | `frozen` | integer or null | no | How many columns stay in place when the table scrolls sideways. |
-| `widths` | object or null | no |  |
+| `widths` | object | no |  |
 | `settings` | object | no |  |
 
 ## db_view_delete

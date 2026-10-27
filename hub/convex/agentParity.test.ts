@@ -5,6 +5,7 @@ import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 import postgres from 'postgres';
 import { recordUpload } from '../server/engine/runtime';
+import { createTools } from '../public/agent/atlas-tools.mjs';
 
 async function workspace(t: ReturnType<typeof setup>, person: string, name: string) {
   const owner = await signIn(t, person);
@@ -1671,4 +1672,61 @@ test('a project named beside an id must be the item’s own', async () => {
   await expect(call('codex@test', 'board_update', { id: board, archived: false, project: 'Nowhere' })).rejects.toThrow(/No project/);
   expect(await t.run(async (ctx: any) => (await ctx.db.get('boards', board)).archived)).toBe(true);
   expect(await call('codex@test', 'board_update', { id: board, archived: false, project: 'Vale' })).toMatchObject({ archived: false, name: 'Map' });
+});
+
+test('a channel it cannot see is missing whatever project is named, and a property is found by its ID first', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  // Another workspace's channel reads as one that does not exist, never as one in a project named.
+  const theirs = await workspace(t, 'Stranger', 'Elsewhere');
+  const secret = await theirs.owner.mutation(api.projects.create, { workspaceId: theirs.workspaceId, name: 'Secret acquisition' });
+  const channel = await theirs.owner.mutation(api.channels.create, { workspaceId: theirs.workspaceId, projectId: secret, name: 'deal' });
+  const refusal = await call('codex@test', 'file', { channel, project: 'Launch', folder: '' }).catch((e: Error) => e.message);
+  expect(refusal).toMatch(/No channel/);
+  expect(refusal).not.toMatch(/Secret/);
+
+  // A name that is another property's ID reaches the property with that ID.
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Deals' });
+  await call('codex@test', 'db_property_add', { database, property: { id: 'alpha', name: 'State', type: 'text' } });
+  await call('codex@test', 'db_property_add', { database, property: { id: 'State', name: 'Confidential', type: 'text' } });
+  await expect(call('codex@test', 'db_query', { database, filters: { property: 'State', propertyId: 'alpha', op: 'empty' } })).rejects.toThrow(
+    /A filter names two properties: State and alpha/,
+  );
+  await call('codex@test', 'db_property_remove', { database, property: 'State' });
+  const left = (await call('codex@test', 'db_schema', { database })).properties.map((p: any) => [p.id, p.name]);
+  expect(left).toContainEqual(['alpha', 'State']);
+  expect(left.map(([id]: string[]) => id)).not.toContain('State');
+  // propertyId is an ID only: State is now a name, and no property has it as its ID.
+  await expect(call('codex@test', 'db_query', { database, filters: { propertyId: 'State', op: 'empty' } })).rejects.toThrow(/No property with the ID State/);
+});
+
+test('a successor by ID may be in another project, null names no project, and widths and a relation take no null', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const [vale, ops] = [await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' }), await owner.mutation(api.projects.create, { workspaceId, name: 'Ops' })];
+  const old = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Old plan' });
+  const next = await owner.mutation(api.docs.create, { workspaceId, projectId: ops, title: 'New plan' });
+  expect(await call('codex@test', 'doc_metadata', { id: old, project: 'Vale', supersededBy: next })).toMatchObject({ ok: true });
+  // Null is refused rather than read as no project, which let an item in any project through.
+  await expect(call('codex@test', 'doc_update', { id: old, project: null, title: 'Renamed' })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'file', { doc: old, project: null, folder: '' })).rejects.toThrow(/project must be text/);
+  const board = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Map' });
+  await expect(call('codex@test', 'board_update', { id: board, project: null, name: 'Renamed' })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'board_read', { id: board, project: null })).rejects.toThrow(/project must be text/);
+  await call('codex@test', 'board_update', { id: board, archived: true });
+  await expect(call('codex@test', 'board_update', { id: board, project: null, archived: false })).rejects.toThrow(/project must be text/);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('boards', board)).archived)).toBe(true);
+
+  // The tool says widths is an object, as db_view_save takes it; null on one width still resets it.
+  const widths = (createTools() as any[]).find((tool) => tool.name === 'db_view_save').inputSchema.properties.widths;
+  expect(widths).toMatchObject({ type: 'object', additionalProperties: { type: ['number', 'null'] } });
+  // A relation left two-way by default reads null as true, so null is refused.
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  await expect(
+    call('codex@test', 'db_property_add', { database, property: { name: 'Blocks', type: 'relation', settings: { relation: { databaseId: database, twoWay: null } } } }),
+  ).rejects.toThrow(/Blocks: relation.twoWay is true or false/);
+  // group_by and totals go with filters, as the rest of a query does.
+  const [row] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One' }] })).ids;
+  await expect(call('codex@test', 'db_rows_update', { database, row_ids: [row], values: { Name: 'Two' }, group_by: 'Nope' })).rejects.toThrow(/group_by goes with filters/);
 });

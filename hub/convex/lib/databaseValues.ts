@@ -57,7 +57,8 @@ function checkSettingTypes(p: Property) {
     if (value != null && typeof value !== 'boolean') fail('bad_request', `${p.name}: ${flag} is true or false`);
   }
   if (s?.prefix != null && typeof s.prefix !== 'string') fail('bad_request', `${p.name}: an ID prefix is text`);
-  if (s?.relation?.twoWay != null && typeof s.relation.twoWay !== 'boolean')
+  // Null too: left out, a relation is two-way, so null would read as true.
+  if (s?.relation?.twoWay !== undefined && typeof s.relation.twoWay !== 'boolean')
     fail('bad_request', `${p.name}: relation.twoWay is true or false`);
   if (s?.relation?.pairedPropertyId != null && typeof s.relation.pairedPropertyId !== 'string')
     fail('bad_request', `${p.name}: relation.pairedPropertyId is a property ID, as text`);

@@ -70,6 +70,9 @@ const str = (a: Args, k: string, max = 20000) => {
   return fits(k, x, max);
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+/** The project a call names beside an item. Null is refused, not read as none: the item would be found anyway, in
+ *  whatever project it is. */
+const projectArg = (a: Args) => (a.project === null ? fail('bad_request', 'project must be text; leave it out to name none') : str(a, 'project'));
 /** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
  *  other types are refused as the app refuses them, and the limit counts what the app keeps: by default what is left
  *  once trimmed, or what `kept` makes of it for a field the app cleans another way. */
@@ -637,7 +640,7 @@ async function inProject(ctx: Ctx, me: Doc<'members'>, projectRef: string | unde
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
   const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
   // Read first, so a project that is not text is refused when the id finds the board too.
-  const projectRef = str(a, 'project');
+  const projectRef = projectArg(a);
   const id = ctx.db.normalizeId('boards', ref);
   const ac = access(ctx, me);
   // One it cannot see is answered exactly as one that does not exist.
@@ -929,7 +932,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (a.sourceUrl !== undefined && a.sourceUrl !== null && (typeof a.sourceUrl !== 'string' || a.sourceUrl.length > 4000)) fail('bad_request', 'Invalid sourceUrl');
     let supersededBy: Id<'docs'> | null | undefined;
     if (a.supersededBy === null) supersededBy = null;
-    else if (a.supersededBy !== undefined) supersededBy = (await docFor(ctx, me, { id: knowledgeText(a, 'supersededBy', 200, true)!, project: a.project }))._id;
+    else if (a.supersededBy !== undefined) {
+      // A successor named by title is looked for in the project given; one given by id may be in any the agent sees.
+      const next = knowledgeText(a, 'supersededBy', 200, true)!;
+      supersededBy = (await docFor(ctx, me, ctx.db.normalizeId('docs', next) ? { id: next } : { id: next, project: a.project }))._id;
+    }
     await updateMetadataFor(ctx, me, { docId: doc._id, docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES),
       expectedRevision: a.expectedRevision,
       status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags,
@@ -1609,7 +1616,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (given.length > 1) fail('bad_request', `File one thing a call; not ${given.join(' and ')}`);
     const kind = given[0] ?? fail('bad_request', 'Give one of issue, doc, board, channel or database');
     const ref = str(a, kind, 200)!;
-    const project = await projectFor(ctx, me, str(a, 'project'));
+    const project = await projectFor(ctx, me, projectArg(a));
     let id: string;
     if (kind === 'issue') id = (await issueFor(ctx, me, ref))._id;
     else if (kind === 'doc') id = (await docFor(ctx, me, { id: ref, project: project?._id }))._id;
@@ -1621,6 +1628,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     else {
       const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)).take(100);
       id = (ctx.db.normalizeId('channels', ref) ?? rows.find((c) => c.name === ref.replace(/^#/, ''))?._id) ?? fail('not_found', `No channel "${ref}"`);
+      // Found by id, it is seen as the other kinds are before anything about it is said: one it cannot see is missing.
+      const channel = await ctx.db.get('channels', id as Id<'channels'>);
+      const ac = access(ctx, me);
+      if (!channel || channel.workspaceId !== me.workspaceId || !(await ac.open(channel.folderId)) || !(await ac.can(channel, 'chat', 'view')))
+        fail('not_found', `No channel "${ref}"`);
     }
     const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels', database: 'databases' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
     const home = item?.projectId ? (await ctx.db.get('projects', item.projectId)) ?? undefined : undefined;
@@ -1990,7 +2002,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async board_update(ctx, me, a) {
     const archived = bool(a, 'archived');
     // Read here too, as boardFor reads it: a restore by id never reaches boardFor.
-    const projectRef = str(a, 'project');
+    const projectRef = projectArg(a);
     // An archived board is found by its id alone, to restore it, and only where this agent could see it.
     const id = ctx.db.normalizeId('boards', need(a, 'id'));
     const shelved = id && archived === false ? await ctx.db.get('boards', id) : null;
@@ -2020,7 +2032,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { creating?: boolean } = {}): Promise<Doc<'docs'>> {
   const ref = need(a, 'id');
   // Read first, so a project that is not text is refused when the id finds the doc too.
-  const projectRef = str(a, 'project');
+  const projectRef = projectArg(a);
   const ac = access(ctx, me);
   const sees = async (x: Doc<'docs'>) => x.workspaceId === me.workspaceId && atLeast((await ac.at(await ac.docPlace(x))).docs, 'view');
   const id = ctx.db.normalizeId('docs', ref);

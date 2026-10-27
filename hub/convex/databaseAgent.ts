@@ -72,19 +72,25 @@ function onlyKnown(value: unknown, what: string, known: readonly string[]) {
   if (odd.length) fail('bad_request', `${what} takes ${known.join(', ')}; not ${odd.join(', ')}`);
   return o;
 }
+/** A property by its ID, or else by its name. The ID comes first, so a name that is another property's ID never
+ *  reaches the wrong one: removing a property by an ID once removed whichever came first with that name. */
 function propertyFor(properties: Property[], ref: unknown) {
   const name = text(ref, 'Property');
   return (
-    properties.find((p) => p.id === name || p.name.toLowerCase() === name.toLowerCase()) ??
+    properties.find((p) => p.id === name) ??
+    properties.find((p) => p.name.toLowerCase() === name.toLowerCase()) ??
     fail('bad_request', `No property ${name}`)
   );
 }
-/** The property a filter or sort names, by `property` or `propertyId`. Both must name the same one: otherwise one is
- *  quietly ignored, and a view shows rows the caller meant to leave out. */
+/** The property a filter or sort names, by `property` (name or ID) or `propertyId` (ID only). Both must name the same
+ *  one: otherwise one is quietly ignored, and a view shows rows the caller meant to leave out. */
 function selectedProperty(properties: Property[], o: Record<string, unknown>, what: string) {
-  const property = propertyFor(properties, o.property ?? o.propertyId);
-  if (o.property != null && o.propertyId != null && propertyFor(properties, o.propertyId).id !== property.id)
-    fail('bad_request', `${what} names two properties: ${text(o.property, 'Property')} and ${text(o.propertyId, 'Property ID')}`);
+  const id = o.propertyId == null ? undefined : text(o.propertyId, 'Property ID');
+  const byId = id === undefined ? undefined : (properties.find((p) => p.id === id) ?? fail('bad_request', `No property with the ID ${id}`));
+  const property = o.property == null ? byId : propertyFor(properties, o.property);
+  if (!property) return fail('bad_request', `${what} needs property or propertyId`);
+  if (byId && byId.id !== property.id)
+    fail('bad_request', `${what} names two properties: ${text(o.property, 'Property')} and ${byId.id}`);
   return property;
 }
 async function context(ctx: Ctx, me: Doc<'members'>, a: Args, edit = false) {
@@ -830,7 +836,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   const ways = (['edits', 'row_ids', 'filters'] as const).filter((k) => a[k] !== undefined);
   if (ways.length > 1) fail('bad_request', `Choose rows with one of edits, row_ids or filters; not ${ways.join(' and ')}`);
   // The rest of a query only narrows or pages a filter's rows. Beside named rows it was ignored, as a filter was.
-  const narrowing = (['search', 'sorts', 'cursor', 'limit'] as const).filter((k) => a[k] !== undefined);
+  const narrowing = (['search', 'sorts', 'cursor', 'limit', 'group_by', 'totals'] as const).filter((k) => a[k] !== undefined);
   if (a.filters === undefined && narrowing.length)
     fail('bad_request', `${narrowing.join(' and ')} ${narrowing.length > 1 ? 'go' : 'goes'} with filters; rows named by edits or row_ids are those rows`);
   if (a.edits !== undefined && a.values !== undefined) fail('bad_request', 'Each edit has its own values; give values only with row_ids or filters');
