@@ -16,6 +16,7 @@ import {
 import type { Feature, Place } from './lib/access';
 import { census, purge } from './lib/purge';
 import { linksOf } from './whatChanged';
+import { sending } from './lib/releaseFeeds';
 import { stalled } from './lib/moves';
 
 /*
@@ -309,6 +310,10 @@ export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: 
     // A project can take more than one call to go. Until it has, it is closed to everyone (lib/access.ts) and nothing
     // restores it or moves into it. Asked again after a batch failed, it carries on from its log.
     const project = item.row as Doc<'projects'>;
+    // Unlinking a product does not stop a change GitHub sent it a moment before, and it must not reach what changed?
+    // once the project is going. Its links are gone by now, so nothing new starts.
+    if (!project.deletingAt && (await sending(ctx, project._id)))
+      fail('bad_request', 'A change from GitHub may still be on its way to what changed?. Try again in a minute.');
     const log = project.deletionId && (await ctx.db.get('deletions', project.deletionId));
     const progress = await purge(ctx, t, { by: me._id, deletionId: log && !log.finishedAt ? log._id : undefined });
     if (!progress.done)

@@ -5,6 +5,7 @@ import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { linksOf } from './whatChanged';
 import { seal } from './lib/whatChanged';
+import { dropRepo, sending } from './lib/releaseFeeds';
 
 // What the KRNL OS GitHub App hands on to a linked what changed? product (KOB-44).
 
@@ -436,40 +437,75 @@ const waiting = (w: Awaited<ReturnType<typeof world>>) =>
     });
   });
 
-test('an unlink waits for a change already on its way, so nothing arrives after a project goes (KOB-35)', async () => {
+/** Its try, begun as the forward job begins it. */
+const begun = async (w: Awaited<ReturnType<typeof world>>, queueId: Id<'releaseFeedQueue'>) =>
+  ((await w.t.mutation(internal.releaseFeeds.begin, { queueId })) as { sendId: Id<'releaseSends'> }).sendId;
+const answer = (
+  w: Awaited<ReturnType<typeof world>>,
+  queueId: Id<'releaseFeedQueue'>,
+  sendId: Id<'releaseSends'>,
+  said: { ok: boolean; again: boolean },
+) => w.t.mutation(internal.releaseFeeds.answered, { queueId, sendId, at: Date.now(), message: 'Said.', ...said });
+const going = (w: Awaited<ReturnType<typeof world>>) => w.t.run((ctx) => sending(ctx, w.projectId));
+
+test('a project is not deleted while a change may still be on its way to what changed? (KOB-35)', async () => {
   const w = await world();
   await w.choose('pulls');
-  const unlink = () => w.owner.action(api.whatChanged.unlink, { projectId: w.projectId, productId: 'tool-product' });
-  const linked = async () => linksOf((await w.t.run((ctx) => ctx.db.get('projects', w.projectId)))!).length;
+  const remove = () =>
+    w.owner.mutation(api.deleteForever.remove, { target: { kind: 'project', id: w.projectId }, confirm: 'Tool' });
 
-  // Its try has begun: revoking the token would not stop it.
+  // Its try has begun. Unlinking does not stop it, and its queue row goes with the feed.
   const queueId = await waiting(w);
-  expect(await w.t.mutation(internal.releaseFeeds.begin, { queueId })).toMatchObject({ capture: { event: 'pull' } });
-  await expect(unlink()).rejects.toThrow(/on its way to what changed\? now/);
-  expect(await linked()).toBe(1);
+  const sendId = await begun(w, queueId);
+  await w.owner.action(api.whatChanged.unlink, { projectId: w.projectId, productId: 'tool-product' });
+  expect(await w.queue()).toEqual([]);
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { status: 'archived' }));
+  await expect(remove()).rejects.toThrow(/may still be on its way to what changed\?/);
 
-  // Once it has arrived, or could no longer, the unlink goes ahead.
-  await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { sentAt: Date.now() - 61_000 }));
-  await unlink();
-  expect(await linked()).toBe(0);
+  // A try that timed out may still be going there, so it holds until it could no longer arrive.
+  await answer(w, queueId, sendId, { ok: false, again: true });
+  await expect(remove()).rejects.toThrow(/may still be on its way/);
+  await w.t.run((ctx) => ctx.db.patch('releaseSends', sendId, { until: Date.now() - 1 }));
+  expect(await going(w)).toBe(false);
+  await w.t.mutation(internal.releaseFeeds.sweep, {});
+  expect(await w.t.run((ctx) => ctx.db.query('releaseSends').take(5))).toEqual([]);
+  await remove();
+  expect(await w.t.run((ctx) => ctx.db.get('projects', w.projectId))).toBeNull();
 });
 
-test("nothing starts on its way to what changed? while the project's products are being changed (KOB-35)", async () => {
+test('each try of a change holds until what changed? answers that one, whatever removes its feed (KOB-35)', async () => {
+  for (const removal of ['off', 'repository', 'webhook'] as const) {
+    const w = await world();
+    await w.choose('pulls');
+    const queueId = await waiting(w);
+    // The first job, late, and the sweep's try in its place are both on their way.
+    const first = await begun(w, queueId);
+    const second = await begun(w, queueId);
+    if (removal === 'off') await w.choose('off');
+    if (removal === 'repository') await w.t.run((ctx) => dropRepo(ctx, w.repoId));
+    if (removal === 'webhook')
+      await w.send('installation_repositories', {
+        action: 'removed',
+        repositories_removed: [{ id: REPO.id, full_name: REPO.full_name }],
+      });
+    expect(await w.t.run((ctx) => ctx.db.query('releaseFeeds').take(5))).toEqual([]);
+    expect(await going(w)).toBe(true);
+    await answer(w, queueId, first, { ok: true, again: false });
+    expect(await going(w)).toBe(true);
+    await answer(w, queueId, second, { ok: false, again: false });
+    expect(await going(w)).toBe(false);
+  }
+});
+
+test("a change to the project's products holds nothing up on its way to what changed? (KOB-35)", async () => {
   const w = await world();
   await w.choose('pulls');
-  const until = Date.now() + 60_000;
-  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'unlinking', until } }));
-  const queueId = await waiting(w);
-  await w.tryAgain(queueId);
-  expect(w.sent).toHaveLength(0);
-  // It waits for the change to be done, then the sweep sends it.
-  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({
-    state: 'waiting',
-    due: until,
-  });
-  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: undefined }));
-  await w.tryAgain(queueId);
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'linking', until: Date.now() + 60_000 } }),
+  );
+  await w.send('pull_request', merged());
   expect(w.sent).toHaveLength(1);
+  expect(await going(w)).toBe(false);
 });
 
 test('a link saved after its lease ran out, or into a project being deleted, is refused (KOB-35)', async () => {
@@ -512,6 +548,22 @@ test('a push with no default branch reads the one this installation saved for a 
   const { default_branch: _, ...unnamed } = REPO;
   await w.send('push', { ...push('refs/heads/main', 1), repository: unnamed });
   expect(w.sent).toHaveLength(1);
+});
+
+test('a rename reaches the repository row of a project still here, past fifty being deleted (KOB-35)', async () => {
+  const w = await world();
+  const old = await w.owner.mutation(api.projects.create, { workspaceId: w.workspaceId, name: 'Old' });
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('githubRepos', w.repoId, { projectId: old });
+    await ctx.db.patch('projects', old, { status: 'archived', deletingAt: Date.now() });
+  });
+  for (let i = 0; i < 49; i++) await repoRow(w, old);
+  await w.choose('pushes', await repoRow(w));
+  const trunk = { ...REPO, default_branch: 'trunk' };
+  await w.send('push', { ...push('refs/heads/trunk', 1), repository: trunk });
+  const { default_branch: _, ...unnamed } = trunk;
+  await w.send('push', { ...push('refs/heads/trunk', 2), repository: unnamed });
+  expect(w.sent).toHaveLength(2);
 });
 
 test('an edited or deleted release leaves a project being deleted alone (KOB-35)', async () => {

@@ -726,11 +726,20 @@ export default defineSchema({
     // When a waiting change is next due to be sent: its try, or its retry, plus time for that try to finish. A try that
     // was lost (its job failed with the server) is sent again by the sweep once this has passed.
     due: v.number(),
-    // When its current try began. While it may still arrive, unlinking the product waits (KOB-35).
-    sentAt: v.optional(v.number()),
   })
     .index('by_feedId_and_state', ['feedId', 'state'])
     .index('by_state_and_due', ['state', 'due']),
+
+  // A try on its way to what changed? (KOB-35), until what changed? answers it or `until` passes. Unlinking a product
+  // does not stop one, so a project is not deleted while it has one. Kept apart from the queue, whose rows go with
+  // their feed whatever is still on its way.
+  releaseSends: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    until: v.number(),
+  })
+    .index('by_projectId_and_until', ['projectId', 'until'])
+    .index('by_until', ['until']),
 
   // A pull request, commit or imported GitHub issue linked to an Atlas issue.
   githubLinks: defineTable({

@@ -4,8 +4,6 @@ import type { Doc, Id } from '../_generated/dataModel';
 /** The most products one repository sends to in a workspace (KOB-44). Every change it sends is queued for all of
  *  them in one go. A repository and its link to a project can each go; what it sent to releases goes with them. */
 export const FEEDS_PER_REPO = 50;
-/** The most feeds a project has: one for each of its 20 repositories and its 20 products. */
-const FEEDS_PER_PROJECT = 400;
 /** The most changes one feed keeps on their way to what changed?, waiting and stopped together. */
 export const QUEUE_MAX = 100;
 
@@ -16,20 +14,17 @@ export const queued = (ctx: QueryCtx, feedId: Id<'releaseFeeds'>, state: 'waitin
     .withIndex('by_feedId_and_state', (q) => q.eq('feedId', feedId).eq('state', state))
     .take(QUEUE_MAX);
 
-/** How long after a try began it may still reach what changed?: its call gives up after 25 seconds. */
-export const SENDING_MS = 60_000;
+/** How long after a try began it may still reach what changed? when nothing answered it. Our call gives up after 25
+ *  seconds, but what changed?'s server may go on with it after that, for up to its own limit of 60. */
+export const SENDING_MS = 90_000;
 
-/** Whether a change is on its way to one of the project's products now. Unlinking would not stop it, and a project
- *  deleted after it was unlinked would still be sent it (KOB-35), so an unlink waits for it. */
+/** Whether a change may still be on its way to one of the project's products (KOB-35). */
 export async function sending(ctx: QueryCtx, projectId: Id<'projects'>) {
-  const since = Date.now() - SENDING_MS;
-  for (const feed of await ctx.db
-    .query('releaseFeeds')
-    .withIndex('by_projectId_and_productId', (q) => q.eq('projectId', projectId))
-    .take(FEEDS_PER_PROJECT))
-    if ((await queued(ctx, feed._id, 'waiting')).some((row) => row.sentAt !== undefined && row.sentAt > since))
-      return true;
-  return false;
+  const now = Date.now();
+  return !!(await ctx.db
+    .query('releaseSends')
+    .withIndex('by_projectId_and_until', (q) => q.eq('projectId', projectId).gt('until', now))
+    .first());
 }
 
 /** Stops one feed, with the changes it had on their way. */

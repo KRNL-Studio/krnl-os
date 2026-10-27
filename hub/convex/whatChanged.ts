@@ -32,7 +32,7 @@ import {
   serviceOrigin,
   unseal,
 } from './lib/whatChanged';
-import { dropProductFeeds, sending } from './lib/releaseFeeds';
+import { dropProductFeeds } from './lib/releaseFeeds';
 
 export async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
   const project = await liveProject(ctx, projectId);
@@ -107,7 +107,6 @@ const LEASE_MS = 3 * MINUTE;
 /** What a change must have left of its lease to ask what changed? to change something: two calls and the save. */
 const CALLS_MS = MINUTE;
 const BUSY = 'Another change to this project’s products is still going. Try again in a minute.';
-const SENDING = 'A change from GitHub is on its way to what changed? now. Try again in a minute.';
 
 /** Starts a change to the project's links: enabling, linking or unlinking a product. One goes at a time per project,
  *  so two never ask what changed? about the same product at once, a slower one never saves over a newer one, and a
@@ -121,8 +120,6 @@ export const claim = internalMutation({
     if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
     const now = Date.now();
     if (r.project.whatChangedLease && r.project.whatChangedLease.until > now) fail('conflict', BUSY);
-    // Revoking a token does not stop a change already on its way with it. While the lease is held, nothing new starts.
-    if (!adds && (await sending(ctx, projectId))) fail('conflict', SENDING);
     const links = linksOf(r.project);
     if (adds && links.length >= MAX_PRODUCTS && !links.some((l) => l.productId === productId)) fail('bad_request', TOO_MANY);
     await ctx.db.patch('projects', projectId, { whatChangedLease: { id: lease, until: now + LEASE_MS } });
