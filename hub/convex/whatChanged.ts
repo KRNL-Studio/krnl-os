@@ -122,7 +122,7 @@ export const claim = internalMutation({
     if (r.project.whatChangedLease && r.project.whatChangedLease.until > now) fail('conflict', BUSY);
     const links = linksOf(r.project);
     if (adds && links.length >= MAX_PRODUCTS && !links.some((l) => l.productId === productId)) fail('bad_request', TOO_MANY);
-    await ctx.db.patch('projects', projectId, { whatChangedLease: { id: lease, until: now + LEASE_MS } });
+    await ctx.db.patch('projects', projectId, { whatChangedLease: { id: lease, until: now + LEASE_MS, productId } });
     return links;
   },
 });
