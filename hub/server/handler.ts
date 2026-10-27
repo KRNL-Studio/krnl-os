@@ -378,6 +378,10 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       const ran = await runDueJobs();
+      // Changes on their way to what changed? whose try was lost with the server that ran it (convex/releaseFeeds.ts).
+      await runMutation(newRoot(null), { component: '', udfPath: 'releaseFeeds:sweep' }, {}).catch((error) =>
+        console.error('release feed sweep failed', error),
+      );
       // Once a day, owners hear about the errors the app hit (convex/clientErrors.ts); most runs read one row. After
       // the scheduled functions, so a long digest never holds them back.
       await runMutation(newRoot(null), { component: '', udfPath: 'clientErrors:digest' }, {}).catch((error) =>

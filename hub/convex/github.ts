@@ -7,6 +7,8 @@ import { internal } from './_generated/api';
 import { issueStatus } from './schema';
 import { access, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
+import { dropRepo } from './lib/releaseFeeds';
+import { forwardToReleases } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
 import { finishedKeys, githubConfig, gh, hasDoneWhen, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
@@ -289,7 +291,7 @@ export const unlinkRepo = mutation({
   returns: v.null(),
   handler: async (ctx, { id }) => {
     await managedRepo(ctx, id);
-    await ctx.db.delete('githubRepos', id);
+    await dropRepo(ctx, id);
     return null;
   },
 });
@@ -722,7 +724,7 @@ async function onInstallation(ctx: MutationCtx, d: Extract<Digest, { kind: 'inst
     .query('githubRepos')
     .withIndex('by_installationId', (q) => q.eq('installationId', d.installationId))
     .take(500);
-  for (const r of repos) await ctx.db.delete('githubRepos', r._id);
+  for (const r of repos) await dropRepo(ctx, r._id);
   await ctx.db.delete('githubInstallations', inst._id);
 }
 
@@ -733,7 +735,7 @@ async function onReposRemoved(ctx: MutationCtx, d: Extract<Digest, { kind: 'repo
       100,
       (r) => r.installationId === d.installationId,
     );
-    for (const r of rows) await ctx.db.delete('githubRepos', r._id);
+    for (const r of rows) await dropRepo(ctx, r._id);
   }
 }
 
@@ -760,6 +762,7 @@ export const ingest = internalMutation({
       .take(20);
     for (const o of old) await ctx.db.delete('githubDeliveries', o._id);
 
+    if (d.kind === 'pull' || d.kind === 'push') await forwardToReleases(ctx, d);
     if (d.kind === 'pull') await onPull(ctx, d);
     else if (d.kind === 'push') await onPush(ctx, d);
     else if (d.kind === 'release') await onRelease(ctx, d);
