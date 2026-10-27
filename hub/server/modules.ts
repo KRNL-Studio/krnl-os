@@ -39,6 +39,7 @@ export const appModules: Record<string, Loader> = {
   http: () => import('../convex/http'),
   importer: () => import('../convex/importer'),
   inbox: () => import('../convex/inbox'),
+  issueBulk: () => import('../convex/issueBulk'),
   issueViews: () => import('../convex/issueViews'),
   issues: () => import('../convex/issues'),
   keys: () => import('../convex/keys'),

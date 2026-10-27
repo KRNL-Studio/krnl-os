@@ -100,6 +100,8 @@ async function describe(look: ReturnType<typeof lookups>, n: Doc<'notifications'
   if (issue) projectId = issue.projectId;
   else if (channel) projectId = channel.projectId;
   else if (doc) projectId = doc.projectId;
+  // A notice for several issues (KOB-52) opens where the first is; its reader can see each (seesNotice).
+  else if (n.issueIds?.length) projectId = (await look.issue(n.issueIds[0]))?.projectId;
   return {
     n,
     actor: actor ? { name: actor.name, kind: actor.kind } : undefined,

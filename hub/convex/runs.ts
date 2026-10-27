@@ -160,6 +160,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const where = root ? await ctx.db.get('channels', root.channelId) : asked;
   const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), placeFolderId: where?.folderId, issueFolderId: issue?.folderId });
   const resume = session && !a.fresh ? await sessionToResume(ctx, agent._id, device, session) : undefined;
+  const after = a.afterRunId ? await ctx.db.get('runs', a.afterRunId) : null;
   const runId = await ctx.db.insert('runs', {
     workspaceId: by.workspaceId,
     agentId: agent._id,
@@ -174,6 +175,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     channelId,
     cwd: a.cwd?.slice(0, 500),
     afterRunId: a.afterRunId,
+    order: Math.max(Date.now(), after ? orderOf(after) + 0.001 : 0),
     parentRunId: chain.parentRunId,
     depth: chain.depth || undefined,
     threadId: chain.threadId,
@@ -190,6 +192,12 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   await ctx.scheduler.runAfter(QUEUE_CHECK_MS, internal.runs.checkQueued, { runId });
   return runId;
 }
+
+/** A run's place among its agent's runs (KOB-52). Runs from before it was kept go by when they were made. */
+export const orderOf = (r: Doc<'runs'>) => r.order ?? r._creationTime;
+/** Whether run `x` comes before run `y`: by order, and two of one order by ID, so every check agrees. */
+export const comesBefore = (x: Doc<'runs'>, y: Doc<'runs'>) =>
+  orderOf(x) < orderOf(y) || (orderOf(x) === orderOf(y) && x._id < y._id);
 
 /** How often a queued run checks that its device is still there, and how long a device may be silent. */
 export const QUEUE_CHECK_MS = 30 * 60_000;
@@ -211,6 +219,8 @@ export async function failQueued(ctx: MutationCtx, run: Doc<'runs'>, why: string
     issueId: run.issueId,
     channelId: run.channelId,
   });
+  const { tellLeft } = await import('./lib/agentHooks');
+  await tellLeft(ctx, run);
 }
 
 /** Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone quiet. */

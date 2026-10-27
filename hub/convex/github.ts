@@ -10,8 +10,10 @@ import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
+import { issueAt } from './lib/issueKeys';
+import { workspaceProjects } from './lib/projectKeys';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
-import { finishedKeys, githubConfig, gh, hasDoneWhen, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
+import { githubConfig, gh, hasDoneWhen, installationToken, issueKeys, pullKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
 /* GitHub in Atlas (docs/github.md): connecting repositories to projects, linking pull requests
    and commits to issues, moving issues along, and the changelog. KRNL OS only reads GitHub. */
@@ -461,17 +463,16 @@ async function connected(
   return out;
 }
 
-/** The issues named by keys, in the projects connected to the repository. A key elsewhere links nothing. */
+/** The issues named by keys, in the projects connected to the repository. A key elsewhere links nothing. An old key
+ *  of an issue that moved to another project links it only if that project is connected too. */
 async function named(ctx: MutationCtx, places: Connected[], texts: (string | undefined)[]) {
   const out: { issue: Doc<'issues'>; place: Connected }[] = [];
   for (const { key, number } of issueKeys(...texts)) {
     for (const place of places) {
       if (place.project.key !== key) continue;
-      const issue = await ctx.db
-        .query('issues')
-        .withIndex('by_projectId_and_number', (q) => q.eq('projectId', place.project._id).eq('number', number))
-        .first();
-      if (issue) out.push({ issue, place });
+      const issue = await issueAt(ctx, place.project._id, number);
+      const now = issue && places.find((p) => p.project._id === issue.projectId);
+      if (issue && now && !out.some((o) => o.issue._id === issue._id)) out.push({ issue, place: now });
     }
   }
   return out;
@@ -517,24 +518,62 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
     (l) => byProject.has(l.projectId),
   );
   const ref = `${d.repo.fullName}#${d.number}`;
-  // What the pull request says now decides whether it finishes an issue, for links made earlier too.
-  const finishing = finishedKeys(d.branch, d.title, d.body);
-  const finishes = (place: Connected, number: number) => finishing.has(`${place.project.key.toUpperCase()}-${number}`);
+  // What the pull request says now decides whether it finishes an issue, for links made earlier too. A key names the
+  // issue it was given to, so an issue that has moved (KOB-52) is found by its old key and its new one alike, and
+  // "Refs" by either rules out "Fixes" by the other.
+  const issuesOf = async (keys: Set<string>, projects: Doc<'projects'>[]) => {
+    const out = new Set<Id<'issues'>>();
+    for (const k of keys) {
+      const [, key, number] = /^(.+)-(\d+)$/.exec(k) ?? [];
+      for (const project of projects) {
+        const issue = project.key.toUpperCase() === key ? await issueAt(ctx, project._id, Number(number)) : null;
+        if (issue) out.add(issue._id);
+      }
+    }
+    return out;
+  };
+  const { finishes, partOf } = pullKeys(d.branch, d.title, d.body);
+  // "Refs" by any key an issue has had holds it back, even one from a project no longer connected here: it can only
+  // ever stop an issue finishing. Finishing needs a connected project. A key an issue had before it moved is found as
+  // it was then, whatever its old project is called now.
+  const workspaces = [...new Set(places.map((p) => p.project.workspaceId))];
+  const everywhere = await Promise.all(workspaces.map((w) => workspaceProjects(ctx, w)));
+  // The connected projects too: a workspace's list stops at 500 projects.
+  const known = [...new Map([...everywhere.flat(), ...places.map((p) => p.project)].map((p) => [p._id, p])).values()];
+  const only = await issuesOf(partOf, known);
+  // A key a project in the issue's workspace has now names its issue there, as it does everywhere else. Only one no
+  // project there has now is read as an old key, and only of an issue that had it. Past the 500-project list, an old
+  // key may hold back an issue too, which can only keep it open.
+  const current = new Map(
+    workspaces.map((w) => [w, new Set(known.filter((p) => p.workspaceId === w).map((p) => p.key.toUpperCase()))]),
+  );
+  const heldByOldKey = async (issueId: Id<'issues'>) => {
+    for await (const moved of ctx.db.query('issueMoves').withIndex('by_issueId', (q) => q.eq('issueId', issueId))) {
+      const key = moved.key?.toUpperCase();
+      if (key && partOf.has(key) && !current.get(moved.workspaceId)?.has(key.replace(/-\d+$/, ''))) return true;
+    }
+    return false;
+  };
+  const finishing = new Set<Id<'issues'>>();
+  for (const id of await issuesOf(finishes, places.map((p) => p.project)))
+    if (!only.has(id) && !(await heldByOldKey(id))) finishing.add(id);
   const linked = new Set<Id<'issues'>>();
   const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean; closes: boolean }[] = [];
   for (const l of had) {
     const issue = await ctx.db.get('issues', l.issueId);
     if (!issue) continue;
-    const place = byProject.get(l.projectId)!;
-    const closes = finishes(place, issue.number);
+    const closes = finishing.has(issue._id);
+    // A link keeps the project whose connection made it, so it keeps up after its issue moves elsewhere. Only the
+    // project the issue is in now moves the issue, by its own rules, and only if it is connected here too.
     await ctx.db.patch('githubLinks', l._id, { ...fields, closes, checks: l.headSha === d.headSha ? l.checks : undefined });
     linked.add(l.issueId);
-    targets.push({ issueId: l.issueId, place, fresh: false, closes });
+    const place = byProject.get(issue.projectId);
+    if (place) targets.push({ issueId: l.issueId, place, fresh: false, closes });
   }
   for (const { issue, place } of await named(ctx, places, [d.branch, d.title, d.body])) {
     if (linked.has(issue._id)) continue;
     linked.add(issue._id);
-    const closes = finishes(place, issue.number);
+    const closes = finishing.has(issue._id);
     await ctx.db.insert('githubLinks', {
       workspaceId: issue.workspaceId,
       projectId: issue.projectId,

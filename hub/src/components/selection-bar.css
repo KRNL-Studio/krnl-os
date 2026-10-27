@@ -1,0 +1,73 @@
+/* Floats over the bottom of its list while rows are checked, so the rows never move (KOB-52). */
+.selection-bar {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  min-height: 40px;
+  padding: 3px 4px 3px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: var(--shadow-raised);
+  font-size: 13px;
+}
+/* Narrower than its controls (a phone), it scrolls within itself, and Clear stays at its right end. */
+.selection-bar {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.selection-bar > .ml-auto {
+  position: sticky;
+  /* Over the bar's own right padding too, so nothing scrolled past shows beside it. */
+  right: -4px;
+  flex-shrink: 0;
+  margin-left: 8px;
+  background: var(--popover);
+}
+.selection-bar > * {
+  flex-shrink: 0;
+}
+.selection-count {
+  margin-right: 8px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+/* A row's tick box shows when the row is hovered, when it has focus or is ticked, and on every row once any is
+   ticked, so a list at rest stays quiet (KOB-52). It is always there for the keyboard and screen readers. */
+.select-check {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--primary);
+  cursor: pointer;
+  opacity: 0;
+}
+[data-select-row]:hover .select-check,
+.select-check:focus-visible,
+.select-check:checked,
+[data-selecting] .select-check {
+  opacity: 1;
+}
+@media (hover: none) {
+  .select-check {
+    opacity: 1;
+  }
+}
+/* Toasts sit above the bar while it shows, so its buttons stay in reach under an Undo toast. */
+body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
+  bottom: calc(var(--offset-bottom) + 52px);
+}
+@media (max-width: 600px) {
+  body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
+    bottom: calc(var(--mobile-offset-bottom) + 52px);
+  }
+}

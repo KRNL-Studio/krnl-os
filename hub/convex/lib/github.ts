@@ -97,16 +97,23 @@ const normal = (key: string) => {
  * says it does not, even with the key in the branch. Any other mention only links the issue.
  */
 export function finishedKeys(branch: string | undefined, title: string | undefined, body: string | undefined) {
-  const out = new Set(issueKeys(branch).map((k) => `${k.key}-${k.number}`));
+  const { finishes, partOf } = pullKeys(branch, title, body);
+  return new Set([...finishes].filter((k) => !partOf.has(k)));
+}
+
+/** The keys a pull request says it finishes, and those it says it is only part of, before one rules out the other.
+ *  Two keys can name one issue once it has moved (KOB-52), so github.ts compares the issues they find. */
+export function pullKeys(branch: string | undefined, title: string | undefined, body: string | undefined) {
+  const finishes = new Set(issueKeys(branch).map((k) => `${k.key}-${k.number}`));
   let rest = title ?? '';
   for (let m = LEADING.exec(rest); m; m = LEADING.exec(rest)) {
-    out.add(normal(m[1]));
+    finishes.add(normal(m[1]));
     rest = rest.slice(m[0].length);
   }
   const said = [title, body].map((text) => (text ?? '').slice(0, 20_000)).join('\n');
-  for (const m of said.matchAll(CLOSING)) out.add(normal(m[1]));
-  for (const m of said.matchAll(PARTIAL)) out.delete(normal(m[1]));
-  return out;
+  for (const m of said.matchAll(CLOSING)) finishes.add(normal(m[1]));
+  const partOf = new Set([...said.matchAll(PARTIAL)].map((m) => normal(m[1])));
+  return { finishes, partOf };
 }
 
 /**

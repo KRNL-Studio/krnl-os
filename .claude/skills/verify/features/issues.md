@@ -11,6 +11,8 @@ assignee) in place, and open it to read or comment.
   views (the address holds the view; saved views are private to each person).
 - `issue-views` switches between List and Board.
 - `issue-open` opens the detail page at `/w/<ws>/p/<project>/issues/<id>`.
+- `issue-bulk` ticks several issues on the list or board and changes them at once, or moves them to
+  another project.
 
 ## How to get to it (user POV)
 
@@ -65,6 +67,18 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
   checks each result against the address and `issues:list` / `issueViews:list`.
 - **Views.** Group `View` holds pressed-state buttons `List` and `Board`.
 - **Proof.** `shot('issues-after')` and the `issues:list` read-back.
+- **Change many at once.** On desktop each list row and board card has a checkbox
+  `Select <KEY>`, shown on hover, on focus and once anything is ticked. Shift-click ticks a range; `X`
+  ticks the row under the cursor and Escape clears them. On a phone, `Select` (then `Done`) turns the
+  rows into checkboxes. The toolbar `Selected issues` says `3 selected` and holds `Status`,
+  `Priority`, `Assignee`, `Due date`, `Labels` and `Move` (exact names: `Move them` is in its
+  popover). A change toasts `Updated 3 issues` (`, skipped 1` with the keys and reasons) with an
+  `Undo` that toasts `Undone.` and keeps anything changed since. `Labels` has the textbox `Label`
+  (match with `getByLabel`, since its suggestions make it a combobox), `Add label` and
+  `Take it off`. `Move` has the select `Project to move them to`, `Folder` when that project has
+  folders, and `Move them`, which toasts `Moved 1 issue to Ops`; the issue gets a key there and its
+  old key still finds it. Read back with `issues:get`. `features/issues/bulk.mjs` (with and without
+  `--phone`) drives it.
 - **Copy branch name.** On an issue's page, the header button `Copy branch name` (icon only, same
   name, on a phone) puts `<key>-<few words of the title>` on the clipboard, for example
   `lau-1-write-launch-checklist`, and toasts "Branch name copied". Grant the page
