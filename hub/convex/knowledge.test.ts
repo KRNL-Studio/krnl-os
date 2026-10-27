@@ -6,6 +6,8 @@ import { ALL_EDIT } from './lib/access';
 import { searchFor, updateMetadataFor, type SearchHit } from './knowledge';
 import { richText } from './lib/knowledge';
 import { sha256 } from './keys';
+import postgres from 'postgres';
+import { recordUpload } from '../server/engine/runtime';
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -293,6 +295,55 @@ test('rich import/export uses live PM, records atomic revisions, and never sched
     paginationOpts: { numItems: 1, cursor: null },
   });
   expect(exact.page[0].blocks).toEqual(exported.blocks);
+});
+
+test('an agent reads a file attached to a doc it can see, and not one it cannot', async () => {
+  const { t, owner, ws, folder, member, importDoc } = await world();
+  const open = await importDoc('file-open', { title: 'Brief' });
+  const hidden = await importDoc('file-hidden', { title: 'Private brief', folderId: folder });
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL!, { onnotice: () => {} });
+  try {
+    const attach = async (name: string, docId: Id<'docs'>) => {
+      await sql`insert into ${sql(t.schema)}.files(id, content, content_type, size) values (${name}, ${Buffer.from('pdf')}, 'application/pdf', 3)`;
+      return t.run(async (ctx) => {
+        const storageId = (await recordUpload({
+          path: name,
+          store: 'postgres',
+          key: name,
+          workspaceId: ws,
+          owner: 'unused-owner',
+          size: 3,
+          sha256: 'test',
+          contentType: 'application/pdf',
+        })) as Id<'_storage'>;
+        await ctx.db.insert('docMedia', {
+          workspaceId: ws,
+          docId,
+          storageId,
+          name,
+          size: 3,
+          contentType: 'application/pdf',
+          createdBy: member('Rohit')._id,
+        });
+        return storageId;
+      });
+    };
+    const shown = await attach('file-read-a', open.docId);
+    const kept = await attach('file-read-b', hidden.docId);
+    const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'Files' });
+    const tokenHash = await sha256(key);
+    await t.mutation(internal.agentApi.call, { tokenHash, agent: 'reader', action: 'checkin', args: {} });
+    const read = (storageId: string) =>
+      t.query(internal.agentApi.read, { tokenHash, agent: 'reader', action: 'file_read', args: { storageId } }) as Promise<{
+        result: any;
+      }>;
+    // It used to throw on every call: a storage id was normalised as an app table's.
+    expect((await read(shown)).result).toMatchObject({ url: expect.any(String) });
+    await expect(read(kept)).rejects.toThrow("No access to that file");
+    await expect(read('not-a-file')).rejects.toThrow('No such file');
+  } finally {
+    await sql.end();
+  }
 });
 
 test('local agent knowledge wrappers return complete cursor aliases and validate untyped tool input', async () => {
