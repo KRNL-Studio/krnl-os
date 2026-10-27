@@ -30,6 +30,7 @@ export const update = mutation({
     const project = await ctx.db.get('projects', projectId);
     if (!project) fail('not_found', 'No such project');
     const me = await requireMember(ctx, project.workspaceId);
+    if (project.deletingAt) fail('bad_request', 'This project is being deleted for good');
     const p = await permsFor(ctx, me, projectId);
     if (!isAdmin(me) && p.issues !== 'edit') fail('forbidden', 'You cannot change this project');
     const out: typeof patch = {};

@@ -98,7 +98,8 @@ export const all = query({
       10,
       async (m) => {
         const channel = await ctx.db.get('channels', m.channelId);
-        if (!channel || !atLeast((await perms(channel)).chat, 'view')) return false;
+        // An archived channel is out of every list, search included.
+        if (!channel || channel.archivedAt || !atLeast((await perms(channel)).chat, 'view')) return false;
         channels.set(m._id, channel);
         return true;
       },

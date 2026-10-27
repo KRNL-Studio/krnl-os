@@ -4,7 +4,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, currentMembers, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, memberOf, requireMember } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
@@ -796,35 +796,6 @@ export const comment = mutation({
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
     await commentOn(ctx, me, issueId, body);
-    return null;
-  },
-});
-
-export const remove = mutation({
-  args: { issueId: v.id('issues') },
-  returns: v.null(),
-  handler: async (ctx, { issueId }) => {
-    const issue = await ctx.db.get('issues', issueId);
-    if (!issue) fail('not_found', 'No such issue');
-    const me = await requireMember(ctx, issue.workspaceId);
-    // Deleting is editing: the issue's current project access and folder decide it, before the creator/admin rule.
-    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-    if (issue.creatorId !== me._id && !isAdmin(me)) fail('forbidden', 'Only whoever filed it, or an admin, can delete an issue');
-    // All of it goes, in batches, so no comment or change is left pointing at a deleted issue.
-    for (;;) {
-      const batch = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
-      if (!batch.length) break;
-      for (const a of batch) await ctx.db.delete('issueActivity', a._id);
-    }
-    for (;;) {
-      const batch = await ctx.db
-        .query('issueDescriptions')
-        .withIndex('by_issueId_and_revision', (q) => q.eq('issueId', issueId))
-        .take(500);
-      if (!batch.length) break;
-      for (const d of batch) await ctx.db.delete('issueDescriptions', d._id);
-    }
-    await ctx.db.delete('issues', issueId);
     return null;
   },
 });

@@ -1,0 +1,185 @@
+import { useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { Link, useParams } from 'react-router';
+import { formatDistanceToNowStrict } from 'date-fns';
+import { FileText, Hash, LayoutDashboard, RotateCcw, Trash2, type LucideIcon } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { DeleteForeverDialog, type DeleteTarget } from '@/components/DeleteForeverDialog';
+import { mayDeleteForever } from '@/lib/deleteForever';
+import { PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
+import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+
+type Item = {
+  target: DeleteTarget;
+  name: string;
+  /** When it was archived, or last changed before that. */
+  when: number;
+  /** Where to read it, for an archived page. */
+  to?: string;
+  restore?: () => Promise<unknown>;
+  mayDelete: boolean;
+};
+
+/** What is archived in a project (KOB-35): pages, boards and, for owners and admins, channels. Each can be restored, or deleted for good. */
+export function ProjectArchive() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const entry = useProject(projectId)!;
+  const pid = projectId as Id<'projects'>;
+  const ws = w.workspace._id;
+  const base = `/w/${ws}/p/${pid}`;
+  const docs = useQuery(
+    api.docs.list,
+    entry.perms.docs !== 'none' ? { workspaceId: ws, projectId: pid, archived: true } : 'skip',
+  );
+  const boards = useQuery(
+    api.boards.archived,
+    entry.perms.boards !== 'none' ? { workspaceId: ws, projectId: pid } : 'skip',
+  );
+  const channels = useQuery(api.channels.archived, isAdmin(w) ? { workspaceId: ws } : 'skip');
+  const updateDoc = useMutation(api.docs.update);
+  const updateBoard = useMutation(api.boards.update);
+  const setChannelArchived = useMutation(api.channels.setArchived);
+  const [deleting, setDeleting] = useState<Item | null>(null);
+
+  // A page archived with its parent comes back with it, so only the top one is listed.
+  const archivedIds = new Set(docs?.docs.map((d) => d._id));
+  const pages: Item[] = (docs?.docs ?? [])
+    .filter((d) => !d.parentId || !archivedIds.has(d.parentId))
+    .map((d) => ({
+      target: { kind: 'doc', id: d._id },
+      name: d.title || 'Untitled',
+      when: d.updatedAt,
+      to: `${base}/docs/${d._id}`,
+      restore: docs?.canEdit ? () => updateDoc({ docId: d._id, archived: false }) : undefined,
+      mayDelete: !!docs?.canEdit && mayDeleteForever(w, d.createdBy),
+    }));
+  const boardItems: Item[] = (boards ?? []).map((b) => ({
+    target: { kind: 'board', id: b._id },
+    name: b.name,
+    when: b.updatedAt,
+    restore: b.canEdit ? () => updateBoard({ boardId: b._id, archived: false }) : undefined,
+    mayDelete: b.canEdit && mayDeleteForever(w, b.createdBy),
+  }));
+  const channelItems: Item[] = (channels ?? [])
+    .filter((c) => c.projectId === pid)
+    .map((c) => ({
+      target: { kind: 'channel', id: c._id },
+      name: `#${c.name}`,
+      when: c.archivedAt,
+      restore: () => setChannelArchived({ channelId: c._id, archived: false }),
+      mayDelete: true,
+    }));
+  const loading =
+    (entry.perms.docs !== 'none' && docs === undefined) || (entry.perms.boards !== 'none' && boards === undefined);
+  const nothing = !loading && !pages.length && !boardItems.length && !channelItems.length;
+
+  return (
+    <>
+      <PageHeader trail={[homeCrumb(w, pid), { label: 'Archive' }]} />
+      <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
+        <p className="text-base text-muted-foreground">
+          What is archived in {entry.project.name}. Restore anything to put it back where it was. Deleting it forever
+          cannot be undone.
+        </p>
+        {loading && <p className="mt-8 text-base text-muted-foreground">Loading…</p>}
+        {nothing && (
+          <p className="mt-8 text-base text-muted-foreground">Nothing in {entry.project.name} is archived.</p>
+        )}
+        <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} />
+        <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} />
+        <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} />
+      </div>
+      {deleting && (
+        <DeleteForeverDialog
+          target={deleting.target}
+          open
+          onOpenChange={(open) => {
+            if (!open) setDeleting(null);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function Section({
+  title,
+  icon: Icon,
+  items,
+  onDelete,
+}: {
+  title: string;
+  icon: LucideIcon;
+  items: Item[];
+  onDelete: (item: Item) => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  if (!items.length) return null;
+  const restore = async (item: Item) => {
+    setBusy(item.target.id);
+    try {
+      await item.restore!();
+      toast.success(`${item.name} is restored`);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <section aria-label={title} className="mt-8">
+      <h2 className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
+        <Icon className="size-4" aria-hidden /> {title}
+      </h2>
+      <ul className="mt-2 divide-y rounded-xl border">
+        {items.map((item) => (
+          <li key={item.target.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+            <div className="min-w-0 flex-1">
+              {item.to ? (
+                <Link to={item.to} className="block truncate font-medium hover:underline">
+                  {item.name}
+                </Link>
+              ) : (
+                <p className="truncate font-medium">{item.name}</p>
+              )}
+              <p className="text-xs text-muted-foreground">
+                {formatDistanceToNowStrict(item.when, { addSuffix: true })}
+              </p>
+            </div>
+            <div className="flex shrink-0 gap-2">
+              {item.restore && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy === item.target.id}
+                  onClick={() => void restore(item)}
+                  aria-label={`Restore ${item.name}`}
+                >
+                  <RotateCcw /> Restore
+                </Button>
+              )}
+              {item.mayDelete && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-destructive"
+                  aria-haspopup="dialog"
+                  aria-label={`Delete ${item.name} forever`}
+                  onClick={() => onDelete(item)}
+                >
+                  <Trash2 /> Delete forever
+                </Button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}

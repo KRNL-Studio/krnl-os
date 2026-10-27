@@ -14,7 +14,8 @@ test('a channel with more than 500 messages is deleted in batches, and the first
     }
   });
 
-  await expect(owner.mutation(api.channels.remove, { channelId })).resolves.toBeNull();
+  const { name } = (await t.run((ctx) => ctx.db.get('channels', channelId)))!;
+  await expect(owner.mutation(api.channels.remove, { channelId, confirm: `#${name}` })).resolves.toBeNull();
 
   // The rest is scheduled after each batch; the channel goes once it is empty.
   await expect

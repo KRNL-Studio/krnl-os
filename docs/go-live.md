@@ -71,6 +71,11 @@ and devices update themselves only to a signed kit. `npm run db:migrate` is idem
 Always deploy through `npm run deploy`: a bare `npx vercel deploy --prod` would ship the kit
 without a fresh signature, and devices would refuse it until the next signed deploy.
 
+After deploying, the script checks the kit as devices do. Just after promotion the edge can serve
+the old `kit.json` beside the new `kit.sig` for a few seconds, so it tries again for about 90
+seconds before it calls the kit wrong (KOB-121). It then asks the running site how it is
+configured, whatever the kit check said, and fails if either is wrong.
+
 ## Vercel environment
 
 Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`,

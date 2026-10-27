@@ -19,8 +19,12 @@ beforeAll(() => {
   mkdirSync(bin);
   mkdirSync(join(dir, 'work/.vercel'), { recursive: true });
   writeFileSync(join(dir, 'work/.vercel/project.json'), '{}');
-  // Notes the call, then fails if the call contains $STUB_FAIL.
-  const stand = '#!/bin/sh\necho "${0##*/} $*" >> "$STUB_LOG"\ncase "$*" in *"$STUB_FAIL"*) exit 1;; esac\nexit 0\n';
+  // Notes the call, then fails if the call contains $STUB_FAIL, or contains $STUB_FLAKY and is one of its first
+  // $STUB_FLAKY_TIMES.
+  const stand =
+    '#!/bin/sh\necho "${0##*/} $*" >> "$STUB_LOG"\ncase "$*" in *"$STUB_FAIL"*) exit 1;; esac\n' +
+    'case "$*" in *"$STUB_FLAKY"*) n=0; [ -f "$STUB_LOG.n" ] && read n < "$STUB_LOG.n"; n=$((n + 1)); echo $n > "$STUB_LOG.n"; ' +
+    '[ "$n" -le "$STUB_FLAKY_TIMES" ] && exit 1;; esac\nexit 0\n';
   for (const name of ['npx', 'node']) {
     writeFileSync(join(bin, name), stand);
     chmodSync(join(bin, name), 0o755);
@@ -36,8 +40,9 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-function deploy(fail = '-no-such-call-', dirty = '') {
+function deploy(fail = '-no-such-call-', dirty = '', flaky = { call: '-no-such-call-', times: 0 }) {
   writeFileSync(log, '');
+  rmSync(`${log}.n`, { force: true });
   rmSync(join(dir, 'work/.build-commit'), { force: true });
   const run = spawnSync(process.execPath, [join(hub, 'scripts/deploy.mjs')], {
     cwd: join(dir, 'work'),
@@ -48,11 +53,15 @@ function deploy(fail = '-no-such-call-', dirty = '') {
       STUB_LOG: log,
       STUB_FAIL: fail,
       STUB_DIRTY: dirty,
+      STUB_FLAKY: flaky.call,
+      STUB_FLAKY_TIMES: String(flaky.times),
+      ATLAS_DEPLOY_KIT_GAP_MS: '0',
     },
     encoding: 'utf8',
   });
   return {
     status: run.status,
+    stdout: run.stdout,
     stderr: run.stderr,
     calls: readFileSync(log, 'utf8').trim().split('\n').filter(Boolean),
   };
@@ -93,6 +102,23 @@ test('a site that deploys with a configuration problem fails the deploy, and say
   expect(status).toBe(1);
   expect(calls.at(-1)).toBe('npx tsx scripts/check-config.ts --live https://os.example.com');
   expect(stderr).toContain('The site is deployed, but its own configuration has the problem above');
+});
+
+test('a kit the edge has not caught up with yet is checked again, and the deploy goes on once it passes', () => {
+  const { status, stdout, calls } = deploy(undefined, undefined, { call: '--kit', times: 2 });
+  expect(status).toBe(0);
+  const kit = 'node scripts/smoke.mjs https://os.example.com --kit';
+  expect(calls.slice(-4)).toEqual([kit, kit, kit, 'npx tsx scripts/check-config.ts --live https://os.example.com']);
+  expect(stdout).toContain('The kit checked out on try 3.');
+});
+
+test('a kit that stays wrong fails the deploy after ten tries, and the running site is still checked', () => {
+  const { status, stderr, calls } = deploy('--kit');
+  expect(status).toBe(1);
+  expect(calls.filter((c) => c.endsWith('--kit'))).toHaveLength(10);
+  expect(calls.at(-1)).toBe('npx tsx scripts/check-config.ts --live https://os.example.com');
+  expect(stderr).toContain('devices will refuse its agent kit (above), after 10 tries');
+  expect(stderr).not.toContain('its own configuration has the problem above');
 });
 
 test('the check run before a deploy names each missing variable and exits 1', () => {

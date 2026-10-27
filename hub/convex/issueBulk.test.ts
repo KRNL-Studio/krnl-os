@@ -203,6 +203,17 @@ test('issues move to another project with a new key, and the old key still finds
   expect((await w.issue(one.id)).key).toBe('VAL-3');
   expect(await w.agent('lead@mac', 'issue', { id: 'OPS-1' })).toMatchObject({ key: 'VAL-3' });
   expect(await w.agent('lead@mac', 'issue', { id: 'VAL-1' })).toMatchObject({ key: 'VAL-3' });
+
+  // Nothing moves into a project being deleted for good, nor out of one (KOB-35), even for its owner.
+  await w.t.run((ctx) => ctx.db.patch('projects', w.ops, { deletingAt: Date.now() }));
+  await expect(w.owner.mutation(api.issueBulk.move, { issueIds: [one.id], projectId: w.ops })).rejects.toThrow();
+  const stuck = await w.t.run((ctx) => ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', w.vale).eq('number', 3)).unique());
+  await w.t.run((ctx) => ctx.db.patch('projects', w.ops, { deletingAt: undefined }));
+  await w.t.run((ctx) => ctx.db.patch('projects', w.vale, { deletingAt: Date.now() }));
+  expect(await w.owner.mutation(api.issueBulk.move, { issueIds: [stuck!._id], projectId: w.ops })).toEqual({
+    moved: [],
+    skipped: [{ issueId: stuck!._id, reason: 'you can’t edit it' }],
+  });
 });
 
 test('anyone but an admin moves issues only where nobody new would see them', async () => {

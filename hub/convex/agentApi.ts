@@ -16,7 +16,9 @@ import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { assertCanWrite, postMessage, removeMessage } from './messages';
+import { archivedText, assertCanWrite, postMessage, removeMessage } from './messages';
+import { deciderFor, deleteForeverFor } from './deleteForever';
+import type { Target } from './deleteForever';
 import { commentOn, createIssue, shown, updateIssue, validPriority } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc } from './docs';
@@ -1071,7 +1073,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const out: Doc<'messages'>[] = [];
     const ac = access(ctx, me);
     for (const c of channels) {
-      if (!(await ac.can(c, 'chat', 'view'))) continue;
+      if (c.archivedAt || !(await ac.can(c, 'chat', 'view'))) continue;
       // With `since`, read only what is newer (an idle poll reads nothing); without, the latest few.
       const rows = since
         ? await ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', c._id).gt('_creationTime', since)).take(limit)
@@ -1099,15 +1101,26 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return Promise.all([top, ...replies].map((m) => messageOut(ctx, m, look)));
   },
 
-  /** Delete one of this agent's own messages (never anyone else's), as the app does. */
+  /** Delete one of this agent's own messages (never anyone else's), as the app does. It goes for good, so never
+   *  from a run (KOB-35). */
   async delete_message(ctx, me, a) {
+    await deciderFor(ctx, me);
     const id = ctx.db.normalizeId('messages', need(a, 'id'));
     const m = id ? await ctx.db.get('messages', id) : null;
     if (!m || m.workspaceId !== me.workspaceId) fail('not_found', 'No such message');
     if (m.authorId !== me._id) fail('forbidden', 'An agent can only delete its own messages');
-    await assertCanWrite(ctx, me, m);
-    await removeMessage(ctx, m);
+    await assertCanWrite(ctx, me, m, 'delete');
+    await removeMessage(ctx, m, me);
     return { ok: true };
+  },
+
+  /** Delete a doc, database or board for good, as Delete forever does in the app (KOB-35). Never from a run. */
+  async delete_forever(ctx, me, a) {
+    const kind = need(a, 'kind');
+    if (kind !== 'doc' && kind !== 'database' && kind !== 'board') fail('bad_request', 'kind is doc, database or board');
+    const id = ctx.db.normalizeId(({ doc: 'docs', database: 'databases', board: 'boards' } as const)[kind], need(a, 'id'));
+    if (!id) fail('not_found', `No such ${kind}`);
+    return { ok: true, ...(await deleteForeverFor(ctx, me, { kind, id } as Target, need(a, 'confirm'))) };
   },
 
   async resolve(ctx, me, a) {
@@ -1117,6 +1130,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const channel = await ctx.db.get('channels', m.channelId);
     if (!channel) fail('not_found', 'No such message');
     await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
+    if (channel.archivedAt) fail('bad_request', archivedText(channel));
     await ctx.db.patch('messages', m._id, { resolved: true });
     return { ok: true };
   },

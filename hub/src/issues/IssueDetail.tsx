@@ -12,11 +12,13 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sh
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { TitleField } from '@/components/TitleField';
+import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
+import { mayDeleteForever } from '@/lib/deleteForever';
 import { Badge } from '@/components/ui/badge';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
-import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
+import { useProject, useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
@@ -50,7 +52,6 @@ function IssueDetailView() {
   const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
-  const remove = useMutation(api.issues.remove);
   const navigate = useNavigate();
   const [title, setTitle] = useState('');
   const [editingDesc, setEditingDesc] = useState(false);
@@ -61,6 +62,7 @@ function IssueDetailView() {
   const [label, setLabel] = useState('');
   const [running, setRunning] = useState(false);
   const [propertiesOpen, setPropertiesOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const folders = useFolders(projectId);
   const fileItem = useFileItem();
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
@@ -89,7 +91,7 @@ function IssueDetailView() {
 
   const { issue, canEdit, canComment } = data;
   const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) => update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
-  const canDelete = issue.creatorId === w.me._id || isAdmin(w);
+  const canDelete = mayDeleteForever(w, issue.creatorId);
   // The key at the front of the branch is what lets GitHub link the pull request to this issue.
   const branch = branchName(data.key, issue.title);
   const copyBranch = async () => {
@@ -193,19 +195,18 @@ function IssueDetailView() {
             size="icon-sm"
             aria-label="Delete issue"
             title="Delete issue"
-            onClick={async () => {
-              if (!confirm(`Delete ${data.key}? This cannot be undone.`)) return;
-              try {
-                await remove({ issueId: issue._id });
-                navigate(back);
-              } catch (e) {
-                toast.error(errorText(e));
-              }
-            }}
+            aria-haspopup="dialog"
+            onClick={() => setDeleting(true)}
           >
             <Trash2 />
           </Button>
         )}
+        <DeleteForeverDialog
+          target={{ kind: 'issue', id: issue._id }}
+          open={deleting}
+          onOpenChange={setDeleting}
+          onDeleted={() => navigate(back)}
+        />
         <Button data-mobile-hide variant="ghost" size="icon-sm" aria-label="Close" title="Close (Esc)" render={<Link to={back} />}>
           <X />
         </Button>

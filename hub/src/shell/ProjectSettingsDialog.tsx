@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useMutation } from 'convex/react';
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
+import { toast } from 'sonner';
 import { Check } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
@@ -41,6 +42,7 @@ export function ProjectSettingsDialog({
 function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: () => void }) {
   const w = useWorkspace();
   const update = useMutation(api.projects.update);
+  const navigate = useNavigate();
   const [name, setName] = useState(project.name);
   const [key, setKey] = useState(project.key);
   const [description, setDescription] = useState(project.description ?? '');
@@ -67,6 +69,22 @@ function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: (
         ...(color !== project.color ? { color } : {}),
       });
       onDone();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Archiving can be undone, from Settings, Archive; deleting for good starts there too (KOB-35).
+  const archive = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await update({ projectId: project._id, status: 'archived' });
+      toast.success(`${project.name} is archived. Restore it, or delete it for good, in Settings.`);
+      onDone();
+      navigate(`/w/${w.workspace._id}/settings/archive`);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -160,6 +178,27 @@ function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: (
                 Set up dev mode
               </Link>
             </p>
+          </div>
+        )}
+        <div className="space-y-1">
+          <p className="text-sm font-medium">Archive</p>
+          <p className="text-xs text-muted-foreground">
+            Archived pages, boards and channels, to restore or delete for good.{' '}
+            <Link to={`/w/${w.workspace._id}/p/${project._id}/archive`} onClick={onDone} className="font-medium text-primary hover:underline">
+              Open the archive
+            </Link>
+          </p>
+        </div>
+        {isAdmin(w) && (
+          <div className="space-y-2 border-t pt-4">
+            <p className="text-sm font-medium">Archive this project</p>
+            <p className="text-xs text-muted-foreground">
+              It leaves the sidebar with everything in it, and can be restored from Settings. Only an archived project can
+              be deleted for good.
+            </p>
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void archive()}>
+              Archive {project.name}
+            </Button>
           </div>
         )}
         {error && (

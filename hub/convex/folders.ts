@@ -35,6 +35,7 @@ import {
   type Feature,
   type Perms,
 } from './lib/access';
+import { assertFoldersSettled } from './lib/moves';
 import { shownStatus } from '../shared/knowledgeStatus';
 import { deviceFor } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
@@ -47,7 +48,7 @@ export const FEATURE_OF: Record<ItemKind, Feature> = { channel: 'chat', issue: '
 /** Most things filed in one folder that a single folder read or delete will handle. */
 const FOLDER_CONTENTS = 500;
 
-const MAX_DEPTH = 20;
+export const MAX_DEPTH = 20;
 const ASK_AN_ADMIN = 'That would change who can see it, which only an owner or admin can do. Ask an admin.';
 
 /** Anyone who can edit something in a project can organise its folders. */
@@ -84,6 +85,7 @@ export async function createFolder(ctx: MutationCtx, me: Doc<'members'>, a: { pr
   if (!project || project.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
   const ac = access(ctx, me);
   if (!canOrganise(await ac.perms(project._id))) fail('forbidden', 'You need edit access in this project to add folders');
+  await assertFoldersSettled(ctx, project._id);
   if (a.parentId) await visibleFolder(ac, a.parentId, project._id);
   const all = await ac.folders();
   // Every folder in the workspace is read for access checks, so a new one past the read cap would be invisible.
@@ -117,6 +119,7 @@ async function organisable(ctx: MutationCtx, folderId: Id<'folders'>) {
   const ac = access(ctx, me);
   const f = await visibleFolder(ac, folderId);
   if (!canOrganise(await ac.perms(f.projectId))) fail('forbidden', 'You need edit access in this project to change folders');
+  await assertFoldersSettled(ctx, f.projectId);
   return { f, me, ac, all: await ac.folders() };
 }
 
@@ -248,7 +251,7 @@ export async function channelWithin(
     .query('channels')
     .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
     .take(200);
-  const fits = (c: Doc<'channels'> | undefined) => !!c && folderIds.every((f) => !widens(all, f, c.folderId));
+  const fits = (c: Doc<'channels'> | undefined) => !!c && !c.archivedAt && folderIds.every((f) => !widens(all, f, c.folderId));
   const candidates = [
     rows.find((c) => c._id === preferred),
     // eslint-disable-next-line atlas/filter-after-limit -- every channel of one project is read: 200 only caps a small set, and nothing is listed (until 2027-04-30, needs Rohit's approval)
@@ -348,7 +351,7 @@ export const contents = query({
     for (const folderId of open) {
       if (p.chat !== 'none') {
         const rows = await ctx.db.query('channels').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
-        for (const c of rows) out.push({ kind: 'channel', id: c._id, folderId, title: c.name });
+        for (const c of rows) if (!c.archivedAt) out.push({ kind: 'channel', id: c._id, folderId, title: c.name });
       }
       if (p.issues !== 'none') {
         const rows = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);

@@ -1,10 +1,11 @@
 import { ConvexError } from 'convex/values';
 import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
-import type { MutationCtx } from '../_generated/server';
+import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { storedFilesIn } from '../../server/engine/runtime';
 import { claimsOf } from './media';
 import { takeVisible } from './scan';
+import { isDeleted } from './threads';
 
 /*
  * Deleting for good. Nothing here is reachable from a client: `purge` runs inside the internal
@@ -174,6 +175,10 @@ export const cascade: Record<TableNames, Entry> = {
     export: workspaceRows('whatChanged', 'whatChangedLease'),
     root: 'project',
     parents: [inWorkspace('by_workspaceId_and_order')],
+    references: {
+      moving: 'where its docs, databases and boards are moving (moveKnowledge.ts); neither project can be deleted until they are there',
+      movingIn: 'the project moving its docs, databases and boards into this one; neither can be deleted until they are here',
+    },
   },
   folders: {
     export: workspaceRows(),
@@ -247,6 +252,10 @@ export const cascade: Record<TableNames, Entry> = {
   releaseFeedQueue: {
     export: leftOut('changes on their way to what changed?, which GitHub and what changed? both keep'),
     parents: [under('releaseFeeds', 'by_feedId_and_state', 'feedId')],
+  },
+  releaseSends: {
+    export: leftOut('tries on their way to what changed?, each gone within two minutes'),
+    parents: [under('projects', 'by_projectId_and_until', 'projectId')],
   },
   githubLinks: {
     export: workspaceRows(),
@@ -605,6 +614,61 @@ async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts): Promise<
   return true;
 }
 
+/* ------------------------------------------------------------------ what a purge would take */
+
+/** The most rows a census reads before it answers "at least". */
+export const CENSUS_ROWS = 2000;
+/** The page titles a census keeps, for the confirm dialog to name. */
+const CENSUS_PAGES = 10;
+
+export type Census = {
+  /** Rows beneath the root, the root itself left out, by table. */
+  rows: Partial<Record<TableNames, number>>;
+  /** Stored files those rows hold. One another row still claims stays, so this is the most that goes. */
+  files: number;
+  /** The census stopped at CENSUS_ROWS, so there is at least this much. */
+  more: boolean;
+  /** The titles of the first pages beneath the root. */
+  pages: string[];
+};
+
+/**
+ * What a purge from `root` would remove, found through the links the walk takes, with nothing
+ * removed. The confirm dialog reads it, so it stops after CENSUS_ROWS rows and says so.
+ */
+export async function census(ctx: QueryCtx, root: PurgeRoot): Promise<Census> {
+  const db = ctx.db as unknown as Loose;
+  const out: Census = { rows: {}, files: 0, more: false, pages: [] };
+  const rootTable = ROOTS[root.kind];
+  const top = await db.get(rootTable, root.id);
+  if (!top) return out;
+  const seen = new Set([keyOf(rootTable, root.id)]);
+  const files = new Set<string>();
+  const stack: Frame[] = [{ table: rootTable, id: root.id, row: top, edge: 0 }];
+  let read = 0;
+  while (stack.length) {
+    const frame = stack.pop()!;
+    for (const { child, link } of edgesOf(frame.table)) {
+      let found: Row[];
+      if ('held' in link) {
+        const id = frame.row?.[link.held];
+        const held = typeof id === 'string' ? await db.get(child, id) : null;
+        found = held ? [held] : [];
+      } else found = await children(db, child, link, frame, CENSUS_ROWS - read + 1);
+      for (const row of found) {
+        if (seen.has(keyOf(child, row._id))) continue;
+        if (read++ >= CENSUS_ROWS) return { ...out, more: true, files: files.size };
+        seen.add(keyOf(child, row._id));
+        out.rows[child] = (out.rows[child] ?? 0) + 1;
+        for (const field of cascade[child].files ?? []) if (row[field]) files.add(row[field] as string);
+        if (child === 'docs' && out.pages.length < CENSUS_PAGES) out.pages.push(String(row.title ?? ''));
+        if (!isLeaf(child)) stack.push({ table: child, id: row._id, row, edge: 0 });
+      }
+    }
+  }
+  return { ...out, files: files.size };
+}
+
 /* ------------------------------------------------------------------ what a purge refuses */
 
 /** A run in either of these states is still wanted by a device's runner. */
@@ -730,16 +794,35 @@ export async function purge(
     });
     log = (await ctx.db.get('deletions', id))!;
   }
+  // A reply's row goes last, in whichever call finishes it; its thread is seen to then (replyGone).
+  const parentId = root.kind === 'message' ? (await ctx.db.get('messages', root.id))?.parentId : undefined;
   const removed: Counts = { rows: 0, files: 0, bytes: 0 };
   const done = await pass(ctx, root, removed);
+  // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
+  const next = done ? undefined : await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
   await ctx.db.patch('deletions', log._id, {
     rows: log.rows + removed.rows,
     files: log.files + removed.files,
     bytes: log.bytes + removed.bytes,
+    next,
     ...(done ? { finishedAt: Date.now() } : {}),
   });
-  if (!done) await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
+  if (done && parentId) await replyGone(ctx, parentId, options.by ?? log.by);
   return { deletionId: log._id, done, removed };
+}
+
+/** A reply has gone for good: its thread counts one fewer, and a deleted root left with no replies goes too (KOB-35). */
+async function replyGone(ctx: MutationCtx, rootId: Id<'messages'>, by: Id<'members'> | Id<'users'> | undefined) {
+  const root = await ctx.db.get('messages', rootId);
+  if (!root) return;
+  const left = await ctx.db
+    .query('messages')
+    .withIndex('by_parentId', (q) => q.eq('parentId', rootId))
+    .take(1);
+  const empty = isDeleted(root) && !left.length;
+  if (empty && !(await refusalFor(ctx, { kind: 'message', id: rootId })))
+    await purge(ctx, { kind: 'message', id: rootId }, { by });
+  else await ctx.db.patch('messages', rootId, { replyCount: Math.max(0, (root.replyCount ?? 1) - 1) });
 }
 
 /** The root a log row started from. */

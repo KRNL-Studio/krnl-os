@@ -4,6 +4,9 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { linksOf } from './whatChanged';
+import { seal, unseal } from './lib/whatChanged';
+import { dropRepo, sending } from './lib/releaseFeeds';
+import { sha256 } from './keys';
 
 // What the KRNL OS GitHub App hands on to a linked what changed? product (KOB-44).
 
@@ -61,16 +64,21 @@ async function world() {
   // what changed?: github.capture answers with `reply`, and a link with the product. `commands` is every command sent.
   const sent: Sent[] = [];
   const commands: string[] = [];
+  const origins: string[] = [];
   const state = { reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown };
   vi.stubGlobal('fetch', async (url: unknown, init: RequestInit) => {
-    if (!String(url).startsWith('https://changes.example.com/')) throw new Error(`unexpected fetch ${String(url)}`);
+    const origin = new URL(String(url)).origin;
+    if (!['https://changes.example.com', 'https://other.example.com'].includes(origin))
+      throw new Error(`unexpected fetch ${String(url)}`);
     if (typeof init.body !== 'string') throw new Error('Expected JSON request body');
     const body = JSON.parse(init.body);
     commands.push(body.command);
     if (body.command !== 'github.capture')
       return Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } });
-    expect(new Headers(init.headers).get('authorization')).toBe('Bearer scoped-secret');
+    // The product's token, or the one that replaces it when the product is enabled again.
+    expect(['Bearer scoped-secret', 'Bearer rotated-secret']).toContain(new Headers(init.headers).get('authorization'));
     sent.push(body);
+    origins.push(origin);
     return Response.json(state.reply);
   });
   await owner.action(api.whatChanged.link, {
@@ -134,6 +142,7 @@ async function world() {
     repoId,
     sent,
     commands,
+    origins,
     state,
     send,
     choose,
@@ -395,6 +404,600 @@ test('a change what changed? cannot take yet waits, is tried five more times, th
   expect(w.sent[8].args.capture).toMatchObject({ event: 'pull', pull: { number: 10 } });
   expect(await w.queue()).toEqual([]);
   expect((await w.feeds())!.repos[0]).toMatchObject({ waiting: 0, stopped: 0 });
+});
+
+test('a project being deleted for good queues and sends nothing more (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  // A change queued before the deletion began, still waiting for its try.
+  const queueId = await w.t.run(async (ctx) => {
+    const feed = (await ctx.db.query('releaseFeeds').take(1))[0];
+    return await ctx.db.insert('releaseFeedQueue', {
+      workspaceId: w.workspaceId,
+      projectId: w.projectId,
+      feedId: feed._id,
+      capture: {},
+      state: 'waiting',
+      tries: 0,
+      due: Date.now(),
+    });
+  });
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { status: 'archived', deletingAt: Date.now() }));
+  await w.send('pull_request', merged());
+  await w.tryAgain(queueId);
+  expect(w.sent).toHaveLength(0);
+  expect(await w.queue()).toEqual([]);
+});
+
+/** A change waiting for its try, as queueFeeds leaves it. */
+const waiting = (w: Awaited<ReturnType<typeof world>>) =>
+  w.t.run(async (ctx) => {
+    const feed = (await ctx.db.query('releaseFeeds').take(1))[0];
+    return await ctx.db.insert('releaseFeedQueue', {
+      workspaceId: w.workspaceId,
+      projectId: w.projectId,
+      feedId: feed._id,
+      capture: { event: 'pull' },
+      state: 'waiting',
+      tries: 0,
+      due: Date.now(),
+    });
+  });
+
+/** Its try, begun as the forward job begins it. */
+const begun = async (w: Awaited<ReturnType<typeof world>>, queueId: Id<'releaseFeedQueue'>) =>
+  ((await w.t.mutation(internal.releaseFeeds.begin, { queueId })) as { sendId: Id<'releaseSends'> }).sendId;
+const answer = (
+  w: Awaited<ReturnType<typeof world>>,
+  queueId: Id<'releaseFeedQueue'>,
+  sendId: Id<'releaseSends'>,
+  said: { ok: boolean; again: boolean },
+) =>
+  w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId,
+    used: '',
+    at: Date.now(),
+    message: 'Said.',
+    ...said,
+  });
+const going = (w: Awaited<ReturnType<typeof world>>) =>
+  w.t.run(async (ctx) => (await sending(ctx, w.projectId)) !== undefined);
+const sends = (w: Awaited<ReturnType<typeof world>>) => w.t.run((ctx) => ctx.db.query('releaseSends').take(10));
+/** Every try, and every hold, as if what changed? could no longer be reached by any of them. */
+const expire = (w: Awaited<ReturnType<typeof world>>) =>
+  w.t.run(async (ctx) => {
+    for (const send of await ctx.db.query('releaseSends').take(10))
+      await ctx.db.patch('releaseSends', send._id, { until: Date.now() - 1 });
+  });
+
+test('a project is not deleted while a change may still be on its way to what changed? (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const remove = () =>
+    w.owner.mutation(api.deleteForever.remove, { target: { kind: 'project', id: w.projectId }, confirm: 'Tool' });
+
+  // Its try has begun. Unlinking does not stop it, and its queue row goes with the feed.
+  const queueId = await waiting(w);
+  const sendId = await begun(w, queueId);
+  await w.owner.action(api.whatChanged.unlink, { projectId: w.projectId, productId: 'tool-product' });
+  expect(await w.queue()).toEqual([]);
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { status: 'archived' }));
+  await expect(remove()).rejects.toThrow(/may still be on its way to what changed\?/);
+
+  // A try that timed out may still be going there, so it holds until it could no longer arrive.
+  await answer(w, queueId, sendId, { ok: false, again: true });
+  expect((await sends(w)).map((x) => x._id)).toContain(sendId);
+  await expect(remove()).rejects.toThrow(/may still be on its way/);
+  await expire(w);
+  expect(await going(w)).toBe(false);
+  await w.t.mutation(internal.releaseFeeds.sweep, {});
+  expect(await w.t.run((ctx) => ctx.db.query('releaseSends').take(5))).toEqual([]);
+  await remove();
+  expect(await w.t.run((ctx) => ctx.db.get('projects', w.projectId))).toBeNull();
+});
+
+test('each try of a change holds until what changed? answers that one, whatever removes its feed (KOB-35)', async () => {
+  for (const removal of ['off', 'repository', 'webhook'] as const) {
+    const w = await world();
+    await w.choose('pulls');
+    const queueId = await waiting(w);
+    // The first job, late, and the sweep's try in its place are both on their way.
+    const first = await begun(w, queueId);
+    const second = await begun(w, queueId);
+    if (removal === 'off') await w.choose('off');
+    if (removal === 'repository') await w.t.run((ctx) => dropRepo(ctx, w.repoId));
+    if (removal === 'webhook')
+      await w.send('installation_repositories', {
+        action: 'removed',
+        repositories_removed: [{ id: REPO.id, full_name: REPO.full_name }],
+      });
+    expect(await w.t.run((ctx) => ctx.db.query('releaseFeeds').take(5))).toEqual([]);
+    const ids = async () => (await sends(w)).map((x) => x._id);
+    // Each try, and a hold for the waiting change that went with its feed.
+    expect(await ids()).toHaveLength(3);
+    await answer(w, queueId, first, { ok: true, again: false });
+    expect(await ids()).not.toContain(first);
+    expect(await ids()).toContain(second);
+    await answer(w, queueId, second, { ok: false, again: false });
+    const [hold] = await sends(w);
+    expect(await ids()).toEqual([hold._id]);
+    // As long as what changed?'s server may go on with a try: Vercel lets it run 800 seconds at most.
+    expect(hold.until).toBeGreaterThan(Date.now() + 840_000);
+    await expire(w);
+    expect(await going(w)).toBe(false);
+  }
+});
+
+test('a change still waiting when its feed goes holds the deletion, though no try of it was recorded (KOB-35)', async () => {
+  // Its try began before tries were recorded: the version this one replaces sent it.
+  const w = await world();
+  await w.choose('pulls');
+  await waiting(w);
+  await w.owner.action(api.whatChanged.unlink, { projectId: w.projectId, productId: 'tool-product' });
+  expect(await going(w)).toBe(true);
+  await expire(w);
+  expect(await going(w)).toBe(false);
+  // With nothing waiting, a feed goes without a hold.
+  const v = await world();
+  await v.choose('pulls');
+  await v.choose('off');
+  expect(await going(v)).toBe(false);
+});
+
+test('a change refused while its product is re-enabled goes again with the new token, as no try (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const refused = { ok: false, error: { code: 'unauthorized', message: 'That token was revoked.' } };
+  const link = async () => linksOf((await w.t.run((ctx) => ctx.db.get('projects', w.projectId)))!)[0];
+  // Re-enabling revokes the old token before the new one is saved.
+  const until = Date.now() + 60_000;
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'enabling', until, productId: 'tool-product' } }),
+  );
+  w.state.reply = refused;
+  await w.send('pull_request', merged());
+  const [row] = await w.queue();
+  expect(row).toMatchObject({ state: 'waiting', tries: 0, relinks: 1 });
+  expect(row.due).toBeGreaterThanOrEqual(until);
+  // The new token is saved, and the change goes with it.
+  const saved = await link();
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, {
+      whatChangedLease: undefined,
+      whatChanged: [{ ...saved, credential: seal('rotated-secret', w.projectId) }],
+    }),
+  );
+  w.state.reply = CAPTURED;
+  await w.tryAgain(row._id);
+  expect(await w.queue()).toEqual([]);
+  expect(w.sent).toHaveLength(2);
+
+  // Refused with a token replaced since the try began, it goes again at once.
+  w.state.reply = refused;
+  const queueId = await waiting(w);
+  const sendId = await begun(w, queueId);
+  const old = await link();
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, {
+      whatChanged: [{ ...old, credential: seal('scoped-secret', w.projectId) }],
+    }),
+  );
+  await w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId,
+    used: await sha256(`${old.origin}\n${unseal(old.credential, w.projectId)}`),
+    at: Date.now(),
+    ok: false,
+    again: false,
+    message: 'That token was revoked.',
+  });
+  await w.finish();
+  // Its next try was refused with the token it holds now, so it stops as any refusal does.
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({ state: 'stopped', tries: 0 });
+  expect(w.sent).toHaveLength(3);
+});
+
+test('a refusal goes again only for its own product’s new token, and only three times (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  w.state.reply = { ok: false, error: { code: 'unauthorized', message: 'That token was revoked.' } };
+  let leases = 0;
+  const lease = (productId?: string) =>
+    w.t.run((ctx) =>
+      ctx.db.patch('projects', w.projectId, {
+        whatChangedLease: { id: `change-${++leases}`, until: Date.now() + 60_000, productId },
+      }),
+    );
+  const once = async () => {
+    const queueId = await waiting(w);
+    await w.tryAgain(queueId);
+    return (await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId)))!;
+  };
+  // Enabling another product leaves this one's token alone.
+  await lease('another-product');
+  expect(await once()).toMatchObject({ state: 'stopped' });
+  // An enable that names no product may find this one by its address and replace its token, so it waits for that.
+  await lease(undefined);
+  expect(await once()).toMatchObject({ state: 'waiting', tries: 0, relinks: 1 });
+  // The same token sealed again is not a new one.
+  await w.t.run(async (ctx) => {
+    const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
+    await ctx.db.patch('projects', w.projectId, {
+      whatChangedLease: undefined,
+      whatChanged: [{ ...link, credential: seal('scoped-secret', w.projectId) }],
+    });
+  });
+  expect(await once()).toMatchObject({ state: 'stopped' });
+  // Its own product's token being replaced, again and again, sends it again three times at most.
+  const queueId = await waiting(w);
+  for (let i = 0; i < 4; i++) {
+    await lease('tool-product');
+    await w.tryAgain(queueId);
+  }
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({
+    state: 'stopped',
+    tries: 0,
+    relinks: 3,
+  });
+  // Send again starts it afresh, and the token being replaced again sends it again.
+  await w.owner.mutation(api.releaseFeeds.retry, {
+    projectId: w.projectId,
+    productId: 'tool-product',
+    githubRepoId: w.repoId,
+  });
+  await w.finish();
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({
+    state: 'waiting',
+    tries: 0,
+    relinks: 1,
+  });
+});
+
+test('tries that overlap answer once between them, and one that got the change there settles it (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  // A late job and the sweep's try in its place are both refused while the product's token is replaced.
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, {
+      whatChangedLease: { id: 'enabling', until: Date.now() + 60_000, productId: 'tool-product' },
+    }),
+  );
+  const queueId = await waiting(w);
+  const late = await begun(w, queueId);
+  const latest = await begun(w, queueId);
+  await answer(w, queueId, latest, { ok: false, again: false });
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 1 });
+  await answer(w, queueId, late, { ok: false, again: false });
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 1 });
+  // A refusal that comes once the change to the link is over does not stop a try begun after it.
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: undefined }));
+  const next = await begun(w, queueId);
+  await answer(w, queueId, late, { ok: false, again: false });
+  await answer(w, queueId, latest, { ok: false, again: true });
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', tries: 0, relinks: 1, sendId: next });
+  expect(await sends(w)).toHaveLength(1);
+  // Whichever try got it there, the change is sent.
+  await begun(w, queueId);
+  await answer(w, queueId, next, { ok: true, again: false });
+  expect(await row(queueId)).toBeNull();
+});
+
+test('one change to the link counts once, however many tries it refuses, even at the cap (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  const enabling = (id: string) =>
+    w.t.run((ctx) =>
+      ctx.db.patch('projects', w.projectId, {
+        whatChangedLease: { id, until: Date.now() + 60_000, productId: id === 'unnamed' ? undefined : 'tool-product' },
+      }),
+    );
+  for (const lease of ['named', 'unnamed']) {
+    await enabling(lease);
+    const queueId = await waiting(w);
+    // Two earlier changes have used two of its three.
+    await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { relinks: 2 }));
+    // The sweep's try is refused, then a late job begins after it and is refused during the same change.
+    await answer(w, queueId, await begun(w, queueId), { ok: false, again: false });
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    await answer(w, queueId, await begun(w, queueId), { ok: false, again: false });
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    // The change is done, and the try it was waiting for goes with the new token.
+    await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: undefined }));
+    await w.tryAgain(queueId);
+    expect(await row(queueId)).toBeNull();
+  }
+});
+
+/** The product's link saved with `token` by the change holding `lease`, which then ends, as enabling it again does. */
+const relinked = async (w: Awaited<ReturnType<typeof world>>, lease: string, token: string) => {
+  await w.t.mutation(internal.whatChanged.save, {
+    projectId: w.projectId,
+    lease,
+    changedThere: true,
+    put: { origin: 'https://changes.example.com', productId: 'tool-product', credential: seal(token, w.projectId) },
+  });
+  await w.t.mutation(internal.whatChanged.release, { projectId: w.projectId, lease });
+};
+/** A try that went with `token` refused, as a revoked token is. */
+const refusedWith = async (
+  w: Awaited<ReturnType<typeof world>>,
+  queueId: Id<'releaseFeedQueue'>,
+  sendId: Id<'releaseSends'>,
+  token: string,
+) =>
+  w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId,
+    used: await sha256(`https://changes.example.com\n${token}`),
+    at: Date.now(),
+    ok: false,
+    again: false,
+    message: 'That token was revoked.',
+  });
+const holding = (w: Awaited<ReturnType<typeof world>>, id: string, productId?: string) =>
+  w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id, until: Date.now() + 60_000, productId } }),
+  );
+
+test('a change to the link is the same change once it is saved, so tries refused either side count once (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  let token = 'scoped-secret';
+  for (const productId of ['tool-product', undefined]) {
+    const lease = productId ? 'named' : 'unnamed';
+    await holding(w, lease, productId);
+    const queueId = await waiting(w);
+    // Two earlier changes have used two of its three.
+    await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { relinks: 2 }));
+    // The sweep's try is refused while the token is being replaced.
+    await refusedWith(w, queueId, await begun(w, queueId), token);
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    // A late job begins with the old token, and is refused once the new one is saved and the change is over.
+    const late = await begun(w, queueId);
+    const old = token;
+    token = token === 'scoped-secret' ? 'rotated-secret' : 'scoped-secret';
+    await relinked(w, lease, token);
+    await refusedWith(w, queueId, late, old);
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    // The resend the change scheduled, for when it ended, goes with the new token.
+    await w.tryAgain(queueId);
+    expect(await row(queueId)).toBeNull();
+  }
+});
+
+test('each change to the link counts, even one back to a token it had before (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  const queueId = await waiting(w);
+  // A try is refused because the token was replaced after it began. Its resend cannot reach what changed?, so it
+  // waits a minute.
+  w.state.reply = UNREACHABLE;
+  const first = await begun(w, queueId);
+  await holding(w, 'first', 'tool-product');
+  await relinked(w, 'first', 'rotated-secret');
+  await refusedWith(w, queueId, first, 'scoped-secret');
+  await w.finish();
+  expect(await row(queueId)).toMatchObject({ state: 'waiting', tries: 1, relinks: 1 });
+  // The token goes back, a try begins with it, and the token is replaced with the first new one again.
+  await holding(w, 'second', 'tool-product');
+  await relinked(w, 'second', 'scoped-secret');
+  const next = await begun(w, queueId);
+  await holding(w, 'third', 'tool-product');
+  await relinked(w, 'third', 'rotated-secret');
+  // That is a new change, so it goes again at once rather than waiting for the minute or the sweep.
+  w.state.reply = CAPTURED;
+  await refusedWith(w, queueId, next, 'scoped-secret');
+  await w.finish();
+  expect(await row(queueId)).toBeNull();
+});
+
+test('a change that got there is settled even after a newer try stopped it (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const queueId = await waiting(w);
+  const late = await begun(w, queueId);
+  const latest = await begun(w, queueId);
+  // Refused with the link as it is, so it stops.
+  await w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId: latest,
+    used: await sha256('https://changes.example.com\nscoped-secret'),
+    at: Date.now(),
+    ok: false,
+    again: false,
+    message: 'krnl/tool is not one of this product’s repositories.',
+  });
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({ state: 'stopped' });
+  await answer(w, queueId, late, { ok: true, again: false });
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toBeNull();
+  expect((await w.feeds())!.repos[0].last).toMatchObject({ ok: true });
+});
+
+test('a change whose link cannot be read stops and says why, and is not left for the sweep (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const relink = (credential: string) =>
+    w.t.run(async (ctx) => {
+      const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
+      await ctx.db.patch('projects', w.projectId, { whatChanged: [{ ...link, credential }] });
+    });
+  const row = async (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  const last = async () => (await w.feeds())!.repos[0].last;
+
+  // Sealed for another project, its token is never read, so nothing is sent.
+  await relink(seal('scoped-secret', 'another-project'));
+  const queueId = await waiting(w);
+  await w.tryAgain(queueId);
+  expect(await row(queueId)).toMatchObject({ state: 'stopped', tries: 0 });
+  expect(await last()).toMatchObject({ ok: false, message: expect.stringMatching(/could not read its link/) });
+  expect(await sends(w)).toEqual([]);
+
+  // With no encryption key, it says that.
+  await relink(seal('scoped-secret', w.projectId));
+  delete process.env.WHAT_CHANGED_ENCRYPTION_KEY;
+  const next = await waiting(w);
+  await w.tryAgain(next);
+  expect(await row(next)).toMatchObject({ state: 'stopped' });
+  expect(await last()).toMatchObject({ message: expect.stringMatching(/encryption is not configured/) });
+  expect(w.sent).toEqual([]);
+
+  // A refusal answered once the link can no longer be read is settled all the same.
+  process.env.WHAT_CHANGED_ENCRYPTION_KEY = ENV.WHAT_CHANGED_ENCRYPTION_KEY;
+  const third = await waiting(w);
+  const sendId = await begun(w, third);
+  await relink(seal('scoped-secret', 'another-project'));
+  await answer(w, third, sendId, { ok: false, again: false });
+  expect(await row(third)).toMatchObject({ state: 'stopped' });
+  expect(await sends(w)).toEqual([]);
+});
+
+test('a refusal from the address a product was moved away from goes again to its new one (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  process.env.WHAT_CHANGED_ORIGINS = 'https://changes.example.com,https://other.example.com';
+  w.state.reply = { ok: false, error: { code: 'unauthorized', message: 'That token was revoked.' } };
+  const queueId = await waiting(w);
+  const sendId = await begun(w, queueId);
+  // The product is linked again at another address that takes the same token.
+  await w.t.run(async (ctx) => {
+    const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
+    await ctx.db.patch('projects', w.projectId, { whatChanged: [{ ...link, origin: 'https://other.example.com' }] });
+  });
+  await w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId,
+    used: await sha256('https://changes.example.com\nscoped-secret'),
+    at: Date.now(),
+    ok: false,
+    again: false,
+    message: 'That token was revoked.',
+  });
+  w.state.reply = CAPTURED;
+  await w.finish();
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toBeNull();
+  expect(w.origins).toEqual(['https://other.example.com']);
+});
+
+test("a change to the project's products holds nothing up on its way to what changed? (KOB-35)", async () => {
+  const w = await world();
+  await w.choose('pulls');
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'linking', until: Date.now() + 60_000 } }),
+  );
+  await w.send('pull_request', merged());
+  expect(w.sent).toHaveLength(1);
+  expect(await going(w)).toBe(false);
+});
+
+test('a link saved after its lease ran out, or into a project being deleted, is refused (KOB-35)', async () => {
+  const w = await world();
+  const save = () =>
+    w.t.mutation(internal.whatChanged.save, {
+      projectId: w.projectId,
+      lease: 'late',
+      changedThere: true,
+      put: {
+        origin: 'https://changes.example.com',
+        productId: 'late-product',
+        credential: seal('wc_late', w.projectId),
+      },
+    });
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'late', until: Date.now() - 1 } }),
+  );
+  await expect(save()).rejects.toThrow(/still going/);
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, {
+      whatChangedLease: { id: 'late', until: Date.now() + 60_000 },
+      deletingAt: Date.now(),
+    }),
+  );
+  await expect(save()).rejects.toThrow(/No such project/);
+  const project = await w.t.run((ctx) => ctx.db.get('projects', w.projectId));
+  expect(linksOf(project!).map((l) => l.productId)).toEqual(['tool-product']);
+});
+
+test('a push with no default branch reads the one this installation saved for a project still here (KOB-35)', async () => {
+  const w = await world();
+  // The first row for the repository is a project being deleted, whose branch is no longer kept current.
+  const old = await w.owner.mutation(api.projects.create, { workspaceId: w.workspaceId, name: 'Old' });
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('githubRepos', w.repoId, { projectId: old, defaultBranch: 'master' });
+    await ctx.db.patch('projects', old, { status: 'archived', deletingAt: Date.now() });
+  });
+  await w.choose('pushes', await repoRow(w));
+  const { default_branch: _, ...unnamed } = REPO;
+  await w.send('push', { ...push('refs/heads/main', 1), repository: unnamed });
+  expect(w.sent).toHaveLength(1);
+});
+
+test('a rename reaches the repository row of a project still here, past fifty being deleted (KOB-35)', async () => {
+  const w = await world();
+  const old = await w.owner.mutation(api.projects.create, { workspaceId: w.workspaceId, name: 'Old' });
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('githubRepos', w.repoId, { projectId: old });
+    await ctx.db.patch('projects', old, { status: 'archived', deletingAt: Date.now() });
+  });
+  for (let i = 0; i < 49; i++) await repoRow(w, old);
+  await w.choose('pushes', await repoRow(w));
+  const trunk = { ...REPO, default_branch: 'trunk' };
+  await w.send('push', { ...push('refs/heads/trunk', 1), repository: trunk });
+  const { default_branch: _, ...unnamed } = trunk;
+  await w.send('push', { ...push('refs/heads/trunk', 2), repository: unnamed });
+  expect(w.sent).toHaveLength(2);
+});
+
+test('an edited or deleted release leaves a project being deleted alone (KOB-35)', async () => {
+  const w = await world();
+  const old = await w.owner.mutation(api.projects.create, { workspaceId: w.workspaceId, name: 'Old' });
+  const entry = (projectId: Id<'projects'>) =>
+    w.t.run((ctx) =>
+      ctx.db.insert('changelogEntries', {
+        workspaceId: w.workspaceId,
+        projectId,
+        repoId: REPO.id,
+        repo: REPO.full_name,
+        releaseId: 42,
+        tag: 'v1.0',
+        name: 'First',
+        notes: '',
+        url: 'https://github.com/krnl/tool/releases/v1.0',
+        prerelease: false,
+        publishedAt: 1,
+        issueIds: [],
+      }),
+    );
+  const live = await entry(w.projectId);
+  const going = await entry(old);
+  await w.t.run((ctx) => ctx.db.patch('projects', old, { status: 'archived', deletingAt: Date.now() }));
+  const release = (action: string) => ({
+    action,
+    release: {
+      id: 42,
+      tag_name: 'v1.0.1',
+      name: 'Renamed',
+      body: 'New notes',
+      html_url: 'https://github.com/krnl/tool/releases/v1.0.1',
+      author: { login: 'priya' },
+      prerelease: false,
+      draft: false,
+      published_at: '2026-10-02T00:00:00Z',
+    },
+  });
+  await w.send('release', release('edited'));
+  const tags = () =>
+    w.t.run(async (ctx) => [
+      (await ctx.db.get('changelogEntries', live))?.tag ?? null,
+      (await ctx.db.get('changelogEntries', going))?.tag ?? null,
+    ]);
+  expect(await tags()).toEqual(['v1.0.1', 'v1.0']);
+  await w.send('release', release('deleted'));
+  expect(await tags()).toEqual([null, 'v1.0']);
 });
 
 test('a feed holds at most 100 changes for what changed?, and says so when it leaves one out', async () => {

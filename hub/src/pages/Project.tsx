@@ -23,6 +23,7 @@ import { homeCrumb } from '@/shell/crumbs';
 import { ProjectMark } from '@/shell/ProjectMark';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { ProjectSettingsDialog } from '@/shell/ProjectSettingsDialog';
+import { ProjectArchive } from './ProjectArchive';
 import { useOnline } from '@/shell/presence';
 import { PRESETS, presetOf } from '@/shell/access';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
@@ -40,6 +41,8 @@ export function ProjectPage() {
   const { projectId } = useParams();
   const entry = useProject(projectId);
   if (!entry) return <ProjectNotFound />;
+  // Nothing in a project being deleted for good opens, or asks the server about it, while it goes (KOB-35).
+  if (entry.project.deletingAt) return <ProjectNotFound going />;
   return (
     <Routes>
       <Route index element={<Overview />} />
@@ -55,6 +58,7 @@ export function ProjectPage() {
       <Route path="databases/:databaseId" element={<Suspense fallback={<PageHeader title="Opening database…" />}><DatabasePage /></Suspense>} />
       <Route path="docs/:docId" element={<Suspense fallback={<PageHeader title="Opening doc…" />}><DocPage /></Suspense>} />
       <Route path="boards" element={<BoardsPage />} />
+      <Route path="archive" element={<ProjectArchive />} />
       <Route path="f/:folderId" element={<FolderPage />} />
       <Route path="boards/:boardId" element={<Suspense fallback={<PageHeader title="Opening board…" />}><BoardRoute /></Suspense>} />
       <Route path="*" element={<Coming />} />
@@ -62,22 +66,24 @@ export function ProjectPage() {
   );
 }
 
-/** A project id that is not here, or not yours: say so, rather than landing somewhere else. */
-function ProjectNotFound() {
+/** A project id that is not here, or not yours, or a project being deleted: say so, rather than landing somewhere else. */
+function ProjectNotFound({ going = false }: { going?: boolean }) {
   const w = useWorkspace();
   const inbox = `/w/${w.workspace._id}/inbox`;
   return (
     <>
-      <PageHeader trail={[{ label: w.workspace.name, to: inbox }, { label: 'Project not found' }]} />
+      <PageHeader trail={[{ label: w.workspace.name, to: inbox }, { label: going ? 'Being deleted' : 'Project not found' }]} />
       <Empty
-        title="This project is not here"
+        title={going ? 'This project is being deleted for good' : 'This project is not here'}
         action={
           <Button variant="outline" size="sm" render={<Link to={inbox} />}>
             Go to inbox
           </Button>
         }
       >
-        It may have been removed, or you do not have access to it. Pick another project from the sidebar.
+        {going
+          ? 'Everything in it goes with it, so it no longer opens. Pick another project from the sidebar.'
+          : 'It may have been removed, or you do not have access to it. Pick another project from the sidebar.'}
       </Empty>
     </>
   );

@@ -1001,6 +1001,8 @@ async function purgeAndCheck(
   tagName: string,
   expectedLeft: string[],
   by?: Member | Id<'users'>,
+  /** Rows outside the root the purge is meant to change: a reply's thread root, whose count drops. */
+  changes: string[] = [],
 ) {
   const before = await snapshot(w.schema);
   const expected = w.owned.get(tagName)!;
@@ -1018,7 +1020,8 @@ async function purgeAndCheck(
   const added = [...after].filter(([id]) => !before.has(id));
   expect(added.map(([, row]) => row.tbl)).toEqual(['deletions']);
   for (const [id, row] of after)
-    if (before.has(id)) expect(isDeepStrictEqual(row.doc, before.get(id)!.doc), `${row.tbl}/${id} changed`).toBe(true);
+    if (before.has(id) && !changes.includes(id))
+      expect(isDeepStrictEqual(row.doc, before.get(id)!.doc), `${row.tbl}/${id} changed`).toBe(true);
 
   // No row left names one that went, except the pointers this root is expected to leave.
   const goneIds = new Set(gone);
@@ -1128,11 +1131,15 @@ describe('purging each kind of root', () => {
     await purgeAndCheck(w, { kind: 'channel', id: w.sets.p1.channel }, 'channel:p1', [], w.members.rohit);
   });
 
-  test('a reply on its own can be purged, and the root and the other reply stay', async () => {
+  test('a reply on its own can be purged, and the root and the other reply stay, the root counting one fewer', async () => {
     const w = await world();
     const s = w.sets.p1;
-    const { after } = await purgeAndCheck(w, { kind: 'message', id: s.replies[0] }, 'reply1:p1', [], w.members.rohit);
+    const root = (await snapshot(w.schema)).get(s.root)!.doc;
+    const { after } = await purgeAndCheck(w, { kind: 'message', id: s.replies[0] }, 'reply1:p1', [], w.members.rohit, [
+      s.root,
+    ]);
     expect(after.has(s.root) && after.has(s.replies[1])).toBe(true);
+    expect(after.get(s.root)!.doc).toEqual({ ...root, replyCount: (root.replyCount as number) - 1 });
   });
 
   test('a message with replies is refused, and nothing changes', async () => {
@@ -1143,10 +1150,10 @@ describe('purging each kind of root', () => {
   test('a message takes its inbox items and the runs of its thread once its last reply has gone', async () => {
     const w = await world();
     const s = w.sets.p1;
-    await purgeAndCheck(w, { kind: 'message', id: s.replies[0] }, 'reply1:p1', [], w.members.rohit);
+    await purgeAndCheck(w, { kind: 'message', id: s.replies[0] }, 'reply1:p1', [], w.members.rohit, [s.root]);
     // One reply is still there.
     await refused(w, { kind: 'message', id: s.root }, /This message has replies/);
-    await purgeAndCheck(w, { kind: 'message', id: s.replies[1] }, 'reply2:p1', [], w.members.rohit);
+    await purgeAndCheck(w, { kind: 'message', id: s.replies[1] }, 'reply2:p1', [], w.members.rohit, [s.root]);
     const { after } = await purgeAndCheck(w, { kind: 'message', id: s.root }, 'message:p1', [], w.members.rohit);
     // The rest of the channel is as it was.
     expect(after.has(s.channel) && after.has(s.other)).toBe(true);

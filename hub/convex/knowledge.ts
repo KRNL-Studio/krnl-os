@@ -383,7 +383,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
     channelCache.set(ac, cache);
     if (!cache.has(data.channelId)) cache.set(data.channelId, ctx.db.get('channels', data.channelId));
     channel = await cache.get(data.channelId)!;
-    if (!channel || channel.workspaceId !== ac.me.workspaceId) return null;
+    if (!channel || channel.workspaceId !== ac.me.workspaceId || channel.archivedAt) return null;
     place = channel;
     feature = 'chat';
   } else if (type === 'issue') feature = 'issues';
