@@ -803,3 +803,66 @@ test('an agent removes an attachment from a document', async () => {
     await sql.end();
   }
 });
+
+test('an agent renames a project, changes its key, archives and restores it, with edit access to its issues', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const website = await owner.mutation(api.projects.create, { workspaceId, name: 'Website' });
+  const taken = (await t.run(async (ctx: any) => await ctx.db.get('projects', website))).key;
+
+  expect(
+    await call('codex@test', 'project_update', {
+      project: 'Launch',
+      name: '  Launch 2027 ',
+      key: 'l-27',
+      color: '#4f46e5',
+      description: 'The big one',
+    }),
+  ).toEqual({
+    id: projectId,
+    name: 'Launch 2027',
+    key: 'L27',
+    color: '#4f46e5',
+    description: 'The big one',
+    status: 'active',
+  });
+  await expect(call('codex@test', 'project_update', { project: 'L27', key: taken.toLowerCase() })).rejects.toThrow(
+    `${taken} is already the key of Website`,
+  );
+  expect(await call('codex@test', 'project_update', { project: 'L27', status: 'archived' })).toMatchObject({
+    status: 'archived',
+  });
+  expect(await call('codex@test', 'project_update', { project: projectId, status: 'active' })).toMatchObject({
+    status: 'active',
+  });
+
+  await expect(call('codex@test', 'project_update', { project: 'L27' })).rejects.toThrow(/Give a name/);
+  await expect(call('codex@test', 'project_update', { project: 'L27', name: '' })).rejects.toThrow(
+    /Name cannot be empty/,
+  );
+  await expect(call('codex@test', 'project_update', { project: 'L27', key: '--' })).rejects.toThrow(/letter or digit/);
+  await expect(call('codex@test', 'project_update', { project: 'L27', color: 'blue' })).rejects.toThrow(/hex value/);
+  await expect(call('codex@test', 'project_update', { project: 'L27', status: 'gone' })).rejects.toThrow(
+    /Invalid status/,
+  );
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'comment', docs: 'edit', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'project_update', { project: 'L27', name: 'Mine now' })).rejects.toThrow(
+    /cannot change this project/,
+  );
+  const elsewhere = await workspace(t, 'Priya', 'Private');
+  const hidden = await elsewhere.owner.mutation(api.projects.create, {
+    workspaceId: elsewhere.workspaceId,
+    name: 'Secret',
+  });
+  await expect(call('claude@test', 'project_update', { project: hidden, name: 'Taken' })).rejects.toThrow(/No project/);
+  const names = await t.run(async (ctx: any) => [
+    (await ctx.db.get('projects', projectId)).name,
+    (await ctx.db.get('projects', hidden)).name,
+  ]);
+  expect(names).toEqual(['Launch 2027', 'Secret']);
+});

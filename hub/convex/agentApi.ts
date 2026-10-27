@@ -1318,6 +1318,25 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return out;
   },
 
+  /** Renames a project, changes its key, colour or description, or sets its status, as its settings page does. */
+  async project_update(ctx, me, a) {
+    const { updateProjectFor } = await import('./projects');
+    const project = (await projectFor(ctx, me, need(a, 'project', 200)))!;
+    if (['name', 'key', 'color', 'description', 'status'].every((f) => a[f] === undefined))
+      fail('bad_request', 'Give a name, key, color, description or status');
+    // Empty text is passed on as given, so an empty name or key is refused as the app refuses it.
+    const given = (k: string, max: number) => (a[k] === undefined ? undefined : (str(a, k, max) ?? ''));
+    await updateProjectFor(ctx, me, project, {
+      name: given('name', 200),
+      key: given('key', 50),
+      color: given('color', 20),
+      description: given('description', 5000),
+      status: knowledgeEnum(a, 'status', ['active', 'paused', 'done', 'archived'] as const),
+    });
+    const now = (await ctx.db.get('projects', project._id))!;
+    return { id: now._id, name: now.name, key: now.key, color: now.color, description: now.description, status: now.status };
+  },
+
   async project_add(ctx, me, a) {
     const p = await projectFor(ctx, me, need(a, 'name', 80), true);
     return { id: p!._id, name: p!.name, key: p!.key };

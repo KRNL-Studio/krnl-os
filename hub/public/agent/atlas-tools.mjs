@@ -230,6 +230,7 @@ const tools = [
     id: { type: 'string' }, revision: { type: 'integer' }, summary: { type: 'string' }, pull_request: { type: 'string' }, evidence_url: { type: 'string' },
   }, ['id', 'revision', 'summary', 'pull_request', 'evidence_url']),
   T('projects', 'Every project you can see, with the GitHub repositories connected to it (where its code is).', { include_archived: { type: 'boolean' } }),
+  T('project_update', 'Rename a project, or change its key, colour or description, or set its status. Archiving is undone by setting it to active again. A new key changes every issue key in the project (VAL-3 becomes NEW-3), so links and branches that name the old keys stop matching. Needs edit access to the project\'s issues.', { project: { type: 'string', description: 'Project name, key or ID.' }, name: { type: 'string' }, key: { type: 'string', description: 'Letters and digits; no two projects share one.' }, color: { type: 'string', description: 'A hex colour like #4f46e5.' }, description: { type: 'string' }, status: { type: 'string', enum: ['active','paused','done','archived'] } }, ['project']),
   T('project_add', 'Create a project.', { name: { type: 'string' } }, ['name']),
   T('members', 'Who is in the workspace: people and agents.'),
   T('folders', 'Folders you can see, as paths ("Marketing / Campaigns"), in one project or all.', { project: { type: 'string' } }),

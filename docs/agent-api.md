@@ -61,6 +61,7 @@ owner's history.
 | [`work_queue`](#work_queue) | reads | no | yes |
 | [`work_result`](#work_result) | writes | no | yes |
 | [`projects`](#projects) | reads | read | yes |
+| [`project_update`](#project_update) | writes | no | yes |
 | [`project_add`](#project_add) | writes | no | yes |
 | [`members`](#members) | reads | no | yes |
 | [`folders`](#folders) | reads | read | yes |
@@ -615,6 +616,19 @@ Every project you can see, with the GitHub repositories connected to it (where i
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `include_archived` | boolean | no |  |
+
+## project_update
+
+Rename a project, or change its key, colour or description, or set its status. Archiving is undone by setting it to active again. A new key changes every issue key in the project (VAL-3 becomes NEW-3), so links and branches that name the old keys stop matching. Needs edit access to the project's issues.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `name` | string | no |  |
+| `key` | string | no | Letters and digits; no two projects share one. |
+| `color` | string | no | A hex colour like #4f46e5. |
+| `description` | string | no |  |
+| `status` | `active` or `paused` or `done` or `archived` | no |  |
 
 ## project_add
 
