@@ -124,7 +124,8 @@ Rename a property, or change its settings (merged over the ones it has). An opti
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `property` | string | yes | Property name or ID from db_schema. |
+| `property` | string | no | Property name or ID from db_schema. |
+| `property_id` | string | no | The property by its ID alone, in place of property: for one whose name is another property’s ID. |
 | `name` | string | no |  |
 | `settings` | object | no |  |
 
@@ -135,7 +136,8 @@ Remove a property and its values from every row. The title property stays.
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `property` | string | yes | Property name or ID from db_schema. |
+| `property` | string | no | Property name or ID from db_schema. |
+| `property_id` | string | no | The property by its ID alone, in place of property: for one whose name is another property’s ID. |
 
 ## db_properties_order
 
@@ -251,6 +253,7 @@ Make a database template, or change one (template). name and values are its pres
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
 | `template` | string | no | Template name or ID from db_templates. |
+| `template_id` | string | no | The template by its ID alone, in place of template: for one whose name is another template’s ID. |
 | `name` | string | no | At most 100 characters, once trimmed. |
 | `values` | object | no |  |
 
@@ -261,7 +264,8 @@ Copy a database template, with its page and the files on it.
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `template` | string | yes | Template name or ID from db_templates. |
+| `template` | string | no | Template name or ID from db_templates. |
+| `template_id` | string | no | The template by its ID alone, in place of template: for one whose name is another template’s ID. |
 
 ## db_template_delete
 
@@ -270,7 +274,8 @@ Delete a database template. Rows made from it stay as they are.
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `template` | string | yes | Template name or ID from db_templates. |
+| `template` | string | no | Template name or ID from db_templates. |
+| `template_id` | string | no | The template by its ID alone, in place of template: for one whose name is another template’s ID. |
 
 ## db_templates_set
 

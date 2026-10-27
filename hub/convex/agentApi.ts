@@ -81,6 +81,8 @@ const optionalRef = (a: Args, k: string, max = 20000) => {
   return fits(k, x, max);
 };
 const projectArg = (a: Args) => optionalRef(a, 'project');
+/** The fields each entry of issue_add's issues takes. */
+const ISSUE_ENTRY = ['project', 'title', 'description', 'assignee', 'priority', 'due', 'labels', 'status', 'folder', 'create_project'];
 /** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
  *  other types are refused as the app refuses them, and the limit counts what the app keeps: by default what is left
  *  once trimmed, or what `kept` makes of it for a field the app cleans another way. */
@@ -1287,6 +1289,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const made = [];
     // The whole call is one transaction: a refusal part way through files none of the batch.
     for (const [n, item] of items.entries()) {
+      // Each entry is checked as the call is: a misspelt field was merged in and dropped, and the issue filed without it.
+      if (batch) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) fail('bad_request', `issues[${n}] must be an object`);
+        const odd = Object.keys(item).filter((k) => !ISSUE_ENTRY.includes(k));
+        if (odd.length) fail('bad_request', `issues[${n}] takes ${ISSUE_ENTRY.join(', ')}; not ${odd.join(', ')}`);
+      }
       const merged = { ...a, ...item };
       try {
         // A new project only when asked for: a mistyped name must not become one.
@@ -1325,8 +1333,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const description = str(a, 'description');
     const descriptionRevision = descriptionGuard(a, i, description, await issueKey(ctx, i));
     // Its place in its column, as a drag on the board sets it: right after one issue there, or right before one.
-    const after = given(a.after) ? await issueFor(ctx, me, need(a, 'after', 200)) : undefined;
-    const before = given(a.before) ? await issueFor(ctx, me, need(a, 'before', 200)) : undefined;
+    // null or "" names no issue, so it is refused, not read as no move while the rest of the call goes through.
+    const afterRef = optionalRef(a, 'after', 200);
+    const beforeRef = optionalRef(a, 'before', 200);
+    const after = afterRef ? await issueFor(ctx, me, afterRef) : undefined;
+    const before = beforeRef ? await issueFor(ctx, me, beforeRef) : undefined;
     if (after && before) fail('bad_request', 'Give after or before, not both');
     if (claim) {
       if (openQueueJob(i)) await claimWork(ctx, me, i._id);
@@ -1621,11 +1632,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // Left out, a folder once took the item out of its folder. Taking it out is said with "".
     if (typeof a.folder !== 'string') fail('bad_request', 'Give folder: a folder of its project, or "" to take it out');
     const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel', 'database'];
-    const given = kinds.filter((k) => str(a, k));
+    // A selector given as null or "" is refused, not skipped: the call once filed the other one and said nothing.
+    const given = kinds.filter((k) => a[k] !== undefined);
     // One thing a call: a second would be left where it is, unsaid.
     if (given.length > 1) fail('bad_request', `File one thing a call; not ${given.join(' and ')}`);
     const kind = given[0] ?? fail('bad_request', 'Give one of issue, doc, board, channel or database');
-    const ref = str(a, kind, 200)!;
+    const ref = optionalRef(a, kind, 200)!;
     const project = await projectFor(ctx, me, projectArg(a));
     let id: string;
     if (kind === 'issue') id = (await issueFor(ctx, me, ref))._id;

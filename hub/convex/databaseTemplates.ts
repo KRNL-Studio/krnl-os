@@ -188,6 +188,9 @@ export async function saveTemplateFor(
   const name = a.name.trim();
   if (!name || name.length > 100 || rows.some((r) => r._id !== a.templateId && r.name === name))
     fail('bad_request', 'Use a unique template name');
+  // A name that is another template's ID could be read as either, and once had the other deleted in its place.
+  const taken = rows.find((r) => r._id === name && r._id !== a.templateId);
+  if (taken) fail('bad_request', `${name} is the ID of the template ${taken.name}. Give this template another name.`);
   const values = validateValues(database.properties, resolveTemplateValues(a.values, me));
   const existing = a.templateId
     ? (rows.find((r) => r._id === a.templateId) ?? fail('not_found', 'No such template'))

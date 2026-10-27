@@ -1741,25 +1741,46 @@ test('a template or option named by another’s ID is refused, and a supplied se
   const t = setup();
   const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
   const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
-  // Template A renamed to B's ID: deleting by that ID once deleted A.
+  // Template A renamed to B's ID: deleting by that ID once deleted A. A new name like that is refused now; one saved
+  // before the rule is refused when named, and reached by template_id.
   const database = await owner.mutation(api.databases.create, { workspaceId, projectId: vale, name: 'Bugs' });
   const { id: a } = await call('codex@test', 'db_template_save', { database, name: 'A', values: {} });
   const { id: b } = await call('codex@test', 'db_template_save', { database, name: 'B', values: {} });
-  await call('codex@test', 'db_template_save', { database, template: a, name: b });
+  await expect(call('codex@test', 'db_template_save', { database, template: a, name: b })).rejects.toThrow(
+    new RegExp(`${b} is the ID of the template B. Give this template another name`),
+  );
+  await t.run((ctx: any) => ctx.db.patch('databaseTemplates', a, { name: b }));
   await expect(call('codex@test', 'db_template_delete', { database, template: b })).rejects.toThrow(
+    new RegExp(`${b} is the ID of B and the name of another template.*Or name it by template_id`),
+  );
+  await expect(call('codex@test', 'db_rows_add', { database, template: b, rows: [{ Name: 'From a template' }] })).rejects.toThrow(
     new RegExp(`${b} is the ID of B and the name of another template`),
   );
   expect((await call('codex@test', 'db_templates', { database })).map((x: any) => x.id).sort()).toEqual([a, b].sort());
+  await call('codex@test', 'db_template_save', { database, template_id: a, name: 'A again' });
+  await expect(call('codex@test', 'db_template_delete', { database, template: 'B', template_id: b })).rejects.toThrow(/template or template_id, not both/);
   await call('codex@test', 'db_template_delete', { database, template: 'B' });
   expect((await call('codex@test', 'db_templates', { database })).map((x: any) => x.id)).toEqual([a]);
-  // An option whose name is another option's ID.
-  await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'select', settings: { options: [{ id: 'o_done', name: 'o_open', color: 'gray' }, { id: 'o_open', name: 'Open', color: 'blue' }] } } });
+  // An option whose name is another option's ID: refused when made, and when one from before is named. The other
+  // option's own name still works, in a row and in a filter, and is stored by its ID.
+  const crossed = { name: 'Stage', type: 'select', settings: { options: [{ id: 'o_done', name: 'o_open', color: 'gray' }, { id: 'o_open', name: 'Open', color: 'blue' }] } };
+  await expect(call('codex@test', 'db_property_add', { database, property: crossed })).rejects.toThrow(/o_open is the ID of the option Open in Stage/);
+  await call('codex@test', 'db_property_add', { database, property: { ...crossed, settings: { options: [{ id: 'o_done', name: 'Done', color: 'gray' }, crossed.settings.options[1]] } } });
+  await t.run(async (ctx: any) => {
+    const d = await ctx.db.get('databases', database);
+    const properties = d.properties.map((p: any) => (p.name === 'Stage' ? { ...p, settings: crossed.settings } : p));
+    await ctx.db.patch('databases', database, { properties });
+  });
   await expect(call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One', Stage: 'o_open' }] })).rejects.toThrow(
     /o_open is the ID of Open and the name of another option of Stage/,
   );
   await expect(call('codex@test', 'db_query', { database, filters: { property: 'Stage', op: 'equals', value: 'o_open' } })).rejects.toThrow(
     /o_open is the ID of Open and the name of another option of Stage/,
   );
+  const [open] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Two', Stage: 'Open' }] })).ids;
+  const stage = ((await t.run((ctx: any) => ctx.db.get('databases', database))) as any).properties.find((p: any) => p.name === 'Stage').id;
+  expect(((await t.run((ctx: any) => ctx.db.get('databaseRows', open))) as any).values[stage]).toBe('o_open');
+  expect((await call('codex@test', 'db_query', { database, filters: { property: 'Stage', op: 'equals', value: 'Open' } })).rows.map((r: any) => r.id)).toEqual([open]);
   // A null selector is refused, not read as the other.
   await expect(call('codex@test', 'db_query', { database, filters: { property: 'Name', propertyId: null, op: 'empty' } })).rejects.toThrow(
     /leave one out rather than null/,
@@ -1784,4 +1805,98 @@ test('a template or option named by another’s ID is refused, and a supplied se
   // A choice it does not know names those it does.
   await expect(call('codex@test', 'project_update', { project: 'Vale', status: 'closed' })).rejects.toThrow(/Invalid status: use active, paused, done, archived/);
   await expect(call('codex@test', 'doc_update', { id: page, font: 'mono' })).rejects.toThrow(/Invalid font: use default, sans, serif/);
+});
+
+test('names taken by another’s ID are reached by ID alone, and no value, field or selector is dropped unsaid', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const database = await owner.mutation(api.databases.create, { workspaceId, projectId: vale, name: 'Bugs' });
+  const props = async () => ((await t.run((ctx: any) => ctx.db.get('databases', database))) as any).properties;
+  const row = async (id: string) => ((await t.run((ctx: any) => ctx.db.get('databaseRows', id))) as any).values;
+
+  // A property named as another's ID is refused when made; its own name in another case is not.
+  await expect(call('codex@test', 'db_property_add', { database, property: { name: 'title', type: 'text' } })).rejects.toThrow(
+    /title is the ID of the property Name/,
+  );
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Title', type: 'text' } });
+  // Two properties crossed before the rule: each name is the other's ID. property_id reaches one to rename it.
+  await t.run(async (ctx: any) => {
+    const d = await ctx.db.get('databases', database);
+    const properties = [...d.properties, { id: 'alpha', name: 'beta', type: 'text' }, { id: 'beta', name: 'alpha', type: 'text' }];
+    await ctx.db.patch('databases', database, { properties });
+  });
+  await expect(call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One', beta: 'x' }] })).rejects.toThrow(
+    /beta is the ID of alpha and the name of another property.*rename one with db_property_update and property_id/,
+  );
+  await expect(call('codex@test', 'db_property_update', { database, property: 'alpha', property_id: 'alpha', name: 'Gamma' })).rejects.toThrow(
+    /property or property_id, not both/,
+  );
+  await call('codex@test', 'db_property_update', { database, property_id: 'alpha', name: 'Gamma' });
+  const [one] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One', Gamma: 'g', beta: 'a' }] })).ids;
+  expect(await row(one)).toMatchObject({ alpha: 'g', beta: 'a' });
+  await call('codex@test', 'db_property_remove', { database, property_id: 'beta' });
+  expect((await props()).map((p: any) => p.id)).not.toContain('beta');
+
+  // Two keys for one property, its name and its ID: one value would replace the other.
+  const title = (await props()).find((p: any) => p.name === 'Title').id;
+  await expect(call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Requested', Title: 'Asked', [title]: 'Overwrites' }] })).rejects.toThrow(
+    new RegExp(`${title} names Title, which has a value already in this row; give it once`),
+  );
+  await expect(call('codex@test', 'db_rows_update', { database, row_ids: [one], values: { Title: 'h', [title]: 'i' } })).rejects.toThrow(
+    /names Title, which has a value already/,
+  );
+  await expect(call('codex@test', 'db_template_save', { database, name: 'T', values: { Title: 'x', [title]: 'y' } })).rejects.toThrow(/give it once/);
+  expect(await row(one)).toMatchObject({ alpha: 'g' });
+
+  // Two options with one name: an update naming it would keep one and clear the rows holding the other.
+  await call('codex@test', 'db_property_add', {
+    database,
+    property: { name: 'Colour', type: 'select', settings: { options: [{ id: 'o_first', name: 'Red', color: 'red' }, { id: 'o_second', name: 'Red', color: 'pink' }] } },
+  });
+  const colour = (await props()).find((p: any) => p.name === 'Colour').id;
+  const [pink] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Pink', Colour: 'o_second' }] })).ids;
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Colour', settings: { options: ['Red'] } })).rejects.toThrow(
+    /2 options of Colour are called Red\. Give each as \{id, name\}/,
+  );
+  expect((await row(pink))[colour]).toBe('o_second');
+  await call('codex@test', 'db_property_update', { database, property: 'Colour', settings: { options: [{ id: 'o_second', name: 'Pink' }] } });
+  expect((await row(pink))[colour]).toBe('o_second');
+
+  // Commas: a name with one is read whole, from text as from a list; two options with that name are refused either way.
+  await call('codex@test', 'db_property_add', {
+    database,
+    property: { name: 'Tags', type: 'multi_select', settings: { options: [{ id: 'o_rg', name: 'Red, green', color: 'red' }, { id: 'o_red', name: 'Red', color: 'red' }, { id: 'o_blue', name: 'Blue', color: 'blue' }] } },
+  });
+  const tags = (await props()).find((p: any) => p.name === 'Tags').id;
+  const [mixed] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Mixed', Tags: 'Red, green, Blue' }] })).ids;
+  expect((await row(mixed))[tags]).toEqual(['o_rg', 'o_blue']);
+  const [red] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Red', Tags: 'red' }] })).ids;
+  expect((await row(red))[tags]).toEqual(['o_red']);
+  await call('codex@test', 'db_property_update', {
+    database,
+    property: 'Tags',
+    settings: { options: [{ id: 'o_rg', name: 'Red, green' }, { id: 'o_red', name: 'Red, green' }, { id: 'o_blue', name: 'Blue' }] },
+  });
+  for (const Tags of ['Red, green', ['Red, green']])
+    await expect(call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Two', Tags }] })).rejects.toThrow(/2 options of Tags are called Red, green\. Use its ID from db_schema/);
+
+  // A misspelt field on one issue of a batch is refused, and none of the batch is filed.
+  await expect(
+    call('codex@test', 'issue_add', { project: 'Vale', issues: [{ title: 'Fine' }, { title: 'Completed task', statuz: 'done' }] }),
+  ).rejects.toThrow(/issues\[1\] takes project, title, .*; not statuz/);
+  expect((await call('codex@test', 'issues', { project: 'Vale' })).issues).toHaveLength(0);
+
+  // A move selector of null or "" is refused, and the rest of the call changes nothing.
+  const [{ key }] = await call('codex@test', 'issue_add', { project: 'Vale', title: 'Keep me' });
+  for (const move of [{ before: null }, { after: '' }])
+    await expect(call('codex@test', 'issue_update', { id: key, title: 'Changed', ...move })).rejects.toThrow(/(before|after) must name one/);
+  expect((await call('codex@test', 'issue', { id: key })).title).toBe('Keep me');
+
+  // file: a second selector given as null is refused, not skipped while the doc moves.
+  const page = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Plan' });
+  await call('codex@test', 'folder_add', { project: 'Vale', name: 'Shared' });
+  await expect(call('codex@test', 'file', { doc: page, database: null, folder: 'Shared' })).rejects.toThrow(/File one thing a call; not doc and database/);
+  await expect(call('codex@test', 'file', { doc: '', folder: 'Shared' })).rejects.toThrow(/doc must name one/);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('docs', page)).folderId)).toBeNull();
 });

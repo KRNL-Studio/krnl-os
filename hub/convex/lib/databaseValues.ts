@@ -93,6 +93,11 @@ export function validateProperties(properties: Property[], before?: Property[]) 
       fail('bad_request', 'Invalid or duplicate property');
     ids.add(p.id);
     names.add(p.name.toLowerCase());
+    // A name that is another property's ID could be read as either by an agent naming one. Only a new or changed name
+    // is checked, so a database saved before this rule still saves.
+    const was = before?.find((b) => b.id === p.id);
+    const taken = was?.name === p.name ? undefined : properties.find((q) => q !== p && q.id === p.name);
+    if (taken) fail('bad_request', `${p.name} is the ID of the property ${taken.name}. Give this property another name.`);
     const s = p.settings;
     if (!sameSettings(before?.find((b) => b.id === p.id), p)) checkSettingTypes(p);
     if (p.type === 'formula') {
@@ -145,6 +150,11 @@ export function validateProperties(properties: Property[], before?: Property[]) 
           (o.group && !['todo', 'in_progress', 'done'].includes(o.group))
         )
           fail('bad_request', 'Invalid option');
+      for (const o of s.options) {
+        if (was?.settings?.options?.some((w) => w.id === o.id && w.name === o.name)) continue;
+        const other = s.options.find((x) => x !== o && x.id === o.name);
+        if (other) fail('bad_request', `${o.name} is the ID of the option ${other.name} in ${p.name}. Give this option another name.`);
+      }
     }
   }
 }

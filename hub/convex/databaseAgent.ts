@@ -31,6 +31,7 @@ import { setParentFor } from './databaseSubitems';
 import { databaseDescendants, databaseRowsFor } from '../server/engine/runtime';
 import {
   automatic,
+  joinKnown,
   parseCell,
   stableSerialize,
   type CellValue,
@@ -55,16 +56,16 @@ const yesNo = (value: unknown, label: string) =>
   typeof value === 'boolean' ? value : fail('bad_request', `${label} must be true or false`);
 /** The one of `all` that `ref` names, by ID or by name. A name more than one has, or a name that is another one's ID,
  *  is refused, never guessed: a template renamed to another's ID once had the other deleted in its place. */
-function byRef<T extends { name: string }>(all: T[], ref: string, idOf: (x: T) => string, what: string, list: string): T {
-  return findRef(all, ref, idOf, what, list) ?? fail('not_found', `No ${what} ${ref}`);
+function byRef<T extends { name: string }>(all: T[], ref: string, idOf: (x: T) => string, what: string, list: string, escape = ''): T {
+  return findRef(all, ref, idOf, what, list, escape) ?? fail('not_found', `No ${what} ${ref}`);
 }
 /** As `byRef`, but nothing for a ref that names none, for a caller that reads it another way. */
-function findRef<T extends { name: string }>(all: T[], ref: string, idOf: (x: T) => string, what: string, list: string) {
+function findRef<T extends { name: string }>(all: T[], ref: string, idOf: (x: T) => string, what: string, list: string, escape = '') {
   const byId = all.find((x) => idOf(x) === ref);
   const byName = all.filter((x) => x.name.toLowerCase() === ref.toLowerCase());
   if (byId && byName.some((x) => x !== byId))
-    fail('bad_request', `${ref} is the ID of ${byId.name} and the name of another ${what}. Use ${byId.name}'s name, or the other's ID from ${list}.`);
-  if (byName.length > 1 && !byId) fail('bad_request', `${byName.length} ${what}s are called ${ref}. Use its ID from ${list}.`);
+    fail('bad_request', `${ref} is the ID of ${byId.name} and the name of another ${what}. Use ${byId.name}'s name, or the other's ID from ${list}.${escape}`);
+  if (byName.length > 1 && !byId) fail('bad_request', `${byName.length} ${what.replace(/^\w+/, '$&s')} are called ${ref}. Use its ID from ${list}.${escape}`);
   return byId ?? byName[0];
 }
 /** A person or an option of `property` a value names, by ID or name, as `findRef` finds one. */
@@ -87,7 +88,15 @@ function onlyKnown(value: unknown, what: string, known: readonly string[]) {
 }
 /** A property by its name or its ID, as `byRef` finds one: in a row's values, a filter or a removal alike. */
 const propertyFor = (properties: Property[], ref: unknown) =>
-  byRef(properties, text(ref, 'Property'), (p) => p.id, 'property', 'db_schema');
+  byRef(properties, text(ref, 'Property'), (p) => p.id, 'property', 'db_schema', ' If both are taken, rename one with db_property_update and property_id.');
+/** The property a call changes: by `property`, its name or ID, or by `property_id`, its ID alone, which reaches a
+ *  property whose name and ID are both another's. */
+function targetFor(properties: Property[], a: Args) {
+  if (a.property_id === undefined) return propertyFor(properties, a.property);
+  if (a.property !== undefined) fail('bad_request', 'Give property or property_id, not both');
+  const id = text(a.property_id, 'property_id');
+  return properties.find((p) => p.id === id) ?? fail('not_found', `No property with the ID ${id}`);
+}
 /** The property a filter or sort names, by `property` (name or ID) or `propertyId` (ID only). Both must name the same
  *  one: otherwise one is quietly ignored, and a view shows rows the caller meant to leave out. */
 function selectedProperty(properties: Property[], o: Record<string, unknown>, what: string) {
@@ -129,10 +138,15 @@ function valueFor(property: Property, value: unknown, members: Doc<'members'>[])
     fail('bad_request', `${property.name} is required: give the row a title`);
   if (['created_time', 'edited_time'].includes(property.type) && typeof value === 'string') return Date.parse(value);
   if (['created_by', 'edited_by'].includes(property.type) && typeof value === 'string') return member(value);
-  // An option named in text is looked for as optionRef looks before the text is read, which takes a name first, so a
-  // name that is another option's ID is refused rather than read as either.
-  if (['select', 'status', 'multi_select'].includes(property.type) && typeof value === 'string')
-    for (const piece of property.type === 'multi_select' ? value.split(',') : [value]) optionRef(property, piece.trim());
+  // Options named in text are found once, as optionRef finds them, and stored by the ID found: read again, an ID could
+  // be another option's name. A multi-select splits its text as parseCell does, keeping names with commas whole.
+  if (['select', 'status'].includes(property.type) && typeof value === 'string' && value.trim()) return option(value.trim());
+  if (property.type === 'multi_select' && typeof value === 'string') {
+    const options = property.settings?.options ?? [];
+    const known = (name: string) => options.some((o) => o.id === name || o.name.toLowerCase() === name.toLowerCase());
+    const picked = joinKnown(value.split(','), known).map((name) => option(name.trim()));
+    return picked.length ? picked : null;
+  }
   // Text from an agent is read strictly: a number that could mean two things is refused, not guessed.
   const parsed = typeof value === 'string' ? strictCell(value, property) : (value as CellValue);
   if (property.type === 'person' && Array.isArray(parsed)) return parsed.map(member);
@@ -140,10 +154,15 @@ function valueFor(property: Property, value: unknown, members: Doc<'members'>[])
   if (property.type === 'multi_select' && Array.isArray(parsed)) return parsed.map(option);
   return parsed;
 }
+/** Refuses a second key for a property, by its name and its ID say: one value would quietly replace the other. */
+function once(values: Values, property: Property, key: string) {
+  if (property.id in values) fail('bad_request', `${key} names ${property.name}, which has a value already in this row; give it once`);
+}
 function valuesFor(properties: Property[], input: unknown, members: Doc<'members'>[]): Values {
   const values: Values = {};
   for (const [name, value] of Object.entries(object(input))) {
     const property = propertyFor(properties, name);
+    once(values, property, name);
     if (automatic(property.type)) fail('bad_request', 'Automatic properties cannot be written');
     values[property.id] = valueFor(property, value, members);
   }
@@ -155,6 +174,7 @@ function presetsFor(properties: Property[], input: unknown, members: Doc<'member
   const values: Values = {};
   for (const [name, value] of Object.entries(object(input))) {
     const property = propertyFor(properties, name);
+    once(values, property, name);
     if (automatic(property.type)) fail('bad_request', 'Automatic properties cannot be preset');
     if (typeof value === 'string' && hasToken(value))
       values[property.id] =
@@ -193,10 +213,17 @@ function filterFor(properties: Property[], raw: unknown, members: Doc<'members'>
         : fail('bad_request', `${op} needs a list of values`);
     return { propertyId: property.id, op, value: raw.map((entry) => choiceFor(property, entry, members)) };
   }
-  let value = ['empty', 'not_empty'].includes(op) ? undefined : valueFor(property, filter.value, members);
+  // An option is resolved once, to its ID: read again, an ID could be another option's name.
+  const options = ['select', 'status', 'multi_select'].includes(property.type);
+  let value =
+    ['empty', 'not_empty'].includes(op)
+      ? undefined
+      : options && property.type !== 'multi_select' && typeof filter.value === 'string'
+        ? choiceFor(property, filter.value, members)
+        : valueFor(property, filter.value, members);
   if (op.includes('contains') && Array.isArray(value)) value = value[0] ?? '';
-  if (['select', 'status', 'multi_select'].includes(property.type) && typeof value === 'string')
-    value = choiceFor(property, value, members);
+  if (property.type === 'multi_select' && typeof value === 'string' && !property.settings?.options?.some((o) => o.id === value))
+    fail('bad_request', `No option ${value} in ${property.name}`);
   return { propertyId: property.id, op, ...(value !== undefined ? { value } : {}) };
 }
 function requestFor(properties: Property[], a: Args, members: Doc<'members'>[]): ViewRequest {
@@ -383,8 +410,13 @@ function changedProperty(p: Property, a: Args): Property {
                     const given = typeof o === 'string' ? { name: o } : onlyKnown(o, 'An option', OPTION_KEYS);
                     const name = text(given.name, 'Option name');
                     const id = given.id === undefined ? undefined : text(given.id, 'Option ID');
+                    const alike = had.filter((x) => x.name.toLowerCase() === name.toLowerCase());
+                    // Two options with this name: picking one would clear the rows that hold the other.
                     const same =
-                      had.find((x) => x.id === id) ?? had.find((x) => x.name.toLowerCase() === name.toLowerCase());
+                      (id === undefined ? undefined : had.find((x) => x.id === id)) ??
+                      (alike.length > 1
+                        ? fail('bad_request', `${alike.length} options of ${p.name} are called ${name}. Give each as {id, name}, with its ID from db_schema.`)
+                        : alike[0]);
                     // An id that names no option, on a name another option has, is a mistake, not a rename.
                     if (id !== undefined && same && same.id !== id)
                       fail('bad_request', `The option ${same.name} has the id ${same.id}, not ${id}`);
@@ -503,9 +535,16 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (['db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action)) {
     const templates = await import('./databaseTemplates');
     const rows = await templates.listTemplatesFor(ctx, me, database._id);
-    const pick = (ref: unknown) => named(rows, text(ref, 'Template'), 'template', 'db_templates');
+    // By `template`, its name or ID, or by `template_id`, its ID alone, which reaches one whose name is another's ID.
+    const pick = (ref: unknown) => {
+      if (a.template_id === undefined)
+        return byRef(rows, text(ref, 'Template'), (t) => t._id, 'template', 'db_templates', ' Or name it by template_id.');
+      if (a.template !== undefined) fail('bad_request', 'Give template or template_id, not both');
+      const id = text(a.template_id, 'template_id');
+      return rows.find((t) => t._id === id) ?? fail('not_found', `No template with the ID ${id}`);
+    };
     if (action === 'db_template_save') {
-      const existing = a.template === undefined ? undefined : pick(a.template);
+      const existing = a.template === undefined && a.template_id === undefined ? undefined : pick(a.template);
       const values =
         a.values === undefined
           ? ((existing?.values ?? {}) as Values)
@@ -644,6 +683,10 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (action === 'db_rows_add') {
     if (!Array.isArray(a.rows) || a.rows.length > 500) fail('bad_request', 'Add up to 500 rows');
     const parent = a.parent === undefined ? undefined : rowIn(ctx, text(a.parent, 'Parent'));
+    // A template by name or ID, as db_template_delete finds one; empty text adds a blank row past the default.
+    const ref = a.template === undefined ? undefined : text(a.template, 'Template');
+    const { listTemplatesFor } = await import('./databaseTemplates');
+    const template = ref ? named(await listTemplatesFor(ctx, me, database._id), ref, 'template', 'db_templates').name : ref;
     const added = await addFor(
       ctx,
       me,
@@ -651,7 +694,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       a.rows.map((r) => valuesFor(database.properties, r, members)),
       a.key_property === undefined ? undefined : propertyFor(database.properties, a.key_property).id,
       a.batch_id === undefined ? undefined : text(a.batch_id, 'Batch ID'),
-      a.template === undefined ? undefined : text(a.template, 'Template'),
+      template,
     );
     // Under a row, as a sub-item is added in the app, in the same undo batch.
     if (parent) for (const id of added.ids) await setParentFor(ctx, me, database._id, id, parent, added.batchId);
@@ -768,7 +811,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       if (next.length !== all.length || new Set(next.map((p) => p.id)).size !== all.length)
         fail('bad_request', 'Order every property once');
     } else {
-      const target = propertyFor(all, a.property);
+      const target = targetFor(all, a);
       if (action === 'db_property_remove') {
         if (target.type === 'title') fail('bad_request', 'Keep the title property');
         next = all.filter((p) => p.id !== target.id);
