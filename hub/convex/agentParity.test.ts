@@ -294,3 +294,40 @@ test('an agent reads, writes and deletes comments on a database row, as a person
   await expect(call('claude@test', 'db_row_comment_delete', { id: hidden })).rejects.toThrow(/No such comment/);
   await expect(call('claude@test', 'db_row_comment', { database, row: hiddenRow, text: 'Hi' })).rejects.toThrow(/No such row/);
 });
+
+test('an agent adds rows under another and moves rows between levels, as sub-items are in the app', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Plan' });
+  const other = await owner.mutation(api.databases.create, { workspaceId, name: 'Other' });
+  const add = async (rows: object[], parent?: string) =>
+    (await call('codex@test', 'db_rows_add', { database, rows, parent })).ids as string[];
+  const parentOf = async (id: string) => (await t.run(async (ctx: any) => ctx.db.get('databaseRows', id))).parentId ?? null;
+
+  const [launch] = await add([{ Name: 'Launch' }]);
+  const [venue, invites] = await add([{ Name: 'Venue' }, { Name: 'Invites' }], launch);
+  expect([await parentOf(venue), await parentOf(invites)]).toEqual([launch, launch]);
+
+  // Moved under a sibling, it takes its own sub-items with it; back to the top with null.
+  const [list] = await add([{ Name: 'Guest list' }], invites);
+  await call('codex@test', 'db_row_move', { database, row: invites, parent: venue });
+  const ancestors = (await t.run(async (ctx: any) => ctx.db.get('databaseRows', list))).ancestors;
+  expect(ancestors).toEqual([launch, venue, invites]);
+  expect(await call('codex@test', 'db_row_move', { database, row: invites, parent: null })).toHaveProperty('batchId');
+  expect(await parentOf(invites)).toBeNull();
+
+  await expect(call('codex@test', 'db_row_move', { database, row: launch, parent: venue })).rejects.toThrow(/its own ancestor/);
+  let deepest = launch;
+  for (let i = 0; i < 4; i++) [deepest] = await add([{ Name: `Level ${i + 2}` }], deepest);
+  await expect(add([{ Name: 'Too deep' }], deepest)).rejects.toThrow(/five levels deep/);
+  const [elsewhere] = (await call('codex@test', 'db_rows_add', { database: other, rows: [{ Name: 'Other row' }] })).ids;
+  await expect(call('codex@test', 'db_row_move', { database, row: venue, parent: elsewhere })).rejects.toThrow(/No such parent/);
+  await expect(call('codex@test', 'db_row_move', { database, row: 'not-a-row', parent: null })).rejects.toThrow(/No such row/);
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_row_move', { database, row: venue, parent: null })).rejects.toThrow(/edit access to docs/);
+  expect(await parentOf(venue)).toBe(launch);
+});

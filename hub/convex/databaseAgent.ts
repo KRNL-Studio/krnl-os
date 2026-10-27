@@ -20,6 +20,7 @@ import {
   visibleView,
 } from './databases';
 import { resolveRelations } from './lib/databaseRelations';
+import { setParentFor } from './databaseSubitems';
 import { databaseRowsFor } from '../server/engine/runtime';
 import {
   automatic,
@@ -60,6 +61,8 @@ async function context(ctx: Ctx, me: Doc<'members'>, a: Args, edit = false) {
     .take(1000);
   return { database, members };
 }
+/** A row id a call gives; setParentFor checks it is a live row of this database. */
+const rowIn = (ctx: Ctx, id: string) => ctx.db.normalizeId('databaseRows', id) ?? fail('not_found', 'No such row');
 function strictCell(value: string, property: Property): CellValue {
   try {
     return parseCell(value, property, { strict: true });
@@ -251,7 +254,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_property_add'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
@@ -332,7 +335,8 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_rows_add') {
     if (!Array.isArray(a.rows) || a.rows.length > 500) fail('bad_request', 'Add up to 500 rows');
-    return addFor(
+    const parent = a.parent === undefined ? undefined : rowIn(ctx, text(a.parent, 'Parent'));
+    const added = await addFor(
       ctx,
       me,
       database._id,
@@ -341,6 +345,15 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       a.batch_id === undefined ? undefined : text(a.batch_id, 'Batch ID'),
       a.template === undefined ? undefined : text(a.template, 'Template'),
     );
+    // Under a row, as a sub-item is added in the app, in the same undo batch.
+    if (parent) for (const id of added.ids) await setParentFor(ctx, me, database._id, id, parent, added.batchId);
+    return added;
+  }
+  if (action === 'db_row_move') {
+    const batchId = crypto.randomUUID();
+    const parent = a.parent === null ? null : rowIn(ctx, text(a.parent, 'Parent'));
+    await setParentFor(ctx, me, database._id, rowIn(ctx, text(a.row, 'Row')), parent, batchId);
+    return { batchId };
   }
   if (action === 'db_update') {
     const optional = (key: string, label: string, max: number) => {

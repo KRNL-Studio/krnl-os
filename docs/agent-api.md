@@ -23,6 +23,7 @@ owner's history.
 | [`db_import_sheet`](#db_import_sheet) | writes | write | yes |
 | [`db_rows_update`](#db_rows_update) | writes | write | yes |
 | [`db_row_page`](#db_row_page) | writes | write | yes |
+| [`db_row_move`](#db_row_move) | writes | no | yes |
 | [`db_row_comments`](#db_row_comments) | reads | no | yes |
 | [`db_row_comment`](#db_row_comment) | writes | no | yes |
 | [`db_row_comment_delete`](#db_row_comment_delete) | writes | no | yes |
@@ -130,11 +131,12 @@ Query compact rows with property names and option labels. Up to 500 rows per pag
 
 ## db_rows_add
 
-Add up to 500 rows of {propertyName:value}. Optional key_property updates matching rows. All writes share one undo batch. Relations accept lists of row titles or IDs; ambiguous titles require IDs. Optional template applies its presets first. Rollups, formulas and automatic properties cannot be written.
+Add up to 500 rows of {propertyName:value}. Optional key_property updates matching rows. Optional parent (a row ID) puts every row added or matched under it as a sub-item, five levels deep at most. All writes share one undo batch. Relations accept lists of row titles or IDs; ambiguous titles require IDs. Optional template applies its presets first. Rollups, formulas and automatic properties cannot be written.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
+| `parent` | string | no | Row ID from db_query to add the rows under. |
 | `rows` | list of object | yes |  |
 | `template` | string | no | Template name; omit for default, empty string for a blank row. Supplied values override presets. |
 | `key_property` | string | no |  |
@@ -190,6 +192,16 @@ Read the row page body and revision/baseVersion. Supplying markdown or exact blo
 | `expectedRevision` | number | no |  |
 | `baseVersion` | number | no |  |
 | `mode` | `replace` or `append` | no |  |
+
+## db_row_move
+
+Move a row under another as a sub-item, or back to the top with parent null. Its own sub-items go with it; five levels deep at most. One undo batch.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `row` | string | yes | Row ID from db_query. |
+| `parent` | string or null | yes | Row ID to move it under, or null for the top. |
 
 ## db_row_comments
 

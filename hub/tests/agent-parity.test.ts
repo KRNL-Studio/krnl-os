@@ -41,6 +41,8 @@ const AGENT: Record<string, string> = {
   'databasePages.comment': 'db_row_comment',
   'databasePages.removeComment': 'db_row_comment_delete',
   'databaseSheets.load': 'db_import_sheet',
+  'databaseSubitems.add': 'db_rows_add',
+  'databaseSubitems.setParent': 'db_row_move',
   'databases.update': 'db_update',
   'docs.create': 'doc_write',
   'docs.restore': 'doc_restore',
@@ -148,8 +150,6 @@ const PEOPLE: Record<string, string> = {
 const TO_BUILD: Record<string, string> = {
   'databaseForms.remove': 'delete a form',
   'databaseForms.save': 'make and change a form',
-  'databaseSubitems.add': 'add a sub-item under a row',
-  'databaseSubitems.setParent': 'move a row under another, or to the top',
   'databaseTemplates.configure': "set a database's default template",
   'databaseTemplates.duplicate': 'duplicate a template',
   'databaseTemplates.remove': 'delete a template',
