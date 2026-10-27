@@ -13,7 +13,7 @@ export type ReleaseState = 'draft' | 'approved' | 'scheduled' | 'publishing' | '
 export type Release = { id: string; title: string; slug: string; summary: string; body: string; kind: Kind; state: ReleaseState; audience: string; version: string; entryIds: string[]; revision: number; approvedRevision: number | null; updatedAt: number; publishedAt: number | null; scheduledAt: number | null; heroUrl: string; variants: Record<string, { title: string; body: string; scheduledAt?: number | null }> };
 export type Destination = { id: string; kind: string; name: string; enabled: boolean; configured: boolean; lastError?: string };
 export type Delivery = { id: string; releaseId: string; destinationId: string; revision: number; state: 'pending' | 'processing' | 'published' | 'failed' | 'needs_check'; attempts: number; scheduledAt: number; remoteUrl: string | null; error: string | null; updatedAt: number };
-export type Product = { id: string; name: string; slug: string; timezone: string; autoPublishOnDeploy: boolean };
+export type Product = { id: string; name: string; slug: string; timezone: string; autoPublishOnDeploy: boolean; repository?: string };
 export type Snapshot = { products: Product[]; entries: Entry[]; releases: Release[]; destinations: Destination[]; deliveries: Delivery[]; audiences: { id: string; name: string }[] };
 type Result<T> = { ok: boolean; data?: T; error?: { code: string; message: string } };
 

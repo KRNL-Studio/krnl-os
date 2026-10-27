@@ -466,7 +466,7 @@ async function world() {
       accountType: 'User',
       addedBy: aliceM,
     });
-    await ctx.db.insert('githubRepos', {
+    const githubRepoId = await ctx.db.insert('githubRepos', {
       workspaceId: W,
       projectId: P1,
       installationId: 1,
@@ -476,6 +476,16 @@ async function world() {
       private: true,
       automation: false,
       addedBy: aliceM,
+    });
+    await ctx.db.insert('releaseFeeds', {
+      workspaceId: W,
+      projectId: P1,
+      productId: `product-${A}`,
+      githubRepoId,
+      repoId: 1,
+      mode: 'pulls',
+      addedBy: aliceM,
+      last: { at: 1, ok: true, message: `1 captured ${A}` },
     });
     await ctx.db.insert('githubLinks', {
       workspaceId: W,
