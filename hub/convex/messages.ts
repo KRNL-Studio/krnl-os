@@ -371,23 +371,30 @@ export const edit = mutation({
   returns: v.object(reach),
   handler: async (ctx, { id, body }) => {
     const { m, me, channel } = await own(ctx, id);
-    if (m.authorId !== me._id) fail('forbidden', 'You can only edit your own messages');
-    if (isDeleted(m)) fail('bad_request', 'That message was deleted, so it cannot be edited');
-    await assertCanWrite(ctx, me, m);
-    const clean = body.trim();
-    if (!clean) fail('bad_request', 'A message cannot be empty; delete it instead');
-    if (clean.length > 20000) fail('bad_request', 'That message is too long');
-    const found = await mentionsIn(ctx, me, channel, clean);
-    await ctx.db.patch('messages', id, { body: clean, mentions: found.mentions, editedAt: Date.now() });
-    const before = new Set<Id<'members'>>(m.mentions);
-    const fresh = found.hear.filter((x) => !before.has(x._id));
-    const message = { ...m, body: clean, mentions: found.mentions };
-    await tellMentioned(ctx, me, message, fresh, await whereOf(ctx, channel), plain(clean, found.names), new Set([me._id]));
-    if (m.noOneAsked && fresh.length) await ctx.db.patch('messages', id, { noOneAsked: undefined });
-    await addressAgents(ctx, me, channel, message, fresh);
-    return { notTold: found.notTold.filter((x) => !before.has(x.id)), nobodyTold: false };
+    return await editMessage(ctx, me, m, channel, body);
   },
 });
+
+/** Edit a message, as the app and the agent API both do it: only its author, while they may still write in its
+ *  channel. Returns who the new mentions did not reach. */
+export async function editMessage(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'messages'>, channel: Doc<'channels'>, body: string) {
+  const id = m._id;
+  if (m.authorId !== me._id) fail('forbidden', 'You can only edit your own messages');
+  if (isDeleted(m)) fail('bad_request', 'That message was deleted, so it cannot be edited');
+  await assertCanWrite(ctx, me, m);
+  const clean = body.trim();
+  if (!clean) fail('bad_request', 'A message cannot be empty; delete it instead');
+  if (clean.length > 20000) fail('bad_request', 'That message is too long');
+  const found = await mentionsIn(ctx, me, channel, clean);
+  await ctx.db.patch('messages', id, { body: clean, mentions: found.mentions, editedAt: Date.now() });
+  const before = new Set<Id<'members'>>(m.mentions);
+  const fresh = found.hear.filter((x) => !before.has(x._id));
+  const message = { ...m, body: clean, mentions: found.mentions };
+  await tellMentioned(ctx, me, message, fresh, await whereOf(ctx, channel), plain(clean, found.names), new Set([me._id]));
+  if (m.noOneAsked && fresh.length) await ctx.db.patch('messages', id, { noOneAsked: undefined });
+  await addressAgents(ctx, me, channel, message, fresh);
+  return { notTold: found.notTold.filter((x) => !before.has(x.id)), nobodyTold: false };
+}
 
 export const remove = mutation({
   args: { id: v.id('messages') },

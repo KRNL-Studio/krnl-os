@@ -32,6 +32,7 @@ owner's history.
 | [`thread`](#thread) | reads | no | yes |
 | [`resolve`](#resolve) | writes | no | yes |
 | [`delete_message`](#delete_message) | writes | no | yes |
+| [`message_edit`](#message_edit) | writes | no | yes |
 | [`issues`](#issues) | reads | read | yes |
 | [`issue`](#issue) | reads | read | yes |
 | [`issue_add`](#issue_add) | writes | no | yes |
@@ -70,6 +71,7 @@ owner's history.
 | [`file_read`](#file_read) | reads | read | yes |
 | [`summon`](#summon) | writes | no | yes |
 | [`runs`](#runs) | reads | no | yes |
+| [`run_cancel`](#run_cancel) | writes | no | yes |
 
 ## db_list
 
@@ -266,6 +268,15 @@ Delete one of your own messages by id (for a mistaken or duplicate post). Only m
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `id` | string | yes |  |
+
+## message_edit
+
+Edit one of your own messages by id, while you can still write in its channel. Mentions work as in post: anyone mentioned for the first time is told, and the reply says who could not be.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | yes | The message id, from post or messages. |
+| `text` | string | yes | The whole new text. |
 
 ## issues
 
@@ -714,3 +725,11 @@ Recent agent runs and how they went.
 | --- | --- | --- | --- |
 | `to` | string | no |  |
 | `status` | string | no |  |
+
+## run_cancel
+
+Cancel a queued or running run by id (from runs or summon). Needs edit access to agents in its project. Says whether it was still going.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | yes | The run id. |

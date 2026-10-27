@@ -16,7 +16,7 @@ import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { assertCanWrite, postMessage, removeMessage } from './messages';
+import { assertCanWrite, editMessage, postMessage, removeMessage } from './messages';
 import { commentOn, createIssue, shown, updateIssue, validPriority } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc } from './docs';
@@ -27,7 +27,7 @@ import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
-import { defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
+import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
@@ -1797,6 +1797,25 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const started = run.unstarted === true;
     if (tail !== undefined || beat || started) await ctx.db.patch('runs', run._id, { ...(tail !== undefined ? { tail } : {}), ...(beat ? { heartbeatAt: now } : {}), ...(started ? { unstarted: undefined } : {}) });
     return { status: run.status, acted: !!run.actedAt };
+  },
+
+  async message_edit(ctx, me, a) {
+    const id = ctx.db.normalizeId('messages', need(a, 'id'));
+    const m = id ? await ctx.db.get('messages', id) : null;
+    const channel = m && m.workspaceId === me.workspaceId ? await ctx.db.get('channels', m.channelId) : null;
+    if (!m || !channel) fail('not_found', 'No such message');
+    const { notTold } = await editMessage(ctx, me, m, channel, await linkMentions(ctx, me, need(a, 'text')));
+    return {
+      ok: true,
+      ...(notTold.length ? { notTold: notTold.map((x) => x.name), notToldWhy: 'They cannot see this channel, so they were not told.' } : {}),
+    };
+  },
+
+  async run_cancel(ctx, me, a) {
+    const id = ctx.db.normalizeId('runs', need(a, 'id'));
+    const run = id ? await ctx.db.get('runs', id) : null;
+    if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
+    return { cancelled: await cancelRun(ctx, me, run) };
   },
 };
 

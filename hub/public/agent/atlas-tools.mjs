@@ -166,6 +166,7 @@ const tools = [
   T('thread', 'Read a whole thread by message id.', { id: { type: 'string' } }, ['id']),
   T('resolve', 'Mark a question as answered.', { id: { type: 'string' } }, ['id']),
   T('delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post). Only messages you posted, never anyone else\'s.', { id: { type: 'string' } }, ['id']),
+  T('message_edit', 'Edit one of your own messages by id, while you can still write in its channel. Mentions work as in post: anyone mentioned for the first time is told, and the reply says who could not be.', { id: { type: 'string', description: 'The message id, from post or messages.' }, text: { type: 'string', description: 'The whole new text.' } }, ['id', 'text']),
   T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.', {
     project: { type: 'string' },
     folder: { type: 'string' },
@@ -326,6 +327,7 @@ const tools = [
     cwd: { type: 'string', description: 'Working directory on that device; must be one its runner allows.' },
   }, ['to', 'prompt']),
   T('runs', 'Recent agent runs and how they went.', { to: { type: 'string' }, status: { type: 'string' } }),
+  T('run_cancel', 'Cancel a queued or running run by id (from runs or summon). Needs edit access to agents in its project. Says whether it was still going.', { id: { type: 'string', description: 'The run id.' } }, ['id']),
 ];
 
 

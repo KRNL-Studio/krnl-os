@@ -273,20 +273,25 @@ export const cancel = mutation({
   handler: async (ctx, { runId }) => {
     const run = await ctx.db.get('runs', runId);
     if (!run) fail('not_found', 'No such run');
-    const me = await requireMember(ctx, run.workspaceId);
-    const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
-    // A run about something in a folder I cannot open is not there for me, whatever my project access. The
-    // device's owner keeps the recovery authority it has in `release`.
-    if (key?.createdBy !== me._id && !(await reach(ctx, me).runFoldersOpen(run))) fail('not_found', 'No such run');
-    await assertCan(ctx, me, run.projectId, 'agents', 'edit');
-    if (run.status !== 'queued' && run.status !== 'running') return null;
-    // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were
-    // marked as held (in flight at a deploy) is marked now, so it keeps its device held once it is not running.
-    const mark = run.status === 'running' && !run.heldOn && key && foreignRun(run, key) && heldRun(run) ? { heldOn: key._id, foreignHold: true } : {};
-    await ctx.db.patch('runs', runId, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined, ...mark });
+    await cancelRun(ctx, await requireMember(ctx, run.workspaceId), run);
     return null;
   },
 });
+
+/** Cancel a queued or running run, as the app and the agent API both do it. Returns whether it was going. */
+export async function cancelRun(ctx: MutationCtx, me: Doc<'members'>, run: Doc<'runs'>) {
+  const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
+  // A run about something in a folder I cannot open is not there for me, whatever my project access. The
+  // device's owner keeps the recovery authority it has in `release`.
+  if (key?.createdBy !== me._id && !(await reach(ctx, me).runFoldersOpen(run))) fail('not_found', 'No such run');
+  await assertCan(ctx, me, run.projectId, 'agents', 'edit');
+  if (run.status !== 'queued' && run.status !== 'running') return false;
+  // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were
+  // marked as held (in flight at a deploy) is marked now, so it keeps its device held once it is not running.
+  const mark = run.status === 'running' && !run.heldOn && key && foreignRun(run, key) && heldRun(run) ? { heldOn: key._id, foreignHold: true } : {};
+  await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined, ...mark });
+  return true;
+}
 
 /** The device's owner lets go of a run its device is still held to: one whose runner was stopped or
  *  killed, or whose process left something going, so it was never let go of. Only its owner may, from
