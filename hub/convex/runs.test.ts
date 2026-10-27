@@ -75,13 +75,13 @@ test('a project editor outside a restricted folder can neither see nor cancel it
 
 test('the issue a run is about is not deleted while the run waits, so its words never leave the folder (AG-2, KOB-35)', async () => {
   const { t, owner, priya, workspaceId, runId, issue } = await restrictedRun();
-  await expect(owner.mutation(api.issues.remove, { issueId: issue.id })).rejects.toThrow(/Stop the runs on this first/);
+  await expect(owner.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: issue.id }, confirm: issue.key })).rejects.toThrow(/Stop the runs on this first/);
   expect(await priya.query(api.runs.list, { workspaceId })).toEqual([]);
   await expect(priya.mutation(api.runs.cancel, { runId })).rejects.toThrow(/No such run/);
   // Owners are never shut out of a folder, so they still see it, and once it is stopped it goes with the issue.
   expect((await owner.query(api.runs.list, { workspaceId })).map((r) => r.run._id)).toEqual([runId]);
   await owner.mutation(api.runs.cancel, { runId });
-  await owner.mutation(api.issues.remove, { issueId: issue.id });
+  await owner.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: issue.id }, confirm: issue.key });
   await t.finishAllScheduledFunctions(() => {});
   expect(await owner.query(api.runs.list, { workspaceId })).toEqual([]);
 });

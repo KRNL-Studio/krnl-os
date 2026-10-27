@@ -22,6 +22,7 @@ import { ConfirmDialog } from '@/databases/Confirm';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportCard } from '@/export/ExportCard';
+import { SettingsArchive } from '@/pages/SettingsArchive';
 import { errorText } from '@/lib/errors';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -33,6 +34,7 @@ const TABS = [
   { key: 'members', label: 'Members & access' },
   { key: 'codes', label: 'Room codes', admin: true },
   { key: 'agents', label: 'Devices', admin: true },
+  { key: 'archive', label: 'Archive', admin: true },
   { key: 'export', label: 'Export' },
 ];
 
@@ -77,6 +79,7 @@ export function Settings() {
           {tab === 'members' && <Members />}
           {tab === 'codes' && isAdmin(w) && <Codes />}
           {tab === 'agents' && isAdmin(w) && <AgentKeys />}
+          {tab === 'archive' && isAdmin(w) && <SettingsArchive />}
           {tab === 'export' && <Exports />}
         </section>
       </div>

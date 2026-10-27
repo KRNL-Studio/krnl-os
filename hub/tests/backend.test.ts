@@ -40,7 +40,7 @@ async function world() {
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'ROG Coordination' });
-  const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Delete me' });
+  const { id: issueId, key: issueKey } = await owner.mutation(api.issues.create, { projectId, title: 'Delete me' });
   const identity = { tokenIdentifier: 'test|Rohit', subject: 'Rohit', issuer: 'test' };
   const requests: string[] = [];
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -56,13 +56,13 @@ async function world() {
     return Response.json({ results });
   });
   const client = new ConvexReactClient('', { realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
-  return { t, owner, workspaceId, projectId, issueId, client, requests };
+  return { t, owner, workspaceId, projectId, issueId, issueKey, client, requests };
 }
 
 test.each(['active', 'inactive', 'inactive broadcast'] as const)(
   'an %s issue list sees a delete without a reload',
   async (mode) => {
-    const { t, owner, projectId, issueId, client } = await world();
+    const { t, owner, projectId, issueId, issueKey, client } = await world();
     const query = nameOf(api.issues.list);
     const args = { projectId };
     let off = client.subscribe(query, args, () => {});
@@ -72,10 +72,10 @@ test.each(['active', 'inactive', 'inactive broadcast'] as const)(
 
     if (mode === 'inactive broadcast') {
       t.notices.length = 0;
-      await owner.mutation(api.issues.remove, { issueId });
+      await owner.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: issueId }, confirm: issueKey });
       for (const notice of t.notices) broadcasts.get(notice.topic)?.({ payload: { tables: notice.tables } });
     } else {
-      await client.mutation(api.issues.remove, { issueId });
+      await client.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: issueId }, confirm: issueKey });
     }
     if (mode !== 'active') off = client.subscribe(query, args, () => {});
     await expect.poll(rows, { timeout: 10_000 }).toEqual([]);
@@ -101,7 +101,7 @@ test('an unrelated write leaves an inactive issue list cached', async () => {
 });
 
 test('a delete during an inactive query fetch cannot restore the old row', async () => {
-  const { t, owner, projectId, issueId, client } = await world();
+  const { t, owner, projectId, issueId, issueKey, client } = await world();
   const query = nameOf(api.issues.list);
   const args = { projectId };
   let off = client.subscribe(query, args, () => {});
@@ -130,7 +130,7 @@ test('a delete during an inactive query fetch cannot restore the old row', async
   await arrived.promise; // the old list's response is held in transit
   off();
   t.notices.length = 0;
-  await owner.mutation(api.issues.remove, { issueId });
+  await owner.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: issueId }, confirm: issueKey });
   broadcast();
   off = client.subscribe(query, args, () => {});
   release.resolve();

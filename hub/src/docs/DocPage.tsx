@@ -12,6 +12,7 @@ import {
   Pencil,
   Send,
   Settings2,
+  Trash2,
 } from 'lucide-react';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { toast } from 'sonner';
@@ -23,6 +24,8 @@ import { downloadFile } from '@/knowledge/templates';
 
 import { Button } from '@/components/ui/button';
 import { TitleField } from '@/components/TitleField';
+import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
+import { mayDeleteForever } from '@/lib/deleteForever';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -104,6 +107,7 @@ function DocumentPage() {
   const exportPage = useAction(api.knowledge.exportPage);
   const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [jsonOpen, setJsonOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -242,7 +246,7 @@ function DocumentPage() {
         <Empty
           title="This doc is archived"
           action={
-            <div className="flex gap-2">
+            <div className="flex flex-wrap justify-center gap-2">
               {canEdit && (
                 <Button
                   disabled={busy}
@@ -261,6 +265,11 @@ function DocumentPage() {
                   Restore document
                 </Button>
               )}
+              {canEdit && !doc.databaseRowId && !doc.databaseTemplateId && mayDeleteForever(w, doc.createdBy) && (
+                <Button variant="outline" className="text-destructive" onClick={() => setDeleteOpen(true)}>
+                  <Trash2 /> Delete forever
+                </Button>
+              )}
               <Button variant="outline" render={<Link to={back} />}>
                 Back to docs
               </Button>
@@ -269,6 +278,12 @@ function DocumentPage() {
         >
           It is out of the list, and nobody can edit it until it is restored.
         </Empty>
+        <DeleteForeverDialog
+          target={{ kind: 'doc', id: doc._id }}
+          open={deleteOpen}
+          onOpenChange={setDeleteOpen}
+          onDeleted={() => navigate(back)}
+        />
       </>
     );
   }
