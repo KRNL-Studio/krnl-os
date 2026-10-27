@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { ArrowLeft, Archive, Check, X } from 'lucide-react';
+import { ArrowLeft, Archive, Check } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { SelectionBar } from '@/components/SelectionBar';
 import { optionSwatch } from './presentation';
 import { PropertyIcon } from './PropertyIcon';
 import { bulkEditable } from './bulk';
@@ -40,10 +41,7 @@ export function BulkBar({
     }
   };
   return (
-    <div className="db-bulk-bar" role="toolbar" aria-label="Selected rows">
-      <span className="db-bulk-count tabular-nums" aria-live="polite">
-        {count.toLocaleString('en-IN')} selected
-      </span>
+    <SelectionBar count={count} label="Selected rows" onClear={onClear}>
       {editable && (
         <>
           <SetProperty
@@ -58,17 +56,7 @@ export function BulkBar({
           </Button>
         </>
       )}
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        className="ml-auto"
-        aria-label="Clear selection"
-        title="Clear selection (Esc)"
-        onClick={onClear}
-      >
-        <X />
-      </Button>
-    </div>
+    </SelectionBar>
   );
 }
 

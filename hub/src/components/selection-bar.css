@@ -1,0 +1,28 @@
+/* Floats over the bottom of its list while rows are checked, so the rows never move (KOB-52). */
+.selection-bar {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  min-height: 40px;
+  padding: 3px 4px 3px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: var(--shadow-raised);
+  font-size: 13px;
+}
+.selection-bar > .ml-auto {
+  margin-left: 8px;
+}
+.selection-count {
+  margin-right: 8px;
+  font-weight: 600;
+}
