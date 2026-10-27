@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+
+/* Deleting for good, as a person does it (KOB-35). In a workspace of its own: an archived page from the project's
+   Archive; a board restored from there; a channel renamed, archived, restored and deleted from its settings; a
+   database from its menu; an issue from its page; and a project archived from its settings, its knowledge moved
+   to another project, then deleted from Settings, Archive. Each step is read back from the API. Run it with and
+   without --phone. */
+
+export default async ({ page, url, state, settle, shot, rpc }) => {
+  assert.equal(state.preview, false, 'needs the real local app');
+  const phone = (page.viewportSize()?.width ?? 1280) < 500;
+  const tag = phone ? '-phone' : '';
+  const workspaceId = await rpc('mutation', 'workspaces:create', { name: phone ? 'Quarry (phone)' : 'Quarry' });
+  const projectId = await rpc('mutation', 'projects:create', { workspaceId, name: 'Plans' });
+  const base = `/w/${workspaceId}/p/${projectId}`;
+  const main = page.getByRole('main');
+  const dialog = page.getByRole('dialog');
+  const noSideways = async (where) =>
+    assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)) <= 1, `${where} scrolls sideways`);
+  /** Types the name the dialog asks for and deletes, then waits for the dialog to close. */
+  const confirm = async (name, picture) => {
+    await dialog.getByText('What goes with it').waitFor();
+    await dialog.getByLabel(`Type ${name} to confirm`).fill(name);
+    await noSideways('the delete dialog');
+    const button = dialog.getByRole('button', { name: 'Delete forever' });
+    assert.ok(await button.isEnabled(), 'Delete forever stays off with the name typed');
+    // The button fades in over 150 ms; let the picture show it as a person sees it.
+    await page.waitForTimeout(300);
+    if (picture) await shot(`${picture}${tag}`);
+    await dialog.getByRole('button', { name: 'Delete forever' }).click();
+    await dialog.waitFor({ state: 'detached' });
+  };
+
+  /* ---- an archived page, deleted from the project's Archive */
+  const docId = await rpc('mutation', 'docs:create', { workspaceId, projectId, title: 'Old brief' });
+  await rpc('mutation', 'docs:update', { docId, archived: true });
+  const boardId = await rpc('mutation', 'boards:create', { workspaceId, projectId, name: 'Old map' });
+  await rpc('mutation', 'boards:update', { boardId, archived: true });
+  await page.goto(url(`${base}/archive`));
+  await settle();
+  await main.getByText('What is archived in Plans.', { exact: false }).waitFor();
+  await main.getByRole('region', { name: 'Pages' }).getByText('Old brief').waitFor();
+  await main.getByRole('region', { name: 'Boards' }).getByText('Old map').waitFor();
+  await noSideways('the project archive');
+  await shot(`archive-project${tag}`);
+  await main.getByRole('button', { name: 'Delete Old brief forever' }).click();
+  await confirm('Old brief', 'delete-doc-dialog');
+  await main.getByText('Old brief').waitFor({ state: 'detached' });
+  assert.equal(await rpc('query', 'docs:get', { docId }), null, 'the page is still there');
+
+  /* ---- an archived board, restored */
+  await main.getByRole('button', { name: 'Restore Old map' }).click();
+  await main.getByText('Old map').waitFor({ state: 'detached' });
+  const { boards } = await rpc('query', 'boards:list', { workspaceId, projectId });
+  assert.ok(boards.some((b) => b._id === boardId), 'the board is not back');
+
+  /* ---- a channel: renamed, archived, restored, deleted, from its settings */
+  const ws = await rpc('query', 'workspaces:get', { workspaceId });
+  const channelId = await rpc('mutation', 'channels:create', { workspaceId, projectId, name: 'venues' });
+  await rpc('mutation', 'messages:send', { channelId, body: 'Shortlist of venues' });
+  await page.goto(url(`${base}/chat/${channelId}`));
+  await settle();
+  await page.getByRole('button', { name: '#venues settings' }).click();
+  await dialog.getByLabel('Name').fill('venue-shortlist');
+  await dialog.getByLabel('Topic').fill('Where the launch happens');
+  await shot(`channel-settings${tag}`);
+  await dialog.getByRole('button', { name: 'Save' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  const renamed = (await rpc('query', 'workspaces:get', { workspaceId })).channels.find((c) => c._id === channelId);
+  assert.deepEqual([renamed?.name, renamed?.topic], ['venue-shortlist', 'Where the launch happens']);
+  await page.getByRole('button', { name: '#venue-shortlist settings' }).click();
+  await dialog.getByRole('button', { name: 'Archive channel' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  await page.waitForURL((u) => !u.pathname.endsWith(channelId));
+  assert.ok(!(await rpc('query', 'workspaces:get', { workspaceId })).channels.some((c) => c._id === channelId), 'still listed');
+  await page.goto(url(`${base}/archive`));
+  await settle();
+  await main.getByRole('region', { name: 'Channels' }).getByText('#venue-shortlist').waitFor();
+  await main.getByRole('button', { name: 'Restore #venue-shortlist' }).click();
+  await main.getByText('#venue-shortlist').waitFor({ state: 'detached' });
+  assert.ok((await rpc('query', 'workspaces:get', { workspaceId })).channels.some((c) => c._id === channelId), 'not restored');
+  await page.goto(url(`${base}/chat/${channelId}`));
+  await settle();
+  await page.getByRole('button', { name: '#venue-shortlist settings' }).click();
+  await dialog.getByRole('button', { name: 'Delete forever' }).click();
+  await confirm('#venue-shortlist', 'delete-channel-dialog');
+  await page.waitForURL((u) => !u.pathname.endsWith(channelId));
+  assert.equal(await rpc('query', 'messages:channel', { channelId }).catch(() => null), null, 'the channel is still there');
+  // #general takes no rename, archive or delete.
+  const general = ws.channels.find((c) => c.projectId === projectId && c.name === 'general');
+  await page.goto(url(`${base}/chat/${general._id}`));
+  await settle();
+  await page.getByRole('button', { name: '#general settings' }).click();
+  assert.equal(await dialog.getByLabel('Name').count(), 0, '#general can be renamed');
+  assert.equal(await dialog.getByRole('button', { name: 'Archive channel' }).count(), 0, '#general can be archived');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached' });
+
+  /* ---- a database, from its menu */
+  const databaseId = await rpc('mutation', 'databases:create', { workspaceId, projectId, name: 'Suppliers' });
+  await page.goto(url(`${base}/databases/${databaseId}`));
+  await settle();
+  await page.getByRole('button', { name: 'Database actions' }).first().click();
+  await page.getByRole('menuitem', { name: 'Delete forever' }).click();
+  await confirm('Suppliers', 'delete-database-dialog');
+  await page.waitForURL((u) => u.pathname.endsWith('/docs'));
+  assert.equal(await rpc('query', 'databases:get', { databaseId }).catch(() => null), null, 'the database is still there');
+
+  /* ---- an issue, from its page, by its key */
+  const { id: issueId, key } = await rpc('mutation', 'issues:create', { projectId, title: 'Book the hall' });
+  await page.goto(url(`${base}/issues/${issueId}`));
+  await settle();
+  await page.getByRole('button', { name: 'Delete issue' }).click();
+  await confirm(key);
+  await page.waitForURL((u) => !u.pathname.endsWith(issueId));
+  assert.equal(await rpc('query', 'issues:get', { issueId }).catch(() => null), null, 'the issue is still there');
+
+  /* ---- a project: archived from its settings, its knowledge moved, then deleted from Settings, Archive */
+  const spare = await rpc('mutation', 'projects:create', { workspaceId, name: 'Spare' });
+  const kept = await rpc('mutation', 'docs:create', { workspaceId, projectId: spare, title: 'Keep this' });
+  await page.goto(url(`/w/${workspaceId}/p/${spare}`));
+  await settle();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Archive Spare' }).scrollIntoViewIfNeeded();
+  await dialog.getByRole('button', { name: 'Archive Spare' }).click();
+  await page.waitForURL((u) => u.pathname.endsWith('/settings/archive'));
+  await settle();
+  await main.getByRole('heading', { name: 'Archived projects' }).waitFor();
+  await noSideways('Settings, Archive');
+  await shot(`settings-archive${tag}`);
+  await main.getByRole('button', { name: 'Delete Spare forever' }).click();
+  await dialog.getByText('Keep its docs, databases and boards').waitFor();
+  await dialog.getByLabel('Move them to').selectOption({ label: 'Plans' });
+  await shot(`delete-project-move${tag}`);
+  await dialog.getByRole('button', { name: 'Move them' }).click();
+  for (let i = 0; i < 50; i++) {
+    if ((await rpc('query', 'docs:get', { docId: kept }))?.doc.projectId === projectId) break;
+    await page.waitForTimeout(200);
+    assert.ok(i < 49, 'the page did not move');
+  }
+  await dialog.getByRole('status').filter({ hasText: 'Moved to Plans, in a folder named Spare.' }).waitFor();
+  assert.equal(await dialog.getByRole('button', { name: 'Move them' }).count(), 0, 'a finished move offers itself again');
+  await confirm('Spare', 'delete-project-dialog');
+  for (let i = 0; i < 50; i++) {
+    const left = (await rpc('query', 'workspaces:get', { workspaceId })).projects.some((p) => p.project._id === spare);
+    if (!left) break;
+    await page.waitForTimeout(200);
+    assert.ok(i < 49, 'the project is still there');
+  }
+  await main.getByText('No project is archived.').waitFor();
+  assert.notEqual(await rpc('query', 'docs:get', { docId: kept }), null, 'the moved page went with the project');
+  await shot(`settings-archive-empty${tag}`);
+};

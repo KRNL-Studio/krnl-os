@@ -14,7 +14,6 @@ import { takeVisible } from './lib/scan';
 import { addActivity } from './lib/issueActivity';
 import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
-import { deleteAskedFor } from './deleteForever';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
@@ -728,19 +727,6 @@ export const comment = mutation({
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
     await commentOn(ctx, me, issueId, body);
-    return null;
-  },
-});
-
-export const remove = mutation({
-  args: { issueId: v.id('issues') },
-  returns: v.null(),
-  handler: async (ctx, { issueId }) => {
-    const issue = await ctx.db.get('issues', issueId);
-    if (!issue) fail('not_found', 'No such issue');
-    // Deleting is editing: the issue's current project access and folder decide it, then whoever filed it or an
-    // owner or admin may. Everything filed under it goes too (media, pins, GitHub links, finished runs), in batches.
-    await deleteAskedFor(ctx, await requireMember(ctx, issue.workspaceId), { kind: 'issue', id: issueId });
     return null;
   },
 });

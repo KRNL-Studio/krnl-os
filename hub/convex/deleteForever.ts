@@ -288,16 +288,6 @@ export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: 
   return { done: done.done };
 }
 
-/**
- * The same, for a caller that has asked in its own words already: the issue page's Delete (`issues.remove`),
- * until its dialog lists what goes and asks for the key.
- */
-export async function deleteAskedFor(ctx: MutationCtx, me: Doc<'members'>, t: Target) {
-  await allowed(ctx, me, t);
-  const done = await purge(ctx, t, { by: me._id });
-  return { done: done.done };
-}
-
 /** Deletes a doc, database, board, channel, issue or archived project for good, with everything in it. */
 export const remove = mutation({
   args: { target, confirm: v.string() },

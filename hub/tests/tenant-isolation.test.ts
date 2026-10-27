@@ -209,6 +209,9 @@ async function seed() {
   const docId = await alice.mutation(api.docs.create, { workspaceId, projectId, title: `Doc ${CANARY} ${FIND}` });
   await alice.mutation(api.folders.file, { kind: 'doc', id: docId, folderId });
   const boardId = await alice.mutation(api.boards.create, { workspaceId, projectId, name: `Board ${CANARY}` });
+  // Archived, so a project's Archive page has a board of A's to keep from others (KOB-35).
+  const archivedBoard = await alice.mutation(api.boards.create, { workspaceId, projectId, name: `Archived board ${CANARY}` });
+  await alice.mutation(api.boards.update, { boardId: archivedBoard, archived: true });
   const databaseId = await alice.mutation(api.databases.create, {
     workspaceId,
     projectId,

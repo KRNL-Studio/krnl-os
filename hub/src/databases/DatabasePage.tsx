@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
-import { useParams } from 'react-router';
+import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
@@ -29,6 +29,8 @@ import {
 } from 'lucide-react';
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { errorText } from '@/lib/errors';
+import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
+import { mayDeleteForever } from '@/lib/deleteForever';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
 import { sanitizeFilter } from './filterRules';
@@ -98,7 +100,31 @@ function writeDraft(key: string, value: ViewConfig | undefined) {
 
 export function DatabasePage() {
   const { databaseId } = useParams();
-  return <Database key={databaseId} databaseId={databaseId as Id<'databases'>} />;
+  const id = databaseId as Id<'databases'>;
+  const navigate = useNavigate();
+  // Deleting it for good from here (KOB-35). The database stops showing as the delete is sent, so none of its
+  // queries fails once it has gone, and comes back only if the delete fails.
+  const [deleting, setDeleting] = useState<{ leaveTo: string; going: boolean } | null>(null);
+  return (
+    <>
+      {deleting?.going ? (
+        <PageHeader title="Deleting…" />
+      ) : (
+        <Database key={databaseId} databaseId={id} onDelete={(leaveTo) => setDeleting({ leaveTo, going: false })} />
+      )}
+      {deleting && (
+        <DeleteForeverDialog
+          target={{ kind: 'database', id }}
+          open
+          onOpenChange={(open) => {
+            if (!open) setDeleting((d) => (d?.going ? d : null));
+          }}
+          onDeleting={(going) => setDeleting((d) => d && { ...d, going })}
+          onDeleted={() => navigate(deleting.leaveTo)}
+        />
+      )}
+    </>
+  );
 }
 
 const viewTypes: { type: ViewType | 'form'; label: string; hint: string; icon: ReactNode }[] = [
@@ -111,7 +137,7 @@ const viewTypes: { type: ViewType | 'form'; label: string; hint: string; icon: R
   { type: 'form', label: 'Form', hint: 'Public intake form', icon: <FormInput /> },
 ];
 
-function Database({ databaseId }: { databaseId: Id<'databases'> }) {
+function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDelete: (leaveTo: string) => void }) {
   const data = useQuery(api.databases.open, { databaseId }) as DatabaseData | undefined;
   const [viewId, setViewId] = useState<string>();
   const [addingView, setAddingView] = useState(false);
@@ -310,6 +336,9 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
               view={view}
               action={action}
               setAction={setAction}
+              onDelete={() =>
+                onDelete(`/w/${data.database.workspaceId}${data.database.projectId ? `/p/${data.database.projectId}` : ''}/docs`)
+              }
               onViewActions={
                 canEdit || view.visibility === 'personal'
                   ? () => {
@@ -489,10 +518,13 @@ export function DatabaseView({
   settingsEditable,
   initialSource,
   onViewActions,
+  onDelete,
   action: controlledAction,
   setAction: setControlledAction,
 }: {
   onViewActions?: () => void;
+  /** Offers Delete forever, on the database's own page. */
+  onDelete?: () => void;
   data: DatabaseData;
   view: Doc<'databaseViews'>;
   onConfig?: (config: ViewConfig) => void;
@@ -537,6 +569,7 @@ export function DatabaseView({
   const backend = useConvex();
   const undo = useMutation(api.databases.undo);
   const databaseId = data.database._id;
+  const w = useWorkspace();
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
   // Archived agents still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
@@ -840,6 +873,14 @@ export function DatabaseView({
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onClick={onViewActions}>Manage view</DropdownMenuItem>
+                </>
+              )}
+              {onDelete && data.canEdit && mayDeleteForever(w, data.database.createdBy) && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem variant="destructive" onClick={onDelete}>
+                    Delete forever
+                  </DropdownMenuItem>
                 </>
               )}
             </>

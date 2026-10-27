@@ -1,0 +1,291 @@
+import { useState } from 'react';
+import { useAction, useMutation, useQuery } from 'convex/react';
+import { Hash, RotateCcw, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { NativeSelect } from '@/components/NativeSelect';
+import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
+import { ProjectMark } from '@/shell/ProjectMark';
+import { useWorkspace } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+
+type Project = Omit<Doc<'projects'>, 'whatChanged' | 'whatChangedLease'>;
+type Deleting = { kind: 'project'; project: Project } | { kind: 'channel'; id: Id<'channels'> };
+
+/**
+ * Settings, Archive (KOB-35): archived projects and workspace channels, to restore, or to delete for good. A project
+ * can first send its docs, databases and boards elsewhere. A project's own channels are in its Archive page.
+ */
+export function SettingsArchive() {
+  const w = useWorkspace();
+  const update = useMutation(api.projects.update);
+  const setChannelArchived = useMutation(api.channels.setArchived);
+  const channels = useQuery(api.channels.archived, { workspaceId: w.workspace._id });
+  const [deleting, setDeleting] = useState<Deleting | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const archived = w.projects.filter((p) => p.project.status === 'archived').map((p) => p.project);
+  const workspaceChannels = (channels ?? []).filter((c) => !c.projectId);
+  const act = async (id: string, run: () => Promise<unknown>, done: string) => {
+    setBusy(id);
+    try {
+      await run();
+      toast.success(done);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const restore = (project: Project) =>
+    act(
+      project._id,
+      () => update({ projectId: project._id, status: 'active' }),
+      `${project.name} is back in the sidebar`,
+    );
+  return (
+    <section aria-labelledby="archived-projects">
+      <h2 id="archived-projects" className="text-lg font-semibold">
+        Archived projects
+      </h2>
+      <p className="mt-1 text-base text-muted-foreground">
+        Archived projects are out of the sidebar, with everything in them. Restore one to bring it back. Deleting one
+        forever cannot be undone, so move its docs, databases and boards to another project first if you want to keep
+        them.
+      </p>
+      {archived.length ? (
+        <ul className="mt-4 divide-y rounded-xl border">
+          {archived.map((project) => (
+            <li key={project._id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+              <div className="min-w-0 flex-1">
+                <ProjectMark name={project.name} color={project.color} />
+                {project.deletingAt ? (
+                  <p className="text-xs text-muted-foreground">Being deleted for good…</p>
+                ) : project.moving ? (
+                  <p className="text-xs text-muted-foreground">Moving its docs, databases and boards…</p>
+                ) : null}
+              </div>
+              <div className="flex shrink-0 gap-2">
+                {!project.deletingAt && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy === project._id || !!project.moving}
+                    aria-label={`Restore ${project.name}`}
+                    onClick={() => void restore(project)}
+                  >
+                    <RotateCcw /> Restore
+                  </Button>
+                )}
+                {/* Being deleted already: the dialog says so, or, if a batch failed, carries it on. */}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-destructive"
+                  aria-haspopup="dialog"
+                  aria-label={`Delete ${project.name} forever`}
+                  onClick={() => setDeleting({ kind: 'project', project })}
+                >
+                  <Trash2 /> Delete forever
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-4 text-base text-muted-foreground">No project is archived.</p>
+      )}
+      {!!workspaceChannels.length && (
+        <>
+          <h2 className="mt-8 text-lg font-semibold">Archived workspace channels</h2>
+          <ul className="mt-4 divide-y rounded-xl border">
+            {workspaceChannels.map((c) => (
+              <li key={c._id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+                <p className="flex min-w-0 flex-1 items-center gap-1 font-medium">
+                  <Hash className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="truncate">{c.name}</span>
+                </p>
+                <div className="flex shrink-0 gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy === c._id}
+                    aria-label={`Restore #${c.name}`}
+                    onClick={() =>
+                      void act(
+                        c._id,
+                        () => setChannelArchived({ channelId: c._id, archived: false }),
+                        `#${c.name} is restored`,
+                      )
+                    }
+                  >
+                    <RotateCcw /> Restore
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="text-destructive"
+                    aria-haspopup="dialog"
+                    aria-label={`Delete #${c.name} forever`}
+                    onClick={() => setDeleting({ kind: 'channel', id: c._id })}
+                  >
+                    <Trash2 /> Delete forever
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {deleting && (
+        <DeleteForeverDialog
+          target={deleting.kind === 'project' ? { kind: 'project', id: deleting.project._id } : deleting}
+          open
+          onOpenChange={(open) => {
+            if (!open) setDeleting(null);
+          }}
+          before={
+            deleting.kind === 'project' && !deleting.project.deletingAt ? (
+              <BeforeDeleting projectId={deleting.project._id} />
+            ) : undefined
+          }
+        />
+      )}
+    </section>
+  );
+}
+
+/** What to settle before a project goes: move its knowledge elsewhere, if it is wanted, and unlink what changed?. */
+function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
+  const w = useWorkspace();
+  const project = w.projects.find((p) => p.project._id === projectId)?.project;
+  // A project another move goes through cannot take this one too.
+  const others = w.projects.filter(
+    (p) =>
+      p.project._id !== projectId &&
+      p.project.status !== 'archived' &&
+      !p.project.deletingAt &&
+      !p.project.moving &&
+      !p.project.movingIn,
+  );
+  const [to, setTo] = useState('');
+  const [busy, setBusy] = useState(false);
+  // Where this dialog moved them, so a finished move says so rather than offering itself again.
+  const [moved, setMoved] = useState<Id<'projects'>>();
+  const start = useMutation(api.moveKnowledge.start);
+  const links = useQuery(api.whatChanged.status, { projectId });
+  const unlink = useAction(api.whatChanged.unlink);
+  const target = w.projects.find((p) => p.project._id === project?.moving?.to)?.project;
+
+  /** Starts a move, or carries on one whose next batch failed. */
+  const move = async (dest: Id<'projects'>) => {
+    setBusy(true);
+    try {
+      const { done } = await start({ projectId, to: dest });
+      setMoved(dest);
+      toast.success(
+        done
+          ? 'Its docs, databases and boards are moved'
+          : 'Moving its docs, databases and boards. This takes a moment.',
+      );
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const letGo = async (productId: string, name: string) => {
+    setBusy(true);
+    try {
+      const { notice } = await unlink({ projectId, productId });
+      toast.success(notice ?? `${name} is unlinked`);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="grid gap-3 rounded-lg border p-3 text-sm">
+      <div className="grid gap-1.5">
+        <p className="font-medium">Keep its docs, databases and boards</p>
+        {project?.moving ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <p role="status" className="text-muted-foreground">
+              Moving them to {target?.name ?? 'another project'}…
+            </p>
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-auto p-0"
+              disabled={busy}
+              onClick={() => void move(project.moving!.to)}
+            >
+              Carry on if it has stopped
+            </Button>
+          </div>
+        ) : moved ? (
+          <p role="status" className="text-muted-foreground">
+            Moved to {w.projects.find((p) => p.project._id === moved)?.project.name ?? 'the other project'}, in a folder
+            named {project?.name}.
+          </p>
+        ) : others.length ? (
+          <>
+            <p className="text-muted-foreground">
+              They go to a folder named {project?.name} there, letting in the same people. Issues and chat go with the
+              project.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <NativeSelect
+                aria-label="Move them to"
+                value={to}
+                onChange={setTo}
+                options={[
+                  { value: '', label: 'Choose a project' },
+                  ...others.map((p) => ({ value: p.project._id, label: p.project.name })),
+                ]}
+                className="min-w-0 flex-1"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!to || busy}
+                onClick={() => void move(to as Id<'projects'>)}
+              >
+                Move them
+              </Button>
+            </div>
+          </>
+        ) : (
+          <p className="text-muted-foreground">There is no other active project to move them to.</p>
+        )}
+      </div>
+      {!!links?.products.length && (
+        <div className="grid gap-1.5 border-t pt-3">
+          <p className="font-medium">Linked to what changed?</p>
+          <p className="text-muted-foreground">
+            Unlink each product first, so its token is revoked. The product stays in what changed?.
+          </p>
+          {links.products.map((l) => (
+            <div key={l.productId} className="flex items-center gap-2">
+              <span className="min-w-0 flex-1 truncate">{l.name ?? l.slug ?? 'A product'}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy || !links.canManage}
+                onClick={() => void letGo(l.productId, l.name ?? 'The product')}
+              >
+                Unlink
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

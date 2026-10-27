@@ -25,6 +25,7 @@ const docMeta = v.object({
   icon: v.optional(v.string()),
   updatedAt: v.number(),
   updatedBy: v.object({ name: v.string(), kind: v.union(v.literal('human'), v.literal('agent')) }),
+  createdBy: v.id('members'), // so the archive offers Delete forever to whoever may (deleteForever.ts)
   excerpt: v.string(),
 });
 
@@ -79,6 +80,7 @@ export const list = query({
         icon: d.icon,
         updatedAt: d.updatedAt,
         updatedBy: { name: m?.name ?? 'Someone', kind: m?.kind ?? ('human' as const) },
+        createdBy: d.createdBy,
         excerpt: excerpt(d.markdown),
       });
     }
