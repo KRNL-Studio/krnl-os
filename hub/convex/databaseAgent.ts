@@ -79,6 +79,14 @@ function propertyFor(properties: Property[], ref: unknown) {
     fail('bad_request', `No property ${name}`)
   );
 }
+/** The property a filter or sort names, by `property` or `propertyId`. Both must name the same one: otherwise one is
+ *  quietly ignored, and a view shows rows the caller meant to leave out. */
+function selectedProperty(properties: Property[], o: Record<string, unknown>, what: string) {
+  const property = propertyFor(properties, o.property ?? o.propertyId);
+  if (o.property != null && o.propertyId != null && propertyFor(properties, o.propertyId).id !== property.id)
+    fail('bad_request', `${what} names two properties: ${text(o.property, 'Property')} and ${text(o.propertyId, 'Property ID')}`);
+  return property;
+}
 async function context(ctx: Ctx, me: Doc<'members'>, a: Args, edit = false) {
   const id = ctx.db.normalizeId('databases', text(a.database, 'Database'));
   if (!id) fail('not_found', 'No such database');
@@ -164,7 +172,7 @@ function filterFor(properties: Property[], raw: unknown, members: Doc<'members'>
     return { op: filter.op, filters: filter.filters.map((f) => filterFor(properties, f, members, depth + 1)) };
   }
   onlyKnown(filter, 'A filter', ['property', 'propertyId', 'op', 'value']);
-  const property = propertyFor(properties, filter.property ?? filter.propertyId);
+  const property = selectedProperty(properties, filter, 'A filter');
   const op = text(filter.op, 'Filter condition') as Exclude<Filter, { filters: Filter[] }>['op'];
   if (op === 'any_of' || op === 'none_of') {
     // Each entry is an option or person, named by id or label. An unknown one is refused: it would match
@@ -190,7 +198,7 @@ function requestFor(properties: Property[], a: Args, members: Doc<'members'>[]):
           (s) => {
             const sort = onlyKnown(s, 'A sort', ['property', 'propertyId', 'direction']);
             return {
-              propertyId: propertyFor(properties, sort.property ?? sort.propertyId).id,
+              propertyId: selectedProperty(properties, sort, 'A sort').id,
               direction: text(sort.direction, 'Sort direction') as 'asc' | 'desc',
             };
           },
@@ -247,6 +255,9 @@ function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[
     members,
   );
   const config: ViewConfig = { ...base };
+  // These two are merged, setting by setting, so null on the whole would clear nothing. It is refused, not ignored.
+  for (const merged of ['settings', 'widths'])
+    if (a[merged] === null) fail('bad_request', `${merged} takes the ones to change; set one to null to clear it`);
   const set = <K extends keyof ViewConfig>(arg: string, key: K, value: () => ViewConfig[K]) => {
     if (a[arg] === null) delete config[key];
     else if (given(arg)) config[key] = value();
@@ -818,6 +829,10 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   // One way of choosing rows: a filter given beside row IDs used to be dropped, and the named rows changed anyway.
   const ways = (['edits', 'row_ids', 'filters'] as const).filter((k) => a[k] !== undefined);
   if (ways.length > 1) fail('bad_request', `Choose rows with one of edits, row_ids or filters; not ${ways.join(' and ')}`);
+  // The rest of a query only narrows or pages a filter's rows. Beside named rows it was ignored, as a filter was.
+  const narrowing = (['search', 'sorts', 'cursor', 'limit'] as const).filter((k) => a[k] !== undefined);
+  if (a.filters === undefined && narrowing.length)
+    fail('bad_request', `${narrowing.join(' and ')} ${narrowing.length > 1 ? 'go' : 'goes'} with filters; rows named by edits or row_ids are those rows`);
   if (a.edits !== undefined && a.values !== undefined) fail('bad_request', 'Each edit has its own values; give values only with row_ids or filters');
   const perRow =
     a.edits === undefined
@@ -942,8 +957,16 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   // Later pages are found by sort position. An update that moves rows along the sort would make the
   // next page revisit or skip rows, so a multi-page selection cannot change its own sort property: one it
   // sets, or one every update changes by itself (edited time and by), or a formula or rollup that may read either.
+  // A two-way relation within the database changes its pair on the rows it links to, which may be on this page.
+  const paired = new Set(
+    Object.keys(common ?? {}).flatMap((id) => {
+      const r = database.properties.find((p) => p.id === id && p.type === 'relation')?.settings?.relation;
+      return r?.databaseId === database._id && r.pairedPropertyId ? [r.pairedPropertyId] : [];
+    }),
+  );
   const moves = (id: string) =>
     id in (common ?? {}) ||
+    paired.has(id) ||
     ['edited_time', 'edited_by', 'formula', 'rollup'].includes(database.properties.find((p) => p.id === id)?.type ?? '');
   if (request && page.cursor !== null && request.sorts?.some((s) => moves(s.propertyId)))
     fail('bad_request', 'This update changes the sort of more rows than one page holds. Sort by another property or update fewer rows.');

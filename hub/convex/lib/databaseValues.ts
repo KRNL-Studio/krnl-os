@@ -33,7 +33,45 @@ export const validEmail = (value: string) => value.length <= 254 && EMAIL.test(v
 const textIds = (x: unknown) =>
   x == null || (typeof x === 'object' && !Array.isArray(x) && Object.values(x).every((id) => typeof id === 'string'));
 
-export function validateProperties(properties: Property[]) {
+/** The same JSON value, whatever order its keys are in. */
+const canonical = (x: unknown): unknown =>
+  Array.isArray(x)
+    ? x.map(canonical)
+    : x && typeof x === 'object'
+      ? Object.fromEntries(
+          Object.entries(x)
+            .sort(([a], [b]) => (a < b ? -1 : 1))
+            .map(([k, v]) => [k, canonical(v)]),
+        )
+      : x;
+const sameSettings = (a: Property | undefined, b: Property) =>
+  !!a && a.type === b.type && JSON.stringify(canonical(a.settings ?? null)) === JSON.stringify(canonical(b.settings ?? null));
+
+/** Settings checked since KOB-9, each naming its field. Only a property whose settings change is checked: one saved
+ *  before them stays as it is, so changing another property never fails on it. */
+function checkSettingTypes(p: Property) {
+  const s = p.settings;
+  // A flag that is not true or false can read as the opposite of what it says: the text "false" is true.
+  for (const flag of ['relative', 'hideWhenEmpty', 'pinned']) {
+    const value = (s as Record<string, unknown> | undefined)?.[flag];
+    if (value != null && typeof value !== 'boolean') fail('bad_request', `${p.name}: ${flag} is true or false`);
+  }
+  if (s?.prefix != null && typeof s.prefix !== 'string') fail('bad_request', `${p.name}: an ID prefix is text`);
+  if (s?.relation?.twoWay != null && typeof s.relation.twoWay !== 'boolean')
+    fail('bad_request', `${p.name}: relation.twoWay is true or false`);
+  if (s?.relation?.pairedPropertyId != null && typeof s.relation.pairedPropertyId !== 'string')
+    fail('bad_request', `${p.name}: relation.pairedPropertyId is a property ID, as text`);
+  if (s?.rollup?.propertyId != null && typeof s.rollup.propertyId !== 'string')
+    fail('bad_request', `${p.name}: rollup.propertyId is a property ID, as text`);
+  if (s?.formula && typeof s.formula.expression !== 'string') fail('bad_request', `${p.name}: formula.expression is text`);
+  for (const field of ['bindings', 'relatedBindings'] as const)
+    if (s?.formula && !textIds(s.formula[field]))
+      fail('bad_request', `${p.name}: formula.${field} maps names to property IDs, each as text`);
+}
+
+/** Checks a whole schema. `before` is the schema it replaces, so settings it already had are not checked again by
+ *  rules newer than they are. */
+export function validateProperties(properties: Property[], before?: Property[]) {
   if (
     !Array.isArray(properties) ||
     properties.length > 100 ||
@@ -55,11 +93,10 @@ export function validateProperties(properties: Property[]) {
     ids.add(p.id);
     names.add(p.name.toLowerCase());
     const s = p.settings;
+    if (!sameSettings(before?.find((b) => b.id === p.id), p)) checkSettingTypes(p);
     if (p.type === 'formula') {
       if (!s?.formula || !['number', 'text', 'date', 'checkbox'].includes(s.formula.resultType))
         fail('bad_request', 'Choose a formula result type');
-      if (typeof s.formula.expression !== 'string' || !textIds(s.formula.bindings) || !textIds(s.formula.relatedBindings))
-        fail('bad_request', 'Invalid formula');
       try {
         const dependencies = formulaDependencies(parseFormula(s.formula.expression));
         if (
@@ -76,16 +113,10 @@ export function validateProperties(properties: Property[]) {
       p.type === 'rollup' &&
       (!s?.rollup ||
         !rollupOperations.includes(s.rollup.operation) ||
-        (s.rollup.propertyId != null && typeof s.rollup.propertyId !== 'string') ||
         !properties.some((q) => q.id === s.rollup?.relationId && q.type === 'relation'))
     )
       fail('bad_request', 'Choose a relation and rollup operation');
-    if (
-      p.type === 'relation' &&
-      (!s?.relation ||
-        typeof s.relation.databaseId !== 'string' ||
-        (s.relation.pairedPropertyId != null && typeof s.relation.pairedPropertyId !== 'string'))
-    )
+    if (p.type === 'relation' && (!s?.relation || typeof s.relation.databaseId !== 'string'))
       fail('bad_request', 'Choose a relation database');
     if (s?.format && !['plain', 'comma', 'currency', 'percent'].includes(s.format))
       fail('bad_request', 'Invalid number format');
@@ -96,13 +127,6 @@ export function validateProperties(properties: Property[]) {
       (s?.min != null && s.max != null && s.min > s.max)
     )
       fail('bad_request', 'Invalid number bounds');
-    // A flag that is not true or false can read as the opposite of what it says: the text "false" is true.
-    for (const flag of ['relative', 'hideWhenEmpty', 'pinned']) {
-      const value = (s as Record<string, unknown> | undefined)?.[flag];
-      if (value != null && typeof value !== 'boolean') fail('bad_request', `${flag} is true or false`);
-    }
-    if (s?.relation?.twoWay != null && typeof s.relation.twoWay !== 'boolean') fail('bad_request', 'twoWay is true or false');
-    if (s?.prefix != null && typeof s.prefix !== 'string') fail('bad_request', 'An ID prefix is text');
     if (s?.prefix && s.prefix.length > 30) fail('bad_request', 'ID prefix is too long');
     if (s?.options) {
       if (

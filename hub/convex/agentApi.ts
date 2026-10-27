@@ -627,6 +627,13 @@ function addCardsAndArrows(w: BoardWriter, fresh: NewCard[], arrows: { from: unk
 
 /** The board a call names, by id or by name. A name must be one board: two boards of that name are
  *  refused, so an agent never writes to the wrong one. */
+/** An item found by its id, checked against the project the call names too: one that is not its own is refused, not
+ *  ignored. Called once the caller is known to see the item, so the refusal tells nothing new. */
+async function inProject(ctx: Ctx, me: Doc<'members'>, projectRef: string | undefined, item: { projectId?: Id<'projects'> }, what: string) {
+  const project = await projectFor(ctx, me, projectRef);
+  if (project && item.projectId !== project._id) fail('bad_request', `That ${what} is not in ${project.name}`);
+}
+
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
   const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
   // Read first, so a project that is not text is refused when the id finds the board too.
@@ -652,6 +659,7 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
     b = named.rows[0] ?? null;
   }
   if (!b || !(await sees(b))) fail('not_found', `No board "${ref}". The boards tool lists them.`);
+  if (id) await inProject(ctx, me, projectRef, b, 'board');
   if (need === 'edit' && !(await ac.can(b, 'boards', 'edit'))) fail('forbidden', 'This agent cannot edit that board');
   return b;
 }
@@ -1616,6 +1624,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels', database: 'databases' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
     const home = item?.projectId ? (await ctx.db.get('projects', item.projectId)) ?? undefined : undefined;
+    // The folder is looked for in the item's own project, so a project that is not it is a mistake, not a choice.
+    if (project && home?._id !== project._id) fail('bad_request', `That ${kind} is in ${home?.name ?? 'no project'}, not ${project.name}`);
     const ac = access(ctx, me);
     const folder = await folderFor(ac, home, str(a, 'folder', 200));
     await fileItem(ctx, me, kind, id, folder?._id);
@@ -1980,14 +1990,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async board_update(ctx, me, a) {
     const archived = bool(a, 'archived');
     // Read here too, as boardFor reads it: a restore by id never reaches boardFor.
-    str(a, 'project');
+    const projectRef = str(a, 'project');
     // An archived board is found by its id alone, to restore it, and only where this agent could see it.
     const id = ctx.db.normalizeId('boards', need(a, 'id'));
     const shelved = id && archived === false ? await ctx.db.get('boards', id) : null;
-    const board =
-      shelved?.archived && shelved.workspaceId === me.workspaceId && (await access(ctx, me).can(shelved, 'boards', 'view'))
-        ? shelved
-        : await boardFor(ctx, me, a, 'edit');
+    const restoring = shelved?.archived && shelved.workspaceId === me.workspaceId && (await access(ctx, me).can(shelved, 'boards', 'view'));
+    if (restoring) await inProject(ctx, me, projectRef, shelved, 'board');
+    const board = restoring ? shelved : await boardFor(ctx, me, a, 'edit');
     // An empty name is passed on, and becomes the default name as it does in the app.
     await updateBoard(ctx, me, board, { name: newText(a, 'name', 120), archived });
     const after = (await ctx.db.get('boards', board._id))!;
@@ -2020,6 +2029,7 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
   if (id) {
     const doc = await ctx.db.get('docs', id);
     if (!doc || !(await sees(doc))) return missing();
+    await inProject(ctx, me, projectRef, doc, 'doc');
     return doc;
   }
   const project = await projectFor(ctx, me, projectRef);

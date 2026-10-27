@@ -1483,7 +1483,7 @@ test('a misspelt property setting, a second thing to file, an option id another 
   ).rejects.toThrow(/pinned is true or false/);
   await expect(
     call('codex@test', 'db_property_add', { database, property: { name: 'Total', type: 'formula', settings: { formula: { expression: '1', resultType: 'number', bindings: { x: 5 } } } } }),
-  ).rejects.toThrow(/Invalid formula/);
+  ).rejects.toThrow(/Total: formula.bindings maps names to property IDs, each as text/);
   expect(await call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { hideWhenEmpty: false } })).toEqual(
     expect.arrayContaining([expect.objectContaining({ name: 'Stage', settings: expect.objectContaining({ hideWhenEmpty: false, pinned: true }) })]),
   );
@@ -1579,4 +1579,96 @@ test('a view saved with a setting left null still saves, a filter page takes its
     /before names another folder in the parent it goes to/,
   );
   expect(await t.run(async (ctx: any) => (await ctx.db.get('folders', ideas.id)).parentId ?? null)).toBeNull();
+});
+
+test('a setting saved before it was checked blocks no other change, and a wrong one names its field', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  const schema = async () => (await call('codex@test', 'db_schema', { database })).properties;
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Notes', type: 'text' } });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Score', type: 'number' } });
+  // Notes kept the text "false" from before flags were checked. Other properties still change, and so does its name.
+  await t.run(async (ctx: any) => {
+    const d = await ctx.db.get('databases', database);
+    await ctx.db.patch('databases', database, { properties: d.properties.map((p: any) => (p.name === 'Notes' ? { ...p, settings: { relative: 'false' } } : p)) });
+  });
+  await call('codex@test', 'db_property_update', { database, property: 'Score', name: 'Points' });
+  await call('codex@test', 'db_property_update', { database, property: 'Notes', name: 'Remarks' });
+  expect(await call('codex@test', 'db_property_convert', { database, property: 'Points', type: 'text' })).toMatchObject({ done: true });
+  await owner.mutation(api.databases.properties, { databaseId: database, properties: await schema() });
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Remarks', settings: { relative: 'no' } })).rejects.toThrow(
+    /Remarks: relative is true or false/,
+  );
+  // A wrong setting names its field.
+  const add = async (property: Record<string, unknown>) => owner.mutation(api.databases.properties, { databaseId: database, properties: [...(await schema()), property] });
+  await expect(add({ id: 'p_link', name: 'Link', type: 'relation', settings: { relation: { databaseId: database, pairedPropertyId: 5 } } })).rejects.toThrow(
+    /Link: relation.pairedPropertyId is a property ID, as text/,
+  );
+  await expect(add({ id: 'p_count', name: 'Count', type: 'rollup', settings: { rollup: { relationId: 'p_link', propertyId: 7, operation: 'count' } } })).rejects.toThrow(
+    /Count: rollup.propertyId is a property ID, as text/,
+  );
+});
+
+test('a filter or sort naming two properties, null on merged view settings and a search beside row IDs are refused', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  const schema = async () => (await call('codex@test', 'db_schema', { database })).properties;
+  const [title] = await schema();
+  // A filter or sort that names two properties is refused: one of them was ignored.
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Flag', type: 'checkbox' } });
+  const flag = (await schema()).find((p: any) => p.name === 'Flag').id;
+  await expect(call('codex@test', 'db_view_save', { database, name: 'Alpha', filters: { property: 'Name', propertyId: flag, op: 'equals', value: 'Alpha' } })).rejects.toThrow(
+    `A filter names two properties: Name and ${flag}`,
+  );
+  await expect(call('codex@test', 'db_query', { database, sorts: [{ property: 'Name', propertyId: flag, direction: 'asc' }] })).rejects.toThrow(/A sort names two properties/);
+  expect(await call('codex@test', 'db_query', { database, sorts: [{ property: 'Name', propertyId: title.id, direction: 'asc' }] })).toMatchObject({ rows: [] });
+  // Settings and widths are merged one by one, so null on the whole is refused rather than doing nothing.
+  await call('codex@test', 'db_view_save', { database, name: 'Cards', type: 'gallery', settings: { cardSize: 'large' } });
+  await expect(call('codex@test', 'db_view_save', { database, view: 'Cards', settings: null })).rejects.toThrow(/settings takes the ones to change/);
+  await expect(call('codex@test', 'db_view_save', { database, view: 'Cards', widths: null })).rejects.toThrow(/widths takes the ones to change/);
+
+  // Rows named by ID are those rows: a search beside them is refused, not ignored.
+  const [secret, open] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Secret' }, { Name: 'Public' }] })).ids;
+  await expect(call('codex@test', 'db_rows_update', { database, row_ids: [open], search: 'Secret', values: { Name: 'Changed' } })).rejects.toThrow(
+    /search goes with filters/,
+  );
+  // A two-way relation within the database changes its pair, so pages sorted by the pair would visit a row again.
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Blocks', type: 'relation', settings: { relation: { databaseId: database } } } });
+  await expect(
+    call('codex@test', 'db_rows_update', { database, filters: { property: 'Name', op: 'not_empty' }, sorts: [{ property: 'Bugs (Blocks)', direction: 'asc' }], values: { Blocks: [secret] }, limit: 1 }),
+  ).rejects.toThrow(/changes the sort of more rows than one page holds/);
+});
+
+test('undo waits for a conversion, which would write back what it staged', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  const [open] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Public' }] })).ids;
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Kind', type: 'text' } });
+  await call('codex@test', 'db_rows_add', { database, rows: Array.from({ length: 101 }, (_, i) => ({ Name: `Bug ${i}`, Kind: '1' })) });
+  await call('codex@test', 'db_rows_update', { database, row_ids: [open], values: { Kind: '2' }, batch_id: 'kind-2' });
+  expect((await call('codex@test', 'db_property_convert', { database, property: 'Kind', type: 'number' })).done).toBe(false);
+  await expect(owner.mutation(api.databases.undo, { databaseId: database, batchId: 'kind-2', undoId: 'u1' })).rejects.toThrow(/A property is being converted/);
+  await call('codex@test', 'db_property_convert_cancel', { database });
+});
+
+test('a project named beside an id must be the item’s own', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  // Both projects have a Shared folder.
+  const [vale, ops] = [await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' }), await owner.mutation(api.projects.create, { workspaceId, name: 'Ops' })];
+  for (const project of ['Vale', 'Ops']) await call('codex@test', 'folder_add', { project, name: 'Shared' });
+  const venues = await owner.mutation(api.databases.create, { workspaceId, projectId: vale, name: 'Venues' });
+  await expect(call('codex@test', 'file', { database: venues, project: 'Ops', folder: 'Shared' })).rejects.toThrow(/That database is in Vale, not Ops/);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('databases', venues)).folderId ?? null)).toBeNull();
+  const board = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Map' });
+  await expect(call('codex@test', 'board_update', { id: board, project: 'Ops', name: 'Moved' })).rejects.toThrow(/That board is not in Ops/);
+  const page = await owner.mutation(api.docs.create, { workspaceId, projectId: ops, title: 'Plan' });
+  await expect(call('codex@test', 'doc_update', { id: page, project: 'Vale', title: 'Moved' })).rejects.toThrow(/That doc is not in Vale/);
+  await call('codex@test', 'board_update', { id: board, archived: true });
+  await expect(call('codex@test', 'board_update', { id: board, archived: false, project: 'Nowhere' })).rejects.toThrow(/No project/);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('boards', board)).archived)).toBe(true);
+  expect(await call('codex@test', 'board_update', { id: board, archived: false, project: 'Vale' })).toMatchObject({ archived: false, name: 'Map' });
 });

@@ -839,7 +839,7 @@ export async function propertiesFor(
   properties: Property[],
 ) {
   const database = await databaseFor(ctx, me, databaseId, 'edit');
-  validateProperties(properties);
+  validateProperties(properties, database.properties);
   if (
     database.properties.some((p) => p.type === 'title' && !properties.some((n) => n.id === p.id && n.type === 'title'))
   )
@@ -914,7 +914,7 @@ export async function convertPropertyFor(
   if (!old || old.type === 'title' || old.type === 'relation' || a.property.type === 'relation')
     fail('bad_request', 'Cannot convert this property');
   const nextProperties = database.properties.map((p) => (p.id === old.id ? a.property : p));
-  validateProperties(nextProperties);
+  validateProperties(nextProperties, database.properties);
   await validateComputed(ctx, me, { ...database, properties: nextProperties });
   if (
     database.conversion &&
@@ -1143,6 +1143,8 @@ export const undo = mutation({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId, 'edit');
+    // A conversion writes the values it staged when it finishes, so a value put back now would be lost again.
+    if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
     let restored = 0;
     if (!a.cursor && !database.properties.some((p) => p.type === 'relation')) {
       const creations = await archiveCreatedRows(database._id, a.batchId, a.undoId, me._id, database.properties);
