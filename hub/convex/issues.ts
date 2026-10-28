@@ -14,6 +14,7 @@ import { takeVisible } from './lib/scan';
 import { addActivity, touchIssue } from './lib/issueActivity';
 import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
+import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
@@ -203,6 +204,8 @@ export const get = query({
       key: v.string(),
       assignee: v.optional(person),
       creator: v.optional(person),
+      // The agent working on it (KOB-14). The page says when the claim has lapsed.
+      claim: v.optional(v.object({ by: v.string(), session: v.optional(v.string()), lapsesAt: v.number() })),
       canEdit: v.boolean(),
       canComment: v.boolean(),
     }),
@@ -217,6 +220,7 @@ export const get = query({
       key: `${r.project.key}-${issue.number}`,
       assignee: await personOf(ctx, issue.assigneeId),
       creator: await personOf(ctx, issue.creatorId),
+      ...(issue.claim ? { claim: { ...(await claimHolder(ctx, issue.claim)), lapsesAt: await claimLapsesAt(ctx, issue.claim) } } : {}),
       canEdit: atLeast(r.perms.issues, 'edit'),
       canComment: atLeast(r.perms.issues, 'comment'),
     };
@@ -510,6 +514,8 @@ export type UpdateIssueArgs = {
   assigneeId?: Id<'members'> | null;
   dueDate?: string | null;
   labels?: string[];
+  /** The agent session making the change, so a claim another session holds is kept (KOB-14). */
+  sessionId?: Id<'liveSessions'>;
 };
 
 /** Change an issue as a member. Each visible change is written to the activity. With `told`, whoever should hear of it
@@ -527,6 +533,8 @@ export async function updateIssue(
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
   if (openQueueJob(issue) && !fromQueue && ((a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId)))
     fail('conflict', 'Use Work queue to claim, review or cancel this issue');
+  const moves = (a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId);
+  if (moves && issue.claim) await assertMayMoveClaimed(ctx, me, issue.claim, a.sessionId);
   // Accepted work keeps the scope its reviewer signed off. Canceled work hands the issue back.
   if ((openQueueJob(issue) || issue.workQueue?.state === 'accepted') && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
     fail('conflict', openQueueJob(issue) ? 'Queued scope is fixed. Cancel this job and create a new issue to change it' : 'Reviewed scope is fixed. Create a new issue to change it');
@@ -580,6 +588,9 @@ export async function updateIssue(
     }
   }
   if (!Object.keys(patch).length) return;
+  // Finishing it, handing it back or giving it to someone else ends the claim. Review keeps it.
+  const handedOn = patch.status !== undefined && patch.status !== 'in_progress' && patch.status !== 'in_review';
+  if (issue.claim && (handedOn || ('assigneeId' in patch && patch.assigneeId !== issue.claim.memberId))) patch.claim = undefined;
   await ctx.db.patch('issues', issueId, patch);
   for (const c of changes) await addActivity(ctx, issueId, { authorId: me._id, kind: 'change', body: c });
 

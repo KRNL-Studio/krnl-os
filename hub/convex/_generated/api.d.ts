@@ -56,6 +56,7 @@ import type * as lib_agentBoards from "../lib/agentBoards.js";
 import type * as lib_agentHooks from "../lib/agentHooks.js";
 import type * as lib_blocknote from "../lib/blocknote.js";
 import type * as lib_boardOps from "../lib/boardOps.js";
+import type * as lib_claims from "../lib/claims.js";
 import type * as lib_clientErrors from "../lib/clientErrors.js";
 import type * as lib_colors from "../lib/colors.js";
 import type * as lib_databaseComputed from "../lib/databaseComputed.js";
@@ -166,6 +167,7 @@ declare const fullApi: ApiFromModules<{
   "lib/agentHooks": typeof lib_agentHooks;
   "lib/blocknote": typeof lib_blocknote;
   "lib/boardOps": typeof lib_boardOps;
+  "lib/claims": typeof lib_claims;
   "lib/clientErrors": typeof lib_clientErrors;
   "lib/colors": typeof lib_colors;
   "lib/databaseComputed": typeof lib_databaseComputed;
