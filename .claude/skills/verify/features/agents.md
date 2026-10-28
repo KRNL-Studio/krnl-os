@@ -15,6 +15,10 @@ every time an agent starts, live. MCP clients connect here too.
 - `agents-ask-again` lists the agents this browser no longer asks about before a run (KOB-66), under the
   "Started without asking (N)" button, each with "Ask again: <name>". The list is local storage
   (`atlas.runConfirm.skip`), so it is per browser, and it is hidden when empty.
+- `agents-push` sets who can message the owner's running Claude Code sessions (KOB-15). Under a device,
+  "Who can start runs: <device>" opens the form; each other person has a checkbox "<name> can message your
+  running sessions on <device>", saved by "Save run limits" and read back as `settings.push` from
+  `runLimits:devices`. It needs a device key and a second person (`as-person.mts`, as in `journeys/leave.mjs`).
 - `agents-idle` folds agents not about for 7 days under the "Idle (N)" button. A named agent is
   about when the device agent it runs as is.
 
