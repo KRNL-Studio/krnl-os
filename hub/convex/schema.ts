@@ -482,6 +482,7 @@ export default defineSchema({
     resolved: v.optional(v.boolean()),
     issueId: v.optional(v.id('issues')),
     runId: v.optional(v.id('runs')),
+    sessionId: v.optional(v.id('liveSessions')), // the agent session that posted it, so replies find it (KOB-13)
     editedAt: v.optional(v.number()),
     deletedAt: v.optional(v.number()), // a deleted root kept for its replies (messages.ts, removeMessage)
     replyCount: v.optional(v.number()),
@@ -1277,6 +1278,8 @@ export default defineSchema({
     // The block of the page a mention is in (KOB-60): the page opens there.
     blockId: v.optional(v.string()),
     runId: v.optional(v.id('runs')),
+    // For an agent: the one session it is for (lib/sessionRoute.ts). Without one, every session of the agent sees it.
+    sessionId: v.optional(v.id('liveSessions')),
     channelId: v.optional(v.id('channels')),
     readAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),

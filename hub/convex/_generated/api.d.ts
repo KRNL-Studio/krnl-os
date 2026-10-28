@@ -84,6 +84,7 @@ import type * as lib_releaseFeeds from "../lib/releaseFeeds.js";
 import type * as lib_revisions from "../lib/revisions.js";
 import type * as lib_runPolicy from "../lib/runPolicy.js";
 import type * as lib_scan from "../lib/scan.js";
+import type * as lib_sessionRoute from "../lib/sessionRoute.js";
 import type * as lib_sessions from "../lib/sessions.js";
 import type * as lib_threads from "../lib/threads.js";
 import type * as lib_turnstile from "../lib/turnstile.js";
@@ -195,6 +196,7 @@ declare const fullApi: ApiFromModules<{
   "lib/revisions": typeof lib_revisions;
   "lib/runPolicy": typeof lib_runPolicy;
   "lib/scan": typeof lib_scan;
+  "lib/sessionRoute": typeof lib_sessionRoute;
   "lib/sessions": typeof lib_sessions;
   "lib/threads": typeof lib_threads;
   "lib/turnstile": typeof lib_turnstile;

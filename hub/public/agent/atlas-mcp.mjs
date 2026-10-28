@@ -45,13 +45,13 @@ const SESSION =
     ? { cli: 'claude', id: process.env.CLAUDE_CODE_SESSION_ID, cwd: path.basename(process.env.CLAUDE_PROJECT_DIR || process.cwd()) }
     : undefined;
 
-async function api(action, args, agent) {
+async function api(action, args, agent, timeout = 60_000) {
   if (!URL_ || !KEY) throw new Error(`KRNL OS is not configured: set ATLAS_URL and ATLAS_KEY, or write ${CONFIG_PATH}`);
   const res = await fetch(`${URL_}/api/agent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
     body: JSON.stringify({ agent, action, args, ...(SESSION ? { session: SESSION } : {}) }),
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(timeout),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.error) throw new Error(data.error?.message || `HTTP ${res.status}`);
@@ -222,6 +222,15 @@ process.stdin.on('data', (chunk) => {
     }
   }
 });
+// While the session is open, say so every two minutes, so its claims hold and its inbox items stay its own even when it
+// is busy with something else (KOB-13). The hub lets a claim lapse 30 minutes after the last one.
+if (SESSION && URL_ && KEY) {
+  setInterval(() => api('heartbeat', {}, DEFAULT_AGENT, 20_000).catch(() => {}), 2 * 60_000).unref();
+}
+
+// The session is closing: tell the hub, so its claims lapse and its items are shared at once. A crash sends
+// nothing, and the 30 minutes cover that.
 process.stdin.on('end', () => {
-  queue.then(() => process.exit(0), () => process.exit(0));
+  const ended = SESSION && URL_ && KEY ? api('session_end', {}, DEFAULT_AGENT, 5_000).catch(() => {}) : undefined;
+  Promise.allSettled([queue, ended]).then(() => process.exit(0));
 });
