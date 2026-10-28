@@ -6,11 +6,12 @@
 // exactly as the HTTP API checks it. Nothing in them writes.
 import { v } from 'convex/values';
 import { query, type QueryCtx } from './_generated/server';
-import type { Doc, Id } from './_generated/dataModel';
+import type { Doc } from './_generated/dataModel';
 import { existingAgent, feedMessages } from './agentApi';
 import { sha256 } from './keys';
-import { fail, keyAgents } from './lib/access';
+import { access, fail, keyAgents } from './lib/access';
 import { takeVisible } from './lib/scan';
+import { mayPush } from './lib/sessionRoute';
 
 async function liveAgent(ctx: Parameters<typeof existingAgent>[0], token: string, agent: string, runner = false) {
   const { key, me } = await existingAgent(ctx, await sha256(token), agent, runner);
@@ -74,16 +75,6 @@ export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'me
     return { queued, cancelled, update: key.updateRequestedAt ?? null };
 }
 
-/** Whether an item's sender may push into the device owner's running sessions (KOB-15): the owner, the owner's own
- *  agents, or someone the owner turned push on for. Anyone else's items wait in the inbox. */
-async function mayPush(ctx: QueryCtx, key: Doc<'apiKeys'>, actorId: Id<'members'> | undefined) {
-  if (!actorId) return false;
-  if (actorId === key.createdBy || key.runSettings?.push?.includes(actorId)) return true;
-  const actor = await ctx.db.get('members', actorId);
-  const actorKey = actor?.kind === 'agent' && actor.agent?.keyId ? await ctx.db.get('apiKeys', actor.agent.keyId) : null;
-  return !!actorKey && !actorKey.invited && actorKey.createdBy === key.createdBy;
-}
-
 /** The PREVIEW of a pushed item: a pointer, not the whole message. The session reads the rest through the tools. */
 const PUSH_PREVIEW = 200;
 
@@ -110,13 +101,14 @@ export const sessionPush = query({
       .withIndex('by_agentId_and_cliSessionId', (q) => q.eq('agentId', me._id).eq('cliSessionId', a.session))
       .unique();
     if (!session) return [];
+    const ac = access(ctx, me);
     const { rows } = await takeVisible(
       ctx.db
         .query('notifications')
         .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined).gt('_creationTime', a.since))
         .order('asc'),
       20,
-      async (n) => n.sessionId === session._id && (await mayPush(ctx, key, n.actorId)),
+      async (n) => n.sessionId === session._id && (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
       500,
     );
     return rows.map((n) => ({

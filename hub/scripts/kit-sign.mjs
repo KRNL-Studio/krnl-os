@@ -19,6 +19,7 @@ export const KIT_FILES = [
   'atlas-runner.mjs',
   'atlas-live.mjs',
   'atlas-push.mjs',
+  'atlas-hook.mjs',
   'atlas-feed.mjs',
   'atlas-watch.mjs',
   'atlas-mcp.mjs',

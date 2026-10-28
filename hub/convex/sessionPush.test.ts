@@ -100,3 +100,40 @@ test('only what is new and not done is pushed, and only with the device key', as
     w.t.query(api.agentLive.sessionPush, { token: 'atlas_wrong', agent: 'claude-code@rog', session: A, since: 0 }),
   ).rejects.toThrow(/not valid/);
 });
+
+test('a Codex session hears at its next turn only what is meant for it, from people allowed to reach it', async () => {
+  const w = await world();
+  const codex = async (action: string, id: string) => {
+    const r = await w.t.fetch('/api/agent', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${w.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'claude-code@rog', action, args: {}, session: { cli: 'codex', id } }),
+    });
+    return ((await r.json()) as { result: any }).result;
+  };
+  const C = '019a1801-50a0-7df2-89f5-c10200fb2e06';
+  await codex('heartbeat', C);
+  await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.agentId}>#019a review the hooks PR` });
+  await w.priya.mutation(api.messages.send, { channelId: w.general, body: `<@${w.agentId}>#019a and mine` });
+  await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.agentId}>#7f3a not yours` });
+  const { waiting } = await codex('session_waiting', C);
+  expect(waiting.map((x: { preview: string }) => x.preview)).toEqual(['@claude-code@rog#019a review the hooks PR']);
+  // Session 7f3a hears its own, and a call with no session hears nothing.
+  expect((await w.a('session_waiting')).waiting.map((x: { preview: string }) => x.preview)).toEqual(['@claude-code@rog#7f3a not yours']);
+  const bare = await w.t.fetch('/api/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${w.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ agent: 'claude-code@rog', action: 'session_waiting', args: {} }),
+  });
+  expect(((await bare.json()) as { result: any }).result.waiting).toEqual([]);
+});
+
+test('what the agent can no longer see is neither pushed nor added to a Codex turn', async () => {
+  const w = await world();
+  await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${w.agentId}>#7f3a in a channel about to close` });
+  expect(await w.pushed(A)).toHaveLength(1);
+  expect((await w.a('session_waiting')).waiting).toHaveLength(1);
+  await w.t.run((ctx) => ctx.db.patch('channels', w.general, { archivedAt: Date.now() }));
+  expect(await w.pushed(A)).toEqual([]);
+  expect((await w.a('session_waiting')).waiting).toEqual([]);
+});
