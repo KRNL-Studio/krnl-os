@@ -247,9 +247,16 @@ async function followPushes() {
 }
 if (SESSION && PUSH_SOCKET && PUSH_TOKEN && URL_ && KEY && file.push !== false) followPushes().catch((e) => process.stderr.write(`[krnl-os] push is off: ${e.message}\n`));
 
-// The session is closing: tell the hub, so its claims lapse and its items are shared at once. A crash sends
-// nothing, and the 30 minutes cover that.
-process.stdin.on('end', () => {
-  const ended = SESSION && URL_ && KEY ? api('session_end', {}, DEFAULT_AGENT, 5_000).catch(() => {}) : undefined;
-  Promise.allSettled([queue, ended]).then(() => process.exit(0));
-});
+// The session is closing: tell the hub, so its claims lapse and its items are shared at once. Claude Code
+// closes its MCP servers with SIGINT, then SIGTERM, and kills them about half a second later, so the call
+// starts at the first signal and is given 400 ms. A client that closes stdin instead waits for it. A crash
+// sends nothing, and the 30 minutes cover that.
+let closing = false;
+function close(timeout, waitForQueue) {
+  if (closing) return;
+  closing = true;
+  const ended = SESSION && URL_ && KEY ? api('session_end', {}, DEFAULT_AGENT, timeout).catch(() => {}) : undefined;
+  Promise.allSettled([waitForQueue ? queue : undefined, ended]).then(() => process.exit(0));
+}
+process.stdin.on('end', () => close(5_000, true));
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => close(400, false));
