@@ -174,6 +174,11 @@ async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string, runn
     .withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', key.workspaceId).eq('name', clean))
     .first();
   if (existing && existing.kind === 'human') fail('conflict', `"${clean}" is a person here; pick another agent name`);
+  // A made-up name merged into its device agent (KOB-13) speaks as that agent.
+  if (existing?.removed && existing.mergedInto) {
+    const into = await ctx.db.get('members', existing.mergedInto);
+    if (into && !into.removed && into.agent?.keyId === key._id) return await agentOnKey(ctx, key, into.name, runner);
+  }
   if (existing) {
     if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
     if (existing.agent?.keyId !== key._id) fail('forbidden', `${clean} belongs to another key`);

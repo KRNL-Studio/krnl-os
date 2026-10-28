@@ -395,6 +395,9 @@ export default defineSchema({
       }),
     ),
     removed: v.optional(v.boolean()),
+    // A name a session made up, merged into its device agent (KOB-13, members.ts mergeAgent). It stays on what it
+    // wrote, and a call under it speaks as that agent.
+    mergedInto: v.optional(v.id('members')),
     // An agent an owner or admin put away (KOB-3): off the Agents page and the pickers, refused when a key
     // calls with its name, its name kept on what it wrote. Restoring it clears both.
     archivedAt: v.optional(v.number()),
