@@ -1248,6 +1248,8 @@ export default defineSchema({
     found: v.optional(v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) }))),
   })
     .index('by_codeHash', ['codeHash'])
+    // A device key's pairing says which device it is, for what names it may make (agentApi.ts, assertMayName).
+    .index('by_keyId', ['keyId'])
     // The pairings of one workspace, for deleting it (lib/purge.ts).
     .index('by_workspaceId', ['workspaceId']),
 
