@@ -1,0 +1,81 @@
+// KOB-13: a device's key makes its tools' agents at that device, and no other names. Sessions used to invent a name
+// each (claude-code@rog (styles lead), sol · integrator), and every one stayed a member.
+import { expect, test } from 'vitest';
+import { api } from './_generated/api';
+import { setup, signIn } from '../tests/setup';
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Names' });
+  const pair = async (label: string, device: string, invited = false) => {
+    const { code } = await owner.mutation(api.keys.startPairing, {
+      workspaceId: ws,
+      label,
+      ...(invited ? { invited } : {}),
+    });
+    const r = await t.fetch('/api/pair', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, device, found: [{ name: 'claude-code', ready: true }] }),
+    });
+    return ((await r.json()) as { result: { key: string } }).result.key;
+  };
+  const call = async (key: string, agent: string) => {
+    const r = await t.fetch('/api/agent', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent, action: 'checkin', args: {} }),
+    });
+    const out = (await r.json()) as { result?: { you: string }; error?: { message: string } };
+    return out.error ? out.error.message : out.result!.you;
+  };
+  const agents = async () =>
+    (await owner.query(api.members.list, { workspaceId: ws }))
+      .filter((m) => m.member.kind === 'agent')
+      .map((m) => m.member.name)
+      .sort();
+  return { t, owner, ws, pair, call, agents };
+}
+
+test("a device's key makes its tools' agents at that device, and refuses any other name", async () => {
+  const w = await world();
+  const key = await w.pair('ROG', 'rog');
+  expect(await w.call(key, 'claude-code@rog')).toBe('claude-code@rog');
+  expect(await w.call(key, 'codex@rog')).toBe('codex@rog');
+  expect(await w.call(key, 'feed@rog')).toBe('feed@rog');
+
+  for (const invented of [
+    'claude-code@rog (styles lead)',
+    'claude-code@rog-beta-vision',
+    'sol · integrator',
+    'sol-atlas-diary@rog',
+    'codex@macbook',
+  ]) {
+    expect(await w.call(key, invented)).toMatch(
+      new RegExp(
+        `^${invented.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} is not an agent on this device, and a device's key does not make up names\\. It speaks as .*claude-code@rog.*Use the name of the tool at the device, like claude-code@rog`,
+      ),
+    );
+  }
+  expect(await w.agents()).toEqual(['claude-code@rog', 'codex@rog', 'feed@rog']);
+});
+
+test('the names a device already has keep working, and a named agent added on the Agents page answers on its key', async () => {
+  const w = await world();
+  const key = await w.pair('ROG', 'rog');
+  await w.call(key, 'claude-code@rog');
+  const members = await w.owner.query(api.members.list, { workspaceId: w.ws });
+  const host = members.find((m) => m.member.name === 'claude-code@rog')!.member._id;
+  await w.owner.mutation(api.agents.createAgent, { workspaceId: w.ws, name: 'Scout', hostId: host });
+  expect(await w.call(key, 'Scout')).toBe('Scout');
+  expect(await w.call(key, 'claude-code@rog')).toBe('claude-code@rog');
+});
+
+test('an invited key is its one identity', async () => {
+  const w = await world();
+  const key = await w.pair('Grok', 'grok-cloud', true);
+  expect(await w.call(key, 'Grok Bot')).toBe('Grok Bot');
+  expect(await w.call(key, 'Grok Bot 2')).toBe('This key is Grok Bot. It cannot speak as a new name, Grok Bot 2.');
+});

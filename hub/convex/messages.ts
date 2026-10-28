@@ -125,6 +125,8 @@ export type PostArgs = {
   needsReply?: boolean;
   issueId?: Id<'issues'>;
   runId?: Id<'runs'>;
+  /** The agent session posting it (KOB-13), so a reply in its thread reaches that session. */
+  sessionId?: Id<'liveSessions'>;
 };
 
 /** What a post or an edit did not do, so the sender is never left thinking it did: the people it
@@ -147,15 +149,30 @@ async function hears(ctx: QueryCtx, folders: Folders, m: Doc<'members'>, channel
 
 /** Who a body mentions: members of this workspace who are still in it. Of those, `hear` can see the
  *  channel and are told; `notTold` cannot, and are reported to the sender instead. */
+/** The handle after an agent's mention, `<@id>#7f3a`: the UI shows it as @claude-code@rog#7f3a. */
+const sessionHandle = (body: string, id: Id<'members'>) => body.match(new RegExp(`<@${id}>#([a-z0-9]{4,40})\\b`))?.[1];
+
 async function mentionsIn(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'channels'>, body: string) {
   const folders = await foldersOf(ctx, me.workspaceId);
-  const out = { mentions: [] as Id<'members'>[], names: new Map<string, string>(), hear: [] as Doc<'members'>[], notTold: [] as Reach['notTold'] };
+  const out = {
+    mentions: [] as Id<'members'>[],
+    names: new Map<string, string>(),
+    hear: [] as Doc<'members'>[],
+    notTold: [] as Reach['notTold'],
+    // An agent mentioned with one of its sessions, `@claude-code@rog#7f3a` (KOB-13): that session hears it.
+    sessions: new Map<Id<'members'>, Id<'liveSessions'>>(),
+  };
   for (const raw of mentionIds(body)) {
     const id = ctx.db.normalizeId('members', raw);
     const m = id ? await ctx.db.get('members', id) : null;
     if (!m || m.workspaceId !== me.workspaceId || m.removed) continue;
     out.mentions.push(m._id);
     out.names.set(m._id, m.name);
+    const handle = m.kind === 'agent' ? sessionHandle(body, m._id) : undefined;
+    const session = handle
+      ? await ctx.db.query('liveSessions').withIndex('by_agentId_and_handle', (q) => q.eq('agentId', m._id).eq('handle', handle)).unique()
+      : null;
+    if (session) out.sessions.set(m._id, session._id);
     // An archived agent keeps its name in the text and is told nothing (KOB-3).
     if (m.archivedAt) continue;
     if (await hears(ctx, folders, m, channel)) out.hear.push(m);
@@ -183,9 +200,12 @@ async function tellMentioned(
   where: string,
   preview: string,
   told: Set<Id<'members'>>,
+  sessions = new Map<Id<'members'>, Id<'liveSessions'>>(),
 ) {
   for (const x of to) {
-    if (told.has(x._id)) continue;
+    // An agent's session may name another session of the same agent (KOB-13).
+    const sibling = x._id === by._id && sessions.has(x._id) && sessions.get(x._id) !== message.sessionId;
+    if (told.has(x._id) && !sibling) continue;
     told.add(x._id);
     await notify(ctx, x._id, {
       workspaceId: by.workspaceId,
@@ -195,6 +215,8 @@ async function tellMentioned(
       preview,
       messageId: message._id,
       channelId: message.channelId,
+      sessionId: sessions.get(x._id),
+      actorSessionId: message.sessionId,
     });
   }
 }
@@ -271,6 +293,7 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
     needsReply: a.needsReply || undefined,
     issueId: a.issueId,
     runId: a.runId,
+    sessionId: a.sessionId,
   });
   // The channel doc is read by every open workspace and channel view, so touching it on every
   // message would wake them all. A minute of precision is plenty for "last active".
@@ -282,7 +305,7 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
   const preview = plain(body, found.names);
   const where = await whereOf(ctx, channel);
   const told = new Set<Id<'members'>>([me._id]);
-  await tellMentioned(ctx, me, message, found.hear, where, preview, told);
+  await tellMentioned(ctx, me, message, found.hear, where, preview, told, found.sessions);
   let nobodyTold = false;
   if (a.needsReply && told.size === 1) {
     const asked = await askees(ctx, me, channel, voices, a.runId);
@@ -400,7 +423,7 @@ export async function editMessage(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'
   const before = new Set<Id<'members'>>(m.mentions);
   const fresh = found.hear.filter((x) => !before.has(x._id));
   const message = { ...m, body: clean, mentions: found.mentions };
-  await tellMentioned(ctx, me, message, fresh, await whereOf(ctx, channel), plain(clean, found.names), new Set([me._id]));
+  await tellMentioned(ctx, me, message, fresh, await whereOf(ctx, channel), plain(clean, found.names), new Set([me._id]), found.sessions);
   if (m.noOneAsked && fresh.length) await ctx.db.patch('messages', id, { noOneAsked: undefined });
   await addressAgents(ctx, me, channel, message, fresh);
   return { notTold: found.notTold.filter((x) => !before.has(x.id)), nobodyTold: false };

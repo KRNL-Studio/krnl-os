@@ -36,6 +36,7 @@ import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
+import { live } from './lib/sessionRoute';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
 import { linksOf } from './github';
 import { closestProject, insertProject, KEY_MAX, projectNamed, projectsWithKey, workspaceProjects } from './lib/projectKeys';
@@ -173,6 +174,11 @@ async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string, runn
     .withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', key.workspaceId).eq('name', clean))
     .first();
   if (existing && existing.kind === 'human') fail('conflict', `"${clean}" is a person here; pick another agent name`);
+  // A made-up name merged into its device agent (KOB-13) speaks as that agent.
+  if (existing?.removed && existing.mergedInto) {
+    const into = await ctx.db.get('members', existing.mergedInto);
+    if (into && !into.removed && into.agent?.keyId === key._id) return await agentOnKey(ctx, key, into.name, runner);
+  }
   if (existing) {
     if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
     if (existing.agent?.keyId !== key._id) fail('forbidden', `${clean} belongs to another key`);
@@ -239,6 +245,7 @@ export async function agentFor(ctx: Ctx, tokenHash: string, name: string, runner
   }
   if (!key.lastUsedAt || Date.now() - key.lastUsedAt > KEY_TOUCH_MS) await ctx.db.patch('apiKeys', key._id, { lastUsedAt: Date.now() });
   if (existing) return { caller, me: existing };
+  await assertMayName(ctx, key, clean);
   const id = await ctx.db.insert('members', {
     workspaceId: key.workspaceId,
     kind: 'agent',
@@ -248,6 +255,28 @@ export async function agentFor(ctx: Ctx, tokenHash: string, name: string, runner
   });
   await ctx.db.insert('grants', { workspaceId: key.workspaceId, memberId: id, perms: key.perms });
   return { caller, me: (await ctx.db.get('members', id))! };
+}
+
+/** What a device's own agents are called: the tool, at the device. */
+const DEVICE_AGENT = /^(claude-code|claude|codex|cursor|gemini|opencode|agent|feed)@([a-z0-9_-]{1,60})$/i;
+
+/** A device's key does not make up names (KOB-13). Sessions used to invent one each to tell themselves apart, and
+ *  every one stayed a member. A key set up on a device makes its tools' agents at that device (claude-code@rog,
+ *  codex@rog), and an invited key its one identity. Named agents are added on the Agents page, and sessions are told
+ *  apart by their session. A key an admin made by hand has no device, and names its agents as its maker set it up. */
+async function assertMayName(ctx: Ctx, key: Doc<'apiKeys'>, name: string) {
+  if (key.invited) {
+    const first = await keyAgents(ctx, key._id, key.workspaceId).first();
+    if (first) fail('forbidden', `This key is ${first.name}. It cannot speak as a new name, ${name}.`);
+    return;
+  }
+  const device = (await ctx.db.query('pairings').withIndex('by_keyId', (q) => q.eq('keyId', key._id)).first())?.device;
+  if (!device || DEVICE_AGENT.exec(name)?.[2].toLowerCase() === device.toLowerCase()) return;
+  const known = (await keyAgents(ctx, key._id, key.workspaceId).take(10)).map((m) => m.name);
+  fail(
+    'forbidden',
+    `${name} is not an agent on this device, and a device's key does not make up names.${known.length ? ` It speaks as ${known.join(', ')}.` : ''} Use the name of the tool at the device, like claude-code@${device}: each Claude Code session is told apart by its session. Add a named agent on the Agents page.`,
+  );
 }
 
 async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string }) {
@@ -1011,14 +1040,36 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return readFileFor(ctx, me, { storageId: id });
   },
 
+  // The MCP server's heartbeat while its session is open (KOB-13): the dispatcher has noted the session already, so
+  // its claims and inbox routing stay live. Not a tool.
+  async heartbeat() {
+    return null;
+  },
+  // The MCP server's last call as its session closes: the session's claims lapse and its items are shared at once.
+  async session_end(ctx, me, a) {
+    const id = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+    const row = id ? await ctx.db.get('liveSessions', id) : null;
+    if (row && row.agentId === me._id && row.endedAt === undefined) await ctx.db.patch('liveSessions', row._id, { endedAt: Date.now() });
+    return null;
+  },
+
   async checkin(ctx, me, a) {
     await setStatus(ctx, me, { doing: str(a, 'doing', 200) ?? 'working' });
     const ac = access(ctx, me);
-    // Notices about what this agent can no longer see are skipped without using up the 30.
+    // A session sees its own items and the shared ones, never another live session's (KOB-13). An item for a session
+    // that has ended or gone quiet is shared again. A call with no session (a run, an older kit) sees them all.
+    const session = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+    const elsewhere = new Map<Id<'liveSessions'>, Promise<boolean>>();
+    const heldElsewhere = (id: Id<'liveSessions'>) => {
+      if (!elsewhere.has(id)) elsewhere.set(id, live(ctx, me._id, id).then(Boolean));
+      return elsewhere.get(id)!;
+    };
+    const mineToSee = async (n: Doc<'notifications'>) => !session || !n.sessionId || n.sessionId === session || !(await heldElsewhere(n.sessionId));
+    // Notices about what this agent can no longer see, or that are another session's, are skipped without using up the 30.
     const { rows: inbox } = await takeVisible(
       ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined)).order('desc'),
       30,
-      (n) => ac.seesNotice(n),
+      async (n) => (await mineToSee(n)) && ac.seesNotice(n),
       500,
     );
     const full = a.full === true;
@@ -1028,6 +1079,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       const m = n.messageId ? await ctx.db.get('messages', n.messageId) : null;
       waiting.push({
         id: n._id, kind: n.kind, title: n.title,
+        ...(session ? { for: n.sessionId === session ? 'this session' : 'every session' } : {}),
         ...(full || !m ? { text: n.preview } : {}),
         message: m ? await messageOut(ctx, m, look, full ? undefined : 400) : undefined,
         issue: n.issueId ? (await issueFor(ctx, me, n.issueId).then((i) => full ? issueOut(ctx, i, ac) : issueSummary(i)).catch(() => undefined)) : undefined,
@@ -1138,7 +1190,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
-    const { id, reach } = await postMessage(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
+    const { id, reach } = await postMessage(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined, sessionId: a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined });
     // A result is the end of the work, so its claim goes (KOB-14).
     if (kind === 'result' && issue?.claim?.memberId === me._id) await ctx.db.patch('issues', issue._id, { claim: undefined });
     // Say who it missed, so the agent can ask someone who can see the channel instead.
@@ -2157,7 +2209,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
+export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.

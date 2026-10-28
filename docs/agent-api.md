@@ -454,7 +454,7 @@ Rename a database, or set its icon or description. Needs edit access to docs whe
 
 ## checkin
 
-Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox and assigned issue summaries. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.
+Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox and assigned issue summaries. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |

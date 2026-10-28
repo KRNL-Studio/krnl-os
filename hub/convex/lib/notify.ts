@@ -1,5 +1,6 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
+import { sessionFor } from './sessionRoute';
 
 type Kind = Doc<'notifications'>['kind'];
 
@@ -24,15 +25,25 @@ export async function notify(
     blockId?: string;
     runId?: Id<'runs'>;
     channelId?: Id<'channels'>;
+    /** The session a mention named (`@claude-code@rog#7f3a`). It is used only while that session is live. */
+    sessionId?: Id<'liveSessions'>;
+    /** The session acting. One session of an agent may name another of the same agent; nothing else reaches yourself. */
+    actorSessionId?: Id<'liveSessions'>;
   },
 ) {
-  if (n.actorId && n.actorId === to) return;
+  const { actorSessionId, ...item } = n;
+  const sibling = n.sessionId !== undefined && n.sessionId !== actorSessionId;
+  if (n.actorId && n.actorId === to && !sibling) return;
   const target = await ctx.db.get('members', to);
   // An archived agent hears nothing until it is restored, however it was reached: a mention, an assignment or a thread.
   if (!target || target.removed || target.archivedAt || target.workspaceId !== n.workspaceId) return;
+  const sessionId = target.kind === 'agent' ? await sessionFor(ctx, target._id, n) : undefined;
+  // A sibling session that has gone: the agent would only be telling itself.
+  if (n.actorId === to && !sessionId) return;
   await ctx.db.insert('notifications', {
     recipientId: to,
-    ...n,
+    ...item,
+    sessionId,
     preview: n.preview ? n.preview.slice(0, PREVIEW_MAX) : undefined,
   });
 }

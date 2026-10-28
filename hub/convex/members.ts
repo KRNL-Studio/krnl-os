@@ -1,5 +1,5 @@
 import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { internalMutation, mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
 import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, keyAgents, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
 import { agentInProject, directoryOf } from './lib/directory';
@@ -256,6 +256,51 @@ const ASKER_LEFT = 'Not started: whoever asked for it left the workspace.';
  *   reaches nothing from now on (lib/access.ts partiesFor).
  * Database forms they published take no answers while they are out (databaseForms.ts `active`).
  */
+/** Merge a name a session made up into its device agent (KOB-13). The name stays on what it wrote; its open issues
+ *  and the named agents it hosts move to the device agent; and a call under it speaks as the device agent from now
+ *  on (agentApi.ts, agentOnKey). With `dryRun`, it only counts. */
+async function mergeAgent(ctx: MutationCtx, from: Doc<'members'>, into: Doc<'members'>, dryRun: boolean) {
+  if (from.kind !== 'agent' || into.kind !== 'agent') fail('bad_request', 'Only agents are merged');
+  if (from._id === into._id || from.workspaceId !== into.workspaceId) fail('bad_request', 'Merge an agent into another agent of its workspace');
+  if (!from.agent?.keyId || from.agent.keyId !== into.agent?.keyId) fail('bad_request', `${from.name} and ${into.name} are not on the same key`);
+  if (into.removed || into.mergedInto) fail('bad_request', `${into.name} is not a current agent`);
+  const { rows: issues } = await takeVisible(
+    ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', from.workspaceId).eq('assigneeId', from._id)),
+    500,
+    (i) => i.status !== 'done' && i.status !== 'canceled',
+  );
+  const { rows: named } = await takeVisible(keyAgents(ctx, from.agent.keyId, from.workspaceId), 200, (m) => m.agent?.hostId === from._id);
+  if (!dryRun) {
+    for (const i of issues) await ctx.db.patch('issues', i._id, { assigneeId: into._id, claim: undefined });
+    for (const m of named) await ctx.db.patch('members', m._id, { agent: { ...m.agent!, hostId: into._id } });
+    await ctx.db.patch('members', from._id, { mergedInto: into._id });
+    await endMembership(ctx, from);
+  }
+  return { issues: issues.length, named: named.length };
+}
+
+/** The approved merge of made-up names (KOB-13), run by scripts/merge-agent-names.ts. A name already merged, or
+ *  not found, is reported and skipped, so a second run changes nothing. */
+export const mergeAgents = internalMutation({
+  args: { workspaceId: v.id('workspaces'), into: v.string(), from: v.array(v.string()), dryRun: v.boolean() },
+  returns: v.array(v.object({ name: v.string(), merged: v.boolean(), issues: v.number(), named: v.number(), note: v.optional(v.string()) })),
+  handler: async (ctx, { workspaceId, into, from, dryRun }) => {
+    const named = (name: string) => ctx.db.query('members').withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', workspaceId).eq('name', name)).first();
+    const target = await named(into);
+    if (!target) fail('not_found', `No agent ${into} here`);
+    const out = [];
+    for (const name of from) {
+      const m = await named(name);
+      if (!m || m.mergedInto) {
+        out.push({ name, merged: false, issues: 0, named: 0, note: m ? 'already merged' : 'not found' });
+        continue;
+      }
+      out.push({ name, merged: !dryRun, ...(await mergeAgent(ctx, m, target, dryRun)) });
+    }
+    return out;
+  },
+});
+
 async function endMembership(ctx: MutationCtx, m: Doc<'members'>) {
   await ctx.db.patch('members', m._id, { removed: true });
   await clearGrants(ctx, m._id);

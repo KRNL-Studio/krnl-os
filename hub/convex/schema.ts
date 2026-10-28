@@ -395,6 +395,9 @@ export default defineSchema({
       }),
     ),
     removed: v.optional(v.boolean()),
+    // A name a session made up, merged into its device agent (KOB-13, members.ts mergeAgent). It stays on what it
+    // wrote, and a call under it speaks as that agent.
+    mergedInto: v.optional(v.id('members')),
     // An agent an owner or admin put away (KOB-3): off the Agents page and the pickers, refused when a key
     // calls with its name, its name kept on what it wrote. Restoring it clears both.
     archivedAt: v.optional(v.number()),
@@ -482,6 +485,7 @@ export default defineSchema({
     resolved: v.optional(v.boolean()),
     issueId: v.optional(v.id('issues')),
     runId: v.optional(v.id('runs')),
+    sessionId: v.optional(v.id('liveSessions')), // the agent session that posted it, so replies find it (KOB-13)
     editedAt: v.optional(v.number()),
     deletedAt: v.optional(v.number()), // a deleted root kept for its replies (messages.ts, removeMessage)
     replyCount: v.optional(v.number()),
@@ -1257,6 +1261,8 @@ export default defineSchema({
     found: v.optional(v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) }))),
   })
     .index('by_codeHash', ['codeHash'])
+    // A device key's pairing says which device it is, for what names it may make (agentApi.ts, assertMayName).
+    .index('by_keyId', ['keyId'])
     // The pairings of one workspace, for deleting it (lib/purge.ts).
     .index('by_workspaceId', ['workspaceId']),
 
@@ -1287,6 +1293,8 @@ export default defineSchema({
     // The block of the page a mention is in (KOB-60): the page opens there.
     blockId: v.optional(v.string()),
     runId: v.optional(v.id('runs')),
+    // For an agent: the one session it is for (lib/sessionRoute.ts). Without one, every session of the agent sees it.
+    sessionId: v.optional(v.id('liveSessions')),
     channelId: v.optional(v.id('channels')),
     readAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),
