@@ -144,7 +144,7 @@ export const update = mutation({
     }
     const agentLimit = settings.agentDailyLimit ?? key.runSettings?.agentDailyLimit;
     if (agentLimit !== undefined && (!validLimit(agentLimit) || agentLimit > AGENT_RUNS_MAX)) fail('bad_request', `Give agents a whole-number daily limit from 0 to ${AGENT_RUNS_MAX}`);
-    if (settings.allowed.length > 500 || settings.overrides.length > 500) fail('bad_request', 'Too many people');
+    if (settings.allowed.length > 500 || settings.overrides.length > 500 || (settings.push?.length ?? 0) > 500) fail('bad_request', 'Too many people');
     const allowed = [...new Set(settings.allowed)].filter((id) => id !== me._id);
     for (const id of allowed) {
       const person = await ctx.db.get('members', id);
@@ -153,8 +153,16 @@ export const update = mutation({
     if (new Set(settings.overrides.map((o) => o.memberId)).size !== settings.overrides.length || settings.overrides.some((o) => !allowed.includes(o.memberId))) {
       fail('bad_request', 'Set one override per allowed person');
     }
+    // Who may message the owner's running sessions. A client that does not send it (an older tab) leaves it as it was.
+    const push = settings.push === undefined ? key.runSettings?.push : [...new Set(settings.push)].filter((id) => id !== me._id);
+    for (const id of push ?? []) {
+      const person = await ctx.db.get('members', id);
+      if (!person || person.removed || person.kind !== 'human' || person.workspaceId !== key.workspaceId) fail('bad_request', 'Pick current people from this workspace');
+    }
     // A client that does not send the agents' limit (an older tab) leaves it as it was.
-    await ctx.db.patch('apiKeys', keyId, { runSettings: { ...settings, allowed, ...(agentLimit === undefined ? {} : { agentDailyLimit: agentLimit }) } });
+    await ctx.db.patch('apiKeys', keyId, {
+      runSettings: { ...settings, allowed, ...(agentLimit === undefined ? {} : { agentDailyLimit: agentLimit }), ...(push === undefined ? {} : { push }) },
+    });
     return null;
   },
 });

@@ -6,7 +6,7 @@
 // exactly as the HTTP API checks it. Nothing in them writes.
 import { v } from 'convex/values';
 import { query, type QueryCtx } from './_generated/server';
-import type { Doc } from './_generated/dataModel';
+import type { Doc, Id } from './_generated/dataModel';
 import { existingAgent, feedMessages } from './agentApi';
 import { sha256 } from './keys';
 import { fail, keyAgents } from './lib/access';
@@ -73,3 +73,60 @@ export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'me
     // that changes on every heartbeat, so an idle device's subscription stays quiet.
     return { queued, cancelled, update: key.updateRequestedAt ?? null };
 }
+
+/** Whether an item's sender may push into the device owner's running sessions (KOB-15): the owner, the owner's own
+ *  agents, or someone the owner turned push on for. Anyone else's items wait in the inbox. */
+async function mayPush(ctx: QueryCtx, key: Doc<'apiKeys'>, actorId: Id<'members'> | undefined) {
+  if (!actorId) return false;
+  if (actorId === key.createdBy || key.runSettings?.push?.includes(actorId)) return true;
+  const actor = await ctx.db.get('members', actorId);
+  const actorKey = actor?.kind === 'agent' && actor.agent?.keyId ? await ctx.db.get('apiKeys', actor.agent.keyId) : null;
+  return !!actorKey && !actorKey.invited && actorKey.createdBy === key.createdBy;
+}
+
+/** The PREVIEW of a pushed item: a pointer, not the whole message. The session reads the rest through the tools. */
+const PUSH_PREVIEW = 200;
+
+/** New inbox items for one running session that may be pushed into it (KOB-15): routed to that session
+ *  (lib/sessionRoute.ts), not done, newer than `since`, and from someone allowed to push. The MCP server in the
+ *  session follows this and posts each batch into its session. Only ids and short previews come back. */
+export const sessionPush = query({
+  args: { token: v.string(), agent: v.string(), session: v.string(), since: v.number() },
+  returns: v.array(
+    v.object({
+      id: v.id('notifications'),
+      at: v.number(),
+      kind: v.string(),
+      title: v.string(),
+      preview: v.optional(v.string()),
+      messageId: v.optional(v.id('messages')),
+      issueId: v.optional(v.id('issues')),
+    }),
+  ),
+  handler: async (ctx, a) => {
+    const { key, me } = await liveAgent(ctx, a.token, a.agent);
+    const session = await ctx.db
+      .query('liveSessions')
+      .withIndex('by_agentId_and_cliSessionId', (q) => q.eq('agentId', me._id).eq('cliSessionId', a.session))
+      .unique();
+    if (!session) return [];
+    const { rows } = await takeVisible(
+      ctx.db
+        .query('notifications')
+        .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined).gt('_creationTime', a.since))
+        .order('asc'),
+      20,
+      async (n) => n.sessionId === session._id && (await mayPush(ctx, key, n.actorId)),
+      500,
+    );
+    return rows.map((n) => ({
+      id: n._id,
+      at: n._creationTime,
+      kind: n.kind,
+      title: n.title,
+      ...(n.preview ? { preview: n.preview.slice(0, PUSH_PREVIEW) } : {}),
+      ...(n.messageId ? { messageId: n.messageId } : {}),
+      ...(n.issueId ? { issueId: n.issueId } : {}),
+    }));
+  },
+});

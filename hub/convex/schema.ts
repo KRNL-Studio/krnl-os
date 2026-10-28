@@ -91,6 +91,9 @@ export const runSettings = v.object({
   // Runs the agents on this device may start in a rolling day, the owner's own agents too (runs.ts,
   // chainFor). Absent means the default of 30.
   agentDailyLimit: v.optional(v.number()),
+  // People besides the owner whose messages are pushed into the owner's running sessions on this device (KOB-15,
+  // agentLive.ts sessionPush). The owner and the owner's own agents always are. Absent means nobody else.
+  push: v.optional(v.array(v.id('members'))),
 });
 
 /* A pin's element, every stable signal at once, so it can be found again after the page changes

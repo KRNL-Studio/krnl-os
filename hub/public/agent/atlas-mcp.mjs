@@ -228,6 +228,25 @@ if (SESSION && URL_ && KEY) {
   setInterval(() => api('heartbeat', {}, DEFAULT_AGENT, 20_000).catch(() => {}), 2 * 60_000).unref();
 }
 
+// News for this session is posted into it as it arrives (atlas-push.mjs, KOB-15). Only in a Claude Code session
+// that gives its socket, never in a run, and not when agent.json says "push": false.
+const PUSH_SOCKET = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
+const PUSH_TOKEN = process.env.CLAUDE_CODE_MESSAGING_TOKEN;
+async function followPushes() {
+  const [{ live }, { startPush, postToSession }] = await Promise.all([import('./atlas-live.mjs'), import('./atlas-push.mjs')]);
+  // The hub knows the session from its first call; until then its live query finds nothing.
+  await api('heartbeat', {}, DEFAULT_AGENT, 20_000).catch(() => {});
+  const link = await live({ url: URL_, key: KEY });
+  // Without live updates (Node before 22) nothing is pushed; checkin still finds every item.
+  if (!link) return;
+  startPush({
+    watch: (args, onRows) => link.watch('agentLive:sessionPush', { token: KEY, agent: DEFAULT_AGENT, session: SESSION.id, ...args }, onRows),
+    send: (text) => postToSession(PUSH_SOCKET, PUSH_TOKEN, text),
+    log: (line) => process.stderr.write(`[krnl-os] ${line}\n`),
+  });
+}
+if (SESSION && PUSH_SOCKET && PUSH_TOKEN && URL_ && KEY && file.push !== false) followPushes().catch((e) => process.stderr.write(`[krnl-os] push is off: ${e.message}\n`));
+
 // The session is closing: tell the hub, so its claims lapse and its items are shared at once. A crash sends
 // nothing, and the 30 minutes cover that.
 process.stdin.on('end', () => {
