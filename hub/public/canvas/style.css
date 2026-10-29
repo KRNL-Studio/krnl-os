@@ -116,6 +116,14 @@ body.dragging .card { transition: none; }
 
 /* The selected card carries handles outside its edges, so it sits above its neighbours. */
 .card.sel, .card.picked { outline: 2px solid var(--ring); outline-offset: 0; z-index: 5; }
+/* Far out (setFar in app.js) a card is its box: what is inside it is not laid out or painted, and
+   the box keeps the size it was measured at. The selected card, and cards with a picture or a title,
+   are drawn whole. */
+#viewport > .card.far:not(.sel):not(.showsfar) {
+  content-visibility: hidden;
+  width: var(--cw, 380px) !important;
+  height: var(--ch, 160px) !important;
+}
 /* Connecting from the keyboard (KOB-98): the card it starts from, and the one it will join. */
 .card.connect-from { outline: 2px dashed var(--ring); outline-offset: 4px; z-index: 5; }
 .card.connect-to { outline: 3px solid var(--ring); outline-offset: 4px; z-index: 6; }

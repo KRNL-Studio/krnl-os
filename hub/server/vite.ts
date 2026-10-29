@@ -16,29 +16,53 @@ async function toRequest(req: IncomingMessage): Promise<Request> {
   return new Request(`http://${req.headers.host}${req.url}`, { method: req.method, headers, body });
 }
 
+type Handler = typeof import('./handler');
+
+/** /api and the sign-in endpoints, run through `handle` as Vercel's function runs them. */
+function apiMiddleware(load: () => Promise<Handler>) {
+  return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+    if (!req.url?.startsWith('/api/') && !req.url?.startsWith('/.well-known/oauth-') && !req.url?.startsWith('/.well-known/devmode-jwks.json')) return next();
+    void (async () => {
+      try {
+        const { handle } = await load();
+        const later: Promise<unknown>[] = [];
+        const response = await handle(await toRequest(req), { waitUntil: (p) => later.push(p), remoteAddress: req.socket.remoteAddress });
+        res.statusCode = response.status;
+        response.headers.forEach((v, k) => res.setHeader(k, v));
+        res.end(Buffer.from(await response.arrayBuffer()));
+        await Promise.allSettled(later);
+      } catch (e) {
+        console.error(e);
+        res.statusCode = 500;
+        res.end('Server error');
+      }
+    })();
+  };
+}
+
 export function atlasApi(): Plugin {
   return {
     name: 'atlas-api',
     apply: 'serve',
     configureServer(server) {
-      server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
-        if (!req.url?.startsWith('/api/') && !req.url?.startsWith('/.well-known/oauth-') && !req.url?.startsWith('/.well-known/devmode-jwks.json')) return next();
-        void (async () => {
-        try {
-          const { handle } = (await server.ssrLoadModule('/server/handler.ts')) as typeof import('./handler');
-          const later: Promise<unknown>[] = [];
-          const response = await handle(await toRequest(req), { waitUntil: (p) => later.push(p), remoteAddress: req.socket.remoteAddress });
-          res.statusCode = response.status;
-          response.headers.forEach((v, k) => res.setHeader(k, v));
-          res.end(Buffer.from(await response.arrayBuffer()));
-          await Promise.allSettled(later);
-        } catch (e) {
-          console.error(e);
-          res.statusCode = 500;
-          res.end('Server error');
-        }
-        })();
+      server.middlewares.use(apiMiddleware(() => server.ssrLoadModule('/server/handler.ts') as Promise<Handler>));
+    },
+    // `vite preview` serves the built app, and /api from source as above, so the app a person gets can
+    // be timed with a backend (the verify skill's `up --built`, KOB-83). Only the server code is loaded
+    // this way; the browser gets the bundle.
+    async configurePreviewServer(server) {
+      const { createServer } = await import('vite');
+      const source = await createServer({
+        root: server.config.root,
+        configFile: false,
+        envDir: false,
+        appType: 'custom',
+        server: { middlewareMode: true, hmr: false, watch: null },
+        // It never serves a page, so it has no browser dependencies to look for.
+        optimizeDeps: { noDiscovery: true, entries: [] },
       });
+      server.httpServer.once('close', () => void source.close());
+      server.middlewares.use(apiMiddleware(() => source.ssrLoadModule('/server/handler.ts') as Promise<Handler>));
     },
   };
 }
@@ -129,6 +153,13 @@ export function securityHeaders(): Plugin {
           },
           (e: unknown) => next(e),
         );
+      });
+    },
+    // A build has no inline script and no hot-reload socket: the headers are production's as they are.
+    configurePreviewServer(server) {
+      server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        for (const [key, value] of Object.entries(securityHeadersFor((req.url ?? '/').split('?')[0]))) res.setHeader(key, value);
+        next();
       });
     },
   };

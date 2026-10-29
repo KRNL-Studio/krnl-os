@@ -22,6 +22,7 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
 import { canvasFonts } from '@/boards/canvasLook';
+import { BoardPreview } from '@/boards/BoardPreview';
 import { useTheme } from '@/lib/theme';
 import { composing } from '@/lib/keys';
 
@@ -549,17 +550,20 @@ function BoardPage() {
       {load === undefined ? (
         <p className="p-6 text-base text-muted-foreground">Opening…</p>
       ) : (
-        <iframe
-          key={id}
-          ref={frame}
-          title={`Board: ${load.name}`}
-          src="/canvas/index.html"
-          className="min-h-0 w-full flex-1 border-0 bg-background"
-          onLoad={() => {
-            frameWindow.current = frame.current?.contentWindow ?? null;
-            frame.current?.focus();
-          }}
-        />
+        <div className="relative min-h-0 w-full flex-1">
+          <iframe
+            key={id}
+            ref={frame}
+            title={`Board: ${load.name}`}
+            src="/canvas/index.html"
+            className="absolute inset-0 size-full border-0 bg-background"
+            onLoad={() => {
+              frameWindow.current = frame.current?.contentWindow ?? null;
+              frame.current?.focus();
+            }}
+          />
+          {!ready && <BoardPreview boardId={id} board={load.board} readonly={!load.canEdit} />}
+        </div>
       )}
     </div>
   );

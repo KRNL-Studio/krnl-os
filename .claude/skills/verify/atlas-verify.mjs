@@ -56,6 +56,8 @@ const fail = (message) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const kind = (s) => (s.preview ? 'preview' : s.built ? 'built app' : 'app');
+
 function portFor(preview) {
   return 5300 + (parseInt(key.slice(0, 6), 16) % 500) * 2 + (preview ? 1 : 0);
 }
@@ -122,10 +124,12 @@ async function seed(base) {
 
 async function up() {
   const preview = flags.has('--preview');
+  const built = flags.has('--built');
+  if (preview && built) fail('--built is the real app as it is deployed; --preview is the design preview with no backend');
   const prior = read();
   if (prior && alive(prior.pid)) {
-    if (prior.preview === preview) return console.log(JSON.stringify(prior, null, 2));
-    fail(`an instance (${prior.preview ? 'preview' : 'app'}) is already running for this checkout; run down first`);
+    if (prior.preview === preview && !!prior.built === built) return console.log(JSON.stringify(prior, null, 2));
+    fail(`an instance (${kind(prior)}) is already running for this checkout; run down first`);
   }
   const host = new URL(DB).hostname;
   if (!preview && !['127.0.0.1', 'localhost', '[::1]'].includes(host)) fail(`refusing non-loopback database ${host}`);
@@ -134,20 +138,27 @@ async function up() {
   const base = `http://127.0.0.1:${port}`;
   if (await fetch(base).then(() => true, () => false)) fail(`port ${port} is already in use by something this skill did not start`);
   fs.mkdirSync(state, { recursive: true });
+  const log = fs.openSync(path.join(state, 'server.log'), 'w');
+  const config = preview ? 'vite.preview.config.ts' : 'vite.verify.config.ts';
+  const vite = path.join(hub, 'node_modules/vite/bin/vite.js');
+  // Built: the bundles a person downloads, not the dev server's hundreds of modules (timing, KOB-83).
+  const dist = path.join(state, 'dist');
+  if (built) {
+    const b = spawnSync(process.execPath, [vite, 'build', '--config', config, '--outDir', dist, '--emptyOutDir', '--logLevel', 'warn'], { cwd: hub, env: serverEnv(port, null), stdio: ['ignore', log, log] });
+    if (b.status !== 0) fail(`the build failed; see ${path.join(state, 'server.log')}`);
+  }
   if (!preview) {
     const p = spawnSync(process.execPath, ['--import', 'tsx', path.join(skill, 'provision.mts'), DB, schema], { cwd: hub, stdio: 'inherit' });
     if (p.status !== 0) fail('could not create the schema (is the test Postgres up? see SKILL.md)');
   }
-  const log = fs.openSync(path.join(state, 'server.log'), 'w');
-  const config = preview ? 'vite.preview.config.ts' : 'vite.verify.config.ts';
-  const child = spawn(process.execPath, [path.join(hub, 'node_modules/vite/bin/vite.js'), '--config', config, '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
+  const child = spawn(process.execPath, [vite, ...(built ? ['preview', '--outDir', dist] : []), '--config', config, '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
     cwd: hub,
     env: serverEnv(port, preview ? null : schema),
     detached: true,
     stdio: ['ignore', log, log],
   });
   child.unref();
-  const s = { preview, pid: child.pid, port, url: base, schema: preview ? null : schema, user: preview ? null : USER, evidence, log: path.join(state, 'server.log'), startedAt: new Date().toISOString() };
+  const s = { preview, built, pid: child.pid, port, url: base, schema: preview ? null : schema, user: preview ? null : USER, evidence, log: path.join(state, 'server.log'), startedAt: new Date().toISOString() };
   write(s);
   try {
     await waitFor(async () => (await fetch(base)).ok, 60_000, 'the web server');
@@ -170,7 +181,7 @@ async function up() {
 
 async function doctor() {
   const s = read();
-  const out = { checkout: root, instance: s ? `${s.preview ? 'preview' : 'app'} on ${s.url}` : 'none (run up)', checks: {} };
+  const out = { checkout: root, instance: s ? `${kind(s)} on ${s.url}` : 'none (run up)', checks: {} };
   if (!s) {
     console.log(JSON.stringify(out, null, 2));
     process.exit(1);

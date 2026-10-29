@@ -9,6 +9,12 @@ import path from 'node:path';
    BENCH_SIZES=200,500 picks boards (default 200,500,2000). BENCH_RUNS=3 repeats each measure.
    Results print as JSON and are saved next to the screenshots as board-bench-<time>.json.
 
+   Open times on an instance started with `up --built`: the dev server sends the app as hundreds of
+   separate modules, which took about 700ms of every open and is nothing a person waits for (KOB-83).
+   `openWarmMs` is navigation to the first painted frame with the canvas's cards; `firstViewWarmMs`
+   is navigation to the first frame with the board on screen at all, the preview the page draws
+   while the canvas starts.
+
    Frame times come from requestAnimationFrame inside the canvas frame, in Playwright's headless
    Chromium on this machine. They show main-thread jank, which is what makes a canvas feel slow;
    they are not a GPU measurement. Compare runs on the same machine only. */
@@ -69,6 +75,16 @@ export default async ({ page, url, state, rpc, shot }) => {
   const frameOf = () => page.frames().find((f) => f.url().includes('/canvas/'));
   const results = { at: new Date().toISOString(), runs: RUNS, boards: {} };
 
+  // When the board page's preview of the cards is first painted, from navigation, in the page.
+  await page.addInitScript(() => {
+    if (location.pathname.startsWith('/canvas/')) return;
+    new MutationObserver((_, watch) => {
+      if (!document.querySelector('[data-board-preview] rect')) return;
+      watch.disconnect();
+      requestAnimationFrame(() => { window.__firstView = performance.now(); });
+    }).observe(document, { childList: true, subtree: true });
+  });
+
   const open = async (route) => {
     const t0 = Date.now();
     await page.goto(route);
@@ -78,7 +94,9 @@ export default async ({ page, url, state, rpc, shot }) => {
       if (ready) {
         // The first painted frame after the cards exist.
         await f.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-        return { frame: f, ms: Date.now() - t0 };
+        const ms = Date.now() - t0;
+        const firstView = await page.evaluate(() => window.__firstView ?? null);
+        return { frame: f, ms, firstView: firstView === null ? null : Math.round(firstView) };
       }
       await page.waitForTimeout(25);
     }
@@ -112,15 +130,18 @@ export default async ({ page, url, state, rpc, shot }) => {
     const route = url(`/w/${workspaceId}/p/${projectId}/boards/${boardId}`);
 
     // Open: cold is the first load of this board in this browser, warm the ones after it.
-    const opens = [];
+    const opens = [], views = [];
     let f;
     for (let i = 0; i < RUNS + 1; i++) {
       const o = await open(route);
       opens.push(o.ms);
+      views.push(o.firstView);
       f = o.frame;
     }
     r.openColdMs = opens[0];
     r.openWarmMs = median(opens.slice(1));
+    r.firstViewColdMs = views[0];
+    r.firstViewWarmMs = views.slice(1).includes(null) ? null : median(views.slice(1));
     r.mountedCards = await f.evaluate(() => document.querySelectorAll('#viewport [data-c]').length);
     r.arrows = board.arrows.length;
 
