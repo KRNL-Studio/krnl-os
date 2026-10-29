@@ -5,7 +5,7 @@ import { mutation, query, internalMutation, internalQuery } from './_generated/s
 import type { QueryCtx, MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { perms as permsV } from './schema';
-import { ALL_EDIT, isAdmin, requireMember, requireUser, fail } from './lib/access';
+import { ALL_EDIT, closingAt, isAdmin, requireMember, requireUser, fail } from './lib/access';
 import { callerKey, newSecret, sha256 } from './keys';
 import { knownScopes, mcpResource, sameResource, validRedirect, verifiedApp } from '../server/mcpConfig';
 
@@ -311,8 +311,11 @@ async function currentGrantMember(
     member.kind !== 'human' ||
     member.userId !== grant.userId ||
     member.workspaceId !== grant.workspaceId ||
-    !(await ctx.db.get('users', grant.userId)) ||
-    !(await ctx.db.get('workspaces', grant.workspaceId))
+    // An account waiting to be deleted connects nothing (KOB-17).
+    !(await ctx.db.get('users', grant.userId).then((u) => u && !u.deletion)) ||
+    !(await ctx.db.get('workspaces', grant.workspaceId)) ||
+    // Connections stop the moment the workspace's deletion is asked for (KOB-17).
+    (await closingAt(ctx, grant.workspaceId))
   )
     return null;
   return member;

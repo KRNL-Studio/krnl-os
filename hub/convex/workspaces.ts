@@ -4,6 +4,7 @@ import type { Doc } from './_generated/dataModel';
 import schema from './schema';
 import {
   access,
+  assertOpen,
   fail,
   isAdmin,
   memberOf,
@@ -137,6 +138,7 @@ export const update = mutation({
   handler: async (ctx, { workspaceId, name, color }) => {
     const me = await requireMember(ctx, workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change the workspace');
+    await assertOpen(ctx, workspaceId);
     const patch: { name?: string; color?: string } = {};
     if (name !== undefined) {
       const clean = name.trim().slice(0, 60);

@@ -16,6 +16,7 @@ import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
+const AccountClosing = lazy(() => import('@/pages/AccountClosing').then((m) => ({ default: m.AccountClosing })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
 const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell })));
 const Inbox = lazy(() => import('@/inbox/Inbox').then((m) => ({ default: m.Inbox })));
@@ -96,6 +97,7 @@ function SignedIn() {
   // A returning browser already has its user row: show the app while ensure runs.
   const [ready, setReady] = useState(hasSession);
   const backend = useConvex();
+  const me = useQuery(api.users.me);
   useEffect(() => {
     prefetchData(backend, window.location.pathname);
     markSession(true);
@@ -115,6 +117,13 @@ function SignedIn() {
     );
   }, [isAuthenticated, ensure, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!ready) return <Loading />;
+  // An account waiting to be deleted reaches nothing, so it sees only when it goes and how to keep it (KOB-17).
+  if (me?.deletion)
+    return (
+      <Suspense fallback={<Loading />}>
+        <AccountClosing at={me.deletion.at} />
+      </Suspense>
+    );
   return (
     <PanelBoundary label="page">
       <Suspense fallback={<Loading />}>

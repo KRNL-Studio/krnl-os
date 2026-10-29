@@ -31,22 +31,25 @@ function returnPath(params: URLSearchParams) {
  *  this app's own router has no page there. */
 const endsOnTheServer = (back: string) => back === SSO_RESUME_PATH;
 
-/** /signin for someone who is already signed in: on to the app, or, if another app sent them here, back to it. */
+/** /signin for someone who is already signed in: on to the app, or, if another app sent them here, back to it.
+ *  With ?again=1 it signs them in afresh, which deleting a workspace or an account asks for (KOB-17). */
 export function AlreadySignedIn() {
   const [params] = useSearchParams();
-  const resume = endsOnTheServer(returnPath(params));
+  const again = params.get('again') === '1';
+  const resume = !again && endsOnTheServer(returnPath(params));
   useEffect(() => {
     if (resume) window.location.replace(SSO_RESUME_PATH);
   }, [resume]);
+  if (again) return <SignIn again />;
   return resume ? <Loading /> : <Navigate to="/" replace />;
 }
 
-export function SignIn({ joining = false }: { joining?: boolean }) {
-  const { accept } = useAuth();
+export function SignIn({ joining = false, again = false }: { joining?: boolean; again?: boolean }) {
+  const { accept, user } = useAuth();
   const { code: roomCode } = useParams();
   const [params] = useSearchParams();
   const back = returnPath(params);
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(again ? (user?.email ?? '') : '');
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -88,7 +91,8 @@ export function SignIn({ joining = false }: { joining?: boolean }) {
     try {
       const session = await authPost('verify', { email: sentTo, code: value });
       keepRoom();
-      if (endsOnTheServer(back)) {
+      // Signing in again starts a new session, which the app picks up by loading afresh.
+      if (again || endsOnTheServer(back)) {
         // The session cookie is set. Leave this page for the server's, and stay busy until it unloads.
         window.location.assign(back);
         return;
@@ -110,12 +114,14 @@ export function SignIn({ joining = false }: { joining?: boolean }) {
       {sentTo === null ? (
         <>
           <h1 className="mt-6 font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
-            {joining ? 'Sign in to enter the room' : 'Sign in to KRNL OS'}
+            {again ? 'Sign in again to confirm' : joining ? 'Sign in to enter the room' : 'Sign in to KRNL OS'}
           </h1>
           <p className="mt-2 text-base text-balance text-muted-foreground">
-            {joining
-              ? 'Someone invited you. Sign in and you go straight in.'
-              : 'Chat, issues, docs and boards for you, your team and your agents, in one place.'}
+            {again
+              ? 'Deleting needs a sign-in from the last 10 minutes. Afterwards you go back to where you were.'
+              : joining
+                ? 'Someone invited you. Sign in and you go straight in.'
+                : 'Chat, issues, docs and boards for you, your team and your agents, in one place.'}
           </p>
           <div className="mt-7 grid gap-2">
             <a
@@ -168,9 +174,15 @@ export function SignIn({ joining = false }: { joining?: boolean }) {
           <p id="signin-error" role="alert" className="mt-3 mb-2 min-h-5 text-sm text-destructive">
             {error}
           </p>
-          <p className="text-xs text-muted-foreground">
-            No password needed. New here? The same steps make your account.
-          </p>
+          {again ? (
+            <a href={back} className={cn(buttonVariants({ variant: 'ghost', size: 'sm' }))}>
+              <ArrowLeft aria-hidden /> Not now
+            </a>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              No password needed. New here? The same steps make your account.
+            </p>
+          )}
         </>
       ) : (
         <>

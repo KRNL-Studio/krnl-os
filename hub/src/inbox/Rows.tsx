@@ -15,6 +15,7 @@ import {
   MoreHorizontal,
   Play,
   Reply,
+  Trash2,
   TriangleAlert,
   Undo2,
 } from 'lucide-react';
@@ -46,6 +47,7 @@ const KIND: Record<Doc<'notifications'>['kind'], { icon: typeof AtSign; label: s
   run: { icon: Play, label: 'Agent run' },
   form_response: { icon: ClipboardList, label: 'New response' },
   errors: { icon: TriangleAlert, label: 'App errors' },
+  workspace: { icon: Trash2, label: 'Workspace deletion' },
 };
 
 /** Which list a row is in: it decides what its buttons do. */
@@ -76,6 +78,8 @@ function useOpenItem() {
     // Several issues given at once (KOB-52) are listed together on My issues, and several done in their project.
     else if (n.kind === 'assigned') navigate(`${base}/my-issues`);
     else if (n.issueIds?.length && projectId) navigate(`${base}/p/${projectId}/issues`);
+    // A workspace being deleted, or not any more (KOB-17): Settings is where an owner cancels.
+    else if (n.kind === 'workspace') navigate(`${base}/settings`);
   };
 }
 

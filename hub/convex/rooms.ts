@@ -3,7 +3,7 @@ import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
 import { mutation, query } from './_generated/server';
 import { perms as permsV, role as roleV } from './schema';
-import { ALL_EDIT, clearGrants, fail, isAdmin, requireMember, requireUser, type Perms } from './lib/access';
+import { ALL_EDIT, assertOpen, clearGrants, closingAt, fail, isAdmin, requireMember, requireUser, type Perms } from './lib/access';
 import { displayRoomCode, normaliseRoomCode } from '../shared/roomCode';
 
 const limiter = new RateLimiter(components.rateLimiter, {
@@ -49,6 +49,7 @@ export const createCode = mutation({
   handler: async (ctx, args) => {
     const me = await requireMember(ctx, args.workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can make room codes');
+    await assertOpen(ctx, args.workspaceId);
     if (args.projectId) {
       const p = await ctx.db.get('projects', args.projectId);
       if (!p || p.workspaceId !== args.workspaceId) fail('not_found', 'No such project');
@@ -155,6 +156,8 @@ export const enter = mutation({
     if (!c || dead) return { ok: false as const, error: BAD };
     const workspace = await ctx.db.get('workspaces', c.workspaceId);
     if (!workspace) return { ok: false as const, error: BAD };
+    // Nobody joins a workspace that is waiting to be deleted (KOB-17).
+    if (await closingAt(ctx, workspace._id)) return { ok: false as const, error: 'That workspace is being deleted.' };
     const project = c.projectId ? await ctx.db.get('projects', c.projectId) : null;
     if (c.projectId && !project) return { ok: false as const, error: BAD };
 

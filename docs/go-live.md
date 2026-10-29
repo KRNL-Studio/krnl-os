@@ -532,6 +532,34 @@ pg_restore --use-list restore.list --dbname "$TARGET_DATABASE_URL" --no-owner --
 Leaving the policies out is for a target without the `atlas_readonly` role. Then point
 `ATLAS_DATABASE_URL` at it, run `npm run db:migrate`, and check with `scripts/smoke.mjs`.
 
+## Deleting workspaces and accounts (KOB-17)
+
+People do both themselves, in Settings → General. Each asks for the name typed (the workspace's, or the
+account's email address) and a sign-in from the last 10 minutes. Anyone whose sign-in is older is offered
+`/signin?again=1`, which signs them in afresh and brings them back to the dialog. The server notes when each session
+began in `signIns` (the WorkOS `sid`, kept a day), from `server/session.ts`.
+
+- **A workspace**: only an owner can ask, and not while any of its projects is linked to what changed?
+  (unlink first). For 14 days it is read-only for everyone (`lib/access.ts` caps every permission at
+  view), its device keys, MCP connections and room codes stop, and the other owners hear of it in their
+  inbox. Any owner can cancel, in Settings or from the banner. On the day `workspaceDeletion.due` fails
+  its unfinished runs and purges it (`lib/purge.ts`), file bytes in R2 or Postgres included.
+- **An account**: refused while its owner is the only owner of a workspace others are in. For 7 days it
+  reaches nothing and its devices' agents get no access; signing in shows only "Keep my account" and
+  "Sign out". On the day `accountDeletion.due` settles 20 memberships a call: a workspace nobody else
+  is in goes with it, and in the others the member becomes "Deleted user" and what they wrote stays.
+  Then the user row, History and connections are purged and `deleteLogin` deletes the WorkOS user with
+  `WORKOS_API_KEY`, trying again each hour for a day if WorkOS refuses.
+
+Each purge leaves one row in `deletions` (what kind, its id, when), and nothing of what was in it. The
+nightly copies under [Backups](#backups) still hold the rows for up to 30 days, which the app says when
+someone deletes. What is waiting, read-only:
+
+```sql
+select tbl, id, doc->'deletion'->>'at' as at from atlas.documents
+where tbl in ('workspaces', 'users') and doc ? 'deletion';
+```
+
 ## History saved before secrets were taken out (KOB-62)
 
 KRNL OS takes passwords and keys out of every history message, session title and label as it arrives
