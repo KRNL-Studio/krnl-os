@@ -5,7 +5,7 @@ import { internalMutation, internalQuery, mutation, query } from './_generated/s
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { perms as permsV } from './schema';
-import { ALL_EDIT, currentMembers, fail, isAdmin, keyAgents, requireMember } from './lib/access';
+import { ALL_EDIT, assertOpen, closingAt, currentMembers, fail, isAdmin, keyAgents, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { DISCONNECTED, failQueued } from './runs';
 
@@ -49,6 +49,7 @@ export const startPairing = mutation({
   handler: async (ctx, { workspaceId, label, perms, invited }) => {
     const me = await requireMember(ctx, workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can connect devices');
+    await assertOpen(ctx, workspaceId);
     const name = label.trim().slice(0, 60);
     if (!name) fail('bad_request', 'Name the device');
     const bytes = new Uint8Array(14);
@@ -148,6 +149,7 @@ export const create = mutation({
   handler: async (ctx, { workspaceId, label, perms }) => {
     const me = await requireMember(ctx, workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can make agent keys');
+    await assertOpen(ctx, workspaceId);
     const name = label.trim().slice(0, 60);
     if (!name) fail('bad_request', 'Name the device this key is for');
     const key = newKey();
@@ -222,10 +224,13 @@ export async function disconnectKey(ctx: MutationCtx, key: Doc<'apiKeys'>) {
   }
 }
 
-/** The key behind a bearer token, if it is live. */
+/** The key behind a bearer token, if it is live. A key in a workspace waiting to be deleted is refused, saying so
+ *  (KOB-17): its devices stop the moment deletion is asked for. */
 export async function keyFor(ctx: QueryCtx | MutationCtx, tokenHash: string) {
   const k = await ctx.db.query('apiKeys').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
-  return k && !k.revoked ? k : null;
+  if (!k || k.revoked) return null;
+  await assertOpen(ctx, k.workspaceId);
+  return k;
 }
 
 /** A live agent key, for the remote MCP endpoint: the agent it speaks as by default. */
@@ -234,6 +239,6 @@ export const agentKey = internalQuery({
   returns: v.union(v.null(), v.object({ label: v.string() })),
   handler: async (ctx, { tokenHash }) => {
     const key = await ctx.db.query('apiKeys').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
-    return key && !key.revoked ? { label: key.label } : null;
+    return key && !key.revoked && !(await closingAt(ctx, key.workspaceId)) ? { label: key.label } : null;
   },
 });

@@ -269,12 +269,21 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     if (sso) return sso;
     // Sign-in (server/session.ts) needs no identity. Its code requests and attempts are counted in the
     // database first (convex/signInLimits.ts), per address and per client, so open sign-up has a ceiling.
-    const session = await handleSession(req, async (action, emailHash) => {
-      const root = newRoot(null, client);
-      const turn = await runMutation(root, { component: '', udfPath: 'signInLimits:take' }, { action, emailHash });
-      later.push(...root.background);
-      return turn;
-    });
+    const session = await handleSession(
+      req,
+      async (action, emailHash) => {
+        const root = newRoot(null, client);
+        const turn = await runMutation(root, { component: '', udfPath: 'signInLimits:take' }, { action, emailHash });
+        later.push(...root.background);
+        return turn;
+      },
+      // When each session starts, for the recent sign-in that deleting asks for (convex/signIns.ts).
+      async (sid) => {
+        const root = newRoot(null, client);
+        await runMutation(root, { component: '', udfPath: 'signIns:started' }, { sid });
+        later.push(...root.background);
+      },
+    );
     if (session) return session;
     if (path === '/api/mcp' || path.startsWith('/api/mcp/') || path.startsWith('/.well-known/oauth-')) {
       let origin: string;

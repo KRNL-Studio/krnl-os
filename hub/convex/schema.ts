@@ -346,6 +346,9 @@ export default defineSchema({
     // When this person's history watcher last said it was on (atlas-history.mjs watch), and whether it labels with
     // their Claude and has a TypeSafe key for Jev to check the labels. Never the key itself.
     historyWatch: v.optional(v.object({ at: v.number(), claude: v.boolean(), jev: v.boolean() })),
+    // Deleting this account was asked for (KOB-17, convex/accountDeletion.ts). Until `at` it can be cancelled by
+    // signing in; then it is purged. `job` is the scheduled purge.
+    deletion: v.optional(v.object({ at: v.number(), requestedAt: v.number(), job: v.id('_scheduled_functions') })),
   })
     .index('by_tokenIdentifier', ['tokenIdentifier'])
     .index('by_email', ['email']),
@@ -354,6 +357,11 @@ export default defineSchema({
     name: v.string(),
     color: v.string(),
     createdBy: v.id('users'),
+    // An owner asked for this workspace to be deleted (KOB-17, convex/workspaceDeletion.ts). Until `at` it is
+    // read-only and an owner can cancel; then it is purged. `job` is the scheduled purge.
+    deletion: v.optional(
+      v.object({ at: v.number(), requestedAt: v.number(), by: v.id('users'), job: v.id('_scheduled_functions') }),
+    ),
   }).index('by_createdBy', ['createdBy']), // the per-account cap on creating workspaces
 
   projects: defineTable({
@@ -984,6 +992,10 @@ export default defineSchema({
     .index('by_grantId', ['grantId']),
   // Sign-in codes for what changed? (convex/sso.ts). Each lives 60 seconds and is deleted when it is used.
   // Only the hash of the code is kept: the code itself goes to the other app and nowhere else.
+  // When each sign-in session started (KOB-17): deleting a workspace or an account asks for one in the last 10
+  // minutes. `sid` is the WorkOS session, which a refresh keeps and a new sign-in replaces (server/session.ts).
+  signIns: defineTable({ sid: v.string(), at: v.number() }).index('by_sid', ['sid']).index('by_at', ['at']),
+
   ssoCodes: defineTable({
     codeHash: v.string(),
     clientId: v.string(),
@@ -1314,6 +1326,8 @@ export default defineSchema({
       v.literal('form_response'),
       // The daily digest of errors the app hit, for a workspace's owners (convex/clientErrors.ts, KOB-39).
       v.literal('errors'),
+      // A workspace's deletion was asked for, cancelled or carried out (KOB-17), for its owners.
+      v.literal('workspace'),
     ),
     actorId: v.optional(v.id('members')),
     title: v.string(),

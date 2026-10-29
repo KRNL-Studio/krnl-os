@@ -8,6 +8,7 @@
  * @module
  */
 
+import type * as accountDeletion from "../accountDeletion.js";
 import type * as agentApi from "../agentApi.js";
 import type * as agentDispatch from "../agentDispatch.js";
 import type * as agentLimits from "../agentLimits.js";
@@ -86,6 +87,7 @@ import type * as lib_runPolicy from "../lib/runPolicy.js";
 import type * as lib_scan from "../lib/scan.js";
 import type * as lib_sessionRoute from "../lib/sessionRoute.js";
 import type * as lib_sessions from "../lib/sessions.js";
+import type * as lib_signIns from "../lib/signIns.js";
 import type * as lib_threads from "../lib/threads.js";
 import type * as lib_turnstile from "../lib/turnstile.js";
 import type * as lib_whatChanged from "../lib/whatChanged.js";
@@ -107,10 +109,12 @@ import type * as runLimits from "../runLimits.js";
 import type * as runs from "../runs.js";
 import type * as search from "../search.js";
 import type * as signInLimits from "../signInLimits.js";
+import type * as signIns from "../signIns.js";
 import type * as sso from "../sso.js";
 import type * as users from "../users.js";
 import type * as whatChanged from "../whatChanged.js";
 import type * as workQueue from "../workQueue.js";
+import type * as workspaceDeletion from "../workspaceDeletion.js";
 import type * as workspaces from "../workspaces.js";
 
 import type {
@@ -120,6 +124,7 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  accountDeletion: typeof accountDeletion;
   agentApi: typeof agentApi;
   agentDispatch: typeof agentDispatch;
   agentLimits: typeof agentLimits;
@@ -198,6 +203,7 @@ declare const fullApi: ApiFromModules<{
   "lib/scan": typeof lib_scan;
   "lib/sessionRoute": typeof lib_sessionRoute;
   "lib/sessions": typeof lib_sessions;
+  "lib/signIns": typeof lib_signIns;
   "lib/threads": typeof lib_threads;
   "lib/turnstile": typeof lib_turnstile;
   "lib/whatChanged": typeof lib_whatChanged;
@@ -219,10 +225,12 @@ declare const fullApi: ApiFromModules<{
   runs: typeof runs;
   search: typeof search;
   signInLimits: typeof signInLimits;
+  signIns: typeof signIns;
   sso: typeof sso;
   users: typeof users;
   whatChanged: typeof whatChanged;
   workQueue: typeof workQueue;
+  workspaceDeletion: typeof workspaceDeletion;
   workspaces: typeof workspaces;
 }>;
 

@@ -422,7 +422,10 @@ export const cascade: Record<TableNames, Entry> = {
     export: sharedRows(),
     root: 'workspace',
     parents: [],
-    references: { createdBy: 'it names the person who made the workspace; the person stays' },
+    references: {
+      createdBy: 'it names the person who made the workspace, for the cap on making them; once their account is deleted it names nobody',
+      deletion: 'it names the owner who asked for the deletion; the workspace goes before that person could',
+    },
   },
   users: {
     export: ownRows('tokenIdentifier', 'previousTokenIdentifier'),
@@ -434,6 +437,11 @@ export const cascade: Record<TableNames, Entry> = {
     export: leftOut('apps registered to connect over MCP; a registration names no workspace and no person'),
     parents: [],
     unowned: 'apps registered to connect over MCP; a registration names no workspace and no person',
+  },
+  signIns: {
+    export: leftOut('when a sign-in session started: a WorkOS session id and a time, gone after a day'),
+    parents: [],
+    unowned: 'when a sign-in session started, to ask for a recent sign-in before deleting; it names no workspace or person',
   },
   ssoCodes: {
     export: leftOut('secrets only: hashed one-time sign-in codes'),

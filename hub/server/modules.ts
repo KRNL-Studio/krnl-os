@@ -3,6 +3,7 @@
 type Loader = () => Promise<Record<string, unknown>>;
 
 export const appModules: Record<string, Loader> = {
+  accountDeletion: () => import('../convex/accountDeletion'),
   agentApi: () => import('../convex/agentApi'),
   agentDispatch: () => import('../convex/agentDispatch'),
   agentLimits: () => import('../convex/agentLimits'),
@@ -63,10 +64,12 @@ export const appModules: Record<string, Loader> = {
   runs: () => import('../convex/runs'),
   search: () => import('../convex/search'),
   signInLimits: () => import('../convex/signInLimits'),
+  signIns: () => import('../convex/signIns'),
   sso: () => import('../convex/sso'),
   users: () => import('../convex/users'),
   whatChanged: () => import('../convex/whatChanged'),
   workQueue: () => import('../convex/workQueue'),
+  workspaceDeletion: () => import('../convex/workspaceDeletion'),
   workspaces: () => import('../convex/workspaces'),
 };
 

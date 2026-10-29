@@ -376,6 +376,16 @@ async function endMembership(ctx: MutationCtx, m: Doc<'members'>) {
   }
 }
 
+/** Shown for a person whose account was deleted, in workspaces they shared (KOB-17). */
+export const DELETED_USER = 'Deleted user';
+
+/** A deleted account's place in a workspace it shared (KOB-17): the membership ends as leaving does, and the row stays
+ *  under "Deleted user", so what they wrote stays and names nobody. */
+export async function endForDeletedAccount(ctx: MutationCtx, m: Doc<'members'>) {
+  await endMembership(ctx, m);
+  await ctx.db.patch('members', m._id, { name: DELETED_USER, userId: undefined });
+}
+
 async function assertAnotherOwner(ctx: Parameters<typeof requireMember>[0], target: { _id: Id<'members'>; workspaceId: Id<'workspaces'> }) {
   const humans = await ctx.db
     .query('members')

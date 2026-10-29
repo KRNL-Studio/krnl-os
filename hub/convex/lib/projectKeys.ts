@@ -1,6 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
-import { fail } from './access';
+import { assertOpen, fail } from './access';
 import { projectKey } from './colors';
 
 export const KEY_MAX = 5;
@@ -71,6 +71,7 @@ export async function insertProject(
     description?: string;
   },
 ) {
+  await assertOpen(ctx, p.workspaceId);
   const projects = await workspaceProjects(ctx, p.workspaceId);
   const retired = await retiredKeys(ctx, p.workspaceId);
   const last = await ctx.db

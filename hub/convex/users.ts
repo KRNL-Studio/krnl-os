@@ -13,6 +13,7 @@ const userDoc = v.object({
   lastWorkspaceId: v.optional(v.id('workspaces')),
   previousTokenIdentifier: v.optional(v.string()),
   historyWatch: v.optional(v.object({ at: v.number(), claude: v.boolean(), jev: v.boolean() })),
+  deletion: v.optional(v.object({ at: v.number(), requestedAt: v.number(), job: v.id('_scheduled_functions') })),
 });
 
 export const me = query({

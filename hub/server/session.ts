@@ -299,8 +299,21 @@ async function limited(gate: SignInGate, action: 'send' | 'verify', email: strin
   return json({ error: REFUSED[action][turn.scope](waitText(turn.retryAfter)) }, 429, new Headers({ 'retry-after': retryAfter }));
 }
 
+/** Told of each new sign-in session (not a refresh), so deleting can ask for a recent one (convex/lib/signIns.ts). */
+export type SessionStarted = (sid: string) => Promise<void>;
+
+/** A new session is noted, and a failure to note it never stops the sign-in: deleting then asks again. */
+async function noteStarted(started: SessionStarted | undefined, a: Authenticated) {
+  if (!started || !a.sid) return;
+  try {
+    await started(a.sid);
+  } catch (e) {
+    console.error('[auth] could not note the sign-in', e);
+  }
+}
+
 /** Answers /api/auth/* and returns null for any other path. */
-export async function handleSession(req: Request, gate: SignInGate): Promise<Response | null> {
+export async function handleSession(req: Request, gate: SignInGate, started?: SessionStarted): Promise<Response | null> {
   const path = new URL(req.url).pathname.replace(/\/+$/, '');
   if (!path.startsWith('/api/auth/')) return null;
   const route = path.slice('/api/auth/'.length);
@@ -308,7 +321,7 @@ export async function handleSession(req: Request, gate: SignInGate): Promise<Res
   if (!cfg) return json({ error: 'Sign-in is not set up on this server.' }, 503);
   try {
     if (req.method === 'GET' && route === 'start') return start(cfg, req);
-    if (req.method === 'GET' && route === 'callback') return await callback(cfg, req);
+    if (req.method === 'GET' && route === 'callback') return await callback(cfg, req, started);
     if (req.method !== 'POST') return json({ error: 'Not found' }, 404);
     if (!sameOrigin(req)) return json({ error: 'Not allowed' }, 403);
 
@@ -332,14 +345,14 @@ export async function handleSession(req: Request, gate: SignInGate): Promise<Res
       if (refused) return refused;
       // WorkOS answers a wrong code and an address it has no account for in different words. Both are
       // "that code did not work" here, so the answer never says which addresses have an account.
-      return signedIn(
-        await authenticate(
-          cfg,
-          req,
-          { grant_type: 'urn:workos:oauth:grant-type:magic-auth:code', email, code },
-          WRONG_CODE,
-        ),
+      const a = await authenticate(
+        cfg,
+        req,
+        { grant_type: 'urn:workos:oauth:grant-type:magic-auth:code', email, code },
+        WRONG_CODE,
       );
+      await noteStarted(started, a);
+      return signedIn(a);
     }
     if (route === 'token') {
       const refreshToken = readCookie(req, COOKIE);
@@ -398,7 +411,7 @@ function start(cfg: Config, req: Request) {
   return new Response(null, { status: 302, headers });
 }
 
-async function callback(cfg: Config, req: Request) {
+async function callback(cfg: Config, req: Request, started?: SessionStarted) {
   const url = new URL(req.url);
   const [state, back] = (readCookie(req, STATE_COOKIE) ?? '').split('.');
   const returnTo = safeReturn(back ? Buffer.from(back, 'base64url').toString() : null);
@@ -413,6 +426,7 @@ async function callback(cfg: Config, req: Request) {
   if (!code || !state || url.searchParams.get('state') !== state) return fail('That sign-in link expired. Try again.');
   try {
     const a = await authenticate(cfg, req, { grant_type: 'authorization_code', code });
+    await noteStarted(started, a);
     headers.append('set-cookie', cookie(COOKIE, a.refreshToken, SESSION_AGE));
     headers.append('set-cookie', hint(true));
     headers.set('location', returnTo);

@@ -23,6 +23,7 @@ import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/s
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportCard } from '@/export/ExportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
+import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { errorText } from '@/lib/errors';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -131,6 +132,8 @@ function General() {
         </Section>
       )}
       <LeaveWorkspace />
+      <DeleteWorkspace />
+      <DeleteAccount />
     </>
   );
 }

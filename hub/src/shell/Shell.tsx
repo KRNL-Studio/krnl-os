@@ -65,6 +65,7 @@ import { WorkspaceContext, isAdmin, atLeast, type WorkspaceData, ShellActions, u
 import { CommandMenu } from './CommandMenu';
 import { NewProjectDialog } from './NewProjectDialog';
 import { InviteDialog } from './InviteDialog';
+import { ClosingBanner } from './ClosingBanner';
 import { Avatar } from './Avatar';
 import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 import { SidebarFolders } from '@/folders/SidebarFolders';
@@ -136,6 +137,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             </PanelBoundary>
             {/* The skip link's target. It takes focus from the link only, so it draws no ring of its own. */}
             <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
+              <ClosingBanner />
               <PanelBoundary label="page" header={<PageHeader title="Page unavailable" />}>
                 <Suspense fallback={<PageLoading />}>
                   <Outlet />

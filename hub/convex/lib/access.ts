@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
 import { deviceFor, perRequest } from './runPolicy';
 import { isDeleted } from './threads';
+import { closingText } from '../../shared/deletion';
 
 export type Level = Infer<typeof level>;
 export type Perms = Infer<typeof perms>;
@@ -16,6 +17,7 @@ export const FEATURES: Feature[] = ['chat', 'issues', 'docs', 'boards', 'agents'
 
 export const ALL_EDIT: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
 export const NONE: Perms = { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' };
+const VIEW: Perms = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'view' };
 /** What a code made for a client or freelancer grants unless its creator says otherwise. */
 export const GUEST_DEFAULT: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' };
 
@@ -61,7 +63,8 @@ export async function requireUser(ctx: Ctx): Promise<Doc<'users'>> {
 /** The signed-in user's membership in a workspace, or null. */
 export async function memberOf(ctx: Ctx, workspaceId: Id<'workspaces'>): Promise<Doc<'members'> | null> {
   const user = await currentUser(ctx);
-  if (!user) return null;
+  // An account waiting to be deleted reaches no workspace; signing in offers only to cancel (KOB-17).
+  if (!user || user.deletion) return null;
   const m = await ctx.db
     .query('members')
     .withIndex('by_userId_and_workspaceId', (q) => q.eq('userId', user._id).eq('workspaceId', workspaceId))
@@ -271,7 +274,26 @@ export async function starterFor(ctx: Ctx, by: Doc<'members'>) {
 export async function permsFor(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
   let p = await ownPerms(ctx, m, projectId);
   for (const s of await partiesOf(ctx, m)) p = minPerms(p, s ? await ownPerms(ctx, s, projectId) : NONE);
+  // A workspace waiting to be deleted is read-only for everyone (KOB-17).
+  if (await closingAt(ctx, m.workspaceId)) p = minPerms(p, VIEW);
   return p;
+}
+
+/** The day a workspace whose deletion was asked for is purged (KOB-17), or null when it is not going. */
+export async function closingAt(ctx: Ctx, workspaceId: Id<'workspaces'>) {
+  return (await ctx.db.get('workspaces', workspaceId))?.deletion?.at ?? null;
+}
+
+/** Refuses a change to a workspace waiting to be deleted: nothing is added, changed or connected while it waits. */
+export async function assertOpen(ctx: Ctx, workspaceId: Id<'workspaces'>) {
+  const at = await closingAt(ctx, workspaceId);
+  if (at) fail('read_only', closingText(at));
+}
+
+/** A refusal for want of access says why when the reason is a workspace waiting to be deleted. */
+async function refuse(ctx: Ctx, m: Doc<'members'>, feature: Feature, need: Level): Promise<never> {
+  await assertOpen(ctx, m.workspaceId);
+  fail('forbidden', `You need ${need} access to ${feature} here`);
 }
 
 /** A project, unless it is gone or being deleted for good (KOB-35). One whose purge has started is closed to everyone:
@@ -293,6 +315,8 @@ export async function lastingPerms(ctx: Ctx, m: Doc<'members'>, projectId: Id<'p
 
 async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
   if (m.removed || (projectId && !(await liveProject(ctx, projectId)))) return NONE;
+  // A person whose account is waiting to be deleted can do nothing, and nor can the agents on their devices (KOB-17).
+  if (m.userId && (await ctx.db.get('users', m.userId))?.deletion) return NONE;
   // An agent never gets more than its device key allows, whatever its grants say.
   if (m.agent?.keyId) {
     const key = await ctx.db.get('apiKeys', m.agent.keyId);
@@ -346,7 +370,7 @@ async function ownProjects(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'project
 
 export async function assertCan(ctx: Ctx, m: Doc<'members'>, projectId: Id<'projects'> | undefined, feature: Feature, need: Level) {
   const p = await permsFor(ctx, m, projectId);
-  if (!atLeast(p[feature], need)) fail('forbidden', `You need ${need} access to ${feature} here`);
+  if (!atLeast(p[feature], need)) await refuse(ctx, m, feature, need);
 }
 
 /** Resolve the signed-in user as a member and check one permission, in one call. */
@@ -622,7 +646,7 @@ export async function assertCanAt(ctx: Ctx, m: Doc<'members'>, place: Place, fea
   const ac = access(ctx, m);
   if (!(await ac.open(place.folderId))) fail('not_found', `No such ${noun}`);
   const p = await ac.perms(place.projectId);
-  if (!atLeast(p[feature], need)) fail('forbidden', `You need ${need} access to ${feature} here`);
+  if (!atLeast(p[feature], need)) await refuse(ctx, m, feature, need);
 }
 
 /** Delete every grant a member holds, a batch at a time, so no access outlives the membership it came with. */

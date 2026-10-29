@@ -31,6 +31,8 @@ function identityOf(p: JWTPayload): Identity {
     givenName: claim('given_name'),
     familyName: claim('family_name'),
     pictureUrl: claim('picture'),
+    // The WorkOS session: the same across refreshes, new at each sign-in (convex/lib/signIns.ts).
+    sessionId: claim('sid'),
   };
 }
 
@@ -43,7 +45,8 @@ export async function identify(req: Request): Promise<Identity | null> {
   const devAs = process.env.ATLAS_DEV_AS;
   if (devAs && token === 'dev' && !process.env.VERCEL) {
     const [issuer, subject] = devAs.split('|');
-    return { tokenIdentifier: devAs, issuer, subject: subject ?? devAs };
+    // One session for as long as the server runs, so a check can note when it began (deleting asks for a recent one).
+    return { tokenIdentifier: devAs, issuer, subject: subject ?? devAs, sessionId: 'dev' };
   }
   let lastError: unknown = null;
   for (const clientId of clientIds()) {
