@@ -276,3 +276,63 @@ test('an agent changes roles and access and removes someone as its device owner,
   expect(removed).toEqual(['Priya', 'claude@pad']);
   await expect(priyas('claude@pad', 'checkin')).rejects.toThrow();
 });
+
+test('an agent adds, changes and removes dev mode sites as its device owner, never in a run (KOB-138)', async () => {
+  const { owner, vale, rohits, priyas, inRun } = await world();
+  await owner.mutation(api.folders.create, { projectId: vale, name: 'Feedback' });
+
+  const made = await rohits('codex@mac', 'devmode_site_save', { project: 'Vale', name: 'Staging', origins: ['https://staging.vale.example/', 'http://localhost:5173'], folder: 'Feedback', assignee: 'Priya', priority: 2 });
+  expect(made).toMatchObject({ name: 'Staging', origins: ['https://staging.vale.example', 'http://localhost:5173'], folder: 'Feedback', assignee: 'Priya', priority: 2 });
+  // What the Dev mode page shows is what the agent made.
+  expect((await owner.query(api.devmode.sites, { projectId: vale })).sites).toMatchObject([{ _id: made.id, name: 'Staging', priority: 2 }]);
+
+  // Fields left out keep what the site has; null clears one.
+  expect(await rohits('codex@mac', 'devmode_site_save', { project: 'Vale', site: 'staging', name: 'Staging site', assignee: null })).toEqual({
+    id: made.id,
+    name: 'Staging site',
+    origins: ['https://staging.vale.example', 'http://localhost:5173'],
+    folder: 'Feedback',
+    priority: 2,
+  });
+  await expect(rohits('codex@mac', 'devmode_site_save', { project: 'Vale', name: 'Copy', origins: ['https://staging.vale.example'] })).rejects.toThrow(/already on Staging site/);
+  await expect(rohits('codex@mac', 'devmode_site_save', { project: 'Vale', name: 'Bad', origins: ['ftp://x'] })).rejects.toThrow(/is not an origin/);
+  await expect(rohits('codex@mac', 'devmode_site_save', { project: 'Vale', name: 'Bare' })).rejects.toThrow(/Give origins/);
+  expect(await priyas('claude@pad', 'devmode_sites', { project: 'Vale' })).toMatchObject({ canManage: false, sites: [{ name: 'Staging site' }] });
+  await expect(priyas('claude@pad', 'devmode_site_remove', { project: 'Vale', site: made.id })).rejects.toThrow(/Only an owner or admin can manage dev mode sites/);
+
+  const run = await inRun('codex@mac');
+  expect((await run('devmode_sites', { project: 'Vale' })).result).toMatchObject({ canManage: false });
+  expect((await run('devmode_site_remove', { project: 'Vale', site: 'Staging site' })).error?.message).toBe(DECIDE_IN_A_RUN);
+
+  expect(await rohits('codex@mac', 'devmode_site_remove', { project: 'Vale', site: 'Staging site' })).toEqual({ ok: true, removed: 'Staging site' });
+  expect((await owner.query(api.devmode.sites, { projectId: vale })).sites).toEqual([]);
+  await expect(rohits('codex@mac', 'devmode_site_remove', { project: 'Vale', site: 'Staging site' })).rejects.toThrow(/No dev mode site .*Staging site/);
+});
+
+test('an agent manages a project\'s GitHub connection as its device owner, never in a run, and a member\'s agent cannot (KOB-140)', async () => {
+  const { t, owner, ws, vale, rohits, priyas, inRun, memberId } = await world();
+  const addedBy = await memberId('Rohit');
+  const repo = await t.run(async (ctx) => {
+    await ctx.db.insert('githubInstallations', { workspaceId: ws, installationId: 7, account: 'krnl', accountType: 'Organization', addedBy });
+    await ctx.db.insert('githubStrays', { workspaceId: ws, projectId: vale, installationId: 7, repoId: 9, repo: 'krnl/site', number: 4, url: 'https://github.com/krnl/site/pull/4', key: 'VAL-1', at: 1 });
+    return await ctx.db.insert('githubRepos', { workspaceId: ws, projectId: vale, installationId: 7, repoId: 8, fullName: 'krnl/vale', defaultBranch: 'main', private: true, automation: true, addedBy });
+  });
+
+  const status = await rohits('codex@mac', 'github_status', { project: 'Vale' });
+  expect(status).toMatchObject({ canManage: true, installed: true, repos: [{ repo: 'krnl/vale', automation: true }], strays: [{ repo: 'krnl/site', number: 4, issue: 'VAL-1' }] });
+  expect(await priyas('claude@pad', 'github_status', { project: 'Vale' })).toMatchObject({ canManage: false, strays: [] });
+  await expect(priyas('claude@pad', 'github_automation', { project: 'Vale', repo: 'krnl/vale', automation: false })).rejects.toThrow(/Only an owner or admin can connect GitHub/);
+  await expect(rohits('codex@mac', 'github_automation', { project: 'Vale', repo: 'krnl/vale' })).rejects.toThrow(/automation is required/);
+
+  const run = await inRun('codex@mac');
+  expect((await run('github_no_repository', { project: 'Vale', no_repository: true })).error?.message).toBe(DECIDE_IN_A_RUN);
+  // The tools that ask GitHub refuse in a run before they ask it.
+  expect((await run('github_link', { project: 'Vale', repo: 'krnl/other' })).error?.message).toBe(DECIDE_IN_A_RUN);
+  expect((await run('github_unlink', { project: 'Vale', repo: 'krnl/vale' })).error?.message).toBe(DECIDE_IN_A_RUN);
+  expect((await t.run((ctx) => ctx.db.get('githubRepos', repo)))!.automation).toBe(true);
+
+  expect(await rohits('codex@mac', 'github_dismiss_stray', { project: 'Vale', stray: status.strays[0].id })).toEqual({ ok: true, repo: 'krnl/site' });
+  expect((await owner.query(api.github.forProject, { projectId: vale }))!.strays).toEqual([]);
+  await expect(rohits('codex@mac', 'github_dismiss_stray', { project: 'Vale', stray: status.strays[0].id })).rejects.toThrow(/No such repository waiting here/);
+  expect(await rohits('codex@mac', 'github_automation', { project: 'Vale', repo: 'krnl/vale', automation: false })).toEqual({ repo: 'krnl/vale', automation: false });
+});

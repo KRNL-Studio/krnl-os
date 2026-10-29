@@ -76,6 +76,19 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`member_role`](#member_role) | writes | no | yes |
 | [`member_access`](#member_access) | writes | no | yes |
 | [`member_remove`](#member_remove) | writes | no | yes |
+| [`devmode_sites`](#devmode_sites) | reads | no | yes |
+| [`devmode_site_save`](#devmode_site_save) | writes | no | yes |
+| [`devmode_site_remove`](#devmode_site_remove) | writes | no | yes |
+| [`github_status`](#github_status) | reads | no | yes |
+| [`github_repos`](#github_repos) | reads | no | yes |
+| [`github_link`](#github_link) | writes | no | yes |
+| [`github_unlink`](#github_unlink) | writes | no | yes |
+| [`github_automation`](#github_automation) | writes | no | yes |
+| [`github_no_repository`](#github_no_repository) | writes | no | yes |
+| [`github_dismiss_stray`](#github_dismiss_stray) | writes | no | yes |
+| [`github_import_issues`](#github_import_issues) | writes | no | yes |
+| [`github_proposals`](#github_proposals) | reads | no | yes |
+| [`github_proposals_decide`](#github_proposals_decide) | writes | no | yes |
 | [`folders`](#folders) | reads | read | yes |
 | [`folder_add`](#folder_add) | writes | no | yes |
 | [`folder_update`](#folder_update) | writes | no | yes |
@@ -790,6 +803,126 @@ Remove someone from the workspace. Their device keys, the agents on them and the
 | --- | --- | --- | --- |
 | `member` | string | yes | A name or member id. |
 | `confirm` | string | yes | Their exact name. |
+
+## devmode_sites
+
+A project's dev mode sites: the addresses where people pin feedback onto the page itself, filed as issues, with the folder, assignee and priority those issues get. canManage says whether you may change them.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+
+## devmode_site_save
+
+Add a dev mode site to a project, or change one you name as site. Fields you leave out keep what the site has; folder or assignee null clears it. Origins are exact: https://host, or http://localhost:port on this machine, and one address belongs to one site in a project. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `site` | string | no | The site to change, by name or id. Leave it out to add one. |
+| `name` | string | no | At most 80 characters. |
+| `origins` | list of string | no | Where the site runs, like https://staging.example.com. At most 20. |
+| `folder` | string or null | no | Folder path or id its pins are filed in. |
+| `assignee` | string or null | no | Who its pins are given to: a name or member id. |
+| `priority` | integer or null | no | 0 none, 1 urgent, 2 high, 3 medium, 4 low |
+
+## devmode_site_remove
+
+Remove a dev mode site. Its frame stops loading and every connection to it fails at once; the issues it filed stay. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `site` | string | yes | Name or id. |
+
+## github_status
+
+A project's GitHub connection: its repositories and whether their pull requests move issues, the GitHub accounts KRNL OS is installed on, and strays (repositories no project is connected to whose pull requests name this project's issues). canManage says whether you may change it.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+
+## github_repos
+
+The repositories KRNL OS's GitHub App can reach for a project, from GitHub itself, and which are connected. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+
+## github_link
+
+Connect a repository to a project, so pull requests and commits that name its issues link to them and move them. Pull requests merged in the last 30 days that finish an open issue come back as proposals (github_proposals). It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `repo` | string | yes | The repository's full name, like rohit3a/krnl-os. |
+
+## github_unlink
+
+Disconnect a repository from a project. What it already linked stays, as a record of the work. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `repo` | string | yes | The repository's full name, like rohit3a/krnl-os. |
+
+## github_automation
+
+Whether a connected repository's pull requests move this project's issues: opened to In progress, merged to Done (or In review when the issue has a Done when list). It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `repo` | string | yes | The repository's full name, like rohit3a/krnl-os. |
+| `automation` | boolean | yes |  |
+
+## github_no_repository
+
+Say a project has no code, so it needs no repository and its page stops asking for one. false undoes it. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `no_repository` | boolean | yes |  |
+
+## github_dismiss_stray
+
+Say a repository whose pull requests named this project's issues is not for this project, so its page stops showing it. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `stray` | string | yes | Its id from github_status. |
+
+## github_import_issues
+
+Copy a connected repository's open GitHub issues into the project, once each: ones already copied are skipped. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `repo` | string | yes | The repository's full name, like rohit3a/krnl-os. |
+
+## github_proposals
+
+Pull requests merged before a repository was connected that say they finish an issue here that is still open, newest first, and where accepting each moves its issue.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+
+## github_proposals_decide
+
+Accept proposals, which links each pull request to its issue and moves the issue as the merge would have, or dismiss them, which moves nothing. Needs edit on the issues.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `accept` | list of string | no | Proposal ids from github_proposals. At most 50. |
+| `dismiss` | list of string | no | Proposal ids from github_proposals. At most 50. |
 
 ## folders
 
