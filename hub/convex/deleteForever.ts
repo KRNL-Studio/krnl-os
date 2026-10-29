@@ -18,6 +18,7 @@ import { census, purge } from './lib/purge';
 import { linksOf } from './whatChanged';
 import { sending } from './lib/releaseFeeds';
 import { stalled } from './lib/moves';
+import { leaveFamily } from './lib/subIssues';
 
 /*
  * Delete forever (KOB-35): how a person, or an agent outside a run, removes something for good. Each kind
@@ -330,6 +331,8 @@ export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: 
       });
     return { done: progress.done };
   }
+  // Its parent counts one fewer, and its sub-issues stay as issues of their own.
+  if (t.kind === 'issue') await leaveFamily(ctx, item.row as Doc<'issues'>, me._id, 'deleted for good');
   const done = await purge(ctx, t, { by: me._id });
   return { done: done.done };
 }

@@ -208,6 +208,9 @@ async function seed() {
   const issue = await alice.mutation(api.issues.create, { projectId, title: `Issue ${CANARY} ${FIND}`, description: `Details ${CANARY}`, assigneeId: hostId });
   await alice.mutation(api.issues.update, { issueId: issue.id, description: `Revised ${CANARY}` });
   await alice.mutation(api.issues.comment, { issueId: issue.id, body: `Comment ${CANARY}` });
+  // A sub-issue and an issue it could sit under instead (KOB-127), so issues:children and issues:parentChoices have rows.
+  await alice.mutation(api.issues.create, { projectId, title: `Sub-issue ${CANARY}`, parentId: issue.id });
+  await alice.mutation(api.issues.create, { projectId, title: `Another ${CANARY}` });
   // A review round with two findings, so promoting either is a real call (KOB-125).
   await alice.mutation(api.reviews.add, {
     issueId: issue.id,

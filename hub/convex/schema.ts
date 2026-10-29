@@ -592,6 +592,13 @@ export default defineSchema({
       v.object({ round: v.number(), blocking: v.number(), verdict: v.union(v.literal('approve'), v.literal('changes')) }),
     ),
     extraRounds: v.optional(v.number()),
+    // Sub-issues, one level deep (KOB-127, convex/lib/subIssues.ts): the parent, in the same project, and on a parent
+    // how many of its children are done, of those not canceled ("3 of 7 done").
+    parentId: v.optional(v.id('issues')),
+    children: v.optional(v.object({ done: v.number(), total: v.number() })),
+    // Ticked items of the "Done when" checklist (KOB-127, shared/checklist.ts), by each item's text, so editing the
+    // description keeps the ticks of the items it left alone. `ref` is the pull request or commit that did it.
+    ticks: v.optional(v.array(v.object({ text: v.string(), by: v.id('members'), at: v.number(), ref: v.optional(v.string()) }))),
     createdAt: v.optional(v.number()), // imported issues keep their original date
     updatedAt: v.optional(v.number()), // the last line written on its activity; missing on issues nobody has touched since
     revision: v.optional(v.number()), // raised by each activity line, filing and move in its column: Undo keeps an issue changed since (issueBulk.ts)
@@ -602,6 +609,7 @@ export default defineSchema({
     .index('by_projectId_and_assigneeId', ['projectId', 'assigneeId'])
     .index('by_projectId_and_number', ['projectId', 'number'])
     .index('by_projectId_and_queueState', ['projectId', 'workQueue.state'])
+    .index('by_parentId', ['parentId'])
     .index('by_folderId', ['folderId'])
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 

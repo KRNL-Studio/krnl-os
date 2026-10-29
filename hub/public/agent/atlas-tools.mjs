@@ -213,7 +213,7 @@ const tools = [
     open: { type: 'boolean' },
     cursor: { type: 'string', description: 'The nextCursor of the previous page, with the same filters.' },
   }),
-  T('issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id.', issueRef),
+  T('issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id. When its description has a "Done when" list, checklist gives each item with whether it is ticked, by whom and with what proof; a parent lists its sub_issues.', issueRef),
   T('issue_add', 'File an issue, or up to 50 with `issues: [...]` (each inherits the call\'s fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it.', {
     project: { type: 'string' },
     title: { type: 'string' },
@@ -225,6 +225,7 @@ const tools = [
     status,
     folder: { type: 'string', description: 'Folder path in the project, e.g. "Marketing / Campaigns".' },
     create_project: { type: 'boolean', description: 'Create the project if no project has that name. Otherwise an unknown name fails and suggests the closest one.' },
+    parent: { type: 'string', description: 'Make it a sub-issue of this issue (key or id), which must be in the same project. Sub-issues go one level deep. Split long work this way rather than keeping progress in comments.' },
     issues: { type: 'array', items: { type: 'object' } },
   }),
   T('issue_update', 'Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. While you hold it, only you or a person can change its status or assignee; the claim lapses 30 minutes after your last call, and ends when you finish it, hand it back or post a result for it. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.', {
@@ -240,11 +241,19 @@ const tools = [
     priority,
     due: { type: ['string', 'null'] },
     labels: { type: 'array', items: { type: 'string' } },
+    parent: { type: ['string', 'null'], description: 'Make it a sub-issue of this issue (key or id) in the same project; null takes it out of its parent.' },
+    close_with_open_children: { type: 'boolean', description: 'With status done or canceled: close a parent whose sub-issues are still open. Without it that is refused, and the error names them.' },
     after: { type: 'string', description: 'Place it right after (below) this issue in its board column. The two share a status.' },
     before: { type: 'string', description: 'Place it right before (above) this issue in its board column.' },
     comment: { type: 'string' },
   }),
   T('issue_comment', 'Comment on an issue, by key or id.', { ...issueRef, text: { type: 'string' } }, ['text']),
+  T('issue_check', 'Tick or untick one item of an issue\'s "Done when" list, by key or id. Tick an item only once you have checked that it holds, and say how in ref. Reading the issue gives the list as checklist.', {
+    ...issueRef,
+    item: { type: ['integer', 'string'], description: 'The item\'s number in the list (1 is the first), or its text.' },
+    done: { type: 'boolean', description: 'false unticks it. Defaults to true.' },
+    ref: { type: 'string', description: 'What proves it: a pull request, commit, test run or link.' },
+  }, ['item']),
   T('review_add', 'Record a review round of an issue\'s work: who reviewed it and with which model, the pull request and commit, approve or changes, and the findings, each blocking or not. Its project allows a limited number of rounds (claiming the issue returns the limit in rules.project.review); a round past it is refused, and then you stop reviewing and merge, or leave what is left as findings. Findings that do not block stay open on the issue and do not stop it being marked done; blocking ones do, until a round approves.', {
     ...issueRef,
     verdict: { type: 'string', enum: ['approve', 'changes'] },

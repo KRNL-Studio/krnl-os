@@ -27,7 +27,8 @@ export function NewIssueDialog({
   projectId: Id<'projects'>;
   open: boolean;
   onOpenChange: (o: boolean) => void;
-  defaults?: { status?: Status; description?: string; title?: string; folderId?: Id<'folders'> };
+  /** `parent` files it as a sub-issue of that issue (KOB-127). */
+  defaults?: { status?: Status; description?: string; title?: string; folderId?: Id<'folders'>; parent?: { _id: Id<'issues'>; key: string } };
 }) {
   const createIssue = useMutation(api.issues.create);
   const people = useMentionables();
@@ -78,6 +79,7 @@ export function NewIssueDialog({
         priority,
         assigneeId: assignee ?? undefined,
         dueDate: due || undefined,
+        parentId: defaults?.parent?._id,
       });
       toast.success(`${r.key} created`);
       if (more) {
@@ -107,7 +109,7 @@ export function NewIssueDialog({
           }}
         >
           <DialogHeader>
-            <DialogTitle>New issue</DialogTitle>
+            <DialogTitle>{defaults?.parent ? `New sub-issue of ${defaults.parent.key}` : 'New issue'}</DialogTitle>
             <DialogDescription className="sr-only">Describe the work and who should do it</DialogDescription>
           </DialogHeader>
           <div className="my-4 space-y-3">

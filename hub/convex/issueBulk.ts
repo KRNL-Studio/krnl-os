@@ -19,6 +19,7 @@ import {
 import { visibleFolder } from './folders';
 import { addActivity } from './lib/issueActivity';
 import { queueHolds } from './lib/workQueueState';
+import { leaveFamily } from './lib/subIssues';
 import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
 import { BULK_MAX, MOVE_MAX } from '../shared/bulk';
 
@@ -94,7 +95,11 @@ export const update = mutation({
     const told: Told = { assigned: [], done: [] };
     const skipped: Skip[] = [];
     const undo: UndoItem[] = [];
-    for (const issueId of idsOf(issueIds)) {
+    // Parents go last, so closing a parent together with its sub-issues is not refused for them (KOB-127).
+    const ids = idsOf(issueIds);
+    const parents = new Set<Id<'issues'>>();
+    for (const id of ids) if ((await ctx.db.get('issues', id))?.children) parents.add(id);
+    for (const issueId of [...ids.filter((id) => !parents.has(id)), ...parents]) {
       const was = await ctx.db.get('issues', issueId);
       const change: UpdateIssueArgs = { ...set };
       if (was && (addLabels?.length || off.size))
@@ -271,6 +276,8 @@ async function moveIssue(
     issueId: issue._id,
     key: `${from.key.toUpperCase()}-${issue.number}`,
   });
+  // Sub-issues belong to their parent's project, so a move to another one takes it out of its family.
+  await leaveFamily(ctx, issue, me._id, `moved to ${project.name}`);
   const key = `${project.key}-${number}`;
   await ctx.db.patch('issues', issue._id, {
     projectId: project._id,

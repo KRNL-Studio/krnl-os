@@ -59,6 +59,7 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`issue_add`](#issue_add) | writes | no | yes |
 | [`issue_update`](#issue_update) | writes | no | yes |
 | [`issue_comment`](#issue_comment) | writes | no | yes |
+| [`issue_check`](#issue_check) | writes | no | yes |
 | [`review_add`](#review_add) | writes | no | yes |
 | [`review_list`](#review_list) | writes | no | yes |
 | [`work_queue`](#work_queue) | reads | no | yes |
@@ -547,7 +548,7 @@ List issues, 200 at a time. Open ones by default; filter by project, folder, sta
 
 ## issue
 
-Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id.
+Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id. When its description has a "Done when" list, checklist gives each item with whether it is ticked, by whom and with what proof; a parent lists its sub_issues.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -570,6 +571,7 @@ File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields
 | `status` | `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
 | `folder` | string | no | Folder path in the project, e.g. "Marketing / Campaigns". |
 | `create_project` | boolean | no | Create the project if no project has that name. Otherwise an unknown name fails and suggests the closest one. |
+| `parent` | string | no | Make it a sub-issue of this issue (key or id), which must be in the same project. Sub-issues go one level deep. Split long work this way rather than keeping progress in comments. |
 | `issues` | list of object | no |  |
 
 ## issue_update
@@ -591,6 +593,8 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `priority` | integer | no | 0 none, 1 urgent, 2 high, 3 medium, 4 low |
 | `due` | string or null | no |  |
 | `labels` | list of string | no |  |
+| `parent` | string or null | no | Make it a sub-issue of this issue (key or id) in the same project; null takes it out of its parent. |
+| `close_with_open_children` | boolean | no | With status done or canceled: close a parent whose sub-issues are still open. Without it that is refused, and the error names them. |
 | `after` | string | no | Place it right after (below) this issue in its board column. The two share a status. |
 | `before` | string | no | Place it right before (above) this issue in its board column. |
 | `comment` | string | no |  |
@@ -604,6 +608,18 @@ Comment on an issue, by key or id.
 | `id` | string | no | Key like VAL-3, or id. |
 | `key` | string | no | Key like VAL-3; the same as id. |
 | `text` | string | yes |  |
+
+## issue_check
+
+Tick or untick one item of an issue's "Done when" list, by key or id. Tick an item only once you have checked that it holds, and say how in ref. Reading the issue gives the list as checklist.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | no | Key like VAL-3, or id. |
+| `key` | string | no | Key like VAL-3; the same as id. |
+| `item` | integer or string | yes | The item's number in the list (1 is the first), or its text. |
+| `done` | boolean | no | false unticks it. Defaults to true. |
+| `ref` | string | no | What proves it: a pull request, commit, test run or link. |
 
 ## review_add
 

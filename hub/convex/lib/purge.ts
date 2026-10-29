@@ -227,7 +227,10 @@ export const cascade: Record<TableNames, Entry> = {
       under('projects', 'by_projectId_and_status_and_rank', 'projectId'),
       inFolder,
     ],
-    references: { workQueue: 'it lists the issues it waits on; one that is gone is simply not waited for' },
+    references: {
+      workQueue: 'it lists the issues it waits on; one that is gone is simply not waited for',
+      parentId: 'an issue deleted for good leaves its family first (deleteForever.ts), and a project takes parent and sub-issues together',
+    },
   },
   issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
   issueActivity: { export: sharedRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
