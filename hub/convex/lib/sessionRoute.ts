@@ -57,3 +57,13 @@ export async function sessionFor(
   if (n.messageId) return await live(ctx, agentId, await lastInThread(ctx, agentId, n.messageId));
   return undefined;
 }
+
+/** Whether an item's sender may push into the device owner's running sessions (KOB-15): the owner, the owner's own
+ *  agents, or someone the owner turned push on for. Anyone else's items wait in the inbox. */
+export async function mayPush(ctx: QueryCtx, key: Doc<'apiKeys'>, actorId: Id<'members'> | undefined) {
+  if (!actorId) return false;
+  if (actorId === key.createdBy || key.runSettings?.push?.includes(actorId)) return true;
+  const actor = await ctx.db.get('members', actorId);
+  const actorKey = actor?.kind === 'agent' && actor.agent?.keyId ? await ctx.db.get('apiKeys', actor.agent.keyId) : null;
+  return !!actorKey && !actorKey.invited && actorKey.createdBy === key.createdBy;
+}

@@ -36,7 +36,7 @@ import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
-import { live } from './lib/sessionRoute';
+import { live, mayPush } from './lib/sessionRoute';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
 import { linksOf } from './github';
 import { closestProject, insertProject, KEY_MAX, projectNamed, projectsWithKey, workspaceProjects } from './lib/projectKeys';
@@ -1044,6 +1044,21 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   // its claims and inbox routing stay live. Not a tool.
   async heartbeat() {
     return null;
+  },
+  // What waits for this session alone, from people allowed to reach it (KOB-15): the owner, the owner's agents, and
+  // those the owner ticked. Codex has no way in while it runs, so its hooks add these at the next turn. Not a tool.
+  async session_waiting(ctx, me, a) {
+    const session = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+    const key = me.agent?.keyId ? await ctx.db.get('apiKeys', me.agent.keyId) : null;
+    if (!session || !key) return { waiting: [] };
+    const ac = access(ctx, me);
+    const { rows } = await takeVisible(
+      ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined)).order('desc'),
+      10,
+      async (n) => n.sessionId === session && (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
+      200,
+    );
+    return { waiting: rows.map((n) => ({ id: n._id, title: n.title, ...(n.preview ? { preview: n.preview.slice(0, 200) } : {}) })) };
   },
   // The MCP server's last call as its session closes: the session's claims lapse and its items are shared at once.
   async session_end(ctx, me, a) {

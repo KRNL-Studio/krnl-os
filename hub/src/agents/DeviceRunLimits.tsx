@@ -81,6 +81,7 @@ function Facts({ items }: { items: (string | false)[] }) {
 function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
   const update = useMutation(api.runLimits.update);
   const [allowed, setAllowed] = useState(device.settings!.allowed);
+  const [push, setPush] = useState(device.settings!.push ?? []);
   const [daily, setDaily] = useState(String(device.settings!.dailyLimit));
   const [agents, setAgents] = useState(String(device.settings!.agentDailyLimit ?? 30));
   const [overrides, setOverrides] = useState<Record<string, string>>(() => Object.fromEntries(device.settings!.overrides.map((o) => [o.memberId, o.limit === null ? 'unlimited' : String(o.limit)])));
@@ -96,7 +97,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       setSaving(true);
       try {
         const currentAllowed = allowed.filter((id) => people.some((p) => p.member._id === id));
-        await update({ keyId: device.keyId, settings: { allowed: currentAllowed, dailyLimit: Number(daily), agentDailyLimit: Number(agents), overrides: currentAllowed.flatMap((memberId) => {
+        await update({ keyId: device.keyId, settings: { allowed: currentAllowed, push: push.filter((id) => people.some((p) => p.member._id === id)), dailyLimit: Number(daily), agentDailyLimit: Number(agents), overrides: currentAllowed.flatMap((memberId) => {
           const value = overrides[memberId];
           return value === undefined ? [] : [{ memberId, limit: value === 'unlimited' ? null : Number(value) }];
         }) } });
@@ -133,6 +134,16 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
             </>}
           </div>;
         })}
+      </fieldset>
+      <fieldset className="space-y-2">
+        <legend className="mb-2 text-xs font-medium">Who can message your running sessions</legend>
+        <p className="mb-2 text-xs text-muted-foreground">Your messages, and your own agents', reach a Claude Code session running on {device.label} as soon as they are sent, when they are meant for it. A session works as you, so someone else's message could steer it. Messages from anyone not ticked here wait in its inbox until it checks in.</p>
+        {people.map(({ member: person }) => (
+          <label key={person._id} className="flex min-h-8 items-center gap-2 text-base">
+            <Checkbox checked={push.includes(person._id)} onCheckedChange={(yes) => setPush((ids) => (yes ? [...ids, person._id] : ids.filter((x) => x !== person._id)))} aria-label={`${person.name} can message your running sessions on ${device.label}`} />
+            <span className="min-w-0 break-words">{person.name}</span>
+          </label>
+        ))}
       </fieldset>
       <label className="block space-y-1 text-xs">
         <span>Runs agents on {device.label} may start a day</span>

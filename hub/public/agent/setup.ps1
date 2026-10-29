@@ -94,6 +94,9 @@ if (-not $Update) {
   # as "krnl-os"; the "atlas" entry an older setup made is swapped for it, but only when it is ours.
   # Anything else called "atlas" or "krnl-os" is left alone. This never fails the setup.
   & $node (Join-Path $dir 'atlas-mcp-register.mjs')
+  # Hooks that tell KRNL OS which Claude Code or Codex session is calling. They send no prompt text.
+  # Codex runs them once you trust them with /hooks.
+  & $node (Join-Path $dir 'atlas-hook.mjs') install
 }
 
 # Keep the runner on: start it at sign-in, hidden, and restart it if it stops. After a kit

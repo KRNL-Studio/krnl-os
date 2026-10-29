@@ -20,6 +20,7 @@
  * (atlas-tools.mjs, findTool), and atlas-mcp-register.mjs moves the registration over.
  */
 import fs from 'node:fs';
+import { agentFor, processName, readSession } from './atlas-hook.mjs';
 import { createTools, findTool, SERVER, SERVER_TITLE, unknownArguments, unknownArgumentsError } from './atlas-tools.mjs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,24 +34,38 @@ try {
 }
 const URL_ = (process.env.ATLAS_URL || file.url || '').replace(/\/+$/, '');
 const KEY = process.env.ATLAS_RUN_TOKEN || process.env.ATLAS_KEY || file.key || '';
-const DEFAULT_AGENT = process.env.ATLAS_AGENT || file.agent || `agent@${os.hostname().split('.')[0]}`;
 
-// Which Claude Code session this server belongs to: Claude Code starts one MCP server per session and passes it the
-// session's id. The hub lists the session under its device agent, so two sessions on one device are told apart
-// (KOB-13). A run has its own token and identity, and the ChatGPT app shares one server across threads: neither
-// sends one.
+// Which Claude Code or Codex session this server belongs to (KOB-13). The CLI starts one MCP server per session, and
+// the session's SessionStart hook (atlas-hook.mjs) writes its id to a file keyed by the CLI's process, our parent.
+// A file written since this server started wins: it follows /clear and /resume, and it is the only way Codex says.
+// Claude Code also passes CLAUDE_CODE_SESSION_ID. The hub lists the session under its device agent, so two sessions
+// on one device are told apart. A run has its own token and identity, and the ChatGPT app shares one server across
+// threads: neither sends one.
 const IN_RUN = !!(process.env.ATLAS_RUN_ID || process.env.ATLAS_RUN_TOKEN);
-const SESSION =
-  !IN_RUN && /^[A-Za-z0-9-]{8,100}$/.test(process.env.CLAUDE_CODE_SESSION_ID || '')
-    ? { cli: 'claude', id: process.env.CLAUDE_CODE_SESSION_ID, cwd: path.basename(process.env.CLAUDE_PROJECT_DIR || process.cwd()) }
-    : undefined;
+const STARTED = Date.now();
+const CLI = processName(process.ppid);
+const ENV_SESSION = /^[A-Za-z0-9-]{8,100}$/.test(process.env.CLAUDE_CODE_SESSION_ID || '') && CLI !== 'codex'
+  ? { cli: 'claude', id: process.env.CLAUDE_CODE_SESSION_ID, cwd: path.basename(process.env.CLAUDE_PROJECT_DIR || process.cwd()) }
+  : undefined;
+function currentSession() {
+  if (IN_RUN) return undefined;
+  const noted = readSession(process.ppid);
+  // A minute's slack: the hook may write just before this server starts. A file older than that is from an earlier
+  // process that had the same id.
+  if (noted && noted.at >= STARTED - 60_000) return { cli: noted.cli, id: noted.id, ...(noted.cwd ? { cwd: noted.cwd } : {}) };
+  return ENV_SESSION;
+}
+
+// Codex shares the device's agent.json with Claude Code, so its sessions are told to speak as the device's Codex agent.
+const DEFAULT_AGENT = process.env.ATLAS_AGENT || (CLI === 'codex' ? agentFor('codex', file) : file.agent) || `agent@${os.hostname().split('.')[0]}`;
 
 async function api(action, args, agent, timeout = 60_000) {
+  const session = currentSession();
   if (!URL_ || !KEY) throw new Error(`KRNL OS is not configured: set ATLAS_URL and ATLAS_KEY, or write ${CONFIG_PATH}`);
   const res = await fetch(`${URL_}/api/agent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
-    body: JSON.stringify({ agent, action, args, ...(SESSION ? { session: SESSION } : {}) }),
+    body: JSON.stringify({ agent, action, args, ...(session ? { session } : {}) }),
     signal: AbortSignal.timeout(timeout),
   });
   const data = await res.json().catch(() => ({}));
@@ -224,13 +239,39 @@ process.stdin.on('data', (chunk) => {
 });
 // While the session is open, say so every two minutes, so its claims hold and its inbox items stay its own even when it
 // is busy with something else (KOB-13). The hub lets a claim lapse 30 minutes after the last one.
-if (SESSION && URL_ && KEY) {
-  setInterval(() => api('heartbeat', {}, DEFAULT_AGENT, 20_000).catch(() => {}), 2 * 60_000).unref();
+if (!IN_RUN && URL_ && KEY) {
+  setInterval(() => currentSession() && api('heartbeat', {}, DEFAULT_AGENT, 20_000).catch(() => {}), 2 * 60_000).unref();
 }
 
-// The session is closing: tell the hub, so its claims lapse and its items are shared at once. A crash sends
-// nothing, and the 30 minutes cover that.
-process.stdin.on('end', () => {
-  const ended = SESSION && URL_ && KEY ? api('session_end', {}, DEFAULT_AGENT, 5_000).catch(() => {}) : undefined;
-  Promise.allSettled([queue, ended]).then(() => process.exit(0));
-});
+// News for this session is posted into it as it arrives (atlas-push.mjs, KOB-15). Only in a Claude Code session
+// that gives its socket, never in a run, and not when agent.json says "push": false.
+const PUSH_SOCKET = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
+const PUSH_TOKEN = process.env.CLAUDE_CODE_MESSAGING_TOKEN;
+async function followPushes() {
+  const [{ live }, { startPush, postToSession }] = await Promise.all([import('./atlas-live.mjs'), import('./atlas-push.mjs')]);
+  // The hub knows the session from its first call; until then its live query finds nothing.
+  await api('heartbeat', {}, DEFAULT_AGENT, 20_000).catch(() => {});
+  const link = await live({ url: URL_, key: KEY });
+  // Without live updates (Node before 22) nothing is pushed; checkin still finds every item.
+  if (!link) return;
+  startPush({
+    watch: (args, onRows) => link.watch('agentLive:sessionPush', { token: KEY, agent: DEFAULT_AGENT, session: currentSession()?.id ?? '', ...args }, onRows),
+    send: (text) => postToSession(PUSH_SOCKET, PUSH_TOKEN, text),
+    log: (line) => process.stderr.write(`[krnl-os] ${line}\n`),
+  });
+}
+if (!IN_RUN && PUSH_SOCKET && PUSH_TOKEN && URL_ && KEY && file.push !== false) followPushes().catch((e) => process.stderr.write(`[krnl-os] push is off: ${e.message}\n`));
+
+// The session is closing: tell the hub, so its claims lapse and its items are shared at once. Claude Code
+// closes its MCP servers with SIGINT, then SIGTERM, and kills them about half a second later, so the call
+// starts at the first signal and is given 400 ms. A client that closes stdin instead waits for it. A crash
+// sends nothing, and the 30 minutes cover that.
+let closing = false;
+function close(timeout, waitForQueue) {
+  if (closing) return;
+  closing = true;
+  const ended = currentSession() && URL_ && KEY ? api('session_end', {}, DEFAULT_AGENT, timeout).catch(() => {}) : undefined;
+  Promise.allSettled([waitForQueue ? queue : undefined, ended]).then(() => process.exit(0));
+}
+process.stdin.on('end', () => close(5_000, true));
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => close(400, false));

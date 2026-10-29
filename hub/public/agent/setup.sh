@@ -83,6 +83,11 @@ node "$DIR/atlas-runner.mjs" --pair "$SITE" "$CODE"
 # else called "atlas" or "krnl-os" is left alone. This never fails the setup.
 node "$DIR/atlas-mcp-register.mjs" || true
 
+# Hooks that tell KRNL OS which Claude Code or Codex session is calling, so two sessions on this device keep apart
+# inboxes and claims, and Codex hears what waits for it at each turn. They send no prompt text. Codex runs them once
+# you trust them with /hooks. This never fails the setup.
+node "$DIR/atlas-hook.mjs" install || true
+
 sh "$DIR/install.sh"
 echo
 echo "Done. Mention an agent in KRNL OS and it starts here."
