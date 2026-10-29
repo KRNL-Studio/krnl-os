@@ -27,6 +27,7 @@ import {
   DOCS_MESSAGES,
   DOCS_TOOLS,
   WHATS_TRUE_TOKEN,
+  canSeal,
   describe,
   docsProvisioning,
   remote,
@@ -63,6 +64,8 @@ export const status = query({
   returns: v.object({
     product: v.union(v.null(), v.object({ name: v.string(), slug: v.string(), appUrl: v.string(), provisioned: v.boolean() })),
     canManage: v.boolean(),
+    // Whether this server can link docs at all: it holds tokens sealed with WHATS_TRUE_ENCRYPTION_KEY.
+    available: v.boolean(),
     // The what's true? Enable docs would use, when this person may link docs and this server is set up for it.
     provisioning: v.union(v.string(), v.null()),
   }),
@@ -71,7 +74,8 @@ export const status = query({
     return {
       product: r.link ? { name: r.link.name, slug: r.link.slug, appUrl: appUrl(r.link), provisioned: r.link.tokenId !== undefined } : null,
       canManage: r.canManage,
-      provisioning: r.canManage ? (docsProvisioning()?.origin ?? null) : null,
+      available: canSeal(),
+      provisioning: r.canManage && canSeal() ? (docsProvisioning()?.origin ?? null) : null,
     };
   },
 });

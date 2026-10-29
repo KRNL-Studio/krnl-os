@@ -105,8 +105,8 @@ async function enabled(w: World) {
 
 test('Enable docs makes the product and a token as the person, seals the token, and names the project page', async () => {
   const w = await world();
-  expect(await w.asha.query(api.whatsTrue.status, { projectId: w.projectId })).toEqual({ product: null, canManage: true, provisioning: TRUE });
-  expect(await w.eli.query(api.whatsTrue.status, { projectId: w.projectId })).toEqual({ product: null, canManage: false, provisioning: null });
+  expect(await w.asha.query(api.whatsTrue.status, { projectId: w.projectId })).toEqual({ product: null, canManage: true, available: true, provisioning: TRUE });
+  expect(await w.eli.query(api.whatsTrue.status, { projectId: w.projectId })).toEqual({ product: null, canManage: false, available: true, provisioning: null });
   expect(await w.asha.action(api.whatsTrue.products, { projectId: w.projectId })).toEqual({ workspaces: [{ id: 'ws_acme', name: 'Acme', products: [] }], signUp: null });
 
   expect(await w.asha.action(api.whatsTrue.enable, { projectId: w.projectId, workspaceId: 'ws_acme' })).toEqual({ name: 'Cube Arena', appUrl: `${TRUE}/app/p/cube-arena` });
@@ -123,8 +123,17 @@ test('Enable docs makes the product and a token as the person, seals the token, 
   expect(await w.eli.query(api.whatsTrue.status, { projectId: w.projectId })).toEqual({
     product: { name: 'Cube Arena', slug: 'cube-arena', appUrl: `${TRUE}/app/p/cube-arena`, provisioned: true },
     canManage: false,
+    available: true,
     provisioning: null,
   });
+});
+
+test('a server without WHATS_TRUE_ENCRYPTION_KEY offers no way to link docs, and refuses one', async () => {
+  const w = await world();
+  vi.stubEnv('WHATS_TRUE_ENCRYPTION_KEY', '');
+  expect(await w.asha.query(api.whatsTrue.status, { projectId: w.projectId })).toEqual({ product: null, canManage: true, available: false, provisioning: null });
+  expect(await message(w.asha.action(api.whatsTrue.enable, { projectId: w.projectId, workspaceId: 'ws_acme' }))).toMatchObject({ code: 'not_configured' });
+  expect(w.wt.liveTokens()).toEqual([]);
 });
 
 test('only an owner or admin links docs, and someone who cannot see the knowledge sees nothing', async () => {

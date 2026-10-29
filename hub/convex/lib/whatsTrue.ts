@@ -149,8 +149,11 @@ export function serviceOrigin(input: string) {
   return url.origin;
 }
 
+const keyBytes = () => Buffer.from(process.env.WHATS_TRUE_ENCRYPTION_KEY ?? '', 'base64');
+/** Whether this KRNL OS can hold a what's true? token at all. Until it can, no project can link docs. */
+export const canSeal = () => keyBytes().length === 32;
 function encryptionKey() {
-  const key = Buffer.from(process.env.WHATS_TRUE_ENCRYPTION_KEY ?? '', 'base64');
+  const key = keyBytes();
   if (key.length !== 32) fail('not_configured', 'what\'s true? encryption is not configured on this KRNL OS');
   return key;
 }

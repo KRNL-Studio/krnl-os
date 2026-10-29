@@ -96,6 +96,7 @@ export function ProductDocsPage() {
         <NotLinked
           projectId={pid}
           canManage={status.canManage}
+          available={status.available}
           provisioning={status.provisioning}
           openEnable={() => setDialog('enable')}
           openToken={() => setDialog('token')}
@@ -117,20 +118,29 @@ export function ProductDocsPage() {
 function NotLinked({
   projectId,
   canManage,
+  available,
   provisioning,
   openEnable,
   openToken,
 }: {
   projectId: Id<'projects'>;
   canManage: boolean;
+  available: boolean;
   provisioning: string | null;
   openEnable: () => void;
   openToken: () => void;
 }) {
-  const people = useQuery(api.members.ofProject, canManage ? 'skip' : { projectId });
+  const people = useQuery(api.members.ofProject, canManage || !available ? 'skip' : { projectId });
   const managers = (people ?? [])
     .filter((p) => p.kind === 'human' && (p.role === 'owner' || p.role === 'admin'))
     .map((p) => p.name);
+  // Until this server can hold a what's true? token, nobody here can link docs, so nothing is offered.
+  if (!available)
+    return (
+      <Empty title="Keep your product docs true">
+        what's true? finds docs that may no longer be true after a merge. It isn't set up on this KRNL OS yet.
+      </Empty>
+    );
   return (
     <Empty
       title="Keep your product docs true"
