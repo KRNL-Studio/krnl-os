@@ -20,6 +20,8 @@ const PUBLIC_FILES = [
   path.join(HUB, 'src/pages/SignIn.tsx'),
   path.join(HUB, 'src/pages/Join.tsx'),
   ...filesUnder(path.join(HUB, 'src/pages/landing'), (name) => /\.(tsx?|css)$/.test(name)),
+  path.join(HUB, 'src/pages/Legal.tsx'),
+  ...filesUnder(path.join(HUB, 'src/pages/legal'), (name) => name.endsWith('.md')),
   ...['robots.txt', 'sitemap.xml', 'site.webmanifest'].map((name) => path.join(HUB, 'public', name)),
 ];
 
