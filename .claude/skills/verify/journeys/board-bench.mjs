@@ -166,21 +166,30 @@ export default async ({ page, url, state, rpc, shot }) => {
       return rect && { x: box.x + rect.x, y: box.y + rect.y, w: rect.w, h: rect.h };
     };
 
-    // Click to select: pointer down on a card until the next painted frame.
+    // Click to select: from the pointer going down on a card (the event's own time) to the next
+    // frame, timed inside the page. Timing it from here added two of Playwright's round trips.
+    // A click must leave every other card's element alone: mark card C's and look for it after.
+    await f.evaluate(() => { window.__other = document.querySelector('#viewport [data-c="b2"]'); });
     const clicks = [];
-    for (let i = 0; i < RUNS * 2; i++) {
+    for (let i = 0; i < RUNS * 2 + 1; i++) {
       const id = i % 2 ? 'b0' : 'b1';
       const b = await cardBox(id);
       if (!b) break;
       await f.evaluate(() => {
-        window.__clickAt = 0;
-        document.addEventListener('pointerdown', () => { window.__clickAt = performance.now(); }, { once: true, capture: true });
+        window.__click = null;
+        document.addEventListener('pointerdown', (e) => {
+          const at = e.timeStamp;
+          requestAnimationFrame(() => { window.__click = performance.now() - at; });
+        }, { once: true, capture: true });
       });
       await page.mouse.click(b.x + 12, b.y + 6);
-      clicks.push(await f.evaluate(() => new Promise((res) => requestAnimationFrame(() => res(performance.now() - window.__clickAt)))));
+      const ms = await f.waitForFunction(() => window.__click, null, { timeout: 5000 }).then((h) => h.jsonValue());
+      // The first click warms the page up; a person's every click after it is what counts.
+      if (i) clicks.push(ms);
       await page.waitForTimeout(150);
     }
     r.clickToFrameMs = { median: median(clicks), worst: Math.round(Math.max(0, ...clicks)) };
+    r.clicksKeptOtherCards = await f.evaluate(() => !!window.__other && window.__other === document.querySelector('#viewport [data-c="b2"]'));
 
     // Drag a card that has arrows attached.
     const drags = [];
