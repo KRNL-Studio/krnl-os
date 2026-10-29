@@ -486,6 +486,11 @@ export const cascade: Record<TableNames, Entry> = {
     parents: [],
     unowned: 'one-time sign-in codes for what changed?, gone 60 seconds after they are made; they name no workspace',
   },
+  ssoSessions: {
+    export: leftOut('which app a WorkOS session id was handed to, for checking and ending it'),
+    parents: [],
+    unowned: 'a WorkOS session id and the app it went to, gone 30 days after last use; they name no workspace or person',
+  },
 };
 
 /**
