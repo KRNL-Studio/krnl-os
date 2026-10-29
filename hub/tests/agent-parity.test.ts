@@ -70,6 +70,7 @@ const AGENT: Record<string, string> = {
   'inbox.markManyDone': 'done',
   'inbox.setDone': 'done',
   'issues.comment': 'issue_comment',
+  'issues.check': 'issue_check',
   'issues.create': 'issue_add',
   'issues.move': 'issue_update',
   'issues.update': 'issue_update',

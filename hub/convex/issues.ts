@@ -16,6 +16,8 @@ import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
 import { assertNoBlockingFindings, reviewRulesOf } from './reviews';
+import { assertMayClose, assertParent, CHILDREN_MAX, isClosed, keyOf, recountChildren } from './lib/subIssues';
+import { checklistOf, itemKey, plainItem } from '../shared/checklist';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
@@ -199,6 +201,8 @@ export const mine = query({
   },
 });
 
+const family = v.object({ _id: v.id('issues'), key: v.string(), title: v.string(), status: issueStatus });
+
 export const get = query({
   args: { issueId: v.id('issues') },
   returns: v.union(
@@ -210,6 +214,10 @@ export const get = query({
       creator: v.optional(person),
       // The agent working on it (KOB-14). The page says when the claim has lapsed.
       claim: v.optional(v.object({ by: v.string(), session: v.optional(v.string()), lapsesAt: v.number() })),
+      // The issue it is a sub-issue of (KOB-127), when the reader can see it.
+      parent: v.optional(family),
+      // Who ticked each "Done when" item, by member id.
+      tickers: v.record(v.string(), v.string()),
       canEdit: v.boolean(),
       canComment: v.boolean(),
     }),
@@ -219,7 +227,12 @@ export const get = query({
     if (!issue) return null;
     const r = await readableProject(ctx, issue.projectId);
     if (!r || !(await r.ac.open(issue.folderId))) return null;
+    const parent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
+    const tickers: Record<string, string> = {};
+    for (const by of new Set((issue.ticks ?? []).map((t) => t.by))) tickers[by] = (await ctx.db.get('members', by))?.name ?? 'Someone';
     return {
+      tickers,
+      ...(parent && (await r.ac.open(parent.folderId)) ? { parent: { _id: parent._id, key: `${r.project.key}-${parent.number}`, title: parent.title, status: parent.status } } : {}),
       issue,
       key: `${r.project.key}-${issue.number}`,
       assignee: await personOf(ctx, issue.assigneeId),
@@ -228,6 +241,92 @@ export const get = query({
       canEdit: atLeast(r.perms.issues, 'edit'),
       canComment: atLeast(r.perms.issues, 'comment'),
     };
+  },
+});
+
+/** An issue's sub-issues the reader can see, in the order they were made (KOB-127). */
+export const children = query({
+  args: { issueId: v.id('issues') },
+  returns: v.array(v.object({ ...family.fields, assignee: v.optional(person) })),
+  handler: async (ctx, { issueId }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) return [];
+    const r = await readableProject(ctx, issue.projectId);
+    if (!r || !(await r.ac.open(issue.folderId))) return [];
+    const { rows } = await takeVisible(
+      ctx.db.query('issues').withIndex('by_parentId', (q) => q.eq('parentId', issueId)),
+      CHILDREN_MAX,
+      (c) => r.ac.open(c.folderId),
+    );
+    return await Promise.all(
+      rows.map(async (c) => ({ _id: c._id, key: `${r.project.key}-${c.number}`, title: c.title, status: c.status, assignee: await personOf(ctx, c.assigneeId) })),
+    );
+  },
+});
+
+const PARENT_CHOICES = 200;
+
+/** The open issues of its project that an issue could become a sub-issue of: not sub-issues themselves, and not
+ *  itself. Newest first. */
+export const parentChoices = query({
+  args: { issueId: v.id('issues') },
+  returns: v.array(family),
+  handler: async (ctx, { issueId }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) return [];
+    const r = await readableProject(ctx, issue.projectId);
+    if (!r || !(await r.ac.open(issue.folderId))) return [];
+    const { rows } = await takeVisible(
+      ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', issue.projectId)).order('desc'),
+      PARENT_CHOICES,
+      async (c) => c._id !== issueId && !c.parentId && !isClosed(c.status) && (await r.ac.open(c.folderId)),
+      READ_MAX,
+    );
+    return rows.map((c) => ({ _id: c._id, key: `${r.project.key}-${c.number}`, title: c.title, status: c.status }));
+  },
+});
+
+/** Ticks or unticks one item of an issue's "Done when" list (KOB-127). `text` is the item as the ticker saw it, so a
+ *  description edited meanwhile is caught rather than the wrong item ticked. */
+export async function checkItem(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  issueId: Id<'issues'>,
+  a: { index: number; text: string; done: boolean; ref?: string },
+) {
+  const issue = await ctx.db.get('issues', issueId);
+  if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
+  await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+  const items = checklistOf(issue.description);
+  if (!items.length) fail('bad_request', 'This issue has no "Done when" list to tick');
+  const item = items[a.index];
+  if (!item || item.text !== itemKey(a.text))
+    fail('conflict', `The "Done when" list changed since you read it. It has ${items.length} items now; read the issue again.`);
+  const ticks = issue.ticks ?? [];
+  const tick = ticks.find((t) => t.text === item.text);
+  // Ticking a ticked item again only adds what proves it, such as a pull request.
+  const ref = a.ref?.trim().slice(0, 300) || tick?.ref;
+  if (a.done ? tick?.ref === ref && tick : !tick) return;
+  const next = ticks.filter((t) => t.text !== item.text);
+  if (a.done) next.push({ text: item.text, by: me._id, at: Date.now(), ...(ref ? { ref } : {}) });
+  await ctx.db.patch('issues', issueId, { ticks: next.length ? next : undefined });
+  const words = plainItem(item.text);
+  const quoted = `“${words.length > 120 ? `${words.slice(0, 119)}…` : words}”`;
+  await addActivity(ctx, issueId, {
+    authorId: me._id,
+    kind: 'change',
+    body: a.done ? `ticked ${quoted}${ref ? ` (${ref})` : ''}` : `unticked ${quoted}`,
+  });
+}
+
+export const check = mutation({
+  args: { issueId: v.id('issues'), index: v.number(), text: v.string(), done: v.boolean(), ref: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { issueId, ...a }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) fail('not_found', 'No such issue');
+    await checkItem(ctx, await requireMember(ctx, issue.workspaceId), issueId, a);
+    return null;
   },
 });
 
@@ -426,7 +525,19 @@ export type CreateIssueArgs = {
   assigneeId?: Id<'members'>;
   dueDate?: string;
   labels?: string[];
+  /** Makes it a sub-issue of this issue, in the same project (KOB-127). */
+  parentId?: Id<'issues'>;
 };
+
+/** The issue a new or changed one is to sit under, checked: the member can edit it, and the family stays one level
+ *  deep inside one project. */
+async function parentFor(ctx: MutationCtx, me: Doc<'members'>, parentId: Id<'issues'>, child: Doc<'issues'> | null, projectId: Id<'projects'>) {
+  const parent = await ctx.db.get('issues', parentId);
+  if (!parent || parent.workspaceId !== me.workspaceId) fail('not_found', 'No such parent issue');
+  await assertCanAt(ctx, me, parent, 'issues', 'edit', 'parent issue');
+  await assertParent(ctx, parent, child, projectId);
+  return parent;
+}
 
 /** Create as a member — used by the browser and by agents over the API. */
 export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: CreateIssueArgs) {
@@ -437,6 +548,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
   const title = a.title.trim().slice(0, 300);
   if (!title) fail('bad_request', 'Give the issue a title');
   const assignee = await validAssignee(ctx, project, a.folderId, a.assigneeId);
+  const parent = a.parentId ? await parentFor(ctx, me, a.parentId, null, project._id) : null;
   const status = a.status ?? 'todo';
   const number = project.nextIssueNumber;
   await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
@@ -455,8 +567,13 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
     labels: cleanLabels(a.labels ?? []),
     rank: await nextRank(ctx, project._id, status),
     completedAt: status === 'done' ? Date.now() : undefined,
+    parentId: parent?._id,
   });
   const issue = (await ctx.db.get('issues', id))!;
+  if (parent) {
+    await recountChildren(ctx, parent._id);
+    await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${project.key}-${number}` });
+  }
   if (assignee) await tellAssignee(ctx, me, issue, `${project.key}-${number}`, assignee);
   return { id, key: `${project.key}-${number}` };
 }
@@ -472,6 +589,7 @@ export const create = mutation({
     assigneeId: v.optional(v.id('members')),
     dueDate: v.optional(v.string()),
     labels: v.optional(v.array(v.string())),
+    parentId: v.optional(v.id('issues')),
   },
   returns: v.object({ id: v.id('issues'), key: v.string() }),
   handler: async (ctx, a) => {
@@ -520,6 +638,10 @@ export type UpdateIssueArgs = {
   labels?: string[];
   /** The agent session making the change, so a claim another session holds is kept (KOB-14). */
   sessionId?: Id<'liveSessions'>;
+  /** Makes it a sub-issue of this issue, or with null no one's (KOB-127). */
+  parentId?: Id<'issues'> | null;
+  /** Closes a parent whose sub-issues are still open. Without it, that is refused. */
+  closeWithOpenChildren?: boolean;
 };
 
 /** Change an issue as a member. Each visible change is written to the activity. With `told`, whoever should hear of it
@@ -543,7 +665,11 @@ export async function updateIssue(
   if ((openQueueJob(issue) || issue.workQueue?.state === 'accepted') && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
     fail('conflict', openQueueJob(issue) ? 'Queued scope is fixed. Cancel this job and create a new issue to change it' : 'Reviewed scope is fixed. Create a new issue to change it');
   const project = (await ctx.db.get('projects', issue.projectId))!;
-  if (a.status === 'done' && issue.status !== 'done') assertNoBlockingFindings(me, issue, `${project.key}-${issue.number}`);
+  const key = `${project.key}-${issue.number}`;
+  if (a.status === 'done' && issue.status !== 'done') assertNoBlockingFindings(me, issue, key);
+  // The work queue closes what its review accepted, whatever the sub-issues say.
+  if (a.status !== undefined && isClosed(a.status) && !isClosed(issue.status) && !fromQueue && !a.closeWithOpenChildren)
+    await assertMayClose(ctx, issue, key);
   const patch: Partial<Doc<'issues'>> = {};
   const changes: string[] = [];
 
@@ -564,6 +690,10 @@ export async function updateIssue(
     patch.descriptionRevision = revision + 1;
     patch.descriptionBy = me._id;
     changes.push('edited the description');
+    // A tick stays with its item's words, so it goes when the edit takes the item away.
+    const items = new Set(checklistOf(patch.description).map((i) => i.text));
+    const ticks = (issue.ticks ?? []).filter((t) => items.has(t.text));
+    if (ticks.length !== (issue.ticks ?? []).length) patch.ticks = ticks.length ? ticks : undefined;
   }
   if (a.status !== undefined && a.status !== issue.status) {
     patch.status = a.status;
@@ -593,15 +723,27 @@ export async function updateIssue(
       changes.push(next.length ? `set labels to ${next.join(', ')}` : 'removed the labels');
     }
   }
+  let parent: Doc<'issues'> | null = null;
+  const oldParent = issue.parentId ? await ctx.db.get('issues', issue.parentId) : null;
+  if (a.parentId !== undefined && (a.parentId ?? undefined) !== issue.parentId) {
+    parent = a.parentId ? await parentFor(ctx, me, a.parentId, issue, issue.projectId) : null;
+    patch.parentId = parent?._id;
+    changes.push(parent ? `made it a sub-issue of ${await keyOf(ctx, parent)}` : `took it out of ${oldParent ? await keyOf(ctx, oldParent) : 'its parent'}`);
+  }
   if (!Object.keys(patch).length) return;
   // Finishing it, handing it back or giving it to someone else ends the claim. Review keeps it.
   const handedOn = patch.status !== undefined && patch.status !== 'in_progress' && patch.status !== 'in_review';
   if (issue.claim && (handedOn || ('assigneeId' in patch && patch.assigneeId !== issue.claim.memberId))) patch.claim = undefined;
   await ctx.db.patch('issues', issueId, patch);
   for (const c of changes) await addActivity(ctx, issueId, { authorId: me._id, kind: 'change', body: c });
+  if ('parentId' in patch) {
+    if (oldParent) await addActivity(ctx, oldParent._id, { authorId: me._id, kind: 'change', body: `removed sub-issue ${key}` });
+    if (parent) await addActivity(ctx, parent._id, { authorId: me._id, kind: 'change', body: `added sub-issue ${key}` });
+    await recountChildren(ctx, parent?._id);
+  }
+  if ('parentId' in patch || patch.status !== undefined) await recountChildren(ctx, issue.parentId);
 
   const updated = (await ctx.db.get('issues', issueId))!;
-  const key = `${project.key}-${issue.number}`;
   if (told) {
     if (newAssignee) told.assigned.push({ assignee: newAssignee, issue: updated, key });
     if (patch.status === 'done') told.done.push({ issue: updated, key });
@@ -638,6 +780,7 @@ export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, sta
     rank: await nextRank(ctx, issue.projectId, status),
     completedAt: status === 'done' ? Date.now() : undefined,
   });
+  await recountChildren(ctx, issue.parentId);
   await addActivity(ctx, issue._id, {
     github: { login: cause.login, url: cause.url },
     kind: 'change',
@@ -713,6 +856,8 @@ export const update = mutation({
     assigneeId: v.optional(v.union(v.id('members'), v.null())),
     dueDate: v.optional(v.union(v.string(), v.null())),
     labels: v.optional(v.array(v.string())),
+    parentId: v.optional(v.union(v.id('issues'), v.null())),
+    closeWithOpenChildren: v.optional(v.boolean()),
   },
   returns: v.null(),
   handler: async (ctx, { issueId, ...a }) => {

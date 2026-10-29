@@ -758,6 +758,7 @@ const answers: Record<string, (a: Any) => Any> = {
           names: {},
         },
       ],
+      tickers: {},
       canEdit: true,
       canComment: true,
     };

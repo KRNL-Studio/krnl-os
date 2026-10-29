@@ -19,7 +19,9 @@ import { limiter } from './agentLimits';
 import { archivedText, assertCanWrite, editMessage, postMessage, removeMessage } from './messages';
 import { deciderFor, deleteForeverFor } from './deleteForever';
 import type { Target } from './deleteForever';
-import { commentOn, createIssue, moveIssueFor, shown, updateIssue, validPriority } from './issues';
+import { checkItem, commentOn, createIssue, moveIssueFor, shown, updateIssue, validPriority } from './issues';
+import { CHILDREN_MAX, keyOf } from './lib/subIssues';
+import { checklistOf } from '../shared/checklist';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc, updateDoc } from './docs';
 import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
@@ -89,7 +91,7 @@ const optionalRef = (a: Args, k: string, max = 20000) => {
 };
 const projectArg = (a: Args) => optionalRef(a, 'project');
 /** The fields each entry of issue_add's issues takes. */
-const ISSUE_ENTRY = ['project', 'title', 'description', 'assignee', 'priority', 'due', 'labels', 'status', 'folder', 'create_project'];
+const ISSUE_ENTRY = ['project', 'title', 'description', 'assignee', 'priority', 'due', 'labels', 'status', 'folder', 'create_project', 'parent'];
 /** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
  *  other types are refused as the app refuses them, and the limit counts what the app keeps: by default what is left
  *  once trimmed, or what `kept` makes of it for a field the app cleans another way. */
@@ -548,7 +550,33 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
     description: i.description,
     description_revision: i.descriptionRevision ?? 0,
     ...(i.claim ? { claim: await claimOut(ctx, i.claim) } : {}),
+    ...(await familyOut(ctx, i, ac)),
   };
+}
+
+/** Its parent's key, when it is a sub-issue the agent can see the parent of, and how far its own sub-issues are (KOB-127). */
+async function familyOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
+  const parent = i.parentId ? await ctx.db.get('issues', i.parentId) : null;
+  return {
+    ...(parent && (await ac.open(parent.folderId)) ? { parent: await keyOf(ctx, parent) } : {}),
+    ...(i.children ? { sub_issues_done: `${i.children.done} of ${i.children.total}` } : {}),
+  };
+}
+
+/** An issue's "Done when" list, each item with whether it is ticked, by whom, when and with what proof. */
+async function checklistOut(ctx: QueryCtx, i: Doc<'issues'>) {
+  const ticks = new Map((i.ticks ?? []).map((t) => [t.text, t]));
+  return await Promise.all(
+    checklistOf(i.description).map(async (item, n) => {
+      const t = ticks.get(item.text);
+      return {
+        item: n + 1,
+        text: item.text,
+        done: !!t,
+        ...(t ? { by: await nameOf(ctx, t.by), at: new Date(t.at).toISOString(), ...(t.ref ? { ref: t.ref } : {}) } : {}),
+      };
+    }),
+  );
 }
 
 /** Who holds an issue's claim and when it lapses (KOB-14). */
@@ -1413,11 +1441,24 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const i = await issueFor(ctx, me, issueRef(a));
     const ac = access(ctx, me);
     const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)).take(200);
+    const projectKey = (await ctx.db.get('projects', i.projectId))?.key;
     return {
       ...(await issueOut(ctx, i, ac)),
       activity: await Promise.all(activity.map(async (x) => ({ by: x.github ? `${x.github.login ?? 'someone'} on GitHub` : await nameOf(ctx, x.authorId), kind: x.kind, text: x.body, at: new Date(x._creationTime).toISOString() }))),
       ...(await githubOf(ctx, i)),
       ...(await pinsForAgent(ctx, i)),
+      ...(checklistOf(i.description).length ? { checklist: await checklistOut(ctx, i) } : {}),
+      ...(i.children
+        ? {
+            sub_issues: (
+              await takeVisible(
+                ctx.db.query('issues').withIndex('by_parentId', (q) => q.eq('parentId', i._id)),
+                CHILDREN_MAX,
+                (c) => ac.can(c, 'issues', 'view'),
+              )
+            ).rows.map((c) => ({ key: `${projectKey}-${c.number}`, title: c.title, status: c.status })),
+          }
+        : {}),
     };
   },
 
@@ -1439,7 +1480,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
         const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
         const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
+        const parentRef = optionalRef(merged, 'parent', 200);
         const r = await createIssue(ctx, me, {
+          parentId: parentRef ? (await issueFor(ctx, me, parentRef))._id : undefined,
           projectId: project._id,
           folderId: folder?._id,
           title: need(merged, 'title', 300),
@@ -1507,7 +1550,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
     }
     const assigneeRef = a.assignee === null ? null : str(a, 'assignee');
+    const parentRef = a.parent === null ? null : optionalRef(a, 'parent', 200);
     await updateIssue(ctx, me, i._id, {
+      parentId: parentRef === null ? null : parentRef ? (await issueFor(ctx, me, parentRef))._id : undefined,
+      closeWithOpenChildren: flag(a, 'close_with_open_children'),
       title: str(a, 'title', 300),
       description,
       descriptionRevision,
@@ -1543,6 +1589,26 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = { ...(rulesOut(projectRow) ?? {}), review: reviewRulesOut(projectRow?.review ?? REVIEW_DEFAULTS) };
     const rules = { ...(workspaceRules ? { workspace: workspaceRules } : {}), project };
     return { ...out, suggested_branch: branchName(out.key, out.title), reminder, rules };
+  },
+
+  async issue_check(ctx, me, a) {
+    const i = await issueFor(ctx, me, issueRef(a));
+    const items = checklistOf(i.description);
+    // By its number in the list, as reading the issue gives it, or by its words.
+    const which = a.item;
+    const index =
+      typeof which === 'number' && Number.isInteger(which)
+        ? which - 1
+        : typeof which === 'string' && which.trim()
+          ? items.findIndex((x) => x.text.toLowerCase() === which.replace(/\s+/g, ' ').trim().toLowerCase())
+          : fail('bad_request', 'item must be the item\'s number in the "Done when" list (1 is the first) or its text');
+    if (!items.length) fail('bad_request', 'This issue has no "Done when" list. Its description needs a "Done when:" line with bullets under it.');
+    if (index < 0 || index >= items.length)
+      fail('bad_request', `No item ${shown(which)} in the "Done when" list. It has ${items.length}; read the issue to see them.`);
+    if (a.done !== undefined && typeof a.done !== 'boolean') fail('bad_request', 'done must be true or false');
+    await checkItem(ctx, me, i._id, { index, text: items[index].text, done: a.done !== false, ref: str(a, 'ref', 300) });
+    const now = (await ctx.db.get('issues', i._id))!;
+    return { key: await keyOf(ctx, now), checklist: await checklistOut(ctx, now) };
   },
 
   async work_queue(ctx, me, a) {

@@ -34,6 +34,8 @@ import { DescriptionHistory } from './DescriptionHistory';
 import { LABEL_MAX, LABELS_MAX, STATUS } from './meta';
 import { staleSince, statusSince } from '../../shared/issueView';
 import { IssueReviews } from './IssueReviews';
+import { CloseParentDialog, IssueChecklist, ParentField, SubIssues } from './IssueFamily';
+import type { Status } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
@@ -104,6 +106,8 @@ function IssueDetailView() {
   const [running, setRunning] = useState(false);
   const [propertiesOpen, setPropertiesOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  // A close of a parent whose sub-issues are open, waiting to be confirmed (KOB-127).
+  const [closing, setClosing] = useState<Status | null>(null);
   const folders = useFolders(projectId);
   const fileItem = useFileItem();
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
@@ -133,6 +137,12 @@ function IssueDetailView() {
   const { issue, canEdit, canComment } = data;
   const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) => update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
   const canDelete = mayDeleteForever(w, issue.creatorId);
+  const openChildren = issue.children ? issue.children.total - issue.children.done : 0;
+  const setStatus = (status: Status) => {
+    const closes = (s: Status) => s === 'done' || s === 'canceled';
+    if (closes(status) && !closes(issue.status) && openChildren > 0) setClosing(status);
+    else void set({ status });
+  };
   // The key at the front of the branch is what lets GitHub link the pull request to this issue.
   const branch = branchName(data.key, issue.title);
   const copyBranch = async () => {
@@ -161,11 +171,19 @@ function IssueDetailView() {
   const properties = (<>
           <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-base">
             <dt className="text-muted-foreground">Status</dt>
-            <dd className="flex min-w-0 flex-wrap items-center gap-x-2"><StatusPicker value={issue.status} disabled={!canEdit} onChange={(status) => void set({ status })} /><StatusAge issue={issue} /></dd>
+            <dd className="flex min-w-0 flex-wrap items-center gap-x-2"><StatusPicker value={issue.status} disabled={!canEdit} onChange={setStatus} /><StatusAge issue={issue} /></dd>
             <dt className="text-muted-foreground">Priority</dt>
             <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
             <dt className="text-muted-foreground">Assignee</dt>
             <dd><AssigneePicker projectId={issue.projectId} folderId={issue.folderId} value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
+            {(data.parent || (canEdit && !issue.children)) && (
+              <>
+                <dt className="text-muted-foreground">Parent</dt>
+                <dd className="min-w-0">
+                  <ParentField issue={issue} parent={data.parent} canEdit={canEdit} issuesPath={back} onChange={(parentId) => void set({ parentId })} />
+                </dd>
+              </>
+            )}
             {data.claim && (
               <>
                 <dt className="text-muted-foreground">Claim</dt>
@@ -248,6 +266,16 @@ function IssueDetailView() {
             <Trash2 />
           </Button>
         )}
+        <CloseParentDialog
+          issueKey={data.key}
+          closing={closing}
+          open={openChildren}
+          onCancel={() => setClosing(null)}
+          onConfirm={(status) => {
+            setClosing(null);
+            void set({ status, closeWithOpenChildren: true });
+          }}
+        />
         <DeleteForeverDialog
           target={{ kind: 'issue', id: issue._id }}
           open={deleting}
@@ -311,6 +339,10 @@ function IssueDetailView() {
                 </button>
               ) : null}
             </div>
+
+            <IssueChecklist issue={issue} tickers={data.tickers} canEdit={canEdit} />
+
+            <SubIssues issue={issue} issueKey={data.key} canEdit={canEdit} issuesPath={back} />
 
             <IssuePins issueId={issue._id} />
 

@@ -33,6 +33,7 @@ import { useChecked } from '@/lib/selection';
 import { FilterBar, FilterSheet } from './IssueFilters';
 import { useIssueView } from './useIssueView';
 import { ReviewChip } from './IssueReviews';
+import { ProgressChip } from './IssueFamily';
 import { PIN_LABEL } from '../../convex/lib/devmode';
 import { filterCount, matchesFilter, sortRows, staleSince, type IssueView } from '../../shared/issueView';
 
@@ -335,6 +336,7 @@ function ListView({
                     <StatusIcon status={r.issue.status} />
                     <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-36" />
                     <ReviewChip issue={r.issue} maxRounds={reviewRounds} />
+                    <ProgressChip issue={r.issue} />
                     {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
                   </span>
                 );
@@ -380,6 +382,7 @@ function ListView({
                       <span className="block min-w-0 truncate">{r.issue.title}</span>
                     </button>
                     <ReviewChip issue={r.issue} maxRounds={reviewRounds} className="hidden sm:inline-flex" />
+                    <ProgressChip issue={r.issue} className="hidden sm:inline-flex" />
                     <FolderChip tree={tree} folderId={r.issue.folderId} className="hidden max-w-44 lg:inline-flex" />
                     <span className="hidden gap-1 md:flex">
                       {r.issue.labels.slice(0, 3).map((l) => (
@@ -510,6 +513,7 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
                     {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
                     <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-full" />
                     <ReviewChip issue={r.issue} maxRounds={reviewRounds} />
+                    <ProgressChip issue={r.issue} />
                     {r.issue.labels.slice(0, 2).map((l) => (
                       <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
                     ))}
