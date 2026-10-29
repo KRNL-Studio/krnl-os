@@ -130,7 +130,7 @@ test('an unknown status is a bad request that lists the valid ones, on every too
   for (const [action, args] of calls) {
     const r = refused(await call(action, args));
     expect([action, r.status, r.code]).toEqual([action, 400, 'bad_request']);
-    expect(r.message).toMatch(/^status must be one of backlog, todo, in_progress, in_review, done, canceled/);
+    expect(r.message).toMatch(/^status must be one of triage, backlog, todo, in_progress, in_review, done, canceled/);
     expect(r.message.length).toBeLessThan(400);
   }
 });

@@ -176,6 +176,12 @@ export function IssuesPage() {
         </div>
         {mobile ? <FilterSheet {...bar} shown={rows.length} /> : <FilterBar {...bar} />}
         <span className="text-base text-muted-foreground">{open} open</span>
+        {/* Issues agents file wait in Triage, left out until asked for (KOB-126). */}
+        {!!data?.triage && !filters.statuses.includes('triage') && (
+          <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => change({ statuses: ['triage'] })}>
+            <StatusIcon status="triage" /> {data.triage} waiting for triage
+          </Button>
+        )}
         {data?.truncated && <span className="text-xs text-muted-foreground">Open columns show their first 1,000 issues.</span>}
         </>}
         {mobile && view === 'list' && data?.canEdit && (
@@ -427,6 +433,8 @@ function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, on
     <div className={cn('issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3 transition-opacity', busy && 'opacity-60')} aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
       {STATUSES.map((s) => {
         const column = rows.filter((r) => r.issue.status === s);
+        // Triage has a column only while the filter shows it.
+        if (s === 'triage' && !column.length) return null;
         return (
           <section
             key={s}

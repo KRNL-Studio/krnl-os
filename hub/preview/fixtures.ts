@@ -694,7 +694,7 @@ const answers: Record<string, (a: Any) => Any> = {
   'issues:list': () => {
     const count = (status: string) => issues.filter((i) => i.status === status).length;
     const column = (status: string) => ({ shown: count(status), total: count(status) });
-    return { rows: issues.map(issueRow), canEdit: true, canComment: true, truncated: false, columns: { done: column('done'), canceled: column('canceled') }, reviewRounds: 2 };
+    return { rows: issues.map(issueRow), canEdit: true, canComment: true, truncated: false, columns: { done: column('done'), canceled: column('canceled') }, reviewRounds: 2, triage: 0 };
   },
   'issues:mine': () =>
     issues

@@ -1,7 +1,6 @@
 // KOB-14: while an agent holds a claim, only it or a person changes the issue's status or assignee, and the claim lapses.
 import { afterEach, expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
-import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 
 const A = '7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40';
@@ -16,7 +15,7 @@ async function world() {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
-  await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Claims' });
+  const project = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Claims' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
   // An agent on the device, from one of its sessions when `session` is given. Refusals throw their message.
   const as =
@@ -33,9 +32,10 @@ async function world() {
     };
   const claude = as('claude-code@rog', A);
   const codex = as('codex@rog');
-  const [made] = await claude('issue_add', { project: 'Claims', title: 'Make the importer idempotent' });
-  const id = made.key as string;
-  const issueId = made.id as Id<'issues'>;
+  // Filed by a person, so it is past Triage and either agent may claim it (KOB-126).
+  const made = await owner.mutation(api.issues.create, { projectId: project, title: 'Make the importer idempotent' });
+  const id = made.key;
+  const issueId = made.id;
   const read = () => owner.query(api.issues.get, { issueId });
   const later = (minutes: number) => vi.setSystemTime(Date.now() + minutes * MINUTE);
   return { t, owner, ws, as, claude, codex, id, issueId, read, later };

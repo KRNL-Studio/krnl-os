@@ -822,7 +822,7 @@ async function named(ctx: MutationCtx, places: Connected[], texts: (string | und
 }
 
 const OPENED = new Set(['opened', 'reopened', 'ready_for_review']);
-const EARLY = new Set(['backlog', 'todo']);
+const EARLY = new Set(['triage', 'backlog', 'todo']);
 
 /**
  * A merge finishes an issue, unless its description has a "Done when" list: a merge does not prove the

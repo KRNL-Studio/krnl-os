@@ -540,7 +540,7 @@ List issues, 200 at a time. Open ones by default; filter by project, folder, sta
 | --- | --- | --- | --- |
 | `project` | string | no |  |
 | `folder` | string | no |  |
-| `status` | `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
+| `status` | `triage` or `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
 | `assignee` | string | no |  |
 | `label` | string | no | Only issues with this label (any case). |
 | `open` | boolean | no |  |
@@ -557,7 +557,7 @@ Read one issue with its description, activity, and linked GitHub pull requests a
 
 ## issue_add
 
-File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it.
+File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it. An issue you file with no assignee waits in Triage until a person accepts it; one you assign, or file in progress, does not. More than 5 such issues at once in a project go under one parent, "<source>: findings". An issue whose title looks like an open one is refused, naming it: comment there, or pass not_duplicate: true.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -568,10 +568,12 @@ File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields
 | `priority` | integer | no | 0 none, 1 urgent, 2 high, 3 medium, 4 low |
 | `due` | string | no | YYYY-MM-DD |
 | `labels` | list of string | no |  |
-| `status` | `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
+| `status` | `triage` or `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
 | `folder` | string | no | Folder path in the project, e.g. "Marketing / Campaigns". |
 | `create_project` | boolean | no | Create the project if no project has that name. Otherwise an unknown name fails and suggests the closest one. |
 | `parent` | string | no | Make it a sub-issue of this issue (key or id), which must be in the same project. Sub-issues go one level deep. Split long work this way rather than keeping progress in comments. |
+| `source` | string | no | What the findings came from, e.g. "Boards audit". Names the parent of more than 5 issues filed at once. |
+| `not_duplicate` | boolean | no | File it although its title looks like an open issue. Only once you have read that issue and it is different. |
 | `issues` | list of object | no |  |
 
 ## issue_update
@@ -585,7 +587,7 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `claim` | boolean | no | Returns the project's working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
 | `take_over` | boolean | no | With claim: take the issue from the person assigned to it. Only when they asked you to. |
 | `reopen` | boolean | no | With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused. |
-| `status` | `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
+| `status` | `triage` or `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
 | `title` | string | no |  |
 | `description` | string | no | The whole new description. Send description_revision with it. |
 | `description_revision` | integer | no | Required with description: the description_revision from reading the issue. Refused if it is not the current one; the error names the current one. |

@@ -35,6 +35,8 @@ export const perms = v.object({
 export const role = v.union(v.literal('owner'), v.literal('admin'), v.literal('member'), v.literal('guest'));
 
 export const issueStatus = v.union(
+  // Issues an agent files wait here for a person to accept, merge or decline them (KOB-126).
+  v.literal('triage'),
   v.literal('backlog'),
   v.literal('todo'),
   v.literal('in_progress'),
@@ -599,6 +601,8 @@ export default defineSchema({
     // Ticked items of the "Done when" checklist (KOB-127, shared/checklist.ts), by each item's text, so editing the
     // description keeps the ticks of the items it left alone. `ref` is the pull request or commit that did it.
     ticks: v.optional(v.array(v.object({ text: v.string(), by: v.id('members'), at: v.number(), ref: v.optional(v.string()) }))),
+    // The issue this one was closed as a duplicate of, at triage (KOB-126).
+    duplicateOf: v.optional(v.id('issues')),
     createdAt: v.optional(v.number()), // imported issues keep their original date
     updatedAt: v.optional(v.number()), // the last line written on its activity; missing on issues nobody has touched since
     revision: v.optional(v.number()), // raised by each activity line, filing and move in its column: Undo keeps an issue changed since (issueBulk.ts)
