@@ -88,7 +88,9 @@
  *
  * Conversations: a run the hub hands over with `resume` continues that CLI
  * session (claude --resume, codex exec resume) in the directory it was made
- * in, when the session is still on this device; otherwise, or when the resume
+ * in, when the session is still on this device. An interactive session that
+ * has ended (`resume.live`, KOB-15) is found by its id: its folder comes from
+ * the CLI's own file, and one still open here is never resumed. Otherwise, or when the resume
  * fails at once without the run doing anything in Atlas (the hub says, on
  * run_update), the run starts fresh, and says so in its output. A fresh
  * Claude Code run is given its session id (--session-id); a fresh Codex run's
@@ -579,6 +581,53 @@ async function hasSession(preset, id) {
   return false;
 }
 
+/** The folder an interactive session was made in (KOB-15). The hub keeps only the folder's name, so it comes from the
+ *  CLI's own file: a Claude Code transcript's lines carry `cwd`, and a Codex session file opens with it. */
+async function sessionCwd(preset, id) {
+  const cwdOf = (line) => {
+    try {
+      const o = JSON.parse(line);
+      const cwd = (o?.payload ?? o)?.cwd;
+      return typeof cwd === 'string' && cwd ? cwd : null;
+    } catch {
+      return null; // a line cut short
+    }
+  };
+  if (preset === 'codex') {
+    const f = (await codexFiles()).find((x) => x.id === id);
+    return f ? cwdOf((await head(f.file, 1 << 20)).split('\n')[0]) : null;
+  }
+  const projects = path.join(claudeHome(), 'projects');
+  for (const dir of await fs.promises.readdir(projects).catch(() => [])) {
+    const file = path.join(projects, dir, `${id}.jsonl`);
+    if (!isFile(file)) continue;
+    for (const line of (await head(file, 1 << 20)).split('\n')) {
+      const cwd = cwdOf(line);
+      if (cwd) return cwd;
+    }
+  }
+  return null;
+}
+
+/** Whether an interactive session is still open here: a CLI process its SessionStart hook noted
+ *  (~/.atlas/sessions/<pid>.json) is still running. The hub never hands over one heard from in the last
+ *  10 minutes; this catches one that is open but quiet. A reused pid counts as open, which only starts fresh. */
+async function sessionOpen(id) {
+  const dir = path.join(os.homedir(), '.atlas', 'sessions');
+  for (const name of await fs.promises.readdir(dir).catch(() => [])) {
+    const pid = Number(/^(\d+)\.json$/.exec(name)?.[1]);
+    if (!pid) continue;
+    try {
+      if (JSON.parse(await fs.promises.readFile(path.join(dir, name), 'utf8'))?.id !== id) continue;
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      if (err?.code === 'EPERM') return true; // running, as another user
+    }
+  }
+  return false;
+}
+
 /** The session a fresh Codex run made: the one file written since it started that Codex made for this
  *  directory and holds this run's whole prompt. None, rather than a guess, when that is not exactly one
  *  (or it is a session another run here has). */
@@ -654,8 +703,11 @@ async function sessionFor(agent, run, attempt, level) {
   const want = !attempt.fresh && run.resume;
   if (want) {
     const id = typeof want.sessionId === 'string' && SESSION_ID.test(want.sessionId) ? want.sessionId : null;
-    const there = id && typeof want.cwd === 'string' ? await resumeCwd(want.cwd, level) : null;
-    if (!there || (run.cwd && there !== cwd)) note = 'its conversation was in a directory this run cannot use; started a fresh one';
+    // An interactive session that has ended (KOB-15) names no folder: the CLI's own file says where it was made.
+    const made = id && want.live ? await sessionCwd(preset, id) : want.cwd;
+    const there = id && typeof made === 'string' ? await resumeCwd(made, level) : null;
+    if (id && want.live && (await sessionOpen(id))) note = 'its session is still open on this device; started a fresh one';
+    else if (!there || (run.cwd && there !== cwd)) note = 'its conversation was in a directory this run cannot use; started a fresh one';
     else if (!(await hasSession(preset, id))) note = 'its conversation is no longer on this device; started a fresh one';
     else return { cmd: preset === 'claude' ? [...cmd, '--resume', id] : codexResume(cmd, id), cwd: there, session: { preset, id, resumed: true } };
   }

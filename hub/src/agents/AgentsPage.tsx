@@ -378,8 +378,10 @@ function AgentRow({
 
 const SHOWN_SESSIONS = 5;
 
-/** A device agent's sessions this week, newest first: claude-code@rog#7f3a, the folder it is in, and when it last called. */
+/** A device agent's sessions this week, newest first: claude-code@rog#7f3a, the folder it is in, the issue it holds,
+ *  and when it last called. */
 function Sessions({ agent, sessions, now }: { agent: string; sessions: Session[]; now: number }) {
+  const w = useWorkspace();
   const shown = sessions.slice(0, SHOWN_SESSIONS);
   return (
     <ul className="mt-1.5 space-y-0.5 text-xs text-muted-foreground" aria-label={`Sessions of ${agent}`}>
@@ -387,6 +389,16 @@ function Sessions({ agent, sessions, now }: { agent: string; sessions: Session[]
         <li key={x._id} className="flex min-w-0 items-center gap-1.5">
           <span className="font-mono text-foreground">#{x.handle}</span>
           {x.cwd && <span className="truncate">{x.cwd}</span>}
+          {x.issue && (
+            <Link
+              to={`/w/${w.workspace._id}/p/${x.issue.projectId}/issues/${x.issue._id}`}
+              title={x.issue.title}
+              aria-label={`#${x.handle} is working on ${x.issue.key}: ${x.issue.title}`}
+              className="shrink-0 font-medium text-foreground hover:underline"
+            >
+              {x.issue.key}
+            </Link>
+          )}
           <span className="shrink-0">
             · {now - x.lastSeenAt < ONLINE_MS ? 'active' : `seen ${formatDistanceToNowStrict(x.lastSeenAt, { addSuffix: true })}`}
           </span>

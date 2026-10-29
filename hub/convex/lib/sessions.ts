@@ -9,7 +9,8 @@ import { deviceFor } from './runPolicy';
    folder, by the same agent on the same device under the same owner. Anything else starts fresh, so
    a run someone else starts never reads a session that saw another person's requests or a folder
    they are not in. Sessions are also started fresh after a quiet day or twenty turns, to keep the
-   cost of a long transcript bounded, and when a person writes "@agent /new". */
+   cost of a long transcript bounded, and when a person writes "@agent /new". An interactive session
+   named in a mention is resumed too, once it has ended, for its owner only (mayResumeLive). */
 
 export const SESSION_IDLE_MS = 86_400_000;
 export const SESSION_TURNS = 20;
@@ -56,11 +57,39 @@ export async function keepSession(ctx: MutationCtx, run: Doc<'runs'>, reported: 
   else await ctx.db.insert('agentSessions', { workspaceId: run.workspaceId, agentId: run.agentId, ...key, ...fields, turns: 1 });
 }
 
+/** A session heard from this recently may still be open. Two processes on one transcript would interleave, so a run
+ *  never resumes it (KOB-15). */
+export const RESUME_QUIET_MS = 10 * 60_000;
+
+/** Whether a run may resume an interactive session of its agent (KOB-15): one made on this key, under this owner,
+ *  not heard from in the last 10 minutes, for a run its device owner alone stands behind. Its transcript holds
+ *  everything the owner did in it, so nobody else's run is handed it. */
+export function mayResumeLive(
+  s: Doc<'liveSessions'> | null,
+  agentId: Id<'members'>,
+  key: Doc<'apiKeys'>,
+  people: Id<'members'>[],
+): s is Doc<'liveSessions'> {
+  return (
+    !!s &&
+    s.agentId === agentId &&
+    s.keyId === key._id &&
+    s.ownerId === key.createdBy &&
+    people.length === 1 &&
+    people[0] === key.createdBy &&
+    Date.now() - s.lastSeenAt >= RESUME_QUIET_MS
+  );
+}
+
 /** Whether a queued run's resume still fits when it is handed to a device: the audience it was filed under is
  *  unchanged (the same people, and the same folders for its thread and issue), and its session is still fresh,
  *  on this key, under this owner. A run that no longer fits starts fresh. */
 export async function resumeStillFits(ctx: MutationCtx, run: Doc<'runs'>, key: Doc<'apiKeys'>) {
   if (!run.resume) return true;
+  if (run.resume.live) {
+    const s = await ctx.db.get('liveSessions', run.resume.live);
+    return mayResumeLive(s, run.agentId, key, run.accountableStarterIds ?? []) && s.cliSessionId === run.resume.sessionId;
+  }
   if (!run.conversation || !run.audience) return false;
   const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
   const root = run.threadId ? await ctx.db.get('messages', run.threadId) : null;

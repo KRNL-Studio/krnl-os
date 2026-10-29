@@ -30,7 +30,7 @@ type Call = { action: string; args: Record<string, any> };
 /** A hub with one run for `agent`, carrying `resume` when given. `acted` is what it says on run_update
  *  about the run's token having changed anything; a hub from before that says nothing. Every hub's run
  *  has an id of its own, so no two tests (in this file or another) share a systemd scope. */
-async function fakeHub(agent: string, resume?: { sessionId: string; cwd: string }, acted?: boolean) {
+async function fakeHub(agent: string, resume?: { sessionId: string; cwd?: string; live?: string }, acted?: boolean) {
   const calls: Call[] = [];
   const id = `sessions-${randomUUID()}`;
   let claimed = false;
@@ -175,6 +175,53 @@ test('a Claude Code run resumes its conversation where it was made', async () =>
   expect(runs[0].args.slice(-2)).toEqual(['--resume', id]);
   expect(runs[0].args).not.toContain('--session-id');
   expect(lastReport(hub.calls)).toMatchObject({ status: 'done', tail: 'ok', session: { id, cwd: elsewhere } });
+});
+
+test('an interactive session that has ended is resumed in the folder its own transcript names (KOB-15)', async () => {
+  const d = device();
+  const id = randomUUID();
+  const made = path.join(d.work, 'atlas');
+  fs.mkdirSync(made);
+  // As Claude Code writes it: the first line may carry no folder; later ones do.
+  fs.mkdirSync(path.join(d.dir, '.claude', 'projects', 'somewhere'), { recursive: true });
+  fs.writeFileSync(path.join(d.dir, '.claude', 'projects', 'somewhere', `${id}.jsonl`), `{"type":"summary"}\n${JSON.stringify({ type: 'user', cwd: made, sessionId: id })}\n`);
+  const hub = await fakeHub('claude@testbox', { sessionId: id, live: 'k5session' });
+  const { code, log, runs } = await runOnce(d, hub.url);
+  expect(code, log).toBe(0);
+  expect(runs[0].cwd).toBe(made);
+  expect(runs[0].args.slice(-2)).toEqual(['--resume', id]);
+  expect(lastReport(hub.calls)).toMatchObject({ status: 'done', session: { id, cwd: made } });
+});
+
+test('an interactive session still open on the device is never resumed: the run starts fresh (KOB-15)', async () => {
+  const d = device();
+  const id = randomUUID();
+  const made = path.join(d.work, 'atlas');
+  fs.mkdirSync(made);
+  fs.mkdirSync(path.join(d.dir, '.claude', 'projects', 'somewhere'), { recursive: true });
+  fs.writeFileSync(path.join(d.dir, '.claude', 'projects', 'somewhere', `${id}.jsonl`), `${JSON.stringify({ cwd: made })}\n`);
+  // Its SessionStart hook noted it under a process that is still running: this test's own.
+  fs.mkdirSync(path.join(d.dir, '.atlas', 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(d.dir, '.atlas', 'sessions', `${process.pid}.json`), JSON.stringify({ cli: 'claude', id, cwd: made, at: Date.now() }));
+  const hub = await fakeHub('claude@testbox', { sessionId: id, live: 'k5session' });
+  const { code, log, runs } = await runOnce(d, hub.url);
+  expect(code, log).toBe(0);
+  expect(runs[0].args).not.toContain('--resume');
+  expect(lastReport(hub.calls).tail).toMatch(/^\[atlas-runner\] its session is still open on this device; started a fresh one/);
+});
+
+test('an ended Codex session is resumed in the folder its session file names (KOB-15)', async () => {
+  const d = device();
+  const id = randomUUID();
+  const made = path.join(d.work, 'what-changed');
+  fs.mkdirSync(made);
+  codexSession(d, id, made, 'an earlier prompt');
+  const hub = await fakeHub('codex@testbox', { sessionId: id, live: 'k5session' });
+  const { code, log, runs } = await runOnce(d, hub.url);
+  expect(code, log).toBe(0);
+  expect(runs[0].cwd).toBe(made);
+  expect(runs[0].args).toContain('resume');
+  expect(runs[0].args).toContain(id);
 });
 
 test('a conversation no longer on the device, or somewhere the run may not work, starts fresh and says so', async () => {
