@@ -204,3 +204,75 @@ test('an agent changes several database properties in one step, so two can swap 
   await expect(rohits('codex@mac', 'db_properties_update', { database, changes: [] })).rejects.toThrow(/changes must be a list of property changes/);
   await expect(rohits('codex@mac', 'db_properties_update', { database, changes: [{ property: 'Nope', name: 'A' }] })).rejects.toThrow(/Nope/);
 });
+
+test('an agent makes, lists and revokes room codes as its device owner, and a code it makes lets someone in (KOB-141)', async () => {
+  const { t, ws, rohits, priyas, inRun } = await world();
+  const made = await rohits('codex@mac', 'invite_create', { project: 'Vale', perms: { agents: 'view' }, max_uses: 2, expires_in_days: 7 });
+  expect(made).toMatchObject({ role: 'guest', project: 'Vale', perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' } });
+  expect(made.code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+
+  const guest = await signIn(t, 'Client');
+  await guest.mutation(api.rooms.enter, { code: made.code });
+  const listed = await rohits('codex@mac', 'invites');
+  expect(listed[0]).toMatchObject({ id: made.id, code: made.code, role: 'guest', project: 'Vale', uses: 1, maxUses: 2, revoked: false });
+  expect(listed[0].expires).toMatch(/^\d{4}-/);
+
+  expect(await rohits('codex@mac', 'invite_revoke', { code: made.code.toLowerCase().replace('-', '') })).toEqual({ ok: true, code: made.code });
+  const late = await signIn(t, 'Late');
+  expect(await late.mutation(api.rooms.enter, { code: made.code })).toMatchObject({ ok: false });
+
+  await expect(rohits('codex@mac', 'invite_create', { role: 'owner' })).rejects.toThrow(/role must be one of admin, member, guest; got .*owner/);
+  await expect(rohits('codex@mac', 'invite_create', { perms: { chat: 'all' } })).rejects.toThrow(/perms.chat must be one of none, view, comment, edit; got .*all/);
+  await expect(rohits('codex@mac', 'invite_create', { perms: { files: 'edit' } })).rejects.toThrow(/perms takes chat, issues, docs, boards, agents; not files/);
+  await expect(rohits('codex@mac', 'invite_create', { max_uses: 0 })).rejects.toThrow(/max_uses must be a whole number from 1 to 10000; got 0/);
+  await expect(rohits('codex@mac', 'invite_create', { expires_in_days: 400 })).rejects.toThrow(/expires_in_days must be a whole number from 1 to 365/);
+  await expect(rohits('codex@mac', 'invite_revoke', { code: 'NOPE-NOPE' })).rejects.toThrow(/No such room code/);
+  await expect(priyas('claude@pad', 'invite_create', {})).rejects.toThrow(/Only an owner or admin can make room codes/);
+  await expect(priyas('claude@pad', 'invites')).rejects.toThrow(/Only an owner or admin can see room codes/);
+  expect((await (await inRun('codex@mac'))('invite_create', {})).error?.message).toBe(DECIDE_IN_A_RUN);
+  expect((await t.run((ctx) => ctx.db.query('roomCodes').collect())).filter((c) => c.workspaceId === ws)).toHaveLength(2);
+});
+
+test('an agent changes roles and access and removes someone as its device owner, never about itself or that owner (KOB-141)', async () => {
+  const { t, owner, ws, vale, rohits, priyas, memberId, inRun } = await world();
+  const role = async (who: string) => (await t.run((ctx) => ctx.db.get('members', who as Id<'members'>)))!.role;
+  const sam = await memberId('Sam');
+
+  expect(await rohits('codex@mac', 'member_role', { member: 'Sam', role: 'admin' })).toEqual({ member: 'Sam', role: 'admin' });
+  expect(await role(sam)).toBe('admin');
+  await expect(rohits('codex@mac', 'member_role', { member: 'claude@pad', role: 'admin' })).rejects.toThrow(/Agents get access per room/);
+  await expect(rohits('codex@mac', 'member_role', { member: 'Sam', role: 'boss' })).rejects.toThrow(/role must be one of owner, admin, member, guest; got .*boss/);
+  // Never about itself or its device's owner, whatever that owner may do.
+  await expect(rohits('codex@mac', 'member_role', { member: 'codex@mac', role: 'member' })).rejects.toThrow(/cannot change its own role, access or membership, or its device owner/);
+  await expect(rohits('codex@mac', 'member_role', { member: 'Rohit', role: 'member' })).rejects.toThrow(/cannot change its own role, access or membership, or its device owner/);
+  await expect(priyas('claude@pad', 'member_role', { member: 'Sam', role: 'member' })).rejects.toThrow(/Only an owner or admin can change roles/);
+  expect((await (await inRun('codex@mac'))('member_role', { member: 'Sam', role: 'member' })).error?.message).toBe(DECIDE_IN_A_RUN);
+  expect(await role(sam)).toBe('admin');
+
+  // Access: levels left out keep what the grant gives; null removes it.
+  await rohits('codex@mac', 'member_role', { member: 'Sam', role: 'member' });
+  const set = await rohits('codex@mac', 'member_access', { member: 'Sam', project: 'Vale', perms: { docs: 'view', agents: 'view' } });
+  const asked = { chat: 'none', issues: 'none', docs: 'view', boards: 'none', agents: 'view' };
+  expect(set).toMatchObject({ member: 'Sam', project: 'Vale', grant: asked });
+  const grant = async () => (await t.run((ctx) => ctx.db.query('grants').collect())).find((g) => g.memberId === sam && g.projectId === vale);
+  expect((await grant())!.perms).toEqual(asked);
+  // Sam joined with a code that gives edit everywhere, so the project grant adds nothing, and the reply says so.
+  expect(set.perms).toEqual({ chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' });
+  expect(set.note).toMatch(/workspace-wide access is wider for chat, issues, docs, boards, agents/);
+  const narrowed = await rohits('codex@mac', 'member_access', { member: 'Sam', perms: { docs: 'view' } });
+  expect(narrowed.grant).toMatchObject({ docs: 'view', chat: 'edit' });
+  expect(narrowed.note).toBeUndefined();
+  expect(await owner.query(api.members.list, { workspaceId: ws })).toBeTruthy();
+  await rohits('codex@mac', 'member_access', { member: 'Sam', project: 'Vale', perms: null });
+  expect(await grant()).toBeUndefined();
+  await expect(rohits('codex@mac', 'member_access', { member: 'Sam', project: 'Vale' })).rejects.toThrow(/perms is required/);
+  await expect(rohits('codex@mac', 'member_access', { member: 'codex@mac', perms: { chat: 'edit' } })).rejects.toThrow(/cannot change its own/);
+
+  // Removing someone takes their name, and takes their keys and agents with them.
+  await expect(rohits('codex@mac', 'member_remove', { member: 'Priya', confirm: 'priya' })).rejects.toThrow(/Type Priya as confirm/);
+  await expect(rohits('codex@mac', 'member_remove', { member: 'Rohit', confirm: 'Rohit' })).rejects.toThrow(/cannot change its own/);
+  expect(await rohits('codex@mac', 'member_remove', { member: 'Priya', confirm: 'Priya' })).toEqual({ ok: true, removed: 'Priya' });
+  const removed = await t.run(async (ctx) => (await ctx.db.query('members').collect()).filter((m) => m.removed).map((m) => m.name).sort());
+  expect(removed).toEqual(['Priya', 'claude@pad']);
+  await expect(priyas('claude@pad', 'checkin')).rejects.toThrow();
+});

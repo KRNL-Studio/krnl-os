@@ -2,9 +2,12 @@ import { v } from 'convex/values';
 import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
 import { mutation, query } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
 import { perms as permsV, role as roleV } from './schema';
 import { ALL_EDIT, assertOpen, clearGrants, closingAt, fail, isAdmin, requireMember, requireUser, type Perms } from './lib/access';
 import { displayRoomCode, normaliseRoomCode } from '../shared/roomCode';
+import { deciderFor } from './deleteForever';
 
 const limiter = new RateLimiter(components.rateLimiter, {
   // Codes are short enough to type, so guessing them must be slow.
@@ -46,39 +49,45 @@ export const createCode = mutation({
     expiresInDays: v.optional(v.number()),
   },
   returns: v.object({ id: v.id('roomCodes'), display: v.string() }),
-  handler: async (ctx, args) => {
-    const me = await requireMember(ctx, args.workspaceId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can make room codes');
-    await assertOpen(ctx, args.workspaceId);
-    if (args.projectId) {
-      const p = await ctx.db.get('projects', args.projectId);
-      if (!p || p.workspaceId !== args.workspaceId) fail('not_found', 'No such project');
-    }
-    const role = args.role ?? (args.projectId ? 'guest' : 'member');
-    if (role === 'owner') fail('bad_request', 'A code cannot make someone an owner');
-    let code = newCode();
-    for (let i = 0; i < 5; i++) {
-      const clash = await ctx.db.query('roomCodes').withIndex('by_code', (q) => q.eq('code', code)).first();
-      if (!clash) break;
-      code = newCode();
-    }
-    const display = displayRoomCode(code);
-    const id = await ctx.db.insert('roomCodes', {
-      code,
-      display,
-      workspaceId: args.workspaceId,
-      projectId: args.projectId,
-      role,
-      perms: args.perms ?? ALL_EDIT,
-      createdBy: me._id,
-      uses: 0,
-      maxUses: args.maxUses,
-      expiresAt: args.expiresInDays ? Date.now() + args.expiresInDays * 86400000 : undefined,
-      revoked: false,
-    });
-    return { id, display };
-  },
+  handler: async (ctx, { workspaceId, ...args }) => await createCodeFor(ctx, await requireMember(ctx, workspaceId), args),
 });
+
+/* Room codes, for the browser and for agents over the API (KOB-141). Making and revoking them is an owner's or admin's
+   decision: an agent makes it as its device's owner, never in a run (deciderFor). */
+export type CodeArgs = { projectId?: Id<'projects'>; role?: Doc<'members'>['role']; perms?: Perms; maxUses?: number; expiresInDays?: number };
+
+export async function createCodeFor(ctx: MutationCtx, me: Doc<'members'>, args: CodeArgs) {
+  const workspaceId = me.workspaceId;
+  if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can make room codes');
+  await assertOpen(ctx, workspaceId);
+  if (args.projectId) {
+    const p = await ctx.db.get('projects', args.projectId);
+    if (!p || p.workspaceId !== workspaceId) fail('not_found', 'No such project');
+  }
+  const role = args.role ?? (args.projectId ? 'guest' : 'member');
+  if (role === 'owner') fail('bad_request', 'A code cannot make someone an owner');
+  let code = newCode();
+  for (let i = 0; i < 5; i++) {
+    const clash = await ctx.db.query('roomCodes').withIndex('by_code', (q) => q.eq('code', code)).first();
+    if (!clash) break;
+    code = newCode();
+  }
+  const display = displayRoomCode(code);
+  const id = await ctx.db.insert('roomCodes', {
+    code,
+    display,
+    workspaceId,
+    projectId: args.projectId,
+    role,
+    perms: args.perms ?? ALL_EDIT,
+    createdBy: me._id,
+    uses: 0,
+    maxUses: args.maxUses,
+    expiresAt: args.expiresInDays ? Date.now() + args.expiresInDays * 86400000 : undefined,
+    revoked: false,
+  });
+  return { id, display };
+}
 
 export const listCodes = query({
   args: { workspaceId: v.id('workspaces') },
@@ -86,31 +95,36 @@ export const listCodes = query({
   handler: async (ctx, { workspaceId }) => {
     const me = await requireMember(ctx, workspaceId);
     if (!isAdmin(me)) return [];
-    const rows = await ctx.db
-      .query('roomCodes')
-      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId))
-      .order('desc')
-      .take(200);
-    const out = [];
-    for (const c of rows) {
-      const p = c.projectId ? await ctx.db.get('projects', c.projectId) : null;
-      out.push({
-        _id: c._id,
-        display: c.display,
-        projectId: c.projectId,
-        projectName: p?.name,
-        role: c.role,
-        perms: c.perms,
-        uses: c.uses,
-        maxUses: c.maxUses,
-        expiresAt: c.expiresAt,
-        revoked: c.revoked,
-        createdAt: c._creationTime,
-      });
-    }
-    return out;
+    return await listCodesFor(ctx, me);
   },
 });
+
+/** The workspace's newest room codes, for an owner or admin. */
+export async function listCodesFor(ctx: QueryCtx, me: Doc<'members'>) {
+  const rows = await ctx.db
+    .query('roomCodes')
+    .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
+    .order('desc')
+    .take(200);
+  const out = [];
+  for (const c of rows) {
+    const p = c.projectId ? await ctx.db.get('projects', c.projectId) : null;
+    out.push({
+      _id: c._id,
+      display: c.display,
+      projectId: c.projectId,
+      projectName: p?.name,
+      role: c.role,
+      perms: c.perms,
+      uses: c.uses,
+      maxUses: c.maxUses,
+      expiresAt: c.expiresAt,
+      revoked: c.revoked,
+      createdAt: c._creationTime,
+    });
+  }
+  return out;
+}
 
 export const revokeCode = mutation({
   args: { codeId: v.id('roomCodes') },
@@ -118,12 +132,15 @@ export const revokeCode = mutation({
   handler: async (ctx, { codeId }) => {
     const c = await ctx.db.get('roomCodes', codeId);
     if (!c) fail('not_found', 'No such code');
-    const me = await requireMember(ctx, c.workspaceId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke codes');
-    await ctx.db.patch('roomCodes', codeId, { revoked: true });
+    await revokeCodeFor(ctx, await requireMember(ctx, c.workspaceId), c);
     return null;
   },
 });
+
+export async function revokeCodeFor(ctx: MutationCtx, me: Doc<'members'>, c: Doc<'roomCodes'>) {
+  if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can revoke codes');
+  await ctx.db.patch('roomCodes', c._id, { revoked: true });
+}
 
 const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
 function widen(a: Perms, b: Perms): Perms {

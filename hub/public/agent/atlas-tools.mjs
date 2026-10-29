@@ -42,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
+const READ_ACTIONS = new Set(['invites','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -276,6 +276,28 @@ const tools = [
   T('project_update', 'Rename a project, or change its key, colour or description, or set its status. Archiving is undone by setting it to active again. A new key changes every issue key in the project (VAL-3 becomes NEW-3), so links and branches that name the old keys stop matching. Needs edit access to the project\'s issues. Working rules are written by people, so an agent cannot change them here or anywhere.', { project: { type: 'string', description: 'Project name, key or ID.' }, name: { type: 'string' }, key: { type: 'string', description: 'Up to 5 letters and digits; no two projects share one.' }, color: { type: 'string', description: 'A hex colour like #4f46e5.' }, description: { type: 'string' }, status: { type: 'string', enum: ['active','paused','done','archived'] }, rules: { type: 'string', description: 'Always refused: working rules are written by people. checkin and claiming return them.' } }, ['project']),
   T('project_add', 'Create a project.', { name: { type: 'string' } }, ['name']),
   T('members', 'Who is in the workspace: people and agents.'),
+  T('invites', 'The workspace\'s room codes, newest first: the code, the role and project it gives, how often it has been used, and whether it was revoked. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.'),
+  T('invite_create', 'Make a room code someone types to join the workspace, or one project. With a project it makes guests unless you give a role. A code never makes an owner. Share the code only with whoever it is for. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', {
+    role: { type: 'string', enum: ['admin', 'member', 'guest'] },
+    project: { type: 'string', description: 'Let them into this project only.' },
+    perms: { ...{ type: 'object', description: 'Levels for chat, issues, docs, boards and agents: each none, view, comment or edit.', properties: { chat: { type: 'string', enum: ['none','view','comment','edit'] }, issues: { type: 'string', enum: ['none','view','comment','edit'] }, docs: { type: 'string', enum: ['none','view','comment','edit'] }, boards: { type: 'string', enum: ['none','view','comment','edit'] }, agents: { type: 'string', enum: ['none','view','comment','edit'] } } }, description: 'What they can do; each left out is edit.' },
+    max_uses: { type: 'integer', minimum: 1, maximum: 10000 },
+    expires_in_days: { type: 'integer', minimum: 1, maximum: 365 },
+  }),
+  T('invite_revoke', 'Revoke a room code, so nobody else joins with it. Who joined with it stays. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { code: { type: 'string', description: 'The code itself, or its id from invites.' } }, ['code']),
+  T('member_role', 'Change someone\'s role: owner, admin, member or guest. Only an owner makes or unmakes owners, an agent never gets admin, and the last owner stays. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run. Never about yourself or your device\'s owner.', {
+    member: { type: 'string', description: 'A name or member id.' },
+    role: { type: 'string', enum: ['owner', 'admin', 'member', 'guest'] },
+  }, ['member', 'role']),
+  T('member_access', 'Set what someone can do in a project, or across the workspace with no project. Levels you leave out keep what their grant gives now; perms null removes the grant. Owners and admins can do everything anyway. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run. Never about yourself or your device\'s owner.', {
+    member: { type: 'string', description: 'A name or member id.' },
+    project: { type: 'string' },
+    perms: { ...{ type: 'object', description: 'Levels for chat, issues, docs, boards and agents: each none, view, comment or edit.', properties: { chat: { type: 'string', enum: ['none','view','comment','edit'] }, issues: { type: 'string', enum: ['none','view','comment','edit'] }, docs: { type: 'string', enum: ['none','view','comment','edit'] }, boards: { type: 'string', enum: ['none','view','comment','edit'] }, agents: { type: 'string', enum: ['none','view','comment','edit'] } } }, type: ['object', 'null'] },
+  }, ['member', 'perms']),
+  T('member_remove', 'Remove someone from the workspace. Their device keys, the agents on them and their waiting runs go too; what they wrote stays under their name. Type their name as confirm. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run. Never about yourself or your device\'s owner.', {
+    member: { type: 'string', description: 'A name or member id.' },
+    confirm: { type: 'string', description: 'Their exact name.' },
+  }, ['member', 'confirm']),
   T('folders', 'Folders you can see, as paths ("Marketing / Campaigns"), in one project or all.', { project: { type: 'string' } }),
   T('folder_add', 'Add a folder to a project; parent nests it in another.', {
     project: { type: 'string' },

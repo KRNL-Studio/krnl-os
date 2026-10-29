@@ -70,6 +70,12 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`project_update`](#project_update) | writes | no | yes |
 | [`project_add`](#project_add) | writes | no | yes |
 | [`members`](#members) | reads | no | yes |
+| [`invites`](#invites) | reads | no | yes |
+| [`invite_create`](#invite_create) | writes | no | yes |
+| [`invite_revoke`](#invite_revoke) | writes | no | yes |
+| [`member_role`](#member_role) | writes | no | yes |
+| [`member_access`](#member_access) | writes | no | yes |
+| [`member_remove`](#member_remove) | writes | no | yes |
 | [`folders`](#folders) | reads | read | yes |
 | [`folder_add`](#folder_add) | writes | no | yes |
 | [`folder_update`](#folder_update) | writes | no | yes |
@@ -730,6 +736,60 @@ Create a project.
 Who is in the workspace: people and agents.
 
 It takes no arguments.
+
+## invites
+
+The workspace's room codes, newest first: the code, the role and project it gives, how often it has been used, and whether it was revoked. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+It takes no arguments.
+
+## invite_create
+
+Make a room code someone types to join the workspace, or one project. With a project it makes guests unless you give a role. A code never makes an owner. Share the code only with whoever it is for. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `role` | `admin` or `member` or `guest` | no |  |
+| `project` | string | no | Let them into this project only. |
+| `perms` | object | no | What they can do; each left out is edit. |
+| `max_uses` | integer | no |  |
+| `expires_in_days` | integer | no |  |
+
+## invite_revoke
+
+Revoke a room code, so nobody else joins with it. Who joined with it stays. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `code` | string | yes | The code itself, or its id from invites. |
+
+## member_role
+
+Change someone's role: owner, admin, member or guest. Only an owner makes or unmakes owners, an agent never gets admin, and the last owner stays. It is an owner's or admin's decision: you make it as your device's owner, never in a run. Never about yourself or your device's owner.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | yes | A name or member id. |
+| `role` | `owner` or `admin` or `member` or `guest` | yes |  |
+
+## member_access
+
+Set what someone can do in a project, or across the workspace with no project. Levels you leave out keep what their grant gives now; perms null removes the grant. Owners and admins can do everything anyway. It is an owner's or admin's decision: you make it as your device's owner, never in a run. Never about yourself or your device's owner.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | yes | A name or member id. |
+| `project` | string | no |  |
+| `perms` | object or null | yes | Levels for chat, issues, docs, boards and agents: each none, view, comment or edit. |
+
+## member_remove
+
+Remove someone from the workspace. Their device keys, the agents on them and their waiting runs go too; what they wrote stays under their name. Type their name as confirm. It is an owner's or admin's decision: you make it as your device's owner, never in a run. Never about yourself or your device's owner.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | yes | A name or member id. |
+| `confirm` | string | yes | Their exact name. |
 
 ## folders
 
