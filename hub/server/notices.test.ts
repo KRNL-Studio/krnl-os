@@ -1,4 +1,5 @@
-// Change notices go out after the mutation commits, outside its transaction.
+// Change notices go out after the mutation commits, outside its transaction. Since KOB-132 they go in one of their
+// own, opened read write, so a connection left read only cannot drop them.
 import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, expect, test, vi } from 'vitest';
@@ -13,16 +14,18 @@ afterAll(async () => {
   await sql.end();
 });
 
-test('a notice is sent outside the transaction, and one that fails does not undo the change', async () => {
+test("a notice is sent once the change is committed, outside the mutation's transaction, and one that fails does not undo the change", async () => {
   await sql.unsafe(ddl(schema));
-  const seen: { inTransaction: boolean; topic: string }[] = [];
+  const seen: { committed: boolean; topic: string }[] = [];
   configure({
     sql,
     modules: moduleLoaders(),
     topicSecret: 'notices-test',
     schema,
-    notify: async (db: Tx, topic: string) => {
-      seen.push({ inTransaction: typeof (db as { savepoint?: unknown }).savepoint === 'function', topic });
+    notify: async (_db: Tx, topic: string) => {
+      // Another connection sees the change only once the mutation's transaction has committed.
+      const [{ n }] = await sql.unsafe(`select count(*)::int as n from ${schema}.documents where tbl = 'users'`);
+      seen.push({ committed: n === 1, topic });
       throw new Error('Realtime is down');
     },
   });
@@ -33,7 +36,7 @@ test('a notice is sent outside the transaction, and one that fails does not undo
     quiet.mockRestore();
   }
   expect(seen.length).toBeGreaterThan(0);
-  expect(seen.every((s) => !s.inTransaction)).toBe(true);
+  expect(seen.every((s) => s.committed)).toBe(true);
   const [{ n }] = await sql.unsafe(`select count(*)::int as n from ${schema}.documents where tbl = 'users'`);
   expect(n).toBe(1);
 });
