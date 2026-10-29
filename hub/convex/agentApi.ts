@@ -11,7 +11,7 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Perms, type Place } from './lib/access';
+import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, WORKSPACE_KEY_NO_DEVICE, type Access, type Feature, type Perms, type Place } from './lib/access';
 import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
@@ -185,6 +185,13 @@ export async function existingAgent(ctx: QueryCtx, tokenHash: string, name: stri
 /** The agent a device key names. An archived one is refused, except to the device's runner (`runner`): it speaks
  *  for the whole device under the first agent's name, and archiving that agent must not stop the device's others. */
 async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string, runner = false) {
+  // A workspace API key is one agent, made with it (KOB-144): whatever name a call gives, it speaks as that agent.
+  if (key.scope) {
+    const me = await keyAgents(ctx, key._id, key.workspaceId).first();
+    if (!me) fail('unauthorized', 'That key is not valid');
+    if (me.archivedAt) fail('forbidden', ARCHIVED(me.name));
+    return { key, clean: me.name, me };
+  }
   const clean = name.trim().slice(0, 60);
   if (!clean || /[<>\n]/.test(clean)) fail('bad_request', 'Give your agent a name, like "claude-code@macbook"');
   const existing = await ctx.db
@@ -247,6 +254,7 @@ const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
  *  (History has its own gate: `historyOwner`.) */
 function refuse(c: Caller, action: string) {
   if (c.run && RUNNER_ACTIONS.has(action)) fail('forbidden', "Only the device's runner can do that");
+  if (c.key.scope && RUNNER_ACTIONS.has(action)) fail('forbidden', WORKSPACE_KEY_NO_DEVICE);
   if (c.run?.level === 'chat' && action === 'board_upload_url') fail('forbidden', CHAT_NO_FILES);
 }
 

@@ -9,12 +9,13 @@ import { query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { existingAgent, feedMessages } from './agentApi';
 import { sha256 } from './keys';
-import { access, fail, keyAgents } from './lib/access';
+import { access, fail, keyAgents, WORKSPACE_KEY_NO_DEVICE } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { mayPush } from './lib/sessionRoute';
 
 async function liveAgent(ctx: Parameters<typeof existingAgent>[0], token: string, agent: string, runner = false) {
   const { key, me } = await existingAgent(ctx, await sha256(token), agent, runner);
+  if (runner && key.scope) fail('forbidden', WORKSPACE_KEY_NO_DEVICE);
   if (!me) fail('not_found', `Call checkin once as "${agent}" before subscribing`);
   return { key, me };
 }

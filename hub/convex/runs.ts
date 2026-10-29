@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
@@ -166,6 +166,8 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const chain = await chainFor(ctx, by, a);
   if ('error' in chain) return { error: chain.error };
   const device = await deviceFor(ctx, agent);
+  if (!device && (await workspaceKeyOf(ctx, agent)))
+    return { error: { code: 'bad_request', message: `${agent.name} is on a workspace API key, so KRNL OS cannot start it. Mention it or assign it an issue; it sees that when it next checks in.` } };
   if (!device) return { error: { code: 'bad_request', message: `${agent.name} has no connected device with an active human owner. Ask its owner to reconnect it on the Agents page.` } };
   if (device.key.invited) {
     // A hosted agent (an agent invite or a cloud connection) runs where it lives, not on a runner here.

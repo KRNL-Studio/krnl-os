@@ -27,6 +27,10 @@ const GITHUB = ['github_repos', 'github_link', 'github_import_issues'];
 const RELEASES = ['release_products', 'release_enable', 'release_unlink', 'release_drafts', 'release_capture'];
 const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
 
+/** What a read-only workspace API key may call (KOB-144): reads, on every route, and checking in. */
+const readOnlyMay = (action: string, args: unknown) =>
+  action === 'checkin' || ((READ_ACTIONS.has(action) || !!TOOL_OF.get(action)?.readOnly) && !readThatWrites(action, args));
+
 type Reply =
   | { result: unknown }
   | { error: { code: string; message: string }; status: number; retryAfter?: number };
@@ -64,10 +68,17 @@ export const dispatch = internalAction({
       const tool = TOOL_OF.get(action);
       const unknown = tool && args && typeof args === 'object' && !Array.isArray(args) ? unknownApiArguments(tool, args) : [];
       if (tool && unknown.length) return { error: { code: 'bad_request', message: unknownArgumentsError(tool, unknown) }, status: 400 };
+      // Asked only once the call is within its limits, so a limited call runs nothing at all.
+      const readOnlyRefusal = async (): Promise<Reply | null> =>
+        !readOnlyMay(action, args) && (await ctx.runQuery(internal.keys.readOnly, { tokenHash }))
+          ? { error: { code: 'forbidden', message: `level: this workspace API key is read-only, so it cannot use ${action}` }, status: 403 }
+          : null;
       const sessionId = session ? ((await ctx.runMutation(internal.liveSessions.seen, { tokenHash, agent, session })) ?? undefined) : undefined;
       if (action === 'db_import_sheet') {
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);
+        const refused = await readOnlyRefusal();
+        if (refused) return refused;
         return { result: await ctx.runAction(internal.databaseSheets.call, { tokenHash, agent, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       if (isDocsTool(action)) {
@@ -79,17 +90,23 @@ export const dispatch = internalAction({
       if (GITHUB.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, action === 'github_repos' ? 'agentRead' : 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, action === 'github_repos');
+        const refused = await readOnlyRefusal();
+        if (refused) return refused;
         return { result: await ctx.runAction(internal.github.agentCall, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       if (RELEASES.includes(action)) {
         const reads = action === 'release_products' || action === 'release_drafts';
         const { ok, retryAfter } = await limiter.limit(ctx, reads ? 'agentRead' : 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, reads);
+        const refused = await readOnlyRefusal();
+        if (refused) return refused;
         return { result: await ctx.runAction(internal.whatChanged.agentCall, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       if (RICH.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);
+        const refused = await readOnlyRefusal();
+        if (refused) return refused;
         return { result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       const call = { tokenHash, agent, action, args: args ?? {} };
@@ -100,6 +117,8 @@ export const dispatch = internalAction({
         const r = await ctx.runQuery(internal.agentApi.read, call);
         if (!r.needsMember) return { result: r.result };
       }
+      const refused = await readOnlyRefusal();
+      if (refused) return refused;
       const result = await ctx.runMutation(internal.agentApi.call, { ...call, ...(sessionId ? { sessionId } : {}) });
       if (action === 'summon' && result && typeof result === 'object' && 'error' in result) {
         const refusal = result as { error: { code: string; message: string } };

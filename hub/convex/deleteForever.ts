@@ -12,6 +12,8 @@ import {
   requireMember,
   sealedRun,
   visibleProjectIds,
+  workspaceKeyOf,
+  WORKSPACE_KEY_DECIDES,
 } from './lib/access';
 import type { Feature, Place } from './lib/access';
 import { census, purge } from './lib/purge';
@@ -87,6 +89,7 @@ async function itemOf(ctx: QueryCtx, t: Target): Promise<Item | null> {
  */
 export async function deciderFor(ctx: QueryCtx, me: Doc<'members'>, why: 'delete' | 'decide' = 'delete'): Promise<Doc<'members'>> {
   if (me.kind === 'human') return me;
+  if (await workspaceKeyOf(ctx, me)) fail('forbidden', WORKSPACE_KEY_DECIDES);
   const [inRun, theirs] = why === 'delete' ? [IN_A_RUN, SOMEONE_ELSES_RUN] : [DECIDE_IN_A_RUN, DECIDE_SOMEONE_ELSES_RUN];
   if (sealedRun(ctx, me)) fail('forbidden', inRun);
   const [owner, ...starters] = await partiesOf(ctx, me);

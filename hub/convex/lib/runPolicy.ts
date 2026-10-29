@@ -37,7 +37,8 @@ async function findDevice(ctx: Ctx, agent: Doc<'members'>) {
   const host = agent.agent?.hostId ? await ctx.db.get('members', agent.agent.hostId) : agent;
   if (!host || host.kind !== 'agent' || host.removed || host.workspaceId !== agent.workspaceId || host.agent?.hostId) return null;
   const key = host.agent?.keyId ? await ctx.db.get('apiKeys', host.agent.keyId) : null;
-  if (!key || key.revoked || key.workspaceId !== agent.workspaceId || (agent.agent?.hostId && agent.agent.keyId !== key._id)) return null;
+  // A workspace API key is no device (KOB-144): nothing runs on it, and the owner who made it is not its device's owner.
+  if (!key || key.revoked || key.scope || key.workspaceId !== agent.workspaceId || (agent.agent?.hostId && agent.agent.keyId !== key._id)) return null;
   const owner = await ctx.db.get('members', key.createdBy);
   if (!owner || owner.kind !== 'human' || owner.removed || owner.workspaceId !== agent.workspaceId) return null;
   return { key, owner };

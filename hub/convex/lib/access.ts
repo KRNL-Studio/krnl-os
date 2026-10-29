@@ -24,6 +24,22 @@ export const GUEST_DEFAULT: Perms = { chat: 'edit', issues: 'edit', docs: 'edit'
 /** Said when an agent's OAuth connection was revoked while it was acting (mcpOAuth.agentGrantLive). */
 export const REVOKED_CONNECTION = 'This connection was revoked or changed; reconnect the agent';
 
+/** What a workspace API key's agent may do in each of its key's projects (KOB-144). It sees agents and runs and
+ *  starts none: it has no device, and nobody it answers to. */
+export const KEY_LEVELS: Record<'read' | 'write', Perms> = {
+  read: VIEW,
+  write: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' },
+};
+export const WORKSPACE_KEY_DECIDES = 'key: an agent on a workspace API key decides nothing an owner or admin decides. Ask a person.';
+export const WORKSPACE_KEY_NO_DEVICE = 'key: a workspace API key has no device, so it runs no work';
+
+/** The workspace API key an agent calls with (KOB-144), or null for an agent on a device or an invited key. */
+export async function workspaceKeyOf(ctx: Ctx, m: Doc<'members'>) {
+  if (m.kind !== 'agent' || !m.agent?.keyId) return null;
+  const key = await ctx.db.get('apiKeys', m.agent.keyId);
+  return key?.scope ? { ...key, scope: key.scope } : null;
+}
+
 export function fail(code: string, message: string): never {
   throw new ConvexError({ code, message });
 }
@@ -207,7 +223,7 @@ export function foreignStarters(ctx: Ctx, key: Doc<'apiKeys'>) {
  *  someone else started is held there (and to every run's token). */
 export const HISTORY_CLOSED = 'History is closed while a run someone else started is going on this device. Try again when it ends.';
 
-type Parties = { owner: Doc<'members'> | null; starters: (Doc<'members'> | null)[] };
+type Parties = { owner: Doc<'members'> | null; starters: (Doc<'members'> | null)[]; workspaceKey?: boolean };
 // Per request, by member id: a member read again in the same request is the same party.
 const SEALED = new WeakMap<object, Map<Id<'members'>, Doc<'runs'>>>();
 
@@ -228,7 +244,7 @@ function partiesFor(ctx: Ctx, m: Doc<'members'>): Promise<Parties> {
   const run = sealedRun(ctx, m);
   return perRequest(ctx, `parties:${m._id}:${m.removed}:${m.agent?.keyId}:${m.agent?.hostId}:${run?._id ?? ''}`, async () => {
     const device = await deviceFor(ctx, m);
-    if (!device) return { owner: null, starters: [] };
+    if (!device) return { owner: null, starters: [], workspaceKey: !!(await workspaceKeyOf(ctx, m)) };
     const starters = new Map<string, Doc<'members'> | null>();
     for (const s of await foreignStarters(ctx, device.key)) starters.set(s?._id ?? 'unknown', s);
     for (const id of run ? startersOf(run) : []) {
@@ -245,8 +261,9 @@ function partiesFor(ctx: Ctx, m: Doc<'members'>): Promise<Parties> {
  *  the starters of the runs narrowing it (null: one that reaches nothing). None for a person. */
 export async function partiesOf(ctx: Ctx, m: Doc<'members'>): Promise<(Doc<'members'> | null)[]> {
   if (m.kind !== 'agent') return [];
-  const { owner, starters } = await partiesFor(ctx, m);
-  return [owner, ...starters];
+  const { owner, starters, workspaceKey } = await partiesFor(ctx, m);
+  // A workspace API key's agent answers to nobody: its key's projects are all it reaches (KOB-144).
+  return workspaceKey ? [] : [owner, ...starters];
 }
 
 /** Whoever started the runs narrowing an agent, for telling the agent why it reaches less. */
@@ -308,7 +325,7 @@ export async function liveProject(ctx: Ctx, projectId: Id<'projects'>) {
  *  could see an issue once it has moved (KOB-52). */
 export async function lastingPerms(ctx: Ctx, m: Doc<'members'>, projectId: Id<'projects'>): Promise<Perms> {
   const p = await ownPerms(ctx, m, projectId);
-  if (m.kind !== 'agent') return p;
+  if (m.kind !== 'agent' || (await workspaceKeyOf(ctx, m))) return p;
   const owner = (await deviceFor(ctx, m))?.owner;
   return owner ? minPerms(p, await ownPerms(ctx, owner, projectId)) : NONE;
 }
@@ -321,6 +338,8 @@ async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>)
   if (m.agent?.keyId) {
     const key = await ctx.db.get('apiKeys', m.agent.keyId);
     if (!key || key.revoked) return NONE;
+    // A workspace API key's agent reaches its key's projects and nothing else, whatever its grants say (KOB-144).
+    if (key.scope) return projectId && key.scope.expiresAt > Date.now() && key.scope.projects.includes(projectId) ? KEY_LEVELS[key.scope.level] : NONE;
     return minPerms(await grantedPerms(ctx, m, projectId), key.perms);
   }
   return await grantedPerms(ctx, m, projectId);
@@ -356,6 +375,8 @@ export async function visibleProjectIds(ctx: Ctx, m: Doc<'members'>): Promise<Se
 
 async function ownProjects(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'projects'>> | 'all'> {
   if (isAdmin(m)) return 'all';
+  const key = await workspaceKeyOf(ctx, m);
+  if (key) return new Set(m.removed || key.revoked || key.scope.expiresAt <= Date.now() ? [] : key.scope.projects);
   const wide = await ctx.db
     .query('grants')
     .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', undefined))

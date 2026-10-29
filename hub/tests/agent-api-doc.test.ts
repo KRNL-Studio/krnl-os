@@ -44,6 +44,11 @@ function page() {
     'as an agent, or with an agent key, is an agent there too: it gets every tool except those that read local',
     "files or the owner's history. A run gets every tool except those that read the device owner's history.",
     '',
+    'A workspace API key (Settings, under Devices; owners make them) is one agent with no device. Whatever name a',
+    "call gives, it acts as that agent, only in its key's projects. A read-only key may check in and use the tools",
+    "that read; anything else is refused. It makes no owner's or admin's decisions, starts and runs no work, reads",
+    "no one's history, and stops on the day it expires, a year at most.",
+    '',
     '| Tool | Reads or writes | Remote MCP, as a person | In a run |',
     '| --- | --- | --- | --- |',
     ...tools.map(

@@ -1,0 +1,65 @@
+// KOB-144: an owner makes a workspace API key in Settings and sees it once. Over /api/agent the key is its agent,
+// reads only its project and has its writes refused. Members & access says the key decides, and revoking stops it.
+export default async ({ page, url, state, settle, shot }) => {
+  const name = `release-bot-${Date.now().toString(36)}`;
+  const settings = (tab) => url(`${state.routes.settings}/${tab}`);
+  let key = '';
+  const agent = async (action, args = {}) => {
+    const r = await page.request.post(url('/api/agent'), { headers: { authorization: `Bearer ${key}` }, data: { agent: 'whatever@verify', action, args } });
+    return { status: r.status(), ...(await r.json()) };
+  };
+
+  await page.goto(settings('agents'));
+  await settle();
+  await page.getByRole('button', { name: 'New key' }).click();
+  const form = page.getByRole('dialog', { name: 'New workspace API key' });
+  await form.getByLabel('Agent name').fill(name);
+  await form.getByRole('checkbox', { name: 'Launch' }).click();
+  await form.getByRole('radio', { name: 'Read only' }).click();
+  await form.getByLabel('Expires after').selectOption('7');
+  await shot('workspace-key-form');
+  await form.getByRole('button', { name: 'Make key' }).click();
+
+  const shown = page.getByRole('textbox', { name: 'The new key' });
+  await shown.waitFor();
+  key = await shown.inputValue();
+  if (!/^atlas_[A-Za-z0-9_-]{40,}$/.test(key)) throw new Error('No key was shown');
+  await shot('workspace-key-shown');
+  await page.getByRole('button', { name: 'Done' }).click();
+  const row = page.getByRole('listitem').filter({ hasText: name });
+  await row.getByText('Read only in Launch').waitFor();
+  await row.getByText(/Expires on \d{1,2} \w+ \d{4} · Never used/).waitFor();
+  if ((await page.content()).includes(key)) throw new Error('The key is still on the page after Done');
+  await shot('workspace-key-listed');
+
+  // Over the agent API it is its agent, whatever name it gives, in Launch only, and read only.
+  const hello = await agent('checkin');
+  if (hello.result?.you !== name) throw new Error(`checkin: ${JSON.stringify(hello)}`);
+  const projects = await agent('projects');
+  if (JSON.stringify(projects.result?.map((p) => p.name)) !== '["Launch"]') throw new Error(`projects: ${JSON.stringify(projects)}`);
+  if (!(await agent('issues', { project: 'Launch' })).result?.issues?.length) throw new Error('issues: Launch read nothing');
+  const write = await agent('issue_add', { project: 'Launch', title: 'Not allowed' });
+  if (write.status !== 403 || !/level: this workspace API key is read-only/.test(write.error?.message)) throw new Error(`issue_add: ${JSON.stringify(write)}`);
+
+  // Members & access shows what the key decides, not a grant editor.
+  await page.goto(settings('members'));
+  await settle();
+  await page.getByText('Workspace key · read only in Launch').first().waitFor();
+  await page.getByRole('button', { name: `Edit access for ${name}` }).click();
+  const access = page.getByRole('dialog', { name });
+  await access.getByText(/Its workspace API key decides what it reaches: read only in Launch, until/).waitFor();
+  if (await access.getByLabel('Room').count()) throw new Error('A grant editor is shown for an agent on a workspace key');
+  await settle();
+  await page.waitForTimeout(300); // the dialog's open animation
+  await shot('workspace-key-member');
+  await access.getByRole('button', { name: 'Close' }).first().click();
+
+  // Revoking stops it at once.
+  await page.goto(settings('agents'));
+  await settle();
+  await page.getByRole('button', { name: `Revoke: ${name}` }).click();
+  await page.getByRole('listitem').filter({ hasText: name }).getByText(/^Revoked/).waitFor();
+  const after = await agent('issues', { project: 'Launch' });
+  if (after.status !== 401) throw new Error(`After revoking: ${JSON.stringify(after)}`);
+  await shot('workspace-key-revoked');
+};
