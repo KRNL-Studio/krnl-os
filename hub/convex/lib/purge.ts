@@ -160,6 +160,9 @@ export const cascade: Record<TableNames, Entry> = {
   liveSessions: {
     export: leftOut('which Claude Code and Codex sessions a device has open; only the device owner sees them'),
     parents: [under('members', 'by_agentId_and_cliSessionId', 'agentId')],
+    references: {
+      issueId: 'the issue it last claimed, shown only while that claim is still its own; one that is gone shows nothing (liveSessions.ts, claimedBy)',
+    },
   },
   // The inbox. An item goes with whatever it points at, as well as with the person it was for.
   notifications: {
