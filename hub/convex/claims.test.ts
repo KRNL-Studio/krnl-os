@@ -160,3 +160,71 @@ test('claiming a done or canceled issue needs reopen: true', async () => {
     assignee: 'codex@rog',
   });
 });
+
+// KOB-129: KOB-15 stayed claimed for 32 hours, because a claim made with no session lived on the agent's heartbeat,
+// which any of its sessions kept fresh.
+test('a claim made with no session lapses 30 minutes after the agent last called that way; its sessions do not keep it', async () => {
+  const w = await world();
+  await w.codex('issue_update', { id: w.id, claim: true });
+  const codexSession = w.as('codex@rog', B);
+  w.later(20);
+  // A call that names no session is the holder: it keeps the claim alive.
+  await w.codex('checkin');
+  for (let i = 0; i < 4; i++) {
+    w.later(10);
+    // Another session of codex, busy on something else, is not the holder.
+    await codexSession('checkin', { doing: 'something else' });
+  }
+  // 40 minutes since codex last called with no session.
+  expect((await w.read())!.claim!.lapsesAt).toBeLessThanOrEqual(Date.now());
+  expect(await w.claude('issue_update', { id: w.id, claim: true })).toMatchObject({ claim: { by: 'claude-code@rog' } });
+});
+
+test('a claim made before KOB-129 lapses 30 minutes after it was made, however busy the agent is', async () => {
+  const w = await world();
+  await w.codex('issue_update', { id: w.id, claim: true });
+  // As such a claim was left: the agent's status has no record of calls made with no session.
+  await w.t.run(async (ctx: any) => {
+    for (const row of await ctx.db.query('agentStatus').collect())
+      await ctx.db.patch('agentStatus', row._id, { aloneAt: undefined });
+  });
+  const codexSession = w.as('codex@rog', B);
+  w.later(20);
+  await codexSession('checkin');
+  w.later(11);
+  await codexSession('checkin');
+  expect((await w.read())!.claim!.lapsesAt).toBeLessThanOrEqual(Date.now());
+  await w.claude('issue_update', { id: w.id, claim: true });
+});
+
+test('a claim made by a run lasts while its runner reports on it, and lapses when the run ends', async () => {
+  const w = await world();
+  const runner = w.as('claude-code@rog');
+  await runner('runner_poll', { device: 'rog', agents: ['claude-code@rog', 'codex@rog'], sealed: true, levels: true });
+  const members = await w.owner.query(api.members.list, { workspaceId: w.ws });
+  const codexId = members.find((m) => m.member.name === 'codex@rog')!.member._id;
+  const runId = await w.owner.action(api.runs.start, { agentId: codexId, prompt: 'Make the importer idempotent' });
+  const { token } = await runner('run_claim', { id: runId, device: 'rog', runner: 'r1', hold: true, levels: true });
+  const asRun = async (action: string, args: Record<string, unknown>) => {
+    const r = await w.t.fetch('/api/agent', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ action, args }),
+    });
+    const out = (await r.json()) as { result?: any; error?: { message: string } };
+    if (out.error) throw new Error(out.error.message);
+    return out.result;
+  };
+  await asRun('issue_update', { id: w.id, claim: true });
+  expect((await w.t.run(async (ctx: any) => ctx.db.get('issues', w.issueId))).claim).toMatchObject({ runId });
+
+  // The runner's word about the run keeps the claim; the agent's own calls elsewhere do not.
+  w.later(25);
+  await runner('run_update', { id: runId, status: 'running', tail: 'working' });
+  w.later(25);
+  await expect(w.claude('issue_update', { id: w.id, claim: true })).rejects.toThrow(/codex@rog holds this issue/);
+
+  await runner('run_update', { id: runId, status: 'done', exit: 0 });
+  expect((await w.read())!.claim!.lapsesAt).toBeLessThanOrEqual(Date.now());
+  await w.claude('issue_update', { id: w.id, claim: true });
+});

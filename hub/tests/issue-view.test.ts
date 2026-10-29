@@ -170,6 +170,7 @@ describe('the address', () => {
     who: 'agents',
     folder: 'folder1',
     pins: true,
+    stale: true,
     labels: ['seo', 'design'],
     priorities: [2, 1],
     statuses: [...NOT_DONE],
@@ -225,6 +226,14 @@ describe('the address', () => {
     expect(parseView(new URLSearchParams('q=%20seo%20')).q).toBe('seo');
   });
 
+  test('the Stale filter is in the address, and a view saved before it had one opens without it (KOB-129)', () => {
+    expect(address(view({ stale: true }))).toBe('stale=1');
+    expect(parseView(new URLSearchParams('stale=1')).stale).toBe(true);
+    const { stale: _, ...saved } = view({ pins: true });
+    expect(cleanView(saved)).toEqual(view({ pins: true }));
+    expect(sameView(saved, view({ pins: true }))).toBe(true);
+  });
+
   test('cleanView gives a stored view its one plain form', () => {
     expect(
       cleanView(view({ labels: ['B', 'a', 'b'], priorities: [3, 3, 99], statuses: ['done', 'nope' as never] })),
@@ -234,7 +243,7 @@ describe('the address', () => {
   test('counting filters: each kind once, and the sort is not one', () => {
     expect(filterCount(EMPTY_VIEW)).toBe(0);
     expect(filterCount(view({ labels: ['a', 'b'], priorities: [1, 2] }))).toBe(2);
-    expect(filterCount(full)).toBe(7);
+    expect(filterCount(full)).toBe(8);
     expect(filterCount(view({ q: '  ' }))).toBe(0);
     expect(filterCount(view({ sort: { by: 'title', dir: 'asc' } }))).toBe(0);
     expect(isDefaultView(view({ sort: { by: 'title', dir: 'asc' } }))).toBe(false);

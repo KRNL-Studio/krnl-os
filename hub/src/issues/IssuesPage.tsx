@@ -33,7 +33,7 @@ import { useChecked } from '@/lib/selection';
 import { FilterBar, FilterSheet } from './IssueFilters';
 import { useIssueView } from './useIssueView';
 import { PIN_LABEL } from '../../convex/lib/devmode';
-import { filterCount, matchesFilter, sortRows, type IssueView } from '../../shared/issueView';
+import { filterCount, matchesFilter, sortRows, staleSince, type IssueView } from '../../shared/issueView';
 
 type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
 type Columns = NonNullable<FunctionReturnType<typeof api.issues.list>>['columns'];
@@ -86,6 +86,12 @@ export function IssuesPage() {
     set(patch);
   };
 
+  // The Stale filter asks how long each issue has waited, so the list keeps a clock.
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(tick);
+  }, []);
   const rows = useMemo(() => {
     const needle = filters.q.toLowerCase();
     return (data?.rows ?? []).filter((r) => {
@@ -95,10 +101,11 @@ export function IssuesPage() {
       if (filters.who === 'agents' && r.assignee?.kind !== 'agent') return false;
       if (!matchesFolder(tree, filters.folder, r.issue.folderId)) return false;
       if (filters.pins && !r.issue.labels.includes(PIN_LABEL)) return false;
+      if (filters.stale && staleSince(r.issue, now) === null) return false;
       if (needle && !`${r.key} ${r.issue.title} ${r.issue.labels.join(' ')}`.toLowerCase().includes(needle)) return false;
       return true;
     });
-  }, [data, filters, tree, w.me._id]);
+  }, [data, filters, tree, w.me._id, now]);
 
   // The list is ordered by the sort inside each status. The board keeps its own order, which dragging sets.
   const listRows = useMemo(() => sortRows(rows, filters.sort), [rows, filters.sort]);

@@ -34,6 +34,8 @@ export type IssueView = {
   folder: string;
   /** Only issues pinned in dev mode. */
   pins: boolean;
+  /** Only issues that have gone stale (staleSince). */
+  stale: boolean;
   /** Any of these labels. Empty means every label. */
   labels: string[];
   /** Any of these priorities. Empty means every priority. */
@@ -44,11 +46,15 @@ export type IssueView = {
   sort: IssueSort | null;
 };
 
+/** A view as saved. Views saved before the Stale filter (KOB-129) have no `stale`. */
+export type SavedIssueView = Omit<IssueView, 'stale'> & { stale?: boolean };
+
 export const EMPTY_VIEW: IssueView = {
   q: '',
   who: 'all',
   folder: 'all',
   pins: false,
+  stale: false,
   labels: [],
   priorities: [],
   statuses: [],
@@ -98,6 +104,34 @@ export function matchesFilter(
   if (priorities?.length && !priorities.includes(priorityLevel(issue.priority))) return false;
   if (labels?.length && !issue.labels.some((l) => labels.includes(l.toLowerCase()))) return false;
   return true;
+}
+
+/* ----------------------------------------------------------------- aging */
+
+/** How long an issue may sit In review, or In progress with nothing on its activity, before it is stale (KOB-129). */
+export const STALE_MS = 3 * 24 * 60 * 60_000;
+
+export type Aging = {
+  status: string;
+  statusAt?: number;
+  updatedAt?: number;
+  createdAt?: number;
+  _creationTime: number;
+};
+
+/** When an issue entered its status. Issues filed before this was recorded count from when they were made. */
+export const statusSince = (issue: Aging) => issue.statusAt ?? issue.createdAt ?? issue._creationTime;
+
+/**
+ * Since when a stale issue has been waiting: In review since it got there, or In progress since its last activity.
+ * Null for an issue that is not stale, and for every other status.
+ */
+export function staleSince(issue: Aging, now: number): number | null {
+  let since: number;
+  if (issue.status === 'in_review') since = statusSince(issue);
+  else if (issue.status === 'in_progress') since = Math.max(statusSince(issue), issue.updatedAt ?? 0);
+  else return null;
+  return now - since > STALE_MS ? since : null;
 }
 
 /* ------------------------------------------------------------------ sort */
@@ -155,13 +189,14 @@ export function sortRows<T extends { issue: Sortable }>(rows: readonly T[], sort
 /* --------------------------------------------------------------- address */
 
 /** A view as address parameters: only what differs from the default, in a fixed order, so equal views give equal addresses. */
-export function viewQuery(view: IssueView): URLSearchParams {
+export function viewQuery(view: SavedIssueView): URLSearchParams {
   const p = new URLSearchParams();
   const f = cleanFilter(view);
   if (cleanQ(view.q)) p.set('q', cleanQ(view.q));
   if (view.who !== 'all') p.set('who', view.who);
   if (view.folder !== 'all') p.set('folder', view.folder);
   if (view.pins) p.set('pins', '1');
+  if (view.stale) p.set('stale', '1');
   for (const l of f.labels) p.append('label', l);
   for (const n of f.priorities) p.append('priority', String(n));
   for (const s of f.statuses) p.append('status', s);
@@ -183,6 +218,7 @@ export function parseView(p: URLSearchParams): IssueView {
     who: WHO.find((w) => w === who) ?? 'all',
     folder: folder && folder.length <= FOLDER_MAX ? folder : 'all',
     pins: p.get('pins') === '1',
+    stale: p.get('stale') === '1',
     ...cleanFilter({
       labels: p.getAll('label'),
       priorities: p.getAll('priority').map((n) => (/^\d+$/.test(n) ? Number(n) : NaN)),
@@ -193,9 +229,9 @@ export function parseView(p: URLSearchParams): IssueView {
 }
 
 /** A view in its one plain form, whatever it was made from. */
-export const cleanView = (view: IssueView): IssueView => parseView(viewQuery(view));
+export const cleanView = (view: SavedIssueView): IssueView => parseView(viewQuery(view));
 
-export const sameView = (a: IssueView, b: IssueView) => viewQuery(a).toString() === viewQuery(b).toString();
+export const sameView = (a: SavedIssueView, b: SavedIssueView) => viewQuery(a).toString() === viewQuery(b).toString();
 
 /** How many kinds of filter are on (the search words, the assignee, a label...). The sort is not one. */
 export function filterCount(view: IssueView): number {
@@ -204,6 +240,7 @@ export function filterCount(view: IssueView): number {
     view.who !== 'all',
     view.folder !== 'all',
     view.pins,
+    view.stale,
     view.labels.length > 0,
     view.priorities.length > 0,
     view.statuses.length > 0,

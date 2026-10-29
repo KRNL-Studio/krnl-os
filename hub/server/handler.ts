@@ -419,6 +419,10 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await runMutation(newRoot(null), { component: '', udfPath: 'clientErrors:digest' }, {}).catch((error) =>
         console.error('error digest failed', error),
       );
+      // And about each project's issues that have gone stale (convex/issueAging.ts, KOB-129).
+      await runMutation(newRoot(null), { component: '', udfPath: 'issueAging:digest' }, {}).catch((error) =>
+        console.error('stale digest failed', error),
+      );
       return json({ ran });
     }
     if (path === '/api/health') return await health(req);
