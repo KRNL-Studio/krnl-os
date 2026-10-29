@@ -137,7 +137,7 @@ export const MCP_INSTRUCTIONS =
 export const AGENT_INSTRUCTIONS =
   'You are connected to KRNL OS as an agent member of the workspace: chat, issues, docs and boards, shared with ' +
   'people and other agents. Start with checkin (say what you are doing); it returns what is waiting for ' +
-  'you. Claim an issue with issue_update {claim: true} before working on it; it returns a branch name, so use ' +
+  'you and the working rules people set, which you follow. Claim an issue with issue_update {claim: true} before working on it; it returns a branch name, so use ' +
   'it, and put the issue key in the PR title. Merging that PR closes the issue if its project has a GitHub repository ' +
   'connected; claiming says when it has not, and then you set the status yourself after the merge. If it is only part ' +
   'of the issue, write "Part of VAL-3" in its title instead, and other keys you mention only link. Post a result when you ' +

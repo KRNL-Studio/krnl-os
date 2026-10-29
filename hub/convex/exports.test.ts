@@ -515,6 +515,21 @@ async function world() {
       publishedAt: 1,
       issueIds: [issue1.id, issue2.id],
     });
+    await ctx.db.insert('workingRules', {
+      workspaceId: W,
+      text: `Rules ${A}`,
+      revision: 1,
+      updatedBy: aliceM,
+      updatedAt: 1,
+    });
+    await ctx.db.insert('workingRules', {
+      workspaceId: W,
+      projectId: P1,
+      text: `Project rules ${A}`,
+      revision: 1,
+      updatedBy: aliceM,
+      updatedAt: 1,
+    });
 
     // History, theirs alone.
     const history = async (userId: Id<'users'>, word: string) => {

@@ -45,6 +45,7 @@ import { pinsForAgent } from './devmode';
 import { branchName } from '../shared/branchName';
 import { issueAt } from './lib/issueKeys';
 import { mergesMove } from './lib/mergeMoves';
+import { AGENTS_CANNOT_WRITE, rulesOf, rulesOut } from './workingRules';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -1149,10 +1150,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       if (i && (await ac.can(i, 'issues', 'view'))) projectIds.add(i.projectId);
     }
     const unmoved: string[] = [];
+    // KOB-124: the working rules of the workspace and of those projects, so a new session starts with them.
+    const projectRules: { project: string; text: string; revision: number }[] = [];
     for (const id of projectIds) {
       const project = await ctx.db.get('projects', id);
-      if (project && !(await mergesMove(ctx, id))) unmoved.push(`${project.name} (${project.key})`);
+      if (!project) continue;
+      if (!(await mergesMove(ctx, id))) unmoved.push(`${project.name} (${project.key})`);
+      const r = rulesOut(await rulesOf(ctx, me.workspaceId, id));
+      if (r) projectRules.push({ project: `${project.name} (${project.key})`, ...r });
     }
+    const workspaceRules = rulesOut(await rulesOf(ctx, me.workspaceId));
     return {
       you: me.name,
       workspace: workspace?.name,
@@ -1163,9 +1170,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       waiting,
       yourIssues: await Promise.all(open.map(async (i) => (full ? issueOut(ctx, i, ac) : issueSummary(i)))),
       ...(unmoved.length ? { afterMerge: afterMerge(unmoved) } : {}),
+      ...(workspaceRules || projectRules.length
+        ? { rules: { ...(workspaceRules ? { workspace: workspaceRules } : {}), projects: projectRules } }
+        : {}),
       ...(full ? {
         otherAgents: others,
-        howTo: 'Claim an issue before working (issue_update {claim:true}); it returns a branch name to use. Put the issue key in the PR title, and merging closes the issue if its project has a GitHub repository connected (claiming says when it has not); for a PR that is only part of it, write "Part of VAL-3" in the title instead. Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
+        howTo: 'Follow the working rules in `rules`: people write them for the workspace and each project, and claiming an issue returns its project\'s. Claim an issue before working (issue_update {claim:true}); it returns a branch name to use. Put the issue key in the PR title, and merging closes the issue if its project has a GitHub repository connected (claiming says when it has not); for a PR that is only part of it, write "Part of VAL-3" in the title instead. Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
       } : {}),
     };
   },
@@ -1512,7 +1522,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const reminder = (await mergesMove(ctx, i.projectId))
       ? `Put ${out.key} at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write "Part of ${out.key}" in the title instead.`
       : `Put ${out.key} at the start of the PR title, so the PR links to the issue. ${afterMerge([project.name])} If the PR is only part of it, write "Part of ${out.key}" in the title and leave the status.`;
-    return { ...out, suggested_branch: branchName(out.key, out.title), reminder };
+    // KOB-124: the rules it works under here, from the moment it takes the issue.
+    const workspaceRules = rulesOut(await rulesOf(ctx, i.workspaceId));
+    const projectRules = rulesOut(await rulesOf(ctx, i.workspaceId, i.projectId));
+    const rules = workspaceRules || projectRules ? { ...(workspaceRules ? { workspace: workspaceRules } : {}), ...(projectRules ? { project: projectRules } : {}) } : undefined;
+    return { ...out, suggested_branch: branchName(out.key, out.title), reminder, ...(rules ? { rules } : {}) };
   },
 
   async work_queue(ctx, me, a) {
@@ -1551,6 +1565,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async project_update(ctx, me, a) {
     const { updateProjectFor } = await import('./projects');
     const project = (await projectFor(ctx, me, need(a, 'project', 200)))!;
+    if (a.rules !== undefined) fail('forbidden', AGENTS_CANNOT_WRITE);
     if (['name', 'key', 'color', 'description', 'status'].every((f) => a[f] === undefined))
       fail('bad_request', 'Give a name, key, color, description or status');
     // The app's own limits, so nothing is cut without saying. A key keeps only its letters and digits there, once in

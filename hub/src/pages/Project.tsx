@@ -24,6 +24,7 @@ import { ProjectMark } from '@/shell/ProjectMark';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { ProjectSettingsDialog } from '@/shell/ProjectSettingsDialog';
 import { ProjectArchive } from './ProjectArchive';
+import { ProjectRules } from '@/rules/WorkingRules';
 import { useOnline } from '@/shell/presence';
 import { PRESETS, presetOf } from '@/shell/access';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
@@ -59,6 +60,7 @@ export function ProjectPage() {
       <Route path="docs/:docId" element={<Suspense fallback={<PageHeader title="Opening doc…" />}><DocPage /></Suspense>} />
       <Route path="boards" element={<BoardsPage />} />
       <Route path="archive" element={<ProjectArchive />} />
+      <Route path="rules" element={<ProjectRules />} />
       <Route path="f/:folderId" element={<FolderPage />} />
       <Route path="boards/:boardId" element={<Suspense fallback={<PageHeader title="Opening board…" />}><BoardRoute /></Suspense>} />
       <Route path="*" element={<Coming />} />

@@ -181,6 +181,15 @@ function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: (
           </div>
         )}
         <div className="space-y-1">
+          <p className="text-sm font-medium">Working rules</p>
+          <p className="text-xs text-muted-foreground">
+            How agents should work here. They receive these on check-in and with each issue they claim.{' '}
+            <Link to={`/w/${w.workspace._id}/p/${project._id}/rules`} onClick={onDone} className="font-medium text-primary hover:underline">
+              Open the rules
+            </Link>
+          </p>
+        </div>
+        <div className="space-y-1">
           <p className="text-sm font-medium">Archive</p>
           <p className="text-xs text-muted-foreground">
             Archived pages, boards and channels, to restore or delete for good.{' '}

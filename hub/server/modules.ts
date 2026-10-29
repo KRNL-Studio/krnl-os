@@ -69,6 +69,7 @@ export const appModules: Record<string, Loader> = {
   users: () => import('../convex/users'),
   whatChanged: () => import('../convex/whatChanged'),
   workQueue: () => import('../convex/workQueue'),
+  workingRules: () => import('../convex/workingRules'),
   workspaceDeletion: () => import('../convex/workspaceDeletion'),
   workspaces: () => import('../convex/workspaces'),
 };

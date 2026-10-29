@@ -254,6 +254,13 @@ export const cascade: Record<TableNames, Entry> = {
   // GitHub. The installation belongs to the workspace; a repository and its links to a project.
   githubInstallations: { export: workspaceRows(), parents: [inWorkspace('by_workspaceId')] },
   githubRepos: { export: workspaceRows(), parents: [under('projects', 'by_projectId', 'projectId')] },
+  workingRules: {
+    export: workspaceRows(),
+    parents: [
+      under('workspaces', 'by_workspaceId_and_projectId', 'workspaceId'),
+      under('projects', 'by_projectId', 'projectId'),
+    ],
+  },
   // What a repository sends to a linked what changed? product. It holds no credential: the link's is on the project.
   releaseFeeds: {
     export: workspaceRows(),

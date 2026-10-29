@@ -368,6 +368,9 @@ async function seed() {
       title: `Pull ${CANARY}`,
       mergedAt: 1,
     });
+    // The rules people write for a workspace and for one project (KOB-124).
+    for (const where of [{}, { projectId }])
+      await ctx.db.insert('workingRules', { workspaceId, ...where, text: `Rules ${CANARY}`, revision: 1, updatedBy: hostId, updatedAt: 1 });
     // A linked what changed? product and what the repository sends it (KOB-44). The credential is not a real seal.
     await ctx.db.patch('projects', projectId, {
       whatChanged: [{ origin: 'https://changes.example', productId: FEED_PRODUCT, credential: 'not-sealed', tokenId: 'token', workspaceId: 'workspace', name: `Product ${CANARY}`, slug: 'product' }],

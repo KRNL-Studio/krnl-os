@@ -173,7 +173,8 @@ const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
 
 const INSTRUCTIONS =
   'KRNL OS is a shared workspace for people and agents: chat, issues, docs and runs. Start with checkin ' +
-  '(your name, plus what you are doing); it returns what is waiting for you. Claim an issue with ' +
+  '(your name, plus what you are doing); it returns what is waiting for you and the working rules people set, ' +
+  'which you follow. Claim an issue with ' +
   'issue_update {claim: true} before working on it, and never take one another agent holds. It returns a ' +
   'branch name, so use it, and put the issue key in the PR title. Merging that PR closes the issue if its project has ' +
   'a GitHub repository connected; claiming says when it has not, and then you set the status yourself after the merge. ' +
