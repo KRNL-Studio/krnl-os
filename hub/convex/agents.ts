@@ -88,7 +88,7 @@ export const createAgent = mutation({
       kind: 'agent',
       name: clean,
       role: 'member',
-      agent: { runtime: 'local', instructions: instructions?.trim().slice(0, 8000) || undefined, hostId: host._id, keyId: host.agent.keyId, createdBy: me._id },
+      agent: { runtime: 'local', instructions: instructions?.trim().slice(0, 8000) || undefined, instructionsBy: instructions?.trim() ? me._id : undefined, hostId: host._id, keyId: host.agent.keyId, createdBy: me._id },
     });
     await ctx.db.insert('grants', {
       workspaceId,
@@ -116,7 +116,7 @@ export const updateAgent = mutation({
     await ctx.db.patch('members', memberId, {
       agent: {
         ...agent.agent,
-        ...(instructions !== undefined ? { instructions: instructions.trim().slice(0, 8000) || undefined } : {}),
+        ...(instructions !== undefined ? { instructions: instructions.trim().slice(0, 8000) || undefined, instructionsBy: instructions.trim() ? me._id : undefined } : {}),
         ...(host ? { hostId: host._id, keyId: host.agent.keyId } : {}),
       },
     });

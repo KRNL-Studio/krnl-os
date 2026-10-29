@@ -403,6 +403,9 @@ export default defineSchema({
       v.object({
         runtime: v.literal('local'),
         instructions: v.optional(v.string()),
+        // Who last wrote the instructions. Only the device owner's reach a run as rules; anyone else's, and
+        // instructions from before this was kept, reach it fenced as data (KOB-130).
+        instructionsBy: v.optional(v.id('members')),
         hostId: v.optional(v.id('members')), // the device agent a named agent runs as
         createdBy: v.id('members'),
         keyId: v.optional(v.id('apiKeys')),
@@ -1115,6 +1118,10 @@ export default defineSchema({
     // The fixed words in front of the request: who the agent is, who asked, how to report. Absent on runs queued
     // before requests were fenced, whose prompt starts with them.
     preamble: v.optional(v.string()),
+    // The named agent's standing instructions as they were when the run was asked for, and who wrote them
+    // (KOB-130). promptFor puts them among the rules only when the device owner wrote them.
+    instructions: v.optional(v.string()),
+    instructionsBy: v.optional(v.id('members')),
     projectId: v.optional(v.id('projects')),
     issueId: v.optional(v.id('issues')),
     channelId: v.optional(v.id('channels')),

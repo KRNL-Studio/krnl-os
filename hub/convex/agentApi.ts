@@ -1992,7 +1992,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
           const resume = (await resumeStillFits(ctx, r, key)) ? r.resume : undefined;
           if (r.resume && !resume) await ctx.db.patch('runs', r._id, { resume: undefined });
           if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
-          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: promptFor(r, await ctx.db.get('members', r.requestedBy), key.createdBy), cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(resume ? { resume } : {}) });
+          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: promptFor(r, await ctx.db.get('members', r.requestedBy), key.createdBy, r.instructionsBy && r.instructionsBy !== key.createdBy ? await ctx.db.get('members', r.instructionsBy) : null), cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(resume ? { resume } : {}) });
         }
       }
     }
