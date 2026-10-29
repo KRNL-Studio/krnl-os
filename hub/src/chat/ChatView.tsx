@@ -2,13 +2,15 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
-import { ArrowLeft, CheckCircle2, CircleHelp, Hash, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, CircleHelp, Hash, ListChecks, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { SelectionBar } from '@/components/SelectionBar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -16,6 +18,7 @@ import { Avatar } from '@/shell/Avatar';
 import { useWorkspace, isAdmin } from '@/shell/workspace';
 import { ConfirmDialog } from '@/databases/Confirm';
 import { errorText } from '@/lib/errors';
+import { modalOpen, pageKey } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
 import { Composer, type ComposerHandle } from './Composer';
@@ -100,6 +103,12 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
   const composer = useRef<ComposerHandle>(null);
   const top = useRef<HTMLDivElement>(null);
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
+  // Messages chosen to delete together (KOB-148), in the channel they were chosen in.
+  const [pick, setPick] = useState<{ channelId: Id<'channels'>; ids: Set<Id<'messages'>> } | null>(null);
+  const picking = pick?.channelId === channelId ? pick.ids : null;
+  // Which messages the delete dialog is about, fixed when Delete is pressed, as the one-message dialog's is.
+  const [confirming, setConfirming] = useState<{ ids: Id<'messages'>[]; open: boolean } | null>(null);
+  const removeMany = useMutation(api.messages.removeMany);
   const w = useWorkspace();
   const isMobile = useIsMobile();
   const feedRef = useRef<HTMLDivElement>(null);
@@ -116,6 +125,19 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
     return () => io.disconnect();
   }, [status, loadMore]);
 
+  // Esc stops choosing, as in every list.
+  const choosing = !!picking;
+  useEffect(() => {
+    if (!choosing) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !pageKey(e) || modalOpen()) return;
+      e.preventDefault();
+      setPick(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [choosing]);
+
   const openThread = (id: Id<'messages'> | null) => {
     const next = new URLSearchParams(params);
     if (id) next.set('m', id);
@@ -125,6 +147,21 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
 
   const mineLast = results.find((r) => r.message.authorId === w.me._id);
   const canPost = info?.canPost ?? false;
+  const togglePick = (id: Id<'messages'>) =>
+    setPick((p) => {
+      if (!p) return p;
+      const ids = new Set(p.ids);
+      if (ids.has(id)) ids.delete(id);
+      else ids.add(id);
+      return { ...p, ids };
+    });
+  const deleteMany = async () => {
+    if (!confirming?.ids.length) return;
+    const r = await removeMany({ workspaceId: w.workspace._id, ids: confirming.ids });
+    const reasons = [...new Set(r.skipped.map((x) => x.reason))].join(', ');
+    toast.success(`Deleted ${r.deleted} ${r.deleted === 1 ? 'message' : 'messages'}${r.skipped.length ? `; ${r.skipped.length} skipped (${reasons})` : ''}`);
+    setPick(null);
+  };
 
   const feed = (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -161,6 +198,10 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                   onDoneEditing={() => setEditing(null)}
                   onThread={() => openThread(r.message._id)}
                   active={threadId === r.message._id}
+                  picking={!!picking}
+                  picked={!!picking?.has(r.message._id)}
+                  onPick={() => togglePick(r.message._id)}
+                  onSelect={() => setPick({ channelId, ids: new Set([r.message._id]) })}
                 />
               </div>
             );
@@ -176,7 +217,9 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
         )}
         </div>
       </div>
-      <div className={cn('chat-composer shrink-0 px-2 pb-3 sm:px-4', editing && 'phone-editing')}>
+      <div className={cn('chat-composer relative shrink-0 px-2 pb-3 sm:px-4', editing && 'phone-editing')}>
+        {/* Out of sight, not removed, while choosing: a half-written message stays, and the feed does not move. */}
+        <div className={picking ? 'invisible' : undefined}>
         <Composer
           ref={composer}
           projectId={info?.channel.projectId}
@@ -193,7 +236,25 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
             }
           }}
         />
+        </div>
+        {picking && (
+          <SelectionBar count={picking.size} label="Selected messages" onClear={() => setPick(null)}>
+            <Button size="sm" variant="ghost" className="text-destructive" disabled={!picking.size} aria-haspopup="dialog" onClick={() => setConfirming({ ids: [...picking], open: true })}>
+              <Trash2 />
+              Delete
+            </Button>
+          </SelectionBar>
+        )}
       </div>
+      <ConfirmDialog
+        open={!!confirming?.open}
+        onOpenChange={(open) => !open && setConfirming((c) => c && { ...c, open: false })}
+        title={confirming?.ids.length === 1 ? 'Delete 1 message?' : `Delete ${confirming?.ids.length ?? 0} messages?`}
+        description="They go for everyone, and this can’t be undone. A message with replies keeps its thread, marked as deleted."
+        confirmLabel="Delete"
+        destructive
+        onConfirm={deleteMany}
+      />
     </div>
   );
 
@@ -337,6 +398,10 @@ function Message({
   onDoneEditing,
   onThread,
   active,
+  picking = false,
+  picked = false,
+  onPick,
+  onSelect,
 }: {
   item: Item;
   grouped: boolean;
@@ -350,6 +415,12 @@ function Message({
   onDoneEditing: () => void;
   onThread?: () => void;
   active?: boolean;
+  /** Choosing messages to delete together (KOB-148): a box on each one this member may delete. */
+  picking?: boolean;
+  picked?: boolean;
+  onPick?: () => void;
+  /** Starts choosing, with this message chosen. */
+  onSelect?: () => void;
 }) {
   const w = useWorkspace();
   const { message: m, author, names } = item;
@@ -410,6 +481,7 @@ function Message({
         {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
         {m.needsReply && canWrite && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
         {canEdit && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
+        {canDelete && onSelect && <DropdownMenuItem onClick={onSelect}><ListChecks />Select</DropdownMenuItem>}
         {canDelete && <DropdownMenuItem variant="destructive" onClick={askDelete}><Trash2 />Delete</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
@@ -425,7 +497,13 @@ function Message({
         active && 'bg-primary/[0.06]',
       )}
       aria-label={`${author.name} at ${time}`}
+      onClick={picking && canDelete ? onPick : undefined}
     >
+      {picking && (
+        <div className="flex w-5 shrink-0 justify-center pt-2">
+          {canDelete && <Checkbox checked={picked} onCheckedChange={() => onPick?.()} onClick={(e) => e.stopPropagation()} aria-label={rowAction('Select', subject)} />}
+        </div>
+      )}
       <div className="w-8 shrink-0 pt-0.5">
         {grouped ? (
           <time className="hidden text-2xs leading-6 text-muted-foreground group-hover:block" dateTime={new Date(at(m)).toISOString()}>
@@ -444,7 +522,7 @@ function Message({
               {time}
             </time>
             <MessageTags m={m} className="max-md:hidden" />
-            {touchMenu('message-touch-actions -my-2.5 -mr-2.5 ml-auto')}
+            {!picking && touchMenu('message-touch-actions -my-2.5 -mr-2.5 ml-auto')}
           </div>
         )}
         <MessageTags m={m} className="mt-0.5 flex-wrap md:hidden" />
@@ -486,9 +564,9 @@ function Message({
         )}
       </div>
 
-      {grouped && !editing && touchMenu('message-touch-actions absolute -top-1 -right-1.5 z-[1]')}
+      {grouped && !editing && !picking && touchMenu('message-touch-actions absolute -top-1 -right-1.5 z-[1]')}
 
-      {!editing && (
+      {!editing && !picking && (
         <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-raised group-focus-within:flex group-hover:flex">
           {!inThread && onThread && (
             <Button variant="ghost" size="icon-sm" aria-label={rowAction('Reply in thread', subject)} title="Reply in thread" aria-haspopup="dialog" onClick={onThread}>
@@ -515,6 +593,11 @@ function Message({
                 {canEdit && (
                   <DropdownMenuItem onClick={onEdit}>
                     <Pencil /> Edit
+                  </DropdownMenuItem>
+                )}
+                {canDelete && onSelect && (
+                  <DropdownMenuItem onClick={onSelect}>
+                    <ListChecks /> Select
                   </DropdownMenuItem>
                 )}
                 {canDelete && (

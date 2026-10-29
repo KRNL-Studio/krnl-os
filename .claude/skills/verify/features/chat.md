@@ -10,6 +10,10 @@ ask questions that need a reply.
 - `chat-mention` picks someone with `@` (listbox "Mention someone"); mentioning an agent starts a run.
 - `chat-ask` posts a question that waits for an answer (the composer's "Ask" toggle).
 - `chat-actions` edits or deletes a message ("More actions", "Edit message").
+- `chat-delete-many` deletes several at once: "Select" in a message's menu, tick more
+  ("Select: <author>: <line>"), then "Delete" in the shared selection bar ("Selected messages", "N selected") and confirm
+  "Delete N messages?". Ones you cannot delete are skipped and the toast says why
+  (`chat/delete-many.mjs`, desktop and phone).
 
 ## How to get to it (user POV)
 
@@ -36,3 +40,5 @@ Preconditions: `doctor` is healthy; route `chat` opens `#launch` in the project.
 - Enter sends; Shift+Enter is a new line. `fill` then `press('Enter')` is reliable. Typing `@`
   opens the mention list, which takes Enter until it closes.
 - Mentioning an agent starts a real run when a device is connected; the verify instance has none.
+- While choosing, the composer is out of sight (its draft kept) and clicking a message ticks it;
+  "Clear selection", Esc or switching channel ends the choice. Wait for the confirm dialog to close before the final screenshot.

@@ -8,7 +8,7 @@ taken from the running app; when one stops matching, fix the file.
 |---|---|---|---|
 | Product releases | [releases.md](releases.md) | project `/releases` | Link, capture, draft, approve, send, receipts |
 | Issues: create, triage, open, filter, sort, saved views, bulk changes | [issues.md](issues.md) | `issues` | Create from the list; filters, sort and saved views (`issues/filters.mjs`, desktop and phone); changing many at once (`issues/bulk.mjs`, desktop and phone) |
-| Project chat | [chat.md](chat.md) | `chat` | Send a message |
+| Project chat | [chat.md](chat.md) | `chat` | Send a message; delete several at once (`chat/delete-many.mjs`, desktop and phone) |
 | Knowledge pages | [knowledge.md](knowledge.md) | `knowledge`, `doc` | Edit a page body |
 | Boards | [boards.md](boards.md) | `boards`, `board` | Rename a board |
 | Inbox | [inbox.md](inbox.md) | `inbox` | Grouped by source, badge counts rows; group Mark done and Undo; snooze and bring back; Older; Mark all with its count and Undo; "No one asked"; phone |

@@ -103,6 +103,7 @@ const AGENT: Record<string, string> = {
   'messages.deliver': 'post',
   'messages.edit': 'message_edit',
   'messages.remove': 'delete_message',
+  'messages.removeMany': 'delete_message',
   'messages.resolve': 'resolve',
   'messages.shareMention': 'mention_share',
   'projects.create': 'project_add',
