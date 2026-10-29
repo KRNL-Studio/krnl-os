@@ -345,6 +345,29 @@ async function seed() {
       automation: false,
       addedBy: hostId,
     });
+    // What a repository no project is connected to named, and what connecting one found (KOB-128).
+    const githubStrayId = await ctx.db.insert('githubStrays', {
+      workspaceId,
+      projectId,
+      installationId: 1,
+      repoId: 2,
+      repo: `a/${CANARY}`,
+      number: 2,
+      url: 'https://github.com/a/b/pull/2',
+      key: 'A-1',
+      at: 1,
+    });
+    const githubProposalId = await ctx.db.insert('githubProposals', {
+      workspaceId,
+      projectId,
+      issueId: issue.id,
+      repoId: 1,
+      repo: 'a/b',
+      number: 3,
+      url: 'https://github.com/a/b/pull/3',
+      title: `Pull ${CANARY}`,
+      mergedAt: 1,
+    });
     // A linked what changed? product and what the repository sends it (KOB-44). The credential is not a real seal.
     await ctx.db.patch('projects', projectId, {
       whatChanged: [{ origin: 'https://changes.example', productId: FEED_PRODUCT, credential: 'not-sealed', tokenId: 'token', workspaceId: 'workspace', name: `Product ${CANARY}`, slug: 'product' }],
@@ -388,7 +411,7 @@ async function seed() {
     // The inbox's own state: a response to a form, and one item put away. A snooze is the owner's alone.
     await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'form_response', title: `New response to Form ${CANARY}`, docId });
     await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'mention', title: `Asleep ${CANARY}`, issueId: issue.id, snoozedUntil: Date.now() + 86_400_000 });
-    return { deviceId, namedId, storageId, githubRepoId, mcpGrantId, historySessionId, runId, notificationId };
+    return { deviceId, namedId, storageId, githubRepoId, githubStrayId, githubProposalId, mcpGrantId, historySessionId, runId, notificationId };
   });
   const pool: Pool = {
     workspaces: workspaceId,
@@ -411,6 +434,8 @@ async function seed() {
     members: extra.namedId,
     _storage: extra.storageId,
     githubRepos: extra.githubRepoId,
+    githubStrays: extra.githubStrayId,
+    githubProposals: extra.githubProposalId,
     mcpGrants: extra.mcpGrantId,
     historySessions: extra.historySessionId,
     runs: extra.runId,

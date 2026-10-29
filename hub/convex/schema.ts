@@ -398,6 +398,9 @@ export default defineSchema({
     ),
     // The project whose docs, databases and boards are moving into this one.
     movingIn: v.optional(v.id('projects')),
+    // A person said this project has no code, so it needs no GitHub repository and shows no banner asking for one
+    // (KOB-128).
+    noRepository: v.optional(v.boolean()),
   }).index('by_workspaceId_and_order', ['workspaceId', 'order']),
 
   members: defineTable({
@@ -808,6 +811,40 @@ export default defineSchema({
   })
     .index('by_projectId_and_until', ['projectId', 'until'])
     .index('by_until', ['until']),
+
+  // A pull request in a repository the workspace's GitHub App can see but no project is connected to, naming one of
+  // this project's issues (KOB-128). Merging it moves nothing, so the project says so, with Connect. One row per project
+  // and repository: the latest such pull request.
+  githubStrays: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    installationId: v.number(),
+    repoId: v.number(),
+    repo: v.string(), // owner/name
+    number: v.number(),
+    url: v.string(),
+    key: v.string(), // the issue it names, as the project calls it now: KOB-44
+    at: v.number(),
+    // An owner or admin said this repository is not for this project. Later pull requests keep it current but hidden.
+    dismissed: v.optional(v.boolean()),
+  }).index('by_projectId_and_repoId', ['projectId', 'repoId']),
+
+  // What connecting a repository found (KOB-128): a pull request merged in the 30 days before, saying it finishes an
+  // issue here that is still open. Nothing moves until a person accepts it; dismissing it drops it.
+  githubProposals: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    issueId: v.id('issues'),
+    repoId: v.number(),
+    repo: v.string(),
+    number: v.number(),
+    url: v.string(),
+    title: v.string(),
+    author: v.optional(v.string()),
+    mergedAt: v.number(),
+  })
+    .index('by_projectId_and_mergedAt', ['projectId', 'mergedAt'])
+    .index('by_issueId_and_repoId_and_number', ['issueId', 'repoId', 'number']),
 
   // A pull request, commit or imported GitHub issue linked to an Atlas issue.
   githubLinks: defineTable({

@@ -101,6 +101,8 @@ export const APP_NUMBERS: Record<string, number> = {
   liveSessions: 10280,
   retiredKeys: 10290,
   signIns: 10300,
+  githubStrays: 10310,
+  githubProposals: 10320,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;

@@ -44,6 +44,7 @@ import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
 import { branchName } from '../shared/branchName';
 import { issueAt } from './lib/issueKeys';
+import { mergesMove } from './lib/mergeMoves';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -508,6 +509,12 @@ async function linkMentions(ctx: Ctx, me: Doc<'members'>, text: string) {
 async function nameOf(ctx: QueryCtx, id: Id<'members'> | undefined) {
   if (!id) return undefined;
   return (await ctx.db.get('members', id))?.name;
+}
+
+/** KOB-128: what an agent is told about projects with no repository connected, where a merge moves nothing. */
+function afterMerge(projects: string[]) {
+  const names = projects.length > 1 ? `${projects.slice(0, -1).join(', ')} and ${projects[projects.length - 1]}` : projects[0];
+  return `No GitHub repository is connected to ${names}, so merging a PR won't move ${projects.length > 1 ? 'their' : 'its'} issues. Once the PR merges, set the status yourself: In review if the issue's description has a Done when list, otherwise Done.`;
 }
 
 function issueSummary(i: Doc<'issues'>) {
@@ -1134,6 +1141,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const workspace = await ctx.db.get('workspaces', me.workspaceId);
     const starters = await runStarters(ctx, me);
+    const open = await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')));
+    // KOB-128: the projects of what it is working on or was sent where a merge moves nothing.
+    const projectIds = new Set(open.map((i) => i.projectId));
+    for (const n of inbox) {
+      const i = n.issueId ? await ctx.db.get('issues', n.issueId) : null;
+      if (i && (await ac.can(i, 'issues', 'view'))) projectIds.add(i.projectId);
+    }
+    const unmoved: string[] = [];
+    for (const id of projectIds) {
+      const project = await ctx.db.get('projects', id);
+      if (project && !(await mergesMove(ctx, id))) unmoved.push(`${project.name} (${project.key})`);
+    }
     return {
       you: me.name,
       workspace: workspace?.name,
@@ -1142,12 +1161,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         ? { narrowed: `While runs started by ${[...new Set(starters.map((s) => s?.name ?? 'someone who cannot be named'))].join(', ')} are held on this device, you reach only what they can too.` }
         : {}),
       waiting,
-      yourIssues: await Promise.all(
-        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')))).map(async (i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
-      ),
+      yourIssues: await Promise.all(open.map(async (i) => (full ? issueOut(ctx, i, ac) : issueSummary(i)))),
+      ...(unmoved.length ? { afterMerge: afterMerge(unmoved) } : {}),
       ...(full ? {
         otherAgents: others,
-        howTo: 'Claim an issue before working (issue_update {claim:true}); it returns a branch name to use. Put the issue key in the PR title, and merging closes the issue; for a PR that is only part of it, write "Part of VAL-3" in the title instead. Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
+        howTo: 'Claim an issue before working (issue_update {claim:true}); it returns a branch name to use. Put the issue key in the PR title, and merging closes the issue if its project has a GitHub repository connected (claiming says when it has not); for a PR that is only part of it, write "Part of VAL-3" in the title instead. Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
       } : {}),
     };
   },
@@ -1489,7 +1507,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const out = await issueOut(ctx, (await ctx.db.get('issues', i._id))!, access(ctx, me));
     // Claiming is the start of the work, which is when a branch gets named. GitHub links a pull request to
     // an issue by its key in the branch, title or body, so give the agent a branch that carries it.
-    return a.claim === true ? { ...out, suggested_branch: branchName(out.key, out.title), reminder: `Put ${out.key} at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write "Part of ${out.key}" in the title instead.` } : out;
+    if (a.claim !== true) return out;
+    const project = (await ctx.db.get('projects', i.projectId))!;
+    const reminder = (await mergesMove(ctx, i.projectId))
+      ? `Put ${out.key} at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write "Part of ${out.key}" in the title instead.`
+      : `Put ${out.key} at the start of the PR title, so the PR links to the issue. ${afterMerge([project.name])} If the PR is only part of it, write "Part of ${out.key}" in the title and leave the status.`;
+    return { ...out, suggested_branch: branchName(out.key, out.title), reminder };
   },
 
   async work_queue(ctx, me, a) {

@@ -7,7 +7,8 @@ import { expect, test } from 'vitest';
 import { AGENT_INSTRUCTIONS } from '../server/mcp';
 
 // KOB-70: merging closes the issue, so they also say how to name one without closing it.
-const words = /returns a branch name, so use it, and put the issue key in the PR title\. Merging that PR closes the issue; if it is only part of the issue, write "Part of VAL-3" in its title instead/;
+// KOB-128: only where a repository is connected, so they say what to do where none is.
+const words = /returns a branch name, so use it, and put the issue key in the PR title\. Merging that PR closes the issue if its project has a GitHub repository connected; claiming says when it has not, and then you set the status yourself after the merge\. If it is only part of the issue, write "Part of VAL-3" in its title instead/;
 
 test('the remote MCP instructions for an agent say so', () => {
   expect(AGENT_INSTRUCTIONS).toMatch(words);

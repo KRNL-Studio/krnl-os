@@ -27,6 +27,8 @@ import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from
 import { modalOpen, onControl, pageKey } from '@/lib/keys';
 import { WorkQueue } from './WorkQueue';
 import { IssueBulkBar } from './IssueBulkBar';
+import { MergeBanner } from '@/github/MergeBanner';
+import { PanelBoundary } from '@/shell/PanelBoundary';
 import { useChecked } from '@/lib/selection';
 import { FilterBar, FilterSheet } from './IssueFilters';
 import { useIssueView } from './useIssueView';
@@ -58,6 +60,7 @@ export function IssuesPage() {
   const { projectId } = useParams();
   const mobile = useIsMobile();
   const w = useWorkspace();
+  const projectName = w.projects.find((p) => p.project._id === projectId)?.project.name;
   const [closedLimit, setClosedLimit] = useState(CLOSED_PAGE);
   const { filters, text, setText, set, replace, clearFilters } = useIssueView();
   const [view, setView] = useState<View>(savedView);
@@ -151,6 +154,11 @@ export function IssuesPage() {
           </Button>
         )}
       </PageHeader>
+      {projectName && (
+        <PanelBoundary label="GitHub banner">
+          <MergeBanner projectId={projectId as Id<'projects'>} projectName={projectName} />
+        </PanelBoundary>
+      )}
       <div className="issue-filters flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
         {view !== 'queue' && <>
         <div className="relative">

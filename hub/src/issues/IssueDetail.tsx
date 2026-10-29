@@ -34,6 +34,7 @@ import { DescriptionHistory } from './DescriptionHistory';
 import { LABEL_MAX, LABELS_MAX } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
+import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 
 /** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
@@ -235,6 +236,9 @@ function IssueDetailView() {
           <X />
         </Button>
       </PageHeader>
+      <PanelBoundary label="GitHub banner">
+        <MergeBanner projectId={entry.project._id} projectName={entry.project.name} issueId={issue._id} />
+      </PanelBoundary>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
         <div className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">

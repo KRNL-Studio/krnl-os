@@ -76,6 +76,7 @@ import type * as lib_issueKeys from "../lib/issueKeys.js";
 import type * as lib_knowledge from "../lib/knowledge.js";
 import type * as lib_media from "../lib/media.js";
 import type * as lib_mentions from "../lib/mentions.js";
+import type * as lib_mergeMoves from "../lib/mergeMoves.js";
 import type * as lib_moves from "../lib/moves.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_projectKeys from "../lib/projectKeys.js";
@@ -192,6 +193,7 @@ declare const fullApi: ApiFromModules<{
   "lib/knowledge": typeof lib_knowledge;
   "lib/media": typeof lib_media;
   "lib/mentions": typeof lib_mentions;
+  "lib/mergeMoves": typeof lib_mergeMoves;
   "lib/moves": typeof lib_moves;
   "lib/notify": typeof lib_notify;
   "lib/projectKeys": typeof lib_projectKeys;

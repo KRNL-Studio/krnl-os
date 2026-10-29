@@ -5,15 +5,26 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { issueStatus } from './schema';
-import { access, atLeast, fail, isAdmin, liveProject, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, fail, isAdmin, liveProject, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
 import { issueAt } from './lib/issueKeys';
-import { hadKey, workspaceProjects } from './lib/projectKeys';
+import { hadKey, projectsWithKey, workspaceProjects } from './lib/projectKeys';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
-import { githubConfig, gh, hasDoneWhen, installationToken, issueKeys, pullKeys, signState, type Digest, type GitHubRepo } from './lib/github';
+import {
+  finishedKeys,
+  githubConfig,
+  gh,
+  hasDoneWhen,
+  installationToken,
+  issueKeys,
+  pullKeys,
+  signState,
+  type Digest,
+  type GitHubRepo,
+} from './lib/github';
 
 /* GitHub in Atlas (docs/github.md): connecting repositories to projects, linking pull requests
    and commits to issues, moving issues along, and the changelog. KRNL OS only reads GitHub. */
@@ -61,6 +72,18 @@ const repoOut = v.object({
   automation: v.boolean(),
 });
 
+const strayOut = v.object({
+  _id: v.id('githubStrays'),
+  installationId: v.number(),
+  repoId: v.number(),
+  repo: v.string(),
+  number: v.number(),
+  url: v.string(),
+  key: v.string(),
+});
+// One row per repository, and a project's repositories are few: dismissed ones are hidden, not deleted.
+const STRAYS_SHOWN = 20;
+
 /** What a project has connected, and, for those who manage it, the GitHub accounts Atlas is installed on. */
 export const forProject = query({
   args: { projectId: v.id('projects') },
@@ -73,12 +96,24 @@ export const forProject = query({
       installations: v.array(
         v.object({ installationId: v.number(), account: v.string(), accountType: v.string(), suspended: v.boolean() }),
       ),
+      // KOB-128: whether the workspace has the App installed anywhere, whether an owner or admin said this project has
+      // no code, and, for them, pull requests in repositories no project is connected to that name its issues.
+      installed: v.boolean(),
+      noRepository: v.boolean(),
+      strays: v.array(strayOut),
     }),
   ),
   handler: async (ctx, { projectId }) => {
     const r = await readable(ctx, projectId);
     if (!r) return null;
     const canManage = isAdmin(r.me);
+    const all = await installations(ctx, r.project.workspaceId);
+    const strays = canManage
+      ? await ctx.db
+          .query('githubStrays')
+          .withIndex('by_projectId_and_repoId', (q) => q.eq('projectId', projectId))
+          .take(STRAYS_SHOWN)
+      : [];
     return {
       configured: githubConfig() !== null,
       canManage,
@@ -90,13 +125,26 @@ export const forProject = query({
         automation: x.automation,
       })),
       installations: canManage
-        ? (await installations(ctx, r.project.workspaceId)).map((i) => ({
+        ? all.map((i) => ({
             installationId: i.installationId,
             account: i.account,
             accountType: i.accountType,
             suspended: i.suspended ?? false,
           }))
         : [],
+      installed: all.some((i) => !i.suspended),
+      noRepository: r.project.noRepository ?? false,
+      strays: strays
+        .filter((x) => !x.dismissed)
+        .map((x) => ({
+          _id: x._id,
+          installationId: x.installationId,
+          repoId: x.repoId,
+          repo: x.repo,
+          number: x.number,
+          url: x.url,
+          key: x.key,
+        })),
     };
   },
 });
@@ -231,8 +279,9 @@ export const linkRepo = action({
     const m = await ctx.runQuery(internal.github.managedInstallations, { projectId });
     if (!m.installations.some((i) => i.installationId === installationId))
       fail('forbidden', 'That GitHub account is not connected to this workspace');
-    const repo = await gh<GitHubRepo>(`/repositories/${repoId}`, await installationToken(c, installationId));
-    return await ctx.runMutation(internal.github.saveRepo, {
+    const token = await installationToken(c, installationId);
+    const repo = await gh<GitHubRepo>(`/repositories/${repoId}`, token);
+    const saved = await ctx.runMutation(internal.github.saveRepo, {
       projectId,
       installationId,
       repoId: repo.id,
@@ -240,6 +289,19 @@ export const linkRepo = action({
       defaultBranch: repo.default_branch,
       private: repo.private,
     });
+    // Once, when it is first connected: what merged before, for a person to accept or dismiss (KOB-128). The
+    // repository is connected either way, so GitHub failing here only means no suggestions.
+    if (saved.fresh) {
+      try {
+        await ctx.runMutation(internal.github.saveProposals, {
+          id: saved.id,
+          pulls: await recentMerges(token, repo.full_name),
+        });
+      } catch (err) {
+        console.error(`[github] could not read the pull requests merged in ${repo.full_name}`, err);
+      }
+    }
+    return saved.id;
   },
 });
 
@@ -252,7 +314,7 @@ export const saveRepo = internalMutation({
     defaultBranch: v.string(),
     private: v.boolean(),
   },
-  returns: v.id('githubRepos'),
+  returns: v.object({ id: v.id('githubRepos'), fresh: v.boolean() }),
   handler: async (ctx, a) => {
     const { project, me } = await managed(ctx, a.projectId);
     const inst = await ctx.db
@@ -263,10 +325,16 @@ export const saveRepo = internalMutation({
       fail('forbidden', 'That GitHub account is not connected to this workspace');
     const repos = await projectRepos(ctx, a.projectId);
     const had = repos.find((r) => r.repoId === a.repoId);
-    if (had) return had._id;
+    if (had) return { id: had._id, fresh: false };
     if (repos.length >= REPOS_PER_PROJECT)
       fail('bad_request', `A project can have at most ${REPOS_PER_PROJECT} repositories`);
-    return await ctx.db.insert('githubRepos', {
+    // What it said about this repository while it was not connected is answered now.
+    const stray = await ctx.db
+      .query('githubStrays')
+      .withIndex('by_projectId_and_repoId', (q) => q.eq('projectId', a.projectId).eq('repoId', a.repoId))
+      .unique();
+    if (stray) await ctx.db.delete('githubStrays', stray._id);
+    const id = await ctx.db.insert('githubRepos', {
       workspaceId: project.workspaceId,
       projectId: a.projectId,
       installationId: a.installationId,
@@ -277,6 +345,7 @@ export const saveRepo = internalMutation({
       automation: true,
       addedBy: me._id,
     });
+    return { id, fresh: true };
   },
 });
 
@@ -305,6 +374,280 @@ export const setAutomation = mutation({
     await managedRepo(ctx, id);
     await ctx.db.patch('githubRepos', id, { automation });
     return null;
+  },
+});
+
+/** An owner or admin says this project has no code, so it needs no repository and shows no banner asking for one. */
+export const setNoRepository = mutation({
+  args: { projectId: v.id('projects'), noRepository: v.boolean() },
+  returns: v.null(),
+  handler: async (ctx, { projectId, noRepository }) => {
+    await managed(ctx, projectId);
+    await ctx.db.patch('projects', projectId, { noRepository: noRepository || undefined });
+    return null;
+  },
+});
+
+/** An owner or admin says a repository that named this project's issues is not for this project. */
+export const dismissStray = mutation({
+  args: { id: v.id('githubStrays') },
+  returns: v.null(),
+  handler: async (ctx, { id }) => {
+    const stray = await ctx.db.get('githubStrays', id);
+    if (!stray) return null;
+    await managed(ctx, stray.projectId);
+    await ctx.db.patch('githubStrays', id, { dismissed: true });
+    return null;
+  },
+});
+
+/* ------------------------------------------------------------------ backfill (KOB-128) */
+
+const DAY = 24 * 60 * 60_000;
+const BACKFILL_DAYS = 30;
+const BACKFILL_PAGES = 3;
+const PROPOSALS_MADE = 200;
+const PROPOSALS_SHOWN = 50;
+
+type ClosedPull = {
+  number: number;
+  title: string;
+  body: string | null;
+  html_url: string;
+  user?: { login: string } | null;
+  head: { ref: string };
+  merged_at: string | null;
+  updated_at: string;
+};
+
+const mergedPull = v.object({
+  number: v.number(),
+  url: v.string(),
+  title: v.string(),
+  author: v.optional(v.string()),
+  mergedAt: v.number(),
+  keys: v.array(v.string()),
+});
+
+/** The pull requests merged in a repository in the last 30 days that say they finish an issue, newest first. */
+async function recentMerges(token: string, fullName: string, now = Date.now()) {
+  const since = now - BACKFILL_DAYS * DAY;
+  const out: (typeof mergedPull.type)[] = [];
+  for (let page = 1; page <= BACKFILL_PAGES; page++) {
+    const pulls = await gh<ClosedPull[]>(
+      `/repos/${fullName}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=${page}`,
+      token,
+    );
+    for (const p of pulls) {
+      const mergedAt = p.merged_at ? Date.parse(p.merged_at) : NaN;
+      if (!(mergedAt >= since)) continue;
+      const keys = [...finishedKeys(p.head.ref, p.title, p.body ?? '')];
+      if (keys.length)
+        out.push({
+          number: p.number,
+          url: p.html_url,
+          title: p.title.slice(0, 300),
+          author: p.user?.login,
+          mergedAt,
+          keys: keys.slice(0, 20),
+        });
+    }
+    if (pulls.length < 100 || Date.parse(pulls[pulls.length - 1].updated_at) < since) break;
+  }
+  return out;
+}
+
+async function linkedPull(ctx: QueryCtx, issueId: Id<'issues'>, repoId: number, number: number) {
+  for await (const l of ctx.db
+    .query('githubLinks')
+    .withIndex('by_repoId_and_kind_and_number', (q) => q.eq('repoId', repoId).eq('kind', 'pull').eq('number', number)))
+    if (l.issueId === issueId) return l;
+  return null;
+}
+
+/** Records what a newly connected repository merged for this project's open issues. Nothing moves until a person
+ *  accepts it. */
+export const saveProposals = internalMutation({
+  args: { id: v.id('githubRepos'), pulls: v.array(mergedPull) },
+  returns: v.number(),
+  handler: async (ctx, { id, pulls }) => {
+    const repo = await ctx.db.get('githubRepos', id);
+    const project = repo && (await liveProject(ctx, repo.projectId));
+    if (!repo || !project) return 0;
+    let made = 0;
+    for (const p of pulls) {
+      for (const k of p.keys) {
+        const [, key, number] = /^(.+)-(\d+)$/.exec(k) ?? [];
+        if (!key || !(await hadKey(ctx, project, key))) continue;
+        const issue = await issueAt(ctx, project._id, Number(number));
+        if (!issue || issue.projectId !== project._id || issue.status === 'done' || issue.status === 'canceled') continue;
+        if (await linkedPull(ctx, issue._id, repo.repoId, p.number)) continue;
+        const had = await ctx.db
+          .query('githubProposals')
+          .withIndex('by_issueId_and_repoId_and_number', (q) =>
+            q.eq('issueId', issue._id).eq('repoId', repo.repoId).eq('number', p.number),
+          )
+          .first();
+        if (had) continue;
+        await ctx.db.insert('githubProposals', {
+          workspaceId: project.workspaceId,
+          projectId: project._id,
+          issueId: issue._id,
+          repoId: repo.repoId,
+          repo: repo.fullName,
+          number: p.number,
+          url: p.url,
+          title: p.title,
+          author: p.author,
+          mergedAt: p.mergedAt,
+        });
+        if (++made >= PROPOSALS_MADE) return made;
+      }
+    }
+    return made;
+  },
+});
+
+const proposalOut = v.object({
+  _id: v.id('githubProposals'),
+  repo: v.string(),
+  number: v.number(),
+  url: v.string(),
+  title: v.string(),
+  author: v.optional(v.string()),
+  mergedAt: v.number(),
+  issueId: v.id('issues'),
+  key: v.string(),
+  issueTitle: v.string(),
+  status: issueStatus,
+  // Where accepting it moves the issue: Done, or In review when its description has a "Done when" list (KOB-71).
+  to: issueStatus,
+});
+
+/** What connecting a repository found: merged pull requests that finish issues here still open, newest first. */
+export const proposals = query({
+  args: { projectId: v.id('projects') },
+  returns: v.union(v.null(), v.object({ canAccept: v.boolean(), rows: v.array(proposalOut) })),
+  handler: async (ctx, { projectId }) => {
+    const r = await readable(ctx, projectId);
+    if (!r) return null;
+    // Those whose issue has since been finished, moved away or hidden from this person are passed over.
+    const issues = new Map<Id<'issues'>, Doc<'issues'>>();
+    const { rows } = await takeVisible(
+      ctx.db
+        .query('githubProposals')
+        .withIndex('by_projectId_and_mergedAt', (q) => q.eq('projectId', projectId))
+        .order('desc'),
+      PROPOSALS_SHOWN,
+      async (p) => {
+        const issue = await ctx.db.get('issues', p.issueId);
+        if (!issue || issue.projectId !== projectId || issue.status === 'done' || issue.status === 'canceled')
+          return false;
+        if (!(await r.ac.can(issue, 'issues', 'view'))) return false;
+        issues.set(issue._id, issue);
+        return true;
+      },
+      500,
+    );
+    return {
+      canAccept: atLeast((await r.ac.perms(projectId)).issues, 'edit'),
+      rows: rows.map((p) => {
+        const issue = issues.get(p.issueId)!;
+        return {
+          _id: p._id,
+          repo: p.repo,
+          number: p.number,
+          url: p.url,
+          title: p.title,
+          author: p.author,
+          mergedAt: p.mergedAt,
+          issueId: issue._id,
+          key: `${r.project.key}-${issue.number}`,
+          issueTitle: issue.title,
+          status: issue.status,
+          to: hasDoneWhen(issue.description) ? ('in_review' as const) : ('done' as const),
+        };
+      }),
+    };
+  },
+});
+
+/** A proposal, and its issue, for a member who may edit that issue. */
+async function decidable(ctx: MutationCtx, id: Id<'githubProposals'>) {
+  const proposal = await ctx.db.get('githubProposals', id);
+  if (!proposal) return null;
+  const me = await requireMember(ctx, proposal.workspaceId);
+  const issue = await ctx.db.get('issues', proposal.issueId);
+  if (!issue) {
+    await ctx.db.delete('githubProposals', id);
+    return null;
+  }
+  await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+  return { proposal, issue, me };
+}
+
+/** Links each pull request to its issue and moves the issue as the merge would have, had the repository been
+ *  connected then. */
+export const acceptProposals = mutation({
+  args: { ids: v.array(v.id('githubProposals')) },
+  returns: v.number(),
+  handler: async (ctx, { ids }) => {
+    if (ids.length > PROPOSALS_SHOWN) fail('bad_request', `Accept at most ${PROPOSALS_SHOWN} at once`);
+    let accepted = 0;
+    for (const id of ids) {
+      const d = await decidable(ctx, id);
+      if (!d) continue;
+      const { proposal: p, issue, me } = d;
+      const ref = `${p.repo}#${p.number}`;
+      if (!(await linkedPull(ctx, issue._id, p.repoId, p.number))) {
+        await ctx.db.insert('githubLinks', {
+          workspaceId: issue.workspaceId,
+          projectId: issue.projectId,
+          issueId: issue._id,
+          repoId: p.repoId,
+          repo: p.repo,
+          kind: 'pull',
+          number: p.number,
+          title: p.title,
+          url: p.url,
+          author: p.author,
+          state: 'merged',
+          mergedAt: p.mergedAt,
+          closes: true,
+          at: p.mergedAt,
+        });
+        await addActivity(ctx, issue._id, {
+          github: { login: p.author, url: p.url },
+          kind: 'change',
+          body: `linked pull request ${ref}: ${p.title}`,
+        });
+      }
+      if (issue.status !== 'done' && issue.status !== 'canceled')
+        await mergedFromGitHub(ctx, issue, {
+          login: p.author,
+          url: p.url,
+          what: `pull request ${ref} was merged before the repository was connected; ${me.name} accepted it`,
+        });
+      await ctx.db.delete('githubProposals', id);
+      accepted++;
+    }
+    return accepted;
+  },
+});
+
+/** Drops suggestions without moving anything. */
+export const dismissProposals = mutation({
+  args: { ids: v.array(v.id('githubProposals')) },
+  returns: v.number(),
+  handler: async (ctx, { ids }) => {
+    if (ids.length > PROPOSALS_SHOWN) fail('bad_request', `Dismiss at most ${PROPOSALS_SHOWN} at once`);
+    let dismissed = 0;
+    for (const id of ids) {
+      if (!(await decidable(ctx, id))) continue;
+      await ctx.db.delete('githubProposals', id);
+      dismissed++;
+    }
+    return dismissed;
   },
 });
 
@@ -492,9 +835,51 @@ async function mergedFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, cause: G
   await addActivity(ctx, issue._id, { github: { login: cause.login, url: cause.url }, kind: 'change', body: review.what });
 }
 
+/**
+ * A pull request in a repository the App can see but no project is connected to (KOB-128). Merging it moves nothing,
+ * so each project with an issue it names says so, with Connect. One row per project and repository: the latest one.
+ */
+async function strayPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
+  const keys = issueKeys(d.branch, d.title, d.body);
+  if (!keys.length) return;
+  const inst = await ctx.db
+    .query('githubInstallations')
+    .withIndex('by_installationId', (q) => q.eq('installationId', d.installationId))
+    .unique();
+  if (!inst || inst.suspended) return;
+  const projects = await workspaceProjects(ctx, inst.workspaceId);
+  const seen = new Set<Id<'projects'>>();
+  for (const { key, number } of keys) {
+    for (const named of await projectsWithKey(ctx, projects, key)) {
+      const issue = await issueAt(ctx, named._id, number);
+      // An issue that has moved (KOB-52) is in the project it is in now.
+      const project = issue && (await liveProject(ctx, issue.projectId));
+      if (!issue || !project || seen.has(project._id)) continue;
+      seen.add(project._id);
+      const row = {
+        workspaceId: project.workspaceId,
+        projectId: project._id,
+        installationId: d.installationId,
+        repoId: d.repo.id,
+        repo: d.repo.fullName,
+        number: d.number,
+        url: d.url,
+        key: `${project.key}-${issue.number}`,
+        at: d.at,
+      };
+      const had = await ctx.db
+        .query('githubStrays')
+        .withIndex('by_projectId_and_repoId', (q) => q.eq('projectId', project._id).eq('repoId', d.repo.id))
+        .unique();
+      if (had) await ctx.db.patch('githubStrays', had._id, row);
+      else await ctx.db.insert('githubStrays', row);
+    }
+  }
+}
+
 async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
   const places = await connected(ctx, d.installationId, d.repo);
-  if (!places.length) return;
+  if (!places.length) return await strayPull(ctx, d);
   const byProject = new Map(places.map((p) => [p.project._id, p]));
   const fields = {
     repo: d.repo.fullName,

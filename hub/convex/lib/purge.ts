@@ -274,6 +274,17 @@ export const cascade: Record<TableNames, Entry> = {
       under('projects', 'by_projectId_and_repoId_and_mergedAt', 'projectId'),
     ],
   },
+  githubStrays: {
+    export: leftOut('a pull request GitHub sent from a repository no project is connected to; GitHub has it'),
+    parents: [under('projects', 'by_projectId_and_repoId', 'projectId')],
+  },
+  githubProposals: {
+    export: leftOut('suggestions from GitHub waiting for a person to accept or dismiss; GitHub has the pull requests'),
+    parents: [
+      under('issues', 'by_issueId_and_repoId_and_number', 'issueId'),
+      under('projects', 'by_projectId_and_mergedAt', 'projectId'),
+    ],
+  },
   changelogEntries: {
     export: workspaceRows(),
     parents: [under('projects', 'by_projectId_and_publishedAt', 'projectId')],

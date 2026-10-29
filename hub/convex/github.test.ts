@@ -633,3 +633,220 @@ test("agents see where a project's code is, and what is linked to an issue", asy
   await owner.mutation(api.issues.create, { projectId: vale, title: 'Quiet' });
   expect(await agent('issue', { id: 'VAL-1' })).not.toHaveProperty('github');
 });
+
+/* KOB-128: a project whose merges move nothing says so. */
+
+test('a pull request in an installed repository no project is connected to shows on the project it names', async () => {
+  const { t, owner, ws, projectId, ownerId, send, issue, one } = await world();
+  // The App is installed, but no repository is connected to Atlas.
+  await t.run((ctx) =>
+    ctx.db.insert('githubInstallations', {
+      workspaceId: ws,
+      installationId: INSTALLATION,
+      account: 'krnl',
+      accountType: 'Organization',
+      addedBy: ownerId,
+    }),
+  );
+  const before = (await owner.query(api.github.forProject, { projectId }))!;
+  expect(before).toMatchObject({ repos: [], installed: true, noRepository: false, strays: [] });
+
+  // A key no project has, or an issue that doesn't exist, shows nothing.
+  await send('pull_request', pr({ action: 'opened', number: 186, title: 'UTF-8 names', branch: 'utf-8' }));
+  await send('pull_request', pr({ action: 'opened', number: 186, title: 'ATL-99: nothing', branch: 'x' }));
+  expect((await owner.query(api.github.forProject, { projectId }))!.strays).toEqual([]);
+
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', number: 187, title: 'ATL-1: Webhooks' }));
+  const strays = (await owner.query(api.github.forProject, { projectId }))!.strays;
+  expect(strays).toMatchObject([
+    { installationId: INSTALLATION, repoId: REPO.id, repo: 'krnl/atlas', number: 187, key: 'ATL-1', url: 'https://github.com/krnl/atlas/pull/187' },
+  ]);
+  // Nothing moved or linked: the repository is not connected.
+  expect((await issue(one)).status).toBe('todo');
+  expect(await owner.query(api.github.issueLinks, { issueId: one })).toEqual([]);
+  // A later one replaces it: one line per repository.
+  await send('pull_request', pr({ action: 'opened', number: 190, title: 'Tidy', body: 'Fixes ATL-2', branch: 'tidy' }));
+  expect((await owner.query(api.github.forProject, { projectId }))!.strays).toMatchObject([{ number: 190, key: 'ATL-2' }]);
+
+  // Only those who can connect a repository see them.
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  expect(await priya.query(api.github.forProject, { projectId })).toMatchObject({ installed: true, strays: [] });
+  await expect(priya.mutation(api.github.dismissStray, { id: strays[0]._id })).rejects.toThrow(/owner or admin/);
+
+  // Dismissed, it stays hidden, though later pull requests keep it current.
+  await owner.mutation(api.github.dismissStray, { id: strays[0]._id });
+  await send('pull_request', pr({ action: 'opened', number: 191, title: 'ATL-1 again' }));
+  expect((await owner.query(api.github.forProject, { projectId }))!.strays).toEqual([]);
+});
+
+test('connecting the repository clears the line, and what merged before waits for a person', async () => {
+  const { t, owner, ws, projectId, ownerId, send, issue, activity, one, two } = await world();
+  await t.run((ctx) =>
+    ctx.db.insert('githubInstallations', {
+      workspaceId: ws,
+      installationId: INSTALLATION,
+      account: 'krnl',
+      accountType: 'Organization',
+      addedBy: ownerId,
+    }),
+  );
+  await send('pull_request', pr({ action: 'opened', number: 187, title: 'ATL-1: Webhooks' }));
+  const three = await owner.mutation(api.issues.create, {
+    projectId,
+    title: 'Releases',
+    description: 'Done when:\n- a release lists its issues',
+  });
+  const four = await owner.mutation(api.issues.create, { projectId, title: 'Already finished' });
+  await owner.mutation(api.issues.update, { issueId: four.id, status: 'done' });
+  const now = Date.now();
+  const day = 24 * 60 * 60_000;
+  const closed = (o: { number: number; title: string; body?: string; branch?: string; merged?: number | null; updated?: number }) => ({
+    number: o.number,
+    title: o.title,
+    body: o.body ?? null,
+    html_url: `https://github.com/krnl/atlas/pull/${o.number}`,
+    user: { login: 'priya' },
+    head: { ref: o.branch ?? 'main-work' },
+    merged_at: o.merged === null ? null : new Date(o.merged ?? now - day).toISOString(),
+    updated_at: new Date(o.updated ?? o.merged ?? now - day).toISOString(),
+  });
+  const calls = fakeGitHub({
+    [`POST /app/installations/${INSTALLATION}/access_tokens`]: { token: 'inst-token' },
+    [`GET /repositories/${REPO.id}`]: REPO,
+    'GET /repos/krnl/atlas/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1': [
+      closed({ number: 187, title: 'ATL-1: Webhooks' }),
+      closed({ number: 188, title: 'Part of ATL-2' }), // only part of it: no proposal
+      closed({ number: 189, title: 'Tidy', body: 'Fixes ATL-3', merged: now - 2 * day }),
+      closed({ number: 192, title: 'ATL-4: finished already' }),
+      closed({ number: 193, title: 'ATL-2: closed without merging', merged: null }),
+      closed({ number: 150, title: 'ATL-2: long ago', merged: now - 40 * day }),
+    ],
+  });
+  const repoId = await owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: REPO.id });
+  expect(calls.filter((c) => c.includes('/pulls'))).toHaveLength(1);
+  // Connecting clears the line, and asks GitHub only once.
+  expect((await owner.query(api.github.forProject, { projectId }))!.strays).toEqual([]);
+  await owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: REPO.id });
+  expect(calls.filter((c) => c.includes('/pulls'))).toHaveLength(1);
+
+  const found = (await owner.query(api.github.proposals, { projectId }))!;
+  expect(found.canAccept).toBe(true);
+  expect(found.rows.map((r) => [r.key, r.number, r.status, r.to])).toEqual([
+    ['ATL-1', 187, 'todo', 'done'],
+    ['ATL-3', 189, 'todo', 'in_review'],
+  ]);
+  // Proposals never move anything by themselves.
+  expect((await issue(one)).status).toBe('todo');
+  expect((await issue(three.id)).status).toBe('todo');
+  expect(await owner.query(api.github.issueLinks, { issueId: one })).toEqual([]);
+
+  // Someone who can only view issues sees them, but cannot accept them.
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const priyaId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Priya')!.member._id;
+  await owner.mutation(api.members.setAccess, {
+    memberId: priyaId,
+    perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' },
+  });
+  const seen = (await priya.query(api.github.proposals, { projectId }))!;
+  expect(seen).toMatchObject({ canAccept: false, rows: [{ key: 'ATL-1' }, { key: 'ATL-3' }] });
+  await expect(priya.mutation(api.github.acceptProposals, { ids: [seen.rows[0]._id] })).rejects.toThrow(/edit access/);
+  await expect(priya.mutation(api.github.dismissProposals, { ids: [seen.rows[0]._id] })).rejects.toThrow(/edit access/);
+
+  // Accepting links the pull request and moves the issue as the merge would have.
+  expect(await owner.mutation(api.github.acceptProposals, { ids: [found.rows[0]._id] })).toBe(1);
+  expect((await issue(one)).status).toBe('done');
+  expect(await owner.query(api.github.issueLinks, { issueId: one })).toMatchObject([
+    { kind: 'pull', number: 187, state: 'merged' },
+  ]);
+  expect((await activity(one)).map((a) => a.entry.body)).toEqual(
+    expect.arrayContaining([
+      expect.stringMatching(/^moved it from Todo to Done: pull request krnl\/atlas#187 was merged before the repository was connected; Rohit accepted it/),
+    ]),
+  );
+  // Dismissing drops it and moves nothing.
+  expect(await owner.mutation(api.github.dismissProposals, { ids: [found.rows[1]._id] })).toBe(1);
+  expect((await issue(three.id)).status).toBe('todo');
+  expect((await owner.query(api.github.proposals, { projectId }))!.rows).toEqual([]);
+  // Connected again later: the accepted one is linked now, so only the dismissed one comes back.
+  await owner.mutation(api.github.unlinkRepo, { id: repoId });
+  await owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: REPO.id });
+  expect((await owner.query(api.github.proposals, { projectId }))!.rows.map((r) => r.key)).toEqual(['ATL-3']);
+  expect(two).toBeTruthy();
+});
+
+test('accepting a pull request for an issue with a Done when list sends it to In review', async () => {
+  const { t, owner, ws, projectId, ownerId } = await world();
+  await t.run((ctx) =>
+    ctx.db.insert('githubInstallations', {
+      workspaceId: ws,
+      installationId: INSTALLATION,
+      account: 'krnl',
+      accountType: 'Organization',
+      addedBy: ownerId,
+    }),
+  );
+  const three = await owner.mutation(api.issues.create, {
+    projectId,
+    title: 'Releases',
+    description: 'Done when:\n- a release lists its issues',
+  });
+  fakeGitHub({
+    [`POST /app/installations/${INSTALLATION}/access_tokens`]: { token: 'inst-token' },
+    [`GET /repositories/${REPO.id}`]: REPO,
+    'GET /repos/krnl/atlas/pulls': [
+      {
+        number: 189,
+        title: 'ATL-3: releases',
+        body: null,
+        html_url: 'https://github.com/krnl/atlas/pull/189',
+        user: null,
+        head: { ref: 'x' },
+        merged_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ],
+  });
+  await owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: REPO.id });
+  const [row] = (await owner.query(api.github.proposals, { projectId }))!.rows;
+  expect(row).toMatchObject({ key: 'ATL-3', to: 'in_review' });
+  await owner.mutation(api.github.acceptProposals, { ids: [row._id] });
+  expect((await owner.query(api.issues.get, { issueId: three.id }))!.issue.status).toBe('in_review');
+});
+
+test('GitHub failing while reading what merged still connects the repository', async () => {
+  const { t, owner, ws, projectId, ownerId } = await world();
+  await t.run((ctx) =>
+    ctx.db.insert('githubInstallations', {
+      workspaceId: ws,
+      installationId: INSTALLATION,
+      account: 'krnl',
+      accountType: 'Organization',
+      addedBy: ownerId,
+    }),
+  );
+  fakeGitHub({
+    [`POST /app/installations/${INSTALLATION}/access_tokens`]: { token: 'inst-token' },
+    [`GET /repositories/${REPO.id}`]: REPO,
+  });
+  const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  await owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: REPO.id });
+  quiet.mockRestore();
+  expect((await owner.query(api.github.forProject, { projectId }))!.repos).toHaveLength(1);
+  expect((await owner.query(api.github.proposals, { projectId }))!.rows).toEqual([]);
+});
+
+test('an owner or admin can say a project has no code', async () => {
+  const { t, owner, ws, projectId } = await world();
+  await owner.mutation(api.github.setNoRepository, { projectId, noRepository: true });
+  expect((await owner.query(api.github.forProject, { projectId }))!.noRepository).toBe(true);
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  await expect(priya.mutation(api.github.setNoRepository, { projectId, noRepository: false })).rejects.toThrow(/owner or admin/);
+  await owner.mutation(api.github.setNoRepository, { projectId, noRepository: false });
+  expect((await owner.query(api.github.forProject, { projectId }))!.noRepository).toBe(false);
+});
