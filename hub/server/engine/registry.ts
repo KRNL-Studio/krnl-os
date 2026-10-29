@@ -108,6 +108,7 @@ export const APP_NUMBERS: Record<string, number> = {
   reviews: 10350,
   whatsTrueLinks: 10360,
   whatsTrueEvents: 10370,
+  ssoSessions: 10380,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;

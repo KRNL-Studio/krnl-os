@@ -1137,6 +1137,12 @@ export default defineSchema({
     sid: v.string(),
     expiresAt: v.number(),
   }).index('by_codeHash', ['codeHash']),
+  // Which app each WorkOS session was handed to (KOB-134): only that app may ask whether it is live, or end it.
+  // `at` is when it last changed hands or was asked about; a row is swept 30 days after that, and goes when the
+  // session is ended.
+  ssoSessions: defineTable({ sid: v.string(), clientId: v.string(), at: v.number() })
+    .index('by_sid_client', ['sid', 'clientId'])
+    .index('by_at', ['at']),
 
   docRevisions: defineTable({
     docId: v.id('docs'),

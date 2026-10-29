@@ -5,8 +5,8 @@
 //   GET  /api/auth/sso/authorize   the browser arrives from the app with a request
 //   GET  /api/auth/sso/resume      the browser comes back from sign-in, to finish that request
 //   POST /api/auth/sso/token       the app's server trades a code for an ID token
-//   POST /api/auth/sso/check       is this WorkOS session still live?
-//   POST /api/auth/sso/revoke      end this WorkOS session
+//   POST /api/auth/sso/check       is this WorkOS session, handed to this app, still live?
+//   POST /api/auth/sso/revoke      end this WorkOS session, handed to this app
 //
 // KRNL OS and each app's server hold a shared secret of their own (WHAT_CHANGED_SECRET and WHATS_TRUE_SECRET
 // here). It authenticates that app's server calls, and signs its ID tokens (HS256), so whoever holds it can sign
@@ -14,7 +14,9 @@
 // client until both of its variables are set. With neither app set up, every route is a 404.
 //
 // The apps are kept apart: a code is made for one client and its address, and only that client, shown by its
-// own secret, can trade it. Its ID token names that client as the audience and is signed with its secret.
+// own secret, can trade it. Its ID token names that client as the audience and is signed with its secret. An
+// app may only check or end a WorkOS session it was handed (KOB-134): of any other it hears "not live", or
+// invalid_grant, and WorkOS is not asked.
 //
 // Nothing WorkOS says in its own words is passed on: the people and servers here are told only the OAuth
 // error names below, and WorkOS's code goes to the server log (server/session.ts).
@@ -86,11 +88,15 @@ export type SsoBackend = {
   issue(code: IssuedCode): Promise<void>;
   /** Deletes the code's row and returns it, whatever state it is in. Null when there is none. */
   consume(codeHash: string): Promise<ConsumedCode | null>;
+  /** Whether this session was handed to this app (KOB-134): another app's session is not its to ask about or end. */
+  handedTo(client: SsoClientId, sid: string): Promise<boolean>;
+  /** The session has ended, for every app it was handed to. */
+  ended(sid: string): Promise<void>;
 };
 
 /** The backend over any way of running an internal mutation of convex/sso.ts: the hub's handler, or a test. */
 export function ssoBackend(
-  run: (fn: 'limit' | 'issue' | 'consume', args: Record<string, unknown>) => Promise<unknown>,
+  run: (fn: 'limit' | 'issue' | 'consume' | 'handedTo' | 'ended', args: Record<string, unknown>) => Promise<unknown>,
 ): SsoBackend {
   return {
     limit: (action, by) =>
@@ -100,6 +106,8 @@ export function ssoBackend(
       ) as ReturnType<SsoBackend['limit']>,
     issue: async (code) => void (await run('issue', code)),
     consume: (codeHash) => run('consume', { codeHash }) as Promise<ConsumedCode | null>,
+    handedTo: (client, sid) => run('handedTo', { clientId: client, sid }) as Promise<boolean>,
+    ended: async (sid) => void (await run('ended', { sid })),
   };
 }
 
@@ -589,6 +597,8 @@ async function checkSession(req: Request, clients: Client[], backend: SsoBackend
   const given = await fields(req);
   if (!given || !WORKOS_ID.test(given.sub ?? '') || !WORKOS_ID.test(given.sid ?? ''))
     return oauthError('invalid_request');
+  // A session handed to another app is not this one's to ask about (KOB-134): as far as it knows, it is not live.
+  if (!(await backend.handedTo(client.id, given.sid))) return json({ active: false });
   const wos = workosConfig();
   if (!wos) return unreachable(new Error('WORKOS_API_KEY or WORKOS_CLIENT_ID is not set'));
   try {
@@ -605,6 +615,8 @@ async function revoke(req: Request, clients: Client[], backend: SsoBackend) {
   if (client instanceof Response) return client;
   const given = await fields(req);
   if (!given || !WORKOS_ID.test(given.sid ?? '')) return oauthError('invalid_request');
+  // Only a session handed to this app is its to end (KOB-134), and WorkOS is not asked about any other.
+  if (!(await backend.handedTo(client.id, given.sid))) return oauthError('invalid_grant');
   const wos = workosConfig();
   if (!wos) return unreachable(new Error('WORKOS_API_KEY or WORKOS_CLIENT_ID is not set'));
   try {
@@ -613,6 +625,7 @@ async function revoke(req: Request, clients: Client[], backend: SsoBackend) {
     // A session WorkOS does not know is as ended as it can be.
     if (!(e instanceof AuthError && e.upstream === 404)) return unreachable(e);
   }
+  await backend.ended(given.sid);
   return json({ ok: true });
 }
 

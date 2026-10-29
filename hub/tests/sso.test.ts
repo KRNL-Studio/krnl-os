@@ -77,12 +77,16 @@ function env(over: Record<string, string> = {}) {
   for (const [name, value] of Object.entries(over)) vi.stubEnv(name, value);
 }
 
+/** Records that a sign-in handed this session to this app, as a code made for it does (KOB-134). */
+const handOver = (sid: string, clientId = 'what-changed') =>
+  t.run((ctx: any) => ctx.db.insert('ssoSessions', { sid, clientId, at: Date.now() }));
+
 /** The backend as the hub builds it, on this test's engine and as seen from one network address. */
 function backendFor(ip: string): SsoBackend {
   return ssoBackend((fn, args) => t.withClient(ip).mutation(internal.sso[fn], args));
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   env();
   calls = [];
   reply = healthy;
@@ -90,6 +94,9 @@ beforeEach(() => {
   // Most tests are not about the limits, and make more requests than one address is allowed. The limit tests
   // use backendFor() as it is.
   backend = { ...backendFor('203.0.113.1'), limit: async () => ({ ok: true }) };
+  // The sessions most tests check and end were handed to what changed? by a sign-in.
+  await handOver('session_1');
+  await handOver('session_9');
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = new URL(String(input));
     const call: Call = {
@@ -1294,6 +1301,77 @@ test("what's true? signs in the same way, with its own client id, address and se
   await expect(jwtVerify(theirs.id_token, key(T1))).rejects.toThrow();
 });
 
+test('an app cannot check or end a session handed only to the other, and the reverse (KOB-134)', async () => {
+  bothApps();
+  // session_1 went to what changed? (beforeEach). To what's true? it is not live and not its to end, and WorkOS
+  // is not asked.
+  expect(await seen(await post('check', { sub: 'user_1', sid: 'session_1' }, asTrue()))).toEqual({
+    status: 200,
+    body: { active: false },
+  });
+  expect(await seen(await post('revoke', { sid: 'session_1' }, asTrue()))).toEqual({
+    status: 400,
+    body: { error: 'invalid_grant' },
+  });
+  expect(calls).toEqual([]);
+
+  // A sign-in to what's true? on another session hands that one to what's true? alone.
+  reply = (call) => {
+    if (call.path === '/user_management/authenticate')
+      return Response.json({ user, access_token: accessToken('session_2'), refresh_token: 'refresh.2' });
+    if (call.method === 'GET' && call.path === '/user_management/users/user_1/sessions')
+      return Response.json({
+        data: [sessionRow(), sessionRow({ id: 'session_2' })],
+        list_metadata: { before: null, after: null },
+      });
+    return healthy(call);
+  };
+  const r = await signedInRequest(fromTrue);
+  const { id_token } = (await (await exchange(fields(r), asTrue()))!.json()) as { id_token: string };
+  expect((await jwtVerify(id_token, key(T1), { audience: 'whats-true' })).payload.sid).toBe('session_2');
+  calls = [];
+  expect(await seen(await post('check', { sub: 'user_1', sid: 'session_2' }))).toEqual({
+    status: 200,
+    body: { active: false },
+  });
+  expect(await seen(await post('revoke', { sid: 'session_2' }))).toEqual({
+    status: 400,
+    body: { error: 'invalid_grant' },
+  });
+  expect(calls).toEqual([]);
+
+  // Each app still checks and ends its own.
+  expect(await seen(await post('check', { sub: 'user_1', sid: 'session_2' }, asTrue()))).toEqual({
+    status: 200,
+    body: { active: true },
+  });
+  expect(await seen(await post('check', { sub: 'user_1', sid: 'session_1' }))).toEqual({
+    status: 200,
+    body: { active: true },
+  });
+  expect(await seen(await post('revoke', { sid: 'session_2' }, asTrue()))).toEqual({ status: 200, body: { ok: true } });
+  expect(await seen(await post('revoke', { sid: 'session_1' }))).toEqual({ status: 200, body: { ok: true } });
+  // An ended session is nobody's to ask about any more.
+  calls = [];
+  expect(await seen(await post('check', { sub: 'user_1', sid: 'session_2' }, asTrue()))).toEqual({
+    status: 200,
+    body: { active: false },
+  });
+  expect(calls).toEqual([]);
+});
+
+test("a session one person signed in to both apps with is both apps' to check", async () => {
+  bothApps();
+  // The same KRNL OS sign-in hands session_1 to what's true? as well.
+  const r = await signedInRequest(fromTrue);
+  expect((await exchange(fields(r), asTrue()))!.status).toBe(200);
+  for (const auth of [basic(), asTrue()])
+    expect(await seen(await post('check', { sub: 'user_1', sid: 'session_1' }, auth))).toEqual({
+      status: 200,
+      body: { active: true },
+    });
+});
+
 test('signed out, the kept request remembers which app it came from, and goes back there', async () => {
   bothApps();
   const request = asked({ ...fromTrue, state: 'true-state' });
@@ -1436,6 +1514,7 @@ test("a flood from one app does not use up the other's allowance", async () => {
   expect(refused).toBeGreaterThan(0);
   expect((await post('revoke', { sid: 'again' }, basic(), '192.0.2.250')).status).toBe(429);
   // what's true?'s own allowance for the same call is untouched.
+  await handOver('again', 'whats-true');
   expect(await seen(await post('revoke', { sid: 'again' }, asTrue(), '192.0.2.251'))).toEqual({
     status: 200,
     body: { ok: true },

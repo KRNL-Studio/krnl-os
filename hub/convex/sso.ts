@@ -12,6 +12,11 @@ import { SSO_CODE_SECONDS, WHAT_CHANGED_CLIENT_ID, WHATS_TRUE_CLIENT_ID } from '
 const LIFETIME = SSO_CODE_SECONDS * 1000;
 /** Codes nobody traded are removed by the next code that is made, this many at a time. */
 const SWEEP = 50;
+/** How long an app may keep asking about a session it was handed, after it last did (KOB-134). */
+const HANDED_FOR = 30 * 24 * 60 * MINUTE;
+/** A check renews the row at most this often, so asking every few minutes is not a write each time. */
+const RENEW_AFTER = 24 * 60 * MINUTE;
+const clientId = v.union(v.literal(WHAT_CHANGED_CLIENT_ID), v.literal(WHATS_TRUE_CLIENT_ID));
 
 // In line with mcpOAuth.ts. Before the client is known (anyone can send a request), every call is charged
 // to the caller's address, and to a generous ceiling over every caller together, so one address cannot use
@@ -76,6 +81,49 @@ export const issue = internalMutation({
       .take(SWEEP);
     for (const row of expired) await ctx.db.delete('ssoCodes', row._id);
     await ctx.db.insert('ssoCodes', { ...args, expiresAt: now + LIFETIME });
+    // This app may now check and end this session, and only an app it was handed to may (KOB-134).
+    const handed = await ctx.db
+      .query('ssoSessions')
+      .withIndex('by_sid_client', (q) => q.eq('sid', args.sid).eq('clientId', args.clientId))
+      .unique();
+    if (handed) await ctx.db.patch('ssoSessions', handed._id, { at: now });
+    else await ctx.db.insert('ssoSessions', { sid: args.sid, clientId: args.clientId, at: now });
+    const stale = await ctx.db
+      .query('ssoSessions')
+      .withIndex('by_at', (q) => q.lt('at', now - HANDED_FOR))
+      .take(SWEEP);
+    for (const row of stale) await ctx.db.delete('ssoSessions', row._id);
+    return null;
+  },
+});
+
+/** Whether this session was handed to this app, so it may ask about it or end it (KOB-134). Asking keeps it. */
+export const handedTo = internalMutation({
+  args: { clientId, sid: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, { clientId, sid }) => {
+    const row = await ctx.db
+      .query('ssoSessions')
+      .withIndex('by_sid_client', (q) => q.eq('sid', sid).eq('clientId', clientId))
+      .unique();
+    const now = Date.now();
+    if (!row || row.at < now - HANDED_FOR) return false;
+    if (row.at < now - RENEW_AFTER) await ctx.db.patch('ssoSessions', row._id, { at: now });
+    return true;
+  },
+});
+
+/** The session has ended: no app has anything left to ask about it. */
+export const ended = internalMutation({
+  args: { sid: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { sid }) => {
+    // Two apps at most can hold one session, so this is every row for it.
+    const rows = await ctx.db
+      .query('ssoSessions')
+      .withIndex('by_sid_client', (q) => q.eq('sid', sid))
+      .take(10);
+    for (const row of rows) await ctx.db.delete('ssoSessions', row._id);
     return null;
   },
 });
