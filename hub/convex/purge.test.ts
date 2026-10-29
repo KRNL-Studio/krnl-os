@@ -1332,6 +1332,7 @@ describe('the walk', () => {
     return { t, docId, workspaceId };
   }
 
+  // Seeding 1,250 rows and files takes 15 s here and longer on a busy machine; the batch size is what is checked (KOB-131).
   test('a call removes at most 500 rows and files, then schedules the next until nothing is left', async () => {
     const { t, docId, workspaceId } = await heavy(1100, 150);
     const first = await t.mutation(internal.deletions.start, { root: { kind: 'doc', id: docId } });
@@ -1365,7 +1366,7 @@ describe('the walk', () => {
     );
     expect(left).toHaveLength(0);
     expect(await sql.unsafe(`select 1 from ${t.schema}.files`)).toHaveLength(0);
-  });
+  }, 120_000);
 
   test('a purge that starts again after its root went still removes what was left beneath it', async () => {
     const w = await world();

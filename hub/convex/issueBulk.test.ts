@@ -118,6 +118,7 @@ test('an issue that cannot be changed is skipped and says why, and the rest stil
   expect((await w.issue(hidden.id)).issue.labels).toEqual([]);
 });
 
+// Changing 500 issues takes 20 s here and longer on a busy machine; the cap, not the time, is what is checked (KOB-131).
 test('one call changes at most 500 issues', async () => {
   const w = await world();
   const first = await w.file('First');
@@ -139,7 +140,7 @@ test('one call changes at most 500 issues', async () => {
     priority: 3,
   });
   expect(done).toMatchObject({ updated: 500, skipped: [] });
-});
+}, 120_000);
 
 test('each person hears once about a bulk change, and one issue is told as it always is', async () => {
   const w = await world();

@@ -123,7 +123,9 @@ describe('what becomes markup', () => {
 
   test('and so does the library the overlay is built with, except for the one place we know of', async () => {
     const { libraries } = await overlayInputs();
-    const found = libraries.flatMap((f) => sinksIn(ts.createSourceFile(f, read(f), ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS)));
+    // From node_modules on: in a worktree whose node_modules is a link, the build reads them through it.
+    const fromModules = (f: string) => f.slice(f.indexOf('node_modules/'));
+    const found = libraries.flatMap((f) => sinksIn(ts.createSourceFile(fromModules(f), read(f), ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS)));
     // modern-screenshot copies an SVG sprite the page itself links (a <use href="sprite.svg#id">, fetched from
     // the page's own origin) into the detached copy of the page it draws. That copy is never attached to the
     // page, and the drawing is an image, so nothing in it runs. It is not data from the frame. Anything else
@@ -131,6 +133,6 @@ describe('what becomes markup', () => {
     expect(found.filter((s) => !s.literal).map((s) => `${s.at.replace(/:\d+$/, '')} ${s.sink}`)).toEqual(['node_modules/modern-screenshot/dist/index.mjs insertAdjacentHTML()']);
     // Its sandbox frame is given a fixed document.
     expect(found.filter((s) => s.literal).map((s) => s.sink)).toEqual(['srcdoc']);
-    expect(libraries).toEqual(['node_modules/modern-screenshot/dist/index.mjs']);
+    expect(libraries.map(fromModules)).toEqual(['node_modules/modern-screenshot/dist/index.mjs']);
   });
 });

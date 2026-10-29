@@ -65,6 +65,7 @@ async function world() {
   return { t, owner, docId, created, call, read, history };
 }
 
+// 51 growing appends take 20 s here and longer on a busy machine; storage and guards are what is checked (KOB-131).
 test('51 growing agent appends keep storage bounded while every accepted guard advances', async () => {
   const { t, docId, call, read, history, created } = await world();
   let now = Date.now();
@@ -122,7 +123,7 @@ test('51 growing agent appends keep storage bounded while every accepted guard a
       expectedRevision: current.revision,
     }),
   ).rejects.toThrow(/No such document revision/);
-});
+}, 120_000);
 
 test('session starts stay fixed, reasons do not fragment history, and documents are independent', async () => {
   const { owner, docId, call, read, history } = await world();
