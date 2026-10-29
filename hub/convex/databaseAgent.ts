@@ -91,6 +91,8 @@ const propertyFor = (properties: Property[], ref: unknown) =>
   byRef(properties, text(ref, 'Property'), (p) => p.id, 'property', 'db_schema', ' If both are taken, rename one with db_property_update and property_id.');
 /** The property a call changes: by `property`, its name or ID, or by `property_id`, its ID alone, which reaches a
  *  property whose name and ID are both another's. */
+/** What each of db_properties_update's changes may say. */
+const PROPERTY_CHANGE_KEYS = ['property', 'property_id', 'name', 'settings'];
 function targetFor(properties: Property[], a: Args) {
   if (a.property_id === undefined) return propertyFor(properties, a.property);
   if (a.property !== undefined) fail('bad_request', 'Give property or property_id, not both');
@@ -516,7 +518,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_form_save', 'db_form_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_properties_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_form_save', 'db_form_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined)) ||
     // Making a row's page needs only view access, as in the app; attaching files needs edit.
     (action === 'db_row_files' && a.files !== undefined);
@@ -818,6 +820,22 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       } else next = all.map((p) => (p.id === target.id ? changedProperty(p, a) : p));
     }
     await propertiesFor(ctx, me, database._id, next);
+    return (await ctx.db.get('databases', database._id))!.properties;
+  }
+  if (action === 'db_properties_update') {
+    // Every change is read against the properties as they are now, and saved in one step: two can swap names, which
+    // one at a time would refuse halfway (KOB-136).
+    if (!Array.isArray(a.changes) || !a.changes.length) fail('bad_request', 'changes must be a list of property changes');
+    if (a.changes.length > 200) fail('bad_request', `changes has ${a.changes.length} items; the limit is 200`);
+    const all = database.properties;
+    const next = new Map(all.map((p) => [p.id, p]));
+    for (const [i, raw] of (a.changes as unknown[]).entries()) {
+      const change = onlyKnown(raw, `changes[${i}]`, PROPERTY_CHANGE_KEYS);
+      const target = targetFor(all, change);
+      if (next.get(target.id) !== target) fail('bad_request', `changes[${i}]: ${target.name} is changed twice. Give each property once.`);
+      next.set(target.id, changedProperty(target, change));
+    }
+    await propertiesFor(ctx, me, database._id, all.map((p) => next.get(p.id)!));
     return (await ctx.db.get('databases', database._id))!.properties;
   }
   if (action === 'db_property_add') {

@@ -34,7 +34,10 @@ const AGENT: Record<string, string> = {
   'boards.update': 'board_update',
   'boards.uploadUrl': 'board_image',
   'channels.create': 'channel_add',
+  'channels.setArchived': 'channel_update',
+  'channels.update': 'channel_update',
   'databases.create': 'db_create',
+  'databases.properties': 'db_properties_update',
   'databases.ensurePage': 'db_row_files',
   'databases.saveView': 'db_view_save',
   'databases.prepareView': 'db_query',
@@ -58,6 +61,7 @@ const AGENT: Record<string, string> = {
   'databaseTemplates.remove': 'db_template_delete',
   'databaseTemplates.save': 'db_template_save',
   'databases.update': 'db_update',
+  'deleteForever.remove': 'delete_forever',
   'docs.create': 'doc_write',
   'docs.restore': 'doc_restore',
   'docs.update': 'doc_update',
@@ -66,6 +70,7 @@ const AGENT: Record<string, string> = {
   'folders.file': 'file',
   'folders.move': 'folder_update',
   'folders.remove': 'folder_delete',
+  'folders.setAccess': 'folder_access',
   'folders.rename': 'folder_update',
   'inbox.markManyDone': 'done',
   'inbox.setDone': 'done',
@@ -82,6 +87,7 @@ const AGENT: Record<string, string> = {
   'messages.edit': 'message_edit',
   'messages.remove': 'delete_message',
   'messages.resolve': 'resolve',
+  'messages.shareMention': 'mention_share',
   'projects.create': 'project_add',
   'reviews.add': 'review_add',
   'runs.cancel': 'run_cancel',
@@ -90,6 +96,7 @@ const AGENT: Record<string, string> = {
   'whatsTrue.overview': 'docs_list',
   'workQueue.claim': 'issue_update',
   'workQueue.submit': 'work_result',
+  'workspaces.update': 'workspace_update',
 };
 
 /** Kept to people on purpose. Each reason says why an agent should not, or need not, do it. */
@@ -194,15 +201,8 @@ const PEOPLE: Record<string, string> = {
 
 /** What KOB-9 has still to give agents. Each entry says what is missing. */
 const TO_BUILD: Record<string, string> = {
-  'channels.setArchived': 'Chat: archive or restore a channel (owners and admins)',
-  'channels.update': 'Chat: rename a channel or set its topic',
-  'databases.properties':
-    'Databases: change several properties in one step, such as swapping two names (db_property_update changes one at a time)',
-  'deleteForever.remove':
-    'Delete forever: issues, channels and archived projects too (delete_forever takes docs, databases and boards)',
   'devmode.archiveSite': 'Dev mode sites: remove one',
   'devmode.saveSite': 'Dev mode sites: add and change one',
-  'folders.setAccess': 'restrict a folder to some members',
   'github.acceptProposals':
     'GitHub: accept what merged before a repository was connected (issue_update sets the status, but cannot link the pull request)',
   'github.availableRepos': 'GitHub: list the repositories the installation can reach',
@@ -219,7 +219,6 @@ const TO_BUILD: Record<string, string> = {
   'members.remove': 'Roles: remove someone from the workspace',
   'members.setAccess': 'Roles: set what someone can reach in a project',
   'members.setRole': "Roles: change someone's role",
-  'messages.shareMention': 'let someone a message mentioned into its channel',
   'releaseFeeds.retry': 'Releases: send again the changes a repository stopped sending (owners and admins)',
   'releaseFeeds.set': 'Releases: choose what a repository sends to a linked product (owners and admins)',
   'rooms.createCode': 'Invites: make a room code',
@@ -229,7 +228,6 @@ const TO_BUILD: Record<string, string> = {
   'whatChanged.link': 'Releases: link a project to an existing product',
   'whatChanged.products': 'Releases: list the products a project could link to',
   'whatChanged.unlink': 'Releases: unlink a project',
-  'workspaces.update': 'Workspace settings: change them',
 };
 
 const lists = { AGENT, PEOPLE, TO_BUILD };

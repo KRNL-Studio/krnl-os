@@ -36,6 +36,7 @@ import {
   type Perms,
 } from './lib/access';
 import { assertFoldersSettled } from './lib/moves';
+import { deciderFor } from './deleteForever';
 import { shownStatus } from '../shared/knowledgeStatus';
 import { deviceFor } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
@@ -191,35 +192,40 @@ export const setAccess = mutation({
   args: { folderId: v.id('folders'), members: v.union(v.array(v.id('members')), v.null()) },
   returns: v.null(),
   handler: async (ctx, { folderId, members }) => {
-    const me = await signedIn(ctx, folderId);
-    const { f, all } = await organisable(ctx, me, folderId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can choose who sees a folder');
-    if (members === null) {
-      await ctx.db.patch('folders', folderId, { restrictedTo: undefined });
-      return null;
-    }
-    const above = audienceOf(all, f.parentId);
-    const before = new Set(f.restrictedTo ?? []);
-    const out: Id<'members'>[] = [];
-    for (const id of new Set(members)) {
-      const m = await ctx.db.get('members', id);
-      if (!m || m.workspaceId !== f.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
-      // An archived agent keeps the access it had until a save leaves it out (the dialog lists it, marked archived),
-      // and is never let in afresh.
-      if (m.archivedAt && !before.has(id)) fail('bad_request', `${m.name} is archived. Restore it on the Agents page first.`);
-      if (above !== 'all' && !above.has(id) && !isAdmin(m)) fail('bad_request', `${m.name} cannot see the folder this one is in`);
-      // An agent sees only what its device owner can too (the owner holds its key), so the owner comes first.
-      if (m.kind === 'agent') {
-        const owner = (await deviceFor(ctx, m))?.owner;
-        if (!owner) fail('bad_request', `${m.name} has no connected device with an owner here, so it cannot be let in`);
-        if (!isAdmin(owner) && !members.includes(owner._id)) fail('bad_request', `Add ${owner.name} first, or pick an agent on a device they own`);
-      }
-      out.push(id);
-    }
-    await ctx.db.patch('folders', folderId, { restrictedTo: out.slice(0, 500) });
+    await setFolderAccess(ctx, await signedIn(ctx, folderId), folderId, members);
     return null;
   },
 });
+
+/** Restrict a folder to some members, or open it to everyone with access to its project (null): the browser, and
+ *  agents over the API. An agent decides as its device's owner, never in a run (deciderFor). */
+export async function setFolderAccess(ctx: MutationCtx, me: Doc<'members'>, folderId: Id<'folders'>, members: Id<'members'>[] | null) {
+  const { f, all } = await organisable(ctx, me, folderId);
+  if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can choose who sees a folder');
+  if (members === null) {
+    await ctx.db.patch('folders', folderId, { restrictedTo: undefined });
+    return;
+  }
+  const above = audienceOf(all, f.parentId);
+  const before = new Set(f.restrictedTo ?? []);
+  const out: Id<'members'>[] = [];
+  for (const id of new Set(members)) {
+    const m = await ctx.db.get('members', id);
+    if (!m || m.workspaceId !== f.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
+    // An archived agent keeps the access it had until a save leaves it out (the dialog lists it, marked archived),
+    // and is never let in afresh.
+    if (m.archivedAt && !before.has(id)) fail('bad_request', `${m.name} is archived. Restore it on the Agents page first.`);
+    if (above !== 'all' && !above.has(id) && !isAdmin(m)) fail('bad_request', `${m.name} cannot see the folder this one is in`);
+    // An agent sees only what its device owner can too (the owner holds its key), so the owner comes first.
+    if (m.kind === 'agent') {
+      const owner = (await deviceFor(ctx, m))?.owner;
+      if (!owner) fail('bad_request', `${m.name} has no connected device with an owner here, so it cannot be let in`);
+      if (!isAdmin(owner) && !members.includes(owner._id)) fail('bad_request', `Add ${owner.name} first, or pick an agent on a device they own`);
+    }
+    out.push(id);
+  }
+  await ctx.db.patch('folders', folderId, { restrictedTo: out.slice(0, 500) });
+}
 
 /** Delete a folder. Nothing in it is lost: its folders and everything filed in it move up to its parent. */
 export const remove = mutation({

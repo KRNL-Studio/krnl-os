@@ -19,6 +19,7 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`db_templates`](#db_templates) | reads | read | yes |
 | [`db_property_update`](#db_property_update) | writes | no | yes |
 | [`db_property_remove`](#db_property_remove) | writes | no | yes |
+| [`db_properties_update`](#db_properties_update) | writes | no | yes |
 | [`db_properties_order`](#db_properties_order) | writes | no | yes |
 | [`db_property_convert`](#db_property_convert) | writes | no | yes |
 | [`db_property_convert_cancel`](#db_property_convert_cancel) | writes | no | yes |
@@ -65,6 +66,7 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`work_queue`](#work_queue) | reads | no | yes |
 | [`work_result`](#work_result) | writes | no | yes |
 | [`projects`](#projects) | reads | read | yes |
+| [`workspace_update`](#workspace_update) | writes | no | yes |
 | [`project_update`](#project_update) | writes | no | yes |
 | [`project_add`](#project_add) | writes | no | yes |
 | [`members`](#members) | reads | no | yes |
@@ -72,8 +74,11 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`folder_add`](#folder_add) | writes | no | yes |
 | [`folder_update`](#folder_update) | writes | no | yes |
 | [`folder_delete`](#folder_delete) | writes | no | yes |
+| [`folder_access`](#folder_access) | writes | no | yes |
 | [`file`](#file) | writes | no | yes |
 | [`channel_add`](#channel_add) | writes | no | yes |
+| [`channel_update`](#channel_update) | writes | no | yes |
+| [`mention_share`](#mention_share) | writes | no | yes |
 | [`docs`](#docs) | reads | read | yes |
 | [`doc_read`](#doc_read) | reads | read | yes |
 | [`doc_write`](#doc_write) | writes | write | yes |
@@ -147,6 +152,15 @@ Remove a property and its values from every row. The title property stays.
 | `database` | string | yes | Database ID from db_list. |
 | `property` | string | no | Property name or ID from db_schema. |
 | `property_id` | string | no | The property by its ID alone, in place of property: for one whose name is another property’s ID. |
+
+## db_properties_update
+
+Change several properties in one step: each change names a property and gives a new name or settings, as db_property_update does. They are read against the properties as they are now and saved together, so two can swap names. Needs edit access to docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `changes` | list of object | yes |  |
 
 ## db_properties_order
 
@@ -681,6 +695,14 @@ Every project you can see, with the GitHub repositories connected to it (where i
 | --- | --- | --- | --- |
 | `include_archived` | boolean | no |  |
 
+## workspace_update
+
+Change the workspace's settings, as its Settings page does: its name. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `name` | string | yes | At most 60 characters, once trimmed. |
+
 ## project_update
 
 Rename a project, or change its key, colour or description, or set its status. Archiving is undone by setting it to active again. A new key changes every issue key in the project (VAL-3 becomes NEW-3), so links and branches that name the old keys stop matching. Needs edit access to the project's issues. Working rules are written by people, so an agent cannot change them here or anywhere.
@@ -748,6 +770,16 @@ Delete a folder. Nothing in it is lost: its folders and everything filed in it m
 | `project` | string | yes |  |
 | `folder` | string | yes | Folder path or id. |
 
+## folder_access
+
+Choose who sees a folder: only the members you list (owners and admins always do), or, with members null, everyone with access to its project. An agent goes in only beside its device's owner, and nobody goes in who cannot see the folder above. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `folder` | string | yes | Folder path or id. |
+| `members` | array or null | yes | Names or member ids; null opens it to the whole project. |
+
 ## file
 
 Put one issue, doc, board, channel or database in a folder of its project. folder "" takes it out.
@@ -772,6 +804,27 @@ Add a chat channel to a project.
 | `name` | string | yes |  |
 | `topic` | string | no |  |
 | `folder` | string | no |  |
+
+## channel_update
+
+Rename a channel, set its topic, or archive or restore it. Renaming and the topic need edit access to chat where it is. Archiving or restoring is an owner's or admin's decision: you make it as your device's owner, never in a run. Every room keeps its #general.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `channel` | string | yes | Channel id, or its name (give project for a project's channel). An archived one by name only when no other has it. |
+| `project` | string | no |  |
+| `name` | string | no | The new name: at most 40 characters. It is made lower case, with hyphens for spaces. |
+| `topic` | string | no | At most 200 characters; "" clears it. |
+| `archived` | boolean | no | true archives it (it leaves every list and takes no messages); false restores it. |
+
+## mention_share
+
+Let someone a message mentioned, who cannot see its channel, into it, and tell them. They get chat access to the project if they had none, and a place in each folder above the channel that kept them out. Only people, not agents, and only in a project's channel. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `message` | string | yes | The message id, from post or messages. |
+| `member` | string | yes | The person it mentioned: a name or member id. |
 
 ## docs
 
@@ -1083,13 +1136,14 @@ Rename a page, set its icon or font, or archive or restore it. Archiving takes i
 
 ## delete_forever
 
-Delete a doc, database or board for good, with everything in it: pages beneath it, rows, revisions and files. It cannot be undone; archiving can. Give its exact title or name as confirm. You need edit access where it is, and must have made it unless your device owner is an owner or admin. Never available in a run.
+Delete a doc, database, board, channel, issue or archived project for good, with everything in it: pages beneath it, rows, revisions, messages and files. It cannot be undone; archiving can. Give its exact name as confirm. For a doc, database, board or issue you need edit access where it is, and must have made it unless your device owner is an owner or admin. A channel or project needs your device owner to be an owner or admin; a project must be archived, with its Releases and docs unlinked, first. Never available in a run.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `kind` | `doc` or `database` or `board` | yes |  |
-| `id` | string | yes | Its id, from docs, db_list or boards. |
-| `confirm` | string | yes | Its exact title or name. |
+| `kind` | `doc` or `database` or `board` or `channel` or `issue` or `project` | yes |  |
+| `id` | string | yes | A doc, database or board by id (from docs, db_list or boards); a channel by id or name (give project); an issue by key or id; a project by name, key or id. |
+| `project` | string | no | The project a channel named by name is in. |
+| `confirm` | string | yes | Its exact title or name: a channel as #name, an issue as its key (KOB-12). |
 
 ## doc_revisions
 

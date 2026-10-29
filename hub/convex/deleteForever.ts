@@ -41,6 +41,12 @@ export const IN_A_RUN = 'A run cannot delete anything for good. Archive it inste
 const SOMEONE_ELSES_RUN =
   'A run someone else started is going on this device, so nothing can be deleted for good from it until that run ends.';
 
+/** The same rule for an owner's or admin's other decisions an agent makes as its device's owner (KOB-9): roles, who
+ *  sees a folder or channel, workspace settings, Releases, GitHub and dev mode sites. */
+export const DECIDE_IN_A_RUN = 'This is an owner’s or admin’s decision, which a run cannot make. Ask a person, or do it outside a run.';
+const DECIDE_SOMEONE_ELSES_RUN =
+  'A run someone else started is going on this device, so it cannot make an owner’s or admin’s decision until that run ends.';
+
 type Item = { row: Doc<TableNames>; name: string; workspaceId: Doc<'workspaces'>['_id'] };
 
 /** The thing a target names, and the name a person types to confirm. Null when it is gone. */
@@ -79,12 +85,13 @@ async function itemOf(ctx: QueryCtx, t: Target): Promise<Item | null> {
  * deletes for good, and neither does one whose device holds a run someone else started. Deleting a chat
  * message is for good too, so the agent API's delete_message asks here as well.
  */
-export async function deciderFor(ctx: QueryCtx, me: Doc<'members'>): Promise<Doc<'members'>> {
+export async function deciderFor(ctx: QueryCtx, me: Doc<'members'>, why: 'delete' | 'decide' = 'delete'): Promise<Doc<'members'>> {
   if (me.kind === 'human') return me;
-  if (sealedRun(ctx, me)) fail('forbidden', IN_A_RUN);
+  const [inRun, theirs] = why === 'delete' ? [IN_A_RUN, SOMEONE_ELSES_RUN] : [DECIDE_IN_A_RUN, DECIDE_SOMEONE_ELSES_RUN];
+  if (sealedRun(ctx, me)) fail('forbidden', inRun);
   const [owner, ...starters] = await partiesOf(ctx, me);
-  if (!owner) fail('forbidden', IN_A_RUN);
-  if (starters.length) fail('forbidden', SOMEONE_ELSES_RUN);
+  if (!owner) fail('forbidden', inRun);
+  if (starters.length) fail('forbidden', theirs);
   return owner;
 }
 
