@@ -1989,7 +1989,9 @@ function syncMounted(refresh = false) {
   const need = cardsNear(MOUNT_MARGIN);
   const keep = cardsNear(KEEP_MARGIN);
   // The card being edited or selected stays put wherever the camera goes.
-  if (Atlas.sel.cardId) { need.add(Atlas.sel.cardId); keep.add(Atlas.sel.cardId); }
+  // A card inside another is drawn by the one holding it, so that is the one to keep.
+  const held = Atlas.sel.cardId && rootCardId(Atlas.sel.cardId);
+  if (held) { need.add(held); keep.add(held); }
   for (const id of pinned) { need.add(id); keep.add(id); }
 
   for (const id of [...mountedEls.keys()]) if (!keep.has(id)) unmountCard(id);
@@ -3255,6 +3257,7 @@ const MENU = {
     camera.fit(); flash('Arranged by arrows');
   },
   fit: () => camera.fit(),
+  find: () => openFind(),
   zoomSelection: () => {
     const cards = actedOn();
     if (!cards.length) { flash('Select a card to zoom to'); return; }
@@ -4484,6 +4487,7 @@ function wire() {
          here loses the word being written. */
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.target.blur(); return; }
+      if (bindingFor(e)?.cmd === 'find') { e.preventDefault(); e.target.blur(); runCommand('find'); return; }
 
       /* Bold, italic and underline only where the board keeps them (KOB-92). In a
          list line or code the browser would style the words on screen and the board
@@ -4875,6 +4879,7 @@ const BINDINGS = [
   { cmd: 'toggleSide', code: 'Backslash', mod: true },
   { cmd: 'connect', key: 'c' },
   { cmd: 'zoomSelection', code: 'Digit2', shift: true },
+  { cmd: 'find', key: 'f', mod: true },
 ];
 
 const bindingFor = e => BINDINGS.find(b =>
@@ -4928,6 +4933,7 @@ const KEYS = [
     ['Fit the whole board', 'fit'],
     ['Zoom to the selection', 'zoomSelection'],
     ['Actual size', 'zoom100'],
+    ['Find on this board', 'find'],
   ]],
   ['Writing', [
     ['Edit the selected card', '↩'],
@@ -4995,6 +5001,169 @@ function flash(msg) {
   el.textContent = msg; el.classList.add('on');
   clearTimeout(flash._t);
   flash._t = setTimeout(() => el.classList.remove('on'), 1800);
+}
+
+// ---------------------------------------------------------------- find
+
+/* Find on this board (KOB-102). A big board mounts only the cards near the view, so the
+   browser's own Find cannot see most of it. This looks through the board itself: every
+   card and the cards inside it, the parts of toggles included. */
+const FIND_SHOWN = 50;
+let found = [], foundAt = 0;
+
+/** Lower case, without accents, one character for each, so a place in it is the same place
+    in the text. */
+function foldText(text) {
+  if (/^[\x00-\x7f]*$/.test(text)) return text.toLowerCase();
+  let out = '';
+  for (const ch of text) {
+    const f = ch.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+    out += f.length === ch.length ? f : ch;
+  }
+  return out;
+}
+
+/** The words a card shows itself, without the cards inside it. */
+function cardWords(c) {
+  const out = [];
+  for (const { cmp } of allCmps(c)) {
+    for (const f of ['text', 'title', 'description', 'url', 'body', 'boardName']) {
+      if (typeof cmp[f] === 'string' && cmp[f]) out.push(cmp[f]);
+    }
+    for (const item of Array.isArray(cmp.items) ? cmp.items : []) if (typeof item === 'string' && item) out.push(item);
+  }
+  return out.join('\n');
+}
+
+/** Every card holding all the words asked for, top to bottom, then left to right. */
+function findCards(query) {
+  const words = foldText(query).split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const out = [];
+  const walk = (cards, root) => {
+    for (const c of cards) {
+      const text = cardWords(c), folded = foldText(text);
+      if (words.every(w => folded.includes(w))) out.push({ id: c.id, root: root || c, text, folded, words, at: folded.indexOf(words[0]) });
+      if (c.children?.length) walk(c.children, root || c);
+    }
+  };
+  walk(Atlas.board.cards, null);
+  return out.sort((a, b) => a.root.y - b.root.y || a.root.x - b.root.x);
+}
+
+/** The line of the card the first word is on, cut to fit, with every word asked for marked. */
+function findSnippet(r) {
+  const at = r.at;
+  const lineStart = r.text.lastIndexOf('\n', at) + 1;
+  let lineEnd = r.text.indexOf('\n', at);
+  if (lineEnd < 0) lineEnd = r.text.length;
+  const from = Math.max(lineStart, at - 30), to = Math.min(lineEnd, Math.max(at + 90, from + 120));
+  const text = r.text.slice(from, to), folded = r.folded.slice(from, to);
+  const marks = [];
+  for (const w of r.words) {
+    for (let i = folded.indexOf(w); i >= 0; i = folded.indexOf(w, i + w.length)) marks.push([i, i + w.length]);
+  }
+  marks.sort((a, b) => a[0] - b[0]);
+  let html = from > lineStart ? '…' : '', last = 0;
+  for (const [a, b] of marks) {
+    if (a < last) continue;
+    html += esc(text.slice(last, a)) + '<mark>' + esc(text.slice(a, b)) + '</mark>';
+    last = b;
+  }
+  return html + esc(text.slice(last)) + (to < lineEnd ? '…' : '');
+}
+
+const findEl = id => document.getElementById(id);
+const findOpen = () => !findEl('find').hidden;
+
+function openFind() {
+  if (Present.on) return;
+  findEl('find').hidden = false;
+  const input = findEl('findInput');
+  input.focus();
+  input.select();
+  runFind();
+}
+
+function closeFind() {
+  findEl('find').hidden = true;
+  findEl('findInput').blur();
+}
+
+/** Look again, keeping the card that was picked if it still matches. */
+function runFind() {
+  const keep = found[foundAt]?.id;
+  found = findCards(findEl('findInput').value);
+  foundAt = Math.max(0, found.findIndex(r => r.id === keep));
+  drawFind();
+}
+
+function drawFind() {
+  const input = findEl('findInput'), list = findEl('findList');
+  const asked = input.value.trim();
+  findEl('findCount').textContent = !asked ? '' : !found.length ? 'No cards' : found.length === 1 ? '1 card' : `${found.length} cards`;
+  const shown = found.slice(0, FIND_SHOWN);
+  list.innerHTML = shown.map((r, i) => {
+    // Found below the card's first line: the first line says which card it is.
+    const card = r.text.lastIndexOf('\n', r.at) >= 0 ? `<span class="fcard">${esc(r.text.split('\n')[0].slice(0, 80))}</span>` : '';
+    return `<div role="option" id="find-${i}" class="fres" data-i="${i}" aria-selected="${i === foundAt}"><span class="fsnip">${findSnippet(r)}</span>${card}</div>`;
+  }).join('') + (found.length > FIND_SHOWN ? `<div class="fmore">${found.length - FIND_SHOWN} more. Add a word to narrow it down.</div>` : '');
+  list.hidden = !shown.length;
+  input.setAttribute('aria-expanded', shown.length ? 'true' : 'false');
+  if (shown.length) input.setAttribute('aria-activedescendant', `find-${foundAt}`);
+  else input.removeAttribute('aria-activedescendant');
+  list.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+}
+
+/** Bring a found card into view and select it. Far out, or too big for the view (a phone),
+    it comes in whole, at a size you can read. */
+function goToFound(i) {
+  const r = found[i];
+  if (!r || !Atlas.card(r.id) || !Atlas.card(r.root.id)) { runFind(); return; }
+  foundAt = i;
+  const fits = (r.root._w || DEFAULT_W) * camera.z <= innerWidth - 140 && (r.root._h || 160) * camera.z <= innerHeight - 140;
+  if (camera.z < 0.5 || !fits) camera.fitTo([r.root], 1);
+  else camera.reveal(r.root);
+  Atlas.select(r.id, null);
+  drawFind();
+}
+
+function wireFind() {
+  const input = findEl('findInput'), list = findEl('findList');
+  input.addEventListener('input', runFind);
+  input.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const shown = Math.min(found.length, FIND_SHOWN);
+    if (e.key === 'Escape') { e.preventDefault(); closeFind(); return; }
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && shown) {
+      e.preventDefault();
+      foundAt = (foundAt + (e.key === 'ArrowDown' ? 1 : shown - 1)) % shown;
+      drawFind();
+      return;
+    }
+    // Enter goes to the card picked, and again to the next one, as a browser's Find does.
+    if (e.key === 'Enter' && shown) {
+      e.preventDefault();
+      const at = e.shiftKey ? (foundAt + shown - 1) % shown : foundAt;
+      goToFound(at);
+      if (!e.shiftKey) { foundAt = (at + 1) % shown; drawFind(); }
+      return;
+    }
+    // ⌘F again picks the words, so the next search can be typed straight away.
+    if (bindingFor(e)?.cmd === 'find') { e.preventDefault(); input.select(); }
+  });
+  // A press on a result must not take the caret out of the box first.
+  list.addEventListener('mousedown', e => e.preventDefault());
+  list.addEventListener('click', e => {
+    const row = e.target.closest('[data-i]');
+    if (!row) return;
+    goToFound(+row.dataset.i);
+    // On a phone the box covers the board: close it to show the card.
+    if (matchMedia('(max-width: 640px)').matches) closeFind();
+  });
+  findEl('findClose').onclick = closeFind;
+  // The board changing under an open search (someone else's edit, an undo) changes what it finds.
+  Atlas.on(() => { if (findOpen() && findEl('findInput').value.trim()) runFind(); });
 }
 
 // ---------------------------------------------------------------- the library
@@ -5073,6 +5242,7 @@ async function boot() {
   document.getElementById('keysHead').onclick = () => showKeys();
   document.getElementById('keysBtn').onclick = () => showKeys();
   document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
+  wireFind();
   labelShortcuts();
 
   Bridge.on('ops', ({ entries, initial }) => {

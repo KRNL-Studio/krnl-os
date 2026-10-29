@@ -45,7 +45,20 @@
   <button class="b ico" data-act="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
   <button class="b" data-act="fit" title="Fit the board (⌘0)">Fit</button>
   <span class="statsep"></span>
+  <button class="b ico" data-act="find" title="Find on this board" aria-label="Find on this board"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></svg></button>
   <button class="b ico" id="keysBtn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+</div>
+
+<!-- Find on this board: every card, mounted or not (KOB-102). -->
+<div id="find" role="search" aria-label="Find on this board" hidden>
+  <div class="frow">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></svg>
+    <input id="findInput" type="text" role="combobox" aria-label="Find on this board" placeholder="Find on this board"
+      aria-controls="findList" aria-expanded="false" aria-autocomplete="list" autocomplete="off" spellcheck="false" enterkeyhint="search">
+    <span id="findCount" aria-live="polite"></span>
+    <button class="b ico" id="findClose" title="Close (esc)" aria-label="Close Find">✕</button>
+  </div>
+  <div id="findList" role="listbox" aria-label="Cards that match" hidden></div>
 </div>
 
 <button id="toggleSide" title="Inspector (⌘\)" aria-label="Toggle the inspector">

@@ -99,7 +99,15 @@ link. `board-bench.mjs` reports `createToCaretMs.failed`, which should be 0.
   revert from History that a second page sees.
 - `board-phone.mjs --phone`: the owner edits at 390 px (KOB-89). A tap selects a card, a tap on its
   text writes there, Note adds a card, and swipes and pinches move only the camera. It sends real
-  touches through CDP (`Input.dispatchTouchEvent`), one or two fingers at a time.
+  touches through CDP (`Input.dispatchTouchEvent`), one or two fingers at a time. Every button on
+  the bar over a selected card is on screen (it wraps at phone width, KOB-152).
+- `board-find.mjs` (and `--phone`): Find on this board (KOB-102) on a 2,000-card board. The view
+  bar's "Find on this board" button and Ctrl+F (⌘F on a Mac) open a box (`#find`, a combobox named
+  "Find on this board" over a listbox of results). It searches the board's model, not the page, so
+  it finds cards that are not mounted, cards inside cards, and words without their accents. The
+  arrow keys move through the results, Enter goes to one (and again to the next), a click chooses
+  one, Escape closes. Choosing selects the card and brings it in whole; on a phone the box closes.
+  Start at 100% by the first card: a board opens fitted, and then every card is mounted.
 
 ## The usability fixes
 
