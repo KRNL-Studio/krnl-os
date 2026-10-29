@@ -42,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['invites','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
+const READ_ACTIONS = new Set(['invites','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -298,6 +298,31 @@ const tools = [
     member: { type: 'string', description: 'A name or member id.' },
     confirm: { type: 'string', description: 'Their exact name.' },
   }, ['member', 'confirm']),
+  T('devmode_sites', 'A project\'s dev mode sites: the addresses where people pin feedback onto the page itself, filed as issues, with the folder, assignee and priority those issues get. canManage says whether you may change them.', { project: { type: 'string', description: 'Project name, key or ID.' } }, ['project']),
+  T('devmode_site_save', 'Add a dev mode site to a project, or change one you name as site. Fields you leave out keep what the site has; folder or assignee null clears it. Origins are exact: https://host, or http://localhost:port on this machine, and one address belongs to one site in a project. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', {
+    project: { type: 'string', description: 'Project name, key or ID.' },
+    site: { type: 'string', description: 'The site to change, by name or id. Leave it out to add one.' },
+    name: { type: 'string', description: 'At most 80 characters.' },
+    origins: { type: 'array', items: { type: 'string' }, description: 'Where the site runs, like https://staging.example.com. At most 20.' },
+    folder: { type: ['string', 'null'], description: 'Folder path or id its pins are filed in.' },
+    assignee: { type: ['string', 'null'], description: 'Who its pins are given to: a name or member id.' },
+    priority: { type: ['integer', 'null'], minimum: 0, maximum: 4, description: '0 none, 1 urgent, 2 high, 3 medium, 4 low' },
+  }, ['project']),
+  T('devmode_site_remove', 'Remove a dev mode site. Its frame stops loading and every connection to it fails at once; the issues it filed stay. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, site: { type: 'string', description: 'Name or id.' } }, ['project', 'site']),
+  T('github_status', 'A project\'s GitHub connection: its repositories and whether their pull requests move issues, the GitHub accounts KRNL OS is installed on, and strays (repositories no project is connected to whose pull requests name this project\'s issues). canManage says whether you may change it.', { project: { type: 'string', description: 'Project name, key or ID.' } }, ['project']),
+  T('github_repos', 'The repositories KRNL OS\'s GitHub App can reach for a project, from GitHub itself, and which are connected. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' } }, ['project']),
+  T('github_link', 'Connect a repository to a project, so pull requests and commits that name its issues link to them and move them. Pull requests merged in the last 30 days that finish an open issue come back as proposals (github_proposals). It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, repo: { type: 'string', description: 'The repository\'s full name, like rohit3a/krnl-os.' } }, ['project', 'repo']),
+  T('github_unlink', 'Disconnect a repository from a project. What it already linked stays, as a record of the work. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, repo: { type: 'string', description: 'The repository\'s full name, like rohit3a/krnl-os.' } }, ['project', 'repo']),
+  T('github_automation', 'Whether a connected repository\'s pull requests move this project\'s issues: opened to In progress, merged to Done (or In review when the issue has a Done when list). It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, repo: { type: 'string', description: 'The repository\'s full name, like rohit3a/krnl-os.' }, automation: { type: 'boolean' } }, ['project', 'repo', 'automation']),
+  T('github_no_repository', 'Say a project has no code, so it needs no repository and its page stops asking for one. false undoes it. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, no_repository: { type: 'boolean' } }, ['project', 'no_repository']),
+  T('github_dismiss_stray', 'Say a repository whose pull requests named this project\'s issues is not for this project, so its page stops showing it. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, stray: { type: 'string', description: 'Its id from github_status.' } }, ['project', 'stray']),
+  T('github_import_issues', 'Copy a connected repository\'s open GitHub issues into the project, once each: ones already copied are skipped. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, repo: { type: 'string', description: 'The repository\'s full name, like rohit3a/krnl-os.' } }, ['project', 'repo']),
+  T('github_proposals', 'Pull requests merged before a repository was connected that say they finish an issue here that is still open, newest first, and where accepting each moves its issue.', { project: { type: 'string', description: 'Project name, key or ID.' } }, ['project']),
+  T('github_proposals_decide', 'Accept proposals, which links each pull request to its issue and moves the issue as the merge would have, or dismiss them, which moves nothing. Needs edit on the issues.', {
+    project: { type: 'string', description: 'Project name, key or ID.' },
+    accept: { type: 'array', items: { type: 'string' }, description: 'Proposal ids from github_proposals. At most 50.' },
+    dismiss: { type: 'array', items: { type: 'string' }, description: 'Proposal ids from github_proposals. At most 50.' },
+  }, ['project']),
   T('folders', 'Folders you can see, as paths ("Marketing / Campaigns"), in one project or all.', { project: { type: 'string' } }),
   T('folder_add', 'Add a folder to a project; parent nests it in another.', {
     project: { type: 'string' },

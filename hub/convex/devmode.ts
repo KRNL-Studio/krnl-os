@@ -21,6 +21,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { pinEvidence, pinPage, pinTarget } from './schema';
 import { access, atLeast, fail, isAdmin, liveProject, memberOf, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
+import { deciderFor } from './deleteForever';
 import { createIssue } from './issues';
 import { newSecret, sha256 } from './keys';
 import { takeVisible } from './lib/scan';
@@ -77,27 +78,32 @@ const siteOut = v.object({
 export const sites = query({
   args: { projectId: v.id('projects') },
   returns: v.object({ sites: v.array(siteOut), canManage: v.boolean() }),
-  handler: async (ctx, { projectId }) => {
-    const project = await ctx.db.get('projects', projectId);
-    const me = project && (await memberOf(ctx, project.workspaceId));
-    if (!project || !me || !atLeast((await access(ctx, me).perms(projectId)).issues, 'view'))
-      return { sites: [], canManage: false };
-    const { rows } = await takeVisible(
-      ctx.db.query('sites').withIndex('by_projectId', (q) => q.eq('projectId', projectId)),
-      50,
-      (s) => !s.archived,
-    );
-    const out = rows.map((s) => ({
-      _id: s._id,
-      name: s.name,
-      origins: s.origins,
-      folderId: s.folderId,
-      assigneeId: s.assigneeId,
-      priority: s.priority,
-    }));
-    return { sites: out, canManage: isAdmin(me) };
-  },
+  handler: async (ctx, { projectId }) => await sitesFor(ctx, projectId),
 });
+
+/** A project's sites: the browser's, or an agent's with `as` (KOB-138), which may manage them when its device's owner
+ *  may, outside a run. */
+export async function sitesFor(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {
+  const project = await ctx.db.get('projects', projectId);
+  const me = project && (as ?? (await memberOf(ctx, project.workspaceId)));
+  if (!project || !me || project.workspaceId !== me.workspaceId || !atLeast((await access(ctx, me).perms(projectId)).issues, 'view'))
+    return { sites: [], canManage: false };
+  const { rows } = await takeVisible(
+    ctx.db.query('sites').withIndex('by_projectId', (q) => q.eq('projectId', projectId)),
+    50,
+    (s) => !s.archived,
+  );
+  const out = rows.map((s) => ({
+    _id: s._id,
+    name: s.name,
+    origins: s.origins,
+    folderId: s.folderId,
+    assigneeId: s.assigneeId,
+    priority: s.priority,
+  }));
+  const decider = as ? await deciderFor(ctx, as, 'decide').catch(() => null) : me;
+  return { sites: out, canManage: !!decider && isAdmin(decider) };
+}
 
 /** Whether this server can sign dev mode passes (ATLAS_DEVMODE_KEYS). The key set is public anyway
  *  (/.well-known/devmode-jwks.json), so anyone may ask. The Dev mode page says so when it cannot. */
@@ -110,13 +116,24 @@ export const signing = query({
   },
 });
 
-async function manager(ctx: MutationCtx, projectId: Id<'projects'>) {
+async function manager(ctx: MutationCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {
   const project = await liveProject(ctx, projectId);
-  if (!project) fail('not_found', 'No such project');
-  const me = await requireMember(ctx, project.workspaceId);
-  if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can manage dev mode sites');
+  if (!project || (as && project.workspaceId !== as.workspaceId)) fail('not_found', 'No such project');
+  const me = as ?? (await requireMember(ctx, project.workspaceId));
+  // Managing sites is an owner's or admin's decision: an agent makes it as its device's owner, never in a run (KOB-138).
+  if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can manage dev mode sites');
   return { project, me };
 }
+
+export type SiteArgs = {
+  projectId: Id<'projects'>;
+  siteId?: Id<'sites'>;
+  name: string;
+  origins: string[];
+  folderId?: Id<'folders'>;
+  assigneeId?: Id<'members'>;
+  priority?: number;
+};
 
 /** Add or change a site. Origins are exact (scheme, host and port); http only on this machine. */
 export const saveSite = mutation({
@@ -130,56 +147,59 @@ export const saveSite = mutation({
     priority: v.optional(v.number()),
   },
   returns: v.id('sites'),
-  handler: async (ctx, a) => {
-    const { project, me } = await manager(ctx, a.projectId);
-    if (a.priority !== undefined && !(Number.isInteger(a.priority) && a.priority >= 0 && a.priority <= 4))
-      fail('bad_request', 'Priority must be a whole number from 0 (none) to 4 (low)');
-    const name = clip(a.name.trim(), 80);
-    if (!name) fail('bad_request', 'Give the site a name');
-    const origins: string[] = [];
-    for (const raw of a.origins) {
-      if (!raw.trim()) continue;
-      const origin = cleanOrigin(raw);
-      if (!origin)
-        fail(
-          'bad_request',
-          `${clip(raw, 100)} is not an origin. Use https://host, or http://localhost:port on this machine.`,
-        );
-      if (!origins.includes(origin)) origins.push(origin);
-    }
-    if (!origins.length) fail('bad_request', 'Add the address the site runs at');
-    if (origins.length > ORIGINS_MAX) fail('bad_request', `A site can have at most ${ORIGINS_MAX} addresses`);
-    // One address belongs to one site in a project, so its pins have one home.
-    const { rows: others } = await takeVisible(
-      ctx.db.query('sites').withIndex('by_projectId', (q) => q.eq('projectId', project._id)),
-      50,
-      (s) => !s.archived && s._id !== a.siteId,
-    );
-    for (const o of others) {
-      const taken = origins.find((x) => o.origins.includes(x));
-      if (taken) fail('bad_request', `${taken} is already on ${o.name}`);
-    }
-    if (a.folderId) await visibleFolder(access(ctx, me), a.folderId, project._id);
-    if (
-      a.assigneeId &&
-      !(await assignee(ctx, project.workspaceId, { projectId: project._id, folderId: a.folderId }, a.assigneeId))
-    )
-      fail('bad_request', 'That person or agent cannot see issues where this site files them');
-    // None is the absence of a priority, as on an issue that never had one set.
-    const fields = { name, origins, folderId: a.folderId, assigneeId: a.assigneeId, priority: a.priority || undefined };
-    if (!a.siteId)
-      return await ctx.db.insert('sites', {
-        workspaceId: project.workspaceId,
-        projectId: project._id,
-        createdBy: me._id,
-        ...fields,
-      });
-    const site = await ctx.db.get('sites', a.siteId);
-    if (!site || site.projectId !== project._id || site.archived) fail('not_found', 'No such site');
-    await ctx.db.patch('sites', site._id, fields);
-    return site._id;
-  },
+  handler: async (ctx, a) => await saveSiteFor(ctx, a),
 });
+
+/** Add or change a site: the browser, and agents over the API with `as` (KOB-138). */
+export async function saveSiteFor(ctx: MutationCtx, a: SiteArgs, as?: Doc<'members'>) {
+  const { project, me } = await manager(ctx, a.projectId, as);
+  if (a.priority !== undefined && !(Number.isInteger(a.priority) && a.priority >= 0 && a.priority <= 4))
+    fail('bad_request', 'Priority must be a whole number from 0 (none) to 4 (low)');
+  const name = clip(a.name.trim(), 80);
+  if (!name) fail('bad_request', 'Give the site a name');
+  const origins: string[] = [];
+  for (const raw of a.origins) {
+    if (!raw.trim()) continue;
+    const origin = cleanOrigin(raw);
+    if (!origin)
+      fail(
+        'bad_request',
+        `${clip(raw, 100)} is not an origin. Use https://host, or http://localhost:port on this machine.`,
+      );
+    if (!origins.includes(origin)) origins.push(origin);
+  }
+  if (!origins.length) fail('bad_request', 'Add the address the site runs at');
+  if (origins.length > ORIGINS_MAX) fail('bad_request', `A site can have at most ${ORIGINS_MAX} addresses`);
+  // One address belongs to one site in a project, so its pins have one home.
+  const { rows: others } = await takeVisible(
+    ctx.db.query('sites').withIndex('by_projectId', (q) => q.eq('projectId', project._id)),
+    50,
+    (s) => !s.archived && s._id !== a.siteId,
+  );
+  for (const o of others) {
+    const taken = origins.find((x) => o.origins.includes(x));
+    if (taken) fail('bad_request', `${taken} is already on ${o.name}`);
+  }
+  if (a.folderId) await visibleFolder(access(ctx, me), a.folderId, project._id);
+  if (
+    a.assigneeId &&
+    !(await assignee(ctx, project.workspaceId, { projectId: project._id, folderId: a.folderId }, a.assigneeId))
+  )
+    fail('bad_request', 'That person or agent cannot see issues where this site files them');
+  // None is the absence of a priority, as on an issue that never had one set.
+  const fields = { name, origins, folderId: a.folderId, assigneeId: a.assigneeId, priority: a.priority || undefined };
+  if (!a.siteId)
+    return await ctx.db.insert('sites', {
+      workspaceId: project.workspaceId,
+      projectId: project._id,
+      createdBy: me._id,
+      ...fields,
+    });
+  const site = await ctx.db.get('sites', a.siteId);
+  if (!site || site.projectId !== project._id || site.archived) fail('not_found', 'No such site');
+  await ctx.db.patch('sites', site._id, fields);
+  return site._id;
+}
 
 /** Removing a site stops dev mode on it at once: its frame stops loading and every connection fails. */
 export const archiveSite = mutation({
@@ -188,11 +208,16 @@ export const archiveSite = mutation({
   handler: async (ctx, { siteId }) => {
     const site = await ctx.db.get('sites', siteId);
     if (!site) fail('not_found', 'No such site');
-    await manager(ctx, site.projectId);
-    await ctx.db.patch('sites', siteId, { archived: true });
+    await archiveSiteFor(ctx, site);
     return null;
   },
 });
+
+/** Remove a site: the browser, and agents over the API with `as` (KOB-138). */
+export async function archiveSiteFor(ctx: MutationCtx, site: Doc<'sites'>, as?: Doc<'members'>) {
+  await manager(ctx, site.projectId, as);
+  await ctx.db.patch('sites', site._id, { archived: true });
+}
 
 /** A member a pin can be given to: in the workspace, not archived, and able to see issues where the site files them.
  *  A site whose assignee has since gone files its pins unassigned. */

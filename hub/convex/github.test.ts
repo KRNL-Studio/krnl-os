@@ -850,3 +850,60 @@ test('an owner or admin can say a project has no code', async () => {
   await owner.mutation(api.github.setNoRepository, { projectId, noRepository: false });
   expect((await owner.query(api.github.forProject, { projectId }))!.noRepository).toBe(false);
 });
+
+test('an agent connects a repository by its name, imports its issues and settles what merged before, as its device owner (KOB-140)', async () => {
+  const { t, owner, ws, projectId, ownerId, one, issue } = await world();
+  await t.run((ctx) =>
+    ctx.db.insert('githubInstallations', { workspaceId: ws, installationId: INSTALLATION, account: 'krnl', accountType: 'Organization', addedBy: ownerId }),
+  );
+  const merged = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+  fakeGitHub({
+    [`POST /app/installations/${INSTALLATION}/access_tokens`]: { token: 'inst-token' },
+    'GET /installation/repositories': { repositories: [REPO, { ...REPO, id: 502, full_name: 'krnl/site', private: false }] },
+    [`GET /repositories/${REPO.id}`]: REPO,
+    'GET /repos/krnl/atlas/pulls?state=closed': [
+      { number: 187, title: 'ATL-1: Webhooks', body: null, html_url: 'https://github.com/krnl/atlas/pull/187', user: { login: 'priya' }, head: { ref: 'work' }, merged_at: merged, updated_at: merged },
+    ],
+    'GET /repos/krnl/atlas/issues?state=open': [
+      { number: 3, title: 'Crash on start', body: '', html_url: 'https://github.com/krnl/atlas/issues/3', user: { login: 'priya' }, labels: [], created_at: merged },
+    ],
+  });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
+  const call = async (action: string, args: object = {}) =>
+    (await (
+      await t.fetch('/api/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'codex@mac', action, args }),
+      })
+    ).json()) as { result?: any; error?: { message: string } };
+  await call('checkin');
+
+  expect((await call('github_repos', { project: 'Atlas' })).result).toEqual([
+    { repo: 'krnl/atlas', account: 'krnl', private: true, connected: false },
+    { repo: 'krnl/site', account: 'krnl', private: false, connected: false },
+  ]);
+  expect((await call('github_link', { project: 'Atlas', repo: 'krnl/nowhere' })).error?.message).toMatch(/cannot reach krnl\/nowhere/);
+  expect((await call('github_link', { project: 'Atlas', repo: 'KRNL/Atlas' })).result).toEqual({ repo: 'krnl/atlas', connected: true });
+  expect((await call('github_status', { project: 'ATL' })).result).toMatchObject({
+    canManage: true,
+    repos: [{ repo: 'krnl/atlas', automation: true }],
+    accounts: [{ account: 'krnl', type: 'Organization', suspended: false }],
+  });
+
+  // What merged before connecting comes back as a proposal, and accepting it moves the issue as the merge would have.
+  const { proposals } = (await call('github_proposals', { project: 'Atlas' })).result;
+  expect(proposals).toMatchObject([{ pull: 'krnl/atlas#187', issue: 'ATL-1', accepting: 'done' }]);
+  expect((await call('github_proposals_decide', { project: 'Atlas', accept: [proposals[0].id], dismiss: [proposals[0].id] })).error?.message).toMatch(/accepted and dismissed at once/);
+  expect((await call('github_proposals_decide', { project: 'Atlas', accept: [proposals[0].id] })).result).toEqual({ accepted: 1, dismissed: 0 });
+  expect((await issue(one)).status).toBe('done');
+
+  expect((await call('github_import_issues', { project: 'Atlas', repo: 'krnl/atlas' })).result).toEqual({ created: 1, skipped: 0, more: false });
+  expect((await call('github_import_issues', { project: 'Atlas', repo: 'krnl/site' })).error?.message).toMatch(/krnl\/site is not connected to this project. Connected: krnl\/atlas/);
+
+  expect((await call('github_automation', { project: 'Atlas', repo: 'krnl/atlas', automation: false })).result).toEqual({ repo: 'krnl/atlas', automation: false });
+  expect((await call('github_no_repository', { project: 'Atlas', no_repository: true })).result).toEqual({ project: 'Atlas', noRepository: true });
+  expect(await owner.query(api.github.forProject, { projectId })).toMatchObject({ noRepository: true, repos: [{ fullName: 'krnl/atlas', automation: false }] });
+  expect((await call('github_unlink', { project: 'Atlas', repo: 'krnl/atlas' })).result).toEqual({ ok: true, repo: 'krnl/atlas', connected: false });
+  expect((await owner.query(api.github.forProject, { projectId }))!.repos).toEqual([]);
+});

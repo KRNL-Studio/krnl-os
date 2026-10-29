@@ -21,6 +21,8 @@ export const AGENT_STATUS: Record<string, number> = {
 /** The tool behind each action, so a call over HTTP is held to the arguments its tool takes, as one over MCP is. */
 const TOOL_OF = new Map(createTools().map((t) => [t.action, t]));
 
+// The GitHub tools that ask GitHub itself, so they run as an action (github.ts, KOB-140).
+const GITHUB = ['github_repos', 'github_link', 'github_import_issues'];
 const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
 
 type Reply =
@@ -71,6 +73,11 @@ export const dispatch = internalAction({
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
         if (!ok) return limited(retryAfter, true);
         return { result: await ctx.runAction(internal.whatsTrue.agentCall, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
+      }
+      if (GITHUB.includes(action)) {
+        const { ok, retryAfter } = await limiter.limit(ctx, action === 'github_repos' ? 'agentRead' : 'agentWrite', { key: tokenHash });
+        if (!ok) return limited(retryAfter, action === 'github_repos');
+        return { result: await ctx.runAction(internal.github.agentCall, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       if (RICH.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });

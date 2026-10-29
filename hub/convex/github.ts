@@ -1,11 +1,14 @@
 import { v } from 'convex/values';
 import { paginationOptsValidator } from 'convex/server';
-import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
-import type { MutationCtx, QueryCtx } from './_generated/server';
+import { action, internalAction, internalMutation, internalQuery, mutation, query } from './_generated/server';
+import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, fail, isAdmin, liveProject, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, fail, isAdmin, liveProject, memberOf, REVOKED_CONNECTION, requireMember, visibleProjectIds } from './lib/access';
+import { deciderFor } from './deleteForever';
+import { callerFor, projectFor } from './agentApi';
+import { agentGrantLive } from './mcpOAuth';
 import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
@@ -33,20 +36,35 @@ const WEEK = 7 * 24 * 60 * 60_000;
 const STATE_TTL = 60 * 60_000;
 const REPOS_PER_PROJECT = 20;
 
-/** A project the signed-in member may connect repositories to: owners and admins. */
-async function managed(ctx: QueryCtx, projectId: Id<'projects'>) {
+/** A project an owner or admin manages GitHub for: the signed-in person's, or with `as` an agent's over the API, which
+ *  decides as its device's owner, never in a run (KOB-140). */
+async function managed(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {
   const project = await liveProject(ctx, projectId);
-  if (!project) fail('not_found', 'No such project');
-  const me = await requireMember(ctx, project.workspaceId);
-  if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can connect GitHub');
+  if (!project || (as && project.workspaceId !== as.workspaceId)) fail('not_found', 'No such project');
+  const me = as ?? (await requireMember(ctx, project.workspaceId));
+  if (as) {
+    const visible = await visibleProjectIds(ctx, as);
+    if (visible !== 'all' && !visible.has(projectId)) fail('not_found', 'No such project');
+  }
+  if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can connect GitHub');
   return { project, me };
 }
 
-/** A project whose issues the signed-in member can see, or null. */
-async function readable(ctx: QueryCtx, projectId: Id<'projects'>) {
+/** Who an agent's GitHub action speaks for (KOB-140): read in each step, so a run's token is sealed in every one. */
+export const caller = { tokenHash: v.string(), agent: v.string(), grantTokenHash: v.optional(v.string()) };
+type Caller = { tokenHash: string; agent: string; grantTokenHash?: string };
+async function agentMember(ctx: QueryCtx, c: Caller | undefined) {
+  if (!c) return undefined;
+  if (c.grantTokenHash !== undefined && !(await agentGrantLive(ctx, c.grantTokenHash, c.tokenHash))) fail('forbidden', REVOKED_CONNECTION);
+  const { me } = await callerFor(ctx, c.tokenHash, c.agent);
+  return me ?? fail('unauthorized', 'Check in first');
+}
+
+/** A project whose issues the signed-in member, or the agent `as`, can see, or null. */
+async function readable(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {
   const project = await ctx.db.get('projects', projectId);
-  if (!project) return null;
-  const me = await memberOf(ctx, project.workspaceId);
+  if (!project || (as && project.workspaceId !== as.workspaceId)) return null;
+  const me = as ?? (await memberOf(ctx, project.workspaceId));
   if (!me) return null;
   const ac = access(ctx, me);
   return atLeast((await ac.perms(projectId)).issues, 'view') ? { project, me, ac } : null;
@@ -103,51 +121,57 @@ export const forProject = query({
       strays: v.array(strayOut),
     }),
   ),
-  handler: async (ctx, { projectId }) => {
-    const r = await readable(ctx, projectId);
-    if (!r) return null;
-    const canManage = isAdmin(r.me);
-    const all = await installations(ctx, r.project.workspaceId);
-    const strays = canManage
-      ? await ctx.db
-          .query('githubStrays')
-          .withIndex('by_projectId_and_repoId', (q) => q.eq('projectId', projectId))
-          .take(STRAYS_SHOWN)
-      : [];
-    return {
-      configured: githubConfig() !== null,
-      canManage,
-      repos: (await projectRepos(ctx, projectId)).map((x) => ({
-        _id: x._id,
-        fullName: x.fullName,
-        defaultBranch: x.defaultBranch,
-        private: x.private,
-        automation: x.automation,
-      })),
-      installations: canManage
-        ? all.map((i) => ({
-            installationId: i.installationId,
-            account: i.account,
-            accountType: i.accountType,
-            suspended: i.suspended ?? false,
-          }))
-        : [],
-      installed: all.some((i) => !i.suspended),
-      noRepository: r.project.noRepository ?? false,
-      strays: strays
-        .filter((x) => !x.dismissed)
-        .map((x) => ({
-          _id: x._id,
-          installationId: x.installationId,
-          repoId: x.repoId,
-          repo: x.repo,
-          number: x.number,
-          url: x.url,
-          key: x.key,
-        })),
-    };
-  },
+  handler: async (ctx, { projectId }) => await forProjectFor(ctx, projectId),
 });
+
+/** A project's GitHub connection as its page shows it: the browser's, or an agent's with `as` (KOB-140), which may
+ *  manage it when its device's owner may. */
+export async function forProjectFor(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {
+  const r = await readable(ctx, projectId, as);
+  if (!r) return null;
+  // In a run nobody decides, so the page reads as a viewer's.
+  const decider = as ? await deciderFor(ctx, as, 'decide').catch(() => null) : r.me;
+  const canManage = !!decider && isAdmin(decider);
+  const all = await installations(ctx, r.project.workspaceId);
+  const strays = canManage
+    ? await ctx.db
+        .query('githubStrays')
+        .withIndex('by_projectId_and_repoId', (q) => q.eq('projectId', projectId))
+        .take(STRAYS_SHOWN)
+    : [];
+  return {
+    configured: githubConfig() !== null,
+    canManage,
+    repos: (await projectRepos(ctx, projectId)).map((x) => ({
+      _id: x._id,
+      fullName: x.fullName,
+      defaultBranch: x.defaultBranch,
+      private: x.private,
+      automation: x.automation,
+    })),
+    installations: canManage
+      ? all.map((i) => ({
+          installationId: i.installationId,
+          account: i.account,
+          accountType: i.accountType,
+          suspended: i.suspended ?? false,
+        }))
+      : [],
+    installed: all.some((i) => !i.suspended),
+    noRepository: r.project.noRepository ?? false,
+    strays: strays
+      .filter((x) => !x.dismissed)
+      .map((x) => ({
+        _id: x._id,
+        installationId: x.installationId,
+        repoId: x.repoId,
+        repo: x.repo,
+        number: x.number,
+        url: x.url,
+        key: x.key,
+      })),
+  };
+}
 
 /** Where to send someone to install the App on a GitHub account, carrying who they are. */
 export const connectUrl = mutation({
@@ -204,13 +228,13 @@ export const saveInstallation = internalMutation({
 
 /** For the actions below: the installations a manager may use for this project. */
 export const managedInstallations = internalQuery({
-  args: { projectId: v.id('projects') },
+  args: { projectId: v.id('projects'), caller: v.optional(v.object(caller)) },
   returns: v.object({
     installations: v.array(v.object({ installationId: v.number(), account: v.string() })),
     linked: v.array(v.number()),
   }),
-  handler: async (ctx, { projectId }) => {
-    const { project } = await managed(ctx, projectId);
+  handler: async (ctx, { projectId, caller: c }) => {
+    const { project } = await managed(ctx, projectId, await agentMember(ctx, c));
     return {
       installations: (await installations(ctx, project.workspaceId))
         .filter((i) => !i.suspended)
@@ -233,80 +257,86 @@ const available = v.object({
 export const availableRepos = action({
   args: { projectId: v.id('projects') },
   returns: v.array(available),
-  handler: async (ctx, { projectId }) => {
-    const c = githubConfig();
-    if (!c) fail('bad_request', 'GitHub is not set up here yet');
-    const m = await ctx.runQuery(internal.github.managedInstallations, { projectId });
-    const linked = new Set(m.linked);
-    const out: {
-      installationId: number;
-      account: string;
-      repoId: number;
-      fullName: string;
-      private: boolean;
-      linked: boolean;
-    }[] = [];
-    for (const i of m.installations) {
-      const token = await installationToken(c, i.installationId);
-      for (let page = 1; page <= 5; page++) {
-        const r = await gh<{ repositories: GitHubRepo[] }>(
-          `/installation/repositories?per_page=100&page=${page}`,
-          token,
-        );
-        for (const repo of r.repositories)
-          out.push({
-            installationId: i.installationId,
-            account: i.account,
-            repoId: repo.id,
-            fullName: repo.full_name,
-            private: repo.private,
-            linked: linked.has(repo.id),
-          });
-        if (r.repositories.length < 100) break;
-      }
-    }
-    return out.sort((a, b) => a.fullName.localeCompare(b.fullName));
-  },
+  handler: async (ctx, { projectId }) => await availableFor(ctx, projectId),
 });
+
+async function availableFor(ctx: ActionCtx, projectId: Id<'projects'>, by?: Caller) {
+  const c = githubConfig();
+  if (!c) fail('bad_request', 'GitHub is not set up here yet');
+  const m = await ctx.runQuery(internal.github.managedInstallations, { projectId, ...(by ? { caller: by } : {}) });
+  const linked = new Set(m.linked);
+  const out: {
+    installationId: number;
+    account: string;
+    repoId: number;
+    fullName: string;
+    private: boolean;
+    linked: boolean;
+  }[] = [];
+  for (const i of m.installations) {
+    const token = await installationToken(c, i.installationId);
+    for (let page = 1; page <= 5; page++) {
+      const r = await gh<{ repositories: GitHubRepo[] }>(
+        `/installation/repositories?per_page=100&page=${page}`,
+        token,
+      );
+      for (const repo of r.repositories)
+        out.push({
+          installationId: i.installationId,
+          account: i.account,
+          repoId: repo.id,
+          fullName: repo.full_name,
+          private: repo.private,
+          linked: linked.has(repo.id),
+        });
+      if (r.repositories.length < 100) break;
+    }
+  }
+  return out.sort((a, b) => a.fullName.localeCompare(b.fullName));
+}
 
 /** Connects a repository to a project, after asking GitHub that the installation can see it. */
 export const linkRepo = action({
   args: { projectId: v.id('projects'), installationId: v.number(), repoId: v.number() },
   returns: v.id('githubRepos'),
-  handler: async (ctx, { projectId, installationId, repoId }): Promise<Id<'githubRepos'>> => {
-    const c = githubConfig();
-    if (!c) fail('bad_request', 'GitHub is not set up here yet');
-    const m = await ctx.runQuery(internal.github.managedInstallations, { projectId });
-    if (!m.installations.some((i) => i.installationId === installationId))
-      fail('forbidden', 'That GitHub account is not connected to this workspace');
-    const token = await installationToken(c, installationId);
-    const repo = await gh<GitHubRepo>(`/repositories/${repoId}`, token);
-    const saved = await ctx.runMutation(internal.github.saveRepo, {
-      projectId,
-      installationId,
-      repoId: repo.id,
-      fullName: repo.full_name,
-      defaultBranch: repo.default_branch,
-      private: repo.private,
-    });
-    // Once, when it is first connected: what merged before, for a person to accept or dismiss (KOB-128). The
-    // repository is connected either way, so GitHub failing here only means no suggestions.
-    if (saved.fresh) {
-      try {
-        await ctx.runMutation(internal.github.saveProposals, {
-          id: saved.id,
-          pulls: await recentMerges(token, repo.full_name),
-        });
-      } catch (err) {
-        console.error(`[github] could not read the pull requests merged in ${repo.full_name}`, err);
-      }
-    }
-    return saved.id;
-  },
+  handler: async (ctx, a): Promise<Id<'githubRepos'>> => await linkRepoFor(ctx, a),
 });
+
+async function linkRepoFor(ctx: ActionCtx, { projectId, installationId, repoId }: { projectId: Id<'projects'>; installationId: number; repoId: number }, by?: Caller): Promise<Id<'githubRepos'>> {
+  const c = githubConfig();
+  if (!c) fail('bad_request', 'GitHub is not set up here yet');
+  const m = await ctx.runQuery(internal.github.managedInstallations, { projectId, ...(by ? { caller: by } : {}) });
+  if (!m.installations.some((i) => i.installationId === installationId))
+    fail('forbidden', 'That GitHub account is not connected to this workspace');
+  const token = await installationToken(c, installationId);
+  const repo = await gh<GitHubRepo>(`/repositories/${repoId}`, token);
+  const saved = await ctx.runMutation(internal.github.saveRepo, {
+    ...(by ? { caller: by } : {}),
+    projectId,
+    installationId,
+    repoId: repo.id,
+    fullName: repo.full_name,
+    defaultBranch: repo.default_branch,
+    private: repo.private,
+  });
+  // Once, when it is first connected: what merged before, for a person to accept or dismiss (KOB-128). The
+  // repository is connected either way, so GitHub failing here only means no suggestions.
+  if (saved.fresh) {
+    try {
+      await ctx.runMutation(internal.github.saveProposals, {
+        id: saved.id,
+        pulls: await recentMerges(token, repo.full_name),
+      });
+    } catch (err) {
+      console.error(`[github] could not read the pull requests merged in ${repo.full_name}`, err);
+    }
+  }
+  return saved.id;
+}
 
 export const saveRepo = internalMutation({
   args: {
+    caller: v.optional(v.object(caller)),
     projectId: v.id('projects'),
     installationId: v.number(),
     repoId: v.number(),
@@ -316,7 +346,7 @@ export const saveRepo = internalMutation({
   },
   returns: v.object({ id: v.id('githubRepos'), fresh: v.boolean() }),
   handler: async (ctx, a) => {
-    const { project, me } = await managed(ctx, a.projectId);
+    const { project, me } = await managed(ctx, a.projectId, await agentMember(ctx, a.caller));
     const inst = await ctx.db
       .query('githubInstallations')
       .withIndex('by_installationId', (q) => q.eq('installationId', a.installationId))
@@ -349,10 +379,10 @@ export const saveRepo = internalMutation({
   },
 });
 
-async function managedRepo(ctx: QueryCtx, id: Id<'githubRepos'>) {
+async function managedRepo(ctx: QueryCtx, id: Id<'githubRepos'>, as?: Doc<'members'>) {
   const repo = await ctx.db.get('githubRepos', id);
   if (!repo) fail('not_found', 'That repository is not connected');
-  const { me } = await managed(ctx, repo.projectId);
+  const { me } = await managed(ctx, repo.projectId, as);
   return { repo, me };
 }
 
@@ -361,32 +391,45 @@ export const unlinkRepo = mutation({
   args: { id: v.id('githubRepos') },
   returns: v.null(),
   handler: async (ctx, { id }) => {
-    await managedRepo(ctx, id);
-    await dropRepo(ctx, id);
+    await unlinkRepoFor(ctx, id);
     return null;
   },
 });
+
+/* The app's mutations below and the agent API (KOB-140) share these. `as` is an agent over the API. */
+export async function unlinkRepoFor(ctx: MutationCtx, id: Id<'githubRepos'>, as?: Doc<'members'>) {
+  await managedRepo(ctx, id, as);
+  await dropRepo(ctx, id);
+}
 
 export const setAutomation = mutation({
   args: { id: v.id('githubRepos'), automation: v.boolean() },
   returns: v.null(),
   handler: async (ctx, { id, automation }) => {
-    await managedRepo(ctx, id);
-    await ctx.db.patch('githubRepos', id, { automation });
+    await setAutomationFor(ctx, id, automation);
     return null;
   },
 });
+
+export async function setAutomationFor(ctx: MutationCtx, id: Id<'githubRepos'>, automation: boolean, as?: Doc<'members'>) {
+  await managedRepo(ctx, id, as);
+  await ctx.db.patch('githubRepos', id, { automation });
+}
 
 /** An owner or admin says this project has no code, so it needs no repository and shows no banner asking for one. */
 export const setNoRepository = mutation({
   args: { projectId: v.id('projects'), noRepository: v.boolean() },
   returns: v.null(),
   handler: async (ctx, { projectId, noRepository }) => {
-    await managed(ctx, projectId);
-    await ctx.db.patch('projects', projectId, { noRepository: noRepository || undefined });
+    await setNoRepositoryFor(ctx, projectId, noRepository);
     return null;
   },
 });
+
+export async function setNoRepositoryFor(ctx: MutationCtx, projectId: Id<'projects'>, noRepository: boolean, as?: Doc<'members'>) {
+  await managed(ctx, projectId, as);
+  await ctx.db.patch('projects', projectId, { noRepository: noRepository || undefined });
+}
 
 /** An owner or admin says a repository that named this project's issues is not for this project. */
 export const dismissStray = mutation({
@@ -395,11 +438,15 @@ export const dismissStray = mutation({
   handler: async (ctx, { id }) => {
     const stray = await ctx.db.get('githubStrays', id);
     if (!stray) return null;
-    await managed(ctx, stray.projectId);
-    await ctx.db.patch('githubStrays', id, { dismissed: true });
+    await dismissStrayFor(ctx, stray);
     return null;
   },
 });
+
+export async function dismissStrayFor(ctx: MutationCtx, stray: Doc<'githubStrays'>, as?: Doc<'members'>) {
+  await managed(ctx, stray.projectId, as);
+  await ctx.db.patch('githubStrays', stray._id, { dismissed: true });
+}
 
 /* ------------------------------------------------------------------ backfill (KOB-128) */
 
@@ -528,55 +575,57 @@ const proposalOut = v.object({
 export const proposals = query({
   args: { projectId: v.id('projects') },
   returns: v.union(v.null(), v.object({ canAccept: v.boolean(), rows: v.array(proposalOut) })),
-  handler: async (ctx, { projectId }) => {
-    const r = await readable(ctx, projectId);
-    if (!r) return null;
-    // Those whose issue has since been finished, moved away or hidden from this person are passed over.
-    const issues = new Map<Id<'issues'>, Doc<'issues'>>();
-    const { rows } = await takeVisible(
-      ctx.db
-        .query('githubProposals')
-        .withIndex('by_projectId_and_mergedAt', (q) => q.eq('projectId', projectId))
-        .order('desc'),
-      PROPOSALS_SHOWN,
-      async (p) => {
-        const issue = await ctx.db.get('issues', p.issueId);
-        if (!issue || issue.projectId !== projectId || issue.status === 'done' || issue.status === 'canceled')
-          return false;
-        if (!(await r.ac.can(issue, 'issues', 'view'))) return false;
-        issues.set(issue._id, issue);
-        return true;
-      },
-      500,
-    );
-    return {
-      canAccept: atLeast((await r.ac.perms(projectId)).issues, 'edit'),
-      rows: rows.map((p) => {
-        const issue = issues.get(p.issueId)!;
-        return {
-          _id: p._id,
-          repo: p.repo,
-          number: p.number,
-          url: p.url,
-          title: p.title,
-          author: p.author,
-          mergedAt: p.mergedAt,
-          issueId: issue._id,
-          key: `${r.project.key}-${issue.number}`,
-          issueTitle: issue.title,
-          status: issue.status,
-          to: hasDoneWhen(issue.description) ? ('in_review' as const) : ('done' as const),
-        };
-      }),
-    };
-  },
+  handler: async (ctx, { projectId }) => await proposalsFor(ctx, projectId),
 });
 
+export async function proposalsFor(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {
+  const r = await readable(ctx, projectId, as);
+  if (!r) return null;
+  // Those whose issue has since been finished, moved away or hidden from this person are passed over.
+  const issues = new Map<Id<'issues'>, Doc<'issues'>>();
+  const { rows } = await takeVisible(
+    ctx.db
+      .query('githubProposals')
+      .withIndex('by_projectId_and_mergedAt', (q) => q.eq('projectId', projectId))
+      .order('desc'),
+    PROPOSALS_SHOWN,
+    async (p) => {
+      const issue = await ctx.db.get('issues', p.issueId);
+      if (!issue || issue.projectId !== projectId || issue.status === 'done' || issue.status === 'canceled')
+        return false;
+      if (!(await r.ac.can(issue, 'issues', 'view'))) return false;
+      issues.set(issue._id, issue);
+      return true;
+    },
+    500,
+  );
+  return {
+    canAccept: atLeast((await r.ac.perms(projectId)).issues, 'edit'),
+    rows: rows.map((p) => {
+      const issue = issues.get(p.issueId)!;
+      return {
+        _id: p._id,
+        repo: p.repo,
+        number: p.number,
+        url: p.url,
+        title: p.title,
+        author: p.author,
+        mergedAt: p.mergedAt,
+        issueId: issue._id,
+        key: `${r.project.key}-${issue.number}`,
+        issueTitle: issue.title,
+        status: issue.status,
+        to: hasDoneWhen(issue.description) ? ('in_review' as const) : ('done' as const),
+      };
+    }),
+  };
+}
+
 /** A proposal, and its issue, for a member who may edit that issue. */
-async function decidable(ctx: MutationCtx, id: Id<'githubProposals'>) {
+async function decidable(ctx: MutationCtx, id: Id<'githubProposals'>, as?: Doc<'members'>) {
   const proposal = await ctx.db.get('githubProposals', id);
-  if (!proposal) return null;
-  const me = await requireMember(ctx, proposal.workspaceId);
+  if (!proposal || (as && proposal.workspaceId !== as.workspaceId)) return null;
+  const me = as ?? (await requireMember(ctx, proposal.workspaceId));
   const issue = await ctx.db.get('issues', proposal.issueId);
   if (!issue) {
     await ctx.db.delete('githubProposals', id);
@@ -591,73 +640,77 @@ async function decidable(ctx: MutationCtx, id: Id<'githubProposals'>) {
 export const acceptProposals = mutation({
   args: { ids: v.array(v.id('githubProposals')) },
   returns: v.number(),
-  handler: async (ctx, { ids }) => {
-    if (ids.length > PROPOSALS_SHOWN) fail('bad_request', `Accept at most ${PROPOSALS_SHOWN} at once`);
-    let accepted = 0;
-    for (const id of ids) {
-      const d = await decidable(ctx, id);
-      if (!d) continue;
-      const { proposal: p, issue, me } = d;
-      const ref = `${p.repo}#${p.number}`;
-      if (!(await linkedPull(ctx, issue._id, p.repoId, p.number))) {
-        await ctx.db.insert('githubLinks', {
-          workspaceId: issue.workspaceId,
-          projectId: issue.projectId,
-          issueId: issue._id,
-          repoId: p.repoId,
-          repo: p.repo,
-          kind: 'pull',
-          number: p.number,
-          title: p.title,
-          url: p.url,
-          author: p.author,
-          state: 'merged',
-          mergedAt: p.mergedAt,
-          closes: true,
-          at: p.mergedAt,
-        });
-        await addActivity(ctx, issue._id, {
-          github: { login: p.author, url: p.url },
-          kind: 'change',
-          body: `linked pull request ${ref}: ${p.title}`,
-        });
-      }
-      if (issue.status !== 'done' && issue.status !== 'canceled')
-        await mergedFromGitHub(ctx, issue, {
-          login: p.author,
-          url: p.url,
-          what: `pull request ${ref} was merged before the repository was connected; ${me.name} accepted it`,
-        });
-      await ctx.db.delete('githubProposals', id);
-      accepted++;
-    }
-    return accepted;
-  },
+  handler: async (ctx, { ids }) => await acceptProposalsFor(ctx, ids),
 });
+
+export async function acceptProposalsFor(ctx: MutationCtx, ids: Id<'githubProposals'>[], as?: Doc<'members'>) {
+  if (ids.length > PROPOSALS_SHOWN) fail('bad_request', `Accept at most ${PROPOSALS_SHOWN} at once`);
+  let accepted = 0;
+  for (const id of ids) {
+    const d = await decidable(ctx, id, as);
+    if (!d) continue;
+    const { proposal: p, issue, me } = d;
+    const ref = `${p.repo}#${p.number}`;
+    if (!(await linkedPull(ctx, issue._id, p.repoId, p.number))) {
+      await ctx.db.insert('githubLinks', {
+        workspaceId: issue.workspaceId,
+        projectId: issue.projectId,
+        issueId: issue._id,
+        repoId: p.repoId,
+        repo: p.repo,
+        kind: 'pull',
+        number: p.number,
+        title: p.title,
+        url: p.url,
+        author: p.author,
+        state: 'merged',
+        mergedAt: p.mergedAt,
+        closes: true,
+        at: p.mergedAt,
+      });
+      await addActivity(ctx, issue._id, {
+        github: { login: p.author, url: p.url },
+        kind: 'change',
+        body: `linked pull request ${ref}: ${p.title}`,
+      });
+    }
+    if (issue.status !== 'done' && issue.status !== 'canceled')
+      await mergedFromGitHub(ctx, issue, {
+        login: p.author,
+        url: p.url,
+        what: `pull request ${ref} was merged before the repository was connected; ${me.name} accepted it`,
+      });
+    await ctx.db.delete('githubProposals', id);
+    accepted++;
+  }
+  return accepted;
+}
 
 /** Drops suggestions without moving anything. */
 export const dismissProposals = mutation({
   args: { ids: v.array(v.id('githubProposals')) },
   returns: v.number(),
-  handler: async (ctx, { ids }) => {
-    if (ids.length > PROPOSALS_SHOWN) fail('bad_request', `Dismiss at most ${PROPOSALS_SHOWN} at once`);
-    let dismissed = 0;
-    for (const id of ids) {
-      if (!(await decidable(ctx, id))) continue;
-      await ctx.db.delete('githubProposals', id);
-      dismissed++;
-    }
-    return dismissed;
-  },
+  handler: async (ctx, { ids }) => await dismissProposalsFor(ctx, ids),
 });
+
+export async function dismissProposalsFor(ctx: MutationCtx, ids: Id<'githubProposals'>[], as?: Doc<'members'>) {
+  if (ids.length > PROPOSALS_SHOWN) fail('bad_request', `Dismiss at most ${PROPOSALS_SHOWN} at once`);
+  let dismissed = 0;
+  for (const id of ids) {
+    if (!(await decidable(ctx, id, as))) continue;
+    await ctx.db.delete('githubProposals', id);
+    dismissed++;
+  }
+  return dismissed;
+}
 
 /* ------------------------------------------------------------------ import */
 
 export const importTarget = internalQuery({
-  args: { id: v.id('githubRepos') },
+  args: { id: v.id('githubRepos'), caller: v.optional(v.object(caller)) },
   returns: v.object({ installationId: v.number(), fullName: v.string() }),
-  handler: async (ctx, { id }) => {
-    const { repo } = await managedRepo(ctx, id);
+  handler: async (ctx, { id, caller: c }) => {
+    const { repo } = await managedRepo(ctx, id, await agentMember(ctx, c));
     return { installationId: repo.installationId, fullName: repo.fullName };
   },
 });
@@ -678,58 +731,61 @@ const IMPORT_PAGES = 10;
 export const importIssues = action({
   args: { id: v.id('githubRepos') },
   returns: v.object({ created: v.number(), skipped: v.number(), more: v.boolean() }),
-  handler: async (ctx, { id }) => {
-    const c = githubConfig();
-    if (!c) fail('bad_request', 'GitHub is not set up here yet');
-    const t = await ctx.runQuery(internal.github.importTarget, { id });
-    const token = await installationToken(c, t.installationId);
-    let created = 0;
-    let skipped = 0;
-    let more = false;
-    for (let page = 1; page <= IMPORT_PAGES; page++) {
-      type Issue = {
-        number: number;
-        title: string;
-        body?: string | null;
-        html_url: string;
-        user?: { login?: string } | null;
-        labels: (string | { name?: string })[];
-        created_at: string;
-        pull_request?: unknown;
-      };
-      const rows = await gh<Issue[]>(
-        `/repos/${t.fullName}/issues?state=open&sort=created&direction=asc&per_page=100&page=${page}`,
-        token,
-      );
-      // The issues API lists pull requests too; those are linked, not imported.
-      const issues = rows
-        .filter((i) => !i.pull_request)
-        .map((i) => ({
-          number: i.number,
-          title: i.title,
-          body: i.body ?? '',
-          url: i.html_url,
-          author: i.user?.login,
-          labels: i.labels.map((l) => (typeof l === 'string' ? l : (l.name ?? ''))).filter(Boolean),
-          createdAt: Date.parse(i.created_at) || Date.now(),
-        }));
-      if (issues.length) {
-        const r = await ctx.runMutation(internal.github.importBatch, { id, issues });
-        created += r.created;
-        skipped += r.skipped;
-      }
-      if (rows.length < 100) break;
-      if (page === IMPORT_PAGES) more = true;
-    }
-    return { created, skipped, more };
-  },
+  handler: async (ctx, { id }) => await importIssuesFor(ctx, id),
 });
 
+async function importIssuesFor(ctx: ActionCtx, id: Id<'githubRepos'>, by?: Caller) {
+  const c = githubConfig();
+  if (!c) fail('bad_request', 'GitHub is not set up here yet');
+  const as = by ? { caller: by } : {};
+  const t = await ctx.runQuery(internal.github.importTarget, { id, ...as });
+  const token = await installationToken(c, t.installationId);
+  let created = 0;
+  let skipped = 0;
+  let more = false;
+  for (let page = 1; page <= IMPORT_PAGES; page++) {
+    type Issue = {
+      number: number;
+      title: string;
+      body?: string | null;
+      html_url: string;
+      user?: { login?: string } | null;
+      labels: (string | { name?: string })[];
+      created_at: string;
+      pull_request?: unknown;
+    };
+    const rows = await gh<Issue[]>(
+      `/repos/${t.fullName}/issues?state=open&sort=created&direction=asc&per_page=100&page=${page}`,
+      token,
+    );
+    // The issues API lists pull requests too; those are linked, not imported.
+    const issues = rows
+      .filter((i) => !i.pull_request)
+      .map((i) => ({
+        number: i.number,
+        title: i.title,
+        body: i.body ?? '',
+        url: i.html_url,
+        author: i.user?.login,
+        labels: i.labels.map((l) => (typeof l === 'string' ? l : (l.name ?? ''))).filter(Boolean),
+        createdAt: Date.parse(i.created_at) || Date.now(),
+      }));
+    if (issues.length) {
+      const r = await ctx.runMutation(internal.github.importBatch, { id, issues, ...as });
+      created += r.created;
+      skipped += r.skipped;
+    }
+    if (rows.length < 100) break;
+    if (page === IMPORT_PAGES) more = true;
+  }
+  return { created, skipped, more };
+}
+
 export const importBatch = internalMutation({
-  args: { id: v.id('githubRepos'), issues: v.array(imported) },
+  args: { id: v.id('githubRepos'), issues: v.array(imported), caller: v.optional(v.object(caller)) },
   returns: v.object({ created: v.number(), skipped: v.number() }),
-  handler: async (ctx, { id, issues }) => {
-    const { repo, me } = await managedRepo(ctx, id);
+  handler: async (ctx, { id, issues, caller: c }) => {
+    const { repo, me } = await managedRepo(ctx, id, await agentMember(ctx, c));
     let created = 0;
     let skipped = 0;
     for (const i of issues) {
@@ -774,6 +830,65 @@ export const importBatch = internalMutation({
       created++;
     }
     return { created, skipped };
+  },
+});
+
+/* ------------------------------------------------------------------ agents (KOB-140) */
+
+/** The project an agent's GitHub call names, and, given `repo`, the repository connected to it by that full name. */
+export const agentTarget = internalQuery({
+  args: { caller: v.object(caller), project: v.string(), repo: v.optional(v.string()) },
+  returns: v.object({ projectId: v.id('projects'), repoId: v.optional(v.id('githubRepos')) }),
+  handler: async (ctx, a) => {
+    const me = (await agentMember(ctx, a.caller))!;
+    const project = (await projectFor(ctx as unknown as MutationCtx, me, a.project))!;
+    await managed(ctx, project._id, me);
+    if (a.repo === undefined) return { projectId: project._id };
+    const repo = await connectedRepo(ctx, project._id, a.repo);
+    return { projectId: project._id, repoId: repo._id };
+  },
+});
+
+/** A repository connected to a project, by its full name (owner/name) in any case. */
+export async function connectedRepo(ctx: QueryCtx, projectId: Id<'projects'>, name: string) {
+  const want = name.trim().toLowerCase();
+  const repos = await projectRepos(ctx, projectId);
+  return (
+    repos.find((r) => r.fullName.toLowerCase() === want) ??
+    fail('not_found', `${name} is not connected to this project. ${repos.length ? `Connected: ${repos.map((r) => r.fullName).join(', ')}.` : 'None is.'}`)
+  );
+}
+
+const repoName = (a: Record<string, unknown>) => {
+  if (typeof a.repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(a.repo.trim())) fail('bad_request', 'repo is a repository\'s full name, like rohit3a/krnl-os');
+  return a.repo.trim();
+};
+
+/** The GitHub tools that ask GitHub: list what the installations reach, connect one, and import its issues. */
+export const agentCall = internalAction({
+  args: { ...caller, action: v.string(), args: v.any() },
+  returns: v.any(),
+  handler: async (ctx, { action, args, ...c }): Promise<unknown> => {
+    const a = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
+    if (typeof a.project !== 'string' || !a.project.trim()) fail('bad_request', 'Name the project: its name, key or id');
+    const by: Caller = { tokenHash: c.tokenHash, agent: c.agent, ...(c.grantTokenHash !== undefined ? { grantTokenHash: c.grantTokenHash } : {}) };
+    if (action === 'github_repos') {
+      const { projectId } = await ctx.runQuery(internal.github.agentTarget, { caller: by, project: a.project });
+      return (await availableFor(ctx, projectId, by)).map((r) => ({ repo: r.fullName, account: r.account, private: r.private, connected: r.linked }));
+    }
+    if (action === 'github_link') {
+      const name = repoName(a);
+      const { projectId } = await ctx.runQuery(internal.github.agentTarget, { caller: by, project: a.project });
+      const repo = (await availableFor(ctx, projectId, by)).find((r) => r.fullName.toLowerCase() === name.toLowerCase());
+      if (!repo) fail('not_found', `KRNL OS cannot reach ${name}. Install the GitHub App on its account, or add the repository to the installation, on GitHub. github_repos lists what it reaches.`);
+      await linkRepoFor(ctx, { projectId, installationId: repo.installationId, repoId: repo.repoId }, by);
+      return { repo: repo.fullName, connected: true };
+    }
+    if (action === 'github_import_issues') {
+      const { repoId } = await ctx.runQuery(internal.github.agentTarget, { caller: by, project: a.project, repo: repoName(a) });
+      return await importIssuesFor(ctx, repoId!, by);
+    }
+    return fail('bad_request', 'Unknown GitHub tool');
   },
 });
 

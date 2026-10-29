@@ -45,10 +45,10 @@ import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
 import { live, mayPush } from './lib/sessionRoute';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
-import { linksOf } from './github';
+import { acceptProposalsFor, connectedRepo, dismissProposalsFor, dismissStrayFor, forProjectFor, linksOf, proposalsFor, setAutomationFor, setNoRepositoryFor, unlinkRepoFor } from './github';
 import { closestProject, insertProject, KEY_MAX, projectNamed, projectsWithKey, workspaceProjects } from './lib/projectKeys';
 import { claimsOf } from './lib/media';
-import { pinsForAgent } from './devmode';
+import { archiveSiteFor, pinsForAgent, saveSiteFor, sitesFor } from './devmode';
 import { branchName } from '../shared/branchName';
 import { issueAt } from './lib/issueKeys';
 import { mergesMove } from './lib/mergeMoves';
@@ -751,6 +751,30 @@ function addCardsAndArrows(w: BoardWriter, fresh: NewCard[], arrows: { from: unk
 async function inProject(ctx: Ctx, me: Doc<'members'>, projectRef: string | undefined, item: { projectId?: Id<'projects'> }, what: string) {
   const project = await projectFor(ctx, me, projectRef);
   if (project && item.projectId !== project._id) fail('bad_request', `That ${what} is not in ${project.name}`);
+}
+
+/** A project's live dev mode site, by id or name (KOB-138). */
+async function siteFor(ctx: Ctx, projectId: Id<'projects'>, ref: string) {
+  const id = ctx.db.normalizeId('sites', ref);
+  const lower = ref.trim().toLowerCase();
+  const { rows } = await takeVisible(
+    ctx.db.query('sites').withIndex('by_projectId', (q) => q.eq('projectId', projectId)),
+    1,
+    (s) => !s.archived && (s._id === id || s.name.toLowerCase() === lower),
+  );
+  return rows[0] ?? fail('not_found', `No dev mode site "${ref}" in this project. devmode_sites lists them.`);
+}
+
+async function siteOut(ctx: Ctx, folders: Awaited<ReturnType<Access['folders']>>, s: Pick<Doc<'sites'>, '_id' | 'name' | 'origins' | 'folderId' | 'assigneeId' | 'priority'>) {
+  const assignee = s.assigneeId ? await ctx.db.get('members', s.assigneeId) : null;
+  return {
+    id: s._id,
+    name: s.name,
+    origins: s.origins,
+    ...(s.folderId ? { folder: folderPath(folders, s.folderId) } : {}),
+    ...(assignee ? { assignee: assignee.name } : {}),
+    ...(s.priority ? { priority: s.priority } : {}),
+  };
 }
 
 /** The channel a call names: by id, or by name in the project it names (none for the workspace's own). A live channel
@@ -2216,6 +2240,140 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { name: (await ctx.db.get('workspaces', me.workspaceId))!.name };
   },
 
+  /** A project's dev mode sites (KOB-138): the addresses where people pin feedback onto the page as issues. */
+  async devmode_sites(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const { sites, canManage } = await sitesFor(ctx, project._id, me);
+    const folders = await access(ctx, me).folders();
+    const out = [];
+    for (const s of sites) out.push(await siteOut(ctx, folders, s));
+    return { sites: out, canManage };
+  },
+
+  /** Add a dev mode site, or change one named by `site` (KOB-138). Fields left out keep what the site has. The device
+   *  owner's call. */
+  async devmode_site_save(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const ref = str(a, 'site', 100);
+    const had = ref === undefined ? undefined : await siteFor(ctx, project._id, ref);
+    const name = newText(a, 'name', 80) ?? had?.name ?? fail('bad_request', 'Give the site a name');
+    if (a.origins !== undefined && (!Array.isArray(a.origins) || !a.origins.every((x) => typeof x === 'string')))
+      fail('bad_request', 'origins must be a list of addresses, like ["https://staging.example.com"]');
+    const origins = a.origins ?? had?.origins ?? fail('bad_request', 'Give origins: the addresses the site runs at');
+    fewer('origins', origins, 50);
+    const ac = access(ctx, me);
+    const folder = a.folder === null ? null : await folderFor(ac, project, str(a, 'folder', 200));
+    const assignee = a.assignee === null ? null : await memberFor(ctx, me, str(a, 'assignee', 100));
+    const id = await saveSiteFor(ctx, {
+      projectId: project._id,
+      siteId: had?._id,
+      name,
+      origins,
+      folderId: folder === null ? undefined : (folder?._id ?? had?.folderId),
+      assigneeId: assignee === null ? undefined : (assignee?._id ?? had?.assigneeId),
+      priority: a.priority === null ? 0 : (priorityArg(a) ?? had?.priority),
+    }, me);
+    return await siteOut(ctx, await ac.folders(), (await ctx.db.get('sites', id))!);
+  },
+
+  /** Remove a dev mode site: its frame stops loading and every connection to it fails (KOB-138). The device owner's
+   *  call. */
+  async devmode_site_remove(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const site = await siteFor(ctx, project._id, need(a, 'site', 100));
+    await archiveSiteFor(ctx, site, me);
+    return { ok: true, removed: site.name };
+  },
+
+  /** A project's GitHub connection, as its page shows it (KOB-140). */
+  async github_status(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const g = await forProjectFor(ctx, project._id, me);
+    if (!g) fail('forbidden', 'This agent cannot see issues in this project');
+    return {
+      configured: g.configured,
+      installed: g.installed,
+      canManage: g.canManage,
+      noRepository: g.noRepository,
+      repos: g.repos.map((r) => ({ repo: r.fullName, defaultBranch: r.defaultBranch, private: r.private, automation: r.automation })),
+      accounts: g.installations.map((i) => ({ account: i.account, type: i.accountType, suspended: i.suspended })),
+      strays: g.strays.map((x) => ({ id: x._id, repo: x.repo, number: x.number, url: x.url, issue: x.key })),
+    };
+  },
+
+  /** Disconnect a repository from a project; what it linked stays (KOB-140). The device owner's call. */
+  async github_unlink(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const repo = await connectedRepo(ctx, project._id, need(a, 'repo', 200));
+    await unlinkRepoFor(ctx, repo._id, me);
+    return { ok: true, repo: repo.fullName, connected: false };
+  },
+
+  /** Whether a connected repository's pull requests move this project's issues (KOB-140). The device owner's call. */
+  async github_automation(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const repo = await connectedRepo(ctx, project._id, need(a, 'repo', 200));
+    const automation = bool(a, 'automation') ?? fail('bad_request', 'automation is required: true or false');
+    await setAutomationFor(ctx, repo._id, automation, me);
+    return { repo: repo.fullName, automation };
+  },
+
+  /** Say a project has no code, so it needs no repository and shows no banner asking for one (KOB-140). The device
+   *  owner's call. */
+  async github_no_repository(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const none = bool(a, 'no_repository') ?? fail('bad_request', 'no_repository is required: true or false');
+    await setNoRepositoryFor(ctx, project._id, none, me);
+    return { project: project.name, noRepository: none };
+  },
+
+  /** Say a repository that named this project's issues is not for it, by the id github_status gives (KOB-140). The
+   *  device owner's call. */
+  async github_dismiss_stray(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const id = ctx.db.normalizeId('githubStrays', need(a, 'stray', 100));
+    const stray = id ? await ctx.db.get('githubStrays', id) : null;
+    if (!stray || stray.projectId !== project._id || stray.dismissed) fail('not_found', 'No such repository waiting here. github_status lists them as strays.');
+    await dismissStrayFor(ctx, stray, me);
+    return { ok: true, repo: stray.repo };
+  },
+
+  /** Pull requests merged before a repository was connected that say they finish an open issue here (KOB-140). */
+  async github_proposals(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const p = await proposalsFor(ctx, project._id, me);
+    if (!p) fail('forbidden', 'This agent cannot see issues in this project');
+    return {
+      canAccept: p.canAccept,
+      proposals: p.rows.map((r) => ({ id: r._id, pull: `${r.repo}#${r.number}`, url: r.url, title: r.title, ...(r.author ? { author: r.author } : {}), merged: new Date(r.mergedAt).toISOString(), issue: r.key, issueTitle: r.issueTitle, status: r.status, accepting: r.to })),
+    };
+  },
+
+  /** Accept some proposals, which links each pull request and moves its issue as the merge would have, and dismiss
+   *  others (KOB-140). Needs edit on the issues. */
+  async github_proposals_decide(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const ids = (k: string) => {
+      const x = a[k];
+      if (x === undefined) return [];
+      if (!Array.isArray(x) || !x.every((y) => typeof y === 'string' && y)) fail('bad_request', `${k} must be a list of proposal ids from github_proposals`);
+      fewer(k, x, 50);
+      return (x as string[]).map((y) => {
+        const id = ctx.db.normalizeId('githubProposals', y);
+        return id ?? fail('not_found', `No proposal ${y}. github_proposals lists them.`);
+      });
+    };
+    const accept = ids('accept');
+    const dismiss = ids('dismiss');
+    if (!accept.length && !dismiss.length) fail('bad_request', 'Pass accept, dismiss or both: lists of ids from github_proposals');
+    if (accept.some((id) => dismiss.includes(id))) fail('bad_request', 'A proposal cannot be accepted and dismissed at once');
+    for (const id of [...accept, ...dismiss]) {
+      const p = await ctx.db.get('githubProposals', id);
+      if (!p || p.projectId !== project._id) fail('not_found', `No proposal ${id} in ${project.name}. github_proposals lists them.`);
+    }
+    return { accepted: await acceptProposalsFor(ctx, accept, me), dismissed: await dismissProposalsFor(ctx, dismiss, me) };
+  },
+
   async boards(ctx, me, a) {
     const project = await projectFor(ctx, me, str(a, 'project'));
     const ac = access(ctx, me);
@@ -2683,7 +2841,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'invites', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
+export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'invites', 'devmode_sites', 'github_status', 'github_proposals', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.
