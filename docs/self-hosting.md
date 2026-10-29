@@ -57,6 +57,9 @@ Production is any deploy where `VERCEL_ENV`, which Vercel sets, is neither `prev
 |---|---|
 | `WHAT_CHANGED_ORIGINS` | More what changed? addresses a project may link to, comma separated. changes.krnl.studio is built in, and the check makes sure each one answers |
 | `WHAT_CHANGED_ORIGIN`, `WHAT_CHANGED_SECRET` | Together, they let KRNL OS sign people in to what changed? and turn on Enable releases. Set both or neither. The secret is at least 32 bytes (`openssl rand -hex 32`) |
+| `WHATS_TRUE_ORIGIN`, `WHATS_TRUE_SECRET` | Together, they let KRNL OS sign people in to what's true?, turn on Enable docs and take its stale events ([whats-true.md](whats-true.md)). Set both or neither. The secret is at least 32 bytes (`openssl rand -hex 32`), and must differ from `WHAT_CHANGED_SECRET` |
+| `WHATS_TRUE_ORIGINS` | More what's true? addresses a project may link to, comma separated. true.krnl.studio is built in. Nothing about what's true? is checked until one of these four is set |
+| `WHATS_TRUE_ENCRYPTION_KEY` | Keeping what's true? tokens safe: 32 bytes in base64 (`openssl rand -base64 32`). Needed on production once any `WHATS_TRUE_` variable is set |
 | `R2_BUCKET`, `R2_ACCOUNT_ID` or `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | File storage in R2. Set all of them or none: with only some, the server refuses to start |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_WEBHOOK_SECRET` | The GitHub App. Without them, GitHub shows as not configured |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | A Turnstile check on every public form. Set both or neither: with one, forms take no answers |

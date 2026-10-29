@@ -1,6 +1,6 @@
-// The sign-in hand-off to what changed? through the hub's real handler (server/handler.ts): the address a
-// request arrives at on Vercel, the limits on the real engine, and the routes working together. The routes
-// themselves are tested in tests/sso.test.ts.
+// The sign-in hand-off to what changed? and what's true? through the hub's real handler (server/handler.ts): the
+// address a request arrives at on Vercel, the limits on the real engine, and the routes working together. The
+// routes themselves are tested in tests/sso.test.ts.
 import { createHash, randomBytes } from 'node:crypto';
 import { jwtVerify } from 'jose';
 import postgres from 'postgres';
@@ -12,6 +12,8 @@ const SCHEMA = `atlas_sso_${process.pid}_${Math.random().toString(36).slice(2, 8
 const OS = 'https://os.test';
 const CHANGES = 'https://changes.test';
 const SECRET = randomBytes(32).toString('base64url');
+const TRUE = 'https://true.test';
+const TRUE_SECRET = randomBytes(32).toString('base64url');
 let handle: typeof import('./handler').handle;
 
 beforeAll(async () => {
@@ -163,4 +165,66 @@ test('with the pair unset, /api/auth/sso is not there, and the rest of /api/auth
   const other = await handle(new Request(`${OS}/api/auth/nothing`));
   expect(other.status).toBe(404);
   expect(await other.json()).toEqual({ error: 'Not found' });
+});
+
+test("what's true? signs in through the handler with its own client, and a code is good only to the app it was made for", async () => {
+  vi.stubEnv('WHATS_TRUE_ORIGIN', TRUE);
+  vi.stubEnv('WHATS_TRUE_SECRET', TRUE_SECRET);
+  const trueCallback = `${TRUE}/api/auth/krnl/callback`;
+  const trueBasic = `Basic ${Buffer.from(`whats-true:${TRUE_SECRET}`).toString('base64')}`;
+  const signIn = async () => {
+    const asked = new URLSearchParams(query);
+    asked.set('client_id', 'whats-true');
+    asked.set('redirect_uri', trueCallback);
+    const arrived = await handle(
+      new Request(`${OS}/api/auth/sso/authorize?${asked.toString()}`, {
+        headers: { cookie: 'krnl_session=refresh.1' },
+      }),
+      { remoteAddress: '203.0.113.20' },
+    );
+    expect(arrived.status).toBe(302);
+    const to = new URL(arrived.headers.get('location')!);
+    expect(to.origin + to.pathname).toBe(trueCallback);
+    return to.searchParams.get('code')!;
+  };
+  const exchange = (code: string, auth: string) =>
+    handle(
+      new Request(`${OS}/api/auth/sso/token`, {
+        method: 'POST',
+        headers: { 'authorization': auth, 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: trueCallback,
+          code_verifier: verifier,
+        }),
+      }),
+      { remoteAddress: '203.0.113.21' },
+    );
+
+  const first = await exchange(await signIn(), trueBasic);
+  expect(first.status).toBe(200);
+  const { id_token } = (await first.json()) as { id_token: string };
+  const { payload } = await jwtVerify(id_token, new TextEncoder().encode(TRUE_SECRET), {
+    issuer: OS,
+    audience: 'whats-true',
+  });
+  expect(payload).toMatchObject({ sub: 'user_1', sid: 'session_1', nonce: 'xyz' });
+  await expect(jwtVerify(id_token, new TextEncoder().encode(SECRET))).rejects.toThrow();
+
+  // what changed?, with its own good secret, cannot trade what's true?'s code.
+  expect((await exchange(await signIn(), basic)).status).toBe(400);
+
+  // The client's own limit, on the real engine, is counted for what's true? by its id.
+  const check = (auth: string) =>
+    handle(
+      new Request(`${OS}/api/auth/sso/check`, {
+        method: 'POST',
+        headers: { 'authorization': auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ sub: 'user_1', sid: 'session_1' }),
+      }),
+    );
+  expect(await (await check(trueBasic)).json()).toEqual({ active: true });
+  expect(await (await check(basic)).json()).toEqual({ active: true });
+  expect((await check(`Basic ${Buffer.from(`whats-true:${SECRET}`).toString('base64')}`)).status).toBe(401);
 });

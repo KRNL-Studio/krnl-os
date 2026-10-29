@@ -85,6 +85,8 @@ const AGENT: Record<string, string> = {
   'reviews.add': 'review_add',
   'runs.cancel': 'run_cancel',
   'runs.start': 'summon',
+  // The Product docs page reads what docs_list and stale_list give an agent.
+  'whatsTrue.overview': 'docs_list',
   'workQueue.claim': 'issue_update',
   'workQueue.submit': 'work_result',
 };
@@ -163,6 +165,14 @@ const PEOPLE: Record<string, string> = {
   'users.rename': "A person's own name is theirs to set. An agent's name comes from its device or the Agents page.",
   'whatChanged.command':
     "The Releases page's way through to what changed?, approving and publishing included. Agents get named tools instead and never approve or publish a release.",
+  'whatsTrue.enable':
+    "Enable docs vouches for the signed-in person to what's true?, where they must own the workspace it links. what's true? workspaces belong to people, so there is none an agent could own.",
+  'whatsTrue.link':
+    "Linking by hand takes a what's true? token an owner or admin pastes. A secret never passes through an agent's tools or transcript.",
+  'whatsTrue.products':
+    "Lists the what's true? workspaces the signed-in person owns, for Enable docs. An agent owns none.",
+  'whatsTrue.unlink':
+    "Revokes the token what's true? gave this project. Only a person can enable docs again, so ending the link is a person's call too.",
   'workingRules.saveReview':
     'The limit on review rounds is part of the working rules people set. An agent that could change it could review without end.',
   'workspaceDeletion.cancel': 'An owner keeps a workspace that was going to be deleted, from Settings or its banner.',

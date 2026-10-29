@@ -133,6 +133,22 @@ rotation is as above: `new,old` on both sides, then drop the old one.
 - Unlinking revokes the token in what changed? first and then drops the link. If the revoke fails, the link is still
   dropped and the person is told to revoke the token under Agents in what changed?.
 - To move a hand-made link to Enable: open **Manage link**, choose **Use an existing product** (or make a new one).
+
+### what's true? (WST-5)
+
+what's true? (`https://true.krnl.studio`) keeps a project's product docs true ([whats-true.md](whats-true.md)). Four
+variables, as for what changed?, and the same rules for each:
+
+| Variable | Value |
+|---|---|
+| `WHATS_TRUE_ORIGIN` | `https://true.krnl.studio`, approved by default; `WHATS_TRUE_ORIGINS` (comma separated) adds self-hosted ones. |
+| `WHATS_TRUE_SECRET` | 32 random bytes or more (`openssl rand -hex 32`), in Vault OS project Atlas. The same value is `KRNL_OS_SECRET` on what's true?. It signs sign-in ID tokens for client `whats-true`, the Enable docs assertion (audience `<WHATS_TRUE_ORIGIN>/api/integration/krnl/provision`), and what's true?'s events. Rotate it as `new,old` on both sides. |
+| `WHATS_TRUE_ENCRYPTION_KEY` | 32 bytes in base64 (`openssl rand -base64 32`). Seals each project's product token. |
+
+On what's true? the matching settings are `KRNL_OS_ORIGIN` (this app's `ATLAS_PUBLIC_URL`), `KRNL_OS_SECRET` and
+`PUBLIC_ORIGIN`. Enable docs also needs `ATLAS_PUBLIC_URL`, `WORKOS_API_KEY` and `WORKOS_CLIENT_ID`, as Enable releases
+does. Two new tables, `whatsTrueLinks` and `whatsTrueEvents`, have indexes, so `npm run db:migrate` runs before the
+deploy that carries them (`npm run deploy` does).
   KRNL OS revokes the hand-made token it replaces.
 - Deleting a project does not revoke its token yet. Revoke it with **Unlink** first.
 

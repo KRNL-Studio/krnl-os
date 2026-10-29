@@ -47,6 +47,31 @@ function whatChangedFixture(parent) {
   };
 }
 
+/** The secret KRNL OS and the fixture what's true? share (events and Enable docs), made from its address. */
+export const whatsTrueSecret = (origin) => createHash('sha256').update(`atlas-verify synthetic whats-true secret\n${origin}`).digest('hex');
+
+/** Opt-in settings for the Product docs journey's stand-in what's true? (features/product-docs.md), never a live
+ *  service. It is served with the what changed? fixture's certificate, which names 127.0.0.1 on any port, so that
+ *  fixture must be on too: its checks are the ones this trust rests on. */
+function whatsTrueFixture(parent) {
+  const origin = parent.ATLAS_VERIFY_WHATS_TRUE_ORIGIN;
+  if (origin === undefined) return {};
+  if (!parent.ATLAS_VERIFY_WHAT_CHANGED_ORIGIN || !parent.ATLAS_VERIFY_WHAT_CHANGED_CA)
+    throw new Error("the what's true? fixture uses the what changed? fixture's certificate: set both");
+  let url;
+  try { url = new URL(origin); } catch { throw new Error("the what's true? fixture requires a canonical loopback HTTPS origin"); }
+  if (url.protocol !== 'https:' || url.hostname !== '127.0.0.1' || origin !== url.origin || !/^\d+$/.test(url.port) ||
+      Number(url.port) < 3050 || Number(url.port) > 65535 || origin === parent.ATLAS_VERIFY_WHAT_CHANGED_ORIGIN) {
+    throw new Error("the what's true? fixture requires its own canonical loopback HTTPS origin on port 3050..65535");
+  }
+  return {
+    WHATS_TRUE_ORIGINS: origin,
+    WHATS_TRUE_ORIGIN: origin,
+    WHATS_TRUE_SECRET: whatsTrueSecret(origin),
+    WHATS_TRUE_ENCRYPTION_KEY: createHash('sha256').update(`atlas-verify synthetic whats-true fixture\n${origin}`).digest('base64'),
+  };
+}
+
 /** A dev mode pass signing key for this checkout's instance only, derived from its key so restarts
  *  keep it. Never the real ATLAS_DEVMODE_KEYS, which the allowlist below keeps out anyway. */
 function devmodeKeys(key) {
@@ -78,5 +103,6 @@ export function serverEnvironment(parent, { database, schema, user, port, key })
     WORKOS_CLIENT_ID: 'client_verify',
     ATLAS_DEVMODE_KEYS: devmodeKeys(key),
     ...whatChangedFixture(parent),
+    ...whatsTrueFixture(parent),
   };
 }

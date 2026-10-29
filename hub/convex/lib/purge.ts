@@ -183,7 +183,7 @@ export const cascade: Record<TableNames, Entry> = {
 
   // Projects, and the folders that group what is in them.
   projects: {
-    export: workspaceRows('whatChanged', 'whatChangedLease'),
+    export: workspaceRows('whatChanged', 'whatChangedLease', 'whatsTrueLease'),
     root: 'project',
     parents: [inWorkspace('by_workspaceId_and_order')],
     references: {
@@ -297,6 +297,16 @@ export const cascade: Record<TableNames, Entry> = {
     export: workspaceRows(),
     parents: [under('projects', 'by_projectId_and_publishedAt', 'projectId')],
     references: { issueIds: 'the issues a release finished; one that is gone is left out of the list when it is read' },
+  },
+  // The what's true? product a project's docs are kept true in. Its sealed token never leaves the server.
+  whatsTrueLinks: {
+    export: workspaceRows('credential', 'tokenId'),
+    parents: [under('projects', 'by_projectId', 'projectId')],
+  },
+  whatsTrueEvents: {
+    export: leftOut("events what's true? sent, kept so each is acted on once; what's true? keeps the records"),
+    parents: [under('projects', 'by_projectId_and_eventId', 'projectId')],
+    references: { issueId: 'the issue an event opened; a close finds it gone and moves nothing' },
   },
   githubDeliveries: {
     export: leftOut('webhook deliveries already handled; they name no workspace'),

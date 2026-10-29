@@ -8,6 +8,7 @@ import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
+import { EVENTS_PATH, verifyEvent, whatsTrueHandOff } from './lib/whatsTrue';
 
 const http = httpRouter();
 http.route({ pathPrefix: '/api/forms/', method: 'GET', handler: formPage });
@@ -380,6 +381,34 @@ http.route({
       console.error(e);
       return json({ error: 'Dev mode keys are not set up correctly' }, 503, { 'cache-control': 'no-store' });
     }
+  }),
+});
+
+/**
+ * Events from what's true? (docs/whats-true.md): a project's doc went stale, or its stale record was cleared or
+ * dismissed. Signed with WHATS_TRUE_SECRET over "<timestamp>.<body>" and good for five minutes. whatsTrue.receive
+ * acts once per event and answers a repeat as it answered the first.
+ */
+const EVENT_MAX_BYTES = 1_000_000;
+http.route({
+  path: EVENTS_PATH,
+  method: 'POST',
+  handler: httpAction(async (ctx, req) => {
+    const found = whatsTrueHandOff();
+    if (!found.ok) return json({ ok: false, error: { code: 'not_configured', message: "what's true? is not set up here" } }, 404);
+    if (Number(req.headers.get('content-length') ?? 0) > EVENT_MAX_BYTES) return json({ ok: false, error: { code: 'too_large', message: 'Too large' } }, 413);
+    const body = await req.text();
+    if (body.length > EVENT_MAX_BYTES) return json({ ok: false, error: { code: 'too_large', message: 'Too large' } }, 413);
+    if (!verifyEvent(found.secrets, req.headers.get('x-whats-true-timestamp'), req.headers.get('x-whats-true-signature'), body))
+      return json({ ok: false, error: { code: 'unauthorized', message: 'Bad signature' } }, 401);
+    let event: unknown;
+    try {
+      event = JSON.parse(body);
+    } catch {
+      return json({ ok: false, error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
+    }
+    const result = await ctx.runMutation(internal.whatsTrue.receive, { event });
+    return json(result.body, result.status, { 'cache-control': 'no-store' });
   }),
 });
 

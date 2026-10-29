@@ -1,5 +1,6 @@
-// KRNL OS signs what changed? in (server/sso.ts): the authorize, resume, token, check and revoke routes on
-// the real engine, with a stand-in for WorkOS's HTTP API. The contract is KOB-8's design.
+// KRNL OS signs people in to what changed? and what's true? (server/sso.ts): the authorize, resume, token, check
+// and revoke routes on the real engine, with a stand-in for WorkOS's HTTP API. The contract is KOB-8's design.
+// Most tests are what changed?'s, with only it set up; the two apps together are at the end.
 import { createHash, randomBytes } from 'node:crypto';
 import { MINUTE, RateLimiter } from '@convex-dev/rate-limiter';
 import { decodeProtectedHeader, jwtVerify } from 'jose';
@@ -15,6 +16,9 @@ const CHANGES = 'https://changes.krnl.studio';
 const CALLBACK = `${CHANGES}/api/auth/krnl/callback`;
 const S1 = randomBytes(32).toString('base64url');
 const S2 = randomBytes(32).toString('base64url');
+const TRUE = 'https://true.krnl.studio';
+const TRUE_CALLBACK = `${TRUE}/api/auth/krnl/callback`;
+const T1 = randomBytes(32).toString('base64url');
 const key = (secret: string) => new TextEncoder().encode(secret);
 
 const user = {
@@ -181,7 +185,7 @@ async function signedInRequest(over: Record<string, string | null> = {}) {
   const res = await get(request.path, live);
   const { code, state } = arrived(res);
   expect(code, 'the request was meant to succeed').toMatch(/^[A-Za-z0-9_-]{43}$/);
-  return { ...request, code: code!, state, redirect_uri: CALLBACK };
+  return { ...request, code: code!, state, redirect_uri: over.redirect_uri ?? CALLBACK };
 }
 const fields = (r: { code: string; verifier: string; redirect_uri: string }) => ({
   grant_type: 'authorization_code',
@@ -611,7 +615,12 @@ test('resume without its cookie, or with a spoilt one, shows the error page, and
     `krnl_sso=${json({ c: challenge, s: 'a', n: 'b c' })}`,
     `krnl_sso=${json({ c: challenge, s: 5, n: 'b' })}`,
     `krnl_sso=${json([challenge, 'a', 'b'])}`,
-    `krnl_sso=${json({ c: challenge, s: 'a', n: 'b' })}${'A'.repeat(5000)}`,
+    `krnl_sso=${json({ i: 'what-changed', c: challenge, s: 'a', n: 'b' })}${'A'.repeat(5000)}`,
+    // A request that does not say which app it came from, or names one that is not set up.
+    `krnl_sso=${json({ c: challenge, s: 'a', n: 'b' })}`,
+    `krnl_sso=${json({ i: 'other', c: challenge, s: 'a', n: 'b' })}`,
+    `krnl_sso=${json({ i: 'whats-true', c: challenge, s: 'a', n: 'b' })}`,
+    `krnl_sso=${json({ i: 5, c: challenge, s: 'a', n: 'b' })}`,
   ];
   for (const cookie of spoilt) {
     const res = await get('/api/auth/sso/resume', { cookie: `${cookie ?? ''}; krnl_session=refresh.1` });
@@ -1244,4 +1253,191 @@ test('there is a ceiling over every caller together, so a flood from many addres
   // A minute later there is room again.
   vi.setSystemTime(Date.now() + 61_000);
   expect((await post('check', { sub: 'user_1', sid: 'session_1' }, basic(), '198.51.100.52')).status).toBe(200);
+});
+
+/* ---- two apps ---- */
+
+/** Both apps set up: what changed? as env() has it, and what's true? with its own address and secret. */
+function bothApps(over: Record<string, string> = {}) {
+  vi.unstubAllEnvs();
+  env({ WHATS_TRUE_ORIGIN: TRUE, WHATS_TRUE_SECRET: T1, ...over });
+}
+const fromTrue = { client_id: 'whats-true', redirect_uri: TRUE_CALLBACK };
+const asTrue = (secret = T1) => basic(secret, 'whats-true');
+
+test("what's true? signs in the same way, with its own client id, address and secret", async () => {
+  bothApps();
+  const r = await signedInRequest({ ...fromTrue, nonce: 'true-nonce' });
+  const [row] = await rows();
+  expect(row).toMatchObject({ codeHash: await sha256(r.code), clientId: 'whats-true', redirectUri: TRUE_CALLBACK });
+
+  const res = await exchange(fields(r), asTrue());
+  expect(res!.status).toBe(200);
+  const { id_token } = (await res!.json()) as { id_token: string };
+  const { payload } = await jwtVerify(id_token, key(T1), { issuer: OS, audience: 'whats-true', algorithms: ['HS256'] });
+  expect(payload).toMatchObject({ aud: 'whats-true', nonce: 'true-nonce', sub: 'user_1', sid: 'session_1' });
+  // Only its own secret verifies it, and it is no good to what changed?.
+  await expect(jwtVerify(id_token, key(S1))).rejects.toThrow();
+  await expect(jwtVerify(id_token, key(T1), { audience: 'what-changed' })).rejects.toThrow();
+
+  // And its server checks and ends sessions with the same secret.
+  expect(await seen(await post('check', { sub: 'user_1', sid: 'session_1' }, asTrue()))).toEqual({
+    status: 200,
+    body: { active: true },
+  });
+  expect(await seen(await post('revoke', { sid: 'session_1' }, asTrue()))).toEqual({ status: 200, body: { ok: true } });
+
+  // what changed? is unchanged beside it.
+  const changed = await signedInRequest();
+  const theirs = (await (await exchange(fields(changed)))!.json()) as { id_token: string };
+  expect((await jwtVerify(theirs.id_token, key(S1), { audience: 'what-changed' })).payload.aud).toBe('what-changed');
+  await expect(jwtVerify(theirs.id_token, key(T1))).rejects.toThrow();
+});
+
+test('signed out, the kept request remembers which app it came from, and goes back there', async () => {
+  bothApps();
+  const request = asked({ ...fromTrue, state: 'true-state' });
+  const kept = cookies(await get(request.path))
+    .find((c) => c.startsWith('krnl_sso='))!
+    .split(';')[0];
+  const back = await get('/api/auth/sso/resume', { cookie: `${kept}; krnl_session=refresh.1` });
+  const { to, code, state } = arrived(back);
+  expect(to.origin + to.pathname).toBe(TRUE_CALLBACK);
+  expect(state).toBe('true-state');
+  expect((await rows())[0]).toMatchObject({ clientId: 'whats-true', redirectUri: TRUE_CALLBACK });
+  const r = { code: code!, verifier: request.verifier, redirect_uri: TRUE_CALLBACK };
+  expect((await exchange(fields(r), asTrue()))!.status).toBe(200);
+
+  // A request kept for what's true? is spoilt once what's true? is no longer set up.
+  const again = cookies(await get(asked(fromTrue).path))
+    .find((c) => c.startsWith('krnl_sso='))!
+    .split(';')[0];
+  vi.unstubAllEnvs();
+  env();
+  const stale = await get('/api/auth/sso/resume', { cookie: `${again}; krnl_session=refresh.1` });
+  expect(stale.status).toBe(400);
+  expect(stale.headers.get('location')).toBeNull();
+});
+
+test("a client id with the other app's address is not a known client", async () => {
+  bothApps();
+  for (const over of [
+    { client_id: 'whats-true', redirect_uri: CALLBACK },
+    { client_id: 'what-changed', redirect_uri: TRUE_CALLBACK },
+    { client_id: 'whats-true', redirect_uri: `${TRUE_CALLBACK}/` },
+    { client_id: 'Whats-True', redirect_uri: TRUE_CALLBACK },
+  ]) {
+    const res = await get(asked(over).path, live);
+    expect(res.status, JSON.stringify(over)).toBe(400);
+    expect(res.headers.get('location')).toBeNull();
+  }
+  expect(calls).toEqual([]);
+  expect(await rows()).toEqual([]);
+});
+
+test('a code made for one app cannot be traded by the other, and the try uses it up', async () => {
+  bothApps();
+  // what changed?'s code, offered by what's true?, with either address.
+  for (const redirect_uri of [CALLBACK, TRUE_CALLBACK]) {
+    const r = await signedInRequest();
+    expect(await seen((await exchange({ ...fields(r), redirect_uri }, asTrue()))!), redirect_uri).toEqual({
+      status: 400,
+      body: { error: 'invalid_grant' },
+    });
+    expect((await exchange(fields(r)))!.status, redirect_uri).toBe(400);
+  }
+  // And the other way round.
+  for (const redirect_uri of [TRUE_CALLBACK, CALLBACK]) {
+    const r = await signedInRequest(fromTrue);
+    expect(await seen((await exchange({ ...fields(r), redirect_uri }))!), redirect_uri).toEqual({
+      status: 400,
+      body: { error: 'invalid_grant' },
+    });
+    expect((await exchange(fields(r), asTrue()))!.status, redirect_uri).toBe(400);
+  }
+  expect(await rows()).toEqual([]);
+});
+
+test("one app's secret does not authenticate the other, at any of the server calls", async () => {
+  bothApps();
+  const r = await signedInRequest(fromTrue);
+  const crossed = [basic(T1, 'what-changed'), basic(S1, 'whats-true'), basic(`${S1}${T1}`, 'whats-true')];
+  for (const auth of crossed) {
+    expect((await exchange(fields(r), auth))!.status, auth).toBe(401);
+    expect((await post('check', { sub: 'user_1', sid: 'session_1' }, auth)).status, auth).toBe(401);
+    expect((await post('revoke', { sid: 'session_1' }, auth)).status, auth).toBe(401);
+  }
+  // A client_id in the body must be the app that authenticated, not the other one.
+  expect((await exchange({ ...fields(r), client_id: 'what-changed' }, asTrue()))!.status).toBe(400);
+  expect(calls.filter((c) => c.path !== '/user_management/authenticate')).toEqual([]);
+  // None of it spent the code.
+  expect((await exchange({ ...fields(r), client_id: 'whats-true' }, asTrue()))!.status).toBe(200);
+});
+
+test('an app with no settings is an unknown client, and the other app still works', async () => {
+  // Only what's true? set up.
+  bothApps({ WHAT_CHANGED_ORIGIN: '', WHAT_CHANGED_SECRET: '' });
+  expect((await get(asked().path, live)).status).toBe(400);
+  expect((await post('check', { sub: 'user_1', sid: 'session_1' }, basic())).status).toBe(401);
+  const r = await signedInRequest(fromTrue);
+  expect((await exchange(fields(r), asTrue()))!.status).toBe(200);
+
+  // Only what changed?, as in every test above: what's true? is just as unknown.
+  vi.unstubAllEnvs();
+  env();
+  expect((await get(asked(fromTrue).path, live)).status).toBe(400);
+  expect((await post('check', { sub: 'user_1', sid: 'session_1' }, asTrue())).status).toBe(401);
+  expect((await get(asked().path, live)).status).toBe(302);
+});
+
+test("what's true? settings that cannot be used leave it off, say which variable, and every route is a 404 without what changed?", async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const unusable: [Record<string, string>, string][] = [
+    [{ WHATS_TRUE_ORIGIN: 'http://true.krnl.studio' }, 'WHATS_TRUE_ORIGIN is not an https origin'],
+    [{ WHATS_TRUE_ORIGIN: `${TRUE}/` }, 'WHATS_TRUE_ORIGIN is not an https origin'],
+    [{ WHATS_TRUE_SECRET: 'x'.repeat(31) }, 'A secret in WHATS_TRUE_SECRET is shorter than 32 bytes'],
+    [{ WHATS_TRUE_SECRET: `${T1},short` }, 'A secret in WHATS_TRUE_SECRET is shorter than 32 bytes'],
+    [{ WHATS_TRUE_SECRET: '' }, ''],
+  ];
+  for (const [change, said] of unusable) {
+    // With what changed? set up, what's true? alone is off.
+    bothApps(change);
+    expect((await get(asked(fromTrue).path, live)).status, JSON.stringify(change)).toBe(400);
+    expect((await get(asked().path, live)).status, JSON.stringify(change)).toBe(302);
+    // Without it, nothing is there.
+    bothApps({ ...change, WHAT_CHANGED_ORIGIN: '' });
+    for (const [method, path] of [
+      ['GET', asked(fromTrue).path],
+      ['GET', '/api/auth/sso/resume'],
+      ['POST', '/api/auth/sso/token'],
+      ['POST', '/api/auth/sso/check'],
+      ['POST', '/api/auth/sso/revoke'],
+    ]) {
+      const res = await run(new Request(`${OS}${path}`, { method, headers: { authorization: asTrue(), ...live } }));
+      expect(res.status, `${method} ${path} with ${JSON.stringify(change)}`).toBe(404);
+    }
+    if (said) expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).toContain(said);
+  }
+  const warnings = warn.mock.calls.map((c) => String(c[0])).join('\n');
+  expect(warnings).toContain("so sign-in to what's true? is off");
+  // The warning names the variable, never its value.
+  expect(warnings).not.toContain(T1);
+});
+
+test("a flood from one app does not use up the other's allowance", async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  bothApps();
+  const ips = Array.from({ length: 12 }, (_, i) => `192.0.2.${i + 50}`);
+  let refused = 0;
+  for (let i = 0; i < 130; i++) {
+    const res = await post('revoke', { sid: `s${i}` }, basic(), ips[i % ips.length]);
+    if (res.status === 429) refused++;
+  }
+  expect(refused).toBeGreaterThan(0);
+  expect((await post('revoke', { sid: 'again' }, basic(), '192.0.2.250')).status).toBe(429);
+  // what's true?'s own allowance for the same call is untouched.
+  expect(await seen(await post('revoke', { sid: 'again' }, asTrue(), '192.0.2.251'))).toEqual({
+    status: 200,
+    body: { ok: true },
+  });
 });

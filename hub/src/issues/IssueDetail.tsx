@@ -3,7 +3,7 @@ import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceStrict, formatDistanceToNowStrict } from 'date-fns';
-import { Bot, GitBranch, History, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { Bot, GitBranch, History, Link2, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
@@ -336,6 +336,15 @@ function IssueDetailView() {
                           <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-muted" aria-hidden><GitBranch className="size-3" /></span>
                           <span>
                             <a href={entry.github.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:underline">{entry.github.login ? `${entry.github.login} on GitHub` : 'GitHub'}</a>{' '}
+                            {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                          </span>
+                        </>
+                      ) : entry.source ? (
+                        // A linked service, such as what's true?, opened or moved the issue. It links to its own record.
+                        <>
+                          <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-muted" aria-hidden><Link2 className="size-3" /></span>
+                          <span>
+                            <a href={entry.source.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:underline">{entry.source.name}</a>{' '}
                             {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
                           </span>
                         </>

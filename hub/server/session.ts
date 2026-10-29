@@ -14,7 +14,7 @@
 //                                               localStorage into the cookie, once
 //   POST /api/auth/signout
 //
-// /api/auth/sso/* is the other direction, KRNL OS signing people in to what changed? (server/sso.ts). It
+// /api/auth/sso/* is the other direction, KRNL OS signing people in to what changed? and what's true? (server/sso.ts). It
 // reuses the helpers exported below.
 import { createHash, randomBytes } from 'node:crypto';
 import { decodeJwt } from 'jose';
@@ -118,7 +118,7 @@ function sameOrigin(req: Request) {
 }
 
 /** Only a path on this site, so the return address can never send someone elsewhere. Nothing under /api/ is
- *  allowed but the one address that finishes a hand-off to what changed?, spelt exactly. */
+ *  allowed but the one address that finishes a hand-off to what changed? or what's true?, spelt exactly. */
 export function safeReturn(raw: string | null) {
   if (raw === SSO_RESUME_PATH) return raw;
   if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('/api/'))

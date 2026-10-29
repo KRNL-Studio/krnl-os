@@ -27,6 +27,7 @@ import { checkConfig } from './configCheck';
 import { deployedCommit } from './version';
 import { handleClientError, reportServerError } from './clientErrors';
 import { createTools } from '../public/agent/atlas-tools.mjs';
+import { isDocsTool } from '../convex/lib/whatsTrue';
 import { appModules, moduleLoaders } from './modules';
 
 // `atlas` in every deployment. Tests set ATLAS_SCHEMA so each run boots on its own schema and
@@ -263,7 +264,7 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     if (opts.waitUntil) opts.waitUntil(all);
   };
   try {
-    // KRNL OS signing people in to what changed? (server/sso.ts). It comes first because the sign-in below
+    // KRNL OS signing people in to what changed? and what's true? (server/sso.ts). It comes first because the sign-in below
     // answers every other path under /api/auth/.
     const sso = await handleSso(
       req,
@@ -339,6 +340,7 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
               return await runAction(root, { component: '', udfPath: 'knowledgeTransport:call' }, { mcpTokenHash: p.tokenHash, action, args });
             }
             if (action === 'db_import_sheet') return await runAction(root, { component: '', udfPath: 'databaseSheets:call' }, { mcpTokenHash: p.tokenHash, args });
+            if (isDocsTool(action)) return await runAction(root, { component: '', udfPath: 'whatsTrue:agentCall' }, { mcpTokenHash: p.tokenHash, action, args });
             if (['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'board_create', 'board_add', 'board_edit'].includes(action) || (action === 'db_row_page' && (args.markdown !== undefined || args.blocks !== undefined))) return await runMutation(root, { component: '', udfPath: 'agentApi:remoteCall' }, { tokenHash: p.tokenHash, action, args });
             const read = (name: string, a: Record<string, unknown>) => runQuery(root, { component: '', udfPath: 'agentApi:remoteRead' }, { tokenHash: p.tokenHash, action: name, args: a });
             if (action === 'search' || action === 'fetch') return await knowledgePair(action, args, read);
