@@ -138,6 +138,9 @@ const PEOPLE: Record<string, string> = {
     "Connecting a remote MCP client is the person's own consent. An agent must never grant itself access.",
   'mcpOAuth.revoke':
     "Disconnecting a remote MCP client is the person's own choice, made where they can see which client it is.",
+  'accountDeletion.cancel': 'A person keeps the account they asked to delete, from the screen that says when it goes.',
+  'accountDeletion.schedule':
+    'Deleting an account takes its owner typing their email address after a fresh sign-in; no agent may ask for it.',
   'members.leave': 'A person leaves a workspace for themselves. Nobody, agents included, leaves on their behalf.',
   'moveKnowledge.start':
     "Moving a project's docs, databases and boards out is the first step of deleting the project for good, which an owner or admin does in person.",
@@ -153,6 +156,9 @@ const PEOPLE: Record<string, string> = {
   'users.rename': "A person's own name is theirs to set. An agent's name comes from its device or the Agents page.",
   'whatChanged.command':
     "The Releases page's way through to what changed?, approving and publishing included. Agents get named tools instead and never approve or publish a release.",
+  'workspaceDeletion.cancel': 'An owner keeps a workspace that was going to be deleted, from Settings or its banner.',
+  'workspaceDeletion.schedule':
+    "Deleting a workspace takes an owner typing its name after a fresh sign-in; no agent may ask for it.",
   'workQueue.configure':
     "A project's queue rules (owners, budgets, dependencies) are a person's to set. An agent could otherwise widen its own budget.",
   'workQueue.recover': 'Recovering a queue job is human-only by design: work_result says so.',
