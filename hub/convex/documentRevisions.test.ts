@@ -83,6 +83,8 @@ test('51 growing agent appends keep storage bounded while every accepted guard a
     expect(written.revision).toBe(previous.revision + 1);
     expect(written.baseVersion).toBeGreaterThan(previous.baseVersion);
     previous = written;
+    // Each append schedules a compaction. On a busy machine it ran into the next append until that gave up.
+    await t.finishInProgressScheduledFunctions();
   }
   const current = await read();
   expect(current.revision).toBe(created.revision + 51);
