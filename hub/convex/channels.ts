@@ -4,7 +4,7 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, fail, isAdmin, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
-import { deleteForeverFor } from './deleteForever';
+import { deciderFor, deleteForeverFor } from './deleteForever';
 import { visibleFolder } from './folders';
 
 const clean = (name: string) =>
@@ -68,21 +68,25 @@ export const update = mutation({
   handler: async (ctx, { channelId, name, topic }) => {
     const c = await ctx.db.get('channels', channelId);
     if (!c) fail('not_found', 'No such channel');
-    const me = await requireMember(ctx, c.workspaceId);
-    await assertCanAt(ctx, me, c, 'chat', 'edit', 'channel');
-    const patch: { name?: string; topic?: string } = {};
-    if (name !== undefined && clean(name) !== c.name) {
-      patch.name = clean(name);
-      if (!patch.name) fail('bad_request', 'Give the channel a name');
-      // Every room keeps one #general: agents and new members land there.
-      if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel, so it cannot be renamed');
-      await assertNameFree(ctx, me, c.projectId, patch.name);
-    }
-    if (topic !== undefined) patch.topic = topic.slice(0, 200);
-    await ctx.db.patch('channels', channelId, patch);
+    await updateChannel(ctx, await requireMember(ctx, c.workspaceId), c, { name, topic });
     return null;
   },
 });
+
+/** Rename a channel or set its topic, with edit access to chat where it is: the browser, and agents over the API. */
+export async function updateChannel(ctx: MutationCtx, me: Doc<'members'>, c: Doc<'channels'>, { name, topic }: { name?: string; topic?: string }) {
+  await assertCanAt(ctx, me, c, 'chat', 'edit', 'channel');
+  const patch: { name?: string; topic?: string } = {};
+  if (name !== undefined && clean(name) !== c.name) {
+    patch.name = clean(name);
+    if (!patch.name) fail('bad_request', 'Give the channel a name');
+    // Every room keeps one #general: agents and new members land there.
+    if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel, so it cannot be renamed');
+    await assertNameFree(ctx, me, c.projectId, patch.name);
+  }
+  if (topic !== undefined) patch.topic = topic.slice(0, 200);
+  await ctx.db.patch('channels', c._id, patch);
+}
 
 /** Delete a channel and everything said in it, for good. Owners and admins only; general stays. The
  *  purge (lib/purge.ts) takes a large channel in batches, and the channel goes once it is empty. */
@@ -105,15 +109,19 @@ export const setArchived = mutation({
   handler: async (ctx, { channelId, archived }) => {
     const c = await ctx.db.get('channels', channelId);
     if (!c) fail('not_found', 'No such channel');
-    const me = await requireMember(ctx, c.workspaceId);
-    await assertCanAt(ctx, me, c, 'chat', 'view', 'channel');
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can archive a channel');
-    if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel');
-    if (!archived) await assertNameFree(ctx, me, c.projectId, c.name, c._id);
-    await ctx.db.patch('channels', channelId, { archivedAt: archived ? Date.now() : undefined });
+    await archiveChannel(ctx, await requireMember(ctx, c.workspaceId), c, archived);
     return null;
   },
 });
+
+/** Archive or restore a channel `me` can see. An agent decides as its device's owner, never in a run (deciderFor). */
+export async function archiveChannel(ctx: MutationCtx, me: Doc<'members'>, c: Doc<'channels'>, archived: boolean) {
+  await assertCanAt(ctx, me, c, 'chat', 'view', 'channel');
+  if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can archive a channel');
+  if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel');
+  if (!archived) await assertNameFree(ctx, me, c.projectId, c.name, c._id);
+  await ctx.db.patch('channels', c._id, { archivedAt: archived ? Date.now() : undefined });
+}
 
 /** The workspace's archived channels an owner or admin can see, newest archived first. */
 export const archived = query({

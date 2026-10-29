@@ -12,6 +12,7 @@ import { deviceFor } from './lib/runPolicy';
 import { DELETED_BODY, isDeleted, noteReply } from './lib/threads';
 import { purge } from './lib/purge';
 import { assertFoldersSettled } from './lib/moves';
+import { deciderFor } from './deleteForever';
 
 const author = v.object({
   _id: v.id('members'),
@@ -485,41 +486,48 @@ export const shareMention = mutation({
   returns: v.null(),
   handler: async (ctx, { messageId, memberId }) => {
     const { m, me, channel } = await own(ctx, messageId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can choose who sees a channel');
-    if (channel.archivedAt) fail('bad_request', archivedText(channel));
-    if (isDeleted(m) || !m.mentions.includes(memberId)) fail('bad_request', 'That message does not mention them');
-    const target = await ctx.db.get('members', memberId);
-    if (!target || target.workspaceId !== me.workspaceId || target.removed) fail('not_found', 'That person is not in this workspace');
-    if (!canShare(me, target, channel)) fail('bad_request', 'Only a person can be let into a project’s channel from here. Change their access in Settings instead.');
-    const projectId = channel.projectId!;
-    if (!atLeast((await permsFor(ctx, target, projectId)).chat, 'view')) {
-      const grant = await ctx.db
-        .query('grants')
-        .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId).eq('projectId', projectId))
-        .unique();
-      if (grant) await ctx.db.patch('grants', grant._id, { perms: { ...grant.perms, chat: 'comment' } });
-      else await ctx.db.insert('grants', { workspaceId: me.workspaceId, memberId, projectId, perms: { ...NONE, chat: 'comment' } });
-    }
-    for (let id = channel.folderId, i = 0; id && i < 20; i++) {
-      const f = await ctx.db.get('folders', id);
-      if (!f) fail('not_found', 'That channel’s folder is gone');
-      id = f.parentId;
-      if (!f.restrictedTo || f.restrictedTo.includes(memberId)) continue;
-      if (f.restrictedTo.length >= 500) fail('bad_request', `${f.name} cannot let in anyone else`);
-      // Opening a folder is changing it, which waits for a move through the project to finish (lib/moves.ts).
-      await assertFoldersSettled(ctx, projectId);
-      await ctx.db.patch('folders', f._id, { restrictedTo: [...f.restrictedTo, memberId] });
-    }
-    const author = await ctx.db.get('members', m.authorId);
-    if (author) {
-      const names = new Map<string, string>();
-      for (const x of m.mentions) names.set(x, (await ctx.db.get('members', x))?.name ?? 'someone');
-      await tellMentioned(ctx, author, m, [target], await whereOf(ctx, channel), plain(m.body, names), new Set());
-      if (m.noOneAsked) await ctx.db.patch('messages', m._id, { noOneAsked: undefined });
-    }
+    await shareMentionFor(ctx, me, m, channel, memberId);
     return null;
   },
 });
+
+/** The body of shareMention, for a message and channel `me` can see: the browser, and agents over the API. An agent
+ *  decides as its device's owner, never in a run (deciderFor). */
+export async function shareMentionFor(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'messages'>, channel: Doc<'channels'>, memberId: Id<'members'>) {
+  const decider = await deciderFor(ctx, me, 'decide');
+  if (!isAdmin(decider)) fail('forbidden', 'Only an owner or admin can choose who sees a channel');
+  if (channel.archivedAt) fail('bad_request', archivedText(channel));
+  if (isDeleted(m) || !m.mentions.includes(memberId)) fail('bad_request', 'That message does not mention them');
+  const target = await ctx.db.get('members', memberId);
+  if (!target || target.workspaceId !== me.workspaceId || target.removed) fail('not_found', 'That person is not in this workspace');
+  if (!canShare(decider, target, channel)) fail('bad_request', 'Only a person can be let into a project’s channel from here. Change their access in Settings instead.');
+  const projectId = channel.projectId!;
+  if (!atLeast((await permsFor(ctx, target, projectId)).chat, 'view')) {
+    const grant = await ctx.db
+      .query('grants')
+      .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId).eq('projectId', projectId))
+      .unique();
+    if (grant) await ctx.db.patch('grants', grant._id, { perms: { ...grant.perms, chat: 'comment' } });
+    else await ctx.db.insert('grants', { workspaceId: me.workspaceId, memberId, projectId, perms: { ...NONE, chat: 'comment' } });
+  }
+  for (let id = channel.folderId, i = 0; id && i < 20; i++) {
+    const f = await ctx.db.get('folders', id);
+    if (!f) fail('not_found', 'That channel’s folder is gone');
+    id = f.parentId;
+    if (!f.restrictedTo || f.restrictedTo.includes(memberId)) continue;
+    if (f.restrictedTo.length >= 500) fail('bad_request', `${f.name} cannot let in anyone else`);
+    // Opening a folder is changing it, which waits for a move through the project to finish (lib/moves.ts).
+    await assertFoldersSettled(ctx, projectId);
+    await ctx.db.patch('folders', f._id, { restrictedTo: [...f.restrictedTo, memberId] });
+  }
+  const author = await ctx.db.get('members', m.authorId);
+  if (author) {
+    const names = new Map<string, string>();
+    for (const x of m.mentions) names.set(x, (await ctx.db.get('members', x))?.name ?? 'someone');
+    await tellMentioned(ctx, author, m, [target], await whereOf(ctx, channel), plain(m.body, names), new Set());
+    if (m.noOneAsked) await ctx.db.patch('messages', m._id, { noOneAsked: undefined });
+  }
+}
 
 /** Close a question (or reopen it). */
 export const resolve = mutation({

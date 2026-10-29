@@ -295,7 +295,7 @@ test('an agent deletes a doc, database or board for good with the MCP tool, but 
   const doc = await owner.mutation(api.docs.create, { workspaceId: ws, projectId: vale, title: 'Old notes' });
   await expect(call('delete_forever', { kind: 'doc', id: doc, confirm: 'Old' })).rejects.toThrow(/Type Old notes/);
   await expect(call('delete_forever', { kind: 'issue', id: doc, confirm: 'Old notes' })).rejects.toThrow(
-    /doc, database or board/,
+    /No such issue/,
   );
   expect(await call('delete_forever', { kind: 'doc', id: doc, confirm: 'Old notes' })).toEqual({
     ok: true,

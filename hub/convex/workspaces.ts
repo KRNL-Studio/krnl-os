@@ -1,5 +1,6 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
+import type { MutationCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import schema from './schema';
 import {
@@ -17,6 +18,7 @@ import {
 import { takeVisible } from './lib/scan';
 import { pickColor } from './lib/colors';
 import { perms as permsV } from './schema';
+import { deciderFor } from './deleteForever';
 
 /** Workspaces one account may create. Sign-up is open, and each workspace may store 5 GB, so this is
  *  the cost ceiling per account. `ATLAS_WORKSPACE_CAP` sets it (default 3); an unreadable value keeps
@@ -136,20 +138,28 @@ export const update = mutation({
   args: { workspaceId: v.id('workspaces'), name: v.optional(v.string()), color: v.optional(v.string()) },
   returns: v.null(),
   handler: async (ctx, { workspaceId, name, color }) => {
-    const me = await requireMember(ctx, workspaceId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change the workspace');
-    await assertOpen(ctx, workspaceId);
-    const patch: { name?: string; color?: string } = {};
-    if (name !== undefined) {
-      const clean = name.trim().slice(0, 60);
-      if (!clean) fail('bad_request', 'Name cannot be empty');
-      patch.name = clean;
-    }
-    if (color !== undefined) patch.color = color;
-    await ctx.db.patch('workspaces', workspaceId, patch);
+    await updateWorkspace(ctx, await requireMember(ctx, workspaceId), { name, color });
     return null;
   },
 });
+
+/** The workspace's longest name, once trimmed. */
+export const WORKSPACE_NAME_MAX = 60;
+
+/** Change the workspace's settings: the browser, and agents over the API. An agent decides as its device's owner,
+ *  never in a run (deciderFor). */
+export async function updateWorkspace(ctx: MutationCtx, me: Doc<'members'>, { name, color }: { name?: string; color?: string }) {
+  if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can change the workspace');
+  await assertOpen(ctx, me.workspaceId);
+  const patch: { name?: string; color?: string } = {};
+  if (name !== undefined) {
+    const clean = name.trim().slice(0, WORKSPACE_NAME_MAX);
+    if (!clean) fail('bad_request', 'Name cannot be empty');
+    patch.name = clean;
+  }
+  if (color !== undefined) patch.color = color;
+  await ctx.db.patch('workspaces', me.workspaceId, patch);
+}
 
 /** Remember where the user was, so the app reopens there. */
 export const visit = mutation({

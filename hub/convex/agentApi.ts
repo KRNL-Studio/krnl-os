@@ -16,7 +16,7 @@ import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runP
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { archivedText, assertCanWrite, editMessage, postMessage, removeMessage } from './messages';
+import { archivedText, assertCanWrite, editMessage, postMessage, removeMessage, shareMentionFor } from './messages';
 import { deciderFor, deleteForeverFor } from './deleteForever';
 import type { Target } from './deleteForever';
 import { checkItem, commentOn, createIssue, landsIn, moveIssueFor, shown, updateIssue, validPriority, type CreateIssueArgs } from './issues';
@@ -31,8 +31,8 @@ import { createBoard, updateBoard } from './boards';
 import { replayBoard, type BoardNode } from './lib/boardOps';
 import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX_BOARD, newLookups, readBoard, rid, type PartLookups, type NewCard } from './lib/agentBoards';
 import { mintUploadUrl } from '../server/engine/runtime';
-import { createChannel } from './channels';
-import { channelWithin, createFolder, fileItem, moveFolder, removeFolder, renameFolder, visibleFolder, type ItemKind } from './folders';
+import { archiveChannel, createChannel, updateChannel } from './channels';
+import { channelWithin, createFolder, fileItem, moveFolder, removeFolder, renameFolder, setFolderAccess, visibleFolder, type ItemKind } from './folders';
 import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
@@ -50,6 +50,7 @@ import { branchName } from '../shared/branchName';
 import { issueAt } from './lib/issueKeys';
 import { mergesMove } from './lib/mergeMoves';
 import { AGENTS_CANNOT_WRITE, rulesOf, rulesOut } from './workingRules';
+import { updateWorkspace, WORKSPACE_NAME_MAX } from './workspaces';
 import { addReview, REVIEW_DEFAULTS, reviewRulesOf, reviewRulesOut, roundsOf } from './reviews';
 
 type Ctx = MutationCtx;
@@ -749,6 +750,33 @@ async function inProject(ctx: Ctx, me: Doc<'members'>, projectRef: string | unde
   if (project && item.projectId !== project._id) fail('bad_request', `That ${what} is not in ${project.name}`);
 }
 
+/** The channel a call names: by id, or by name in the project it names (none for the workspace's own). A live channel
+ *  is found by its name first; an archived one by name only when no other has it. One it cannot see is not there. */
+async function channelFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
+  const ref = need(a, 'channel', 100);
+  const projectRef = projectArg(a);
+  const ac = access(ctx, me);
+  const sees = async (c: Doc<'channels'> | null) => !!c && c.workspaceId === me.workspaceId && (await ac.can(c, 'chat', 'view'));
+  const id = ctx.db.normalizeId('channels', ref);
+  const byId = id ? await ctx.db.get('channels', id) : null;
+  if (byId && (await sees(byId))) {
+    await inProject(ctx, me, projectRef, byId, 'channel');
+    return byId;
+  }
+  const project = await projectFor(ctx, me, projectRef);
+  const name = ref.trim().replace(/^#/, '').toLowerCase();
+  const { rows } = await takeVisible(
+    ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)),
+    20,
+    async (c) => c.name === name && (await sees(c)),
+  );
+  const live = rows.filter((c) => !c.archivedAt);
+  if (live.length === 1) return live[0];
+  if (!live.length && rows.length === 1) return rows[0];
+  if (rows.length > 1) fail('conflict', `More than one channel here is called #${name}. Use its id.`);
+  return fail('not_found', `No channel #${name} ${project ? `in ${project.name}` : 'outside a project'}. Name the project, or use the channel's id.`);
+}
+
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
   const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
   // Read first, so a project that is not text is refused when the id finds the board too.
@@ -989,7 +1017,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     return databaseAction(ctx, me, 'db_create', { ...a, projectId: project?._id, folderId: folder?._id });
   },
-  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_row_page', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_form_save', 'db_form_delete', 'db_view_save', 'db_view_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
+  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_row_page', 'db_property_add', 'db_property_update', 'db_properties_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_form_save', 'db_form_delete', 'db_view_save', 'db_view_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
     const { databaseAction } = await import('./databaseAgent');
     return databaseAction(ctx, me, action, a);
   }])),
@@ -1358,13 +1386,23 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { ok: true };
   },
 
-  /** Delete a doc, database or board for good, as Delete forever does in the app (KOB-35). Never from a run. */
+  /** Delete something for good, as Delete forever does in the app (KOB-35, KOB-137). Never from a run. */
   async delete_forever(ctx, me, a) {
     const kind = need(a, 'kind');
-    if (kind !== 'doc' && kind !== 'database' && kind !== 'board') fail('bad_request', 'kind is doc, database or board');
-    const id = ctx.db.normalizeId(({ doc: 'docs', database: 'databases', board: 'boards' } as const)[kind], need(a, 'id'));
-    if (!id) fail('not_found', `No such ${kind}`);
-    return { ok: true, ...(await deleteForeverFor(ctx, me, { kind, id } as Target, need(a, 'confirm'))) };
+    const confirm = need(a, 'confirm');
+    const ref = need(a, 'id');
+    const missing = () => fail('not_found', `No such ${kind}`);
+    if (a.project !== undefined && kind !== 'channel') fail('bad_request', 'project names where a channel is; leave it out for any other kind');
+    let t: Target;
+    if (kind === 'doc' || kind === 'database' || kind === 'board') {
+      const id = ctx.db.normalizeId(({ doc: 'docs', database: 'databases', board: 'boards' } as const)[kind], ref);
+      t = { kind, id: id ?? missing() } as Target;
+    } else if (kind === 'channel') t = { kind, id: (await channelFor(ctx, me, { channel: ref, ...(a.project === undefined ? {} : { project: a.project }) }))._id };
+    // An issue by its key or id, a project by its name, key or id, as everywhere else.
+    else if (kind === 'issue') t = { kind, id: ((await findIssue(ctx, me, ref)) ?? missing())._id };
+    else if (kind === 'project') t = { kind, id: (await projectFor(ctx, me, ref))!._id };
+    else return fail('bad_request', 'kind is doc, database, board, channel, issue or project');
+    return { ok: true, ...(await deleteForeverFor(ctx, me, t, confirm)) };
   },
 
   async resolve(ctx, me, a) {
@@ -2000,6 +2038,62 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     const id = await createChannel(ctx, me, { projectId: project._id, folderId: folder?._id, name: need(a, 'name', 40), topic: str(a, 'topic', 200) });
     return { id, name: (await ctx.db.get('channels', id))?.name, project: project.name };
+  },
+
+  /** Rename a channel, set its topic, or archive or restore it (KOB-135). Archiving is the device owner's call. */
+  async channel_update(ctx, me, a) {
+    const name = newText(a, 'name', 40, (x) => x.trim().replace(/^#/, ''));
+    const topic = newText(a, 'topic', 200);
+    const archived = bool(a, 'archived');
+    if (name === undefined && topic === undefined && archived === undefined) fail('bad_request', 'Give a new name, a topic or archived');
+    const c = await channelFor(ctx, me, a);
+    const editing = name !== undefined || topic !== undefined;
+    if (archived === false) await archiveChannel(ctx, me, c, false);
+    else if (editing && c.archivedAt) fail('bad_request', `${archivedText(c)} Pass archived: false to restore it.`);
+    if (editing) await updateChannel(ctx, me, (await ctx.db.get('channels', c._id))!, { name, topic });
+    if (archived === true) await archiveChannel(ctx, me, (await ctx.db.get('channels', c._id))!, true);
+    const after = (await ctx.db.get('channels', c._id))!;
+    return { id: after._id, name: after.name, ...(after.topic ? { topic: after.topic } : {}), archived: !!after.archivedAt };
+  },
+
+  /** Let someone a message mentioned into its channel, and tell them (KOB-135). The device owner's call. */
+  async mention_share(ctx, me, a) {
+    const id = ctx.db.normalizeId('messages', need(a, 'message'));
+    const m = id ? await ctx.db.get('messages', id) : null;
+    const channel = m && m.workspaceId === me.workspaceId ? await ctx.db.get('channels', m.channelId) : null;
+    if (!m || !channel || !(await access(ctx, me).can(channel, 'chat', 'view'))) fail('not_found', 'No such message');
+    const who = (await memberFor(ctx, me, need(a, 'member', 100)))!;
+    await shareMentionFor(ctx, me, m, channel, who._id);
+    return { ok: true, channel: `#${channel.name}`, member: who.name };
+  },
+
+  /** Who may see a folder: some members, or everyone with access to its project (KOB-139). The device owner's call. */
+  async folder_access(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const ac = access(ctx, me);
+    const folder = (await folderFor(ac, project, need(a, 'folder', 200)))!;
+    if (a.members === null) {
+      await setFolderAccess(ctx, me, folder._id, null);
+      return { folder: folder.name, restricted: false };
+    }
+    if (!Array.isArray(a.members) || !a.members.every((x) => typeof x === 'string' && x))
+      fail('bad_request', 'members must be a list of names or ids, or null to open the folder to everyone in the project');
+    fewer('members', a.members, 500);
+    const ids: Id<'members'>[] = [];
+    for (const ref of a.members as string[]) ids.push((await memberFor(ctx, me, ref))!._id);
+    await setFolderAccess(ctx, me, folder._id, ids);
+    const after = (await ctx.db.get('folders', folder._id))!;
+    const names = [];
+    for (const x of after.restrictedTo ?? []) names.push((await ctx.db.get('members', x))?.name ?? 'someone');
+    return { folder: after.name, restricted: true, members: names };
+  },
+
+  /** Change the workspace's settings, as its Settings page does (KOB-143). The device owner's call. */
+  async workspace_update(ctx, me, a) {
+    const name = newText(a, 'name', WORKSPACE_NAME_MAX);
+    if (name === undefined) fail('bad_request', 'Give a new name');
+    await updateWorkspace(ctx, me, { name });
+    return { name: (await ctx.db.get('workspaces', me.workspaceId))!.name };
   },
 
   async boards(ctx, me, a) {
