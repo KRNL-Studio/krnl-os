@@ -12,6 +12,7 @@
 // ---------------------------------------------------------------- constants
 
 const DEFAULT_W = 380;          // every new card starts the same width
+const MIN_ZOOM = 0.15, MAX_ZOOM = 4;   // how far a person zooms; Fit may go below the floor
 const MIN_W = 180, MIN_H = 60;
 const GAP = 26;                 // breathing room reflow preserves between cards
 
@@ -176,7 +177,7 @@ const Atlas = {
   listeners: [],
 
   on(fn) { this.listeners.push(fn); },
-  emit() { for (const f of this.listeners) f(); },
+  emit() { for (const f of this.listeners) f(); paintUndo(); },
 
   find(id, list = this.board.cards, parent = null) {
     for (const c of list) {
@@ -234,7 +235,10 @@ const Atlas = {
       const last = this.log[this.log.length - 1];
       if (coalesce && last && last.coalesce === coalesce && Date.now() - last.time < 1200 && this.run?.entry === last) {
         last.time = Date.now();
-        this.run.op = op;
+        // One step from the text the run began on to the text now (KOB-101): the first
+        // edit's starting point, and an inverse that knows the latest words.
+        this.run.op = op.base && this.run.op.base ? { ...op, base: { ...op.base, ...this.run.op.base } } : op;
+        if (inverse.base) this.run.inverse.base = { ...this.run.inverse.base, ...inverse.base };
         this.armRun();
         pendingReflow = pendingReflow || reflow;
         if (!quiet) this.emit();
@@ -257,7 +261,7 @@ const Atlas = {
       }
     }
     pendingReflow = pendingReflow || reflow;
-    if (!quiet) this.emit();
+    if (!quiet) this.emit(); else paintUndo();
     save();
     return inverse;
   },
@@ -291,11 +295,19 @@ const Atlas = {
     return this.ownHist.size + (this.run ? 1 : 0);
   },
 
+  /* Undo takes back this page's own latest change. Someone else's that came after it
+     stays (KOB-101): theirs are in the log for the History tab and revertTo. */
   undo() {
     if (window.READONLY) { flash('View only: you cannot change this board'); return false; }
     this.settleRun();
-    const e = this.log.pop();
-    if (!e) return false;
+    const i = this.log.findLastIndex(x => !x.theirs);
+    if (i < 0) return false;
+    this.takeBack(this.log.splice(i, 1)[0]);
+    return true;
+  },
+
+  /** Apply one log entry's inverse, as a change of ours that redo can put back. */
+  takeBack(e) {
     /* Half-typed text belongs to the state being undone. Left noted, it was
        written straight back the moment the caret left the card, so undoing while
        still in the sentence you were writing appeared to do nothing at all. */
@@ -308,7 +320,6 @@ const Atlas = {
     this.appendOwn({ t: Date.now(), by: 'user', label: 'Undo ' + e.label, op: e.inverse, inv: back, undo: true }, redo);
     pendingReflow = !placesOnly(e.inverse);
     this.emit(); save();
-    return true;
   },
 
   redo() {
@@ -425,7 +436,7 @@ const Atlas = {
       if (this.run) later.add(this.run.entry);
       const at = this.log.findIndex(x => later.has(x));
       this.log.splice(at < 0 ? this.log.length : at, 0, ...logChanges(done.fresh.map(e =>
-        ({ hid: e.hid, label: e.label, inverse: done.inverses.get(e) ?? e.inv, time: e.t, by: e.by || 'someone' }))));
+        ({ hid: e.hid, label: e.label, inverse: done.inverses.get(e) ?? e.inv, time: e.t, by: e.by || 'someone', theirs: true }))));
     }
     // Remote changes are not a history for this viewer to keep forever.
     if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
@@ -461,7 +472,9 @@ const Atlas = {
   /** Step the board back to just after log entry `index`. */
   revertTo(index) {
     if (window.READONLY) { flash('View only: you cannot change this board'); return; }
-    while (this.log.length - 1 > index) if (!this.undo()) return;
+    this.settleRun();
+    // Everyone's changes after it, theirs too: this is the board as it was then.
+    while (this.log.length - 1 > index) this.takeBack(this.log.pop());
     flash('Reverted');
   },
 
@@ -492,7 +505,8 @@ const Atlas = {
 const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
 const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard', 'selectAll',
   'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
-  'toggleFlow', 'togglePush', 'toggleWrap', 'newWidget', 'reveal', 'inspect', 'reverseArrow']);
+  'toggleFlow', 'togglePush', 'toggleWrap', 'newWidget', 'reveal', 'inspect', 'reverseArrow', 'zoomSelection', 'connect',
+  'labelArrow']);
 const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
 
 const LABELS = {
@@ -595,11 +609,21 @@ const OPS = {
     const before = {};
     const keys = [...Object.keys(op.patch || {}), ...(op.unset || [])];
     for (const key of keys) before[key] = k[key];
+    /* Text written from an older copy (`base`) is merged with what others wrote since,
+       so two people writing in one card both keep their words (KOB-101). */
+    const base = op.base && typeof op.base === 'object' ? op.base : {};
+    const wrote = {};
     for (const [key, v] of Object.entries(op.patch || {})) {
-      if (v === undefined) delete k[key]; else k[key] = v;   // undefined means "inherit"
+      if (v === undefined) { delete k[key]; continue; }   // undefined means "inherit"
+      const merges = typeof v === 'string' && typeof base[key] === 'string';
+      k[key] = merges && typeof k[key] === 'string' ? Rebase.mergeText(base[key], k[key], v) : v;
+      if (merges && typeof before[key] === 'string') wrote[key] = k[key];
     }
     for (const key of op.unset || []) delete k[key];
-    return unsetting({ type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before });
+    const inverse = unsetting({ type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before });
+    // Undoing it later takes out only these words, whatever others have written since.
+    if (Object.keys(wrote).length) inverse.base = wrote;
+    return inverse;
   },
   createCard(A, op) {
     const list = op.parentId ? A.card(op.parentId)?.children : A.board.cards;
@@ -726,6 +750,7 @@ function logChanges(changes) {
     if (group && last?.group === group) { last.inverse.ops.unshift(c.inverse); continue; }
     last = { label: c.label || 'Change', inverse: group ? { type: 'batch', ops: [c.inverse] } : c.inverse,
              time: c.time || Date.now(), by: c.by };
+    if (c.theirs) last.theirs = true;   // someone else's: Undo leaves it be
     if (group) Object.defineProperty(last, 'group', { value: group, enumerable: false });
     steps.push(last);
   }
@@ -775,7 +800,7 @@ function historySteps(text, board) {
   for (const e of recent) { safeIds(e.inv); if (e.op) safeIds(e.op); }
   const replayed = board && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
   const steps = logChanges(recent.map((e, i) =>
-    ({ hid: e.hid, label: e.label, inverse: replayed?.[i] ?? e.inv, time: e.t, by: e.by || 'user' })));
+    ({ hid: e.hid, label: e.label, inverse: replayed?.[i] ?? e.inv, time: e.t, by: e.by || 'user', theirs: e.mine === false })));
   /* An undo is stored as the change it made, labelled "Undo …". Replayed as a change,
      the next undo after a reload put back what had been undone. It takes its step
      off the log instead, as it did when it was made; a redo goes back on under its
@@ -784,7 +809,9 @@ function historySteps(text, board) {
   for (const step of steps) {
     if (step.label.startsWith('Redo ')) step.label = step.label.slice(5);
     const undone = step.label.startsWith('Undo ') ? step.label.slice(5) : null;
-    const at = undone === null ? -1 : log.findLastIndex(x => x.label === undone);
+    // The step an undo took back was its maker's own, unless a revert took back others' too.
+    const own = undone === null ? -1 : log.findLastIndex(x => x.label === undone && !x.theirs === !step.theirs);
+    const at = own >= 0 || undone === null ? own : log.findLastIndex(x => x.label === undone);
     if (at >= 0) log.splice(at, 1);
     else log.push(step);
   }
@@ -799,6 +826,7 @@ function hydrateHistory(text, board = Atlas.board) {
   Atlas.ownHist.clear();
   Atlas.recentCards.clear();
   Atlas.redoStack = [];
+  paintUndo();
 }
 
 /* The history of a board that opened without it. It goes under anything already in
@@ -820,6 +848,7 @@ async function loadHistory(r, mine) {
   if (Atlas.log.length > 300) Atlas.log.splice(0, Atlas.log.length - 300);
   Atlas.historyLoaded = count;
   drawSidebar();
+  paintUndo();
 }
 
 /* Which open is the current one.
@@ -1673,7 +1702,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
 
   switch (k.kind) {
     case 'title': case 'headline': case 'text': case 'quote': case 'code':
-      return `<div ${attr}><span ${ce} data-edit="text">${esc(k.text)}</span>${grip}</div>`;
+      return `<div ${attr}><span ${ce} data-edit="text">${markable(k, 'text') ? markedHTML(k) : esc(k.text)}</span>${grip}</div>`;
     case 'bullets':
       return `<div ${attr}><ul>${k.items.map((it, i) =>
         `<li><span ${ce} data-edit="items.${i}">${esc(it)}</span></li>`).join('')}</ul>${grip}</div>`;
@@ -1973,6 +2002,91 @@ let renderSeq = 0;
    would rebuild the very element the outer one is in the middle of replacing, so it
    waits and runs once the outer one is done. */
 let rendering = false, renderAgain = false;
+const ARROW_LABEL_MAX = 200;
+
+/** Give an arrow a label, or take it off. The arrow is put back where it was, with its id, so it stays selected
+ *  and one undo takes the label off again. */
+function setArrowLabel(arrowId, raw) {
+  const list = Atlas.board.arrows || [];
+  const index = list.findIndex(a => a.id === arrowId);
+  if (index < 0) return;
+  const a = list[index];
+  const label = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, ARROW_LABEL_MAX);
+  if (label === (a.label || '')) return;
+  const arrow = JSON.parse(JSON.stringify(a));
+  if (label) arrow.label = label; else delete arrow.label;
+  Atlas.apply({ type: 'batch', ops: [{ type: 'deleteArrow', arrowId }, { type: 'createArrow', index, arrow }] },
+    { label: label ? 'Label arrow' : 'Remove arrow label', reflow: false });
+  Atlas.sel = { cardId: null, cmpId: null, arrowId };
+  Atlas.emit();
+}
+
+/** Undo and Redo on the view bar, one click from the canvas (KOB-95), enabled as the history allows. */
+function paintUndo() {
+  const u = document.querySelector('#status [data-act="undo"]'), r = document.querySelector('#status [data-act="redo"]');
+  if (u) u.disabled = !Atlas.log.some(x => !x.theirs);
+  if (r) r.disabled = !Atlas.redoStack.length;
+}
+
+/* Connecting from the keyboard (KOB-98). C, or "Connect to another card" on the bar
+   over a selected card, starts it from that card. The arrow keys pick the card to
+   connect to, Enter or a click on a card draws the arrow, and Escape stops. Both
+   cards stay outlined the whole time. */
+let connecting = null;   // { from, to }: card ids on the board itself
+
+function startConnecting() {
+  if (window.READONLY) { flash('View only: you cannot change this board'); return; }
+  const from = Atlas.sc && Atlas.card(rootCardId(Atlas.sc.id));
+  if (!from) { flash('Select the card to connect from first'); return; }
+  commitEdit();
+  // Pressed from a focused button, the arrow keys would stay the button's.
+  if (document.activeElement?.closest?.('button')) document.activeElement.blur();
+  const to = ['right', 'down', 'left', 'up'].map(d => nearestCard(from, d)).find(Boolean);
+  if (!to) { flash('There is no other card to connect to'); return; }
+  connecting = { from: from.id, to: to.id };
+  Atlas.select(from.id, null);
+  camera.reveal(to);
+  paintConnecting();
+}
+
+/** Move the card to connect to, one card that way, never onto the card it starts from. */
+function stepConnecting(dir) {
+  let next = nearestCard(Atlas.card(connecting.to), dir);
+  if (next?.id === connecting.from) next = nearestCard(next, dir);
+  if (!next) return;
+  connecting.to = next.id;
+  camera.reveal(next);
+  paintConnecting();
+}
+
+function finishConnecting(toId = connecting?.to) {
+  const c = connecting;
+  stopConnecting();
+  if (!c || !toId || toId === c.from) return;
+  const joined = (Atlas.board.arrows || []).some(a =>
+    (a.from.cardId === c.from && a.to.cardId === toId) || (a.from.cardId === toId && a.to.cardId === c.from));
+  if (joined) { flash('Those cards are connected already'); return; }
+  Atlas.apply({ type: 'createArrow', arrow: { id: nid('a'), from: { cardId: c.from }, to: { cardId: toId } } }, { label: 'Connect cards' });
+  flash('Connected');
+}
+
+function stopConnecting() {
+  if (!connecting) return;
+  connecting = null;
+  paintConnecting();
+}
+
+function paintConnecting() {
+  document.querySelectorAll('.connect-from, .connect-to').forEach(el => el.classList.remove('connect-from', 'connect-to'));
+  const hint = document.getElementById('hint');
+  if (!connecting) { hint.classList.remove('on', 'sticky'); return; }
+  mountedEls.get(connecting.from)?.classList.add('connect-from');
+  mountedEls.get(connecting.to)?.classList.add('connect-to');
+  clearTimeout(flash._t);
+  hint.textContent = 'Connect to: pick a card with the arrow keys, then Enter. Esc stops.';
+  hint.classList.add('on', 'sticky');
+}
+
 function render() {
   if (rendering) { renderAgain = true; return; }
   rendering = true;
@@ -2014,6 +2128,9 @@ function draw() {
   renderArrows();
   drawSidebar();
   restoreCaret(caret);
+  if (connecting) {
+    if (!Atlas.card(connecting.from) || !Atlas.card(connecting.to)) stopConnecting(); else paintConnecting();
+  }
   // Incoming media/ops rebuild the card DOM, including presentation classes.
   if (document.body.classList.contains('presenting')) {
     glide.cancel();
@@ -2552,6 +2669,14 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
+    // The buttons say when there is no further to go (KOB-113).
+    const atFloor = this.z <= MIN_ZOOM, atTop = this.z >= MAX_ZOOM;
+    if (atFloor !== this._atFloor || atTop !== this._atTop) {
+      this._atFloor = atFloor; this._atTop = atTop;
+      const out = document.querySelector('#status [data-act="zoomOut"]'), inn = document.querySelector('#status [data-act="zoomIn"]');
+      if (out) out.disabled = atFloor;
+      if (inn) inn.disabled = atTop;
+    }
     /* On a normal board nothing here depends on the camera, so the camera does
        no work beyond the transform. Only a virtualised board needs to re-cull.
        Not the arrows: they are drawn in board coordinates inside #viewport, so
@@ -2582,11 +2707,12 @@ const camera = {
   zoomAt(sx, sy, f) {
     // Zooming stops at 15%, or wherever Fit left a big board below that: zooming out
     // never zooms in.
-    const nz = Math.min(Math.max(this.z * f, Math.min(0.15, this.z)), 4);
-    if (nz === this.z) return;
+    const nz = Math.min(Math.max(this.z * f, Math.min(MIN_ZOOM, this.z)), MAX_ZOOM);
+    if (nz === this.z) return false;
     const b = this.toBoard(sx, sy);
     this.z = nz; this.x = sx - b.x * nz; this.y = sy - b.y * nz;
     this.apply();
+    return true;
   },
   fit() {
     // A boot-time retry can arrive after Present has taken over the camera.
@@ -2612,23 +2738,33 @@ const camera = {
     this._fitTries = 0;
 
     measure();
+    this.fitTo(cs, 1, { availW, availH, rail });
+    this._fitted = { x: this.x, y: this.y, z: this.z };
+  },
+  /** Fit these cards in the canvas, zooming in no further than `most`. Zoom to
+   *  selection fits the selected cards with it (KOB-111); only the camera moves. */
+  fitTo(cs, most, avail) {
+    if (!cs.length) return;
+    const side = document.getElementById('side');
+    const rail = avail?.rail ?? railInset();
+    const availW = avail?.availW ?? innerWidth - rail - (side.classList.contains('hidden') ? 80 : side.offsetWidth + 60);
+    const availH = avail?.availH ?? Math.max(innerHeight - (matchMedia('(pointer: coarse)').matches ? 160 : 130), 80);
     const x0 = Math.min(...cs.map(c => c.x)), y0 = Math.min(...cs.map(c => c.y));
-    const x1 = Math.max(...cs.map(c => c.x + (c._w || 0)));
-    const y1 = Math.max(...cs.map(c => c.y + (c._h || 0)));
+    const x1 = Math.max(...cs.map(c => c.x + (c._w || DEFAULT_W)));
+    const y1 = Math.max(...cs.map(c => c.y + (c._h || 160)));
     const w = Math.max(x1 - x0, 1), hgt = Math.max(y1 - y0, 1);
 
     // No lower bound. Manual zooming stops at 15% so you cannot lose yourself in
     // empty space, but Fit has one job and a floor stops it doing it: a board
     // taller than about seven screens simply would not fit, and the bottom of it
     // stayed off screen, which reads as the button being broken.
-    this.z = Math.min(Math.min(availW / w, availH / hgt), 1);
+    this.z = Math.min(Math.min(availW / w, availH / hgt), most);
     this.x = rail + 40 - x0 * this.z + Math.max(0, (availW - w * this.z) / 2);
     // Centre on both axes. Leaving the vertical alone pinned a wide board to the
     // top of the window with all the slack below it, which read as Fit not
     // having done anything.
     this.y = 70 - y0 * this.z + Math.max(0, (availH - hgt * this.z) / 2);
     this.apply();
-    this._fitted = { x: this.x, y: this.y, z: this.z };
   },
   /** Still exactly where the last Fit left it: the reader has not moved yet. */
   untouchedSinceFit() {
@@ -2777,6 +2913,9 @@ function selectionPanel() {
     const name = id => { const x = Atlas.card(id); return x ? esc(componentLabel(x.components[0] || { kind: 'card' }) || 'a card') : 'a card'; };
     return `<div class="sec"><h3 class="title">Arrow</h3>
       <div class="muted">From “${name(arrow.from.cardId)}” to “${name(arrow.to.cardId)}”.</div></div>
+      <div class="sec"><h3><label for="arrowLabel">Label</label></h3>
+        <input class="url" id="arrowLabel" data-arrowlabel maxlength="${ARROW_LABEL_MAX}" placeholder="What joins them, e.g. depends on"
+          value="${attrEsc(arrow.label || '')}"></div>
       <div class="sec row">
         <button class="b" data-act="reverseArrow">Reverse</button>
         <button class="b danger" data-act="delete">Delete</button>
@@ -2888,7 +3027,7 @@ function componentLabel(k) {
 
 function historyPanel() {
   const undoRedo = `<div class="sec row">
-      <button class="b" data-act="undo" ${Atlas.log.length ? '' : 'disabled'}>Undo</button>
+      <button class="b" data-act="undo" ${Atlas.log.some(x => !x.theirs) ? '' : 'disabled'}>Undo</button>
       <button class="b" data-act="redo" ${Atlas.redoStack.length ? '' : 'disabled'}>Redo</button>
     </div>`;
   if (!Atlas.log.length) {
@@ -2896,9 +3035,11 @@ function historyPanel() {
       <div class="muted">Every change lands here, and you can take the board back to any of them.</div></div>`;
   }
   const fmt = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  // Who made each change (KOB-96): you, or the person or agent the server names.
+  const who = e => e.theirs ? (e.by || 'Someone') : 'You';
   const rows = Atlas.log.map((e, i) =>
-    `<button class="hrow ${i === Atlas.log.length - 1 ? 'now' : ''}" data-revert="${i}">
-       <span class="name">${esc(e.label)}</span><span class="when">${fmt(e.time)}</span></button>`).reverse().join('');
+    `<button class="hrow ${i === Atlas.log.length - 1 ? 'now' : ''}" data-revert="${i}" title="${esc(`${e.label}, by ${who(e)} at ${fmt(e.time)}`)}">
+       <span class="name">${esc(e.label)}</span><span class="when">${esc(who(e))} · ${fmt(e.time)}</span></button>`).reverse().join('');
   return `${undoRedo}
   <div class="sec">
     <h3>Changes</h3>
@@ -2965,6 +3106,15 @@ function wireSidebar() {
     Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
       patch: { boardId: pickBoard.value || null, boardName: target?.name || '' } }, { label: 'Link to board' });
   };
+  const arrowLabel = body.querySelector('[data-arrowlabel]');
+  if (arrowLabel) {
+    const save = () => setArrowLabel(Atlas.sel.arrowId, arrowLabel.value);
+    arrowLabel.onchange = save;
+    arrowLabel.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); save(); arrowLabel.blur(); }
+      else if (e.key === 'Escape') { arrowLabel.value = (Atlas.board.arrows || []).find(a => a.id === Atlas.sel.arrowId)?.label || ''; arrowLabel.blur(); }
+    };
+  }
   const linkAddr = body.querySelector('[data-linkaddr]');
   if (linkAddr) linkAddr.onkeydown = e => {
     if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); setLink(c().id, k().id, linkAddr.value); }
@@ -3078,8 +3228,15 @@ const MENU = {
     camera.fit(); flash('Arranged by arrows');
   },
   fit: () => camera.fit(),
-  zoomIn: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 1.25),
-  zoomOut: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 0.8),
+  zoomSelection: () => {
+    const cards = actedOn();
+    if (!cards.length) { flash('Select a card to zoom to'); return; }
+    camera.fitTo(cards.map(c => rootCardId(c.id)).map(id => Atlas.card(id)).filter(Boolean), 2);
+  },
+  connect: () => startConnecting(),
+  zoomIn: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 1.25) || flash('Zoomed in as far as it goes'),
+  // At either end the button says so, rather than doing nothing (KOB-113).
+  zoomOut: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 0.8) || flash('Zoomed out as far as it goes'),
   zoom100: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 1 / camera.z),
   newCard: () => {
     const mid = visibleCentre();
@@ -3146,6 +3303,14 @@ const MENU = {
   },
   deleteCard: () => deleteCards(actedOn()),
   /** Turn the selected arrow round, as one undo step, and keep it selected. */
+  // Name what an arrow means (KOB-103): the label field in the inspector's Arrow panel.
+  labelArrow: () => {
+    if (!Atlas.sel.arrowId) return;
+    tab = 'selection';
+    setSidebar(false);
+    drawSidebar();
+    document.getElementById('arrowLabel')?.focus();
+  },
   reverseArrow: () => {
     const a = (Atlas.board.arrows || []).find(x => x.id === Atlas.sel.arrowId);
     if (!a) return;
@@ -3202,7 +3367,17 @@ function rootCardId(id) {
  *
  * Reading the text out at input time instead means the edit no longer depends on
  * the DOM outliving it. */
-let pending = null;   // { cardId, cmpId, field, text }
+let pending = null;   // { cardId, cmpId, field, text, marks?, base? }
+
+/* The text each editable last showed: where it was drawn from, then what it last wrote.
+   A card being written in is not redrawn, so words someone else adds meanwhile are in
+   the model but not on screen. An edit says what it started from, and the model merges
+   it with theirs rather than writing the screen over them (KOB-101). */
+const shownText = new WeakMap();
+document.addEventListener('focusin', e => {
+  const ed = e.target;
+  if (ed?.isContentEditable && ed.dataset?.edit && !shownText.has(ed)) shownText.set(ed, readEditable(ed));
+});
 
 /* Every change to a list's lines goes through here.
  *
@@ -3264,6 +3439,69 @@ function focusListLine(cardId, cmpId, i, atStart = false) {
  * identical on screen and sort, search and wrap differently. They are spaces. */
 function readEditable(ed) {
   return ed.innerText.replace(/\u00a0/g, ' ').replace(/\n+$/, '');
+}
+
+/* Bold, italic and underline (KOB-92). The words stay plain in `text`, which search,
+ * agents and exports read; `marks` lists the styled ranges beside them, with a
+ * fingerprint of the text they were made for. When something else rewrites the text
+ * (an agent, another person's merge) the fingerprint no longer matches and the card
+ * shows the words plain rather than styling the wrong ones. */
+const MARK_TAGS = { b: 'b', i: 'i', u: 'u' };
+/** Fields that keep marks: the one text field of these kinds. Code stays plain. */
+const markable = (k, field) => field === 'text' && ['title', 'headline', 'text', 'quote'].includes(k?.kind);
+
+/** FNV-1a of the text, in base 36: enough to tell the text marks were made for. */
+function textPrint(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36);
+}
+
+/** The styled ranges of an editable, against `text` as readEditable gives it. */
+function readMarks(ed, text) {
+  const ranges = [];
+  const walk = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+  let at = 0;
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const data = n.data.replace(/\u00a0/g, ' ');
+    if (!data) continue;
+    const from = text.indexOf(data, at);
+    if (from < 0) continue;
+    at = from + data.length;
+    const tags = new Set();
+    for (let el = n.parentElement; el && el !== ed; el = el.parentElement) {
+      const t = el.tagName, st = el.style;
+      if (t === 'B' || t === 'STRONG' || +st.fontWeight >= 600 || st.fontWeight === 'bold') tags.add('b');
+      if (t === 'I' || t === 'EM' || st.fontStyle === 'italic') tags.add('i');
+      if (t === 'U' || st.textDecorationLine?.includes('underline') || st.textDecoration?.includes('underline')) tags.add('u');
+    }
+    for (const tag of tags) {
+      // A styled run split over two text nodes is one range.
+      let last = null;
+      for (const r of ranges) if (r[2] === tag) last = r;
+      if (last && last[1] === from) last[1] = at;
+      else ranges.push([from, at, tag]);
+    }
+  }
+  return ranges.length ? { h: textPrint(text), r: ranges } : undefined;
+}
+
+/** The text of a markable field as HTML, styled where its marks still fit it. */
+function markedHTML(k) {
+  const text = k.text || '';
+  const m = k.marks;
+  if (!m || m.h !== textPrint(text) || !Array.isArray(m.r)) return esc(text);
+  const cuts = new Set([0, text.length]);
+  const ranges = m.r.filter(r => Array.isArray(r) && MARK_TAGS[r[2]] && r[0] >= 0 && r[1] <= text.length && r[0] < r[1]);
+  for (const [a, b] of ranges) { cuts.add(a); cuts.add(b); }
+  const at = [...cuts].sort((x, y) => x - y);
+  let out = '';
+  for (let i = 0; i < at.length - 1; i++) {
+    const a = at[i], b = at[i + 1];
+    const tags = ['b', 'i', 'u'].filter(t => ranges.some(r => r[2] === t && r[0] <= a && r[1] >= b));
+    out += tags.map(t => `<${t}>`).join('') + esc(text.slice(a, b)) + tags.reverse().map(t => `</${t}>`).join('');
+  }
+  return out;
 }
 
 /* Keeping the caret across a rebuild.
@@ -3359,7 +3597,19 @@ function editingCaret() {
   const cardEl = el.closest('[data-c]'), cmpEl = el.closest('[data-k]');
   if (!cardEl || !cmpEl || !el.dataset.edit) return null;
   return { el, cardId: cardEl.dataset.c, cmpId: cmpEl.dataset.k,
-           field: el.dataset.edit, offset: caretOffset(el) };
+           field: el.dataset.edit, offset: caretOffset(el), text: el.textContent };
+}
+
+/* Where a caret at `at` in `before` is in `after`: it stays with the words around it.
+   Someone else's words merged in ahead of the caret would otherwise pull it back,
+   and the next letters typed would land in the middle of the sentence (KOB-101). */
+function followText(before, after, at) {
+  let p = 0;
+  while (p < before.length && p < after.length && before[p] === after[p]) p++;
+  if (at <= p) return at;
+  let s = 0;
+  while (s < before.length - p && s < after.length - p && before[before.length - 1 - s] === after[after.length - 1 - s]) s++;
+  return at >= before.length - s ? after.length - (before.length - at) : after.length - s;
 }
 
 /* Drop the caret where a click landed, after the card was rebuilt under it.
@@ -3394,7 +3644,9 @@ function restoreCaret(c) {
   // The same element still has the focus: the selection is untouched, leave it be.
   if (el === c.el && document.activeElement === el) return;
   el.focus({ preventScroll: true });
-  if (c.offset) putCaret(el, c.offset.start, c.offset.end);
+  if (!c.offset) return;
+  const now = el.textContent;
+  putCaret(el, followText(c.text, now, c.offset.start), followText(c.text, now, c.offset.end));
 }
 
 /** Note what is in an editable, so the value outlives the element holding it. */
@@ -3406,13 +3658,18 @@ function noteEdit(ed) {
     cmpId:  cmpEl.dataset.k,
     field:  ed.dataset.edit,
     text:   readEditable(ed),
+    base:   shownText.get(ed),
   };
+  if (markable(Atlas.component(pending.cardId, pending.cmpId), pending.field)) pending.marks = readMarks(ed, pending.text) ?? null;
   // Keep the model level with the screen while the writing is still going on. A
   // redraw can be provoked by anything — a click on a swatch, an agent, a card
   // growing — and if the model were still a keystroke behind, that redraw would
   // rebuild the card from stale text and the letters would vanish as they were
   // typed. Quietly, because the screen is already right.
   writeEdit(pending, { quiet: true, coalesce: 'text:' + pending.cmpId });
+  // Written: what is left to commit starts from here, or it would be written twice.
+  shownText.set(ed, pending.text);
+  pending.base = pending.text;
 }
 
 /** Put a noted edit into the model. Returns true if anything actually changed. */
@@ -3427,9 +3684,20 @@ function writeEdit(p, opts = {}) {
     if (!k.items || k.items[i] === text) return false;
     const items = [...k.items]; items[i] = text;
     Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { items } }, o);
+    return true;
+  }
+  // Unchanged since the editor last wrote: the model may hold others' words, which stay.
+  const from = typeof p.base === 'string' ? p.base : k[field];
+  const same = k[field] === text || from === text;
+  const base = typeof from === 'string' ? { base: { [field]: from } } : {};
+  if (p.marks !== undefined) {
+    // null: no marks now. Written as `unset`, so removing the last bold survives a reload.
+    const marks = p.marks ?? undefined;
+    if (same && sameValue(k.marks, marks)) return false;
+    Atlas.apply(unsetting({ type: 'patchComponent', cardId, cmpId, patch: { [field]: text, marks }, ...base }), o);
   } else {
-    if (k[field] === text) return false;
-    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { [field]: text } }, o);
+    if (same) return false;
+    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { [field]: text }, ...base }, o);
   }
   return true;
 }
@@ -3474,21 +3742,45 @@ function toggleOpen(cardId, k, label) {
 function openTapped(el) {
   // A phone reads a board: a tap on a link's preview opens the page, one on a board link opens that board.
   const page = el?.closest?.('.cmp.link')?.querySelector('a.openlink[href]');
-  if (page) { window.open(page.href, '_blank', 'noopener,noreferrer'); return; }
+  if (page) { window.open(page.href, '_blank', 'noopener,noreferrer'); return true; }
   const goBoard = el?.closest?.('[data-goboard]');
   if (goBoard?.dataset.goboard) {
     const target = UI.lib.index.find(b => b.id === goBoard.dataset.goboard);
     if (target) UI.go('board', { path: target.path });
     else flash('That board is no longer in the library');
-    return;
+    return true;
   }
   const tog = el?.closest?.('[data-toggle]');
   const acc = el?.closest?.('[data-acc]');
   const cardEl = el?.closest?.('[data-c]');
-  if (!cardEl || !(tog || acc)) return;
-  if (acc && el.hasAttribute('contenteditable')) return;
+  if (!cardEl || !(tog || acc)) return false;
+  if (acc && el.hasAttribute('contenteditable')) return false;
   const k = Atlas.component(cardEl.dataset.c, (tog || acc).dataset[tog ? 'toggle' : 'acc']);
   if (k) toggleOpen(cardEl.dataset.c, k, tog ? 'Toggle' : 'Toggle accordion');
+  return !!k;
+}
+
+/* A tap on a phone (KOB-89). Swipes and pinches only ever move the camera; a tap
+   opens links and toggles, and where the person may edit it selects a card, and a
+   tap on the selected card's text starts writing there with the phone's keyboard.
+   A tap on empty canvas stops writing and clears the selection. */
+function tapped(el, x, y) {
+  if (openTapped(el) || window.READONLY) return;
+  const cardEl = el?.closest?.('[data-c]');
+  const writing = document.activeElement?.isContentEditable ? document.activeElement : null;
+  if (!cardEl) { writing?.blur(); Atlas.select(null, null); return; }
+  const top = rootCardId(cardEl.dataset.c);
+  const chosen = Atlas.sc && (Atlas.sc.id === top || Atlas.sc.id === cardEl.dataset.c);
+  if (chosen && el.closest('[contenteditable]')) {
+    const cmpEl = el.closest('[data-k]');
+    if (cmpEl && Atlas.sel.cmpId !== cmpEl.dataset.k) Atlas.select(cardEl.dataset.c, cmpEl.dataset.k);
+    // Focus now, inside the tap, or a phone does not raise its keyboard; the caret follows.
+    document.elementFromPoint(x, y)?.closest?.('[contenteditable]')?.focus({ preventScroll: true });
+    caretFromPoint(x, y);
+    return;
+  }
+  if (writing && !cardEl.contains(writing)) writing.blur();
+  if (!chosen) Atlas.select(top, null);
 }
 
 /** Point a link part at an address: fetch its preview once, and show it. */
@@ -3617,7 +3909,7 @@ function wire() {
   let dragCmp = null;
   let box = null;            // the selection box being drawn: { x, y, base, hits, el }
 
-  // A phone is a viewing surface. Touch gestures move the camera and never edit cards.
+  // On a phone, touch gestures move the camera and never move cards. A tap selects and edits (`tapped`).
   const fingers = new Map();
   let gesture = null;
   const beginGesture = () => {
@@ -3629,9 +3921,8 @@ function wire() {
       distance: Math.hypot(a.x - b.x, a.y - b.y) };
     mode = 'touch';
   };
-  /* A tap is one finger that lifts without moving. A phone pans and pinches, so a
-     touch never edits a card, but it can still open a toggle: the tap is recognised
-     here, because the touch branch below returns before the mouse logic runs. */
+  /* A tap is one finger that lifts without moving. It is recognised here, because the
+     touch branch below returns before the mouse logic runs. */
   const taps = new Map();
   stage.addEventListener('pointercancel', e => {
     if (box) { box.el?.remove(); box = null; mode = null; }
@@ -3666,6 +3957,12 @@ function wire() {
       return;
     }
     if (e.target.closest('#side, #status, #toggleSide')) return;
+    if (connecting) {
+      e.preventDefault();
+      const hit = cardElOf(e);
+      if (hit) finishConnecting(rootCardId(hit.dataset.c)); else stopConnecting();
+      return;
+    }
     if (!e.target.hasAttribute('contenteditable')) commitEdit();
 
     /* Space, the middle button and the right button all pan, from anywhere, as in
@@ -3712,7 +4009,11 @@ function wire() {
 
     // Clicking an arrow selects it, so it can be removed.
     const wire = e.target.closest('[data-arrow]');
-    if (wire) { Atlas.picked.clear(); Atlas.sel = { cardId: null, cmpId: null, arrowId: wire.dataset.arrow }; Atlas.emit(); return; }
+    if (wire) {
+      Atlas.picked.clear(); Atlas.sel = { cardId: null, cmpId: null, arrowId: wire.dataset.arrow }; Atlas.emit();
+      if (presses === 2) MENU.labelArrow();
+      return;
+    }
 
     if (rz && Atlas.sc) {
       target = Atlas.sc;
@@ -3944,7 +4245,7 @@ function wire() {
     const tap = taps.get(e.pointerId);
     taps.delete(e.pointerId);
     if (fingers.delete(e.pointerId)) {
-      if (tap && fingers.size === 0) openTapped(tap.target);
+      if (tap && fingers.size === 0) tapped(tap.target, e.clientX, e.clientY);
       beginGesture();
       return;
     }
@@ -4154,6 +4455,15 @@ function wire() {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.target.blur(); return; }
 
+      /* Bold, italic and underline only where the board keeps them (KOB-92). In a
+         list line or code the browser would style the words on screen and the board
+         would save them plain. */
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && ['KeyB', 'KeyI', 'KeyU'].includes(e.code)) {
+        const cardEl = e.target.closest('[data-c]'), cmpEl = e.target.closest('[data-k]');
+        const k = cardEl && cmpEl && Atlas.component(cardEl.dataset.c, cmpEl.dataset.k);
+        if (!markable(k, e.target.dataset.edit)) { e.preventDefault(); return; }
+      }
+
       /* Removing the part you are writing in.
        *
        * Backspace inside text means backspace, so there was no key that deleted a
@@ -4219,6 +4529,12 @@ function wire() {
     const card = Atlas.sc, cmp = Atlas.sk;
 
     if (meta && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? Atlas.redo() : Atlas.undo(); return; }
+    if (connecting) {
+      if (/^Arrow/.test(e.key)) { e.preventDefault(); stepConnecting(e.key.slice(5).toLowerCase()); return; }
+      if (e.key === 'Enter') { e.preventDefault(); finishConnecting(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); stopConnecting(); return; }
+      if (!['Shift', 'Alt', 'Control', 'Meta'].includes(e.key)) stopConnecting();
+    }
     const bound = bindingFor(e);
     if (bound) {
       e.preventDefault();
@@ -4237,6 +4553,7 @@ function wire() {
     }
 
     if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); MENU.delete(); return; }
+    if (e.key === 'Enter' && !meta && Atlas.sel.arrowId) { e.preventDefault(); MENU.labelArrow(); return; }
 
     if (e.key === '?' && !meta) { e.preventDefault(); showKeys(); return; }
 
@@ -4364,11 +4681,14 @@ function wire() {
  * Import an image into the board package and place it. Dropped on empty canvas it
  * becomes its own card; with a card selected it joins that card.
  */
+/** The images a board stores (`boards.writeMedia` takes these and no others). Not SVG: it can carry script (KOB-99). */
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+
 /** Open a file picker and drop the result into an existing image component. */
 function chooseImageFor(cardId, cmpId) {
   const input = document.createElement('input');
   input.type = 'file';
-  input.accept = 'image/*';
+  input.accept = IMAGE_TYPES.join(',');
   input.style.display = 'none';
   document.body.appendChild(input);
   input.onchange = async () => {
@@ -4384,6 +4704,10 @@ function chooseImageFor(cardId, cmpId) {
 
 /** Import a file into the board package and return its stored name. */
 async function writeImage(file) {
+  if (!IMAGE_TYPES.includes(file.type)) {
+    flash(`${file.type === 'image/svg+xml' ? 'SVG images' : 'Those files'} can't go on a board. Use a PNG, JPEG, GIF or WebP.`);
+    return null;
+  }
   const base64 = await new Promise(res => {
     const r = new FileReader();
     r.onload = () => res(String(r.result).split(',')[1]);
@@ -4519,6 +4843,8 @@ const BINDINGS = [
   { cmd: 'toggleFlow', key: 'l', shift: true },
   { cmd: 'present', key: 'p', mod: true, shift: true },
   { cmd: 'toggleSide', code: 'Backslash', mod: true },
+  { cmd: 'connect', key: 'c' },
+  { cmd: 'zoomSelection', code: 'Digit2', shift: true },
 ];
 
 const bindingFor = e => BINDINGS.find(b =>
@@ -4530,10 +4856,13 @@ function keyText(text) {
   return MAC ? text : text.replace(/⌘ ?/g, 'Ctrl+').replace(/⇧ ?/g, 'Shift+').replace(/⌥ ?/g, 'Alt+');
 }
 function shortcutFor(cmd) {
+  // Undo and redo are read before the bindings, so they are written out here.
+  if (cmd === 'undo') return keyText('⌘ Z');
+  if (cmd === 'redo') return keyText('⇧ ⌘ Z');
   const b = BINDINGS.find(x => x.cmd === cmd);
   if (!b) return '';
   const name = b.key === 'enter' ? '↩' : b.key ? b.key.toUpperCase()
-    : { Equal: '=', Minus: '−', Backslash: '\\', Digit0: '0', Digit1: '1' }[b.code];
+    : { Equal: '=', Minus: '−', Backslash: '\\', Digit0: '0', Digit1: '1', Digit2: '2' }[b.code];
   return keyText([b.mod ? '⌘ ' : '', b.shift ? '⇧ ' : '', name].join(''));
 }
 
@@ -4567,6 +4896,7 @@ const KEYS = [
     ['Zoom in', 'zoomIn'],
     ['Zoom out', 'zoomOut'],
     ['Fit the whole board', 'fit'],
+    ['Zoom to the selection', 'zoomSelection'],
     ['Actual size', 'zoom100'],
   ]],
   ['Writing', [
@@ -4575,6 +4905,7 @@ const KEYS = [
     ['New line in a list', '↩'],
     ['Line break in text', '↩'],
     ['Remove an empty list line', '⌫'],
+    ['Bold, italic, underline', '⌘ B / ⌘ I / ⌘ U'],
     ['Stop editing', 'esc'],
   ]],
   ['Building', [
@@ -4585,6 +4916,7 @@ const KEYS = [
     ['Add an image', 'add:image'],
     ['New card', 'newCard'],
     ['Duplicate', 'duplicate'],
+    ['Connect to another card', 'connect'],
     ['Delete what is selected', '⌫'],
     ['Delete the part you are writing in', '⌘ ⌫'],
     ['Select with a box', 'drag on the canvas'],

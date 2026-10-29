@@ -54,6 +54,10 @@ body.readonly #tools, body.presenting #tools { display: none; }
 #status .b:hover, #presentbar .b:hover, .adder button:hover, .grip button:hover { background: var(--muted); color: var(--foreground); }
 #status .b.ico, #presentbar .b.ico { width: 28px; padding: 0; font-size: 16px; }
 #status .b.on { color: var(--foreground); }
+#status .b:disabled { opacity: .4; cursor: default; }
+#status .b:disabled:hover { background: none; color: inherit; }
+#status .b.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+body.readonly #status [data-act='undo'], body.readonly #status [data-act='redo'], body.readonly #status .undosep { display: none; }
 .statsep, #presentbar .sep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 
 #status {
@@ -313,6 +317,8 @@ body.presenting #keys, body.presenting #hint { display: none !important; }
   #tools button { width: 44px; }
   #tools span { display: none; }
   #tools hr { width: 1px; height: auto; margin: 6px 2px; }
+  /* Undo, zoom and Fit fit across a phone; Layout and Tidy stay in the inspector's Board tab. */
+  #status [data-act='toggleFlow'], #status [data-act='tidy'], #status [data-act='tidy'] + .statsep { display: none; }
 }
 
 @media (pointer: coarse) {

@@ -9,6 +9,7 @@
  * op are written as own properties, so a key like "__proto__" never reaches an object's prototype.
  */
 import { fail } from './access';
+import { mergeText } from './textMerge';
 
 export type BoardNode = Record<string, unknown>;
 
@@ -207,15 +208,27 @@ const APPLY: Record<string, (board: BoardNode, op: BoardNode) => BoardOp | null>
     const cmp = findPart(cardOf(board, op.cardId), op.cmpId)?.cmp;
     if (!cmp) return noop();
     const patch = isObject(op.patch) ? op.patch : {};
+    const base = isObject(op.base) ? op.base : {};
     const before: BoardNode = {};
     for (const key of [...Object.keys(patch), ...unsetOf(op)]) setField(before, key, cmp[key]);
+    // Text written from an older copy is merged with what others wrote since (KOB-101).
+    const wrote: BoardNode = {};
     for (const [key, value] of Object.entries(patch)) {
       // undefined means "inherit", as on the canvas.
-      if (value === undefined) drop(cmp, [key]);
-      else setField(cmp, key, value);
+      if (value === undefined) {
+        drop(cmp, [key]);
+        continue;
+      }
+      const from = Object.prototype.hasOwnProperty.call(base, key) ? base[key] : undefined;
+      const now = cmp[key];
+      const merges = typeof value === 'string' && typeof from === 'string';
+      setField(cmp, key, merges && typeof now === 'string' ? mergeText(from, now, value) : value);
+      if (merges && typeof before[key] === 'string') setField(wrote, key, cmp[key]);
     }
     drop(cmp, unsetOf(op));
-    return unsetting({ type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before });
+    const inverse = unsetting({ type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before });
+    if (Object.keys(wrote).length) inverse.base = wrote;
+    return inverse;
   },
   createCard(board, op) {
     const cards = op.parentId ? cardOf(board, op.parentId)?.children : board.cards;

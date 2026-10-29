@@ -34,6 +34,9 @@
 
 <!-- Where you are and how you see it: bottom right. -->
 <div id="status" role="toolbar" aria-label="View">
+  <button class="b ico" data-act="undo" title="Undo" aria-label="Undo" disabled><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+  <button class="b ico" data-act="redo" title="Redo" aria-label="Redo" disabled><svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+  <span class="statsep undosep"></span>
   <button class="b" id="flowBtn" data-act="toggleFlow" title="Layout: connected cards arrange themselves (⌥⌘L)">Layout</button>
   <button class="b" data-act="tidy" title="Tidy (⇧⌘T)">Tidy</button>
   <span class="statsep"></span>

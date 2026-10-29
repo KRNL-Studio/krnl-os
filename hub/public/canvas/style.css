@@ -116,6 +116,9 @@ body.dragging .card { transition: none; }
 
 /* The selected card carries handles outside its edges, so it sits above its neighbours. */
 .card.sel, .card.picked { outline: 2px solid var(--ring); outline-offset: 0; z-index: 5; }
+/* Connecting from the keyboard (KOB-98): the card it starts from, and the one it will join. */
+.card.connect-from { outline: 2px dashed var(--ring); outline-offset: 4px; z-index: 5; }
+.card.connect-to { outline: 3px solid var(--ring); outline-offset: 4px; z-index: 6; }
 #marquee {
   position: fixed; z-index: 40; pointer-events: none; border-radius: 2px;
   border: 1px solid var(--ring); background: color-mix(in oklch, var(--ring) 10%, transparent);

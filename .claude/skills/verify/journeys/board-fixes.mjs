@@ -218,7 +218,7 @@ export default async ({ page, url, state, rpc, shot }) => {
   await f.evaluate(() => { document.activeElement?.blur(); Atlas.select(null); });
 
   // 10b. Two people change the same words at once; the server puts theirs first. Undo takes ours
-  //      off first (back to theirs), then theirs (back to the start).
+  //      off (back to theirs) and leaves theirs alone: Undo is only ever your own (KOB-101).
   for (let i = 0; i < 40 && (await f.evaluate(() => Atlas.unconfirmed())); i++) await page.waitForTimeout(100);
   const order = await f.evaluate(() => {
     Atlas.apply({ type: 'patchComponent', cardId: 'A', cmpId: 'ka', patch: { text: 'Ours' } }, { label: 'Ours' });
@@ -230,10 +230,10 @@ export default async ({ page, url, state, rpc, shot }) => {
     const text = () => Atlas.component('A', 'ka').text;
     const out = [text()];
     Atlas.undo(); out.push(text());
-    Atlas.undo(); out.push(text());
+    out.push(Atlas.log.find((x) => x.label === 'Theirs')?.theirs ? 'theirs kept' : 'theirs undoable');
     return out;
   });
-  expect(order.join() === 'Ours,Theirs,First idea', 'undo walks back through both edits in the server\'s order', order);
+  expect(order.join() === 'Ours,Theirs,theirs kept', 'undo takes back our edit in the server\'s order, and not theirs', order);
 
   // 11. Dragging a part down one place lands it there.
   await f.evaluate(() => Atlas.select('D', null));
