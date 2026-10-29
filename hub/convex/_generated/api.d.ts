@@ -45,6 +45,7 @@ import type * as historyWeb from "../historyWeb.js";
 import type * as http from "../http.js";
 import type * as importer from "../importer.js";
 import type * as inbox from "../inbox.js";
+import type * as issueAging from "../issueAging.js";
 import type * as issueBulk from "../issueBulk.js";
 import type * as issueViews from "../issueViews.js";
 import type * as issues from "../issues.js";
@@ -163,6 +164,7 @@ declare const fullApi: ApiFromModules<{
   http: typeof http;
   importer: typeof importer;
   inbox: typeof inbox;
+  issueAging: typeof issueAging;
   issueBulk: typeof issueBulk;
   issueViews: typeof issueViews;
   issues: typeof issues;

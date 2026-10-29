@@ -562,6 +562,7 @@ export async function updateIssue(
   }
   if (a.status !== undefined && a.status !== issue.status) {
     patch.status = a.status;
+    patch.statusAt = Date.now();
     patch.rank = await nextRank(ctx, issue.projectId, a.status);
     patch.completedAt = a.status === 'done' ? Date.now() : undefined;
     changes.push(`moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[a.status]}`);
@@ -628,6 +629,7 @@ export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, sta
   if (issue.status === status) return;
   await ctx.db.patch('issues', issue._id, {
     status,
+    statusAt: Date.now(),
     rank: await nextRank(ctx, issue.projectId, status),
     completedAt: status === 'done' ? Date.now() : undefined,
   });

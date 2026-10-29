@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
-import { format, formatDistanceToNowStrict } from 'date-fns';
+import { format, formatDistanceStrict, formatDistanceToNowStrict } from 'date-fns';
 import { Bot, GitBranch, History, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Input } from '@/components/ui/input';
@@ -31,7 +31,8 @@ import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
 import { IssuePins } from '@/devmode/IssuePins';
 import { DescriptionHistory } from './DescriptionHistory';
-import { LABEL_MAX, LABELS_MAX } from './meta';
+import { LABEL_MAX, LABELS_MAX, STATUS } from './meta';
+import { staleSince, statusSince } from '../../shared/issueView';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
@@ -51,6 +52,26 @@ function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt
     <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
       <span className="truncate">{who}</span>
       <span className="text-sm text-muted-foreground">lapses in {formatDistanceToNowStrict(claim.lapsesAt)}</span>
+    </span>
+  );
+}
+
+/** How long the issue has been In progress or In review, where waiting matters, and whether it has gone stale (KOB-129). */
+function StatusAge({ issue }: { issue: Doc<'issues'> }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(tick);
+  }, []);
+  if (issue.status !== 'in_progress' && issue.status !== 'in_review') return null;
+  const stale = staleSince(issue, now) !== null;
+  return (
+    <span
+      className="text-sm text-muted-foreground"
+      title={stale ? 'Stale: in review, or in progress with no activity, for more than 3 days' : undefined}
+    >
+      {STATUS[issue.status].label} for {formatDistanceStrict(statusSince(issue), now)}
+      {stale && ' · stale'}
     </span>
   );
 }
@@ -139,7 +160,7 @@ function IssueDetailView() {
   const properties = (<>
           <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-base">
             <dt className="text-muted-foreground">Status</dt>
-            <dd><StatusPicker value={issue.status} disabled={!canEdit} onChange={(status) => void set({ status })} /></dd>
+            <dd className="flex min-w-0 flex-wrap items-center gap-x-2"><StatusPicker value={issue.status} disabled={!canEdit} onChange={(status) => void set({ status })} /><StatusAge issue={issue} /></dd>
             <dt className="text-muted-foreground">Priority</dt>
             <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
             <dt className="text-muted-foreground">Assignee</dt>

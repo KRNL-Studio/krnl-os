@@ -421,6 +421,11 @@ export const cascade: Record<TableNames, Entry> = {
     export: leftOut('errors the app reported about itself; they hold no workspace content'),
     parents: [inWorkspace('by_workspaceId')],
   },
+  staleDigests: {
+    export: leftOut('the days the stale-issue digest ran: dates, counts and how far it had got'),
+    parents: [],
+    unowned: 'the days the stale-issue digest ran, for every workspace at once; a row names no person',
+  },
   errorDigests: {
     export: leftOut('the days the error digest ran: dates, counts and the ids of the workspaces told'),
     parents: [],

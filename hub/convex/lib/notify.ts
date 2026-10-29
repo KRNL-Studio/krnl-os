@@ -4,6 +4,19 @@ import { sessionFor } from './sessionRoute';
 
 type Kind = Doc<'notifications'>['kind'];
 
+/** A workspace's owners who are people and still members: everyone a digest goes to, read by an index that
+ *  holds nobody else, so the read is as long as the list of who hears. */
+export async function* ownersOf(ctx: MutationCtx, workspaceId: Id<'workspaces'>) {
+  // A person let back in with a room code is marked `removed: false`; one who never left has no mark.
+  for (const removed of [undefined, false]) {
+    yield* ctx.db
+      .query('members')
+      .withIndex('by_workspaceId_and_role_and_kind_and_removed', (q) =>
+        q.eq('workspaceId', workspaceId).eq('role', 'owner').eq('kind', 'human').eq('removed', removed),
+      );
+  }
+}
+
 /** The longest preview an item keeps. */
 export const PREVIEW_MAX = 280;
 

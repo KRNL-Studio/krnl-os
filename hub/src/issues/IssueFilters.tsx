@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { ArrowUpDown, Bookmark, Check, ChevronDown, ListFilter, MapPin, Pencil, Trash2, X } from 'lucide-react';
+import { ArrowUpDown, Bookmark, Check, ChevronDown, Clock, ListFilter, MapPin, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -30,10 +30,12 @@ import {
   NOT_DONE,
   SORT_KEYS,
   filterCount,
+  cleanView,
   isDefaultView,
   sameView,
   type IssueStatus,
   type IssueView,
+  type SavedIssueView,
   type SortDir,
   type SortKey,
   type Who,
@@ -328,7 +330,7 @@ function SortFields({ filters, set }: Pick<FilterProps, 'filters' | 'set'>) {
 
 /* ----------------------------------------------------------- saved views */
 
-type SavedView = { _id: Id<'issueViews'>; name: string; view: IssueView };
+type SavedView = { _id: Id<'issueViews'>; name: string; view: SavedIssueView };
 
 /** The caller's own views of a project, newest state first from the server; undefined while loading. */
 function useSavedViews(projectId: Id<'projects'>): SavedView[] | undefined {
@@ -425,7 +427,7 @@ function SavedViews({
                     active?._id === v._id && 'bg-accent',
                   )}
                   onClick={() => {
-                    replace(v.view);
+                    replace(cleanView(v.view));
                     onApplied?.();
                   }}
                 >
@@ -559,6 +561,20 @@ function PinsToggle({ on, onChange, labelled }: { on: boolean; onChange: (on: bo
   );
 }
 
+function StaleToggle({ on, onChange, labelled }: { on: boolean; onChange: (on: boolean) => void; labelled?: boolean }) {
+  return (
+    <Button
+      variant="outline"
+      className={cn('issue-stale-filter', on && ACTIVE)}
+      aria-pressed={on}
+      title="In review, or in progress with no activity, for more than 3 days"
+      onClick={() => onChange(!on)}
+    >
+      <Clock aria-hidden /> <span className={cn(!labelled && 'max-md:sr-only')}>Stale</span>
+    </Button>
+  );
+}
+
 /** Everything that narrows or orders the list, on a wide screen. Goes inside the page's filter row. */
 export function FilterBar(p: FilterProps & { sortable: boolean }) {
   const { filters: f, set } = p;
@@ -573,6 +589,7 @@ export function FilterBar(p: FilterProps & { sortable: boolean }) {
       />
       <FolderFilter tree={p.tree} value={f.folder} onChange={(folder) => set({ folder })} />
       <PinsToggle on={f.pins} onChange={(pins) => set({ pins })} />
+      <StaleToggle on={f.stale} onChange={(stale) => set({ stale })} />
       <MultiFilter
         name="Status"
         choices={STATUS_CHOICES}
@@ -669,8 +686,9 @@ function FilterSheetBody(p: FilterProps & { sortable: boolean }) {
           <FolderFilter tree={p.tree} value={f.folder} onChange={(folder) => set({ folder })} />
         </Field>
       )}
-      <div>
+      <div className="flex flex-wrap gap-2">
         <PinsToggle labelled on={f.pins} onChange={(pins) => set({ pins })} />
+        <StaleToggle labelled on={f.stale} onChange={(stale) => set({ stale })} />
       </div>
       <CheckGroup
         name="Status"

@@ -49,6 +49,7 @@ export const issueViewShape = v.object({
   who: v.union(v.literal('all'), v.literal('me'), v.literal('agents'), v.literal('none')),
   folder: v.string(),
   pins: v.boolean(),
+  stale: v.optional(v.boolean()), // added with KOB-129: views saved before it have none
   labels: v.array(v.string()),
   priorities: v.array(v.number()),
   statuses: v.array(issueStatus),
@@ -568,13 +569,23 @@ export default defineSchema({
         reviewNote: v.optional(v.string()),
       }),
     ),
-    // The agent working on it, and from which session (KOB-14, convex/lib/claims.ts). Kept after it lapses, so the
-    // issue can say so.
-    claim: v.optional(v.object({ memberId: v.id('members'), sessionId: v.optional(v.id('liveSessions')), at: v.number() })),
+    // The agent working on it, and from which session or run (KOB-14, convex/lib/claims.ts). Kept after it lapses, so
+    // the issue can say so.
+    claim: v.optional(
+      v.object({
+        memberId: v.id('members'),
+        sessionId: v.optional(v.id('liveSessions')),
+        runId: v.optional(v.id('runs')), // claimed by a run (KOB-129); claims from before then name none
+        at: v.number(),
+      }),
+    ),
     dueDate: v.optional(v.string()), // YYYY-MM-DD
     labels: v.array(v.string()),
     rank: v.number(), // order within a status column
     completedAt: v.optional(v.number()),
+    // When it entered its status (KOB-129, shared/issueView.ts statusSince), for "In review for 11 days" and the stale
+    // digest. scripts/backfill-status-at.ts gave issues from before then the time of their last move.
+    statusAt: v.optional(v.number()),
     createdAt: v.optional(v.number()), // imported issues keep their original date
     updatedAt: v.optional(v.number()), // the last line written on its activity; missing on issues nobody has touched since
     revision: v.optional(v.number()), // raised by each activity line, filing and move in its column: Undo keeps an issue changed since (issueBulk.ts)
@@ -715,6 +726,15 @@ export default defineSchema({
     // The workspaces told today, each once: one with new errors after it was told hears tomorrow. It grows by
     // up to 25 a run (DIGEST_BATCH) while the day's digest is going, and stops when the day is done.
     told: v.array(v.id('workspaces')),
+  }).index('by_day', ['day']),
+
+  // The days the stale-issue digest has run (convex/issueAging.ts), so it runs once a day however often the job does.
+  staleDigests: defineTable({
+    day: v.string(), // YYYY-MM-DD in UTC
+    startedAt: v.number(),
+    finishedAt: v.optional(v.number()), // set once every workspace has been looked at
+    cursor: v.union(v.string(), v.null()), // where the walk through the workspaces has got to
+    notices: v.number(), // how many notices it has sent today
   }).index('by_day', ['day']),
 
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
@@ -1143,6 +1163,9 @@ export default defineSchema({
     device: v.optional(v.string()),
     runner: v.boolean(), // a runner on a device can start this agent on request
     lastSeen: v.number(),
+    // Its last call that named no session and came from no run (KOB-129): what a claim made that way lapses on, so the
+    // agent's other sessions do not keep it alive (convex/lib/claims.ts).
+    aloneAt: v.optional(v.number()),
     kit: v.optional(v.string()), // the agent kit version the device's runner reports
     platform: v.optional(v.string()), // the runner's process.platform: win32, darwin, linux
     // Whether the runner has a projects folder for edit runs (KOB-11). Without one every run works in an empty
@@ -1382,6 +1405,8 @@ export default defineSchema({
       v.literal('workspace'),
       // The working rules an agent session works under changed (KOB-124): one for each live session.
       v.literal('rules'),
+      // The daily digest of a project's issues that have gone stale (convex/issueAging.ts, KOB-129), for the owners.
+      v.literal('stale'),
     ),
     actorId: v.optional(v.id('members')),
     title: v.string(),

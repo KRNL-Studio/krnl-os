@@ -7,7 +7,9 @@ import { CLAIM_LAPSE_MS } from '../../shared/claims';
  * An agent's claim on an issue (KOB-14). Claiming records who holds it and from which session. While the claim is
  * live, only its holder or a person with edit rights may change the issue's status or assignee: updateIssue checks,
  * so the app, the agent API and the work queue share the rule. A claim lapses 30 minutes after its holder was last
- * heard from (its session's heartbeat, or the agent's when it claimed without one), or when its session ends.
+ * heard from, or when its session or run ends. The holder is what claimed it: a session (its heartbeat), a run (its
+ * runner's last word about it), or, with neither, the agent's calls that named no session and came from no run
+ * (KOB-129). Before that, any session of the agent kept such a claim alive: KOB-15 stayed claimed for 32 hours.
  * Finishing, handing the issue back, reassigning it, or posting a result releases it.
  */
 
@@ -23,12 +25,17 @@ export async function claimLapsesAt(ctx: QueryCtx, claim: Claim) {
     if (!session) return claim.at;
     if (session.endedAt !== undefined && session.endedAt >= claim.at) return session.endedAt;
     heard = Math.max(heard, session.lastSeenAt);
+  } else if (claim.runId) {
+    const run = await ctx.db.get('runs', claim.runId);
+    if (!run) return claim.at;
+    if (run.endedAt !== undefined) return Math.max(claim.at, run.endedAt);
+    heard = Math.max(heard, run.heartbeatAt ?? 0);
   } else {
     const status = await ctx.db
       .query('agentStatus')
       .withIndex('by_memberId', (q) => q.eq('memberId', claim.memberId))
       .unique();
-    if (status) heard = Math.max(heard, status.lastSeen);
+    if (status?.aloneAt) heard = Math.max(heard, status.aloneAt);
   }
   return heard + CLAIM_LAPSE_MS;
 }

@@ -289,7 +289,14 @@ async function assertMayName(ctx: Ctx, key: Doc<'apiKeys'>, name: string) {
   );
 }
 
-async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string; projects?: boolean }) {
+/** Record that the agent was heard from, with what it says it is doing. `alone`: the call named no session and came
+ *  from no run, so it also keeps alive the claims made that way (lib/claims.ts). */
+async function setStatus(
+  ctx: Ctx,
+  me: Doc<'members'>,
+  patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string; projects?: boolean },
+  alone = false,
+) {
   // An archived agent is not about: no heartbeat keeps it listed as one that can be summoned.
   if (me.archivedAt) return;
   const row = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', me._id)).unique();
@@ -302,9 +309,10 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
       (patch.kit === undefined || patch.kit === row.kit) &&
       (patch.platform === undefined || patch.platform === row.platform) &&
       (patch.projects === undefined || patch.projects === row.projects);
-    if (same && now - row.lastSeen < HEARTBEAT_MS) return;
+    if (same && now - row.lastSeen < HEARTBEAT_MS && !(alone && now - (row.aloneAt ?? 0) >= HEARTBEAT_MS)) return;
     await ctx.db.patch('agentStatus', row._id, {
       lastSeen: now,
+      ...(alone ? { aloneAt: now } : {}),
       ...(patch.doing !== undefined ? { doing: patch.doing.slice(0, 200) } : {}),
       ...(patch.device !== undefined ? { device: patch.device.slice(0, 60) } : {}),
       ...(patch.runner !== undefined ? { runner: patch.runner } : {}),
@@ -320,6 +328,7 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
       device: patch.device,
       runner: patch.runner ?? false,
       lastSeen: now,
+      ...(alone ? { aloneAt: now } : {}),
       kit: patch.kit,
       platform: patch.platform,
       projects: patch.projects,
@@ -1089,7 +1098,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async checkin(ctx, me, a) {
-    await setStatus(ctx, me, { doing: str(a, 'doing', 200) ?? 'working' });
+    await setStatus(ctx, me, { doing: str(a, 'doing', 200) ?? 'working' }, !a[VERIFIED_RUN] && !a[VERIFIED_SESSION]);
     const ac = access(ctx, me);
     // A session sees its own items and the shared ones, never another live session's (KOB-13). An item for a session
     // that has ended or gone quiet is shared again. A call with no session (a run, an older kit) sees them all.
@@ -1475,10 +1484,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         if ((i.status === 'done' || i.status === 'canceled') && !flag(a, 'reopen'))
           fail('conflict', `This issue is ${i.status === 'done' ? 'done' : 'canceled'}. Pass reopen: true to claim it and move it back to In progress.`);
         const holder = i.assigneeId ? await ctx.db.get('members', i.assigneeId) : null;
-        // An agent that claimed before claims were recorded holds it while it is still heard from.
+        // An agent that claimed before claims were recorded holds it while it is still heard from with no session,
+        // as a claim made that way does (KOB-129): its other sessions do not keep it.
         if (!i.claim && holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
           const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', holder._id)).unique();
-          if (status && Date.now() - status.lastSeen < CLAIM_LAPSE_MS) fail('conflict', `${holder.name} already holds this issue`);
+          if (status?.aloneAt && Date.now() - status.aloneAt < CLAIM_LAPSE_MS) fail('conflict', `${holder.name} already holds this issue`);
         }
         // A person's issue is theirs until they hand it over, or the agent says plainly that it takes it.
         if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && !takeOver) {
@@ -1487,7 +1497,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         // Checked here as well as in updateIssue, which sees no change when another session of this agent holds it.
         if (i.claim) await assertMayMoveClaimed(ctx, me, i.claim, sessionId);
         await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress', sessionId });
-        await ctx.db.patch('issues', i._id, { claim: { memberId: me._id, ...(sessionId ? { sessionId } : {}), at: Date.now() } });
+        const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
+        await ctx.db.patch('issues', i._id, {
+          claim: { memberId: me._id, ...(sessionId ? { sessionId } : {}), ...(runId ? { runId } : {}), at: Date.now() },
+        });
         if (sessionId) await ctx.db.patch('liveSessions', sessionId, { issueId: i._id });
       }
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
@@ -2274,7 +2287,8 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, ses
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
   const { caller, me } = await agentFor(ctx, tokenHash, agent, RUNNER_ACTIONS.has(action));
   refuse(caller, action);
-  if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
+  // The runner's own calls are about its runs, so they keep no claim alive.
+  if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {}, !caller.run && !sessionId && !RUNNER_ACTIONS.has(action));
   // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
   // posts is recorded against that run.
   return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id, [VERIFIED_SESSION]: caller.run ? undefined : sessionId });

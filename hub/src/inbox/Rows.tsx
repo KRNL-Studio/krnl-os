@@ -50,6 +50,7 @@ const KIND: Record<Doc<'notifications'>['kind'], { icon: typeof AtSign; label: s
   errors: { icon: TriangleAlert, label: 'App errors' },
   workspace: { icon: Trash2, label: 'Workspace deletion' },
   rules: { icon: ScrollText, label: 'Working rules' },
+  stale: { icon: Clock, label: 'Gone quiet' },
 };
 
 /** Which list a row is in: it decides what its buttons do. */
@@ -79,6 +80,8 @@ function useOpenItem() {
     else if (n.kind === 'run' && !n.issueIds?.length) navigate(`${base}/agents`);
     // Several issues given at once (KOB-52) are listed together on My issues, and several done in their project.
     else if (n.kind === 'assigned') navigate(`${base}/my-issues`);
+    // The day's stale issues in a project (KOB-129) open its list with the Stale filter on.
+    else if (n.kind === 'stale' && projectId) navigate(`${base}/p/${projectId}/issues?stale=1`);
     else if (n.issueIds?.length && projectId) navigate(`${base}/p/${projectId}/issues`);
     // A workspace being deleted, or not any more (KOB-17): Settings is where an owner cancels.
     else if (n.kind === 'workspace') navigate(`${base}/settings`);

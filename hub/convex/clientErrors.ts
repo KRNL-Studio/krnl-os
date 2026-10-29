@@ -7,7 +7,7 @@ import { internalMutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import { memberOf } from './lib/access';
 import { cleanMessage, cleanRoute, fingerprintOf } from './lib/clientErrors';
-import { notify, PREVIEW_MAX } from './lib/notify';
+import { notify, ownersOf, PREVIEW_MAX } from './lib/notify';
 
 /** A server function's path as the RPC router accepts it (server/handler.ts isPublic): module, a colon, a name. */
 const FUNCTION_PATH = /^[A-Za-z0-9_/]+:[A-Za-z0-9_]+$/;
@@ -151,19 +151,6 @@ export function digestItem(rows: Digested[]): { title: string; preview: string }
 function unownedTo(ctx: MutationCtx): Id<'workspaces'> | null {
   const raw = process.env.ATLAS_ERRORS_WORKSPACE?.trim();
   return raw ? ctx.db.normalizeId('workspaces', raw) : null;
-}
-
-/** A workspace's owners who are people and still members: everyone a digest goes to, read by an index that
- *  holds nobody else, so the read is as long as the list of who hears. */
-async function* ownersOf(ctx: MutationCtx, workspaceId: Id<'workspaces'>) {
-  // A person let back in with a room code is marked `removed: false`; one who never left has no mark.
-  for (const removed of [undefined, false]) {
-    yield* ctx.db
-      .query('members')
-      .withIndex('by_workspaceId_and_role_and_kind_and_removed', (q) =>
-        q.eq('workspaceId', workspaceId).eq('role', 'owner').eq('kind', 'human').eq('removed', removed),
-      );
-  }
 }
 
 /**
