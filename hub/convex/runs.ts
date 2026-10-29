@@ -68,7 +68,7 @@ async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Pr
 
 /** The fixed words in front of every summoned request: who asked, about what, and how to report back.
  *  The request itself goes after them, fenced as data, when the runner is handed it (promptFor). */
-function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issueKey?: string, depth = 0) {
+function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issueKey?: string, depth = 0, resumes = false) {
   return [
     `You are ${agent.name}, an agent in KRNL OS (${where}). ${by.name} started this run.`,
     depth
@@ -77,6 +77,11 @@ function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issu
     issueKey ? `It is about issue ${issueKey}. Put ${issueKey} in the title of any pull request you open.` : '',
     `Use the KRNL OS tools: call checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with issue_update {claim: true}` : ''},`,
     'post a result with post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
+    // KOB-15: a resumed conversation keeps its history but not its tools, and a smaller model read the tools it had
+    // lost as the KRNL OS tools being disconnected.
+    resumes
+      ? 'If this run continues an earlier conversation of yours, its tools are this run\'s: the KRNL OS tools come from the krnl-os server (load them through tool search if they are deferred), and other tools that conversation had may be gone.'
+      : '',
   ]
     .filter(Boolean)
     .join('\n') + '\n\n';
@@ -200,7 +205,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     requesterOwnerId: by.kind === 'agent' ? starter._id : undefined,
     accountableStarterIds: accountable.people.map((p) => p._id),
     deviceKeyId: device.key._id,
-    preamble: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key, chain.depth),
+    preamble: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key, chain.depth, !!resume),
     instructions: agent.agent?.instructions,
     instructionsBy: agent.agent?.instructions ? agent.agent.instructionsBy : undefined,
     prompt,
