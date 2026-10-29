@@ -73,6 +73,8 @@ test("the owner's mention of a session that ended resumes it, in the folder the 
   const { runs } = await w.poll();
   expect(runs).toHaveLength(1);
   expect(runs[0].resume).toEqual({ sessionId: A, live: sessionId });
+  // Its tools are this run's, not the conversation's: said up front, so the agent loads them instead of giving up.
+  expect(runs[0].prompt).toContain("its tools are this run's: the KRNL OS tools come from the krnl-os server");
 });
 
 test('a session quiet for 10 minutes without ending is resumed as well', async () => {
@@ -101,6 +103,7 @@ test("someone else's mention never resumes the owner's session: their run starts
   await w.mention(w.priya, 'what were you working on?');
   const [run] = await w.runs();
   expect(run.resume).toBeUndefined();
+  expect(run.preamble).not.toContain('earlier conversation');
 });
 
 test('a session heard from again before the run is handed over is not resumed by it', async () => {
