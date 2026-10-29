@@ -2,6 +2,7 @@
 // so GitHub can link the work (convex/github.ts reads the branch, title and body for issue keys).
 import { expect, test } from 'vitest';
 import { api } from './_generated/api';
+import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 
 type Reply = { status: number; result?: any; error?: { code: string; message: string } };
@@ -25,12 +26,31 @@ async function world() {
   return { t, owner, workspaceId, projectId, call };
 }
 
+/** Connects a repository to a project, as linking one in the GitHub dialog does. */
+async function connect(t: ReturnType<typeof setup>, workspaceId: Id<'workspaces'>, projectId: Id<'projects'>, automation = true) {
+  await t.run(async (ctx) => {
+    const addedBy = (await ctx.db.query('members').collect()).find((m) => m.name === 'Rohit')!._id;
+    await ctx.db.insert('githubRepos', {
+      workspaceId,
+      projectId,
+      installationId: 77,
+      repoId: Math.floor(Math.random() * 1e9),
+      fullName: 'rohit3a/krnl-os',
+      defaultBranch: 'main',
+      private: true,
+      automation,
+      addedBy,
+    });
+  });
+}
+
 test('claiming an issue returns a branch name that carries its key, and says where else to put it', async () => {
-  const { owner, projectId, call } = await world();
+  const { t, owner, workspaceId, projectId, call } = await world();
   await owner.mutation(api.issues.create, { projectId, title: 'One' });
   const made = await owner.mutation(api.issues.create, { projectId, title: 'Agents name the issue key in branches and PRs' });
   expect(made.key).toBe('KOB-2');
 
+  await connect(t, workspaceId, projectId);
   const claimed = await call('issue_update', { id: made.key, claim: true });
   expect(claimed.status).toBe(200);
   expect(claimed.result).toMatchObject({
@@ -39,6 +59,33 @@ test('claiming an issue returns a branch name that carries its key, and says whe
     suggested_branch: 'kob-2-agents-name-issue-key',
     reminder: 'Put KOB-2 at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write "Part of KOB-2" in the title instead.',
   });
+});
+
+// KOB-128: with no repository connected, a merge moves nothing, so the agent is told to set the status itself.
+test('in a project with no repository connected, claiming and checking in say a merge moves nothing', async () => {
+  const { t, owner, workspaceId, projectId, call } = await world();
+  const made = await owner.mutation(api.issues.create, { projectId, title: 'Warn about unconnected repositories' });
+  const claimed = await call('issue_update', { id: made.key, claim: true });
+  expect(claimed.result.reminder).toBe(
+    'Put KOB-1 at the start of the PR title, so the PR links to the issue. No GitHub repository is connected to KRNL OS, so merging a PR won\'t move its issues. Once the PR merges, set the status yourself: In review if the issue\'s description has a Done when list, otherwise Done. If the PR is only part of it, write "Part of KOB-1" in the title and leave the status.',
+  );
+  // Check-in says the same for the projects of the issues it holds.
+  const other = await owner.mutation(api.projects.create, { workspaceId, name: 'WhatChanged' });
+  await owner.mutation(api.projects.update, { projectId: other, key: 'WC' });
+  const there = await owner.mutation(api.issues.create, { projectId: other, title: 'Elsewhere' });
+  await call('issue_update', { id: there.key, claim: true });
+  expect((await call('checkin')).result.afterMerge).toBe(
+    "No GitHub repository is connected to KRNL OS (KOB) and WhatChanged (WC), so merging a PR won't move their issues. Once the PR merges, set the status yourself: In review if the issue's description has a Done when list, otherwise Done.",
+  );
+  // A repository whose merges move nothing (automation off) counts as none.
+  await connect(t, workspaceId, projectId, false);
+  expect((await call('checkin')).result.afterMerge).toMatch(/^No GitHub repository is connected to KRNL OS \(KOB\) and WhatChanged/);
+  await connect(t, workspaceId, other);
+  expect((await call('checkin')).result.afterMerge).toMatch(/^No GitHub repository is connected to KRNL OS \(KOB\), so/);
+  await t.run(async (ctx) => {
+    for (const r of await ctx.db.query('githubRepos').collect()) await ctx.db.patch('githubRepos', r._id, { automation: true });
+  });
+  expect((await call('checkin')).result.afterMerge).toBeUndefined();
 });
 
 test('only a claim brings the branch, and every claim does, whatever else it carries', async () => {

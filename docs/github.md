@@ -31,6 +31,18 @@ is tracked in KRNL OS: on the issue it is for, in the project's changelog, and i
    keeping a link to the original. Nothing is synced afterwards (see below).
 6. **Agents.** `projects` and `issue` say which repositories a project has, with the
    default branch, so an agent working an issue knows where its code is.
+7. **When merges move nothing (KOB-128).** In a workspace with the App installed, a project with no
+   repository connected (or with moving issues off for every one) says so above its issues list and on
+   each issue page: "Merges won't move these issues. Connect a repository." Owners and admins get
+   Connect, and "Not a code project", which stops asking. Claiming an issue in such a project, and
+   `checkin` for the issues an agent holds, tell the agent to set the status itself after the merge.
+   A pull request in a repository the App can see but no project is connected to, naming an issue,
+   shows on that issue's project for owners and admins: "PR #187 in rohit3a/krnl-os mentions KOB-44,
+   but this repository isn't connected to KRNL OS Build", with Connect and Dismiss. When a repository
+   is first connected, KRNL OS reads the pull requests it merged in the last 30 days, and each one that
+   says it finishes an issue here that is still open becomes a suggestion. Nothing moves until someone
+   who can edit issues accepts it; accepting links the pull request and moves the issue as the merge
+   would have (Done, or In review with a "Done when" list). Dismissing drops it.
 
 ## What v1 leaves out, and why
 
@@ -64,7 +76,9 @@ is tracked in KRNL OS: on the issue it is for, in the project's changelog, and i
 
 New tables: `githubInstallations`, `githubRepos` (a repository linked to a project, with its
 automation switch), `githubLinks` (a pull request or commit linked to an issue), `githubDeliveries`
-(seen delivery ids, kept a week), `changelogEntries`.
+(seen delivery ids, kept a week), `changelogEntries`, `githubStrays` (the latest pull request from
+an unconnected repository that named a project's issue) and `githubProposals` (what connecting a
+repository found, waiting for a person).
 
 ## Setting it up (once, by Rohit)
 

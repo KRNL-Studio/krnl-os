@@ -1,0 +1,226 @@
+import { useState } from 'react';
+import { useAction, useMutation, useQuery } from 'convex/react';
+import type { FunctionReturnType } from 'convex/server';
+import { format } from 'date-fns';
+import { GitMerge } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { errorText } from '@/lib/errors';
+import { STATUS } from '@/issues/meta';
+import { GitHubDialog } from './GitHubDialog';
+
+/**
+ * KOB-128: where merging a pull request moves none of a project's issues, its issues list and issue pages say so. For
+ * owners and admins, pull requests in repositories no project is connected to that name an issue here, with Connect.
+ * After a repository is connected, what it merged before waits here for a person to accept or dismiss.
+ */
+export function MergeBanner({
+  projectId,
+  projectName,
+  issueId,
+}: {
+  projectId: Id<'projects'>;
+  projectName: string;
+  /** On an issue's page: only what concerns that issue. */
+  issueId?: Id<'issues'>;
+}) {
+  const data = useQuery(api.github.forProject, { projectId });
+  const found = useQuery(api.github.proposals, { projectId });
+  const [managing, setManaging] = useState(false);
+  // Without the App installed nothing here can have come from GitHub, so a workspace that doesn't use it is never asked.
+  if (!data) return null;
+  const moves = data.repos.some((r) => r.automation);
+  const warn = data.installed && !moves && !data.noRepository;
+  const strays = issueId ? [] : data.strays;
+  const proposals = (found?.rows ?? []).filter((p) => !issueId || p.issueId === issueId);
+  if (!warn && !strays.length && !proposals.length) return null;
+  return (
+    <section aria-label="GitHub" className="space-y-2 border-b border-border/70 bg-muted/50 px-4 py-2.5 text-base">
+      {warn && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <p className="min-w-0 flex-[1_1_16rem]">
+            {data.repos.length
+              ? `Merges won't move ${issueId ? 'this issue' : 'these issues'}: moving issues is off for every repository connected to ${projectName}.`
+              : `Merges won't move ${issueId ? 'this issue' : 'these issues'}. ${data.canManage ? 'Connect a repository.' : 'An owner or admin can connect a repository.'}`}
+          </p>
+          {data.canManage && (
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" aria-haspopup="dialog" onClick={() => setManaging(true)}>
+                {data.repos.length ? 'GitHub settings' : 'Connect'}
+              </Button>
+              {!data.repos.length && <NotCode projectId={projectId} />}
+            </div>
+          )}
+        </div>
+      )}
+      {strays.length > 0 && (
+        <ul aria-label="Repositories not connected" className="space-y-2">
+          {strays.map((s) => (
+            <Stray key={s._id} stray={s} projectId={projectId} projectName={projectName} />
+          ))}
+        </ul>
+      )}
+      {proposals.length > 0 && found && <Proposals rows={proposals} canAccept={found.canAccept} all={!issueId} />}
+      <GitHubDialog projectId={projectId} projectName={projectName} open={managing} onOpenChange={setManaging} />
+    </section>
+  );
+}
+
+function NotCode({ projectId }: { projectId: Id<'projects'> }) {
+  const set = useMutation(api.github.setNoRepository);
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      onClick={() =>
+        void set({ projectId, noRepository: true })
+          .then(() => toast.success('This project will not ask for a repository again'))
+          .catch((e) => toast.error(errorText(e)))
+      }
+    >
+      Not a code project
+    </Button>
+  );
+}
+
+type StrayRow = NonNullable<FunctionReturnType<typeof api.github.forProject>>['strays'][number];
+
+function Stray({ stray, projectId, projectName }: { stray: StrayRow; projectId: Id<'projects'>; projectName: string }) {
+  const link = useAction(api.github.linkRepo);
+  const dismiss = useMutation(api.github.dismissStray);
+  const [busy, setBusy] = useState(false);
+  const run = async (p: () => Promise<unknown>, done: string) => {
+    setBusy(true);
+    try {
+      await p();
+      toast.success(done);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <li className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+      <p className="min-w-0 flex-[1_1_16rem]">
+        <a href={stray.url} target="_blank" rel="noreferrer" className="font-medium hover:underline">
+          PR #{stray.number}
+        </a>{' '}
+        in {stray.repo} mentions {stray.key}, but this repository isn't connected to {projectName}.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            void run(
+              () => link({ projectId, installationId: stray.installationId, repoId: stray.repoId }),
+              `Connected ${stray.repo}`,
+            )
+          }
+        >
+          {busy ? 'Connecting…' : 'Connect'}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={busy}
+          aria-label={`Dismiss ${stray.repo}`}
+          onClick={() => void run(() => dismiss({ id: stray._id }), `${stray.repo} won't be suggested again`)}
+        >
+          Dismiss
+        </Button>
+      </div>
+    </li>
+  );
+}
+
+type Proposal = NonNullable<FunctionReturnType<typeof api.github.proposals>>['rows'][number];
+
+function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: boolean; all: boolean }) {
+  const accept = useMutation(api.github.acceptProposals);
+  const dismiss = useMutation(api.github.dismissProposals);
+  const [busy, setBusy] = useState(false);
+  const run = async (p: Promise<number>, what: (n: number) => string) => {
+    setBusy(true);
+    try {
+      toast.success(what(await p));
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const moved = (n: number) => `${n} issue${n === 1 ? '' : 's'} moved`;
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        <p className="min-w-0 flex-[1_1_16rem]">
+          {rows.length === 1 ? 'A pull request' : `${rows.length} pull requests`} merged before the repository was
+          connected.{' '}
+          {canAccept
+            ? 'Accept to move the issue as the merge would have.'
+            : 'Someone who can edit issues can accept them.'}
+        </p>
+        {canAccept && all && rows.length > 1 && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void run(accept({ ids: rows.map((r) => r._id) }), moved)}
+          >
+            Accept all
+          </Button>
+        )}
+      </div>
+      <ul
+        aria-label="Merged before connecting"
+        className="divide-y divide-border/70 rounded-lg border border-border/70 bg-background"
+      >
+        {rows.map((r) => (
+          <li key={r._id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2">
+            <div className="min-w-0 flex-[1_1_14rem]">
+              <p className="truncate">
+                <span className="font-medium">{r.key}</span> {r.issueTitle}
+              </p>
+              <p className="truncate text-sm text-muted-foreground">
+                <a href={r.url} target="_blank" rel="noreferrer" className="hover:underline">
+                  {r.repo}#{r.number}
+                </a>{' '}
+                merged {format(r.mergedAt, 'd MMM')}: {STATUS[r.status].label} to {STATUS[r.to].label}
+              </p>
+            </div>
+            {canAccept && (
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  aria-label={`Accept ${r.repo}#${r.number} for ${r.key}`}
+                  onClick={() => void run(accept({ ids: [r._id] }), moved)}
+                >
+                  Accept
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  aria-label={`Dismiss ${r.repo}#${r.number} for ${r.key}`}
+                  onClick={() => void run(dismiss({ ids: [r._id] }), () => 'Dismissed')}
+                >
+                  Dismiss
+                </Button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}

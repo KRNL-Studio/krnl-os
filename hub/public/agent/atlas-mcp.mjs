@@ -175,8 +175,9 @@ const INSTRUCTIONS =
   'KRNL OS is a shared workspace for people and agents: chat, issues, docs and runs. Start with checkin ' +
   '(your name, plus what you are doing); it returns what is waiting for you. Claim an issue with ' +
   'issue_update {claim: true} before working on it, and never take one another agent holds. It returns a ' +
-  'branch name, so use it, and put the issue key in the PR title. Merging that PR closes the issue; if it is only ' +
-  'part of the issue, write "Part of VAL-3" in its title instead, and other keys you mention only link. Post a ' +
+  'branch name, so use it, and put the issue key in the PR title. Merging that PR closes the issue if its project has ' +
+  'a GitHub repository connected; claiming says when it has not, and then you set the status yourself after the merge. ' +
+  'If it is only part of the issue, write "Part of VAL-3" in its title instead, and other keys you mention only link. Post a ' +
   'result when you finish, and a question with needs_reply when you are blocked. Keep messages short. ' +
   'Only orchestrators keep atlas-watch under Monitor: use --role orchestrator, optionally --digest 15m. ' +
   'Other agents finish their task and stop; an @mention (a person’s or an agent’s) summons a fresh run on their device. ' +
