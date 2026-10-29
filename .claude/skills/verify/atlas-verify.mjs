@@ -6,7 +6,7 @@
 //   node .claude/skills/verify/atlas-verify.mjs dogfood [--phone]   fresh issue, agent/run and chat journey; always cleans up
 //   node .claude/skills/verify/atlas-verify.mjs info               URLs, ids and paths, as JSON
 //   node .claude/skills/verify/atlas-verify.mjs shot <route> [--name n] [--phone] [--dark] [--signed-out]
-//   node .claude/skills/verify/atlas-verify.mjs run <script.mjs> [--phone] [--dark]
+//   node .claude/skills/verify/atlas-verify.mjs run <script.mjs> [--phone] [--dark] [--gpu]
 //   node .claude/skills/verify/atlas-verify.mjs rpc <query|mutation|action> <module:function> ['<json args>']
 //   node .claude/skills/verify/atlas-verify.mjs down [--keep-data]
 //
@@ -207,9 +207,21 @@ async function doctor() {
   process.exit(out.healthy ? 0 : 1);
 }
 
+/* --gpu: the installed Chrome, in a window, drawing with the machine's graphics card. Headless Chromium
+   draws in software, so its frame times say little about what a person sees. On Linux Chrome is told to
+   draw on the Wayland desktop (the ROG's). */
+function gpuLaunch() {
+  const linux = process.platform === 'linux';
+  return {
+    channel: 'chrome',
+    headless: false,
+    ...(linux && { args: ['--ozone-platform=wayland'], env: { ...process.env, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY || 'wayland-0' } }),
+  };
+}
+
 async function browser(s, opts) {
   const { chromium } = need('playwright');
-  const b = await chromium.launch();
+  const b = await chromium.launch(opts.gpu ? gpuLaunch() : {});
   const context = await b.newContext({
     viewport: opts.phone ? { width: 390, height: 844 } : { width: 1365, height: 900 },
     deviceScaleFactor: opts.phone ? 2 : 1,
@@ -260,7 +272,7 @@ async function run(script, { strict = false } = {}) {
   const s = read();
   if (!s || !alive(s.pid)) fail('no running instance (run up)');
   const mod = await import(path.resolve(script));
-  const { b, page, errors } = await browser(s, { phone: flags.has('--phone'), dark: flags.has('--dark') });
+  const { b, page, errors } = await browser(s, { phone: flags.has('--phone'), dark: flags.has('--dark'), gpu: flags.has('--gpu') });
   const shots = [];
   try {
     await mod.default({

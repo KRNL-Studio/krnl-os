@@ -2741,7 +2741,7 @@ function setSidebar(hidden) {
 }
 
 const camera = {
-  x: 40, y: 30, z: 1, far: false,
+  x: 40, y: 30, z: 1, far: false, zooming: false,
   apply() {
     document.getElementById('viewport').style.transform =
       `translate(${this.x}px,${this.y}px) scale(${this.z})`;
@@ -2758,8 +2758,9 @@ const camera = {
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
     // A little way past the line before turning back, so a pinch held at 20% does not flicker.
+    // Mid-zoom the cards stay as they are, and turn once it rests (zoomGesture).
     const far = this.z < FAR_ZOOM * (this.far ? 1.1 : 1);
-    if (far !== this.far) { this.far = far; setFar(); }
+    if (far !== this.far && !this.zooming) { this.far = far; setFar(); }
     // The buttons say when there is no further to go (KOB-113).
     const atFloor = this.z <= MIN_ZOOM, atTop = this.z >= MAX_ZOOM;
     if (atFloor !== this._atFloor || atTop !== this._atTop) {
@@ -2863,6 +2864,24 @@ const camera = {
     return !!f && f.x === this.x && f.y === this.y && f.z === this.z;
   },
 };
+
+/* A wheel or a pinch zooms the board as one picture (KOB-114). Otherwise Chrome draws every card again at
+   each new scale, and on a fitted 500-card board that was most of every frame. Once the zoom rests, the board
+   is drawn sharp at its new scale and far-out cards turn to boxes or back. */
+const ZOOM_REST = 200;
+let zoomRest = 0;
+function zoomGesture() {
+  if (!camera.zooming) {
+    camera.zooming = true;
+    document.getElementById('viewport').style.willChange = 'transform';
+  }
+  clearTimeout(zoomRest);
+  zoomRest = setTimeout(() => {
+    camera.zooming = false;
+    document.getElementById('viewport').style.willChange = '';
+    camera.apply();
+  }, ZOOM_REST);
+}
 
 // ---------------------------------------------------------------- sidebar
 
@@ -4237,6 +4256,7 @@ function wire() {
       const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
       const distance = Math.hypot(a.x - b.x, a.y - b.y);
       const z = gesture.distance ? Math.max(0.05, Math.min(4, gesture.z * distance / gesture.distance)) : gesture.z;
+      if (z !== camera.z) zoomGesture();
       camera.x = mx - ((gesture.mx - gesture.x) / gesture.z) * z;
       camera.y = my - ((gesture.my - gesture.y) / gesture.z) * z;
       camera.z = z;
@@ -4447,7 +4467,7 @@ function wire() {
   stage.addEventListener('wheel', e => {
     if (!onBoard()) return;          // a screen is in front; let it scroll
     e.preventDefault();
-    if (e.ctrlKey || e.metaKey) camera.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
+    if (e.ctrlKey || e.metaKey) { zoomGesture(); camera.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01)); }
     else { camera.x -= e.deltaX; camera.y -= e.deltaY; camera.apply(); }
   }, { passive: false });
 
