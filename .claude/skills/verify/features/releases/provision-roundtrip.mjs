@@ -107,13 +107,25 @@ assert.equal((await useToken(second.token, first.productId)).status, 401);
 assert.equal(krnl.parseRevoked(await ask(asha, 'token.revoke', { workspaceId: home, token: second.token })), false);
 step('token.revoke: true, the token stops working, and a second revoke says false');
 
-// 8. A wrong shared secret is a 401 that KRNL OS reports as a setup problem, without what changed?'s words.
+// 8. KOB-119: an enable whose answer KRNL OS never read is ended by its id. Its token is revoked, and a late enable
+//    with the same id makes nothing.
+const enableId = randomBytes(16).toString('hex');
+const lost = krnl.parseEnabled(await ask(asha, 'product.enable', { workspaceId: home, krnlProject: project, slug: 'launch', enableId }));
+assert.equal((await useToken(lost.token, lost.productId)).status, 200);
+assert.equal(krnl.parseRevoked(await ask(asha, 'token.revoke', { workspaceId: home, enableId })), true);
+assert.equal((await useToken(lost.token, lost.productId)).status, 401);
+const late = await failure(ask(asha, 'product.enable', { workspaceId: home, krnlProject: project, slug: 'launch', enableId }));
+assert.ok(late instanceof krnl.ProvisionError && late.status === 409, String(late));
+assert.equal(krnl.parseRevoked(await ask(asha, 'token.revoke', { workspaceId: home, enableId })), false);
+step('an enable ended by its id: its token stops working, a late enable with that id is refused, and ending it again says false');
+
+// 9. A wrong shared secret is a 401 that KRNL OS reports as a setup problem, without what changed?'s words.
 const wrong = await failure(krnl.provisionCall({ ...p, secret: randomBytes(32).toString('hex') }, asha, 'products.list', {}));
 assert.equal(krnl.describe(wrong, 'products.list').data.code, 'provision_rejected');
 assert.ok(!krnl.describe(wrong, 'products.list').data.message.includes('Invalid KRNL assertion'));
 step('a wrong shared secret is refused (provision_rejected)');
 
-// 9. Rotation: what changed? lists a new secret first and the old one second, and KRNL OS still signs with the old one.
+// 10. Rotation: what changed? lists a new secret first and the old one second, and KRNL OS still signs with the old one.
 const NEXT = randomBytes(32).toString('hex');
 process.env.KRNL_OS_SECRET = `${NEXT},${SECRET}`;
 krnl.parseWorkspaces(await ask(asha, 'products.list', {}));

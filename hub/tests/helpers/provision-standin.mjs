@@ -73,6 +73,9 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
   const workspaces = new Map();
   const products = [];
   const tokens = [];
+  // Enables KRNL OS ended by id (KOB-119), as `${workspaceId}:${enableId}`: none of them makes a token afterwards.
+  const ended = new Set();
+  const ENABLE_ID = /^[A-Za-z0-9_-]{16,100}$/;
   const standin = {
     origin,
     audience,
@@ -85,6 +88,7 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     workspaces,
     products,
     tokens,
+    ended,
     personalId: (email) => `ws_${sha(email.trim().toLowerCase()).slice(0, 32)}`,
     /** A workspace that these people (WorkOS user ids) own. */
     addWorkspace: (id, name, owners) => { workspaces.set(id, { id, name, owners: new Set(owners) }); return id; },
@@ -135,7 +139,7 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
   };
 
   function enable(who, input) {
-    const a = only(input, ['workspaceId', 'krnlProject', 'productId', 'name', 'slug', 'timezone']);
+    const a = only(input, ['workspaceId', 'krnlProject', 'productId', 'name', 'slug', 'timezone', 'enableId']);
     const project = only(a.krnlProject, ['id', 'name', 'url']);
     const krnlProject = { id: text200(project.id, 'krnlProject.id'), name: text200(project.name, 'krnlProject.name'), url: project.url };
     let urlOrigin = null;
@@ -147,8 +151,10 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     if (a.slug !== undefined && (typeof a.slug !== 'string' || a.slug.length > 100)) refuse('invalid_arguments', 'slug: invalid', 400);
     // A zone is text of at most 100 characters; a new product is made in it if it names one, and in UTC if not (KOB-53).
     if (a.timezone !== undefined && (typeof a.timezone !== 'string' || a.timezone.length > 100)) refuse('invalid_arguments', 'timezone: invalid', 400);
+    if (a.enableId !== undefined && (typeof a.enableId !== 'string' || !ENABLE_ID.test(a.enableId))) refuse('invalid_arguments', 'enableId: invalid', 400);
     ensurePersonal(who);
     owned(who, workspaceId);
+    if (a.enableId && ended.has(`${workspaceId}:${a.enableId}`)) refuse('conflict', 'This enable was stopped before it finished. Press Enable again.', 409);
     const live = liveIn(workspaceId);
     // A project can hold several products (KOB-43): with productId, that one, and without, a new one. The others keep
     // their links and tokens.
@@ -175,15 +181,25 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     }
     product.krnlProject = krnlProject;
 
-    const made = { id: `tok_${randomBytes(6).toString('hex')}`, workspaceId, productId: product.id, token: `wc_${randomBytes(32).toString('hex')}`, name: `KRNL OS: ${krnlProject.name}`, krnlProject: krnlProject.id, revokedAt: null };
+    const made = { id: `tok_${randomBytes(6).toString('hex')}`, workspaceId, productId: product.id, token: `wc_${randomBytes(32).toString('hex')}`, name: `KRNL OS: ${krnlProject.name}`, krnlProject: krnlProject.id, revokedAt: null, ...(a.enableId ? { enableId: a.enableId } : {}) };
     for (const earlier of tokens.filter((t) => t.workspaceId === workspaceId && t.krnlProject === krnlProject.id && t.productId === product.id && !t.revokedAt)) earlier.revokedAt = Date.now();
     tokens.push(made);
     return { productId: product.id, name: product.name, slug: product.slug, publicUrl: `${origin}/${product.slug}`, token: made.token, tokenId: made.id };
   }
 
   function revoke(who, input) {
-    const a = only(input, ['workspaceId', 'token']);
+    const a = only(input, ['workspaceId', 'token', 'enableId']);
     const workspaceId = text200(a.workspaceId, 'workspaceId');
+    // By enableId instead of a token (KOB-119): that enable ends, and its token, if it made one, is revoked.
+    if (a.enableId !== undefined) {
+      if (a.token !== undefined || typeof a.enableId !== 'string' || !ENABLE_ID.test(a.enableId)) refuse('invalid_arguments', 'enableId: invalid', 400);
+      ensurePersonal(who);
+      owned(who, workspaceId);
+      ended.add(`${workspaceId}:${a.enableId}`);
+      const live = tokens.filter((t) => t.workspaceId === workspaceId && t.enableId === a.enableId && !t.revokedAt);
+      for (const t of live) t.revokedAt = Date.now();
+      return { revoked: live.length > 0 };
+    }
     if (typeof a.token !== 'string' || a.token.length > 200) refuse('invalid_arguments', 'token: invalid', 400);
     ensurePersonal(who);
     owned(who, workspaceId);

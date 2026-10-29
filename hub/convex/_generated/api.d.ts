@@ -92,6 +92,7 @@ import type * as lib_sessionRoute from "../lib/sessionRoute.js";
 import type * as lib_sessions from "../lib/sessions.js";
 import type * as lib_signIns from "../lib/signIns.js";
 import type * as lib_subIssues from "../lib/subIssues.js";
+import type * as lib_textMerge from "../lib/textMerge.js";
 import type * as lib_threads from "../lib/threads.js";
 import type * as lib_turnstile from "../lib/turnstile.js";
 import type * as lib_whatChanged from "../lib/whatChanged.js";
@@ -216,6 +217,7 @@ declare const fullApi: ApiFromModules<{
   "lib/sessions": typeof lib_sessions;
   "lib/signIns": typeof lib_signIns;
   "lib/subIssues": typeof lib_subIssues;
+  "lib/textMerge": typeof lib_textMerge;
   "lib/threads": typeof lib_threads;
   "lib/turnstile": typeof lib_turnstile;
   "lib/whatChanged": typeof lib_whatChanged;
