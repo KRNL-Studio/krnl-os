@@ -9,8 +9,7 @@ async function world() {
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Merge' });
-  // A key made by hand still lets a name be made up, as the ROG's did before; that is how these came about.
-  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
+  const { id: keyId, key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
   const as =
     (agent: string) =>
     async (action: string, args: Record<string, unknown> = {}) => {
@@ -26,6 +25,18 @@ async function world() {
   const device = as('claude-code@rog');
   const lead = as('claude-code@rog (styles lead)');
   await device('checkin');
+  // Before KOB-13 a key let a session make up a name; that is how these came about. No key can now, so it is put in as it was.
+  await t.run(async (ctx: any) => {
+    const k = await ctx.db.get('apiKeys', keyId);
+    const id = await ctx.db.insert('members', {
+      workspaceId: ws,
+      kind: 'agent',
+      name: 'claude-code@rog (styles lead)',
+      role: 'member',
+      agent: { runtime: 'local', createdBy: k.createdBy, keyId },
+    });
+    await ctx.db.insert('grants', { workspaceId: ws, memberId: id, perms: k.perms });
+  });
   await lead('post', { channel: 'general', project: 'Merge', text: 'Styles are in.' });
   const [open] = await lead('issue_add', { project: 'Merge', title: 'Tidy the styles' });
   const [closed] = await lead('issue_add', { project: 'Merge', title: 'Ship the styles' });

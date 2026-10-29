@@ -9,7 +9,7 @@ import { setup, signIn } from '../tests/setup';
 afterEach(() => vi.restoreAllMocks());
 
 /* Rohit owns the workspace and the MacBook; Priya and Sam may start runs on it. On the MacBook,
-   scout@mac is on the Admin folder's list (with Priya) and codex@mac is not. Admin holds the
+   cursor@mac is on the Admin folder's list (with Priya) and codex@mac is not. Admin holds the
    Salaries doc and RES-1. Each escape below is reproduced against what used to let it through. */
 async function world(waitForContent = true) {
   const t = setup();
@@ -40,12 +40,12 @@ async function world(waitForContent = true) {
   });
   // The runner speaks as the device's first agent; scout stands for Rohit's own sessions on it.
   const runner = as('claude-code@mac');
-  const scout = as('scout@mac');
+  const scout = as('cursor@mac');
   const codex = as('codex@mac');
   for (const a of [runner, scout, codex]) await a.call('checkin');
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
-  const ids = { rohit: id('Rohit'), priya: id('Priya'), sam: id('Sam'), scout: id('scout@mac'), codex: id('codex@mac') };
+  const ids = { rohit: id('Rohit'), priya: id('Priya'), sam: id('Sam'), scout: id('cursor@mac'), codex: id('codex@mac') };
   await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.priya, ids.sam], dailyLimit: 20, overrides: [] } });
   const adminF = await owner.mutation(api.folders.create, { projectId: res, name: 'Admin' });
   await owner.mutation(api.folders.setAccess, { folderId: adminF, members: [ids.priya, ids.scout] });
@@ -78,8 +78,8 @@ test('a run token speaks only as its own run agent, cut to its starter', async (
   const { token, release } = await claim(samRun);
 
   // The escape: the run names another agent on the same device that has no run of its own.
-  const switched = await http(token, 'doc_read', { id: doc }, 'scout@mac');
-  expect(switched).toMatchObject({ status: 403, error: { message: 'This run is codex@mac; it cannot act as scout@mac' } });
+  const switched = await http(token, 'doc_read', { id: doc }, 'cursor@mac');
+  expect(switched).toMatchObject({ status: 403, error: { message: 'This run is codex@mac; it cannot act as cursor@mac' } });
   // With no name, or its own, it is its run agent.
   expect((await http(token, 'checkin')).result.you).toBe('codex@mac');
   expect((await http(token, 'checkin', {}, 'codex@mac')).result.you).toBe('codex@mac');
@@ -178,7 +178,7 @@ test('history stays closed to runs, over raw HTTP too', async () => {
     const r = await t.fetch('/api/history', { method: 'POST', headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' }, body: JSON.stringify({ op }) });
     return { status: r.status, ...((await r.json()) as { error?: { message: string } }) };
   };
-  expect((await http(key, 'history_search', { query: 'invoice' }, 'scout@mac')).status).toBe(200);
+  expect((await http(key, 'history_search', { query: 'invoice' }, 'cursor@mac')).status).toBe(200);
   expect((await history(key, 'pending_write')).status).toBe(200);
 
   const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look around' });
@@ -188,14 +188,14 @@ test('history stays closed to runs, over raw HTTP too', async () => {
   expect((await http(token, 'history_session', { id: 'x' })).status).toBe(403);
   expect((await history(token, 'pending_write')).status).toBe(401);
   // And with the device key while the run is held, under any agent name, on either endpoint.
-  for (const agent of ['scout@mac', 'codex@mac', 'claude-code@mac']) {
+  for (const agent of ['cursor@mac', 'codex@mac', 'claude-code@mac']) {
     expect(await http(key, 'history_search', { query: 'invoice' }, agent)).toMatchObject({ status: 403, error: { message: HISTORY_CLOSED } });
   }
   expect(await history(key, 'pending_write')).toMatchObject({ status: 403, error: { message: HISTORY_CLOSED } });
   expect((await t.fetch('/api/history', { method: 'POST', headers: { authorization: `Bearer ${key}` }, body: JSON.stringify({ sessions: [] }) })).status).toBe(403);
 
   await runner.call('run_update', { id: samRun, status: 'done', release });
-  expect((await http(key, 'history_search', { query: 'invoice' }, 'scout@mac')).status).toBe(200);
+  expect((await http(key, 'history_search', { query: 'invoice' }, 'cursor@mac')).status).toBe(200);
   expect((await history(key, 'pending_write')).status).toBe(200);
 });
 
@@ -304,7 +304,7 @@ test('a run in flight at the deploy (claimed with no heartbeat or hold) narrows 
 
 test("an old kit's runner is not handed someone else's run; it waits, saying why, and the owner's runs still go", async () => {
   const { sam, owner, ids, runner, runOf, claim } = await world();
-  const old = { device: 'mac', agents: ['claude-code@mac', 'scout@mac', 'codex@mac'] };
+  const old = { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] };
   const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look around' });
   const mine = await owner.action(api.runs.start, { agentId: ids.scout, prompt: 'tidy up' });
   // An old runner polls with no `sealed` and claims with no `hold`.
@@ -342,7 +342,7 @@ test.each(['running', 'cancelled'] as const)('50 stuck owner %s runs never narro
   expect(await scoutReads()).toBe(true);
   expect((await scout.http('history_search', { query: 'x' })).status).toBe(200);
   expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held).toMatchObject({ unreadable: false, runs: [] });
-  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac'], sealed: true, levels: true });
+  await runner.call('runner_poll', { device: 'mac', agents: ['cursor@mac'], sealed: true, levels: true });
   const history = await owner.query(api.runs.list, { workspaceId: ws });
   expect(history.every((r) => r.run.status === 'failed' && r.run.endedAt)).toBe(true);
   expect(await scoutReads()).toBe(true);
@@ -437,7 +437,7 @@ test("a hand-off refuses accountable people whose quotas cannot be applied toget
   const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look around' });
   const { token } = await claim(samRun);
   const refusal = { code: 'forbidden', message: expect.stringMatching(/Rohit, Sam.*run limits.*cannot be applied together/) };
-  expect(await http(token, 'summon', { to: 'scout@mac', prompt: 'go' })).toMatchObject({ error: refusal });
+  expect(await http(token, 'summon', { to: 'cursor@mac', prompt: 'go' })).toMatchObject({ error: refusal });
   await expect(scout.call('summon', { to: 'codex@mac', prompt: 'go' })).resolves.toMatchObject({ error: refusal });
   const priyaRun = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'check' });
   await claim(priyaRun);
@@ -470,7 +470,7 @@ test('a foreign device narrowed to the target owner still starts a foreign run u
   const { owner, ids, keyId, http, claim, runOf, scoutReads, runner, t } = w;
   const source = await samsDevice(w);
   await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.sam], dailyLimit: 1, overrides: [] } });
-  const summoned = await http(source.key, 'summon', { to: 'scout@mac', prompt: 'go' }, 'codex@sam');
+  const summoned = await http(source.key, 'summon', { to: 'cursor@mac', prompt: 'go' }, 'codex@sam');
   expect(summoned.status).toBe(200);
   const runId = summoned.result.run as Id<'runs'>;
   const stored = await runOf(runId);
@@ -484,7 +484,7 @@ test('a foreign device narrowed to the target owner still starts a foreign run u
   const limits = (await owner.query(api.runLimits.devices, { workspaceId: w.ws })).find((d) => d.keyId === keyId)!;
   expect(limits.usage.find((u) => u.memberId === ids.sam)!.access).toMatchObject({ used: 1, remaining: 0 });
   expect(limits.usage.find((u) => u.memberId === ids.rohit)!.access.used).toBe(0);
-  expect(await http(source.token, 'summon', { to: 'scout@mac', prompt: 'again' })).toMatchObject({ status: 429, error: { code: 'rate_limited' } });
+  expect(await http(source.token, 'summon', { to: 'cursor@mac', prompt: 'again' })).toMatchObject({ status: 429, error: { code: 'rate_limited' } });
   await t.run(async (ctx: any) => {
     const agent = await ctx.db.get('members', source.agentId);
     await ctx.db.patch('members', agent._id, { agent: { ...agent.agent, keyId } });
@@ -497,7 +497,7 @@ test('a foreign device narrowed to the target owner still starts a foreign run u
 test('foreign holds remain indexed when the quota starter becomes the target device owner', async () => {
   const w = await world();
   const source = await samsDevice(w);
-  const summoned = await w.http(source.key, 'summon', { to: 'scout@mac', prompt: 'go' }, 'codex@sam');
+  const summoned = await w.http(source.key, 'summon', { to: 'cursor@mac', prompt: 'go' }, 'codex@sam');
   const runId = summoned.result.run as Id<'runs'>;
   // The target agent is reconnected to Sam's key before claim. Sam is now the target owner,
   // but Rohit remains an accountable person, so this still needs a foreign hold.
@@ -528,7 +528,7 @@ test("an owner's agent summoning another of their agents stays an owner run", as
 test('human mention hand-offs store the same accountable starter and respect target quotas', async () => {
   const w = await world();
   const { owner, sam, ws, ids, res, runner, claim, runOf, keyId } = w;
-  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac', 'codex@mac'], sealed: true, levels: true });
+  await runner.call('runner_poll', { device: 'mac', agents: ['cursor@mac', 'codex@mac'], sealed: true, levels: true });
   const channelId = (await owner.query(api.workspaces.get, { workspaceId: ws }))!.channels.find((c) => c.projectId === res && c.name === 'general')!._id;
   await owner.mutation(api.messages.send, { channelId, body: `<@${ids.scout}> go` });
   const own = (await owner.query(api.runs.list, { workspaceId: ws })).find((r) => r.run.requestedBy === ids.rohit)!.run;
@@ -555,10 +555,10 @@ test("a queued run waits while the people behind another held run could not see 
   const { release } = await claim(samRun);
   // Rohit's run about RES-1, in Admin, would share an OS user with Sam's run: it waits.
   const mine = await owner.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the salaries', issueId: issue.id });
-  expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'scout@mac', 'codex@mac'] })).runs).toEqual([]);
+  expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] })).runs).toEqual([]);
   expect(await runner.call('run_claim', { id: mine, device: 'mac', hold: true, levels: true })).toEqual({ won: false, status: 'queued' });
   await runner.call('run_update', { id: samRun, status: 'done', release });
-  expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'scout@mac', 'codex@mac'] })).runs.map((r: { id: string }) => r.id)).toEqual([mine]);
+  expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'] })).runs.map((r: { id: string }) => r.id)).toEqual([mine]);
   await claim(mine);
   // And the other way: with Rohit's Admin run held, Sam's run waits.
   const later = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look again' });
@@ -594,7 +594,7 @@ test('runner_poll reads the folders once, however many runs are queued', async (
         return typeof v === 'function' ? v.bind(target) : v;
       },
     });
-    return (await handleCall({ ...raw, db }, { tokenHash, agent: 'claude-code@mac', action: 'runner_poll', args: { device: 'mac', agents: ['claude-code@mac', 'scout@mac'] } })) as { runs: unknown[] };
+    return (await handleCall({ ...raw, db }, { tokenHash, agent: 'claude-code@mac', action: 'runner_poll', args: { device: 'mac', agents: ['claude-code@mac', 'cursor@mac'] } })) as { runs: unknown[] };
   });
   expect(out.runs).toHaveLength(8);
   expect(queries.folders).toBe(1);
@@ -623,7 +623,7 @@ test('a released legacy run is separate from a pending document initialization c
     await runner.call('run_update', { id: runId, status: 'cancelled' });
     expect(await runOf(runId)).toMatchObject({ releasedAt: expect.any(Number), endedAt: expect.any(Number) });
     expect((await runOf(runId)).heldOn).toBeUndefined();
-    const pending = await http(key, 'doc_read', { id: doc }, 'scout@mac');
+    const pending = await http(key, 'doc_read', { id: doc }, 'cursor@mac');
     expect(pending).toMatchObject({ error: { code: 'conflict', message: 'Document is being initialized; try again' } });
     allowSeed();
     await t.finishAllScheduledFunctions(() => {});

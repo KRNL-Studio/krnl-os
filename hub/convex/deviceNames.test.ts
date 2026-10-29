@@ -79,3 +79,18 @@ test('an invited key is its one identity', async () => {
   expect(await w.call(key, 'Grok Bot')).toBe('Grok Bot');
   expect(await w.call(key, 'Grok Bot 2')).toBe('This key is Grok Bot. It cannot speak as a new name, Grok Bot 2.');
 });
+
+test('a key made by hand keeps its first name, makes only its tools at that device after it, and invents nothing (KOB-13)', async () => {
+  const w = await world();
+  const { key } = await w.owner.mutation(api.keys.create, { workspaceId: w.ws, label: 'Studio' });
+  expect(await w.call(key, 'codex@studio')).toBe('codex@studio');
+  expect(await w.call(key, 'claude-code@studio')).toBe('claude-code@studio');
+  for (const invented of ['claude-code@studio (styles lead)', 'sol · integrator', 'codex@macbook'])
+    expect(await w.call(key, invented)).toMatch(/is not an agent on this device, and a device's key does not make up names\. It speaks as .*codex@studio.*like claude-code@studio/);
+
+  // A bot's key is its one name.
+  const { key: bot } = await w.owner.mutation(api.keys.create, { workspaceId: w.ws, label: 'Outreach' });
+  expect(await w.call(bot, 'Outreach Bot')).toBe('Outreach Bot');
+  expect(await w.call(bot, 'Outreach Bot 2')).toBe('This key is Outreach Bot. It cannot speak as a new name, Outreach Bot 2. Add a named agent on the Agents page.');
+  expect(await w.agents()).toEqual(['Outreach Bot', 'claude-code@studio', 'codex@studio']);
+});

@@ -346,6 +346,7 @@ test('nested live pages retain parent context beyond the match limit and remove 
   const off = client.subscribe(name, args, () => {});
   const current = () => client.current(name, args).value;
   await expect.poll(() => current()?.rows.length).toBe(2);
+  await client.query(api.users.me, {}); // let the refresh that a new subscription makes go out first
   const before = requests.filter((p) => p === name).length;
   await client.mutation(api.databases.rowsUpdate, {
     databaseId,

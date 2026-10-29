@@ -29,7 +29,7 @@ async function fixture() {
     .mockImplementation(() => Promise.resolve(new Response(csv, { headers: { 'content-type': 'text/csv' } })));
   vi.stubGlobal('fetch', fetcher);
   const request = { database, sheet_link: link, key_property: 'Name' };
-  const call = async (args: Record<string, unknown> = {}, agent = 'sheets@test') => {
+  const call = async (args: Record<string, unknown> = {}, agent = 'codex@test') => {
     const reply = await t.action(internal.agentDispatch.dispatch, {
       tokenHash,
       agent,
@@ -150,7 +150,7 @@ test('malformed CSV and unmatched headers return clear bad requests without writ
 test('confirmation binds caller, source, schema, target state and expiry, and is consumed only once', async () => {
   const f = await fixture();
   const preview = (await f.call({ dry_run: true })).result;
-  expect(await f.call({ confirmation: preview.confirmation }, 'other@test')).toMatchObject({
+  expect(await f.call({ confirmation: preview.confirmation }, 'claude-code@test')).toMatchObject({
     error: { code: 'conflict' },
   });
   f.source('Name,Amount\nAcme,26');

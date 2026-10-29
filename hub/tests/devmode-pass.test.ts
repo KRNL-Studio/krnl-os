@@ -30,6 +30,7 @@ beforeAll(async () => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 afterAll(() => {
@@ -157,10 +158,16 @@ test('only members who can still edit issues where the site files get one', asyn
 
 test('passes are rate limited per member', async () => {
   const { pass } = await world();
+  // The bucket gives back one pass every 2 s. Time stands still here, so a slow machine cannot refill it (KOB-131).
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
   const statuses: number[] = [];
   for (let i = 0; i < 31; i++) statuses.push((await pass()).status);
   expect(statuses.slice(0, 30).every((s) => s === 200)).toBe(true);
   expect(statuses[30]).toBe(429);
+  now += 2_000;
+  expect((await pass()).status).toBe(200);
+  expect((await pass()).status).toBe(429);
 });
 
 test('the key set holds public halves only, and is empty when passes are off', async () => {
