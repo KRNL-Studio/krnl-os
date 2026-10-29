@@ -11,13 +11,16 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, assertOpen, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
+import { access, ALL_EDIT, NONE, assertCanAt, assertOpen, atLeast, fail, folderPath, grantedPerms, isAdmin, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Perms, type Place } from './lib/access';
 import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { archivedText, assertCanWrite, editMessage, postMessage, removeMessage, shareMentionFor } from './messages';
 import { deciderFor, deleteForeverFor } from './deleteForever';
+import { removeMemberFor, setAccessFor, setRoleFor } from './members';
+import { createCodeFor, listCodesFor, revokeCodeFor } from './rooms';
+import { normaliseRoomCode } from '../shared/roomCode';
 import type { Target } from './deleteForever';
 import { checkItem, commentOn, createIssue, landsIn, moveIssueFor, shown, updateIssue, validPriority, type CreateIssueArgs } from './issues';
 import { duplicatesOf, openTitles, wordsOf, type Candidate } from './lib/duplicates';
@@ -775,6 +778,40 @@ async function channelFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
   if (!live.length && rows.length === 1) return rows[0];
   if (rows.length > 1) fail('conflict', `More than one channel here is called #${name}. Use its id.`);
   return fail('not_found', `No channel #${name} ${project ? `in ${project.name}` : 'outside a project'}. Name the project, or use the channel's id.`);
+}
+
+const LEVELS = ['none', 'view', 'comment', 'edit'] as const;
+const FEATURE_NAMES = ['chat', 'issues', 'docs', 'boards', 'agents'] as const;
+/** Access levels a call gives, over `base`: each field one of chat, issues, docs, boards or agents, each level one of
+ *  none, view, comment or edit. A field left out keeps what `base` has. */
+function permsArg(a: Args, k: string, base: Perms): Perms {
+  const x = a[k];
+  if (!x || typeof x !== 'object' || Array.isArray(x)) fail('bad_request', `${k} must be an object like {"chat": "edit", "docs": "view"}`);
+  const out = { ...base };
+  for (const [f, level] of Object.entries(x)) {
+    if (!(FEATURE_NAMES as readonly string[]).includes(f)) fail('bad_request', `${k} takes ${FEATURE_NAMES.join(', ')}; not ${f}`);
+    if (!(LEVELS as readonly unknown[]).includes(level)) fail('bad_request', `${k}.${f} must be one of ${LEVELS.join(', ')}; got ${shown(level)}`);
+    out[f as Feature] = level as Perms[Feature];
+  }
+  return out;
+}
+/** A whole number in a range, or undefined when left out. */
+function wholeArg(a: Args, k: string, min: number, max: number) {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'number' || !Number.isInteger(x) || x < min || x > max) fail('bad_request', `${k} must be a whole number from ${min} to ${max}; got ${shown(x)}`);
+  return x;
+}
+const ROLES = ['owner', 'admin', 'member', 'guest'] as const;
+function roleArg(a: Args, allowed: readonly (typeof ROLES)[number][]) {
+  const x = a.role;
+  if (x === undefined) return undefined;
+  if (!(allowed as readonly unknown[]).includes(x)) fail('bad_request', `role must be one of ${allowed.join(', ')}; got ${shown(x)}`);
+  return x as (typeof ROLES)[number];
+}
+/** Someone a roles tool acts on: a current member, by name or id. */
+async function otherMember(ctx: Ctx, me: Doc<'members'>, a: Args) {
+  return (await memberFor(ctx, me, need(a, 'member', 100)))!;
 }
 
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
@@ -2088,6 +2125,89 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { folder: after.name, restricted: true, members: names };
   },
 
+  /** The workspace's room codes, newest first, as Settings lists them (KOB-141). The device owner's to see. */
+  async invites(ctx, me) {
+    if (!isAdmin(await deciderFor(ctx, me, 'decide'))) fail('forbidden', 'Only an owner or admin can see room codes');
+    const at = (t: number) => new Date(t).toISOString();
+    return (await listCodesFor(ctx, me)).map((c) => ({
+      id: c._id,
+      code: c.display,
+      role: c.role,
+      ...(c.projectName ? { project: c.projectName } : {}),
+      perms: c.perms,
+      uses: c.uses,
+      ...(c.maxUses ? { maxUses: c.maxUses } : {}),
+      ...(c.expiresAt ? { expires: at(c.expiresAt) } : {}),
+      revoked: c.revoked,
+      created: at(c.createdAt),
+    }));
+  },
+
+  /** A room code that lets people join the workspace, or one project as guests (KOB-141). The device owner's call. */
+  async invite_create(ctx, me, a) {
+    const project = await projectFor(ctx, me, projectArg(a));
+    const role = roleArg(a, ['admin', 'member', 'guest']);
+    const made = await createCodeFor(ctx, me, {
+      projectId: project?._id,
+      role,
+      perms: a.perms === undefined ? undefined : permsArg(a, 'perms', ALL_EDIT),
+      maxUses: wholeArg(a, 'max_uses', 1, 10_000),
+      expiresInDays: wholeArg(a, 'expires_in_days', 1, 365),
+    });
+    const code = (await ctx.db.get('roomCodes', made.id))!;
+    return { id: made.id, code: made.display, role: code.role, ...(project ? { project: project.name } : {}), perms: code.perms };
+  },
+
+  /** Revoke a room code, by its id or the code itself (KOB-141). The device owner's call. */
+  async invite_revoke(ctx, me, a) {
+    const ref = need(a, 'code', 100);
+    const id = ctx.db.normalizeId('roomCodes', ref);
+    const code = (id ? await ctx.db.get('roomCodes', id) : null) ?? (await ctx.db.query('roomCodes').withIndex('by_code', (q) => q.eq('code', normaliseRoomCode(ref))).first());
+    if (!code || code.workspaceId !== me.workspaceId) fail('not_found', 'No such room code. The invites tool lists them.');
+    await revokeCodeFor(ctx, me, code);
+    return { ok: true, code: code.display };
+  },
+
+  /** Change someone's role (KOB-141). The device owner's call, and never about the agent or that owner. */
+  async member_role(ctx, me, a) {
+    const target = await otherMember(ctx, me, a);
+    const role = roleArg(a, ROLES) ?? fail('bad_request', `role is required: one of ${ROLES.join(', ')}`);
+    await setRoleFor(ctx, me, target, role);
+    return { member: target.name, role };
+  },
+
+  /** What someone can do in a project, or across the workspace with no project (KOB-141). Levels left out keep what
+   *  they have; perms null removes the grant. The device owner's call, and never about the agent or that owner. */
+  async member_access(ctx, me, a) {
+    const target = await otherMember(ctx, me, a);
+    const project = await projectFor(ctx, me, projectArg(a));
+    if (a.perms === undefined) fail('bad_request', 'perms is required: an object like {"chat": "edit"}, or null to remove the grant');
+    const grantOf = async () =>
+      (await ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', target._id).eq('projectId', project?._id)).unique())?.perms;
+    const perms = a.perms === null ? null : permsArg(a, 'perms', (await grantOf()) ?? NONE);
+    await setAccessFor(ctx, me, target, project?._id, perms);
+    // A project's grant only adds to what the workspace grant gives, so what they can do there may be wider.
+    const effective = await grantedPerms(ctx, target, project?._id);
+    const grant = (await grantOf()) ?? null;
+    const wider = project && grant ? FEATURE_NAMES.filter((f) => effective[f] !== grant[f]) : [];
+    return {
+      member: target.name,
+      ...(project ? { project: project.name } : {}),
+      grant,
+      perms: effective,
+      ...(wider.length ? { note: `Their workspace-wide access is wider for ${wider.join(', ')}, so that counts here too. Change it with member_access and no project.` } : {}),
+    };
+  },
+
+  /** Remove someone from the workspace, by typing their name to confirm (KOB-141). Their device keys, agents and runs
+   *  go with them. The device owner's call, and never about the agent or that owner. */
+  async member_remove(ctx, me, a) {
+    const target = await otherMember(ctx, me, a);
+    if (need(a, 'confirm', 100).trim() !== target.name) fail('bad_request', `Type ${target.name} as confirm to remove them`);
+    await removeMemberFor(ctx, me, target);
+    return { ok: true, removed: target.name };
+  },
+
   /** Change the workspace's settings, as its Settings page does (KOB-143). The device owner's call. */
   async workspace_update(ctx, me, a) {
     const name = newText(a, 'name', WORKSPACE_NAME_MAX);
@@ -2563,7 +2683,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
+export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'invites', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.

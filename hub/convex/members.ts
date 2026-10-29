@@ -5,6 +5,7 @@ import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, keyAgent
 import { agentInProject, directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { disconnectKey } from './keys';
+import { deciderFor } from './deleteForever';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 
@@ -177,12 +178,7 @@ export const setRole = mutation({
   handler: async (ctx, { memberId, role }) => {
     const target = await ctx.db.get('members', memberId);
     if (!target) fail('not_found', 'No such member');
-    const me = await requireMember(ctx, target.workspaceId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change roles');
-    if ((role === 'owner' || target.role === 'owner') && me.role !== 'owner') fail('forbidden', 'Only an owner can make or unmake owners');
-    if (target.kind === 'agent' && (role === 'owner' || role === 'admin')) fail('bad_request', 'Agents get access per room, not an admin role');
-    if (target.role === 'owner' && role !== 'owner') await assertAnotherOwner(ctx, target);
-    await ctx.db.patch('members', memberId, { role });
+    await setRoleFor(ctx, await requireMember(ctx, target.workspaceId), target, role);
     return null;
   },
 });
@@ -194,19 +190,7 @@ export const setAccess = mutation({
   handler: async (ctx, { memberId, projectId, perms }) => {
     const target = await ctx.db.get('members', memberId);
     if (!target) fail('not_found', 'No such member');
-    const me = await requireMember(ctx, target.workspaceId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change access');
-    const grant = await ctx.db
-      .query('grants')
-      .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId).eq('projectId', projectId))
-      .unique();
-    if (perms === null) {
-      if (grant) await ctx.db.delete('grants', grant._id);
-    } else if (grant) {
-      await ctx.db.patch('grants', grant._id, { perms });
-    } else {
-      await ctx.db.insert('grants', { workspaceId: target.workspaceId, memberId, projectId, perms });
-    }
+    await setAccessFor(ctx, await requireMember(ctx, target.workspaceId), target, projectId, perms);
     return null;
   },
 });
@@ -217,17 +201,56 @@ export const remove = mutation({
   handler: async (ctx, { memberId }) => {
     const target = await ctx.db.get('members', memberId);
     if (!target) fail('not_found', 'No such member');
-    const me = await requireMember(ctx, target.workspaceId);
-    const self = me._id === memberId;
-    if (!self && !isAdmin(me)) fail('forbidden', 'Only an owner or admin can remove people');
-    if (target.role === 'owner') {
-      if (!self && me.role !== 'owner') fail('forbidden', 'Only an owner can remove an owner');
-      await assertAnotherOwner(ctx, target);
-    }
-    await endMembership(ctx, target);
+    await removeMemberFor(ctx, await requireMember(ctx, target.workspaceId), target);
     return null;
   },
 });
+
+/* Roles, access and removal, for the browser and for agents over the API (KOB-141). These are an owner's or admin's
+   decisions: an agent makes them as its device's owner, never in a run (deciderFor), and never about itself or that
+   owner, so it cannot raise its own reach or take its owner's away. */
+export const NOT_SELF = 'An agent cannot change its own role, access or membership, or its device owner’s';
+
+async function deciderOver(ctx: MutationCtx, me: Doc<'members'>, target: Doc<'members'>, refused: string) {
+  const decider = await deciderFor(ctx, me, 'decide');
+  if (!isAdmin(decider)) fail('forbidden', refused);
+  if (me.kind !== 'human' && (target._id === me._id || target._id === decider._id)) fail('forbidden', NOT_SELF);
+  return decider;
+}
+
+export async function setRoleFor(ctx: MutationCtx, me: Doc<'members'>, target: Doc<'members'>, role: Doc<'members'>['role']) {
+  const decider = await deciderOver(ctx, me, target, 'Only an owner or admin can change roles');
+  if ((role === 'owner' || target.role === 'owner') && decider.role !== 'owner') fail('forbidden', 'Only an owner can make or unmake owners');
+  if (target.kind === 'agent' && (role === 'owner' || role === 'admin')) fail('bad_request', 'Agents get access per room, not an admin role');
+  if (target.role === 'owner' && role !== 'owner') await assertAnotherOwner(ctx, target);
+  await ctx.db.patch('members', target._id, { role });
+}
+
+export async function setAccessFor(ctx: MutationCtx, me: Doc<'members'>, target: Doc<'members'>, projectId: Id<'projects'> | undefined, perms: Doc<'grants'>['perms'] | null) {
+  await deciderOver(ctx, me, target, 'Only an owner or admin can change access');
+  const grant = await ctx.db
+    .query('grants')
+    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', target._id).eq('projectId', projectId))
+    .unique();
+  if (perms === null) {
+    if (grant) await ctx.db.delete('grants', grant._id);
+  } else if (grant) {
+    await ctx.db.patch('grants', grant._id, { perms });
+  } else {
+    await ctx.db.insert('grants', { workspaceId: target.workspaceId, memberId: target._id, projectId, perms });
+  }
+}
+
+/** Remove someone, or leave as a person removing themselves. */
+export async function removeMemberFor(ctx: MutationCtx, me: Doc<'members'>, target: Doc<'members'>) {
+  const self = me._id === target._id && me.kind === 'human';
+  const decider = self ? me : await deciderOver(ctx, me, target, 'Only an owner or admin can remove people');
+  if (target.role === 'owner') {
+    if (!self && decider.role !== 'owner') fail('forbidden', 'Only an owner can remove an owner');
+    await assertAnotherOwner(ctx, target);
+  }
+  await endMembership(ctx, target);
+}
 
 /** Leave a workspace. A sole owner cannot: they make someone else an owner first. */
 export const leave = mutation({

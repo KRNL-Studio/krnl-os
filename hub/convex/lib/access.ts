@@ -326,7 +326,7 @@ async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>)
   return await grantedPerms(ctx, m, projectId);
 }
 
-async function grantedPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
+export async function grantedPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
   if (isAdmin(m)) return ALL_EDIT;
   const wide = await ctx.db
     .query('grants')
