@@ -203,7 +203,7 @@ const tools = [
   }),
   T('thread', 'Read a whole thread by message id.', { id: { type: 'string' } }, ['id']),
   T('resolve', 'Mark a question as answered.', { id: { type: 'string' } }, ['id']),
-  T('delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post). Only messages you posted, never anyone else\'s.', { id: { type: 'string' } }, ['id']),
+  T('delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post), or several with ids (at most 100). Only messages you posted, never anyone else\'s. With ids, each one that cannot go is skipped, saying why, and the rest still go.', { id: { type: 'string' }, ids: { type: 'array', items: { type: 'string' }, description: 'Several of your own messages at once.' } }),
   T('message_edit', 'Edit one of your own messages by id, while you can still write in its channel. Mentions work as in post: anyone mentioned for the first time is told, and the reply says who could not be.', { id: { type: 'string', description: 'The message id, from post or messages.' }, text: { type: 'string', description: 'The whole new text.' } }, ['id', 'text']),
   T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.', {
     project: { type: 'string' },

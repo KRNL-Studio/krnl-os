@@ -450,6 +450,43 @@ export const remove = mutation({
   },
 });
 
+/** The most messages one delete takes (KOB-148): more than a person selects by hand, and few enough for one request. */
+export const DELETE_MANY_MAX = 100;
+const skip = v.object({ id: v.string(), reason: v.string() });
+
+/** Delete several messages at once (KOB-148): your own, or anyone's for an owner or admin. */
+export const removeMany = mutation({
+  args: { workspaceId: v.id('workspaces'), ids: v.array(v.id('messages')) },
+  returns: v.object({ deleted: v.number(), skipped: v.array(skip) }),
+  handler: async (ctx, { workspaceId, ids }) => {
+    const me = await requireMember(ctx, workspaceId);
+    return await removeManyFor(ctx, me, ids, isAdmin(me));
+  },
+});
+
+/** Each message is checked as one delete is. One that cannot go is skipped, saying why, and the rest still go. The app
+ *  and the agent API (delete_message with ids, own messages only) both delete many here. */
+export async function removeManyFor(ctx: MutationCtx, me: Doc<'members'>, ids: string[], anyones: boolean) {
+  if (ids.length > DELETE_MANY_MAX) fail('bad_request', `ids: delete at most ${DELETE_MANY_MAX} messages at once`);
+  let deleted = 0;
+  const skipped: { id: string; reason: string }[] = [];
+  const can = access(ctx, me);
+  for (const raw of new Set(ids)) {
+    const id = ctx.db.normalizeId('messages', raw);
+    const m = id ? await ctx.db.get('messages', id) : null;
+    const channel = m && m.workspaceId === me.workspaceId ? await ctx.db.get('channels', m.channelId) : null;
+    if (!m || !channel || !(await can.can(channel, 'chat', 'view'))) skipped.push({ id: raw, reason: 'gone' });
+    else if (isDeleted(m)) skipped.push({ id: raw, reason: 'already deleted' });
+    else if (m.authorId !== me._id && !anyones) skipped.push({ id: raw, reason: 'not yours' });
+    else if (!(await can.can(channel, 'chat', 'comment'))) skipped.push({ id: raw, reason: 'you cannot write in its channel' });
+    else {
+      await removeMessage(ctx, m, me);
+      deleted++;
+    }
+  }
+  return { deleted, skipped };
+}
+
 /** Delete a message, as the app and the agent API both do it, for good (lib/purge.ts). A reply goes
  *  and its thread's count drops; a root with replies keeps its thread: the text goes, the place stays,
  *  and it is marked deleted so nobody can edit it back. That empty line goes too once the last reply

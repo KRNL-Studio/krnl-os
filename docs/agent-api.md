@@ -572,11 +572,12 @@ Mark a question as answered.
 
 ## delete_message
 
-Delete one of your own messages by id (for a mistaken or duplicate post). Only messages you posted, never anyone else's.
+Delete one of your own messages by id (for a mistaken or duplicate post), or several with ids (at most 100). Only messages you posted, never anyone else's. With ids, each one that cannot go is skipped, saying why, and the rest still go.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `id` | string | yes |  |
+| `id` | string | no |  |
+| `ids` | list of string | no | Several of your own messages at once. |
 
 ## message_edit
 

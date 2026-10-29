@@ -16,7 +16,7 @@ import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runP
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { archivedText, assertCanWrite, editMessage, postMessage, removeMessage, shareMentionFor } from './messages';
+import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, removeMessage, shareMentionFor } from './messages';
 import { deciderFor, deleteForeverFor } from './deleteForever';
 import { removeMemberFor, setAccessFor, setRoleFor } from './members';
 import { createCodeFor, listCodesFor, revokeCodeFor } from './rooms';
@@ -1550,6 +1550,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
    *  from a run (KOB-35). */
   async delete_message(ctx, me, a) {
     await deciderFor(ctx, me);
+    // Several at once (KOB-148): each is checked as one is, and one that cannot go is skipped, saying why.
+    if (a.ids !== undefined) {
+      if (a.id !== undefined) fail('bad_request', 'Give id for one message or ids for several, not both');
+      if (!Array.isArray(a.ids) || !a.ids.every((x) => typeof x === 'string')) fail('bad_request', 'ids must be a list of message ids');
+      return await removeManyFor(ctx, me, a.ids, false);
+    }
     const id = ctx.db.normalizeId('messages', need(a, 'id'));
     const m = id ? await ctx.db.get('messages', id) : null;
     if (!m || m.workspaceId !== me.workspaceId) fail('not_found', 'No such message');
