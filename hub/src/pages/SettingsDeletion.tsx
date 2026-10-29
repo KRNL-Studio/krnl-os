@@ -253,11 +253,16 @@ function TypedConfirm({
               Cancel
             </Button>
             {error?.reauth ? (
-              <Button type="button" onClick={signInAgain}>
+              <Button key="again" type="button" onClick={signInAgain}>
                 Sign in again
               </Button>
             ) : (
-              <Button type="submit" variant="destructive" disabled={pending || blocked || !matches(typed)}>
+              <Button
+                key="confirm"
+                type="submit"
+                variant="destructive"
+                disabled={pending || blocked || !matches(typed)}
+              >
                 {pending ? 'Working…' : confirmLabel}
               </Button>
             )}
