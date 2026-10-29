@@ -279,6 +279,7 @@ async function world() {
     display: 'DISPLAYSECRET-1234',
     whatChanged: 'WHATCHANGEDSECRET1234',
     whatChangedLease: 'WHATCHANGEDLEASE1234',
+    whatChangedOpen: 'WHATCHANGEDOPEN1234',
     whatsTrueLease: 'WHATSTRUELEASE1234',
     whatsTrue: 'WHATSTRUESEALED1234',
     whatsTrueTokenId: 'WHATSTRUETOKENID1234',
@@ -385,6 +386,7 @@ async function world() {
         { origin: 'https://wc.example.com', productId: 'prod-2', credential: SECRET.whatChanged },
       ],
       whatChangedLease: { id: SECRET.whatChangedLease, until: Date.now() + 60_000 },
+      whatChangedOpen: [{ id: 'enable-1', origin: 'https://wc.example.com', workspaceId: 'ws', subject: SECRET.whatChangedOpen, at: Date.now(), tries: 0 }],
       whatsTrueLease: { id: SECRET.whatsTrueLease, until: Date.now() + 60_000 },
     });
     await ctx.db.insert('whatsTrueLinks', {

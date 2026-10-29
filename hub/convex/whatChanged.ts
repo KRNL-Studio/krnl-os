@@ -4,7 +4,7 @@ import { action, internalAction, internalMutation, internalQuery, query } from '
 import { components, internal } from './_generated/api';
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { whatChangedLink } from './schema';
+import { whatChangedLink, whatChangedOpen } from './schema';
 import { access, fail, isAdmin, liveProject, requireMember, visibleProjectIds } from './lib/access';
 import { deciderFor } from './deleteForever';
 import { agentMember, caller as callerV, passing, type Caller } from './lib/agentCaller';
@@ -218,10 +218,12 @@ export const save = internalMutation({
     changedThere: v.boolean(),
     put: v.optional(whatChangedLink),
     drop: v.optional(v.string()),
+    /** The enable whose token `put` holds: settled in the same write (KOB-119). */
+    settles: v.optional(v.string()),
     caller: v.optional(v.object(callerV)),
   },
   returns: v.null(),
-  handler: async (ctx, { projectId, lease, changedThere, put, drop, caller: c }) => {
+  handler: async (ctx, { projectId, lease, changedThere, put, drop, settles, caller: c }) => {
     const r = changedThere ? null : await rights(ctx, projectId, await agentMember(ctx, c));
     if (r) await mustManage(ctx, r, MANAGE);
     // A project being deleted takes no link, so a token made for it is revoked: enable does that when this fails.
@@ -233,7 +235,8 @@ export const save = internalMutation({
     const saved = put && { ...put, change: lease };
     if (saved) links = links.some((l) => l.productId === saved.productId) ? links.map((l) => (l.productId === saved.productId ? saved : l)) : [...links, saved];
     if (links.length > MAX_PRODUCTS) fail('bad_request', TOO_MANY);
-    await ctx.db.patch('projects', projectId, { whatChanged: links.length ? links : undefined });
+    const open = openOf(project).filter((o) => o.id !== settles);
+    await ctx.db.patch('projects', projectId, { whatChanged: links.length ? links : undefined, ...(settles ? { whatChangedOpen: open.length ? open : undefined } : {}) });
     if (drop && !links.some((l) => l.productId === drop)) await dropProductFeeds(ctx, projectId, drop);
     return null;
   },
@@ -252,6 +255,66 @@ export const named = internalMutation({
     return null;
   },
 });
+/* ---- Enables that did not settle (KOB-119) ----
+   Enable records itself on the project before it asks what changed? to make a token, and the save that keeps the token
+   in a link settles it. If the answer never comes, or the save is refused, the token may be live there with no link
+   holding it. Enable then ends it (endEnable) and, if that fails too, `settle` keeps trying once the enable's lease is
+   over. The project cannot be deleted for good meanwhile (deleteForever.ts, workspaceDeletion.ts). */
+
+type Open = Infer<typeof whatChangedOpen>;
+const openOf = (project: Pick<Doc<'projects'>, 'whatChangedOpen'>): Open[] => project.whatChangedOpen ?? [];
+/** How long after a try that failed `settle` tries again: soon, then less often, then once a day. */
+const SETTLE_AGAIN = [5 * MINUTE, 30 * MINUTE, 2 * 60 * MINUTE, 12 * 60 * MINUTE, 24 * 60 * MINUTE];
+
+/** Records an enable, for the change holding `lease`, before what changed? is asked to make its token. Its first later
+ *  try is booked for the end of the lease, when the enable can no longer save a link: it does nothing if it settled. */
+export const opened = internalMutation({
+  args: { projectId: v.id('projects'), lease: v.string(), open: whatChangedOpen },
+  returns: v.null(),
+  handler: async (ctx, { projectId, lease, open }) => {
+    const project = await ctx.db.get('projects', projectId);
+    const held = project?.whatChangedLease;
+    if (!project || !held || held.id !== lease) fail('conflict', BUSY);
+    await ctx.db.patch('projects', projectId, { whatChangedOpen: [...openOf(project), open] });
+    await ctx.scheduler.runAfter(Math.max(0, held.until - Date.now()) + 5_000, internal.whatChanged.settle, { projectId, id: open.id });
+    return null;
+  },
+});
+/** An enable has settled: nothing of it is live in what changed? that no link holds. */
+export const settled = internalMutation({
+  args: { projectId: v.id('projects'), id: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { projectId, id }) => {
+    const project = await ctx.db.get('projects', projectId);
+    if (!project || !openOf(project).some((o) => o.id === id)) return null;
+    const open = openOf(project).filter((o) => o.id !== id);
+    await ctx.db.patch('projects', projectId, { whatChangedOpen: open.length ? open : undefined });
+    return null;
+  },
+});
+/** A later try to end an enable failed: the next is booked. It goes on once a day until one works. */
+export const unsettled = internalMutation({
+  args: { projectId: v.id('projects'), id: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { projectId, id }) => {
+    const project = await ctx.db.get('projects', projectId);
+    const open = project && openOf(project).find((o) => o.id === id);
+    if (!project || !open) return null;
+    await ctx.db.patch('projects', projectId, { whatChangedOpen: openOf(project).map((o) => (o.id === id ? { ...o, tries: o.tries + 1 } : o)) });
+    await ctx.scheduler.runAfter(SETTLE_AGAIN[Math.min(open.tries, SETTLE_AGAIN.length - 1)], internal.whatChanged.settle, { projectId, id });
+    console.warn('[whatChanged] an enable is still not settled', { projectId, tries: open.tries + 1 });
+    return null;
+  },
+});
+export const openEnable = internalQuery({
+  args: { projectId: v.id('projects'), id: v.string() },
+  returns: v.union(whatChangedOpen, v.null()),
+  handler: async (ctx, { projectId, id }) => {
+    const project = await ctx.db.get('projects', projectId);
+    return (project && openOf(project).find((o) => o.id === id)) ?? null;
+  },
+});
+
 /** A product's name and address from what changed?'s answer, when it gave them in a shape we keep. */
 function nameOf(data: unknown, productId: string): { name: string; slug: string } | null {
   const products = (data as { products?: unknown } | null)?.products;
@@ -389,6 +452,46 @@ async function revokeLinkToken(s: Session | null, link: Link, projectId: Id<'pro
   }
 }
 
+/** Ends an enable whose token no link holds (KOB-119). The token is revoked by itself when KRNL OS has it, and
+ *  otherwise by the enable's id, which also stops what changed? making one for it later. Three tries, a moment apart:
+ *  `ended` once nothing of the enable is live there. */
+async function endEnable(s: Session, open: Open, token?: string): Promise<'ended' | 'unknown'> {
+  const args = token ? { workspaceId: open.workspaceId, token } : { workspaceId: open.workspaceId, enableId: open.id };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    try {
+      // Revoked now, or not live: either way nothing of it is left.
+      parseRevoked(await provisionCall(s.p, s.who, 'token.revoke', args));
+      return 'ended';
+    } catch (e) {
+      if (!(e instanceof ProvisionError)) console.error('[provision]', e);
+    }
+  }
+  return 'unknown';
+}
+
+/** Tries again to end an enable that did not settle, in the name of the person who pressed Enable: the token was made
+ *  in their what changed? workspace by their request, and ending it is the last step of that request. */
+export const settle = internalAction({
+  args: { projectId: v.id('projects'), id: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { projectId, id }) => {
+    const open = await ctx.runQuery(internal.whatChanged.openEnable, { projectId, id });
+    if (!open) return null;
+    const p = provisioning();
+    let outcome: 'ended' | 'unknown' = 'unknown';
+    if (p && p.origin === open.origin) {
+      try {
+        outcome = await endEnable({ p, who: await verifiedPerson(open.subject) }, open);
+      } catch (e) {
+        if (!(e instanceof ConvexError)) console.error('[provision]', e);
+      }
+    }
+    await ctx.runMutation(outcome === 'ended' ? internal.whatChanged.settled : internal.whatChanged.unsettled, { projectId, id });
+    return null;
+  },
+});
+
 /** A session for a step that must not stop the one before it, or null if there cannot be one. */
 async function tryOpen(ctx: ActionCtx, projectId: Id<'projects'>, by?: Caller) {
   try {
@@ -503,19 +606,30 @@ async function enableFor(ctx: ActionCtx, args: EnableArgs, by?: Caller): Promise
     const s = await openSession(ctx, projectId, by);
     await ctx.runQuery(internal.whatChanged.proceed, { projectId, lease, ...passing(by) });
     const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
-    const made = await ask(
-      s,
-      'product.enable',
-      {
-        workspaceId,
-        krnlProject: { id: projectId, name, url },
-        ...(args.productId ? { productId: args.productId } : {}),
-        ...(args.slug ? { slug: args.slug } : {}),
-        ...(productName && !args.productId ? { name: productName } : {}),
-        ...(timezone ? { timezone } : {}),
-      },
-      parseEnabled,
-    );
+    // Recorded first, so a token made for it is ended even if what changed?'s answer never comes (KOB-119). An agent's
+    // enable is recorded in its device owner's name, as it was asked (openSession).
+    const open: Open = { id: crypto.randomUUID(), origin: s.p.origin, workspaceId, subject: s.who.sub, at: Date.now(), tries: 0 };
+    await ctx.runMutation(internal.whatChanged.opened, { projectId, lease, open });
+    const markSettled = () => ctx.runMutation(internal.whatChanged.settled, { projectId, id: open.id }).catch((e) => console.error('[whatChanged] settle', e));
+    let made: ReturnType<typeof parseEnabled>;
+    try {
+      made = parseEnabled(
+        await provisionCall(s.p, s.who, 'product.enable', {
+          workspaceId,
+          krnlProject: { id: projectId, name, url },
+          ...(args.productId ? { productId: args.productId } : {}),
+          ...(args.slug ? { slug: args.slug } : {}),
+          ...(productName && !args.productId ? { name: productName } : {}),
+          ...(timezone ? { timezone } : {}),
+          enableId: open.id,
+        }),
+      );
+    } catch (e) {
+      // A refusal it answered clearly made no token. A lost, cut off or unreadable answer may have come after it did.
+      const nothingMade = e instanceof ProvisionError && e.kind === 'refused' && e.status < 500;
+      if (nothingMade || (await endEnable(s, open)) === 'ended') await markSettled();
+      throw e instanceof ProvisionError ? describe(e, 'product.enable') : e;
+    }
     // Saved only now that what changed? has answered with a token, and as a manual link is saved: sealed.
     try {
       // A new product is called what it was asked to be; for one that was there, what changed? may say.
@@ -524,6 +638,7 @@ async function enableFor(ctx: ActionCtx, args: EnableArgs, by?: Caller): Promise
         projectId,
         lease,
         changedThere: true,
+        settles: open.id,
         put: {
           origin: s.p.origin,
           productId: made.productId,
@@ -536,7 +651,7 @@ async function enableFor(ctx: ActionCtx, args: EnableArgs, by?: Caller): Promise
       });
     } catch (e) {
       // The link could not be kept, so the token it would have held must not stay live with no one holding it.
-      await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token: made.token }).catch(() => undefined);
+      if ((await endEnable(s, open, made.token)) === 'ended') await markSettled();
       throw e;
     }
     // Enabling a product the project already links is settled by what changed?, which revokes the token it made for
