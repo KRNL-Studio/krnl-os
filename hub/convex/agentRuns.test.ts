@@ -25,11 +25,11 @@ async function world() {
   const as = (agent: string) => ({
     call: (action: string, args: Record<string, unknown> = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>,
   });
-  const runner = as('lead@mac');
-  await runner.call('runner_poll', { device: 'mac', agents: ['lead@mac', 'scout@mac', 'codex@mac'], sealed: true, levels: true });
+  const runner = as('claude-code@mac');
+  await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'cursor@mac', 'codex@mac'], sealed: true, levels: true });
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
-  const ids = { rohit: id('Rohit'), lead: id('lead@mac'), scout: id('scout@mac'), codex: id('codex@mac') };
+  const ids = { rohit: id('Rohit'), lead: id('claude-code@mac'), scout: id('cursor@mac'), codex: id('codex@mac') };
   const general = (await owner.query(api.workspaces.get, { workspaceId: ws }))!.channels.find((c) => c.projectId === res && c.name === 'general')!._id;
   const runOf = (runId: Id<'runs'>) => t.run(async (ctx: any) => ctx.db.get('runs', runId));
   const runsOf = (agentId: Id<'members'>) =>
@@ -58,13 +58,13 @@ test('1. a hand-off from a run stays inside the folders the run is in', async ()
   const token = await w.claim(run._id);
 
   // scout is not in Admin, so lead cannot hand it work from there.
-  const out = await w.http(token, 'summon', { to: 'scout@mac', prompt: 'Summarise the salary bands' });
+  const out = await w.http(token, 'summon', { to: 'cursor@mac', prompt: 'Summarise the salary bands' });
   expect(out).toMatchObject({ status: 403, error: { code: 'forbidden' } });
   expect(await w.runsOf(w.ids.scout)).toEqual([]);
 
   // Let in, scout gets the run, filed where lead's run is, so it reports nowhere wider.
   await w.owner.mutation(api.folders.setAccess, { folderId: admin, members: [w.ids.lead, w.ids.scout] });
-  expect((await w.http(token, 'summon', { to: 'scout@mac', prompt: 'Summarise the salary bands' })).result).toHaveProperty('run');
+  expect((await w.http(token, 'summon', { to: 'cursor@mac', prompt: 'Summarise the salary bands' })).result).toHaveProperty('run');
   expect(await w.lastRun(w.ids.scout)).toMatchObject({ channelId: channel, threadId: run.threadId });
 });
 
@@ -76,7 +76,7 @@ test('2. a mention while the agent is busy in that thread is queued or merged, a
   let runs = await w.runsOf(w.ids.lead);
   expect(runs).toHaveLength(1);
   expect(runs[0].prompt).toContain('keep it short');
-  expect((await w.inbox()).map((i) => i.n.title)).toContain('lead@mac has your message');
+  expect((await w.inbox()).map((i) => i.n.title)).toContain('claude-code@mac has your message');
 
   // Running: a third mention waits for it, as a follow-up run, and is not offered until it ends.
   await w.claim(runs[0]._id);
@@ -85,7 +85,7 @@ test('2. a mention while the agent is busy in that thread is queued or merged, a
   expect(runs).toHaveLength(2);
   expect(runs[1]).toMatchObject({ status: 'queued', afterRunId: runs[0]._id });
   expect(runs[1].prompt).toContain('also add the date');
-  const offered = async () => (await w.runner.call('runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true, levels: true })).runs.map((r: any) => r.id);
+  const offered = async () => (await w.runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac'], sealed: true, levels: true })).runs.map((r: any) => r.id);
   expect(await offered()).not.toContain(runs[1]._id);
   expect(await w.runner.call('run_claim', { id: runs[1]._id, device: 'mac', runner: 'r1', hold: true, levels: true })).toMatchObject({ won: false });
   await w.runner.call('run_update', { id: runs[0]._id, status: 'done', exit: 0 });
@@ -152,7 +152,7 @@ test('6. runs queued on a revoked or silent device are failed, and the requester
   const first = await w.owner.action(api.runs.start, { agentId: w.ids.lead, prompt: 'One' });
   await w.owner.mutation(api.keys.revoke, { keyId: w.keyId });
   expect(await w.runOf(first)).toMatchObject({ status: 'failed' });
-  expect((await w.inbox()).map((i) => i.n.title)).toContain('lead@mac did not start');
+  expect((await w.inbox()).map((i) => i.n.title)).toContain('claude-code@mac did not start');
 
   // A device that has gone quiet: the check after the run was queued ends it.
   const w2 = await world();
@@ -163,7 +163,7 @@ test('6. runs queued on a revoked or silent device are failed, and the requester
   });
   await w2.t.mutation(internal.runs.checkQueued, { runId: run });
   expect(await w2.runOf(run)).toMatchObject({ status: 'failed' });
-  expect((await w2.inbox()).map((i) => i.n.title)).toContain('lead@mac did not start');
+  expect((await w2.inbox()).map((i) => i.n.title)).toContain('claude-code@mac did not start');
 
   // One whose device is still about stays queued.
   const w3 = await world();
@@ -178,7 +178,7 @@ test('8. thread returns the newest replies of a long thread', async () => {
   await w.t.run(async (ctx: any) => {
     for (let i = 0; i < 230; i++) await ctx.db.insert('messages', { workspaceId: w.ws, channelId: w.general, parentId: root, authorId: w.ids.rohit, body: `reply ${i}`, kind: 'note', mentions: [] });
   });
-  const thread = await w.as('scout@mac').call('thread', { id: root });
+  const thread = await w.as('cursor@mac').call('thread', { id: root });
   const texts = thread.map((m: any) => m.text);
   expect(texts[0]).toBe('Long one');
   expect(texts.at(-1)).toBe('reply 229');

@@ -139,8 +139,8 @@ test('bulk previews bind exact values, schema, caller and row state, expire, con
   await expect(
     call('db_rows_update', { ...update, confirmation: preview.confirmation, values: { Amount: 500 } }),
   ).rejects.toThrow(/exact update/);
-  await call('checkin', {}, 'other@test');
-  await expect(call('db_rows_update', { ...update, confirmation: preview.confirmation }, 'other@test')).rejects.toThrow(
+  await call('checkin', {}, 'claude-code@test');
+  await expect(call('db_rows_update', { ...update, confirmation: preview.confirmation }, 'claude-code@test')).rejects.toThrow(
     /exact update/,
   );
   await owner.mutation(api.databases.rowsUpdate, {

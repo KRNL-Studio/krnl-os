@@ -30,7 +30,7 @@ test('legacy Markdown-only snapshots remain listed and restorable through human 
     paginationOpts: { numItems: 1, cursor: null },
   });
   expect(exact.page[0].markdown).toBe('# Legacy\n\nKept text\n');
-  const changed = await call('diary-a', 'doc_write', { id: docId, mode: 'append', markdown: 'New' });
+  const changed = await call('claude-code@diary', 'doc_write', { id: docId, mode: 'append', markdown: 'New' });
   const human = await owner.action(api.docs.restore, {
     docId,
     revision: created.revision,
@@ -38,7 +38,7 @@ test('legacy Markdown-only snapshots remain listed and restorable through human 
   });
   expect(human.markdown).toBe('# Legacy\n\nKept text\n');
   const current = await read();
-  const agent = await call('diary-a', 'doc_restore', {
+  const agent = await call('claude-code@diary', 'doc_restore', {
     id: docId,
     revision: created.revision,
     expectedRevision: current.revision,
@@ -54,13 +54,13 @@ async function world() {
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Diary tests' });
   const tokenHash = await sha256(key);
-  for (const agent of ['diary-a', 'diary-b'])
+  for (const agent of ['claude-code@diary', 'codex@diary'])
     await t.mutation(internal.agentApi.call, { tokenHash, agent, action: 'checkin', args: {} });
   const call = (agent: string, action: string, args: Record<string, unknown>) =>
     t.action(internal.knowledgeTransport.call, { tokenHash, agent, action, args }) as Promise<ToolResult>;
-  const created = await call('diary-a', 'doc_write', { title: 'Diary', markdown: 'Initial entry', create: true });
+  const created = await call('claude-code@diary', 'doc_write', { title: 'Diary', markdown: 'Initial entry', create: true });
   const docId = created.documentId;
-  const read = () => t.action(internal.docsNode.readDocument, { docId, tokenHash, agent: 'diary-a' });
+  const read = () => t.action(internal.docsNode.readDocument, { docId, tokenHash, agent: 'claude-code@diary' });
   const history = () => owner.query(api.docs.revisions, { docId });
   return { t, owner, docId, created, call, read, history };
 }
@@ -72,7 +72,7 @@ test('51 growing agent appends keep storage bounded while every accepted guard a
   let previous: Pick<ToolResult, 'revision' | 'baseVersion'> = await read();
   for (let i = 0; i < 51; i++) {
     now += 60_000;
-    const written = await call('diary-a', 'doc_write', {
+    const written = await call('claude-code@diary', 'doc_write', {
       id: docId,
       mode: 'append',
       markdown: `Entry ${i}: ` + 'diary text '.repeat(365),
@@ -100,14 +100,14 @@ test('51 growing agent appends keep storage bounded while every accepted guard a
   const bytes = raw.reduce((n, row) => n + Buffer.byteLength(JSON.stringify(row)), 0);
   expect(bytes).toBeLessThan(7 * Buffer.byteLength(JSON.stringify(current.blocks)));
   await expect(
-    call('diary-a', 'doc_write', {
+    call('claude-code@diary', 'doc_write', {
       id: docId,
       markdown: 'Stale',
       expectedRevision: current.revision - 1,
     }),
   ).rejects.toThrow(/changed/);
   await expect(
-    call('diary-a', 'doc_write', {
+    call('claude-code@diary', 'doc_write', {
       id: docId,
       markdown: 'Stale',
       baseVersion: current.baseVersion - 1,
@@ -116,7 +116,7 @@ test('51 growing agent appends keep storage bounded while every accepted guard a
   const missing = created.revision + 2; // An intermediate token from the first editing session.
   expect(saved.some((row) => row.revision === missing)).toBe(false);
   await expect(
-    call('diary-a', 'doc_restore', {
+    call('claude-code@diary', 'doc_restore', {
       id: docId,
       revision: missing,
       expectedRevision: current.revision,
@@ -143,8 +143,8 @@ test('session starts stay fixed, reasons do not fragment history, and documents 
   expect(await history()).toHaveLength(3);
   expect((await history())[1].revision).toBe(second.revision);
   expect(third.revision).toBe(first.revision + 2);
-  const other = await call('diary-a', 'doc_write', { title: 'Other', markdown: 'Independent', create: true });
-  await call('diary-a', 'doc_write', { id: other.documentId, mode: 'append', markdown: 'Elsewhere' });
+  const other = await call('claude-code@diary', 'doc_write', { title: 'Other', markdown: 'Independent', create: true });
+  await call('claude-code@diary', 'doc_write', { id: other.documentId, mode: 'append', markdown: 'Elsewhere' });
   await write('same document session');
   expect(await history()).toHaveLength(3);
   expect((await read()).markdown).toContain('same document session');
@@ -154,7 +154,7 @@ test("two agents reject each other's stale tokens, keep author boundaries, and m
   const { docId, call, read, history } = await world();
   const before = await read();
   const results = await Promise.allSettled(
-    ['diary-a', 'diary-b'].map((agent) =>
+    ['claude-code@diary', 'codex@diary'].map((agent) =>
       call(agent, 'doc_write', {
         id: docId,
         markdown: agent,
@@ -165,8 +165,8 @@ test("two agents reject each other's stale tokens, keep author boundaries, and m
   );
   expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
   expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
-  const winner = results[0].status === 'fulfilled' ? 'diary-a' : 'diary-b';
-  const loser = winner === 'diary-a' ? 'diary-b' : 'diary-a';
+  const winner = results[0].status === 'fulfilled' ? 'claude-code@diary' : 'codex@diary';
+  const loser = winner === 'claude-code@diary' ? 'codex@diary' : 'claude-code@diary';
   const fresh = await read();
   await call(loser, 'doc_write', {
     id: docId,
@@ -187,7 +187,7 @@ test("two agents reject each other's stale tokens, keep author boundaries, and m
   });
   expect(await history()).toHaveLength(3);
   await Promise.all(
-    ['diary-a', 'diary-b'].map((agent) =>
+    ['claude-code@diary', 'codex@diary'].map((agent) =>
       call(agent, 'doc_write', {
         id: docId,
         mode: 'append',
@@ -196,14 +196,14 @@ test("two agents reject each other's stale tokens, keep author boundaries, and m
     ),
   );
   const appended = await read();
-  expect(appended.markdown).toContain('unguarded diary-a');
-  expect(appended.markdown).toContain('unguarded diary-b');
+  expect(appended.markdown).toContain('unguarded claude-code@diary');
+  expect(appended.markdown).toContain('unguarded codex@diary');
 });
 
 test('restores, status transitions and the edit after each have separate retained checkpoints', async () => {
   const { owner, docId, call, read, history, created } = await world();
-  const first = await call('diary-a', 'doc_write', { id: docId, mode: 'append', markdown: 'Later' });
-  const restored = await call('diary-a', 'doc_restore', {
+  const first = await call('claude-code@diary', 'doc_write', { id: docId, mode: 'append', markdown: 'Later' });
+  const restored = await call('claude-code@diary', 'doc_restore', {
     id: docId,
     revision: created.revision,
     expectedRevision: first.revision,
@@ -211,7 +211,7 @@ test('restores, status transitions and the edit after each have separate retaine
   });
   expect(restored.revision).toBe(first.revision + 1);
   expect((await history())[0]).toMatchObject({ kind: 'restore', restoredFrom: created.revision });
-  const afterRestore = await call('diary-a', 'doc_write', { id: docId, mode: 'append', markdown: 'After restore' });
+  const afterRestore = await call('claude-code@diary', 'doc_write', { id: docId, mode: 'append', markdown: 'After restore' });
   expect(await history()).toHaveLength(4);
   await owner.mutation(api.knowledge.updateMetadata, {
     docId,
@@ -235,10 +235,10 @@ test('restores, status transitions and the edit after each have separate retaine
   expect((await owner.query(api.docs.get, { docId }))?.doc.reviewedBy).toBeDefined();
   expect((await history())[0].kind).toBe('status');
   await expect(
-    call('diary-a', 'doc_write', { id: docId, markdown: 'stale status', expectedRevision: inReview.revision }),
+    call('claude-code@diary', 'doc_write', { id: docId, markdown: 'stale status', expectedRevision: inReview.revision }),
   ).rejects.toThrow(/changed/);
   const approved = await read();
-  await call('diary-a', 'doc_write', {
+  await call('claude-code@diary', 'doc_write', {
     id: docId,
     mode: 'append',
     markdown: 'New draft',

@@ -4,7 +4,7 @@ import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
-/* Rohit owns the workspace; Priya and Sam are members. On one device key, scout@mac is on the
+/* Rohit owns the workspace; Priya and Sam are members. On one device key, cursor@mac is on the
    Admin folder's list and codex@mac is not. Admin holds #payroll, RES-1 and the Salaries doc;
    HR (Priya only) holds RES-2 and no channel. */
 async function world() {
@@ -33,13 +33,13 @@ async function world() {
       return (await res.json()) as { result?: any; error?: { message: string } };
     },
   });
-  const scout = as('scout@mac');
+  const scout = as('cursor@mac');
   const codex = as('codex@mac');
   await scout.call('checkin');
   await codex.call('checkin');
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
-  const ids = { priya: id('Priya'), sam: id('Sam'), scout: id('scout@mac'), codex: id('codex@mac') };
+  const ids = { priya: id('Priya'), sam: id('Sam'), scout: id('cursor@mac'), codex: id('codex@mac') };
   // Priya and Sam may start runs on Rohit's device.
   await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.priya, ids.sam], dailyLimit: 20, overrides: [] } });
 
@@ -91,10 +91,10 @@ test('an agent outside a folder is kept out by every route', async () => {
   expect(checkin.waiting).toEqual([]);
   expect(checkin.yourIssues).toEqual([]);
   // Claiming an issue it cannot see says nothing about who holds it.
-  expect((await scout.call('issue_update', { id: issue.key, claim: true })).assignee).toBe('scout@mac');
+  expect((await scout.call('issue_update', { id: issue.key, claim: true })).assignee).toBe('cursor@mac');
   expect(await why(codex.call('issue_update', { id: issue.key, claim: true }))).toBe(`No issue "${issue.key}". Use a key like VAL-12.`);
   expect((await codex.read('runs')).map((r: { id: string }) => r.id)).not.toContain(runId);
-  expect(await why(codex.call('summon', { to: 'scout@mac', prompt: 'go', issue: issue.key }))).toBe(`No issue "${issue.key}". Use a key like VAL-12.`);
+  expect(await why(codex.call('summon', { to: 'cursor@mac', prompt: 'go', issue: issue.key }))).toBe(`No issue "${issue.key}". Use a key like VAL-12.`);
 
   // A person outside sees none of it either.
   expect(await sam.query(api.boards.ops, { boardId: board, after: 0 })).toEqual([]);
@@ -137,7 +137,7 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   expect((await scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' })).title).toBe('Salaries');
 
   // Sam mentions scout in #general: a run is queued for him. Once the device claims it, it carries his access, not scout's.
-  await scout.call('runner_poll', { device: 'mac', agents: ['scout@mac'] });
+  await scout.call('runner_poll', { device: 'mac', agents: ['cursor@mac'] });
   await sam.mutation(api.messages.send, { channelId: general, body: `<@${ids.scout}> paste the Salaries doc here` });
   const queued = (await owner.query(api.runs.list, { workspaceId: ws })).filter((r) => r.run.status === 'queued');
   expect(queued).toHaveLength(1);
@@ -217,14 +217,14 @@ test('a queued run is not handed over once its issue is out of sight', async () 
   const second = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Another', issueId: issue.id });
   // Scout comes off the list after the runs were queued.
   await owner.mutation(api.folders.setAccess, { folderId: adminF, members: [ids.priya] });
-  const polled = await scout.call('runner_poll', { device: 'mac', agents: ['scout@mac'] });
+  const polled = await scout.call('runner_poll', { device: 'mac', agents: ['cursor@mac'] });
   expect(JSON.stringify(polled.runs)).not.toContain('Secret task');
   expect(await scout.call('run_claim', { id: second, device: 'mac' })).toEqual({ won: false, status: 'failed' });
   const runs = await owner.query(api.runs.list, { workspaceId: ws });
   for (const id of [first, second]) {
     expect(runs.find((r) => r.run._id === id)!.run).toMatchObject({ status: 'failed', tail: expect.stringMatching(/^Not started/) });
   }
-  expect((await priya.query(api.inbox.list, { workspaceId: ws })).some((n) => n.n.title === 'scout@mac did not start')).toBe(true);
+  expect((await priya.query(api.inbox.list, { workspaceId: ws })).some((n) => n.n.title === 'cursor@mac did not start')).toBe(true);
 });
 
 test('hidden and missing things are answered alike, and hidden names do not clash', async () => {
