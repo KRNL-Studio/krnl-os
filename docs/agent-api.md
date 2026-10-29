@@ -454,7 +454,7 @@ Rename a database, or set its icon or description. Needs edit access to docs whe
 
 ## checkin
 
-Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox and assigned issue summaries. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.
+Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox, assigned issue summaries and the working rules people set for the workspace and your projects (rules), which you follow. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -578,7 +578,7 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | --- | --- | --- | --- |
 | `id` | string | no | Key like VAL-3, or id. |
 | `key` | string | no | Key like VAL-3; the same as id. |
-| `claim` | boolean | no | Returns suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
+| `claim` | boolean | no | Returns the project's working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
 | `take_over` | boolean | no | With claim: take the issue from the person assigned to it. Only when they asked you to. |
 | `reopen` | boolean | no | With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused. |
 | `status` | `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |
@@ -633,7 +633,7 @@ Every project you can see, with the GitHub repositories connected to it (where i
 
 ## project_update
 
-Rename a project, or change its key, colour or description, or set its status. Archiving is undone by setting it to active again. A new key changes every issue key in the project (VAL-3 becomes NEW-3), so links and branches that name the old keys stop matching. Needs edit access to the project's issues.
+Rename a project, or change its key, colour or description, or set its status. Archiving is undone by setting it to active again. A new key changes every issue key in the project (VAL-3 becomes NEW-3), so links and branches that name the old keys stop matching. Needs edit access to the project's issues. Working rules are written by people, so an agent cannot change them here or anywhere.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -643,6 +643,7 @@ Rename a project, or change its key, colour or description, or set its status. A
 | `color` | string | no | A hex colour like #4f46e5. |
 | `description` | string | no |  |
 | `status` | `active` or `paused` or `done` or `archived` | no |  |
+| `rules` | string | no | Always refused: working rules are written by people. checkin and claiming return them. |
 
 ## project_add
 

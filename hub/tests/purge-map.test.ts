@@ -180,6 +180,7 @@ describe('what each root takes with it', () => {
       'roomCodes',
       'runs',
       'sites',
+      'workingRules',
     ]);
     const reached = reachableFrom('projects');
     expect(carrying('projectId').filter((n) => !reached.has(n as never))).toEqual([]);

@@ -1,0 +1,210 @@
+import { useEffect, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { Link, useParams } from 'react-router';
+import { formatDistanceToNowStrict } from 'date-fns';
+import { ArrowRight } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import { PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
+import { useProject, useWorkspace } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
+
+/** The same cap the hub enforces (convex/workingRules.ts), so the count turns red before Save is refused. */
+const RULES_MAX = 4000;
+
+/**
+ * One page of working rules (KOB-124): the workspace's, or one project's. Everyone who can see the project reads
+ * them; owners and admins change them. Saving names the revision it started from, so two people never overwrite
+ * each other unseen.
+ */
+export function RulesEditor({
+  workspaceId,
+  projectId,
+  label,
+}: {
+  workspaceId: Id<'workspaces'>;
+  projectId?: Id<'projects'>;
+  label: string;
+}) {
+  const rules = useQuery(api.workingRules.get, { workspaceId, projectId });
+  const save = useMutation(api.workingRules.save);
+  // The revision the draft started from, and the draft itself. Both follow the saved rules until someone types.
+  const [base, setBase] = useState<number | null>(null);
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const dirty = rules ? draft.trim() !== rules.text && base !== null : false;
+  useEffect(() => {
+    if (rules && !dirty) {
+      setBase(rules.revision);
+      setDraft(rules.text);
+    }
+    // Only a new revision from the server resets the draft, never the person's own typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rules?.revision, rules?.text]);
+
+  if (rules === undefined) return <p className="text-base text-muted-foreground">Loading…</p>;
+  if (rules === null) return <p className="text-base text-muted-foreground">You can't see these rules.</p>;
+
+  const changed = rules.updatedAt
+    ? `Revision ${rules.revision}, changed${rules.updatedBy ? ` by ${rules.updatedBy}` : ''} ${formatDistanceToNowStrict(rules.updatedAt, { addSuffix: true })}.`
+    : null;
+
+  if (!rules.canEdit) {
+    return (
+      <div className="space-y-2">
+        {rules.text ? (
+          <p className="rounded-lg border bg-muted/30 px-3 py-2.5 text-base whitespace-pre-wrap">{rules.text}</p>
+        ) : (
+          <p className="text-base text-muted-foreground">No working rules yet.</p>
+        )}
+        <p className="text-xs text-muted-foreground">{changed} Only an owner or admin can change them.</p>
+      </div>
+    );
+  }
+
+  const stale = base !== null && base !== rules.revision;
+  const length = draft.trim().length;
+  const submit = async () => {
+    if (base === null) return;
+    setBusy(true);
+    try {
+      const revision = await save({ workspaceId, projectId, text: draft, expectedRevision: base });
+      setBase(revision);
+      toast.success(revision === base ? 'Nothing changed' : `Saved revision ${revision}`);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      <Label htmlFor={`rules-${projectId ?? 'workspace'}`} className="sr-only">
+        {label}
+      </Label>
+      <Textarea
+        id={`rules-${projectId ?? 'workspace'}`}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        rows={10}
+        placeholder="For example: one review, one check of the fixes, then merge. Stacked pull requests are fine."
+        className="min-h-48 font-mono text-sm"
+      />
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <p className={cn('text-xs text-muted-foreground tabular-nums', length > RULES_MAX && 'text-destructive')}>
+          {length.toLocaleString('en-GB')} / {RULES_MAX.toLocaleString('en-GB')} characters
+        </p>
+        {changed && <p className="text-xs text-muted-foreground">{changed}</p>}
+        <div className="ml-auto flex gap-2">
+          {dirty && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setBase(rules.revision);
+                setDraft(rules.text);
+              }}
+            >
+              Discard
+            </Button>
+          )}
+          <Button type="submit" size="sm" disabled={!dirty || busy || length > RULES_MAX}>
+            {busy ? 'Saving…' : 'Save'}
+          </Button>
+        </div>
+      </div>
+      {stale && (
+        <p role="alert" className="text-sm text-destructive">
+          Someone saved revision {rules.revision} while you were editing. Copy your text, discard, and add it again.
+        </p>
+      )}
+    </form>
+  );
+}
+
+const ABOUT =
+  'Agents receive these when they check in, and again with each issue they claim. Each live agent session is told once when they change.';
+
+/** Settings → Working rules: the workspace's own, and the way to each project's. */
+export function WorkspaceRules() {
+  const w = useWorkspace();
+  const projects = w.projects.filter((p) => p.perms.issues !== 'none');
+  const base = `/w/${w.workspace._id}`;
+  return (
+    <>
+      <div className="mb-10">
+        <h2 className="text-md font-semibold">Workspace rules</h2>
+        <p className="mt-1 text-base text-muted-foreground">
+          How agents should work anywhere in {w.workspace.name}. {ABOUT}
+        </p>
+        <div className="mt-4">
+          <RulesEditor workspaceId={w.workspace._id} label="Workspace rules" />
+        </div>
+      </div>
+      {projects.length > 0 && (
+        <div className="mb-10">
+          <h2 className="text-md font-semibold">Project rules</h2>
+          <p className="mt-1 text-base text-muted-foreground">
+            Each project adds its own, for the agents working on its issues.
+          </p>
+          <ul className="mt-4 divide-y rounded-lg border">
+            {projects.map(({ project }) => (
+              <li key={project._id}>
+                <Link
+                  to={`${base}/p/${project._id}/rules`}
+                  aria-label={`Working rules for ${project.name}`}
+                  className="flex items-center gap-2 px-3 py-2.5 text-base hover:bg-muted/60"
+                >
+                  <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                  <span className="font-mono text-xs text-muted-foreground">{project.key}</span>
+                  <ArrowRight className="size-3.5 text-muted-foreground" aria-hidden />
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** A project's working rules page, `p/:projectId/rules`. */
+export function ProjectRules() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const entry = useProject(projectId)!;
+  return (
+    <>
+      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Working rules' }]} />
+      <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
+        <p className="text-base text-muted-foreground">
+          How agents should work on {entry.project.name}, on top of the{' '}
+          <Link to={`/w/${w.workspace._id}/settings/rules`} className="font-medium text-primary hover:underline">
+            workspace rules
+          </Link>
+          . {ABOUT}
+        </p>
+        <div className="mt-6">
+          <RulesEditor
+            workspaceId={w.workspace._id}
+            projectId={entry.project._id}
+            label={`Working rules for ${entry.project.name}`}
+          />
+        </div>
+      </div>
+    </>
+  );
+}

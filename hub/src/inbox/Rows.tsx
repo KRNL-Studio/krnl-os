@@ -15,6 +15,7 @@ import {
   MoreHorizontal,
   Play,
   Reply,
+  ScrollText,
   Trash2,
   TriangleAlert,
   Undo2,
@@ -48,6 +49,7 @@ const KIND: Record<Doc<'notifications'>['kind'], { icon: typeof AtSign; label: s
   form_response: { icon: ClipboardList, label: 'New response' },
   errors: { icon: TriangleAlert, label: 'App errors' },
   workspace: { icon: Trash2, label: 'Workspace deletion' },
+  rules: { icon: ScrollText, label: 'Working rules' },
 };
 
 /** Which list a row is in: it decides what its buttons do. */
@@ -80,6 +82,8 @@ function useOpenItem() {
     else if (n.issueIds?.length && projectId) navigate(`${base}/p/${projectId}/issues`);
     // A workspace being deleted, or not any more (KOB-17): Settings is where an owner cancels.
     else if (n.kind === 'workspace') navigate(`${base}/settings`);
+    // Working rules changed (KOB-124): the workspace's are in Settings, which links each project's.
+    else if (n.kind === 'rules') navigate(`${base}/settings/rules`);
   };
 }
 

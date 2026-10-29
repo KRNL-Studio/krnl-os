@@ -166,6 +166,8 @@ const PEOPLE: Record<string, string> = {
   'workQueue.recover': 'Recovering a queue job is human-only by design: work_result says so.',
   'workQueue.review':
     "Reviewing a queue job is human-only by design: an agent never reviews work, its own or another's.",
+  'workingRules.save':
+    'Working rules are what people tell agents to follow. An agent that could write them could change the rules it works under; it reads them on check-in and claim.',
   'workspaces.create': 'A person makes a workspace and becomes its owner. An agent belongs to one.',
   'workspaces.visit': "Remembers the page a person's browser was last on, so the app reopens there.",
 };

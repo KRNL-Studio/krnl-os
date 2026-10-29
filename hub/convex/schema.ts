@@ -1351,6 +1351,19 @@ export default defineSchema({
     .index('by_workspaceId', ['workspaceId']),
 
   // The inbox: things a member should look at, each one actionable.
+  // How people want agents to work in a workspace (no project) or in one project (KOB-124, convex/workingRules.ts).
+  // People write them; agents get them on check-in and claim.
+  workingRules: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    text: v.string(),
+    revision: v.number(),
+    updatedBy: v.id('members'),
+    updatedAt: v.number(),
+  })
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_projectId', ['projectId']),
+
   notifications: defineTable({
     workspaceId: v.id('workspaces'),
     recipientId: v.id('members'),
@@ -1367,6 +1380,8 @@ export default defineSchema({
       v.literal('errors'),
       // A workspace's deletion was asked for, cancelled or carried out (KOB-17), for its owners.
       v.literal('workspace'),
+      // The working rules an agent session works under changed (KOB-124): one for each live session.
+      v.literal('rules'),
     ),
     actorId: v.optional(v.id('members')),
     title: v.string(),

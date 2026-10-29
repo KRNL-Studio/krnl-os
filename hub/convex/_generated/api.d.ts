@@ -115,6 +115,7 @@ import type * as sso from "../sso.js";
 import type * as users from "../users.js";
 import type * as whatChanged from "../whatChanged.js";
 import type * as workQueue from "../workQueue.js";
+import type * as workingRules from "../workingRules.js";
 import type * as workspaceDeletion from "../workspaceDeletion.js";
 import type * as workspaces from "../workspaces.js";
 
@@ -232,6 +233,7 @@ declare const fullApi: ApiFromModules<{
   users: typeof users;
   whatChanged: typeof whatChanged;
   workQueue: typeof workQueue;
+  workingRules: typeof workingRules;
   workspaceDeletion: typeof workspaceDeletion;
   workspaces: typeof workspaces;
 }>;

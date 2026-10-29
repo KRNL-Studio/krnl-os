@@ -23,6 +23,7 @@ import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/s
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportCard } from '@/export/ExportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
+import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { errorText } from '@/lib/errors';
 import { useTheme } from '@/lib/theme';
@@ -33,6 +34,7 @@ import { reveal } from '@/lib/reveal';
 const TABS = [
   { key: 'general', label: 'General' },
   { key: 'members', label: 'Members & access' },
+  { key: 'rules', label: 'Working rules' },
   { key: 'codes', label: 'Room codes', admin: true },
   { key: 'agents', label: 'Devices', admin: true },
   { key: 'archive', label: 'Archive', admin: true },
@@ -78,6 +80,7 @@ export function Settings() {
         <section className="min-w-0 flex-1">
           {tab === 'general' && <General />}
           {tab === 'members' && <Members />}
+          {tab === 'rules' && <WorkspaceRules />}
           {tab === 'codes' && isAdmin(w) && <Codes />}
           {tab === 'agents' && isAdmin(w) && <AgentKeys />}
           {tab === 'archive' && isAdmin(w) && <SettingsArchive />}
