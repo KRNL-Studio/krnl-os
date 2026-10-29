@@ -133,3 +133,36 @@ export function securityHeaders(): Plugin {
     },
   };
 }
+
+/* The board canvas is plain files in public/canvas, loaded by its index.html. Each was cached on its
+   own and refreshed in the background, so the first board opened after a deploy could run the last
+   deploy's scripts in this deploy's page (KOB-151). The build names each file by its contents
+   (`app.js?v=…`); vercel.json caches a named file for good and checks the page on every load, so a
+   page and its scripts always come from the same deploy. */
+export const CANVAS_ASSET = /(<(?:script|link)\b[^>]*?\s(?:src|href)=")([\w.-]+\.(?:js|css))(")/g;
+
+/** Name every script and stylesheet `index.html` loads by its contents. A file it names that is
+    not there fails the build. */
+export function stampCanvas(dir: string) {
+  const page = path.join(dir, 'index.html');
+  const html = fs.readFileSync(page, 'utf8');
+  const stamped = html.replace(CANVAS_ASSET, (_, before: string, name: string, after: string) => {
+    const version = createHash('sha256').update(fs.readFileSync(path.join(dir, name))).digest('hex').slice(0, 12);
+    return `${before}${name}?v=${version}${after}`;
+  });
+  fs.writeFileSync(page, stamped);
+}
+
+export function canvasVersions(): Plugin {
+  let dir = '';
+  return {
+    name: 'atlas-canvas-versions',
+    apply: 'build',
+    configResolved(config) {
+      dir = path.resolve(config.root, config.build.outDir, 'canvas');
+    },
+    closeBundle() {
+      stampCanvas(dir);
+    },
+  };
+}
