@@ -6,7 +6,12 @@ import { expect, test } from 'vitest';
 type Rewrite = { source: string; destination: string };
 const config = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url), 'utf8')) as {
   rewrites: Rewrite[];
-  headers: { source: string; headers: { key: string; value: string }[] }[];
+  headers: {
+    source: string;
+    has?: { type: string; key: string }[];
+    missing?: { type: string; key: string }[];
+    headers: { key: string; value: string }[];
+  }[];
 };
 
 test('a missing /assets file is sent to the server before the app shell catch-all', () => {
@@ -47,6 +52,22 @@ test('a released dev mode overlay is cached for a year, and nothing else under /
       ),
     ).toBeUndefined();
   }
+});
+
+test('a canvas file named by its contents is cached for good, and the canvas page and anything unnamed are checked every time (KOB-151)', () => {
+  const canvas = config.headers.filter((h) => new RegExp(`^${h.source}$`).test('/canvas/app.js'));
+  const named = canvas.filter((h) => h.has?.some((x) => x.type === 'query' && x.key === 'v'));
+  const unnamed = canvas.filter((h) => h.missing?.some((x) => x.type === 'query' && x.key === 'v'));
+  expect(named.map((h) => h.headers)).toEqual([
+    [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }],
+  ]);
+  expect(unnamed.map((h) => h.headers)).toEqual([[{ key: 'Cache-Control', value: 'no-cache' }]]);
+  // No other rule sets a cache on canvas files: a stale copy is what let a page run another deploy's scripts.
+  expect(
+    canvas.filter(
+      (h) => !named.includes(h) && !unnamed.includes(h) && h.headers.some((x) => x.key === 'Cache-Control'),
+    ),
+  ).toEqual([]);
 });
 
 test('the function answers HEAD, so a missing file is a 404 to curl -I as well (KOB-39)', () => {
