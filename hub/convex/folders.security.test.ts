@@ -74,7 +74,7 @@ const why = (p: Promise<unknown>) =>
 
 /** Run a run to its end as the device's runner would: it holds the run, and lets go with its last report. */
 async function finishRun(agent: { call: (a: string, x?: Record<string, unknown>) => Promise<any> }, runId: string, tail: string) {
-  const { release } = await agent.call('run_claim', { id: runId, device: 'mac', hold: true });
+  const { release } = await agent.call('run_claim', { id: runId, device: 'mac', hold: true, levels: true });
   await agent.call('run_update', { id: runId, status: 'done', tail, release });
 }
 
@@ -144,7 +144,7 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   const samRun = queued[0].run._id;
   // Queued, nothing of it is on the device yet.
   expect((await scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' })).title).toBe('Salaries');
-  const { release: samRelease } = await scout.call('run_claim', { id: samRun, device: 'mac', hold: true });
+  const { release: samRelease } = await scout.call('run_claim', { id: samRun, device: 'mac', hold: true, levels: true });
   expect(await why(scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' }))).toBe('No doc "Salaries". The docs tool lists them.');
   expect(await scout.read('folders')).toEqual([]);
   // checkin says why.
@@ -165,7 +165,7 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   // The same through runs.start. A run left running with no word from its runner for 30 minutes still
   // counts (its process may well be going), until the device's owner releases it.
   const direct = await sam.action(api.runs.start, { agentId: ids.scout, prompt: 'read the Salaries doc' });
-  await scout.call('run_claim', { id: direct, device: 'mac', hold: true });
+  await scout.call('run_claim', { id: direct, device: 'mac', hold: true, levels: true });
   await expect(scout.read('docs', { project: 'ResumeGuru' })).resolves.toEqual([]);
   await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
   await t.run(async (ctx: any) => ctx.db.patch('runs', direct, { heartbeatAt: Date.now() - 31 * 60_000 }));

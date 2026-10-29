@@ -12,7 +12,7 @@ import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
-import { deviceFor, refuseMovedRun } from './lib/runPolicy';
+import { CHAT_NO_FILES, deviceFor, refuseMovedRun, runLevelOf } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
@@ -29,7 +29,7 @@ import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, moveFolder, removeFolder, renameFolder, visibleFolder, type ItemKind } from './folders';
-import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
+import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
@@ -224,9 +224,11 @@ const VERIFIED_SESSION = '__verifiedSession';
 
 const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
 
-/** A run's token never drives the runner. (History has its own gate: `historyOwner`.) */
+/** A run's token never drives the runner, and a chat run's never uploads what its device holds (KOB-11).
+ *  (History has its own gate: `historyOwner`.) */
 function refuse(c: Caller, action: string) {
   if (c.run && RUNNER_ACTIONS.has(action)) fail('forbidden', "Only the device's runner can do that");
+  if (c.run?.level === 'chat' && action === 'board_upload_url') fail('forbidden', CHAT_NO_FILES);
 }
 
 /** History is the device owner's, never the workspace's: the only way to its owner is `historyOwner`. */
@@ -279,7 +281,7 @@ async function assertMayName(ctx: Ctx, key: Doc<'apiKeys'>, name: string) {
   );
 }
 
-async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string }) {
+async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string; projects?: boolean }) {
   // An archived agent is not about: no heartbeat keeps it listed as one that can be summoned.
   if (me.archivedAt) return;
   const row = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', me._id)).unique();
@@ -290,7 +292,8 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
       (patch.device === undefined || patch.device.slice(0, 60) === row.device) &&
       (patch.runner === undefined || patch.runner === row.runner) &&
       (patch.kit === undefined || patch.kit === row.kit) &&
-      (patch.platform === undefined || patch.platform === row.platform);
+      (patch.platform === undefined || patch.platform === row.platform) &&
+      (patch.projects === undefined || patch.projects === row.projects);
     if (same && now - row.lastSeen < HEARTBEAT_MS) return;
     await ctx.db.patch('agentStatus', row._id, {
       lastSeen: now,
@@ -299,6 +302,7 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
       ...(patch.runner !== undefined ? { runner: patch.runner } : {}),
       ...(patch.kit !== undefined ? { kit: patch.kit } : {}),
       ...(patch.platform !== undefined ? { platform: patch.platform } : {}),
+      ...(patch.projects !== undefined ? { projects: patch.projects } : {}),
     });
   } else {
     await ctx.db.insert('agentStatus', {
@@ -310,6 +314,7 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
       lastSeen: now,
       kit: patch.kit,
       platform: patch.platform,
+      projects: patch.projects,
     });
   }
 }
@@ -802,6 +807,7 @@ async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
 }
 
 const OLD_KIT = "Waiting for this device's kit to update: its runner is older than sealed runs.";
+const OLD_KIT_LEVELS = "Waiting for this device's kit to update: its runner is older than chat-only runs.";
 const SHARED = 'Waiting for another run on this device to end.';
 const FOLLOWS = 'Waiting for its run before it in this conversation to end.';
 const SAME_ISSUE = 'Waiting for another run of this agent on the same issue to end.';
@@ -869,7 +875,7 @@ async function reissueClaim(ctx: Ctx, run: Doc<'runs'>, hold: boolean) {
   const token = newSecret('atlasrun_');
   const release = hold && run.foreignHold ? newSecret('atlasrel_') : undefined;
   await ctx.db.patch('runs', run._id, { tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}) });
-  return { won: true, token, ...(release ? { release } : {}) };
+  return { won: true, token, level: run.level ?? 'chat', ...(release ? { release } : {}) };
 }
 
 // ------------------------------------------------------------ the calls
@@ -1915,13 +1921,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** A device's runner: "these agents are here and can be started", and the
    *  kit version and platform it runs. Returns the queued, unexpired runs
    *  addressed to them, and when someone last asked this device to update its kit.
-   *  Someone else's run goes only to a runner from a kit with sealed runs (`sealed: true`); an older
-   *  kit's runner leaves it waiting in the queue, saying why, until the kit updates. */
+   *  Someone else's run goes only to a runner from a kit with sealed runs (`sealed: true`), and a chat run only
+   *  to one that keeps it to the KRNL OS tools (`levels: true`); an older kit's runner leaves it waiting in the
+   *  queue, saying why, until the kit updates. `projects` says whether the runner has a projects folder. */
   async runner_poll(ctx, me, a) {
     const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     const sealed = a.sealed === true;
+    const levels = a.levels === true;
     const kit = clip(a, 'kit', 40);
     const platform = clip(a, 'platform', 20);
+    const projects = typeof a.projects === 'boolean' ? a.projects : undefined;
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     await sweepOwnerRuns(ctx, key);
@@ -1938,7 +1947,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       for (const agent of [host, ...named]) {
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
-        await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform });
+        await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform, projects });
         // Expired queued runs are retired a batch at a time, and never offered: the read skips them, so they
         // cannot fill the window that a fresh run has to fit in.
         const now = Date.now();
@@ -1966,6 +1975,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
               await waitFor(ctx, r, OLD_KIT);
               return false;
             }
+            if (!levels && runLevelOf(key, r) === 'chat') {
+              await waitFor(ctx, r, OLD_KIT_LEVELS);
+              return false;
+            }
             if (!(await fitsDevice(ctx, key, folders, r))) {
               await waitFor(ctx, r, SHARED);
               return false;
@@ -1979,7 +1992,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
           const resume = (await resumeStillFits(ctx, r, key)) ? r.resume : undefined;
           if (r.resume && !resume) await ctx.db.patch('runs', r._id, { resume: undefined });
           if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
-          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(resume ? { resume } : {}) });
+          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: promptFor(r, await ctx.db.get('members', r.requestedBy), key.createdBy), cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(resume ? { resume } : {}) });
         }
       }
     }
@@ -2043,6 +2056,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await waitFor(ctx, run, OLD_KIT);
       return { won: false, status: 'queued' };
     }
+    // Fixed here, from the device's settings now: lowering someone's level holds for their queued runs too.
+    const level = runLevelOf(key, run);
+    if (a.levels !== true && level === 'chat') {
+      await waitFor(ctx, run, OLD_KIT_LEVELS);
+      return { won: false, status: 'queued' };
+    }
     if (!(await fitsDevice(ctx, key, folders, run))) {
       await waitFor(ctx, run, SHARED);
       return { won: false, status: 'queued' };
@@ -2059,10 +2078,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await ctx.db.patch('runs', run._id, {
       status: 'running', device, claimedBy: clip(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
-      unstarted: true, claimNonceHash: nonceHash,
+      unstarted: true, claimNonceHash: nonceHash, level,
     });
     await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
-    return { won: true, token, ...(release ? { release } : {}) };
+    return { won: true, token, level, ...(release ? { release } : {}) };
   },
 
   async run_update(ctx, me, a) {

@@ -76,7 +76,8 @@ async function fakeHub({ old = false, owner = false, id = `runner-${randomUUID()
           req.socket.destroy(); // the claim is committed; its answer never arrives
           return;
         }
-        result = !won ? { won: false, status: 'running' } : old ? { won: true } : owner ? { won: true, token: 'atlasrun_the-run-token' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release' };
+        // The fake agent has a command line of its own, which only an edit run may use (KOB-11).
+        result = !won ? { won: false, status: 'running' } : old ? { won: true, level: 'edit' } : owner ? { won: true, token: 'atlasrun_the-run-token', level: 'edit' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release', level: 'edit' };
       }
       else if (b.action === 'run_update') result = { status: 'running' };
       res.setHeader('content-type', 'application/json');

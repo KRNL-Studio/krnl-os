@@ -58,7 +58,7 @@ async function world(waitForContent = true) {
   const claim = async (runId: Id<'runs'>) => {
     const run = await runOf(runId);
     const foreign = foreignRun(run, { createdBy: ids.rohit } as any);
-    const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true });
+    const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true, levels: true });
     expect(r).toMatchObject({ won: true, token: expect.stringMatching(/^atlasrun_/) });
     expect(r.release).toEqual(foreign ? expect.stringMatching(/^atlasrel_/) : undefined);
     return { token: r.token as string, release: r.release as string };
@@ -282,7 +282,7 @@ test("the owner's Release on a run still going cancels it, so a runner that is t
   expect(await scoutReads()).toBe(true);
   expect((await runOf(samRun)).status).toBe('cancelled');
   expect((await http(token, 'checkin')).status).toBe(401);
-  expect((await runner.call('runner_poll', { device: 'mac', agents: ['codex@mac'], sealed: true })).cancelled).toEqual([samRun]);
+  expect((await runner.call('runner_poll', { device: 'mac', agents: ['codex@mac'], sealed: true, levels: true })).cancelled).toEqual([samRun]);
 });
 
 test('a run in flight at the deploy (claimed with no heartbeat or hold) narrows its device until it ends', async () => {
@@ -315,7 +315,7 @@ test("an old kit's runner is not handed someone else's run; it waits, saying why
   expect(await runner.call('run_claim', { id: mine, device: 'mac', runner: 'old' })).toMatchObject({ won: true });
   await runner.call('run_update', { id: mine, status: 'done' });
   // Once the kit is updated, it goes, and the reason is gone.
-  expect((await runner.call('runner_poll', { ...old, sealed: true })).runs.map((r: { id: string }) => r.id)).toEqual([samRun]);
+  expect((await runner.call('runner_poll', { ...old, sealed: true, levels: true })).runs.map((r: { id: string }) => r.id)).toEqual([samRun]);
   await claim(samRun);
   expect((await runOf(samRun)).waiting).toBeUndefined();
 });
@@ -342,7 +342,7 @@ test.each(['running', 'cancelled'] as const)('50 stuck owner %s runs never narro
   expect(await scoutReads()).toBe(true);
   expect((await scout.http('history_search', { query: 'x' })).status).toBe(200);
   expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held).toMatchObject({ unreadable: false, runs: [] });
-  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac'], sealed: true });
+  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac'], sealed: true, levels: true });
   const history = await owner.query(api.runs.list, { workspaceId: ws });
   expect(history.every((r) => r.run.status === 'failed' && r.run.endedAt)).toBe(true);
   expect(await scoutReads()).toBe(true);
@@ -363,7 +363,7 @@ test('the owner-run sweep uses heartbeat time and never releases quiet foreign r
     const cancelled = await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, heldOn: keyId, status: 'cancelled', prompt: 'x', heartbeatAt: Date.now() - 7 * 60 * 60_000, expiresAt: 3 });
     return { foreign, cancelled };
   });
-  await runner.call('runner_poll', { device: 'mac', agents: ['codex@mac'], sealed: true });
+  await runner.call('runner_poll', { device: 'mac', agents: ['codex@mac'], sealed: true, levels: true });
   expect(await runOf(fresh)).toMatchObject({ status: 'running' });
   expect(await runOf(old.cancelled)).toMatchObject({ status: 'failed', endedAt: expect.any(Number) });
   expect(await runOf(old.foreign)).toMatchObject({ status: 'cancelled', heldOn: keyId });
@@ -460,7 +460,7 @@ async function samsDevice(w: Awaited<ReturnType<typeof world>>) {
   await sam.mutation(api.runLimits.update, { keyId: other.id, settings: { allowed: [ids.rohit, ids.priya], dailyLimit: 20, overrides: [] } });
   await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'member' });
   const source = await owner.action(api.runs.start, { agentId, prompt: 'go' });
-  const claimed = await http(other.key, 'run_claim', { id: source, device: 'sam', hold: true }, 'codex@sam');
+  const claimed = await http(other.key, 'run_claim', { id: source, device: 'sam', hold: true, levels: true }, 'codex@sam');
   expect(claimed.result).toMatchObject({ won: true, release: expect.stringMatching(/^atlasrel_/) });
   return { ...other, agentId, hostId, source, token: claimed.result.token as string };
 }
@@ -505,14 +505,14 @@ test('foreign holds remain indexed when the quota starter becomes the target dev
     const agent = await ctx.db.get('members', w.ids.scout);
     await ctx.db.patch('members', agent._id, { agent: { ...agent.agent, keyId: source.id } });
   });
-  const claimed = await w.http(source.key, 'run_claim', { id: runId, device: 'sam', hold: true }, 'codex@sam');
+  const claimed = await w.http(source.key, 'run_claim', { id: runId, device: 'sam', hold: true, levels: true }, 'codex@sam');
   expect(claimed.result).toMatchObject({ won: true, release: expect.stringMatching(/^atlasrel_/) });
   expect(await w.runOf(runId)).toMatchObject({ starterId: w.ids.sam, deviceKeyId: source.id, heldOn: source.id, foreignHold: true });
   const { heldRuns } = await import('./lib/access');
   const held = await w.t.run(async (ctx: any) => heldRuns(ctx, source.id));
   expect(held?.map((r) => r._id)).toContain(runId);
   await w.t.run(async (ctx: any) => ctx.db.patch('runs', runId, { heartbeatAt: 1 }));
-  await w.http(source.key, 'runner_poll', { device: 'sam', agents: ['codex@sam'], sealed: true }, 'codex@sam');
+  await w.http(source.key, 'runner_poll', { device: 'sam', agents: ['codex@sam'], sealed: true, levels: true }, 'codex@sam');
   expect(await w.runOf(runId)).toMatchObject({ status: 'running', foreignHold: true, heldOn: source.id });
 });
 
@@ -528,7 +528,7 @@ test("an owner's agent summoning another of their agents stays an owner run", as
 test('human mention hand-offs store the same accountable starter and respect target quotas', async () => {
   const w = await world();
   const { owner, sam, ws, ids, res, runner, claim, runOf, keyId } = w;
-  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac', 'codex@mac'], sealed: true });
+  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac', 'codex@mac'], sealed: true, levels: true });
   const channelId = (await owner.query(api.workspaces.get, { workspaceId: ws }))!.channels.find((c) => c.projectId === res && c.name === 'general')!._id;
   await owner.mutation(api.messages.send, { channelId, body: `<@${ids.scout}> go` });
   const own = (await owner.query(api.runs.list, { workspaceId: ws })).find((r) => r.run.requestedBy === ids.rohit)!.run;
@@ -556,13 +556,13 @@ test("a queued run waits while the people behind another held run could not see 
   // Rohit's run about RES-1, in Admin, would share an OS user with Sam's run: it waits.
   const mine = await owner.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the salaries', issueId: issue.id });
   expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'scout@mac', 'codex@mac'] })).runs).toEqual([]);
-  expect(await runner.call('run_claim', { id: mine, device: 'mac', hold: true })).toEqual({ won: false, status: 'queued' });
+  expect(await runner.call('run_claim', { id: mine, device: 'mac', hold: true, levels: true })).toEqual({ won: false, status: 'queued' });
   await runner.call('run_update', { id: samRun, status: 'done', release });
   expect((await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'scout@mac', 'codex@mac'] })).runs.map((r: { id: string }) => r.id)).toEqual([mine]);
   await claim(mine);
   // And the other way: with Rohit's Admin run held, Sam's run waits.
   const later = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look again' });
-  expect(await runner.call('run_claim', { id: later, device: 'mac', hold: true })).toEqual({ won: false, status: 'queued' });
+  expect(await runner.call('run_claim', { id: later, device: 'mac', hold: true, levels: true })).toEqual({ won: false, status: 'queued' });
 });
 
 test('a queued run is withheld once its starter cannot see its project', async () => {

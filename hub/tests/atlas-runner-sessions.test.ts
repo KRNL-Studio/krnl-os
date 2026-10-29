@@ -44,7 +44,7 @@ async function fakeHub(agent: string, resume?: { sessionId: string; cwd: string 
       if (b.action === 'runner_poll') result = { runs: claimed ? [] : [{ id, agent, prompt: PROMPT, ...(resume ? { resume } : {}) }], cancelled: [], update: null };
       else if (b.action === 'run_claim') {
         claimed = true;
-        result = { won: true, token: 'atlasrun_the-run-token' };
+        result = { won: true, token: 'atlasrun_the-run-token', level: 'edit' };
       } else if (b.action === 'run_update') result = { status: 'running', ...(acted === undefined ? {} : { acted }) };
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ result }));

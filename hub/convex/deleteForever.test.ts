@@ -306,7 +306,7 @@ test('an agent deletes a doc, database or board for good with the MCP tool, but 
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const codex = members.find((m) => m.member.name === 'codex@mac')!.member._id;
   const runId = await owner.action(api.runs.start, { agentId: codex, prompt: 'Tidy up' });
-  const claimed = await call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true });
+  const claimed = await call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true, levels: true });
   const board = await owner.mutation(api.boards.create, { workspaceId: ws, projectId: vale, name: 'Scratch' });
   const r = await t.fetch('/api/agent', {
     method: 'POST',
@@ -690,7 +690,7 @@ test('a finished run asked for from a channel alone, and a database, show nothin
   const agentId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === agent)!
     .member._id;
   const runId = await owner.action(api.runs.start, { agentId, channelId: general, prompt: 'Sum up the channel' });
-  expect(await call('run_claim', { id: runId, device: 'laptop', runner: 'r1', hold: true })).toMatchObject({
+  expect(await call('run_claim', { id: runId, device: 'laptop', runner: 'r1', hold: true, levels: true })).toMatchObject({
     won: true,
   });
   await call('run_update', { id: runId, status: 'done', tail: 'What the channel said' });

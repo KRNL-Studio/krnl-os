@@ -20,7 +20,7 @@ async function world() {
   const runner = {
     call: (action: string, args: Record<string, unknown> = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@mac', action, args }) as Promise<any>,
   };
-  await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'lead@mac'], sealed: true });
+  await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'lead@mac'], sealed: true, levels: true });
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
   const ids = { rohit: id('Rohit'), sam: id('Sam'), lead: id('lead@mac') };
@@ -41,7 +41,7 @@ async function world() {
   const turn = async (who: typeof owner, body: string, session: string, parentId?: Id<'messages'>) => {
     const messageId = await who.mutation(api.messages.send, { channelId: general, parentId, body: `<@${ids.lead}> ${body}` });
     const run = await lastRun();
-    const claimed = await runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true });
+    const claimed = await runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true, levels: true });
     expect(claimed.won).toBe(true);
     const polled = run;
     await runner.call('run_update', { id: run._id, status: 'done', exit: 0, release: claimed.release, session: { id: session, cwd: '/home/rohit/code' } });
@@ -60,10 +60,10 @@ test('a follow-up from the same person in the same thread resumes the agent sess
   // The runner is handed the session with the run.
   await w.owner.mutation(api.messages.send, { channelId: w.general, parentId: first.messageId, body: `<@${w.ids.lead}> now the budget` });
   expect((await w.lastRun()).resume).toEqual({ sessionId: 'session-one', cwd: '/home/rohit/code' });
-  const polled = await w.runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'lead@mac'], sealed: true });
+  const polled = await w.runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'lead@mac'], sealed: true, levels: true });
   expect(polled.runs[0]).toMatchObject({ resume: { sessionId: 'session-one', cwd: '/home/rohit/code' } });
   const run = await w.lastRun();
-  await w.runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true });
+  await w.runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true, levels: true });
   await w.runner.call('run_update', { id: run._id, status: 'done', exit: 0, session: { id: 'session-one', cwd: '/home/rohit/code' } });
   expect(await w.sessions()).toMatchObject([{ sessionId: 'session-one', turns: 2 }]);
   // The Agents page says it continues the conversation, and never shows whose session it is.
@@ -97,7 +97,7 @@ test('a thread moved into another folder starts fresh', async () => {
   const plans = await w.owner.mutation(api.channels.create, { workspaceId: w.ws, projectId: w.res, name: 'plans' });
   const root = await w.owner.mutation(api.messages.send, { channelId: plans, body: `<@${w.ids.lead}> plan` });
   const first = await w.lastRun();
-  await w.runner.call('run_claim', { id: first._id, device: 'mac', runner: 'r1', hold: true });
+  await w.runner.call('run_claim', { id: first._id, device: 'mac', runner: 'r1', hold: true, levels: true });
   await w.runner.call('run_update', { id: first._id, status: 'done', exit: 0, session: { id: 'before-the-move', cwd: '/home/rohit/code' } });
   const ask = async () => {
     await w.owner.mutation(api.messages.send, { channelId: plans, parentId: root, body: `<@${w.ids.lead}> again` });
@@ -177,14 +177,14 @@ test('an issue is a conversation too, and a run with neither keeps no session', 
   await w.owner.mutation(api.issues.update, { issueId: issue.id, assigneeId: w.ids.lead });
   const run = await w.lastRun();
   expect(run).toMatchObject({ conversation: `issue:${issue.id}`, audience: `${w.ids.rohit}||` });
-  await w.runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true });
+  await w.runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true, levels: true });
   // A malformed session id is not kept.
   await w.runner.call('run_update', { id: run._id, status: 'done', exit: 0, session: { id: '../../etc', cwd: '/x' } });
   expect(await w.sessions()).toEqual([]);
   const plain = await w.owner.action(api.runs.start, { agentId: w.ids.lead, prompt: 'tidy up' });
   const stored = await w.t.run(async (ctx: any) => ctx.db.get('runs', plain));
   expect(stored.conversation).toBeUndefined();
-  await w.runner.call('run_claim', { id: plain, device: 'mac', runner: 'r1', hold: true });
+  await w.runner.call('run_claim', { id: plain, device: 'mac', runner: 'r1', hold: true, levels: true });
   await w.runner.call('run_update', { id: plain, status: 'done', exit: 0, session: { id: 'unfiled-session', cwd: '/x' } });
   expect(await w.sessions()).toEqual([]);
 });
@@ -204,11 +204,11 @@ test("a run in a thread about an issue in another folder keeps a session of its 
   // Rohit asks claude-code in #general; its run gives lead the Admin issue, in the same thread.
   const root = await owner.mutation(api.messages.send, { channelId: general, body: `<@${claude}> get lead on the keys` });
   const asked = await t.run(async (ctx: any) => (await ctx.db.query('runs').withIndex('by_threadId', (q: any) => q.eq('threadId', root)).take(10))[0]);
-  const { token } = await runner.call('run_claim', { id: asked._id, device: 'mac', runner: 'r1', hold: true });
+  const { token } = await runner.call('run_claim', { id: asked._id, device: 'mac', runner: 'r1', hold: true, levels: true });
   await http(token, 'issue_update', { id: issue.id, assignee: 'lead@mac' });
   const onIssue = await lastRun();
   expect(onIssue).toMatchObject({ threadId: root, issueId: issue.id, conversation: `thread:${root}`, audience: `${ids.rohit}||${admin}` });
-  await runner.call('run_claim', { id: onIssue._id, device: 'mac', runner: 'r1', hold: true });
+  await runner.call('run_claim', { id: onIssue._id, device: 'mac', runner: 'r1', hold: true, levels: true });
   await runner.call('run_update', { id: onIssue._id, status: 'done', exit: 0, session: { id: 'saw-the-admin-issue', cwd: '/home/rohit/code' } });
   // The same people in the same thread, but not about that issue: the session that read it is not resumed.
   await owner.mutation(api.messages.send, { channelId: general, parentId: root, body: `<@${ids.lead}> anything else?` });
@@ -224,7 +224,7 @@ test("run_update tells the runner whether the run's token has changed anything i
     (await t.fetch('/api/agent', { method: 'POST', headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' }, body: JSON.stringify({ action, args }) })).json();
   const root = await owner.mutation(api.messages.send, { channelId: general, body: `<@${ids.lead}> plan` });
   const run = await lastRun();
-  const { token } = await runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true });
+  const { token } = await runner.call('run_claim', { id: run._id, device: 'mac', runner: 'r1', hold: true, levels: true });
   expect(await runner.call('run_update', { id: run._id })).toEqual({ status: 'running', acted: false });
   // Reading writes nothing, so a resume that failed after only reading may still start again.
   await call(token, 'thread', { id: root });

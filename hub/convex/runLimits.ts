@@ -73,6 +73,16 @@ async function heldOn(ctx: QueryCtx, key: Doc<'apiKeys'>) {
   return { unreadable: false, runs };
 }
 
+/** A device's settings as its owner edits them: every allowed person with a level, those allowed before levels at edit. */
+function ownerSettings(key: Doc<'apiKeys'>) {
+  const s = key.runSettings ?? { allowed: [], dailyLimit: 20, overrides: [] };
+  return {
+    ...s,
+    agentDailyLimit: s.agentDailyLimit ?? AGENT_RUNS_DEFAULT,
+    levels: s.allowed.map((memberId) => s.levels?.find((l) => l.memberId === memberId) ?? { memberId, level: 'edit' as const }),
+  };
+}
+
 export const devices = query({
   args: { workspaceId: v.id('workspaces'), refreshAt: v.optional(v.number()) },
   returns: v.array(v.object({
@@ -83,6 +93,8 @@ export const devices = query({
     held: v.optional(heldOut),
     // For the owner only: runs this device's agents started in the last 24 hours, against its cap.
     agentRuns: v.optional(v.object({ used: v.number(), limit: v.number() })),
+    // For the owner only: the agents on this device, whose level each allowed person has (KOB-11).
+    agents: v.optional(v.array(v.object({ agentId: v.id('members'), name: v.string() }))),
   })),
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
@@ -121,9 +133,10 @@ export const devices = query({
       }
       // Never expose the key, its hash, or other people's quotas to a non-owner.
       out.push({ keyId: key._id, label: key.label, ownerId: owner._id, ownerName: owner.name,
-        settings: own ? { ...(key.runSettings ?? { allowed: [], dailyLimit: 20, overrides: [] }), agentDailyLimit: key.runSettings?.agentDailyLimit ?? AGENT_RUNS_DEFAULT } : undefined,
+        settings: own ? ownerSettings(key) : undefined,
         access: await deviceAccess(ctx, key, owner, me), usage, held: own ? await heldOn(ctx, key) : undefined,
-        agentRuns: own ? await agentRunsOn(ctx, key) : undefined });
+        agentRuns: own ? await agentRunsOn(ctx, key) : undefined,
+        agents: own ? (await keyAgents(ctx, key._id, workspaceId).filter((q) => q.eq(q.field('archivedAt'), undefined)).take(200)).map((a) => ({ agentId: a._id, name: a.name })) : undefined });
     }
     return out;
   },
@@ -159,9 +172,23 @@ export const update = mutation({
       const person = await ctx.db.get('members', id);
       if (!person || person.removed || person.kind !== 'human' || person.workspaceId !== key.workspaceId) fail('bad_request', 'Pick current people from this workspace');
     }
+    // Each allowed person's level (KOB-11). Someone given none keeps what they had: edit if they were allowed before
+    // levels existed, chat if they are newly allowed. A client that sends no levels (an older tab) changes nobody's.
+    const sent = settings.levels ?? [];
+    if (sent.length > 500 || new Set(sent.map((l) => l.memberId)).size !== sent.length || sent.some((l) => !allowed.includes(l.memberId))) {
+      fail('bad_request', 'Set one level per allowed person');
+    }
+    const onDevice = new Set((await keyAgents(ctx, keyId, key.workspaceId).take(200)).map((a) => a._id));
+    for (const l of sent) {
+      const ids = (l.agents ?? []).map((a) => a.agentId);
+      if (new Set(ids).size !== ids.length || ids.some((id) => !onDevice.has(id))) fail('bad_request', 'Set levels only for agents on this device');
+    }
+    const levels = allowed.map((memberId) => sent.find((l) => l.memberId === memberId)
+      ?? key.runSettings?.levels?.find((l) => l.memberId === memberId)
+      ?? { memberId, level: key.runSettings?.allowed.includes(memberId) ? 'edit' as const : 'chat' as const });
     // A client that does not send the agents' limit (an older tab) leaves it as it was.
     await ctx.db.patch('apiKeys', keyId, {
-      runSettings: { ...settings, allowed, ...(agentLimit === undefined ? {} : { agentDailyLimit: agentLimit }), ...(push === undefined ? {} : { push }) },
+      runSettings: { ...settings, allowed, levels, ...(agentLimit === undefined ? {} : { agentDailyLimit: agentLimit }), ...(push === undefined ? {} : { push }) },
     });
     return null;
   },

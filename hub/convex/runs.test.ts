@@ -16,8 +16,8 @@ test('a summoned run has instructions, can be listed, and can be cancelled', asy
   const runId = await owner.action(api.runs.start, { agentId, prompt: 'Summarize the plan' });
   const rows = await owner.query(api.runs.list, { workspaceId });
   expect(rows).toHaveLength(1);
-  expect(rows[0].run.prompt).toContain('Summarize the plan');
-  expect(rows[0].run.prompt).toContain('checkin');
+  expect(rows[0].run.prompt).toBe('Summarize the plan');
+  expect(rows[0].run.preamble).toContain('checkin');
   expect(rows[0].run.status).toBe('queued');
 
   await owner.mutation(api.runs.cancel, { runId });

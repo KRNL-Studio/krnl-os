@@ -398,39 +398,59 @@ const tools = [
 return tools.map((tool) => ({ ...tool, readOnly: READ_ACTIONS.has(tool.action) && !['db_row_page', 'db_query'].includes(tool.action) }));
 }
 
+/** The tools that read a file on the device (a path), to upload it. A chat run has neither (KOB-11). */
+export const LOCAL_FILE_ACTIONS = new Set(['board_image', 'db_row_file']);
+
 /** The KRNL OS tools a run may use: all of them but the owner's private history, which atlas-mcp.mjs
- *  hides in a run and the hub refuses there too. Built from the catalogue, so a new tool reaches
- *  every agent's runs, not only some. */
-export function runTools() {
+ *  hides in a run and the hub refuses there too. A chat run also has none that read the device's files.
+ *  Built from the catalogue, so a new tool reaches every agent's runs, not only some. */
+export function runTools(level = 'edit') {
   // A run never reads History, and never deletes anything for good, a chat message included (the hub refuses it too).
   return createTools()
     .filter((t) => !/history/.test(t.action) && t.action !== 'delete_forever' && t.action !== 'delete_message')
+    .filter((t) => level === 'edit' || !LOCAL_FILE_ACTIONS.has(t.action))
     .map((t) => t.name);
 }
 
+/** Codex features that reach past the KRNL OS tools: a shell, code, a browser, the screen, apps, plugins, other
+ *  agents, images on disk. A chat run turns them all off. Given as config, which a Codex that lacks one ignores. */
+export const CODEX_REACH = ['shell_tool', 'unified_exec', 'code_mode', 'code_mode_host', 'view_image', 'image_generation',
+  'browser_use', 'browser_use_external', 'browser_use_full_cdp_access', 'in_app_browser', 'in_app_local_automation', 'computer_use',
+  'apps', 'plugins', 'remote_plugin', 'multi_agent', 'multi_agent_v2', 'skill_mcp_dependency_install', 'workspace_dependencies',
+  'worktrees', 'tool_suggest', 'memories'];
+
 /** The command line for a built-in agent. The KRNL OS MCP server is handed to the CLI for this run
- *  only; the run's token reaches it through the environment. Both CLIs get the same reach: every run
- *  tool, edits in the working directory, and a shell inside each CLI's own sandbox (Codex's
- *  workspace-write; Claude Code's Bash sandbox, which runs commands without asking only when they
- *  are sandboxed). Neither sandbox is a wall (docs/folders.md, "Runs are sealed in Atlas"). */
-export function runPresets(mcpPath, node = process.execPath) {
-  const tools = runTools();
+ *  only; the run's token reaches it through the environment, and the run's level as ATLAS_RUN_LEVEL.
+ *
+ *  An edit run (the default) gets the same reach in both CLIs: every run tool, edits in the working
+ *  directory, and a shell inside each CLI's own sandbox (Codex's workspace-write; Claude Code's Bash
+ *  sandbox, which runs commands without asking only when they are sandboxed). Neither sandbox is a wall
+ *  (docs/folders.md, "Runs are sealed in Atlas").
+ *
+ *  A chat run (KOB-11) gets the KRNL OS tools and nothing else: no built-in tools at all in Claude Code,
+ *  and neither the owner's settings nor their other MCP servers; in Codex no shell or any other feature
+ *  that reaches the machine, a read-only sandbox, and none of the owner's config. */
+export function runPresets(mcpPath, node = process.execPath, level = 'edit') {
+  const tools = runTools(level);
+  const chat = level === 'chat';
   return {
     claude: (bin) => [
       bin, '-p', '{prompt}',
-      '--permission-mode', 'acceptEdits',
-      '--allowedTools', `mcp__${SERVER}`,
-      '--settings', JSON.stringify({ sandbox: { enabled: true, autoAllowBashIfSandboxed: true } }),
+      ...(chat
+        ? ['--tools', '', '--restricted', '--permission-mode', 'dontAsk', '--allowedTools', `mcp__${SERVER}`]
+        : ['--permission-mode', 'acceptEdits', '--allowedTools', `mcp__${SERVER}`,
+          '--settings', JSON.stringify({ sandbox: { enabled: true, autoAllowBashIfSandboxed: true } })]),
       '--strict-mcp-config',
       '--mcp-config', JSON.stringify({ mcpServers: { [SERVER]: { command: node, args: [mcpPath], env: { ATLAS_AGENT: '{agent}' } } } }),
     ],
     codex: (bin) => [
       bin, '-a', 'never', 'exec', '--skip-git-repo-check',
-      '--sandbox', 'workspace-write',
+      '--sandbox', chat ? 'read-only' : 'workspace-write',
+      ...(chat ? ['--ignore-user-config', '-c', 'web_search="disabled"', ...CODEX_REACH.flatMap((f) => ['-c', `features.${f}=false`])] : []),
       '-c', `mcp_servers.${SERVER}.enabled=true`,
       '-c', `mcp_servers.${SERVER}.command=${JSON.stringify(node)}`,
       '-c', `mcp_servers.${SERVER}.args=${JSON.stringify([mcpPath])}`,
-      '-c', `mcp_servers.${SERVER}.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID","ATLAS_RUN_TOKEN"]`,
+      '-c', `mcp_servers.${SERVER}.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID","ATLAS_RUN_TOKEN","ATLAS_RUN_LEVEL"]`,
       '-c', `mcp_servers.${SERVER}.enabled_tools=${JSON.stringify(tools)}`,
       ...tools.flatMap((t) => ['-c', `mcp_servers.${SERVER}.tools.${t}.approval_mode="approve"`]),
       '{prompt}',

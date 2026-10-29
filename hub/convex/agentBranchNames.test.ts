@@ -69,6 +69,6 @@ test('a run started for an issue is told to put its key in the pull request titl
   const { id, key } = await owner.mutation(api.issues.create, { projectId, title: 'Work' });
   const agentId = (await t.run((ctx) => ctx.db.query('members').collect())).find((m) => m.name === 'codex@test')!._id;
   const runId = await owner.action(api.runs.start, { agentId, prompt: 'Please do it', issueId: id });
-  const prompt = (await t.run((ctx) => ctx.db.get('runs', runId)))!.prompt;
+  const prompt = (await t.run((ctx) => ctx.db.get('runs', runId)))!.preamble;
   expect(prompt).toContain(`It is about issue ${key}. Put ${key} in the title of any pull request you open.`);
 });

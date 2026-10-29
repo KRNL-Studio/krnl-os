@@ -35,7 +35,8 @@ async function kit(env: Record<string, string> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'row-file-'));
   const child = spawn(process.execPath, [path.resolve(import.meta.dirname, '../public/agent/atlas-mcp.mjs')], {
     env: {
-      ...process.env,
+      // Not the Claude Code session running the tests: the server would report it and follow its pushes.
+      ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('CLAUDE_CODE_'))),
       ATLAS_URL: `http://127.0.0.1:${(hub.address() as { port: number }).port}`,
       ATLAS_KEY: 'device-key',
       ATLAS_RUN_TOKEN: '',

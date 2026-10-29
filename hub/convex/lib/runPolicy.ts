@@ -1,5 +1,5 @@
 import { v } from 'convex/values';
-import type { Doc } from '../_generated/dataModel';
+import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { notify } from './notify';
 
@@ -66,6 +66,24 @@ export async function deviceAccess(ctx: Ctx, key: Doc<'apiKeys'>, owner: Doc<'me
         : `You have used your ${limit} ${limit === 1 ? 'run' : 'runs'} on ${key.label} in the last 24 hours; the next run becomes available ${new Date(resetsAt!).toLocaleString('en-GB', { timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short' })} UTC. Ask ${owner.name} to change your limit on the Agents page.`
       : undefined;
   return { allowed: permitted && !full, reason, used, usageCapped: rows.length > USAGE_DISPLAY_MAX, limit, remaining: limit === null ? null : permitted ? Math.max(0, limit - rows.length) : 0, resetsAt };
+}
+
+export type RunLevel = 'chat' | 'edit';
+export const CHAT_NO_FILES = "This run is chat only, so it cannot upload files from its device. Ask the device's owner for edit access.";
+
+/** How far a person's runs of an agent reach on a device (KOB-11). The owner's always edit. Someone allowed
+ *  before levels existed has no entry and keeps edit; anyone else not given a level is at chat. */
+export function levelFor(key: Doc<'apiKeys'>, personId: Id<'members'>, agentId: Id<'members'>): RunLevel {
+  if (personId === key.createdBy) return 'edit';
+  const entry = key.runSettings?.levels?.find((l) => l.memberId === personId);
+  if (!entry) return key.runSettings?.allowed.includes(personId) ? 'edit' : 'chat';
+  return entry.agents?.find((a) => a.agentId === agentId)?.level ?? entry.level;
+}
+
+/** A run reaches only as far as everyone behind it may: chat if any of them is at chat. */
+export function runLevelOf(key: Doc<'apiKeys'>, run: Doc<'runs'>): RunLevel {
+  const people = run.accountableStarterIds ?? [run.requesterOwnerId ?? run.starterId ?? run.requestedBy];
+  return people.some((id) => levelFor(key, id, run.agentId) === 'chat') ? 'chat' : 'edit';
 }
 
 /** Agents on a device may start this many runs in a rolling day unless its owner sets another number. */

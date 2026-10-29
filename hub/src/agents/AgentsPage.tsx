@@ -234,6 +234,7 @@ export function AgentsPage() {
                         latest={latestKit}
                         now={now}
                         canUpdate={isAdmin(w) || policy?.ownerId === w.me._id}
+                        own={policy?.ownerId === w.me._id}
                       />
                       {policy && <DeviceRunLimits device={policy} members={members ?? []} />}
                     </li>
@@ -509,6 +510,8 @@ function useLatestKit() {
 
 const UPDATE_SH = 'curl -fsSL https://os.krnl.studio/agent/update.sh | sh';
 const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://os.krnl.studio/agent/setup.ps1))) -Update';
+const PROJECTS_SH = 'node ~/.atlas/atlas-runner.mjs --projects <folder>';
+const PROJECTS_PS1 = 'node "$env:USERPROFILE\\.atlas\\atlas-runner.mjs" --projects <folder>';
 const Command = ({ text }: { text: string }) => <code className="font-mono break-all text-foreground">{text}</code>;
 
 function DeviceRow({
@@ -516,11 +519,13 @@ function DeviceRow({
   latest,
   now,
   canUpdate,
+  own,
 }: {
   device: Device;
   latest: string | null;
   now: number;
   canUpdate: boolean;
+  own: boolean;
 }) {
   const request = useMutation(api.agents.requestKitUpdate);
   const { status: s } = device;
@@ -557,6 +562,14 @@ function DeviceRow({
                 (on Windows, in PowerShell: <Command text={UPDATE_PS1} />)
               </>
             )}
+          </span>
+        )}
+        {/* Its owner is asked for a projects folder (KOB-11). A runner from before says nothing about one. */}
+        {own && s.projects === false && (
+          <span className="block text-xs text-muted-foreground">
+            No projects folder, so every run here works in an empty folder of its own. To let edit runs work on your
+            projects, run this on {device.name} with the folder they are in:
+            <code className="mt-0.5 block font-mono wrap-anywhere text-foreground">{s.platform === 'win32' ? PROJECTS_PS1 : PROJECTS_SH}</code>
           </span>
         )}
       </span>
@@ -614,7 +627,8 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
   const [expanded, setExpanded] = useState(open);
   const { run } = r;
   const live = run.status === 'queued' || run.status === 'running';
-  const ask = run.prompt.split('\n\n').slice(1).join('\n\n').trim() || run.prompt;
+  // A run queued before requests were kept apart has its fixed words in front of the request.
+  const ask = (run.preamble === undefined ? run.prompt.split('\n\n').slice(1).join('\n\n').trim() : run.prompt) || run.prompt;
   const stop = () => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)));
   // A run has no title of its own: the agent and what it was asked say which row a button is for.
   const runName = `${r.agent.name}, ${ask}`;

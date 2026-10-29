@@ -40,7 +40,7 @@ async function world() {
   };
   const device = async (who: typeof owner, label: string, agent: string) => {
     const { id, key } = await who.mutation(api.keys.create, { workspaceId: ws, label });
-    expect((await http(key, 'runner_poll', { device: label, agents: [agent], sealed: true }, agent)).status).toBe(200);
+    expect((await http(key, 'runner_poll', { device: label, agents: [agent], sealed: true, levels: true }, agent)).status).toBe(200);
     return { id, key };
   };
   const mac = await device(owner, 'mac', 'lead@mac');
@@ -192,7 +192,7 @@ test('leaving stops everything that acted for the person, and leaves what they w
   // The run she asked of Rohit's MacBook never starts.
   expect(await w.runOf(sheAsked._id)).toMatchObject({ status: 'failed' });
   expect(
-    (await w.http(w.mac.key, 'runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true }, 'lead@mac')).result
+    (await w.http(w.mac.key, 'runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true, levels: true }, 'lead@mac')).result
       .runs,
   ).toEqual([]);
   // The device she had not set up yet cannot be.

@@ -31,7 +31,7 @@ async function world() {
   });
   const names = ['claude-code@mac', 'lead@mac', 'scout@mac', 'codex@mac'];
   const runner = as('claude-code@mac');
-  await runner.call('runner_poll', { device: 'mac', agents: names, sealed: true });
+  await runner.call('runner_poll', { device: 'mac', agents: names, sealed: true, levels: true });
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
   const ids = { rohit: id('Rohit'), sam: id('Sam'), lead: id('lead@mac'), scout: id('scout@mac'), codex: id('codex@mac'), claude: id('claude-code@mac') };
@@ -48,7 +48,7 @@ async function world() {
   const lastRun = async (agentId: Id<'members'>) => (await runsOf(agentId)).at(-1);
   /** Claim a queued run as the runner does, for its token. */
   const claim = async (runId: Id<'runs'>) => {
-    const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true });
+    const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true, levels: true });
     expect(r).toMatchObject({ won: true });
     return { token: r.token as string, release: r.release as string | undefined };
   };
@@ -76,10 +76,10 @@ async function samsDevice(w: World) {
   await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'admin' });
   const other = await sam.mutation(api.keys.create, { workspaceId: ws, label: 'Sam box' });
   await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'member' });
-  await http(other.key, 'runner_poll', { device: 'sam', agents: ['codex@sam'], sealed: true }, 'codex@sam');
+  await http(other.key, 'runner_poll', { device: 'sam', agents: ['codex@sam'], sealed: true, levels: true }, 'codex@sam');
   const agentId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'codex@sam')!.member._id;
   const runId = await sam.action(api.runs.start, { agentId, prompt: 'look around' });
-  const claimed = await http(other.key, 'run_claim', { id: runId, device: 'sam', hold: true }, 'codex@sam');
+  const claimed = await http(other.key, 'run_claim', { id: runId, device: 'sam', hold: true, levels: true }, 'codex@sam');
   return { ...other, agentId, runId, token: claimed.result.token as string };
 }
 
@@ -91,7 +91,7 @@ test("an agent's mention starts a run, accountable to the people behind it", asy
   await http(token, 'post', { reply_to: root, text: '@scout@mac check the changelog' });
   const handed = (await lastRun(ids.scout))!;
   expect(handed).toMatchObject({ requestedBy: ids.lead, starterId: ids.rohit, requesterOwnerId: ids.rohit, accountableStarterIds: [ids.rohit], parentRunId: run, depth: 1, threadId: root, status: 'queued' });
-  expect(handed.prompt).toContain('lead@mac is an agent, so this is hand-off 1 of 3 in a chain of agents.');
+  expect(handed.preamble).toContain('lead@mac is an agent, so this is hand-off 1 of 3 in a chain of agents.');
   expect(foreignRun(handed, { createdBy: ids.rohit } as any)).toBe(false);
 
   // Sam's agent, on his own device, hands off to Rohit's scout: Sam is accountable, under Sam's quota on the MacBook.
@@ -121,7 +121,7 @@ test('depth grows through run tokens, and the fourth hand-off is refused with a 
     await end(parent.run);
     parent = { ...first, run: next._id, ...(await claim(next._id)) };
   }
-  expect((await runOf(parent.run)).prompt).toContain('hand-off 3 of 3 in a chain of agents. An agent you mention will not start');
+  expect((await runOf(parent.run)).preamble).toContain('hand-off 3 of 3 in a chain of agents. An agent you mention will not start');
 
   // claude-code's run is three hand-offs deep: a mention of lead (whose run has ended) does not start.
   const before = (await w.runsOf(ids.lead)).length;
@@ -237,7 +237,7 @@ test("a long-lived session's hand-offs are depth 1, by mention or by assigning a
   const run = (await lastRun(ids.codex))!;
   expect(run).toMatchObject({ requestedBy: ids.scout, starterId: ids.rohit, accountableStarterIds: [ids.rohit], depth: 1, threadId: posted.id });
   expect(run.parentRunId).toBeUndefined();
-  expect(run.prompt).toContain('scout@mac is an agent, so this is hand-off 1 of 3 in a chain of agents. Mentioning another agent hands off again.');
+  expect(run.preamble).toContain('scout@mac is an agent, so this is hand-off 1 of 3 in a chain of agents. Mentioning another agent hands off again.');
   const issue = await owner.mutation(api.issues.create, { projectId: res, title: 'Fix the footer' });
   await scout.call('issue_update', { id: issue.id, assignee: 'lead@mac' });
   expect(await lastRun(ids.lead)).toMatchObject({ requestedBy: ids.scout, issueId: issue.id, depth: 1 });

@@ -90,6 +90,19 @@ if (-not $Update) {
   & $node $runner --pair $Site $Code
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  # The folder edit runs work in (KOB-11), asked for with no default: without one, every run works in an empty
+  # folder of its own. A console that cannot ask (non-interactive) leaves it for later.
+  $current = & $node $runner --projects
+  Write-Host ''
+  Write-Host 'Which folder are your projects in? Runs that you, or people you let edit, start can change files there.'
+  if ($current) { Write-Host "Leave it empty to keep $current." } else { Write-Host 'Leave it empty for none: every run then works in an empty folder of its own.' }
+  for ($i = 0; $i -lt 3; $i++) {
+    try { $projects = Read-Host 'Projects folder' } catch { break }
+    if (-not $projects) { break }
+    & $node $runner --projects $projects
+    if ($LASTEXITCODE -eq 0) { break }
+  }
+
   # The KRNL OS tools in your own Claude Code and Codex sessions too, not only in runs. They are added
   # as "krnl-os"; the "atlas" entry an older setup made is swapped for it, but only when it is ours.
   # Anything else called "atlas" or "krnl-os" is left alone. This never fails the setup.
@@ -121,6 +134,11 @@ if ($Update) {
   Write-Host "Done. The kit keeps itself up to date from now on. Logs: $log"
 } else {
   Write-Host "Done. Mention an agent in KRNL OS and it starts here. Logs: $log"
-  Write-Host "Agents may work anywhere in your user folder; narrow `"dirs`" in $dir\agent.json if you like."
+  $projects = & $node $runner --projects
+  if ($projects) {
+    Write-Host "Edit runs work in $projects. Chat-only runs, and runs about nothing there, work in an empty folder of their own."
+  } else {
+    Write-Host "No projects folder: every run works in an empty folder of its own. To choose one: node `"$runner`" --projects <folder>"
+  }
   Write-Host 'To remove: Unregister-ScheduledTask -TaskName AtlasRunner'
 }
