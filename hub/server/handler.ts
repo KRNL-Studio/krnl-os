@@ -42,7 +42,17 @@ function boot() {
   const url = process.env.ATLAS_DATABASE_URL;
   const secret = process.env.ATLAS_TOPIC_SECRET;
   if (!url || !secret) throw new Error('ATLAS_DATABASE_URL and ATLAS_TOPIC_SECRET must be set');
-  sql = postgres(url, { prepare: false, max: 4, idle_timeout: 20, connect_timeout: 10, onnotice: () => {} });
+  sql = postgres(url, {
+    prepare: false,
+    max: 4,
+    idle_timeout: 20,
+    connect_timeout: 10,
+    // realtime.send reports a notice it could not send only as a warning, so warnings are logged: a lost notice
+    // leaves runners and open pages unaware of a change, with nothing else to show for it.
+    onnotice: (n) => {
+      if (n.severity === 'WARNING') console.warn(`[postgres] ${n.message}`);
+    },
+  });
   blobs = blobsFromEnv(process.env, sql, SCHEMA);
   configure({
     sql,

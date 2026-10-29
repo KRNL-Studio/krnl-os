@@ -70,20 +70,22 @@ const act = async (udfPath: string, args: Record<string, unknown>) => {
 
 let workspaceId: string;
 let userId: string;
+type Notify = NonNullable<Parameters<typeof configure>[0]['notify']>;
+let engine: (sql: typeof leaked, notify?: Notify) => void;
 
 beforeAll(async () => {
   await other.unsafe(ddl(schema));
   const modules = moduleLoaders();
   const base = modules[''];
   modules[''] = (path) => (path === 'probe' ? Promise.resolve(probe) : base(path));
-  const engine = (sql: typeof leaked) =>
+  engine = (sql, notify = async () => {}) =>
     configure({
       sql,
       schema,
       modules,
       topicSecret: secret,
       storage: fileStorage(sql, schema, secret),
-      notify: async () => {},
+      notify,
     });
   // A user and a workspace to work in, made on the clean connection so each test fails or passes on its own.
   engine(other);
@@ -117,6 +119,23 @@ test('a mutation commits on a connection with default_transaction_read_only on',
   // Queries still run on the same connection.
   const seen = await runQuery(newRoot(rohit), pathOf(api.workspaces.get), { workspaceId });
   expect(seen?.projects.map((p: { project: { name: string } }) => p.project.name)).toContain('Written under the leak');
+});
+
+test('the Realtime notices a mutation sends after it commits are written too', async () => {
+  // Production delivers a notice with atlas_private.announce_private, which inserts into realtime.messages and, like
+  // realtime.send, only warns when the insert fails. Under the leak every notice was dropped without an error, and
+  // runners and open pages stopped hearing of changes (29 Oct). The stand-in inserts the same way.
+  await other.unsafe(`create table ${schema}.notices (topic text, payload jsonb)`);
+  engine(leaked, async (tx, topic, tables) => {
+    await tx.unsafe(`insert into ${schema}.notices (topic, payload) values ($1, $2::text::jsonb)`, [topic, JSON.stringify({ tables })]);
+  });
+  try {
+    await runMutation(newRoot(rohit), pathOf(api.projects.create), { workspaceId, name: 'Announced under the leak' });
+    const notices = await other.unsafe(`select payload->'tables' as tables from ${schema}.notices`);
+    expect(notices.flatMap((n) => n.tables)).toContain('projects');
+  } finally {
+    engine(leaked);
+  }
 });
 
 test('a mutation that calls another mutation commits too', async () => {

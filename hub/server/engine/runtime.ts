@@ -440,13 +440,17 @@ async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
 }
 
 /** Send the notices a mutation queued in its transaction (see configure), now that it has
- *  committed. A notice that fails is logged: the change itself has already been made. */
+ *  committed. A notice that fails is logged: the change itself has already been made.
+ *  Sending one is a write (realtime.send inserts into realtime.messages), so it begins `read write` like every other
+ *  write: on a pooled connection left read only, realtime.send only warns, and every notice was lost unseen. */
 async function announce(tx: Tx | null) {
   const notices = tx && queued.get(tx);
   if (!notices) return;
   queued.delete(tx);
   try {
-    for (const [topic, tables] of notices) await deliver(cfg().sql, topic, tables);
+    await transact(WRITE, async (out) => {
+      for (const [topic, tables] of notices) await deliver(out, topic, tables);
+    });
   } catch (err) {
     console.error('[engine] change notices failed after commit', err);
   }

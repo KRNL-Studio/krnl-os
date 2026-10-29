@@ -363,6 +363,15 @@ on the app's only pooled connection and every write failed with "cannot execute 
 read-only transaction" for 100 seconds (KOB-50). The engine now begins every write transaction
 `read write`, which overrides a leaked setting, but do not rely on that.
 
+`set session characteristics as transaction read only` is the same setting under another name. On
+29 Oct a read-only check that began with it left one pooled connection read only for over half an
+hour. Writes still committed, but the Realtime notices sent after them were dropped: `realtime.send`
+only warns when its insert fails, so nothing errored, while runners waited for their next poll and
+open pages stopped updating. Notices now go out in a `read write` transaction as well, and the app
+logs Postgres warnings (`[postgres] …` in Vercel's logs). To find a leaked connection, open about
+25 connections as `atlas_app` at once and read `current_setting('default_transaction_read_only')`
+on each; `reset default_transaction_read_only` on the one that says `on` clears it.
+
 Two safe ways to look at production data:
 
 1. In one transaction, which ends with your statements and leaves nothing behind:
