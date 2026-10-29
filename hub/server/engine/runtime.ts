@@ -93,6 +93,17 @@ const cfg = () => {
 export const engineSchema = () => cfg().schema ?? 'atlas';
 const D = () => `${engineSchema()}.documents`;
 
+/** The text of a document as it is stored. Postgres cannot keep U+0000 in jsonb ("unsupported Unicode escape
+ *  sequence"), though Convex strings may hold it, so it is dropped from every string here. It came from pasted
+ *  terminal output or text pulled out of a file, where it means nothing. Every write to the documents table goes
+ *  through this. */
+export function storedJson(value: unknown): string {
+  const json = JSON.stringify(value);
+  // JSON writes U+0000 as \u0000, so text without that sequence is stored as it is, with no second pass.
+  if (!json.includes('\\u0000')) return json;
+  return JSON.stringify(value, (_key, v: unknown) => (typeof v === 'string' && v.includes('\0') ? v.split('\0').join('') : v));
+}
+
 /* ---------------------------------------------------------------- contexts */
 
 /** Shared by everything one request runs: the identity, what it read, what it wrote. */
@@ -501,13 +512,13 @@ export async function insertDocuments(table: string, documents: Record<string, a
     // indexed history document in the same serializable transaction.
     await tx.unsafe(
       `insert into ${D()} select id, $2, creation_time, $3::text::jsonb || doc from jsonb_to_recordset($1::text::jsonb) as x(id text, creation_time double precision, doc jsonb)`,
-      [JSON.stringify(rows.map(({ id, creation_time, doc }) => ({ id, creation_time, doc }))), t.key, JSON.stringify(documentJson(t, common))],
+      [storedJson(rows.map(({ id, creation_time, doc }) => ({ id, creation_time, doc }))), t.key, storedJson(documentJson(t, common))],
     );
   } else if (rows.length >= 500) {
     const escape = (value: string) => value.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
     const chunks = function* () {
       for (let start = 0; start < rows.length; start += 2000)
-        yield rows.slice(start, start + 2000).map((r) => `${escape(r.id)}\t${escape(r.tbl)}\t${r.creation_time}\t${escape(JSON.stringify(r.doc))}\n`).join('');
+        yield rows.slice(start, start + 2000).map((r) => `${escape(r.id)}\t${escape(r.tbl)}\t${r.creation_time}\t${escape(storedJson(r.doc))}\n`).join('');
     };
     // COPY keeps the same indexes, validation and serializable transaction while
     // avoiding an intermediate JSONB recordset for import rows and cell history.
@@ -516,7 +527,7 @@ export async function insertDocuments(table: string, documents: Record<string, a
   } else if (rows.length) {
     await tx.unsafe(
       `insert into ${D()} select * from jsonb_to_recordset($1::text::jsonb) as x(id text, tbl text, creation_time double precision, doc jsonb)`,
-      [JSON.stringify(rows)],
+      [storedJson(rows)],
     );
   }
   mark('write');
@@ -548,7 +559,7 @@ export async function replaceDocuments(table: string, documents: Record<string, 
   });
   await tx.unsafe(
     `update ${D()} d set doc = x.doc from jsonb_to_recordset($1::text::jsonb) as x(id text, doc jsonb) where d.id = x.id and d.tbl = $2`,
-    [JSON.stringify(rows), t.key],
+    [storedJson(rows), t.key],
   );
   for (const document of documents) await noteWrite(e, t, document);
 }
@@ -1149,7 +1160,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           // (40001, as the select above read the key), so the retry replays that copy's result.
           await tx.unsafe(
             `insert into ${RECEIPTS()} (owner, op_id, path, result, writes) values ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)`,
-            [receipt.owner, receipt.opId, receipt.path, JSON.stringify(convexToJson(v)), JSON.stringify(writes)],
+            [receipt.owner, receipt.opId, receipt.path, storedJson(convexToJson(v)), JSON.stringify(writes)],
           );
         }
         return v;
@@ -1220,7 +1231,7 @@ async function schedule(e: Exec, a: any): Promise<string> {
   const t = tableFor('', '_scheduled_functions');
   const id = newId(t.number);
   const write = async (tx: Tx) => {
-    await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [id, t.key, creationTime(), JSON.stringify(convexToJson(doc as never))]);
+    await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [id, t.key, creationTime(), storedJson(convexToJson(doc as never))]);
   };
   if (e.tx && e.kind === 'mutation') {
     await write(dbOf(e));
@@ -1247,7 +1258,7 @@ async function setJob(id: string, state: Record<string, unknown>) {
   await transact(WRITE, (tx) =>
     tx.unsafe(
       `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
-      done ? [id, JSON.stringify(state), Date.now()] : [id, JSON.stringify(state)],
+      done ? [id, storedJson(state), Date.now()] : [id, storedJson(state)],
     ),
   );
 }
@@ -1409,7 +1420,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       const fields = systemFree(jsonToConvex(a.value) as Record<string, any>);
       check(t, fields);
       const id = newId(t.number);
-      await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [id, t.key, creationTime(), JSON.stringify(convexToJson(fields as never))]);
+      await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [id, t.key, creationTime(), storedJson(convexToJson(fields as never))]);
       await noteWrite(e, t, { ...fields, _id: id });
       return JSON.stringify({ _id: id });
     }
@@ -1432,7 +1443,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
         else next[k] = val;
       }
       check(t, next);
-      await tx.unsafe(`update ${D()} set doc = $2::text::jsonb where id = $1`, [a.id, JSON.stringify(convexToJson(next as never))]);
+      await tx.unsafe(`update ${D()} set doc = $2::text::jsonb where id = $1`, [a.id, storedJson(convexToJson(next as never))]);
       await noteWrite(e, t, before, { ...next, _id: a.id });
       return JSON.stringify({});
     }
@@ -1560,7 +1571,7 @@ export async function recordUpload(meta: UploadRecord): Promise<string> {
   const db = active?.kind === 'mutation' ? dbOf(active) : cfg().sql;
   const t = tableFor('', '_storage');
   const id = newId(t.number);
-  await db.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, '_storage', $2, $3::text::jsonb)`, [id, creationTime(), JSON.stringify(meta)]);
+  await db.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, '_storage', $2, $3::text::jsonb)`, [id, creationTime(), storedJson(meta)]);
   return id;
 }
 
