@@ -153,6 +153,8 @@ const PEOPLE: Record<string, string> = {
     "The device's owner lets go of every run stuck on their device. The runner releases its own runs with run_update.",
   'users.ensure':
     "Creates or refreshes the signed-in person's user record from their browser session. Agents sign in with keys.",
+  'users.acceptTerms':
+    'A person accepts the Terms for themselves, once they have been shown them; an agent cannot agree for them.',
   'users.rename': "A person's own name is theirs to set. An agent's name comes from its device or the Agents page.",
   'whatChanged.command':
     "The Releases page's way through to what changed?, approving and publishing included. Agents get named tools instead and never approve or publish a release.",

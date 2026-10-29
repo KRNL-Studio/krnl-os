@@ -2,18 +2,14 @@ import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import { currentUser, fail } from './lib/access';
 import { takeVisible } from './lib/scan';
+import schema from './schema';
+import { TERMS_VERSION } from '../shared/legal';
 
+// Built from the schema, so a field added there is never refused here (KOB-17 added one and `me` failed).
 const userDoc = v.object({
   _id: v.id('users'),
   _creationTime: v.number(),
-  tokenIdentifier: v.optional(v.string()),
-  name: v.string(),
-  email: v.optional(v.string()),
-  avatarUrl: v.optional(v.string()),
-  lastWorkspaceId: v.optional(v.id('workspaces')),
-  previousTokenIdentifier: v.optional(v.string()),
-  historyWatch: v.optional(v.object({ at: v.number(), claude: v.boolean(), jev: v.boolean() })),
-  deletion: v.optional(v.object({ at: v.number(), requestedAt: v.number(), job: v.id('_scheduled_functions') })),
+  ...schema.tables.users.validator.fields,
 });
 
 export const me = query({
@@ -77,6 +73,20 @@ export const ensure = mutation({
       email,
       avatarUrl,
     });
+  },
+});
+
+/** Accepting the Terms (KOB-16): the version is recorded on the account, with the time. Only the current version is
+ *  accepted, so an old tab cannot record an older one. */
+export const acceptTerms = mutation({
+  args: { version: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { version }) => {
+    const user = await currentUser(ctx);
+    if (!user) fail('unauthenticated', 'Sign in first');
+    if (version !== TERMS_VERSION) fail('bad_request', 'These Terms have changed. Reload the page to read the current ones.');
+    if (user.terms?.version !== version) await ctx.db.patch('users', user._id, { terms: { version, at: Date.now() } });
+    return null;
   },
 });
 

@@ -155,6 +155,7 @@ const EXPECTED: Record<string, { why: string; refused?: RegExp }> = {
   'rooms:enter': { why: 'a room code is the secret; a made-up one opens nothing' },
   'accountDeletion:cancel': { why: "cancels the caller's own account deletion; takes no id" },
   'accountDeletion:schedule': { why: "deletes the caller's own account only, once they type its email; takes no id" },
+  'users:acceptTerms': { why: "records the Terms on the caller's own user row; takes no id" },
   'users:ensure': { why: "makes or finds the caller's own user row" },
   'users:rename': { why: "renames the caller's own user row" },
   'workspaces:create': { why: 'the caller makes a workspace of their own' },

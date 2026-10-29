@@ -349,6 +349,8 @@ export default defineSchema({
     // Deleting this account was asked for (KOB-17, convex/accountDeletion.ts). Until `at` it can be cancelled by
     // signing in; then it is purged. `job` is the scheduled purge.
     deletion: v.optional(v.object({ at: v.number(), requestedAt: v.number(), job: v.id('_scheduled_functions') })),
+    // The Terms this person accepted, and when (KOB-16, shared/legal.ts). A newer version asks again.
+    terms: v.optional(v.object({ version: v.number(), at: v.number() })),
   })
     .index('by_tokenIdentifier', ['tokenIdentifier'])
     .index('by_email', ['email']),

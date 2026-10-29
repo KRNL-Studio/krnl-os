@@ -1,6 +1,7 @@
 import { lazy, useEffect, useState } from 'react';
 import { ArrowRight, History, KeyRound, ShieldCheck, Smartphone, Terminal as TerminalIcon, Users, Zap } from 'lucide-react';
 import { Logo } from '@/shell/Logo';
+import { LegalLinks } from '@/shell/LegalLinks';
 import { cn } from '@/lib/utils';
 import { Transform } from './landing/Transform';
 import { CodeCard, Flaps } from './landing/Invite';
@@ -225,6 +226,7 @@ function Footer() {
           <a href="#agents" className="hover:text-[var(--ink)]">Agents</a>
           <a href="/signin" className="hover:text-[var(--ink)]">Sign in</a>
         </nav>
+        <LegalLinks linkClassName="hover:text-[var(--ink)]" />
       </div>
     </footer>
   );

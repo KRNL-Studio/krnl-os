@@ -1,6 +1,7 @@
 import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
 import { Logo } from './Logo';
+import { LegalLinks } from './LegalLinks';
 
 /** The screens around the app (sign in, welcome, join): a card on a quiet grid. */
 export function AuthFrame({ children, className }: { children: React.ReactNode; className?: string }) {
@@ -18,6 +19,7 @@ export function AuthFrame({ children, className }: { children: React.ReactNode; 
       <div className={cn('animate-rise w-full max-w-sm rounded-2xl border bg-card/85 p-7 shadow-raised backdrop-blur-xl sm:p-8', className)}>
         {children}
       </div>
+      <LegalLinks className="mt-6 text-sm text-muted-foreground" />
     </main>
   );
 }

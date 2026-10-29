@@ -1,0 +1,4 @@
+- **Everything:** [team@krnl.studio](mailto:team@krnl.studio)
+- **Security problems:** [team@krnl.studio](mailto:team@krnl.studio), with "Security" in the subject
+- **Privacy requests and grievances:** [confirm: the grievance officer's name], [team@krnl.studio](mailto:team@krnl.studio). We answer within 30 days.
+- **Post:** KRNL Studio, [confirm: postal address], India

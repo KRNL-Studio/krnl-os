@@ -330,6 +330,19 @@ free service. A flood from many addresses at once is for the platform: turn on V
 Mode or add a firewall rule for `/api/forms/` and `/api/devmode/frame` if it ever happens. The public
 changelog is not served from here; it is what changed?, which has its own limits.
 
+### Privacy, Terms, Security, Pricing and Contact (KOB-16)
+
+The five pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/security`,
+`/pricing` and `/contact`. They are **off on production** until Rohit approves the text: `LEGAL_LIVE` in
+`hub/shared/legal.ts` is `false`, so production has no such routes, no footer links and no Terms to
+accept. Local development and the verify skill show them with a "Draft" note, and each fact still to
+come is written `[confirm: …]` and highlighted.
+
+To publish: fill in every `[confirm: …]`, set the dates, set `LEGAL_LIVE = true`, and deploy. From then
+on, anyone signed in who has not accepted the current `TERMS_VERSION` sees "Before you go on" before the
+app, and `users.acceptTerms` records the version and time on their account. Raise `TERMS_VERSION` when
+the Terms change in a way people must accept again.
+
 ## Check it
 
 ```sh

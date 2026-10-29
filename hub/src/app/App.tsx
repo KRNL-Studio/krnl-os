@@ -14,9 +14,13 @@ import { takePendingDevmode } from '@/devmode/connectRequest';
 import { Landing } from '@/pages/Landing';
 import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
+import { legalShown } from '@/lib/legal';
+import { LEGAL_LIVE, LEGAL_PAGES, needsTerms } from '../../shared/legal';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
 const AccountClosing = lazy(() => import('@/pages/AccountClosing').then((m) => ({ default: m.AccountClosing })));
+const LegalPage = lazy(() => import('@/pages/Legal').then((m) => ({ default: m.LegalPage })));
+const TermsGate = lazy(() => import('@/pages/TermsGate').then((m) => ({ default: m.TermsGate })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
 const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell })));
 const Inbox = lazy(() => import('@/inbox/Inbox').then((m) => ({ default: m.Inbox })));
@@ -39,6 +43,21 @@ const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ defaul
 const ConnectDevmode = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.ConnectDevmode })));
 const DevmodeSignIn = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.DevmodeSignIn })));
 
+/** /privacy, /terms and the rest, for anyone, signed in or not (KOB-16). None while the pages are off. */
+const legalRoutes = legalShown
+  ? LEGAL_PAGES.map((p) => (
+      <Route
+        key={p.slug}
+        path={`/${p.slug}`}
+        element={
+          <Suspense fallback={<Loading />}>
+            <LegalPage slug={p.slug} />
+          </Suspense>
+        }
+      />
+    ))
+  : null;
+
 /** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {
   void import('@/shell/Shell');
@@ -57,6 +76,7 @@ function SignedOut() {
   return (
     <Routes>
       <Route path="/" element={<Landing />} />
+      {legalRoutes}
       <Route path="/join/:code?" element={<SignIn joining />} />
       <Route
         path="/connect/mcp"
@@ -92,6 +112,7 @@ export function App() {
 /** Makes sure the user row exists before anything asks for it. */
 function SignedIn() {
   const { isAuthenticated } = useConvexAuth();
+  const { pathname } = useLocation();
   const { user } = useAuth();
   const ensure = useMutation(api.users.ensure);
   // A returning browser already has its user row: show the app while ensure runs.
@@ -124,11 +145,19 @@ function SignedIn() {
         <AccountClosing at={me.deletion.at} />
       </Suspense>
     );
+  // The Terms come first, but the pages they link to stay readable (KOB-16).
+  if (me && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => pathname === `/${p.slug}`))
+    return (
+      <Suspense fallback={<Loading />}>
+        <TermsGate again={!!me.terms} />
+      </Suspense>
+    );
   return (
     <PanelBoundary label="page">
       <Suspense fallback={<Loading />}>
         <Routes>
           <Route path="/" element={<Home />} />
+          {legalRoutes}
           <Route path="/signin" element={<AlreadySignedIn />} />
           <Route path="/welcome" element={<Welcome />} />
           <Route path="/join/:code?" element={<Join />} />
