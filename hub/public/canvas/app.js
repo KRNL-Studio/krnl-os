@@ -13,6 +13,7 @@
 
 const DEFAULT_W = 380;          // every new card starts the same width
 const MIN_ZOOM = 0.15, MAX_ZOOM = 4;   // how far a person zooms; Fit may go below the floor
+const FAR_ZOOM = 0.2;   // below this, body text is 3px tall: cards are drawn as their boxes (KOB-83)
 const MIN_W = 180, MIN_H = 60;
 const GAP = 26;                 // breathing room reflow preserves between cards
 
@@ -798,7 +799,8 @@ function historySteps(text, board) {
   const cut = usable.length > recent.length ? groupOf(usable[usable.length - recent.length - 1].hid) : null;
   while (cut && recent.length && groupOf(recent[0].hid) === cut) recent.shift();
   for (const e of recent) { safeIds(e.inv); if (e.op) safeIds(e.op); }
-  const replayed = board && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
+  // Nothing to replay is common (the hub sends the history after the board): a whole-board clone and compare for nothing.
+  const replayed = board && recent.length > 0 && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
   const steps = logChanges(recent.map((e, i) =>
     ({ hid: e.hid, label: e.label, inverse: replayed?.[i] ?? e.inv, time: e.t, by: e.by || 'user', theirs: e.mine === false })));
   /* An undo is stored as the change it made, labelled "Undo …". Replayed as a change,
@@ -914,6 +916,7 @@ async function openBoard(path) {
   Store.writeSettings({ ...settings, lastBoard: r.path });
   settings.lastBoard = r.path;
   camera.fit();
+  stepFar(true);   // nothing on this board has been drawn: turning every card now costs nothing
   // A board made a moment ago is a board you are about to write in.
   if (typeOnOpen === r.path) { typeOnOpen = null; typeIn(board.cards[0]?.id); }
 }
@@ -1766,6 +1769,10 @@ function componentHTML(k, selected, selectedId, editable = false) {
   }
 }
 
+/** A picture or a title can still be made out far out, so a card holding one is drawn whole there. */
+const showsFar = (c) => allCmps(c).some(({ cmp }) => cmp.kind === 'image' || cmp.kind === 'title' || (cmp.kind === 'link' && cmp.image))
+  || c.children.some(showsFar);
+
 function cardHTML(c, nested = false, placed = !nested) {
   const chrome = c.chrome.background || c.chrome.border;
   const cls = ['card',
@@ -1774,6 +1781,7 @@ function cardHTML(c, nested = false, placed = !nested) {
     Atlas.sel.cardId === c.id ? 'sel' : '',
     Atlas.picked.has(c.id) ? 'picked' : '',
     c.height.mode === 'fixed' ? 'hfixed' : '',
+    placed && showsFar(c) ? 'showsfar' : '',
   ].filter(Boolean).join(' ');
 
   const style = [
@@ -1872,15 +1880,20 @@ async function loadSizes() {
 function scheduleSizeSave() {
   sizesDirty = true;
   clearTimeout(sizesTimer);
-  sizesTimer = setTimeout(() => {
-    if (!sizesDirty) return;
-    sizesDirty = false;
-    const live = new Set(Atlas.board.cards.map(c => c.id));
-    const out = {};
-    for (const [id, v] of sizeCache) if (live.has(id)) out[id] = v;
-    Store.writeSidecar('sizes.json', JSON.stringify(out));
-  }, 1500);
+  sizesTimer = setTimeout(saveSizes, 1500);
 }
+
+function saveSizes() {
+  if (!sizesDirty || !Atlas.board) return;
+  sizesDirty = false;
+  const live = new Set(Atlas.board.cards.map(c => c.id));
+  const out = {};
+  for (const [id, v] of sizeCache) if (live.has(id)) out[id] = v;
+  Store.writeSidecar('sizes.json', JSON.stringify(out));
+}
+
+// Left within the wait, the board was measured again on its next open: every card laid out twice (KOB-83).
+addEventListener('pagehide', () => { clearTimeout(sizesTimer); saveSizes(); });
 
 /* The markup each mounted card was last built from, without its position.
    A redraw used to throw away every card and build them all again, so clicking
@@ -1896,6 +1909,8 @@ function mountCard(c, vp) {
     const tmp = document.createElement('div');
     tmp.innerHTML = html;
     const fresh = tmp.firstElementChild;
+    if (camera.far) fresh.classList.add('far');
+    farQueue.delete(c.id);
     if (el && el.isConnected) el.replaceWith(fresh);
     else vp.appendChild(fresh);
     el = fresh;
@@ -1904,6 +1919,9 @@ function mountCard(c, vp) {
   }
   el.style.left = c.x + 'px';
   el.style.top = c.y + 'px';
+  // Far out the card's contents are not laid out, so its box takes the size it was measured at.
+  if (c._w) el.style.setProperty('--cw', c._w + 'px');
+  if (c._h) el.style.setProperty('--ch', c._h + 'px');
   return el;
 }
 
@@ -2639,7 +2657,46 @@ function renderArrows(preview) {
 }
 
 /** A card with a forced height must never silently swallow its content. */
+/* Far out (below FAR_ZOOM) text is too small to read, and laying it out was most of what a big
+   board cost to open and to pan (KOB-83). style.css draws a `.far` card as its box. A card that has
+   been drawn costs something to turn either way (coming back in, 116ms in one frame on 500 cards),
+   so the cards turn a few a frame, nearest the middle first. A card made while the queue runs takes
+   the camera's side at once, and so does a board being opened, which nothing has drawn yet. */
+const FAR_STEP = 40;
+const farQueue = new Set();
+let farTick = 0;
+
+function setFar() {
+  cancelAnimationFrame(farTick);
+  farQueue.clear();
+  if (!Atlas.board) return;
+  const mid = camera.toBoard(innerWidth / 2, innerHeight / 2);
+  const byId = cardsById();
+  const away = id => {
+    const c = byId.get(id);
+    return c ? Math.hypot(c.x + (c._w || DEFAULT_W) / 2 - mid.x, c.y + (c._h || 160) / 2 - mid.y) : Infinity;
+  };
+  const turn = [...mountedEls].filter(([, el]) => el.classList.contains('far') !== camera.far).map(([id]) => id);
+  for (const id of turn.sort((a, b) => away(a) - away(b))) farQueue.add(id);
+  stepFar();
+}
+
+function stepFar(all = false) {
+  let n = 0;
+  for (const id of farQueue) {
+    farQueue.delete(id);
+    mountedEls.get(id)?.classList.toggle('far', camera.far);
+    if (!all && ++n === FAR_STEP) break;
+  }
+  cancelAnimationFrame(farTick);
+  if (farQueue.size) farTick = requestAnimationFrame(() => stepFar());
+  else if (!camera.far) markClipped();
+}
+
 function markClipped() {
+  // Far out a card's contents are not laid out, and asking how tall they are would lay them out.
+  // setFar calls this again once every card is back.
+  if (camera.far || farQueue.size) return;
   for (const c of Atlas.board.cards) {
     if (c.height.mode !== 'fixed') continue;
     const el = mountedEls.get(c.id);
@@ -2659,7 +2716,9 @@ function railInset() {
   const tools = document.getElementById('tools');
   if (!tools || document.body.classList.contains('presenting') || document.body.classList.contains('readonly')) return 0;
   const r = tools.getBoundingClientRect();
-  return r.height > innerHeight * 0.5 ? r.right + 12 : 0; // docked at the bottom on narrow screens
+  // A column down the left, or a row along the bottom on narrow screens. Measured against the window's
+  // height, the column read as a row on a window over twice its height, and Fit put cards under it.
+  return r.height > r.width ? r.right + 12 : 0;
 }
 
 /* Whether the panel is up is a preference, not a per-board accident.
@@ -2682,7 +2741,7 @@ function setSidebar(hidden) {
 }
 
 const camera = {
-  x: 40, y: 30, z: 1,
+  x: 40, y: 30, z: 1, far: false,
   apply() {
     document.getElementById('viewport').style.transform =
       `translate(${this.x}px,${this.y}px) scale(${this.z})`;
@@ -2698,6 +2757,9 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
+    // A little way past the line before turning back, so a pinch held at 20% does not flicker.
+    const far = this.z < FAR_ZOOM * (this.far ? 1.1 : 1);
+    if (far !== this.far) { this.far = far; setFar(); }
     // The buttons say when there is no further to go (KOB-113).
     const atFloor = this.z <= MIN_ZOOM, atTop = this.z >= MAX_ZOOM;
     if (atFloor !== this._atFloor || atTop !== this._atTop) {

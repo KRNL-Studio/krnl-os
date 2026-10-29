@@ -9,18 +9,21 @@ export function workosStandIn(): Plugin {
   return {
     name: 'verify-workos-standin',
     apply: 'serve',
-    configureServer() {
-      const email = process.env.ATLAS_VERIFY_WORKOS_EMAIL;
-      const subject = process.env.ATLAS_DEV_AS?.split('|')[1];
-      if (!email || !subject) return;
-      const real = globalThis.fetch;
-      globalThis.fetch = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
-        if (url.origin !== 'https://api.workos.com') return real(input, init);
-        if (url.pathname === `/user_management/users/${subject}`)
-          return Response.json({ object: 'user', id: subject, email, email_verified: true, first_name: 'Verify', last_name: 'Owner' });
-        return Response.json({ code: 'entity_not_found', message: 'The verify stand-in knows one user' }, { status: 404 });
-      };
-    },
+    configureServer: install,
+    configurePreviewServer: install,
+  };
+}
+
+function install() {
+  const email = process.env.ATLAS_VERIFY_WORKOS_EMAIL;
+  const subject = process.env.ATLAS_DEV_AS?.split('|')[1];
+  if (!email || !subject) return;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.origin !== 'https://api.workos.com') return real(input, init);
+    if (url.pathname === `/user_management/users/${subject}`)
+      return Response.json({ object: 'user', id: subject, email, email_verified: true, first_name: 'Verify', last_name: 'Owner' });
+    return Response.json({ code: 'entity_not_found', message: 'The verify stand-in knows one user' }, { status: 404 });
   };
 }

@@ -23,6 +23,10 @@ export const prefetchFor: Record<string, ((path?: string) => void) | undefined> 
 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
 export function prefetchRoute(path: string) {
+  // A page inside a project opens through the project's page, which is code of its own: warming
+  // only the board under it left the project's page to load after the shell, then the board (KOB-83).
+  const inProject = /^\/w\/[^/]+\/p\/[^/]+/.test(path);
+  if (inProject) void import('@/pages/Project');
   // A page or board link (also inside a project) loads its editor or canvas, the slow part.
   if (/\/databases\/[^/]+/.test(path)) { void import('@/databases/DatabasePage'); return; }
   if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
@@ -33,7 +37,6 @@ export function prefetchRoute(path: string) {
   else if (page === 'my-issues') void import('@/issues/MyIssues');
   else if (page === 'agents') void import('@/agents/AgentsPage');
   else if (page === 'settings') void import('@/pages/Settings');
-  else if (page === 'p') void import('@/pages/Project');
 }
 
 type Prefetcher = { prefetch?: (ref: unknown, args: unknown) => void };

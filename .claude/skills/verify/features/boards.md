@@ -89,6 +89,24 @@ drags with the mouse and reads back what the canvas saved: a drag over neighbour
 card dropped with the layout on (and its undo), connecting two cards, and double-clicking a board
 link. `board-bench.mjs` reports `createToCaretMs.failed`, which should be 0.
 
+## Opening a board
+
+A board opens in two steps (KOB-83). The board page has the board's snapshot before the canvas has
+loaded, so it draws every card as a box (`BoardPreview`, `[data-board-preview]`) where the canvas will
+put it, and takes it away when the canvas says it is ready. It reads the sizes the canvas measured
+(`atlas.canvas.<boardId>.sizes.json` in local storage) and repeats the canvas's Fit, so nothing moves
+when the canvas takes over. The canvas saves those sizes when the page goes (`pagehide`), not only
+1.5 s after a change, or a quick reload measured every card again.
+
+Below 20% zoom (`FAR_ZOOM`) the canvas draws each card as its box: `.card.far` skips laying out what
+is inside (`content-visibility: hidden`), which was most of the cost of a big board, at its open and
+while panning. The selected card, and cards with a picture or a title (`.showsfar`), are drawn whole.
+Coming back in past 20%, cards get their contents 40 a frame, nearest the middle first (`setFar`).
+
+`journeys/board-preview.mjs` (also `--phone`) checks the preview shows every card, sits within a pixel
+and a half of each card the canvas draws, takes no clicks and goes. `board-bench.mjs` reports
+`openWarmMs` (to the canvas's cards) and `firstViewWarmMs` (to the preview); time them on `up --built`.
+
 ## Editing, History and phones
 
 - `board-editing.mjs`: bold, italic and underline that save (KOB-92), Undo and Redo on the view bar

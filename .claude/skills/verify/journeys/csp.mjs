@@ -23,7 +23,9 @@ export default async ({ page, url, state, settle, shot }) => {
 
   // The header itself: the app's policy on a page, and nothing inline allowed for scripts.
   const policy = await csp('/');
-  assert.match(policy, /(^|; )script-src 'self' 'sha256-[A-Za-z0-9+/=]+'(;|$)/, 'the dev server allows only React\'s refresh preamble inline');
+  // A built instance (`up --built`) sends production's policy as it is; the dev server adds one hash for React's refresh preamble.
+  if (state.built) assert.match(policy, /(^|; )script-src 'self'(;|$)/, 'a built app allows no inline script at all');
+  else assert.match(policy, /(^|; )script-src 'self' 'sha256-[A-Za-z0-9+/=]+'(;|$)/, 'the dev server allows only React\'s refresh preamble inline');
   assert.ok(!policy.includes('unsafe-eval'), 'eval is allowed');
 
   for (const [name, route] of Object.entries(state.routes)) {

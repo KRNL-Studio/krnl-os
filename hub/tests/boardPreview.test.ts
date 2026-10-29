@@ -1,0 +1,133 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { PREVIEW_FILLS, PREVIEW_RAIL, fitPreview, previewCards, previewMarkup } from '../src/boards/boardPreview';
+
+/*
+ * The board page draws a board as boxes while the canvas starts (KOB-83), and the canvas then draws the
+ * same cards in the same places. The preview keeps copies of the canvas's numbers; these fail when one
+ * no longer matches the canvas's own files, before anyone sees the board jump when the canvas takes over.
+ */
+
+const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+const app = read('../public/canvas/app.js');
+const style = read('../public/canvas/style.css');
+const chrome = read('../public/canvas/chrome.css');
+
+const board = (cards: unknown[]) => JSON.stringify({ id: 'b', name: 'B', cards });
+const card = (id: string, x: number, y: number, more: object = {}) => ({
+  id,
+  x,
+  y,
+  width: { mode: 'fixed', value: 380 },
+  height: { mode: 'hug' },
+  chrome: { background: true, border: true, fill: 'white' },
+  components: [],
+  children: [],
+  ...more,
+});
+
+describe('the cards a preview draws', () => {
+  it('takes each size the canvas measured, then a fixed size, then the size a card starts at', () => {
+    const cards = previewCards(
+      board([
+        card('a', 0, 0),
+        card('b', 500, 0, { height: { mode: 'fixed', value: 220 } }),
+        card('c', 1000, 0, { width: { mode: 'hug' } }),
+      ]),
+      JSON.stringify({ a: { key: 'k', w: 380, h: 97 } }),
+    );
+    expect(cards.map((c) => [c.w, c.h])).toEqual([
+      [380, 97],
+      [380, 220],
+      [380, 160],
+    ]);
+  });
+
+  it('leaves out a card with no place yet, and fills only a card with a background', () => {
+    const cards = previewCards(
+      board([
+        card('a', 0, 0),
+        { ...card('b', 0, 0), x: undefined },
+        card('c', 10, 10, { chrome: { background: false, border: true } }),
+      ]),
+      null,
+    );
+    expect(cards).toHaveLength(2);
+    expect(cards[1]).toMatchObject({ fill: null, border: true });
+  });
+
+  it('draws nothing from a board it cannot read, and ignores a size cache it cannot read', () => {
+    expect(previewCards('not json', null)).toEqual([]);
+    expect(previewCards(board([card('a', 0, 0)]), '{broken')).toHaveLength(1);
+  });
+
+  it('puts only numbers and its own colours in the markup, whatever a board holds', () => {
+    const bad = '"/><script>alert(1)</script><rect x="';
+    const cards = previewCards(
+      board([
+        card('a', 0, 0, {
+          width: { mode: 'fixed', value: bad },
+          height: { mode: 'fixed', value: bad },
+          chrome: { background: true, border: true, fill: bad },
+        }),
+      ]),
+      JSON.stringify({ a: { w: bad, h: -4 } }),
+    );
+    expect(cards).toEqual([{ x: 0, y: 0, w: 380, h: 160, fill: PREVIEW_FILLS.white, border: true }]);
+    expect(previewMarkup(cards)).not.toContain('script');
+    expect(previewMarkup(cards)).toBe(
+      '<rect x="0.5" y="0.5" width="379" height="159" rx="10" fill="var(--card)" stroke="var(--input)"/>',
+    );
+  });
+
+  it("colours each note with the canvas's own colour for it", () => {
+    const fills = Object.fromEntries(
+      [...app.match(/const FILLS = \{([^}]*)\}/)![1].matchAll(/(\w+): '(--[\w-]+)'/g)].map((m) => [m[1], m[2]]),
+    );
+    const notes = Object.fromEntries(
+      [...style.matchAll(/^\s*(--note-[\w-]+): var\((--[\w-]+)\);/gm)].map((m) => [m[1], m[2]]),
+    );
+    expect(Object.keys(PREVIEW_FILLS).sort()).toEqual(Object.keys(fills).sort());
+    for (const [name, note] of Object.entries(fills)) expect(PREVIEW_FILLS[name], name).toBe(`var(${notes[note]})`);
+  });
+});
+
+describe('where a preview puts the board', () => {
+  const two = previewCards(board([card('a', 0, 0), card('b', 1000, 500)]), null);
+  const view = { width: 1101, height: 836, readonly: false, sideOpen: false, coarse: false };
+
+  it("keeps clear of the tool rail, which is as wide as the canvas's stylesheet makes it", () => {
+    const rail = chrome.match(/#tools \{[^}]*left: (\d+)px[^}]*padding: (\d+)px/)!;
+    const button = chrome.match(/#tools button \{[^}]*width: (\d+)px/)!;
+    // railInset: the rail's right edge, and 12px more.
+    expect(PREVIEW_RAIL).toBe(Number(rail[1]) + Number(button[1]) + 2 * Number(rail[2]) + 12);
+  });
+
+  it("fits the board as the canvas's Fit does", () => {
+    const at = fitPreview(two, view)!;
+    const availW = 1101 - PREVIEW_RAIL - 80,
+      availH = 836 - 130;
+    const z = Math.min(availW / 1380, availH / 660);
+    expect(at.z).toBeCloseTo(z);
+    expect(at.x).toBeCloseTo(PREVIEW_RAIL + 40 + (availW - 1380 * z) / 2);
+    expect(at.y).toBeCloseTo(70 + (availH - 660 * z) / 2);
+    // Never past 100%, however small the board.
+    expect(fitPreview([two[0]], view)!.z).toBe(1);
+  });
+
+  it('has no rail on a board that is view only or on a phone, more room for the bars on a touch screen, and room for an open panel', () => {
+    const base = fitPreview(two, view)!;
+    expect(fitPreview(two, { ...view, readonly: true })!.x).toBeLessThan(base.x);
+    const phone = fitPreview(two, { ...view, width: 390, height: 700, coarse: true })!;
+    const z = Math.min((390 - 80) / 1380, (700 - 160) / 660);
+    expect(phone.z).toBeCloseTo(z);
+    expect(phone.x).toBeCloseTo(40 + (390 - 80 - 1380 * z) / 2);
+    expect(phone.y).toBeCloseTo(70 + (700 - 160 - 660 * z) / 2);
+    expect(fitPreview(two, { ...view, sideOpen: true })!.z).toBeLessThan(base.z);
+  });
+
+  it('waits, as the canvas does, for a frame big enough to fit into', () => {
+    expect(fitPreview(two, { ...view, width: 250 })).toBeNull();
+    expect(fitPreview([], view)).toBeNull();
+  });
+});

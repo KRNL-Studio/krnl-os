@@ -1,0 +1,122 @@
+/* A board as boxes, drawn from the snapshot the board page already holds, while the canvas starts
+   (KOB-83). The canvas loads its scripts and lays its cards out in a frame of its own, a few hundred
+   milliseconds after the board arrives. Until it says it is ready, BoardPreview draws each card where
+   the canvas will put it, at the zoom it opens at, so the board's shape is on screen at once and
+   nothing moves when the canvas takes over. Every number here is the canvas's own (public/canvas/app.js
+   and its stylesheets): tests/boardPreview.test.ts reads them from there, and the board-preview
+   journey checks each box lands on its card. */
+
+export type PreviewCard = { x: number; y: number; w: number; h: number; fill: string | null; border: boolean };
+export type PreviewView = { width: number; height: number; readonly: boolean; sideOpen: boolean; coarse: boolean };
+export type PreviewCamera = { x: number; y: number; z: number };
+
+/** The canvas's note colours (FILLS in app.js), by the app's names for the same tokens. */
+export const PREVIEW_FILLS: Record<string, string> = {
+  white: 'var(--card)',
+  butter: 'var(--warning-bg)',
+  sage: 'var(--success-bg)',
+  sky: 'var(--info-bg)',
+  blush: 'var(--hue-pink-bg)',
+  paper: 'var(--ink-100)',
+  ink: 'var(--ink-100)',
+};
+const DEFAULT_W = 380;
+const DEFAULT_H = 160;
+/** The tool rail's right edge (#tools: 12px in, 60px wide) and the 12px railInset keeps clear of it. */
+export const PREVIEW_RAIL = 84;
+const SIDE = 320;
+
+type StoredCard = {
+  id?: unknown;
+  x?: unknown;
+  y?: unknown;
+  width?: { mode?: string; value?: number };
+  height?: { mode?: string; value?: number };
+  chrome?: { background?: boolean; border?: boolean; fill?: string };
+};
+
+/** Numbers only: a board is anyone's to write, and these end up in markup (previewMarkup). */
+const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const length = (v: unknown) => (finite(v) && v > 0 ? v : 0);
+
+/** The board's own cards, at the size the canvas last measured each one (its size cache), or else the size it starts from. */
+export function previewCards(board: string, sizes: string | null): PreviewCard[] {
+  let cards: StoredCard[] = [];
+  let measured: Record<string, { w?: number; h?: number }> = {};
+  try {
+    const parsed = JSON.parse(board) as { cards?: StoredCard[] };
+    cards = Array.isArray(parsed.cards) ? parsed.cards : [];
+  } catch {
+    return [];
+  }
+  try {
+    measured = sizes ? (JSON.parse(sizes) as typeof measured) : {};
+  } catch {
+    measured = {};
+  }
+  const out: PreviewCard[] = [];
+  for (const c of cards) {
+    if (!finite(c.x) || !finite(c.y)) continue;
+    const size = typeof c.id === 'string' ? measured[c.id] : undefined;
+    const w = length(size?.w) || (c.width?.mode === 'fixed' && length(c.width.value)) || DEFAULT_W;
+    const h = length(size?.h) || (c.height?.mode === 'fixed' && length(c.height.value)) || DEFAULT_H;
+    const fill = c.chrome?.background ? (PREVIEW_FILLS[c.chrome.fill ?? ''] ?? PREVIEW_FILLS.white) : null;
+    out.push({ x: c.x, y: c.y, w, h, fill, border: !!c.chrome?.border });
+  }
+  return out;
+}
+
+/** Where the canvas's Fit puts the board when it opens (camera.fit and railInset in app.js). Null when the canvas would wait for a real viewport. */
+export function fitPreview(cards: PreviewCard[], view: PreviewView): PreviewCamera | null {
+  if (!cards.length) return null;
+  // The rail is down the left edge, except when it is hidden (view only) or docked along the bottom (a phone).
+  const rail = view.readonly || view.width <= 640 ? 0 : PREVIEW_RAIL;
+  const availW = view.width - rail - (view.sideOpen ? SIDE + 60 : 80);
+  const availH = Math.max(view.height - (view.coarse ? 160 : 130), 80);
+  if (availW < 200 || view.height < 160) return null;
+  let x0 = Infinity,
+    y0 = Infinity,
+    x1 = -Infinity,
+    y1 = -Infinity;
+  for (const c of cards) {
+    x0 = Math.min(x0, c.x);
+    y0 = Math.min(y0, c.y);
+    x1 = Math.max(x1, c.x + c.w);
+    y1 = Math.max(y1, c.y + c.h);
+  }
+  const w = Math.max(x1 - x0, 1);
+  const h = Math.max(y1 - y0, 1);
+  const z = Math.min(availW / w, availH / h, 1);
+  return {
+    z,
+    x: rail + 40 - x0 * z + Math.max(0, (availW - w * z) / 2),
+    y: 70 - y0 * z + Math.max(0, (availH - h * z) / 2),
+  };
+}
+
+/** Every card as a rounded box, in board units, as one piece of SVG: two thousand elements one at a
+ *  time were a tenth of a second before anything showed. Its values are numbers and this file's colours. */
+export function previewMarkup(cards: PreviewCard[]): string {
+  let out = '';
+  for (const c of cards) {
+    // A border is drawn on the box's edge, half in and half out: in by half its width, it ends where the card does.
+    const inset = c.border ? 0.5 : 0;
+    out +=
+      `<rect x="${c.x + inset}" y="${c.y + inset}" width="${Math.max(c.w - 2 * inset, 0)}" height="${Math.max(c.h - 2 * inset, 0)}" rx="10"` +
+      ` fill="${c.fill ?? 'none'}" stroke="${c.border ? 'var(--input)' : 'none'}"/>`;
+  }
+  return out;
+}
+
+/** The grid of dots under the board, as the canvas draws it (camera.apply). Its layer starts 400px out. */
+export function previewDots(camera: PreviewCamera) {
+  let step = 26 * camera.z;
+  while (step < 13) step *= 4;
+  while (step > 96) step /= 4;
+  return {
+    backgroundImage:
+      'radial-gradient(circle at 1px 1px, color-mix(in oklch, var(--foreground) 15%, transparent) 1px, transparent 1.2px)',
+    backgroundSize: `${step}px ${step}px`,
+    backgroundPosition: `${(camera.x % step) - 400}px ${(camera.y % step) - 400}px`,
+  };
+}
