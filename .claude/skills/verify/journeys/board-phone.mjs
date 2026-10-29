@@ -227,6 +227,22 @@ export default async ({ page, url, state, rpc, shot }) => {
     (await f.evaluate(() => Atlas.sc?.id)) === "A",
     "a tap selects the card",
   );
+  // Every button on the bar over the card can be reached: it wraps rather than run off the screen.
+  await page.waitForTimeout(200);
+  const offScreen = await f.evaluate(() =>
+    [...document.querySelectorAll("#selbar button")]
+      .filter((b) => b.offsetParent)
+      .filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.left < 0 || r.right > innerWidth;
+      })
+      .map((b) => b.getAttribute("aria-label") || b.title),
+  );
+  expect(
+    !offScreen.length,
+    "every button on the bar over the card is on screen",
+    offScreen,
+  );
   const text = f.locator('#viewport [data-c="A"] [data-edit="text"]');
   await tap(Object.values(await centre(text)));
   expect(

@@ -19,7 +19,7 @@
   --tab-on-bg: color-mix(in oklch, var(--input) 30%, transparent); --tab-on-border: var(--input); --tab-on-shadow: none;
   --field-bg: color-mix(in oklch, var(--input) 30%, transparent);
 }
-.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, .adder, .grip {
+.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, .adder, .grip {
   background: var(--popover); color: var(--foreground);
   border-radius: 10px; box-shadow: var(--elev-1);
 }
@@ -45,14 +45,14 @@ body.readonly #tools, body.presenting #tools { display: none; }
 /* ---------------------------------------------------------------- ghost buttons
    The status bar, the present bar and the strip under a card: quiet until hovered. */
 
-#status .b, #presentbar .b, .adder button, .grip button {
+#status .b, #presentbar .b, #find .b, .adder button, .grip button {
   height: 28px; padding: 0 8px; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   font-size: 13px; font-weight: 500; color: var(--muted-foreground); white-space: nowrap;
   transition: background var(--t-fast) linear, color var(--t-fast) linear;
 }
-#status .b:hover, #presentbar .b:hover, .adder button:hover, .grip button:hover { background: var(--muted); color: var(--foreground); }
-#status .b.ico, #presentbar .b.ico { width: 28px; padding: 0; font-size: 16px; }
+#status .b:hover, #presentbar .b:hover, #find .b:hover, .adder button:hover, .grip button:hover { background: var(--muted); color: var(--foreground); }
+#status .b.ico, #presentbar .b.ico, #find .b.ico { width: 28px; padding: 0; font-size: 16px; }
 #status .b.on { color: var(--foreground); }
 #status .b:disabled { opacity: .4; cursor: default; }
 #status .b:disabled:hover { background: none; color: inherit; }
@@ -76,6 +76,31 @@ body:not(.sidehidden) #status { right: calc(var(--side-w, 320px) + 12px); }
 #toggleSide:hover { color: var(--foreground); }
 #toggleSide svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 body:not(.sidehidden) #toggleSide { right: calc(var(--side-w, 320px) + 12px); }
+
+/* ---------------------------------------------------------------- find (KOB-102) */
+
+#find {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 50;
+  width: min(440px, calc(100vw - 24px)); padding: 4px;
+}
+#find[hidden] { display: none; }
+#find .frow { display: flex; align-items: center; gap: 6px; padding-left: 8px; }
+#find .frow > svg { flex: none; width: 16px; height: 16px; fill: none; stroke: var(--muted-foreground); stroke-width: 1.8; stroke-linecap: round; }
+#findInput {
+  flex: 1; min-width: 0; height: 32px; border: 0; outline: none; background: none;
+  color: var(--foreground); font: inherit; font-size: 14px;
+}
+#findInput::placeholder { color: var(--muted-foreground); }
+#findCount { flex: none; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#findList { max-height: min(50vh, 360px); overflow-y: auto; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
+#findList[hidden] { display: none; }
+#findList .fres { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; line-height: 1.35; }
+#findList .fres[aria-selected="true"], #findList .fres:hover { background: var(--muted); }
+#findList .fsnip, #findList .fcard { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#findList .fcard { font-size: 12px; color: var(--muted-foreground); }
+#findList mark { background: color-mix(in oklch, var(--primary) 22%, transparent); color: inherit; border-radius: 2px; }
+#findList .fmore { padding: 6px 8px; font-size: 12px; color: var(--muted-foreground); }
+body.readonly #find { top: 44px; }
 
 #readonly {
   position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 30;
@@ -308,7 +333,7 @@ kbd {
 #presentbar .pdot { padding: 0 6px; font-size: 12px; color: var(--muted-foreground); white-space: nowrap; }
 body.presenting.idle #presentbar { opacity: 0; pointer-events: none; }
 body.presenting #side, body.presenting #status, body.presenting #toggleSide, body.presenting #readonly,
-body.presenting #keys, body.presenting #hint { display: none !important; }
+body.presenting #keys, body.presenting #hint, body.presenting #find { display: none !important; }
 
 /* ---------------------------------------------------------------- narrow and touch */
 
@@ -319,6 +344,10 @@ body.presenting #keys, body.presenting #hint { display: none !important; }
   #tools hr { width: 1px; height: auto; margin: 6px 2px; }
   /* Undo, zoom and Fit fit across a phone; Layout and Tidy stay in the inspector's Board tab. */
   #status [data-act='toggleFlow'], #status [data-act='tidy'], #status [data-act='tidy'] + .statsep { display: none; }
+  /* Find takes the place of the keyboard list, which a phone has no keys for. */
+  #status #keysBtn { display: none; }
+  /* The bar over a selected card is wider than a phone: it wraps, so Delete stays in reach. */
+  #selbar { flex-wrap: wrap; height: auto; max-width: calc(100vw - 16px); }
 }
 
 @media (pointer: coarse) {
