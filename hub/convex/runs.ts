@@ -10,7 +10,7 @@ import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
 import { agentRunsOn, deviceAccess, deviceFor, notifyRefusal } from './lib/runPolicy';
-import { sessionKey, sessionToResume } from './lib/sessions';
+import { mayResumeLive, sessionKey, sessionToResume } from './lib/sessions';
 
 const DAY = 86_400_000;
 export const TAIL_MAX = 4000;
@@ -120,6 +120,8 @@ export type SummonArgs = {
   fresh?: boolean;
   /** A run of the same agent in the same conversation that this one waits for (lib/agentHooks.ts). */
   afterRunId?: Id<'runs'>;
+  /** The interactive session a mention named, `@claude-code@rog#7f3a`: resumed when it has ended (KOB-15). */
+  session?: Id<'liveSessions'>;
 };
 
 /** Queue a run for an agent. A runner on its device picks it up. */
@@ -183,7 +185,12 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const root = chain.threadId ? await ctx.db.get('messages', chain.threadId) : null;
   const where = root ? await ctx.db.get('channels', root.channelId) : asked;
   const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), placeFolderId: where?.folderId, issueFolderId: issue?.folderId });
-  const resume = session && !a.fresh ? await sessionToResume(ctx, agent._id, device, session) : undefined;
+  const named = a.session && !a.fresh ? await ctx.db.get('liveSessions', a.session) : null;
+  const resume = mayResumeLive(named, agent._id, device.key, accountable.people.map((p) => p._id))
+    ? { sessionId: named.cliSessionId, live: named._id }
+    : session && !a.fresh
+      ? await sessionToResume(ctx, agent._id, device, session)
+      : undefined;
   const after = a.afterRunId ? await ctx.db.get('runs', a.afterRunId) : null;
   const runId = await ctx.db.insert('runs', {
     workspaceId: by.workspaceId,

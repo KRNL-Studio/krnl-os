@@ -1459,6 +1459,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         if (i.claim) await assertMayMoveClaimed(ctx, me, i.claim, sessionId);
         await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress', sessionId });
         await ctx.db.patch('issues', i._id, { claim: { memberId: me._id, ...(sessionId ? { sessionId } : {}), at: Date.now() } });
+        if (sessionId) await ctx.db.patch('liveSessions', sessionId, { issueId: i._id });
       }
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
     }

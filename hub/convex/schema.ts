@@ -1140,7 +1140,9 @@ export default defineSchema({
     // filed under, and the CLI session the runner resumes, when one matched at summon.
     conversation: v.optional(v.string()),
     audience: v.optional(v.string()),
-    resume: v.optional(v.object({ sessionId: v.string(), cwd: v.string() })),
+    // The CLI session it continues: a conversation's (lib/sessions.ts), with the folder it was made in, or an
+    // interactive session that has ended (KOB-15), whose folder the runner reads from the CLI's own files.
+    resume: v.optional(v.object({ sessionId: v.string(), cwd: v.optional(v.string()), live: v.optional(v.id('liveSessions')) })),
     // When the run's own token first changed something in Atlas (agentApi.ts agentFor). The runner
     // starts a resume that failed again, fresh, only when it has not, so nothing is posted twice.
     actedAt: v.optional(v.number()),
@@ -1238,6 +1240,8 @@ export default defineSchema({
     startedAt: v.number(),
     lastSeenAt: v.number(),
     endedAt: v.optional(v.number()),
+    // The issue it last claimed: shown on the Agents page while its claim is still this session's (KOB-15).
+    issueId: v.optional(v.id('issues')),
   })
     .index('by_agentId_and_cliSessionId', ['agentId', 'cliSessionId'])
     .index('by_agentId_and_handle', ['agentId', 'handle'])

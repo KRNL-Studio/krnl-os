@@ -8,6 +8,9 @@ import { channelWithin } from '../folders';
 import { notify } from './notify';
 import { noteReply } from './threads';
 import { takeVisible } from './scan';
+import { deviceFor } from './runPolicy';
+import { mayPush } from './sessionRoute';
+import { RESUME_QUIET_MS } from './sessions';
 
 /** An agent was mentioned or given an issue. Put it to work:
  *  - if its device runs a runner (for a named agent, the device of the agent
@@ -27,6 +30,8 @@ export async function onAgentAddressed(
     comment?: string;
     /** Every issue it was given at once, in the issue's project and folder, the issue first (onAgentGivenIssues). */
     batch?: Doc<'issues'>[];
+    /** The session the mention named, `@claude-code@rog#7f3a` (KOB-15). */
+    session?: Id<'liveSessions'>;
   },
 ) {
   // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off,
@@ -41,6 +46,15 @@ export async function onAgentAddressed(
   // Whoever addressed it is the run's starter, so the run reaches no more than they can (lib/access.ts).
   const place = a.channel ?? issue;
   if (place && !(await lets(ctx, await foldersOf(ctx, a.agent.workspaceId), place.folderId, a.agent))) return;
+
+  // A named session that may still be open hears it there, pushed or at its next check-in, when its owner lets this
+  // sender push into it (lib/sessionRoute.ts): a run as well would do the same work twice. One that has ended is
+  // resumed by the run (runs.ts summon), for its owner only.
+  if (a.session) {
+    const s = await ctx.db.get('liveSessions', a.session);
+    const device = s && s.agentId === a.agent._id ? await deviceFor(ctx, a.agent) : null;
+    if (s && device && s.endedAt === undefined && Date.now() - s.lastSeenAt < RESUME_QUIET_MS && (await mayPush(ctx, device.key, a.by._id))) return;
+  }
 
   const runsOn = a.agent.agent?.hostId ?? a.agent._id;
   const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', runsOn)).unique();
@@ -112,7 +126,7 @@ export async function onAgentAddressed(
   }
   if (!prompt) return;
   // It waits for the run before it in this conversation: the one waiting, or the one running.
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: waiting?._id ?? running?._id, session: a.session });
   if (typeof result === 'string' && a.batch) await cover(ctx, result, a.batch);
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {

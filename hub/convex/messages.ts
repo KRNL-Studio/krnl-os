@@ -223,10 +223,18 @@ async function tellMentioned(
 
 /** Agents that were addressed get to work. An agent's result is its report, not a hand-off: the
  *  agents it names hear in their inbox, but no run starts ("@lead done" spends nothing). */
-async function addressAgents(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'channels'>, message: Doc<'messages'>, to: Doc<'members'>[]) {
+async function addressAgents(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  channel: Doc<'channels'>,
+  message: Doc<'messages'>,
+  to: Doc<'members'>[],
+  sessions = new Map<Id<'members'>, Id<'liveSessions'>>(),
+) {
   if (me.kind === 'agent' && message.kind === 'result') return;
   for (const x of to) {
-    if (x.kind === 'agent') await onAgentAddressed(ctx, { agent: x, by: me, messageId: message._id, channel, rootId: message.parentId ?? message._id });
+    if (x.kind === 'agent')
+      await onAgentAddressed(ctx, { agent: x, by: me, messageId: message._id, channel, rootId: message.parentId ?? message._id, session: sessions.get(x._id) });
   }
 }
 
@@ -337,7 +345,7 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
       channelId: channel._id,
     });
   }
-  await addressAgents(ctx, me, channel, message, found.hear);
+  await addressAgents(ctx, me, channel, message, found.hear, found.sessions);
   return { id, reach: { notTold: found.notTold, nobodyTold } };
 }
 
@@ -425,7 +433,7 @@ export async function editMessage(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'
   const message = { ...m, body: clean, mentions: found.mentions };
   await tellMentioned(ctx, me, message, fresh, await whereOf(ctx, channel), plain(clean, found.names), new Set([me._id]), found.sessions);
   if (m.noOneAsked && fresh.length) await ctx.db.patch('messages', id, { noOneAsked: undefined });
-  await addressAgents(ctx, me, channel, message, fresh);
+  await addressAgents(ctx, me, channel, message, fresh, found.sessions);
   return { notTold: found.notTold.filter((x) => !before.has(x.id)), nobodyTold: false };
 }
 

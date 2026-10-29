@@ -1,9 +1,10 @@
 import { v } from 'convex/values';
 import { internalMutation, query } from './_generated/server';
-import type { MutationCtx } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { agentFor, HEARTBEAT_MS } from './agentApi';
-import { fail, memberOf } from './lib/access';
+import { access, fail, memberOf } from './lib/access';
+import { claimLapsesAt } from './lib/claims';
 
 /*
  * Interactive Claude Code and Codex sessions on a device (KOB-13). The MCP server sends its CLI's own session id
@@ -88,6 +89,8 @@ const listed = v.object({
   cwd: v.optional(v.string()),
   startedAt: v.number(),
   lastSeenAt: v.number(),
+  /** The issue it holds the claim on, when it does and the viewer can see it (KOB-15). */
+  issue: v.optional(v.object({ _id: v.id('issues'), projectId: v.id('projects'), key: v.string(), title: v.string() })),
 });
 
 /** The caller's own devices' sessions seen in the last week, newest first. Nobody else's are shown. */
@@ -103,6 +106,20 @@ export const mine = query({
       .withIndex('by_ownerId_and_lastSeenAt', (q) => q.eq('ownerId', me._id).gt('lastSeenAt', since))
       .order('desc')
       .take(100);
-    return rows.map(({ _id, agentId, cli, handle, cwd, startedAt, lastSeenAt }) => ({ _id, agentId, cli, handle, cwd, startedAt, lastSeenAt }));
+    const sees = access(ctx, me);
+    const out = [];
+    for (const { _id, agentId, cli, handle, cwd, startedAt, lastSeenAt, issueId } of rows) {
+      out.push({ _id, agentId, cli, handle, cwd, startedAt, lastSeenAt, issue: issueId ? await claimedBy(ctx, _id, issueId, sees) : undefined });
+    }
+    return out;
   },
 });
+
+/** The issue a session last claimed, while the claim is still its own and live, and the viewer can see the issue. */
+async function claimedBy(ctx: QueryCtx, sessionId: Id<'liveSessions'>, issueId: Id<'issues'>, sees: ReturnType<typeof access>) {
+  const issue = await ctx.db.get('issues', issueId);
+  if (!issue?.claim || issue.claim.sessionId !== sessionId || Date.now() >= (await claimLapsesAt(ctx, issue.claim))) return undefined;
+  if (!(await sees.open(issue.folderId))) return undefined;
+  const project = await ctx.db.get('projects', issue.projectId);
+  return project ? { _id: issue._id, projectId: project._id, key: `${project.key}-${issue.number}`, title: issue.title } : undefined;
+}
