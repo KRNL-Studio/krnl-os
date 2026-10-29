@@ -33,6 +33,7 @@ import { IssuePins } from '@/devmode/IssuePins';
 import { DescriptionHistory } from './DescriptionHistory';
 import { LABEL_MAX, LABELS_MAX, STATUS } from './meta';
 import { staleSince, statusSince } from '../../shared/issueView';
+import { IssueReviews } from './IssueReviews';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
@@ -312,6 +313,8 @@ function IssueDetailView() {
             </div>
 
             <IssuePins issueId={issue._id} />
+
+            <IssueReviews issueId={issue._id} issuesPath={back} />
 
             <section className="mt-10" aria-label="Activity">
               <h2 className="mb-3 text-base font-semibold">Activity</h2>

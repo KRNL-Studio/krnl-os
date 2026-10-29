@@ -121,7 +121,12 @@ test('check-in and claiming hand an agent the rules it works under', async () =>
   const claimed = await w.a('issue_update', { id: issue.key, claim: true });
   expect(claimed.rules).toEqual({
     workspace: { text: 'Plain British English.', revision: 1 },
-    project: { text: REVIEW, revision: 1 },
+    // The project's limit on review rounds comes with them (KOB-125), its defaults until someone sets them.
+    project: {
+      text: REVIEW,
+      revision: 1,
+      review: { max_rounds: 2, blocking: ['data loss', 'access leaked to someone who should not have it', "one issue's work running twice"] },
+    },
   });
   // Now it holds a KOB issue, so check-in carries KOB's rules too, and not WhatChanged's.
   expect((await w.a('checkin')).rules.projects).toEqual([

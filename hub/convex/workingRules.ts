@@ -15,6 +15,7 @@ import {
 } from './lib/access';
 import { notify } from './lib/notify';
 import { CLAIM_LAPSE_MS } from '../shared/claims';
+import { cleanReviewRules, REVIEW_DEFAULTS } from './reviews';
 
 /*
  * Working rules (KOB-124): how the people in a workspace, or in one project, want agents to work there. People write
@@ -62,6 +63,8 @@ const rulesView = v.object({
   updatedAt: v.optional(v.number()),
   updatedBy: v.optional(v.string()),
   canEdit: v.boolean(),
+  // A project's limit on review rounds and which findings block (KOB-125); `custom` once someone has set them.
+  review: v.optional(v.object({ maxRounds: v.number(), blocking: v.array(v.string()), custom: v.boolean() })),
 });
 
 /** The rules page: its text and revision (0 before anyone writes it), and whether this person may change it. */
@@ -83,6 +86,7 @@ export const get = query({
       updatedAt: r?.updatedAt,
       updatedBy: by?.name,
       canEdit: me.kind === 'human' && isAdmin(me),
+      ...(projectId ? { review: { ...(r?.review ?? REVIEW_DEFAULTS), custom: !!r?.review } } : {}),
     };
   },
 });
@@ -127,6 +131,35 @@ export async function saveRules(
   await tellSessions(ctx, me, a.workspaceId, project, revision);
   return revision;
 }
+
+/** Saves a project's limit on review rounds and which findings block (KOB-125). They are part of its working rules, so
+ *  this raises the same revision, and live sessions hear of it the same way. */
+export const saveReview = mutation({
+  args: {
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    maxRounds: v.number(),
+    blocking: v.array(v.string()),
+    expectedRevision: v.number(),
+  },
+  returns: v.number(),
+  handler: async (ctx, a) => {
+    const me = await requireMember(ctx, a.workspaceId);
+    if (me.kind === 'agent') fail('forbidden', AGENTS_CANNOT_WRITE);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change the working rules');
+    const project = await projectIn(ctx, a.workspaceId, a.projectId);
+    const review = cleanReviewRules(a);
+    const had = await rulesOf(ctx, a.workspaceId, a.projectId);
+    if ((had?.revision ?? 0) !== a.expectedRevision)
+      fail('conflict', 'Someone changed these rules after you opened them. Reload to see their version.');
+    const revision = (had?.revision ?? 0) + 1;
+    const row = { review, revision, updatedBy: me._id, updatedAt: Date.now() };
+    if (had) await ctx.db.patch('workingRules', had._id, row);
+    else await ctx.db.insert('workingRules', { workspaceId: a.workspaceId, projectId: a.projectId, text: '', ...row });
+    await tellSessions(ctx, me, a.workspaceId, project, revision);
+    return revision;
+  },
+});
 
 /** One notice for each live agent session in the workspace that can read these rules (KOB-15 pushes it). */
 async function tellSessions(

@@ -586,6 +586,12 @@ export default defineSchema({
     // When it entered its status (KOB-129, shared/issueView.ts statusSince), for "In review for 11 days" and the stale
     // digest. scripts/backfill-status-at.ts gave issues from before then the time of their last move.
     statusAt: v.optional(v.number()),
+    // Its latest review round and how many blocking findings that round left, for the list (KOB-125, convex/reviews.ts),
+    // and how many rounds past the project's limit a person has allowed.
+    review: v.optional(
+      v.object({ round: v.number(), blocking: v.number(), verdict: v.union(v.literal('approve'), v.literal('changes')) }),
+    ),
+    extraRounds: v.optional(v.number()),
     createdAt: v.optional(v.number()), // imported issues keep their original date
     updatedAt: v.optional(v.number()), // the last line written on its activity; missing on issues nobody has touched since
     revision: v.optional(v.number()), // raised by each activity line, filing and move in its column: Undo keeps an issue changed since (issueBulk.ts)
@@ -736,6 +742,22 @@ export default defineSchema({
     cursor: v.union(v.string(), v.null()), // where the walk through the workspaces has got to
     notices: v.number(), // how many notices it has sent today
   }).index('by_day', ['day']),
+  // One review round of an issue's work (KOB-125, convex/reviews.ts): who reviewed it and with which model, the pull
+  // request and commit, the verdict, and the findings. A finding that does not block stays open on the issue until a
+  // person makes it an issue of its own.
+  reviews: defineTable({
+    workspaceId: v.id('workspaces'),
+    issueId: v.id('issues'),
+    round: v.number(),
+    reviewer: v.string(),
+    model: v.optional(v.string()),
+    verdict: v.union(v.literal('approve'), v.literal('changes')),
+    pr: v.optional(v.string()),
+    commit: v.optional(v.string()),
+    findings: v.array(v.object({ text: v.string(), blocking: v.boolean(), issueId: v.optional(v.id('issues')) })),
+    by: v.id('members'),
+    at: v.number(),
+  }).index('by_issueId_and_round', ['issueId', 'round']),
 
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
   issueMedia: defineTable({
@@ -1383,6 +1405,8 @@ export default defineSchema({
     revision: v.number(),
     updatedBy: v.id('members'),
     updatedAt: v.number(),
+    // A project's limit on review rounds, and which findings block (KOB-125, convex/reviews.ts). Unset: the defaults.
+    review: v.optional(v.object({ maxRounds: v.number(), blocking: v.array(v.string()) })),
   })
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
     .index('by_projectId', ['projectId']),

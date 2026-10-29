@@ -105,6 +105,7 @@ import type * as projects from "../projects.js";
 import type * as prosemirror from "../prosemirror.js";
 import type * as publicLimits from "../publicLimits.js";
 import type * as releaseFeeds from "../releaseFeeds.js";
+import type * as reviews from "../reviews.js";
 import type * as revisionMaintenance from "../revisionMaintenance.js";
 import type * as rooms from "../rooms.js";
 import type * as runLimits from "../runLimits.js";
@@ -224,6 +225,7 @@ declare const fullApi: ApiFromModules<{
   prosemirror: typeof prosemirror;
   publicLimits: typeof publicLimits;
   releaseFeeds: typeof releaseFeeds;
+  reviews: typeof reviews;
   revisionMaintenance: typeof revisionMaintenance;
   rooms: typeof rooms;
   runLimits: typeof runLimits;

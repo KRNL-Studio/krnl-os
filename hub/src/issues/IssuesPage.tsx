@@ -32,6 +32,7 @@ import { PanelBoundary } from '@/shell/PanelBoundary';
 import { useChecked } from '@/lib/selection';
 import { FilterBar, FilterSheet } from './IssueFilters';
 import { useIssueView } from './useIssueView';
+import { ReviewChip } from './IssueReviews';
 import { PIN_LABEL } from '../../convex/lib/devmode';
 import { filterCount, matchesFilter, sortRows, staleSince, type IssueView } from '../../shared/issueView';
 
@@ -212,9 +213,9 @@ export function IssuesPage() {
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
-        <ListView rows={listRows} canEdit={data.canEdit} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} checked={checked} onCheck={(i, range) => toggle(shownIds, i, range)} selecting={selecting} />
+        <ListView rows={listRows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} checked={checked} onCheck={(i, range) => toggle(shownIds, i, range)} selecting={selecting} />
       ) : (
-        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
+        <BoardView rows={rows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
       )}
       {data?.canEdit && view !== 'queue' && checkedRows.length > 0 && (
         <IssueBulkBar
@@ -245,6 +246,7 @@ function useIssueActions() {
 function ListView({
   rows,
   canEdit,
+  reviewRounds,
   base,
   cursor,
   setCursor,
@@ -264,6 +266,8 @@ function ListView({
   columns: Columns;
   onMore: () => void;
   canEdit: boolean;
+  /** How many review rounds the project allows. */
+  reviewRounds: number;
   base: string;
   cursor: number;
   setCursor: (i: number) => void;
@@ -330,6 +334,7 @@ function ListView({
                     <span className="font-mono text-xs tabular-nums">{r.key}</span>
                     <StatusIcon status={r.issue.status} />
                     <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-36" />
+                    <ReviewChip issue={r.issue} maxRounds={reviewRounds} />
                     {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
                   </span>
                 );
@@ -374,6 +379,7 @@ function ListView({
                     <button type="button" className="issue-title min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
                       <span className="block min-w-0 truncate">{r.issue.title}</span>
                     </button>
+                    <ReviewChip issue={r.issue} maxRounds={reviewRounds} className="hidden sm:inline-flex" />
                     <FolderChip tree={tree} folderId={r.issue.folderId} className="hidden max-w-44 lg:inline-flex" />
                     <span className="hidden gap-1 md:flex">
                       {r.issue.labels.slice(0, 3).map((l) => (
@@ -396,7 +402,7 @@ function ListView({
   );
 }
 
-function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore, busy, checked, onCheck }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void; busy: boolean; checked: ReadonlySet<string>; onCheck: (id: Id<'issues'>, range: boolean) => void }) {
+function BoardView({ rows, canEdit, reviewRounds, base, onAdd, tree, columns, onMore, busy, checked, onCheck }: { rows: Row[]; canEdit: boolean; reviewRounds: number; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void; busy: boolean; checked: ReadonlySet<string>; onCheck: (id: Id<'issues'>, range: boolean) => void }) {
   const move = useMoveIssue();
   const navigate = useNavigate();
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
@@ -503,6 +509,7 @@ function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore, busy, ch
                     )}
                     {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
                     <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-full" />
+                    <ReviewChip issue={r.issue} maxRounds={reviewRounds} />
                     {r.issue.labels.slice(0, 2).map((l) => (
                       <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
                     ))}

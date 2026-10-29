@@ -232,6 +232,7 @@ export const cascade: Record<TableNames, Entry> = {
   issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
   issueActivity: { export: sharedRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
   issueMedia: { export: workspaceRows(), files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
+  reviews: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_round', 'issueId')] },
   // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the key
   // still holds a pull request that only refers to it (github.ts).
   issueMoves: { export: workspaceRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
