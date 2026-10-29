@@ -14,7 +14,7 @@ import { takePendingDevmode } from '@/devmode/connectRequest';
 import { Landing } from '@/pages/Landing';
 import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
-import { legalShown } from '@/shell/LegalLinks';
+import { legalShown } from '@/lib/legal';
 import { LEGAL_LIVE, LEGAL_PAGES, needsTerms } from '../../shared/legal';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
