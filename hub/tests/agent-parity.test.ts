@@ -158,7 +158,7 @@ const PEOPLE: Record<string, string> = {
     "The Releases page's way through to what changed?, approving and publishing included. Agents get named tools instead and never approve or publish a release.",
   'workspaceDeletion.cancel': 'An owner keeps a workspace that was going to be deleted, from Settings or its banner.',
   'workspaceDeletion.schedule':
-    "Deleting a workspace takes an owner typing its name after a fresh sign-in; no agent may ask for it.",
+    'Deleting a workspace takes an owner typing its name after a fresh sign-in; no agent may ask for it.',
   'workQueue.configure':
     "A project's queue rules (owners, budgets, dependencies) are a person's to set. An agent could otherwise widen its own budget.",
   'workQueue.recover': 'Recovering a queue job is human-only by design: work_result says so.',
