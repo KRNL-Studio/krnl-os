@@ -5,10 +5,10 @@ import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, fail, isAdmin, liveProject, memberOf, REVOKED_CONNECTION, requireMember, visibleProjectIds } from './lib/access';
+import { access, assertCanAt, atLeast, fail, isAdmin, liveProject, memberOf, requireMember, visibleProjectIds } from './lib/access';
 import { deciderFor } from './deleteForever';
-import { callerFor, projectFor } from './agentApi';
-import { agentGrantLive } from './mcpOAuth';
+import { projectFor } from './agentApi';
+import { agentMember, caller, type Caller } from './lib/agentCaller';
 import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
@@ -50,15 +50,6 @@ async function managed(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'membe
   return { project, me };
 }
 
-/** Who an agent's GitHub action speaks for (KOB-140): read in each step, so a run's token is sealed in every one. */
-export const caller = { tokenHash: v.string(), agent: v.string(), grantTokenHash: v.optional(v.string()) };
-type Caller = { tokenHash: string; agent: string; grantTokenHash?: string };
-async function agentMember(ctx: QueryCtx, c: Caller | undefined) {
-  if (!c) return undefined;
-  if (c.grantTokenHash !== undefined && !(await agentGrantLive(ctx, c.grantTokenHash, c.tokenHash))) fail('forbidden', REVOKED_CONNECTION);
-  const { me } = await callerFor(ctx, c.tokenHash, c.agent);
-  return me ?? fail('unauthorized', 'Check in first');
-}
 
 /** A project whose issues the signed-in member, or the agent `as`, can see, or null. */
 async function readable(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {

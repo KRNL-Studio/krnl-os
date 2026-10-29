@@ -125,6 +125,11 @@ chosen product with its own token, a reload keeping the product, and a new relea
 unlinking one product, then the other (each revokes only its own token); enabling again (same product, new token);
 and an unlink whose revoke fails (the link is still dropped and the person is told).
 
+`features/releases/agent.mjs` (KOB-142) does the same as an agent over `/api/agent`, with the same fixture:
+`release_status`, `release_products` and `release_enable` as the device's owner (the stand-in's record shows what
+changed? was asked in the owner's name), the Releases page showing the new product, `release_drafts`, and
+`release_unlink`, after which the page offers **Enable releases** again.
+
 An enable records itself on the project (`whatChangedOpen`, never shown or exported) and sends its id as `enableId`
 before what changed? makes a token (KOB-119). A lost or unreadable answer, or a link that cannot be saved, ends it with
 `token.revoke {enableId}`, which also refuses a late enable with that id; failing that, `whatChanged.settle` tries again

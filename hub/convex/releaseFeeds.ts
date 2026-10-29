@@ -1,15 +1,15 @@
 import { ConvexError, v } from 'convex/values';
 import { internalAction, internalMutation, mutation, query } from './_generated/server';
 import { internal } from './_generated/api';
-import type { Id } from './_generated/dataModel';
-import type { MutationCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import type { MutationCtx, QueryCtx } from './_generated/server';
 import { fail, liveProject } from './lib/access';
 import type { Digest } from './lib/github';
 import { dropFeed, FEEDS_PER_REPO, QUEUE_MAX, queued, SENDING_MS } from './lib/releaseFeeds';
 import { takeVisible } from './lib/scan';
 import { remote, unseal } from './lib/whatChanged';
 import { sha256 } from './keys';
-import { linksOf, rights } from './whatChanged';
+import { linksOf, mustManage, rights } from './whatChanged';
 
 /**
  * What the KRNL OS GitHub App sends to a linked what changed? product (KOB-44): per repository, merged pull requests
@@ -62,32 +62,35 @@ export const list = query({
       ),
     }),
   ),
-  handler: async (ctx, { projectId, productId }) => {
-    const r = await rights(ctx, projectId).catch(() => null);
-    if (!r || !linksOf(r.project).some((l) => l.productId === productId)) return null;
-    const repos = await ctx.db
-      .query('githubRepos')
-      .withIndex('by_projectId', (q) => q.eq('projectId', projectId))
-      .take(20);
-    const out = [];
-    for (const repo of repos) {
-      const feed = await ctx.db
-        .query('releaseFeeds')
-        .withIndex('by_githubRepoId_and_productId', (q) => q.eq('githubRepoId', repo._id).eq('productId', productId))
-        .unique();
-      out.push({
-        githubRepoId: repo._id,
-        fullName: repo.fullName,
-        defaultBranch: repo.defaultBranch,
-        mode: feed?.mode ?? ('off' as const),
-        ...(feed?.last ? { last: feed.last } : {}),
-        waiting: feed ? (await queued(ctx, feed._id, 'waiting')).length : 0,
-        stopped: feed ? (await queued(ctx, feed._id, 'stopped')).length : 0,
-      });
-    }
-    return { canManage: r.canManage, repos: out };
-  },
+  handler: async (ctx, { projectId, productId }) => await feedsFor(ctx, projectId, productId),
 });
+
+/* The browser's calls and the agent API's (KOB-142) share these. `as` is an agent over the API. */
+export async function feedsFor(ctx: QueryCtx, projectId: Id<'projects'>, productId: string, as?: Doc<'members'>) {
+  const r = await rights(ctx, projectId, as).catch(() => null);
+  if (!r || !linksOf(r.project).some((l) => l.productId === productId)) return null;
+  const repos = await ctx.db
+    .query('githubRepos')
+    .withIndex('by_projectId', (q) => q.eq('projectId', projectId))
+    .take(20);
+  const out = [];
+  for (const repo of repos) {
+    const feed = await ctx.db
+      .query('releaseFeeds')
+      .withIndex('by_githubRepoId_and_productId', (q) => q.eq('githubRepoId', repo._id).eq('productId', productId))
+      .unique();
+    out.push({
+      githubRepoId: repo._id,
+      fullName: repo.fullName,
+      defaultBranch: repo.defaultBranch,
+      mode: feed?.mode ?? ('off' as const),
+      ...(feed?.last ? { last: feed.last } : {}),
+      waiting: feed ? (await queued(ctx, feed._id, 'waiting')).length : 0,
+      stopped: feed ? (await queued(ctx, feed._id, 'stopped')).length : 0,
+    });
+  }
+  return { canManage: r.canManage, repos: out };
+}
 
 /** Chooses what one repository sends to a linked product. Owners and admins only, like connecting the repository. */
 export const set = mutation({
@@ -99,42 +102,48 @@ export const set = mutation({
   },
   returns: v.null(),
   handler: async (ctx, a) => {
-    const r = await rights(ctx, a.projectId);
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can choose what GitHub sends');
-    if (!linksOf(r.project).some((l) => l.productId === a.productId))
-      fail('not_found', 'This project is not linked to that product');
-    const repo = await ctx.db.get('githubRepos', a.githubRepoId);
-    if (!repo || repo.projectId !== a.projectId) fail('not_found', 'That repository is not connected to this project');
-    const had = await ctx.db
-      .query('releaseFeeds')
-      .withIndex('by_githubRepoId_and_productId', (q) => q.eq('githubRepoId', repo._id).eq('productId', a.productId))
-      .unique();
-    if (a.mode === 'off') {
-      if (had) await dropFeed(ctx, had);
-    } else if (had) {
-      if (had.mode !== a.mode) await ctx.db.patch('releaseFeeds', had._id, { mode: a.mode, last: undefined });
-    } else {
-      // Every change is queued for all of a repository's products at once, so they are counted here.
-      const { rows } = await takeVisible(
-        ctx.db.query('releaseFeeds').withIndex('by_repoId', (q) => q.eq('repoId', repo.repoId)),
-        FEEDS_PER_REPO,
-        (f) => f.workspaceId === r.project.workspaceId,
-      );
-      if (rows.length >= FEEDS_PER_REPO)
-        fail('bad_request', `${repo.fullName} already sends to ${FEEDS_PER_REPO} products. Turn one off first.`);
-      await ctx.db.insert('releaseFeeds', {
-        workspaceId: r.project.workspaceId,
-        projectId: a.projectId,
-        productId: a.productId,
-        githubRepoId: repo._id,
-        repoId: repo.repoId,
-        mode: a.mode,
-        addedBy: r.member._id,
-      });
-    }
+    await setFeedFor(ctx, a);
     return null;
   },
 });
+
+type FeedArgs = { projectId: Id<'projects'>; productId: string; githubRepoId: Id<'githubRepos'> };
+
+export async function setFeedFor(ctx: MutationCtx, a: FeedArgs & { mode: 'off' | 'pulls' | 'pushes' }, as?: Doc<'members'>) {
+  const r = await rights(ctx, a.projectId, as);
+  await mustManage(ctx, r, 'Only an owner or admin can choose what GitHub sends');
+  if (!linksOf(r.project).some((l) => l.productId === a.productId))
+    fail('not_found', 'This project is not linked to that product');
+  const repo = await ctx.db.get('githubRepos', a.githubRepoId);
+  if (!repo || repo.projectId !== a.projectId) fail('not_found', 'That repository is not connected to this project');
+  const had = await ctx.db
+    .query('releaseFeeds')
+    .withIndex('by_githubRepoId_and_productId', (q) => q.eq('githubRepoId', repo._id).eq('productId', a.productId))
+    .unique();
+  if (a.mode === 'off') {
+    if (had) await dropFeed(ctx, had);
+  } else if (had) {
+    if (had.mode !== a.mode) await ctx.db.patch('releaseFeeds', had._id, { mode: a.mode, last: undefined });
+  } else {
+    // Every change is queued for all of a repository's products at once, so they are counted here.
+    const { rows } = await takeVisible(
+      ctx.db.query('releaseFeeds').withIndex('by_repoId', (q) => q.eq('repoId', repo.repoId)),
+      FEEDS_PER_REPO,
+      (f) => f.workspaceId === r.project.workspaceId,
+    );
+    if (rows.length >= FEEDS_PER_REPO)
+      fail('bad_request', `${repo.fullName} already sends to ${FEEDS_PER_REPO} products. Turn one off first.`);
+    await ctx.db.insert('releaseFeeds', {
+      workspaceId: r.project.workspaceId,
+      projectId: a.projectId,
+      productId: a.productId,
+      githubRepoId: repo._id,
+      repoId: repo.repoId,
+      mode: a.mode,
+      addedBy: r.member._id,
+    });
+  }
+}
 
 type Capture =
   | {
@@ -481,30 +490,32 @@ async function linkChanging(
 export const retry = mutation({
   args: { projectId: v.id('projects'), productId: v.string(), githubRepoId: v.id('githubRepos') },
   returns: v.number(),
-  handler: async (ctx, a) => {
-    const r = await rights(ctx, a.projectId);
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can send changes again');
-    const feed = await ctx.db
-      .query('releaseFeeds')
-      .withIndex('by_githubRepoId_and_productId', (q) =>
-        q.eq('githubRepoId', a.githubRepoId).eq('productId', a.productId),
-      )
-      .unique();
-    if (!feed || feed.projectId !== a.projectId) fail('not_found', 'That repository sends nothing to this product');
-    const rows = await queued(ctx, feed._id, 'stopped');
-    for (const row of rows) {
-      await ctx.db.patch('releaseFeedQueue', row._id, {
-        state: 'waiting',
-        tries: 0,
-        relinks: 0,
-        relinkedFor: undefined,
-        due: Date.now() + LEASE,
-      });
-      await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
-    }
-    return rows.length;
-  },
+  handler: async (ctx, a) => await retryFeedFor(ctx, a),
 });
+
+export async function retryFeedFor(ctx: MutationCtx, a: FeedArgs, as?: Doc<'members'>) {
+  const r = await rights(ctx, a.projectId, as);
+  await mustManage(ctx, r, 'Only an owner or admin can send changes again');
+  const feed = await ctx.db
+    .query('releaseFeeds')
+    .withIndex('by_githubRepoId_and_productId', (q) =>
+      q.eq('githubRepoId', a.githubRepoId).eq('productId', a.productId),
+    )
+    .unique();
+  if (!feed || feed.projectId !== a.projectId) fail('not_found', 'That repository sends nothing to this product');
+  const rows = await queued(ctx, feed._id, 'stopped');
+  for (const row of rows) {
+    await ctx.db.patch('releaseFeedQueue', row._id, {
+      state: 'waiting',
+      tries: 0,
+      relinks: 0,
+      relinkedFor: undefined,
+      due: Date.now() + LEASE,
+    });
+    await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
+  }
+  return rows.length;
+}
 
 /** Sends again the changes whose try was lost: its job failed with the server that ran it, so nothing else will. Each
  *  goes out once more; what changed? keeps one entry per change, so a try that was only slow lands once. */

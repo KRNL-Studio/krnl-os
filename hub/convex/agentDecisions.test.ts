@@ -336,3 +336,53 @@ test('an agent manages a project\'s GitHub connection as its device owner, never
   await expect(rohits('codex@mac', 'github_dismiss_stray', { project: 'Vale', stray: status.strays[0].id })).rejects.toThrow(/No such repository waiting here/);
   expect(await rohits('codex@mac', 'github_automation', { project: 'Vale', repo: 'krnl/vale', automation: false })).toEqual({ repo: 'krnl/vale', automation: false });
 });
+
+test('an agent changes many issues in one issue_update, skipping what it cannot change, and undoes it (KOB-148)', async () => {
+  const { owner, ws, vale, rohits, priyas, memberId } = await world();
+  const key = async (title: string, extra: object = {}) => (await rohits('codex@mac', 'issue_add', { project: 'Vale', title, ...extra }))[0].key as string;
+  const [one, two, three] = [await key('One', { labels: ['web'] }), await key('Two'), await key('Three')];
+  const done = await key('Already done', { status: 'done' });
+
+  const r = await rohits('codex@mac', 'issue_update', { ids: [one, two, three, 'VAL-999', one], status: 'in_review', add_labels: ['launch'], remove_labels: ['web'], comment: 'Ready for a look' });
+  expect(r.updated).toEqual([one, two, three]);
+  expect(r.skipped).toEqual([{ issue: 'VAL-999', reason: 'no such issue here' }]);
+  const read = async (k: string) => await rohits('codex@mac', 'issue', { id: k });
+  expect(await read(one)).toMatchObject({ status: 'in_review', labels: ['launch'] });
+  expect((await read(two)).activity.some((x: any) => x.text === 'Ready for a look')).toBe(true);
+
+  // Only the fields the bulk bar sets; the rest are changed one issue at a time.
+  await expect(rohits('codex@mac', 'issue_update', { ids: [one], title: 'x' })).rejects.toThrow(/With ids, issue_update changes .*Change title one issue at a time/);
+  await expect(rohits('codex@mac', 'issue_update', { ids: [one] })).rejects.toThrow(/Choose what to change/);
+  await expect(rohits('codex@mac', 'issue_update', { ids: 'VAL-1' })).rejects.toThrow(/ids must be a list/);
+
+  // A person changes one meanwhile: Undo keeps that one as it is, and puts the others back.
+  await owner.mutation(api.issues.update, { issueId: (await read(three)).id, priority: 1 });
+  const undone = await rohits('codex@mac', 'issue_undo', { undo: r.undo });
+  expect(undone).toEqual({ restored: 2, kept: 2, skipped: [] });
+  expect(await read(one)).toMatchObject({ status: 'triage', labels: ['web'] });
+  expect(await read(three)).toMatchObject({ status: 'in_review', labels: ['launch'] });
+  await expect(rohits('codex@mac', 'issue_undo', { undo: [{ ...r.undo[0], before: { ...r.undo[0].before, status: 'nope' } }] })).rejects.toThrow(/undo list a bulk issue_update returned/);
+
+  // An issue the agent cannot change is skipped, not a failure of the rest.
+  const leadership = await owner.mutation(api.folders.create, { projectId: vale, name: 'Leadership' });
+  await owner.mutation(api.folders.setAccess, { folderId: leadership, members: [await memberId('Rohit')] });
+  const hidden = (await owner.mutation(api.issues.create, { projectId: vale, title: 'Hidden', folderId: leadership })).id;
+  const mixed = await priyas('claude@pad', 'issue_update', { ids: [two, hidden, done], priority: 2 });
+  expect(mixed.updated).toEqual([two, done]);
+  expect(mixed.skipped).toEqual([{ issue: hidden, reason: 'no such issue here' }]);
+  void ws;
+});
+
+test('an agent moves issues to another project, and their old keys still find them (KOB-148)', async () => {
+  const { owner, ws, vale, rohits } = await world();
+  const docs = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Docs site' });
+  await owner.mutation(api.projects.update, { projectId: docs, key: 'DOC' });
+  const keys = [];
+  for (const title of ['Navbar', 'Footer']) keys.push((await rohits('codex@mac', 'issue_add', { project: 'Vale', title }))[0].key as string);
+  const r = await rohits('codex@mac', 'issue_move', { ids: [...keys, 'VAL-999'], project: 'Docs site' });
+  expect(r.moved).toEqual([{ from: keys[0], to: 'DOC-1' }, { from: keys[1], to: 'DOC-2' }]);
+  expect(r.skipped).toEqual([{ issue: 'VAL-999', reason: 'no such issue here' }]);
+  expect(await rohits('codex@mac', 'issue', { id: keys[0] })).toMatchObject({ key: 'DOC-1', title: 'Navbar' });
+  await expect(rohits('codex@mac', 'issue_move', { ids: keys, project: 'Nowhere' })).rejects.toThrow(/No project/);
+  void vale;
+});

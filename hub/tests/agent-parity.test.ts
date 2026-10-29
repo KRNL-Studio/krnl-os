@@ -88,6 +88,9 @@ const AGENT: Record<string, string> = {
   'github.setAutomation': 'github_automation',
   'github.setNoRepository': 'github_no_repository',
   'github.unlinkRepo': 'github_unlink',
+  'issueBulk.move': 'issue_move',
+  'issueBulk.undo': 'issue_undo',
+  'issueBulk.update': 'issue_update',
   'issues.move': 'issue_update',
   'issues.update': 'issue_update',
   'knowledge.exportPage': 'knowledge_export',
@@ -104,6 +107,12 @@ const AGENT: Record<string, string> = {
   'messages.shareMention': 'mention_share',
   'projects.create': 'project_add',
   'reviews.add': 'review_add',
+  'releaseFeeds.retry': 'release_feed_retry',
+  'releaseFeeds.set': 'release_feed_set',
+  'whatChanged.captureIssue': 'release_capture',
+  'whatChanged.enable': 'release_enable',
+  'whatChanged.products': 'release_products',
+  'whatChanged.unlink': 'release_unlink',
   'rooms.createCode': 'invite_create',
   'rooms.revokeCode': 'invite_revoke',
   'runs.cancel': 'run_cancel',
@@ -191,6 +200,8 @@ const PEOPLE: Record<string, string> = {
   'users.rename': "A person's own name is theirs to set. An agent's name comes from its device or the Agents page.",
   'whatChanged.command':
     "The Releases page's way through to what changed?, approving and publishing included. Agents get named tools instead and never approve or publish a release.",
+  'whatChanged.link':
+    "Linking by hand takes a what changed? token an owner or admin pastes. A secret never passes through an agent's tools or transcript: release_enable makes the token and KRNL OS keeps it.",
   'whatsTrue.enable':
     "Enable docs vouches for the signed-in person to what's true?, where they must own the workspace it links. what's true? workspaces belong to people, so there is none an agent could own.",
   'whatsTrue.link':
@@ -217,16 +228,6 @@ const PEOPLE: Record<string, string> = {
 
 /** What KOB-9 has still to give agents. Each entry says what is missing. */
 const TO_BUILD: Record<string, string> = {
-  'issueBulk.move': 'Issues: move some to another project, keeping their old keys working',
-  'issueBulk.undo': 'Issues: undo a change made to many at once',
-  'issueBulk.update': 'Issues: change many in one step, with one Undo (issue_update changes one at a time)',
-  'releaseFeeds.retry': 'Releases: send again the changes a repository stopped sending (owners and admins)',
-  'releaseFeeds.set': 'Releases: choose what a repository sends to a linked product (owners and admins)',
-  'whatChanged.captureIssue': 'Releases: capture a finished issue for the changelog',
-  'whatChanged.enable': 'Releases: turn on releases for a project',
-  'whatChanged.link': 'Releases: link a project to an existing product',
-  'whatChanged.products': 'Releases: list the products a project could link to',
-  'whatChanged.unlink': 'Releases: unlink a project',
 };
 
 const lists = { AGENT, PEOPLE, TO_BUILD };

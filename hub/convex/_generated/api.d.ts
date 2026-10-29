@@ -55,6 +55,7 @@ import type * as knowledgeRestore from "../knowledgeRestore.js";
 import type * as knowledgeTransport from "../knowledgeTransport.js";
 import type * as lib_access from "../lib/access.js";
 import type * as lib_agentBoards from "../lib/agentBoards.js";
+import type * as lib_agentCaller from "../lib/agentCaller.js";
 import type * as lib_agentHooks from "../lib/agentHooks.js";
 import type * as lib_blocknote from "../lib/blocknote.js";
 import type * as lib_boardOps from "../lib/boardOps.js";
@@ -180,6 +181,7 @@ declare const fullApi: ApiFromModules<{
   knowledgeTransport: typeof knowledgeTransport;
   "lib/access": typeof lib_access;
   "lib/agentBoards": typeof lib_agentBoards;
+  "lib/agentCaller": typeof lib_agentCaller;
   "lib/agentHooks": typeof lib_agentHooks;
   "lib/blocknote": typeof lib_blocknote;
   "lib/boardOps": typeof lib_boardOps;
