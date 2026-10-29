@@ -14,6 +14,12 @@ const backend = {
   env: { ATLAS_TEST_DATABASE_URL: process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres' },
 };
 
+// Writes to one large document, run once the rest have finished. Beside thousands of short serializable
+// transactions from the other suites, Postgres cancelled their long ones as false conflicts (pivots, and
+// conflicts out to old committed transactions) until the engine's 16 retries ran out. Alone they pass, under
+// any CPU load (KOB-131).
+const LONG_TRANSACTIONS = ['convex/documentRevisions.test.ts'];
+
 export default defineConfig({
   test: {
     ...backend,
@@ -25,8 +31,18 @@ export default defineConfig({
           ...backend,
           name: 'app',
           include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts', 'src/databases/**/*.test.ts'],
-          exclude: [...configDefaults.exclude, '**/*.performance.test.ts'],
+          exclude: [...configDefaults.exclude, '**/*.performance.test.ts', ...LONG_TRANSACTIONS],
           sequence: { groupOrder: 1 },
+        },
+      },
+      {
+        extends: false,
+        test: {
+          ...backend,
+          name: 'long-transactions',
+          include: LONG_TRANSACTIONS,
+          maxWorkers: 1,
+          sequence: { groupOrder: 3 },
         },
       },
       {
