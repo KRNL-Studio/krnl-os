@@ -1860,10 +1860,12 @@ let sizesTimer = null;
 
 async function loadSizes() {
   sizeCache.clear();
+  boardChanged();
   try {
     const raw = await Store.readSidecar('sizes.json');
     if (!raw) return;
     for (const [id, v] of Object.entries(JSON.parse(raw))) sizeCache.set(id, v);
+    boardChanged();
   } catch {}
 }
 
@@ -1940,8 +1942,17 @@ function cardsNear(margin) {
   return out;
 }
 
+/* Every change to a board goes through OPS, or a resize in flight (`boardChanged`). Counting
+   them lets measureAll skip working out two thousand size keys again when a click only
+   moved the selection (KOB-80). */
+let boardChanges = 0, measuredAt = null;
+const boardChanged = () => { boardChanges++; };
+for (const [type, run] of Object.entries(OPS)) OPS[type] = (A, op) => { boardChanged(); return run(A, op); };
+
 /** Sizes for every card, measured in chunks so peak memory stays flat. */
 function measureAll() {
+  if (measuredAt && measuredAt.board === Atlas.board && measuredAt.changes === boardChanges) return;
+  measuredAt = { board: Atlas.board, changes: boardChanges };
   const vp = document.getElementById('viewport');
   const todo = [];
   for (const c of Atlas.board.cards) {
@@ -2542,13 +2553,24 @@ function cachedRoute(from, to, index, arrowId) {
   return route;
 }
 
+/* Each arrow keeps its own element, and only an arrow whose drawing or lane changed
+   is touched. Writing all of them again on every click cost a 600-arrow board three
+   milliseconds of a sixteen-millisecond frame (KOB-80). */
+const arrowEls = new Map();   // arrow id -> { g, html, live }
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 function renderArrows(preview) {
   const svg = document.getElementById('wires');
   if (!svg) return;
   const arrows = Atlas.board.arrows || [];
   // Two groups, each faded as a whole. Which group an arrow is in is the only
   // thing that decides how strongly it draws.
-  const rest = [], live = [];
+  if (!svg.querySelector(':scope > g.lane.rest')) {
+    svg.innerHTML = '<g class="lane rest"></g><g class="lane live"></g><g class="lane draft"></g>';
+    arrowEls.clear();
+  }
+  const [restLane, liveLane, draftLane] = svg.querySelectorAll(':scope > g.lane');
+  const seen = new Set();
 
   const cards = Atlas.board.cards;
   const moved = movedSince(cards);
@@ -2597,16 +2619,21 @@ function renderArrows(preview) {
                  + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
       route.on = on; route.label = a.label;
     }
-    (isLive ? live : rest).push(route.html);
+    seen.add(a.id);
+    let el = arrowEls.get(a.id);
+    if (!el || !el.g.isConnected) {
+      el = { g: document.createElementNS(SVG_NS, 'g'), html: null, live: null };
+      arrowEls.set(a.id, el);
+    }
+    if (el.html !== route.html) { el.g.innerHTML = route.html; el.html = route.html; }
+    // Live last, so a lit arrow reads over the bundle it belongs to.
+    if (el.live !== isLive || !el.g.parentNode) { (isLive ? liveLane : restLane).appendChild(el.g); el.live = isLive; }
   }
+  for (const [id, el] of arrowEls) if (!seen.has(id)) { el.g.remove(); arrowEls.delete(id); }
 
-  if (preview) {
-    live.push(`<path d="M ${preview.x0} ${preview.y0} L ${preview.x1} ${preview.y1}" class="wire preview"/>`);
-  }
-
+  draftLane.innerHTML = preview
+    ? `<path d="M ${preview.x0} ${preview.y0} L ${preview.x1} ${preview.y1}" class="wire preview"/>` : '';
   rememberRects(cards);
-  // Live last, so a lit arrow reads over the bundle it belongs to.
-  svg.innerHTML = `<g class="lane rest">${rest.join('')}</g><g class="lane live">${live.join('')}</g>`;
 }
 
 /** A card with a forced height must never silently swallow its content. */
@@ -4229,11 +4256,13 @@ function wire() {
       if (dir.includes('e')) {
         const w = Math.max(MIN_W, Math.round(start.w + dx / camera.z));
         target.width = { mode: 'fixed', value: w };
+        boardChanged();
         el.style.width = w + 'px'; el.style.maxWidth = 'none';
       }
       if (dir.includes('s')) {
         const hh = Math.max(MIN_H, Math.round(start.h + dy / camera.z));
         target.height = { mode: 'fixed', value: hh };
+        boardChanged();
         el.style.height = hh + 'px';
       }
       measure(); renderArrows();
@@ -4343,6 +4372,7 @@ function wire() {
       const w = { ...target.width }, hh = { ...target.height };
       target.width = start.width;
       target.height = start.height;
+      boardChanged();
       Atlas.apply({ type: 'resizeCard', cardId: target.id, width: w, height: hh });
     }
     mode = null; target = null;
