@@ -149,6 +149,11 @@ async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item)
       fail('bad_request', 'Unlink the project’s what changed? products first, so their tokens are revoked');
     if (project.whatChangedLease && project.whatChangedLease.until > Date.now())
       fail('bad_request', 'A change to its what changed? products is still going. Try again in a minute.');
+    if (project.whatChangedOpen?.length)
+      fail(
+        'bad_request',
+        'An Enable releases did not finish, and what changed? may still hold a token for it. KRNL OS is revoking it: try again later.',
+      );
     if (await linkOf(ctx, project._id)) fail('bad_request', 'Unlink the project’s docs first, on its Docs page, so the token is revoked');
     if (project.whatsTrueLease && project.whatsTrueLease.until > Date.now())
       fail('bad_request', 'A change to its docs link is still going. Try again in a minute.');

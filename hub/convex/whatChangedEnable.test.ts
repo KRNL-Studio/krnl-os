@@ -9,6 +9,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { seal, unseal } from './lib/whatChanged';
 import { MAX_PRODUCTS, linksOf } from './whatChanged';
+import { runDueJobs } from '../server/engine/runtime';
 import { setup } from '../tests/setup';
 import { CHANGES, OS, S1, S2, enableEnv, routedFetch, whatChanged, workosStub, type Standin } from '../tests/helpers/provisioning';
 
@@ -279,8 +280,12 @@ test('Enable makes the product and token, and saves the link as a manual link is
     workspaceId: w.personal,
     krnlProject: { id: w.projectId, name: 'Cube Arena', url: `${OS}/w/${w.workspaceId}/p/${w.projectId}/releases` },
     slug: 'cube-arena',
+    // Each enable names itself, so a token whose answer is lost can still be ended (KOB-119).
+    enableId: expect.stringMatching(/^[0-9a-f-]{36}$/),
   });
   const [token] = w.standin.liveTokens();
+  // Settled by the save that keeps the token.
+  expect(await openEnables(w)).toEqual([]);
   const link = await w.stored();
   expect(link).toEqual({ origin: CHANGES, productId: made.productId, credential: expect.any(String), tokenId: token.id, workspaceId: w.personal, name: 'Cube Arena', slug: 'cube-arena', change: expect.any(String) });
   // Sealed as a manual link is, and bound to the project.
@@ -303,6 +308,7 @@ test('the address and workspace come from the person, the project name and addre
   expect(w.standin.calls[0].args).toEqual({
     workspaceId: w.personal,
     krnlProject: { id: w.projectId, name: 'Cube Arena 2', url: `${OS}/w/${w.workspaceId}/p/${w.projectId}/releases` },
+    enableId: expect.stringMatching(/^[0-9a-f-]{36}$/),
   });
   expect(w.standin.products[0].slug).toBe('cube-arena-2');
 });
@@ -1072,4 +1078,114 @@ test('a person who keeps asking is slowed down before WorkOS or what changed? ar
   expect(w.workos.calls.length).toBe(40 - refused);
   // Someone else is not held up by it.
   await w.bea.action(api.whatChanged.products, { projectId: w.projectId });
+});
+
+/* ---- An enable that does not settle (KOB-119) ---- */
+
+const openEnables = async (w: World) => (await w.t.run((ctx) => ctx.db.get('projects', w.projectId)))!.whatChangedOpen ?? [];
+
+/** what changed? does `command` and its answer goes missing (`after`), or the request never reaches it (`before`), as
+ *  a cut connection would, the next `times` times. */
+function cut(w: World, command: string, when: 'before' | 'after', times = 1) {
+  const original = w.standin.handle;
+  let left = times;
+  w.standin.handle = async (request: Request) => {
+    const body = await request.clone().json().catch(() => ({}));
+    const hit = body.command === command && left > 0;
+    if (hit) left--;
+    if (hit && when === 'before') throw new TypeError('fetch failed');
+    const response = await original(request);
+    if (hit) throw new TypeError('fetch failed');
+    return response;
+  };
+}
+
+test('an enable whose answer is lost ends the token what changed? made for it, and saves no link', async () => {
+  const w = await world();
+  cut(w, 'product.enable', 'after');
+  expect((await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)))).code).toBe('service_unreachable');
+  // what changed? made a token KRNL OS never saw, and KRNL OS ended it by the enable's id.
+  expect(w.standin.tokens).toHaveLength(1);
+  expect(w.standin.liveTokens()).toEqual([]);
+  expect(commands(w.standin)).toEqual(['product.enable', 'token.revoke']);
+  expect(w.standin.calls.at(-1)).toMatchObject({ args: { workspaceId: w.personal, enableId: w.standin.tokens[0].enableId } });
+  expect(w.standin.calls.at(-1)!.identity).toMatchObject({ sub: PEOPLE.asha.sub });
+  expect(await w.links()).toEqual([]);
+  expect(await openEnables(w)).toEqual([]);
+  // Pressing Enable again works as ever.
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  expect(w.standin.liveTokens()).toHaveLength(1);
+  expect(unseal((await w.stored()).credential, w.projectId)).toBe(w.standin.liveTokens()[0].token);
+});
+
+test('an enable that never reached what changed? is ended there too, so it cannot make a token if it arrives late', async () => {
+  const w = await world();
+  cut(w, 'product.enable', 'before');
+  await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  expect(w.standin.tokens).toEqual([]);
+  const ended = w.standin.calls.at(-1)!.args as { enableId: string };
+  expect(w.standin.ended.has(`${w.personal}:${ended.enableId}`)).toBe(true);
+  expect(await openEnables(w)).toEqual([]);
+});
+
+test('a cleanup revoke that fails once is tried again, and the token ends revoked', async () => {
+  const w = await world();
+  const original = w.standin.handle;
+  // The moment what changed? answers the enable, the change's time is up and another takes the project, so the link
+  // cannot be kept; then the first revoke is cut off before it arrives.
+  w.standin.handle = async (request: Request) => {
+    const body = await request.clone().json().catch(() => ({}));
+    const response = await original(request);
+    if (body.command === 'product.enable')
+      await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'newer', until: Date.now() + 60_000 } }));
+    return response;
+  };
+  cut(w, 'token.revoke', 'before');
+  await expect(w.asha.action(api.whatChanged.enable, enableArgs(w))).rejects.toThrow(/still going/);
+  expect(commands(w.standin)).toEqual(['product.enable', 'token.revoke']);
+  expect(w.standin.tokens).toHaveLength(1);
+  expect(w.standin.liveTokens()).toEqual([]);
+  expect(await w.links()).toEqual([]);
+  expect(await openEnables(w)).toEqual([]);
+});
+
+test('an enable nothing could end stays recorded, the project cannot be deleted for good, and a later try ends it', async () => {
+  const w = await world();
+  cut(w, 'product.enable', 'after');
+  cut(w, 'token.revoke', 'before', 3);
+  await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  expect(w.standin.liveTokens()).toHaveLength(1);
+  const [open] = await openEnables(w);
+  expect(open).toMatchObject({ origin: CHANGES, workspaceId: w.personal, subject: PEOPLE.asha.sub, tries: 0 });
+
+  await w.asha.mutation(api.projects.update, { projectId: w.projectId, status: 'archived' });
+  const remove = () => w.asha.mutation(api.deleteForever.remove, { target: { kind: 'project', id: w.projectId }, confirm: 'Cube Arena' });
+  await expect(remove()).rejects.toThrow(/did not finish/);
+
+  // Once the enable's lease is over, the try booked for then ends it, in Asha's name.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.now() + 3 * 60_000 + 10_000);
+  await runDueJobs();
+  expect(w.standin.liveTokens()).toEqual([]);
+  expect(w.standin.calls.at(-1)).toMatchObject({ command: 'token.revoke', args: { enableId: open.id }, identity: { sub: PEOPLE.asha.sub } });
+  expect(await openEnables(w)).toEqual([]);
+  vi.useRealTimers();
+  await remove();
+});
+
+test('a later try that fails books the next, and keeps going until one works', async () => {
+  const w = await world();
+  cut(w, 'product.enable', 'after');
+  cut(w, 'token.revoke', 'before', 6);
+  await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.now() + 3 * 60_000 + 10_000);
+  await runDueJobs();
+  expect((await openEnables(w))[0].tries).toBe(1);
+  expect(w.standin.liveTokens()).toHaveLength(1);
+  vi.setSystemTime(Date.now() + 5 * 60_000 + 1000);
+  await runDueJobs();
+  expect(await openEnables(w)).toEqual([]);
+  expect(w.standin.liveTokens()).toEqual([]);
+  vi.useRealTimers();
 });

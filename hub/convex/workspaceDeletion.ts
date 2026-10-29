@@ -52,8 +52,13 @@ export const schedule = mutation({
     const { rows: linked } = await takeVisible(
       ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', workspaceId)),
       1,
-      (p) => linksOf(p).length > 0,
+      (p) => linksOf(p).length > 0 || !!p.whatChangedOpen?.length,
     );
+    if (linked[0] && !linksOf(linked[0]).length)
+      fail(
+        'bad_request',
+        `An Enable releases in ${linked[0].name} did not finish, and what changed? may still hold a token for it. KRNL OS is revoking it: try again later.`,
+      );
     if (linked[0])
       fail(
         'bad_request',
