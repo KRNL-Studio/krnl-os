@@ -59,6 +59,12 @@ export const schedule = mutation({
         'bad_request',
         `Unlink ${linked[0].name}’s what changed? products first, on its Releases page, so their tokens are revoked`,
       );
+    const docs = await ctx.db.query('whatsTrueLinks').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).first();
+    if (docs)
+      fail(
+        'bad_request',
+        `Unlink ${(await ctx.db.get('projects', docs.projectId))?.name ?? 'each project'}’s docs first, on its Docs page, so the token is revoked`,
+      );
     const user = await requireUser(ctx);
     const now = Date.now();
     const at = now + WORKSPACE_GRACE_MS;

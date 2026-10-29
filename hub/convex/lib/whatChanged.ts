@@ -82,11 +82,17 @@ export const MIN_SECRET_BYTES = 32;
 /** What WHAT_CHANGED_ORIGIN and WHAT_CHANGED_SECRET say: the one what changed? this KRNL OS works with and the
  *  secrets they share (comma separated during a rotation; the first signs). Unset is `unset`. A value that cannot
  *  be used names the variable at fault, never its value: a half-working hand-off is worse than a closed one. */
-export function handOff(
-  env: Record<string, string | undefined> = process.env,
+export function handOff(env: Record<string, string | undefined> = process.env) {
+  return handOffFrom(env.WHAT_CHANGED_ORIGIN, env.WHAT_CHANGED_SECRET);
+}
+/** An app's origin and the secrets KRNL OS shares with it, as `handOff` reads them for what changed? and
+ *  `whatsTrueHandOff` (lib/whatsTrue.ts) for what's true?. */
+export function handOffFrom(
+  rawOrigin: string | undefined,
+  rawSecrets: string | undefined,
 ): { ok: true; origin: string; secrets: string[] } | { ok: false; problem: 'unset' | 'origin' | 'secret' } {
-  const origin = env.WHAT_CHANGED_ORIGIN?.trim();
-  const secrets = (env.WHAT_CHANGED_SECRET ?? '')
+  const origin = rawOrigin?.trim();
+  const secrets = (rawSecrets ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);

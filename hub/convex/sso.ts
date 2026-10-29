@@ -1,4 +1,4 @@
-// The database half of the sign-in hand-off to what changed? (server/sso.ts has the routes).
+// The database half of the sign-in hand-off to what changed? and what's true? (server/sso.ts has the routes).
 //
 // A code is made when a signed-in person is sent back to the other app, and traded for an ID token by
 // that app's server. It works once, for 60 seconds. Only its hash is kept here.
@@ -7,7 +7,7 @@ import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
 import { internalMutation } from './_generated/server';
 import { callerKey } from './keys';
-import { SSO_CLIENT_ID, SSO_CODE_SECONDS } from '../shared/sso';
+import { SSO_CODE_SECONDS, WHAT_CHANGED_CLIENT_ID, WHATS_TRUE_CLIENT_ID } from '../shared/sso';
 
 const LIFETIME = SSO_CODE_SECONDS * 1000;
 /** Codes nobody traded are removed by the next code that is made, this many at a time. */
@@ -28,22 +28,25 @@ const limiter = new RateLimiter(components.rateLimiter, {
 const CLIENT = { token: 'ssoToken', check: 'ssoCheck', revoke: 'ssoRevoke' } as const;
 
 /** Counts one request. `caller`: by network address, before anything about the request is believed
- *  (authorize and resume are only ever counted this way). `client`: by the client, once it has authenticated. */
+ *  (authorize and resume are only ever counted this way). `client`: by the client named in `client`, once it
+ *  has authenticated. */
 export const limit = internalMutation({
   args: {
     action: v.union(v.literal('authorize'), v.literal('token'), v.literal('check'), v.literal('revoke')),
     stage: v.union(v.literal('caller'), v.literal('client')),
+    client: v.optional(v.union(v.literal(WHAT_CHANGED_CLIENT_ID), v.literal(WHATS_TRUE_CLIENT_ID))),
   },
   returns: v.union(v.object({ ok: v.literal(true) }), v.object({ ok: v.literal(false), retryAfter: v.number() })),
-  handler: async (ctx, { action, stage }) => {
+  handler: async (ctx, { action, stage, client }) => {
     if (action === 'authorize') {
       if (stage !== 'caller') throw new Error('Authorize is only limited by caller');
       const status = await limiter.limit(ctx, 'ssoAuthorize', { key: await callerKey(ctx) });
       return status.ok ? { ok: true as const } : { ok: false as const, retryAfter: status.retryAfter ?? MINUTE };
     }
+    if (stage === 'client' && !client) throw new Error('A client is limited by its client id');
     const spent =
       stage === 'client'
-        ? [await limiter.limit(ctx, CLIENT[action], { key: SSO_CLIENT_ID })]
+        ? [await limiter.limit(ctx, CLIENT[action], { key: client })]
         : [await limiter.limit(ctx, 'ssoCaller', { key: await callerKey(ctx) }), await limiter.limit(ctx, 'ssoAll')];
     const refused = spent.find((status) => !status.ok);
     return refused ? { ok: false as const, retryAfter: refused.retryAfter ?? MINUTE } : { ok: true as const };

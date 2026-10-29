@@ -376,6 +376,8 @@ export default defineSchema({
     // The change to those links going on now, if any (whatChanged.ts claim): one at a time per project.
     // `productId` is the product it changes, when that is one the project has already (KOB-35).
     whatChangedLease: v.optional(v.object({ id: v.string(), until: v.number(), productId: v.optional(v.string()) })),
+    // The change to its what's true? link going on now, if any (whatsTrue.ts claim): one at a time per project.
+    whatsTrueLease: v.optional(v.object({ id: v.string(), until: v.number() })),
     workspaceId: v.id('workspaces'),
     name: v.string(),
     key: v.string(), // issue prefix: "VAL" -> VAL-12
@@ -659,9 +661,11 @@ export default defineSchema({
 
   issueActivity: defineTable({
     issueId: v.id('issues'),
-    // Who did it. A change GitHub made (docs/github.md) has no member, and says so in `github`.
+    // Who did it. A change GitHub made (docs/github.md) has no member, and says so in `github`; one a linked service
+    // made (what's true?, docs/whats-true.md) says so in `source`.
     authorId: v.optional(v.id('members')),
     github: v.optional(v.object({ login: v.optional(v.string()), url: v.string() })),
+    source: v.optional(v.object({ name: v.string(), url: v.string() })),
     kind: v.union(v.literal('comment'), v.literal('change')),
     body: v.string(),
   }).index('by_issueId', ['issueId']),
@@ -930,6 +934,36 @@ export default defineSchema({
     .index('by_projectId_and_repoId_and_mergedAt', ['projectId', 'repoId', 'mergedAt']),
 
   // Webhook deliveries already handled, so a redelivery does nothing. Kept a week.
+  /* what's true? (docs/whats-true.md). The product a project's docs are kept true in: at most one per project, in its
+     own table so a project sent to a browser never carries its token. */
+  whatsTrueLinks: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    origin: v.string(),
+    productId: v.string(),
+    // The product's token, sealed to the project (lib/whatsTrue.ts). It never leaves the server.
+    credential: v.string(),
+    // There when KRNL OS made the product and token itself (Enable docs): the token's id and the what's true?
+    // workspace it is in, which revoking it needs. A link made by hand has neither.
+    tokenId: v.optional(v.string()),
+    remoteWorkspaceId: v.optional(v.string()),
+    name: v.string(),
+    slug: v.string(),
+    // Who linked it. Issues what's true? opens are filed as theirs while they may file issues here.
+    enabledBy: v.id('members'),
+  })
+    .index('by_projectId', ['projectId'])
+    .index('by_workspaceId', ['workspaceId']),
+  // Each event what's true? sent and what it came to, so a repeat is answered the same and acted on once. A close
+  // finds the issue its record opened here.
+  whatsTrueEvents: defineTable({
+    projectId: v.id('projects'),
+    eventId: v.string(),
+    issueId: v.optional(v.id('issues')),
+    result: v.any(),
+    at: v.number(),
+  }).index('by_projectId_and_eventId', ['projectId', 'eventId']),
+
   githubDeliveries: defineTable({ deliveryId: v.string(), at: v.number() })
     .index('by_deliveryId', ['deliveryId'])
     .index('by_at', ['at']),

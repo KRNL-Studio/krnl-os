@@ -5,6 +5,7 @@ import { READ_ACTIONS, readThatWrites } from './agentApi';
 import { limiter } from './agentLimits';
 import { REVOKED_CONNECTION } from './lib/access';
 import { SESSION } from './liveSessions';
+import { isDocsTool } from './lib/whatsTrue';
 import { createTools, unknownApiArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
 
 export const AGENT_STATUS: Record<string, number> = {
@@ -64,6 +65,12 @@ export const dispatch = internalAction({
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);
         return { result: await ctx.runAction(internal.databaseSheets.call, { tokenHash, agent, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
+      }
+      if (isDocsTool(action)) {
+        // what's true?'s docs tools: reads with the project's token, through the one list it may send (whatsTrue.ts).
+        const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
+        if (!ok) return limited(retryAfter, true);
+        return { result: await ctx.runAction(internal.whatsTrue.agentCall, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       if (RICH.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });

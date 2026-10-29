@@ -8,9 +8,12 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf
 const doc = read('../../docs/self-hosting.md');
 
 /** Every name in the source that looks like an environment variable, however it is read (env.X, env['X'],
- *  a list of names, destructuring), less the constants the file declares itself. */
+ *  a list of names, destructuring), less the constants the file declares or imports. */
 function variables(source: string) {
-  const declared = new Set([...source.matchAll(/\bconst ([A-Z][A-Z0-9_]+)\b/g)].map((m) => m[1]));
+  const imported = [...source.matchAll(/\bimport\s*\{([^}]*)\}/g)].flatMap((m) =>
+    m[1].split(',').map((x) => x.trim().split(/\s+/)[0]),
+  );
+  const declared = new Set([...[...source.matchAll(/\bconst ([A-Z][A-Z0-9_]+)\b/g)].map((m) => m[1]), ...imported]);
   return [...new Set(source.match(/\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g))].filter((name) => !declared.has(name));
 }
 

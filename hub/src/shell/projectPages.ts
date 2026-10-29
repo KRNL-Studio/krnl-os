@@ -1,4 +1,4 @@
-import { CircleDot, FileText, Hash, LayoutDashboard, MapPin, ScrollText, Waypoints, type LucideIcon } from 'lucide-react';
+import { CircleDot, FileCheck2, FileText, Hash, LayoutDashboard, MapPin, ScrollText, Waypoints, type LucideIcon } from 'lucide-react';
 import type { Perms } from '../../convex/lib/access';
 
 export type ProjectPage = {
@@ -23,6 +23,15 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
       tone: 'text-room-issues!',
       show: perms.issues !== 'none',
       to: `${root}/issues`,
+    },
+    // The docs what's true? keeps true (convex/whatsTrue.ts). Anyone who can see the project's knowledge reads them.
+    {
+      key: 'product-docs',
+      label: 'Product docs',
+      icon: FileCheck2,
+      tone: 'text-room-docs!',
+      show: perms.docs !== 'none',
+      to: `${root}/product-docs`,
     },
     {
       key: 'releases',

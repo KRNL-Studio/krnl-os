@@ -180,6 +180,8 @@ describe('what each root takes with it', () => {
       'roomCodes',
       'runs',
       'sites',
+      'whatsTrueEvents',
+      'whatsTrueLinks',
       'workingRules',
     ]);
     const reached = reachableFrom('projects');

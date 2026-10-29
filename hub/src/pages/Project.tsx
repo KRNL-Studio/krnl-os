@@ -17,6 +17,7 @@ import { IssueDetail } from '@/issues/IssueDetail';
 import { ChangelogPage } from '@/github/ChangelogPage';
 import { ReleasesPage } from '@/releases/ReleasesPage';
 import { ReleaseDetail } from '@/releases/ReleaseDetail';
+import { ProductDocsPage } from '@/productDocs/ProductDocsPage';
 import { DocsPage } from '@/docs/DocsPage';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
@@ -53,6 +54,7 @@ export function ProjectPage() {
       <Route path="changelog" element={<ChangelogPage />} />
       <Route path="releases" element={<ReleasesPage />} />
       <Route path="releases/:releaseId" element={<ReleaseDetail />} />
+      <Route path="product-docs" element={<ProductDocsPage />} />
       <Route path="devmode" element={<Suspense fallback={<PageHeader title="Opening dev mode…" />}><DevmodePage /></Suspense>} />
       <Route path="docs" element={<DocsPage />} />
       <Route path="databases/:databaseId/rows/:rowId" element={<Suspense fallback={<PageHeader title="Opening row…" />}><RowPage /></Suspense>} />

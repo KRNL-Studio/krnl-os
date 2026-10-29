@@ -818,6 +818,23 @@ export type GitHubCause = { login?: string; url: string; what: string };
  * activity as GitHub's, with no member. The caller decides the move is forward only.
  */
 export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, cause: GitHubCause) {
+  await moveFromOutside(ctx, issue, status, { github: { login: cause.login, url: cause.url } }, cause.what, 'on GitHub');
+}
+
+/** A linked service moves an issue it opened (what's true?, docs/whats-true.md). Written on the activity as the
+ *  service's, with no member, and linked to the record that moved it. */
+export async function moveFromService(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, source: { name: string; url: string }, what: string) {
+  await moveFromOutside(ctx, issue, status, { source }, what, `in ${source.name}`);
+}
+
+async function moveFromOutside(
+  ctx: MutationCtx,
+  issue: Doc<'issues'>,
+  status: Status,
+  by: { github: { login?: string; url: string } } | { source: { name: string; url: string } },
+  what: string,
+  where: string,
+) {
   // A pull request event cannot stand in for the queue's independent review.
   if (openQueueJob(issue)) return;
   if (issue.status === status) return;
@@ -829,9 +846,9 @@ export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, sta
   });
   await recountChildren(ctx, issue.parentId);
   await addActivity(ctx, issue._id, {
-    github: { login: cause.login, url: cause.url },
+    ...by,
     kind: 'change',
-    body: `moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[status]}: ${cause.what}`,
+    body: `moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[status]}: ${what}`,
   });
   // Done, or In review because a merge left a "Done when" list to confirm: either way its creator hears.
   if (status === 'done' || status === 'in_review') {
@@ -840,7 +857,7 @@ export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, sta
       workspaceId: issue.workspaceId,
       kind: 'comment',
       title: `${project.key}-${issue.number} ${issue.title}`,
-      preview: `${STATUS_LABEL[status]} on GitHub: ${cause.what}`,
+      preview: `${STATUS_LABEL[status]} ${where}: ${what}`,
       issueId: issue._id,
     });
   }

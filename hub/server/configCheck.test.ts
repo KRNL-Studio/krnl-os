@@ -243,3 +243,146 @@ test('every listed hand-off secret must be at least 32 bytes, and the check neve
   expect(second.join('')).not.toContain(good);
   expect(await check(' , ')).toEqual([expect.stringMatching(/^WHAT_CHANGED_SECRET has no secret in it/)]);
 });
+
+/* ---- what's true? ---- */
+
+/** A production environment that uses what's true? as well, with its hand-off and its key. */
+const withWhatsTrue = (over: Record<string, string> = {}): Record<string, string> => ({
+  ...production(),
+  WHATS_TRUE_ORIGIN: 'https://true.krnl.studio',
+  WHATS_TRUE_SECRET: Buffer.alloc(32, 5).toString('base64'),
+  WHATS_TRUE_ENCRYPTION_KEY: Buffer.alloc(32, 6).toString('base64'),
+  ...over,
+});
+
+test("what's true? is not asked about until one of its variables is set, and then its service is asked too", async () => {
+  asked.length = 0;
+  expect(await checkConfig(production(), { fetch: recording })).toEqual([]);
+  expect(asked).toEqual(['https://changes.krnl.studio/']);
+
+  asked.length = 0;
+  expect(await checkConfig(withWhatsTrue(), { fetch: recording })).toEqual([]);
+  expect(asked.sort()).toEqual(['https://changes.krnl.studio/', 'https://true.krnl.studio/']);
+
+  // Any one of them is enough to ask for its key on production, and to ask its service.
+  for (const name of ['WHATS_TRUE_ORIGINS', 'WHATS_TRUE_ORIGIN', 'WHATS_TRUE_SECRET']) {
+    const env = { ...production(), [name]: 'https://true.krnl.studio' };
+    const problems = await checkConfig(env, {
+      fetch: async (input) => new Response('', { status: addressOf(input).includes('true') ? 503 : 200 }),
+    });
+    expect(problems, name).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^WHATS_TRUE_ENCRYPTION_KEY is not set\. It is for keeping what's true\? tokens safe/),
+        expect.stringMatching(
+          /^The what's true\? service at https:\/\/true\.krnl\.studio answered 503, so linking docs/,
+        ),
+      ]),
+    );
+  }
+  // A preview deployment does not need the key.
+  const noKey = withWhatsTrue();
+  delete noKey.WHATS_TRUE_ENCRYPTION_KEY;
+  expect(await checkConfig({ ...noKey, VERCEL_ENV: 'preview' }, { fetch: up })).toEqual([]);
+  expect(await checkConfig(noKey, { fetch: up })).toEqual([
+    expect.stringMatching(/^WHATS_TRUE_ENCRYPTION_KEY is not set\./),
+  ]);
+});
+
+test('WHATS_TRUE_ENCRYPTION_KEY must be 32 bytes in base64, and is never printed', async () => {
+  const problems = await checkConfig(withWhatsTrue({ WHATS_TRUE_ENCRYPTION_KEY: 'leak-marker-key' }), { fetch: up });
+  expect(problems).toEqual([expect.stringMatching(/^WHATS_TRUE_ENCRYPTION_KEY is not 32 bytes in base64\./)]);
+  expect(problems.join('')).not.toContain('leak-marker');
+});
+
+test("signing in to what's true? needs its origin and its secret together, or neither", async () => {
+  const secret = Buffer.alloc(32, 5).toString('base64');
+  const onlyOrigin = await checkConfig(withWhatsTrue({ WHATS_TRUE_SECRET: '' }), { fetch: up });
+  expect(onlyOrigin).toEqual([
+    expect.stringMatching(
+      /^WHATS_TRUE_ORIGIN is set but WHATS_TRUE_SECRET is not\. Set both, or neither, or people cannot sign in to what's true\? through KRNL OS, and Enable docs is off\./,
+    ),
+  ]);
+  const onlySecret = await checkConfig(withWhatsTrue({ WHATS_TRUE_ORIGIN: ' ' }), { fetch: up });
+  expect(onlySecret).toEqual([expect.stringMatching(/^WHATS_TRUE_SECRET is set but WHATS_TRUE_ORIGIN is not\./)]);
+  expect(onlySecret.join('\n')).not.toContain(secret);
+  // Neither is fine, with only the key set.
+  expect(await checkConfig(withWhatsTrue({ WHATS_TRUE_ORIGIN: '', WHATS_TRUE_SECRET: '' }), { fetch: up })).toEqual([]);
+});
+
+test("the what's true? hand-off origin must be an https origin that is approved", async () => {
+  const check = (origin: string, extra?: string) =>
+    checkConfig(withWhatsTrue({ WHATS_TRUE_ORIGIN: origin, ...(extra ? { WHATS_TRUE_ORIGINS: extra } : {}) }), {
+      fetch: up,
+    });
+  for (const bad of ['http://leak-marker.example', 'https://leak-marker.example/', 'leak-marker.example']) {
+    const problems = await check(bad);
+    expect(problems, bad).toEqual([
+      expect.stringMatching(/^WHATS_TRUE_ORIGIN is not an https origin such as https:\/\/true\.krnl\.studio/),
+    ]);
+    expect(problems.join(''), bad).not.toContain('leak-marker');
+  }
+  expect(await check('https://true.example.com')).toEqual([
+    expect.stringMatching(
+      /^WHATS_TRUE_ORIGIN is not one of the approved what's true\? origins\. Add it to WHATS_TRUE_ORIGINS too\./,
+    ),
+  ]);
+  // Approving what changed?'s origin does not approve it for what's true?.
+  expect(
+    await checkConfig(
+      withWhatsTrue({
+        WHATS_TRUE_ORIGIN: 'https://true.example.com',
+        WHAT_CHANGED_ORIGINS: 'https://true.example.com',
+      }),
+      { fetch: up },
+    ),
+  ).toEqual([expect.stringMatching(/^WHATS_TRUE_ORIGIN is not one of the approved what's true\? origins/)]);
+  expect(await check('https://true.example.com', 'https://true.example.com')).toEqual([]);
+});
+
+test("every listed what's true? secret must be at least 32 bytes, and the check never prints one", async () => {
+  const good = Buffer.alloc(32, 5).toString('base64');
+  const check = (secret: string) => checkConfig(withWhatsTrue({ WHATS_TRUE_SECRET: secret }), { fetch: up });
+  expect(await check('y'.repeat(32))).toEqual([]);
+  const short = await check('y'.repeat(31));
+  expect(short).toEqual([expect.stringMatching(/^WHATS_TRUE_SECRET is shorter than 32 bytes/)]);
+  expect(short.join('')).not.toContain('yyyyyyyy');
+  const second = await check(`${good},too-short-to-use`);
+  expect(second).toEqual([expect.stringMatching(/^WHATS_TRUE_SECRET \(the second one\) is shorter than 32 bytes/)]);
+  expect(second.join('')).not.toContain('too-short-to-use');
+  expect(await check(' , ')).toEqual([expect.stringMatching(/^WHATS_TRUE_SECRET has no secret in it/)]);
+});
+
+test('origins added in WHATS_TRUE_ORIGINS are checked, and one that could never be approved is reported and not asked', async () => {
+  asked.length = 0;
+  const problems = await checkConfig(
+    withWhatsTrue({ WHATS_TRUE_ORIGINS: 'https://true.example.com,http://true.example.com' }),
+    { fetch: recording },
+  );
+  expect(problems).toEqual([
+    expect.stringContaining('WHATS_TRUE_ORIGINS has "http://true.example.com", which is not an https origin'),
+  ]);
+  expect(asked.sort()).toEqual([
+    'https://changes.krnl.studio/',
+    'https://true.example.com/',
+    'https://true.krnl.studio/',
+  ]);
+});
+
+test('the two apps may not share a secret, and the check never prints it', async () => {
+  const shared = Buffer.alloc(32, 4).toString('base64');
+  const env = withWhatsTrue({
+    WHAT_CHANGED_ORIGIN: 'https://changes.krnl.studio',
+    WHAT_CHANGED_SECRET: shared,
+    WHATS_TRUE_SECRET: `${Buffer.alloc(32, 5).toString('base64')},${shared}`,
+  });
+  const problems = await checkConfig(env, { fetch: up });
+  expect(problems).toEqual([
+    expect.stringMatching(
+      /^WHATS_TRUE_SECRET has a secret that is in WHAT_CHANGED_SECRET too\. Each app needs its own/,
+    ),
+  ]);
+  expect(problems.join('')).not.toContain(shared);
+  expect(
+    await checkConfig({ ...env, WHATS_TRUE_SECRET: Buffer.alloc(32, 5).toString('base64') }, { fetch: up }),
+  ).toEqual([]);
+});

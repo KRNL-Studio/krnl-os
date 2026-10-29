@@ -89,6 +89,12 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`knowledge_search`](#knowledge_search) | reads | read | yes |
 | [`knowledge_fetch`](#knowledge_fetch) | reads | read | yes |
 | [`docs_page`](#docs_page) | reads | read | yes |
+| [`docs_list`](#docs_list) | reads | read | yes |
+| [`docs_get`](#docs_get) | reads | read | yes |
+| [`docs_check`](#docs_check) | reads | read | yes |
+| [`stale_list`](#stale_list) | reads | read | yes |
+| [`facts_get`](#facts_get) | reads | read | yes |
+| [`facts_usage`](#facts_usage) | reads | read | yes |
 | [`doc_file_remove`](#doc_file_remove) | writes | no | yes |
 | [`doc_details`](#doc_details) | reads | read | yes |
 | [`doc_metadata`](#doc_metadata) | writes | write | yes |
@@ -954,6 +960,67 @@ Read a complete paginated document library. Follow nextCursor until isDone.
 | `status` | string | no |  |
 | `docType` | string | no |  |
 | `tag` | string | no |  |
+
+## docs_list
+
+List a project's product docs from what's true?: the legal, support, changelog and internal pages in its repository (not KRNL OS pages, which docs lists), with each one's tier, review date and stale record.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `tier` | `legal` or `support` or `changelog` or `internal` | no |  |
+| `status` | `draft` or `published` or `retired` | no |  |
+
+## docs_get
+
+Read one product doc from what's true?: its text, what it covers, the facts it uses, the guard's findings and its stale records.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `docId` | string | yes |  |
+
+## docs_check
+
+Run what's true?'s guard on text before you write it into a product doc. It flags promises of times or outcomes, internal and people's names, and facts written as values. Fix every block finding before you open the pull request.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `text` | string | yes |  |
+| `tier` | `legal` or `support` or `changelog` or `internal` | yes |  |
+| `url` | string | no | Where the doc is published, if it is. |
+| `uses` | list of string | no | The fact keys the doc uses. |
+
+## stale_list
+
+List a project's stale product docs from what's true?, open first, each with why it may no longer be true. Fix one in a pull request with its issue key in the title; a person approves the fix in what's true?.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `status` | `active` or `open` or `in_progress` or `in_review` or `cleared` or `dismissed` | no |  |
+| `docId` | string | no |  |
+| `pr` | number | no |  |
+| `limit` | number | no |  |
+
+## facts_get
+
+Read a project's facts from what's true? (prices, limits, plan names), or one by its key. Reference a fact in a doc rather than writing its value.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `key` | string | no |  |
+
+## facts_usage
+
+Which product docs use a fact, and which write its value out instead of referencing it.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes |  |
+| `key` | string | yes |  |
 
 ## doc_file_remove
 

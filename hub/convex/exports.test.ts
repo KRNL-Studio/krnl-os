@@ -279,6 +279,9 @@ async function world() {
     display: 'DISPLAYSECRET-1234',
     whatChanged: 'WHATCHANGEDSECRET1234',
     whatChangedLease: 'WHATCHANGEDLEASE1234',
+    whatsTrueLease: 'WHATSTRUELEASE1234',
+    whatsTrue: 'WHATSTRUESEALED1234',
+    whatsTrueTokenId: 'WHATSTRUETOKENID1234',
     runToken: 'RUNTOKENHASH-0123456789',
     runRelease: 'RUNRELEASEHASH-0123456789',
     runClaim: 'RUNCLAIMNONCEHASH-0123456789',
@@ -382,6 +385,19 @@ async function world() {
         { origin: 'https://wc.example.com', productId: 'prod-2', credential: SECRET.whatChanged },
       ],
       whatChangedLease: { id: SECRET.whatChangedLease, until: Date.now() + 60_000 },
+      whatsTrueLease: { id: SECRET.whatsTrueLease, until: Date.now() + 60_000 },
+    });
+    await ctx.db.insert('whatsTrueLinks', {
+      workspaceId: W,
+      projectId: P1,
+      origin: 'https://true.example.com',
+      productId: `product-${A}`,
+      credential: SECRET.whatsTrue,
+      tokenId: SECRET.whatsTrueTokenId,
+      remoteWorkspaceId: 'ws_remote',
+      name: `Docs ${A}`,
+      slug: 'docs',
+      enabledBy: aliceM,
     });
     const runId = await ctx.db.insert('runs', {
       workspaceId: W,

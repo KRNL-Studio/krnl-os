@@ -60,6 +60,8 @@ export const READ_ACTIONS = new Set([
   'boards',
   'board_read',
   'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page',
+  // what's true?'s docs tools (convex/whatsTrue.ts agentCall): reads, and the guard on text.
+  'docs_list', 'docs_get', 'docs_check', 'stale_list', 'facts_get', 'facts_usage',
 ]);
 export const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet', 'board_create', 'board_add', 'board_edit']);
 const object = (value: unknown): value is Record<string, unknown> =>

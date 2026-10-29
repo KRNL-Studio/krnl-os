@@ -75,8 +75,8 @@ export function provisioning(): Provisioning | null {
 }
 
 /** An origin and nothing more, over https (or http on this machine, for development: the assertion only ever
- *  names KRNL OS, and only ever goes to what changed?). */
-function isOwnOrigin(value: string) {
+ *  names KRNL OS, and only ever goes to the app it is addressed to). */
+export function isOwnOrigin(value: string) {
   try {
     const url = new URL(value);
     const here = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
@@ -153,7 +153,7 @@ export class ProvisionError extends Error {
     readonly code = '',
     readonly detail = '',
   ) {
-    super(`what changed? provisioning ${kind}`);
+    super(`provisioning ${kind}`);
   }
 }
 
@@ -180,7 +180,8 @@ async function readCapped(response: Response) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/** One provisioning command as `who`. Returns what changed?'s `data` or throws a ProvisionError. */
+/** One provisioning command as `who`, to what changed? or what's true? (`p.origin`). Returns the app's `data` or
+ *  throws a ProvisionError. */
 export async function provisionCall(p: Provisioning, who: VerifiedPerson, command: Command, args: Record<string, unknown>): Promise<unknown> {
   const assertion = await makeAssertion(p, who);
   let response: Response;
@@ -196,7 +197,7 @@ export async function provisionCall(p: Provisioning, who: VerifiedPerson, comman
     });
   } catch (e) {
     const timedOut = e instanceof Error && e.name === 'TimeoutError';
-    console.warn('[provision] could not reach what changed?', { command, why: timedOut ? 'timeout' : 'unreachable' });
+    console.warn('[provision] could not reach the app', { origin: p.origin, command, why: timedOut ? 'timeout' : 'unreachable' });
     throw new ProvisionError(timedOut ? 'timeout' : 'down');
   }
   let raw: string | null;
@@ -214,13 +215,13 @@ export async function provisionCall(p: Provisioning, who: VerifiedPerson, comman
   }
   const answer = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
   if (!answer || typeof answer.ok !== 'boolean') {
-    console.warn('[provision] what changed? answered with something else', { command, status: response.status });
+    console.warn('[provision] the app answered with something else', { origin: p.origin, command, status: response.status });
     throw new ProvisionError('garbled', response.status);
   }
   if (!answer.ok || !response.ok) {
     const error = answer.error && typeof answer.error === 'object' ? (answer.error as Record<string, unknown>) : {};
     const code = plainCode(error.code);
-    console.warn('[provision] what changed? refused a request', { command, status: response.status, code });
+    console.warn('[provision] the app refused a request', { origin: p.origin, command, status: response.status, code });
     throw new ProvisionError('refused', response.status, code, asText(error.message).slice(0, 400));
   }
   return answer.data;
@@ -260,10 +261,11 @@ export function parseWorkspaces(data: unknown): ListedWorkspace[] {
 export type Enabled = { productId: string; name?: string; slug: string; token: string; tokenId: string };
 
 /** `product.enable`: only an answer with a well-formed token counts. Anything less saves nothing. The product's
- *  name is kept when it comes; a what changed? from before KOB-43 does not send it. */
-export function parseEnabled(data: unknown): Enabled {
+ *  name is kept when it comes; a what changed? from before KOB-43 does not send it. `token` is the app's token
+ *  shape: what changed?'s unless what's true? is asked. */
+export function parseEnabled(data: unknown, token = TOKEN): Enabled {
   if (!isRecord(data)) throw garbled();
-  if (typeof data.token !== 'string' || !TOKEN.test(data.token)) throw garbled();
+  if (typeof data.token !== 'string' || !token.test(data.token)) throw garbled();
   if (typeof data.slug !== 'string' || !SLUG.test(data.slug)) throw garbled();
   const name = data.name === undefined ? undefined : short(data.name);
   return { productId: short(data.productId), ...(name ? { name } : {}), slug: data.slug, token: data.token, tokenId: short(data.tokenId) };
