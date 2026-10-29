@@ -265,16 +265,21 @@ const DEVICE_AGENT = /^(claude-code|claude|codex|cursor|gemini|opencode|agent|fe
 /** A device's key does not make up names (KOB-13). Sessions used to invent one each to tell themselves apart, and
  *  every one stayed a member. A key set up on a device makes its tools' agents at that device (claude-code@rog,
  *  codex@rog), and an invited key its one identity. Named agents are added on the Agents page, and sessions are told
- *  apart by their session. A key an admin made by hand has no device, and names its agents as its maker set it up. */
+ *  apart by their session. A key an admin made by hand has no device: its first name is its own, and after that it
+ *  makes only its tools at the device that name is at, as a device's key does. */
 async function assertMayName(ctx: Ctx, key: Doc<'apiKeys'>, name: string) {
   if (key.invited) {
     const first = await keyAgents(ctx, key._id, key.workspaceId).first();
     if (first) fail('forbidden', `This key is ${first.name}. It cannot speak as a new name, ${name}.`);
     return;
   }
-  const device = (await ctx.db.query('pairings').withIndex('by_keyId', (q) => q.eq('keyId', key._id)).first())?.device;
-  if (!device || DEVICE_AGENT.exec(name)?.[2].toLowerCase() === device.toLowerCase()) return;
+  const paired = (await ctx.db.query('pairings').withIndex('by_keyId', (q) => q.eq('keyId', key._id)).first())?.device;
   const known = (await keyAgents(ctx, key._id, key.workspaceId).take(10)).map((m) => m.name);
+  // A key made by hand takes its device from the agents it has; with none yet, the first name is its own.
+  const device = paired ?? known.map((n) => DEVICE_AGENT.exec(n)?.[2]).find(Boolean);
+  if (!paired && !known.length) return;
+  if (device && DEVICE_AGENT.exec(name)?.[2].toLowerCase() === device.toLowerCase()) return;
+  if (!device) fail('forbidden', `This key is ${known.join(', ')}. It cannot speak as a new name, ${name}. Add a named agent on the Agents page.`);
   fail(
     'forbidden',
     `${name} is not an agent on this device, and a device's key does not make up names.${known.length ? ` It speaks as ${known.join(', ')}.` : ''} Use the name of the tool at the device, like claude-code@${device}: each Claude Code session is told apart by its session. Add a named agent on the Agents page.`,
