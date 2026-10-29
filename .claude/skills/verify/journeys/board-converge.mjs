@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 
 /* Two browser pages on one board, as two tabs of one person (or two people) would be (KOB-33).
-   1. Both type into the same card's text within a second. Each page, and a third that opens
-      afterwards from the stored board, must show the same words: the ones the server kept.
+   1. Both add words to the same card's text within a second, three times (KOB-101). Each page, and
+      a third that opens afterwards from the stored board, must show both pages' words every time.
+      Then one writes at the start and the other at the end, and Undo in each page takes out only
+      that page's words.
    2. Both press "Note" at once, so each makes a card in the same place. No two cards may overlap
       in either page, nor in a third that replays the stored board.
    3. The card's "Add component" list does not offer "HTML widget", which the web cannot show.
@@ -86,36 +88,59 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await pageB.screenshot({ path: a.replace(/-a\.png$/, '-b.png') });
   };
 
-  // 1. The same card's text, typed in both pages at once.
-  const typeInto = async (p, text) => {
+  // 1. The same card's text, added to in both pages at once (KOB-101).
+  const typeAt = async (p, key, text) => {
     const target = frameOf(p).locator('[data-k="k1"] [data-edit="text"]');
     // A card is selected by the first click; the second puts the caret in its text.
     await target.click();
     await p.waitForTimeout(300);
     await target.click();
     await frameOf(p).waitForFunction(() => !!document.activeElement?.closest?.('[contenteditable]'), null, { timeout: 5000 });
-    await p.keyboard.press('Control+A');
+    await p.keyboard.press(key);
     await p.keyboard.type(text, { delay: 15 });
   };
-  await Promise.all([typeInto(pageA, 'Text from A'), typeInto(pageB, 'Text from B')]);
-  await quiet();
-  const a1 = await look(pageA);
-  const b1 = await look(pageB);
+  const leave = (p) => p.keyboard.press('Escape').then(() => p.keyboard.press('Escape'));
+  const agree = async (what) => {
+    const [a, b] = await Promise.all([look(pageA), look(pageB)]);
+    const pageC = await page.context().newPage();
+    await open(pageC);
+    const c = await look(pageC);
+    await pageC.close();
+    console.log(JSON.stringify({ step: what, a: a.text, b: b.text, openedLater: c.text }));
+    check(b.text === a.text, `${what}: A shows ${JSON.stringify(a.text)} and B shows ${JSON.stringify(b.text)}`);
+    check(c.text === a.text, `${what}: the pages show ${JSON.stringify(a.text)} but the stored board gives ${JSON.stringify(c.text)}`);
+    check(a.shown?.trim() === a.text && b.shown?.trim() === b.text, `${what}: a page draws something other than what it holds`);
+    return a.text;
+  };
+  const rounds = [['apples', 'bananas'], ['cherries', 'dates'], ['elderberries', 'figs']];
+  for (const [i, [wa, wb]] of rounds.entries()) {
+    await Promise.all([typeAt(pageA, 'Control+End', ` ${wa}`), typeAt(pageB, 'Control+End', ` ${wb}`)]);
+    await Promise.all([leave(pageA), leave(pageB)]);
+    await quiet();
+    const text = await agree(`round ${i + 1}`);
+    check(text.includes(wa) && text.includes(wb), `round ${i + 1}: ${JSON.stringify(text)} lost a word (${wa}, ${wb})`);
+  }
   await evidence('board-converge-1-text');
-  // A third page that opens now replays what the server stored.
-  const pageC = await page.context().newPage();
-  await open(pageC);
-  const c1 = await look(pageC);
-  await pageC.screenshot({ path: (await shot('board-converge-1-text-c')) });
-  console.log(JSON.stringify({ step: 'text', a: a1.text, shownInA: a1.shown, b: b1.text, shownInB: b1.shown, openedLater: c1.text }));
-  check(['Text from A', 'Text from B'].includes(a1.text), `A holds ${JSON.stringify(a1.text)}`);
-  check(b1.text === a1.text, `A shows ${JSON.stringify(a1.text)} and B shows ${JSON.stringify(b1.text)}`);
-  check(c1.text === a1.text, `the pages show ${JSON.stringify(a1.text)} (A) and ${JSON.stringify(b1.text)} (B) but the stored board gives ${JSON.stringify(c1.text)}`);
-  check(a1.shown?.trim() === a1.text, 'what A draws is not what A holds');
-  check(b1.shown?.trim() === b1.text, 'what B draws is not what B holds');
+  const added = await look(pageA);
+
+  // At the start in A and at the end in B. Both stay; Undo in each page takes back only its own.
+  await Promise.all([typeAt(pageA, 'Control+Home', 'Start '), typeAt(pageB, 'Control+End', ' finish')]);
+  await Promise.all([leave(pageA), leave(pageB)]);
+  await quiet();
+  const ends = await agree('start and end');
+  check(ends === `Start ${added.text} finish`, `start and end: ${JSON.stringify(ends)}`);
+  const undo = (p) => frameOf(p).locator('#status').getByRole('button', { name: 'Undo', exact: true }).click();
+  await undo(pageA);
+  await quiet();
+  const undoneA = await agree('undo in A');
+  check(undoneA === `${added.text} finish`, `Undo in A should take out only "Start ": ${JSON.stringify(undoneA)}`);
+  await undo(pageB);
+  await quiet();
+  const undoneB = await agree('undo in B');
+  check(undoneB === added.text, `Undo in B should take out only " finish": ${JSON.stringify(undoneB)}`);
+  await evidence('board-converge-1-undo');
 
   // 2. Both press Note at once: each makes a card where the other does.
-  await pageC.close();
   await Promise.all([pageA, pageB].map((p) => frameOf(p).locator('#tools [data-tool="text"]').click()));
   await quiet();
   const a2 = await look(pageA);

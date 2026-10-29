@@ -173,8 +173,9 @@ function BoardPage() {
     if (ready && currentMedia) push('media', currentMedia);
   }, [ready, currentMedia, push]);
   useEffect(() => {
-    if (ready && load) push('readonly', !load.canEdit || mobile);
-  }, [ready, load?.canEdit, mobile]); // eslint-disable-line react-hooks/exhaustive-deps
+    // A phone edits too (KOB-89): gestures only move the camera, and a tap selects and writes.
+    if (ready && load) push('readonly', !load.canEdit);
+  }, [ready, load?.canEdit]); // eslint-disable-line react-hooks/exhaustive-deps
   // The board follows the app's light or dark mode, also when it changes while open.
   useEffect(() => {
     if (ready) push('dark', dark);
@@ -240,6 +241,7 @@ function BoardPage() {
         inv: o.inv,
         t: o._creationTime,
         by: names.get(o.by) ?? 'someone',
+        mine: o.by === w.me._id,
       });
     }
     if (fresh.length || !sentInitial.current) {
@@ -255,7 +257,7 @@ function BoardPage() {
       for (const [opId, t] of seen.current) if (t <= start) seen.current.delete(opId);
       setAfter(start);
     }
-  }, [ops, ready, people, push, trySnapshot, after, opened]);
+  }, [ops, ready, people, push, trySnapshot, after, opened, w.me._id]);
 
   // Install before the frame can send hello; a passive effect can miss it.
   useLayoutEffect(() => {
@@ -312,7 +314,7 @@ function BoardPage() {
           case 'hello':
             return reply({
               boardId: id,
-              canEdit: !!load?.canEdit && !mobile,
+              canEdit: !!load?.canEdit,
               media: currentMedia ?? {},
               boards: boardsForLinks,
               dark,
@@ -347,7 +349,10 @@ function BoardPage() {
               type Row = { hid: string; label: string; op: string; inv: string; by: string; _creationTime: number };
               const rows: Row[] = await backend.query(api.boards.history, { boardId: id, at }).catch(() => []);
               history = rows
-                .map((r) => JSON.stringify({ hid: r.hid, label: r.label, op: JSON.parse(r.op), inv: JSON.parse(r.inv), t: r._creationTime, by: names.get(r.by) ?? 'someone' }))
+                .map((r) =>
+                  // `mine`: Undo after a reload takes back only this person's changes (KOB-101).
+                  JSON.stringify({ hid: r.hid, label: r.label, op: JSON.parse(r.op), inv: JSON.parse(r.inv), t: r._creationTime, by: names.get(r.by) ?? 'someone', mine: r.by === w.me._id }),
+                )
                 .join('\n');
             }
             return reply(history);
@@ -419,6 +424,7 @@ function BoardPage() {
     box,
     backend,
     w.workspace._id,
+    w.me._id,
     projectId,
     trySnapshot,
     update,
@@ -487,7 +493,7 @@ function BoardPage() {
             <input
               aria-label="Board name"
               value={name}
-              readOnly={!load?.canEdit || mobile}
+              readOnly={!load?.canEdit}
               onChange={(e) => setName(e.target.value)}
               onBlur={() =>
                 name.trim() &&
@@ -504,7 +510,7 @@ function BoardPage() {
           <Button size="sm" onClick={() => command('present')} disabled={!ready}>
             <Play /> Present
           </Button>
-          {load?.canEdit && !mobile && (
+          {load?.canEdit && (
             <DropdownMenu>
               <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
                 <MoreHorizontal />
@@ -535,7 +541,9 @@ function BoardPage() {
       )}
       {mobile && !presenting && (
         <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
-          Swipe to pan · pinch to zoom · tap Present to read each card
+          {load?.canEdit
+            ? 'Swipe to pan · pinch to zoom · tap a card, then its text, to write'
+            : 'Swipe to pan · pinch to zoom · tap Present to read each card'}
         </p>
       )}
       {load === undefined ? (

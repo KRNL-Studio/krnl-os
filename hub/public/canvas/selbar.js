@@ -20,6 +20,8 @@ const Selbar = (() => {
     duplicate: '<svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
     remove: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
     reverse: '<svg viewBox="0 0 24 24"><path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4"/></svg>',
+    zoom: '<svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>',
+    label: '<svg viewBox="0 0 24 24"><path d="M5 7h14M12 7v11M9 18h6"/></svg>',
     inspect: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>',
   };
 
@@ -57,6 +59,8 @@ const Selbar = (() => {
         button(`data-textsize="${v}"`, `${name} text`, short, size === v)).join('')}</div>` : ''}
       <span class="sep"></span>
       ${many && unconnected(cards).length ? button('class="ico" data-connect', 'Connect in order', ICON.connect) : ''}
+      ${many ? '' : button('class="ico" data-connectto', `Connect to another card (${shortcutFor('connect')})`, ICON.connect)}
+      ${button('class="ico" data-zoomsel', `Zoom to selection (${shortcutFor('zoomSelection')})`, ICON.zoom)}
       ${button('class="ico" data-duplicate', many ? `Duplicate ${cards.length} cards` : 'Duplicate card', ICON.duplicate)}
       ${button('class="ico danger" data-remove', many ? `Delete ${cards.length} cards` : 'Delete card', ICON.remove)}
       <span class="sep"></span>
@@ -65,6 +69,7 @@ const Selbar = (() => {
 
   function arrowHTML() {
     return `
+      ${button('class="ico" data-labelarrow', 'Label arrow', ICON.label)}
       ${button('class="ico" data-reverse', 'Reverse arrow', ICON.reverse)}
       ${button('class="ico danger" data-remove', 'Delete arrow', ICON.remove)}`;
   }
@@ -99,6 +104,8 @@ const Selbar = (() => {
     else if (b.dataset.textsize) setTextSize(b.dataset.textsize);
     else if (b.hasAttribute('data-duplicate')) MENU.duplicate();
     else if (b.hasAttribute('data-inspect')) MENU.inspect();
+    else if (b.hasAttribute('data-connectto')) MENU.connect();
+    else if (b.hasAttribute('data-zoomsel')) MENU.zoomSelection();
     else if (b.hasAttribute('data-remove')) {
       if (s.arrow) Atlas.apply({ type: 'deleteArrow', arrowId: s.arrow.id });
       else deleteCards(s.cards);
@@ -109,6 +116,7 @@ const Selbar = (() => {
         ({ type: 'createArrow', arrow: { id: nid('a'), from: { cardId: from }, to: { cardId: to } } })) },
       { label: pairs.length === 1 ? 'Connect cards' : `Connect ${pairs.length + 1} cards` });
     } else if (b.hasAttribute('data-reverse')) MENU.reverseArrow();
+    else if (b.hasAttribute('data-labelarrow')) MENU.labelArrow();
   }
 
   /* Where the selection is on screen. A card on the board is placed from the model

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, test } from 'vitest';
 import { applyBoardOp, BOARD_OP_TYPES, replayBoard, type BoardNode } from '../convex/lib/boardOps';
+import { mergeText } from '../convex/lib/textMerge';
 
 /*
  * The server replays a board's ops for search, board_read and agents' edits (convex/lib/boardOps.ts).
@@ -13,6 +14,8 @@ import { applyBoardOp, BOARD_OP_TYPES, replayBoard, type BoardNode } from '../co
  */
 const here = dirname(fileURLToPath(import.meta.url));
 const app = readFileSync(resolve(here, '../public/canvas/app.js'), 'utf8');
+// OPS merge text with rebase.js's mergeText, loaded before app.js on the page.
+const rebase = readFileSync(resolve(here, '../public/canvas/rebase.js'), 'utf8');
 
 /** The source from `start` to the end of the block it opens, skipping strings and comments. */
 function block(start: string): string {
@@ -36,9 +39,11 @@ type Op = Record<string, unknown> & { type: string };
 const canvas: {
   OPS: Record<string, (A: unknown, op: Op) => Op>;
   Atlas: { board: BoardNode; sel: object; picked: Set<string> };
+  Rebase: { mergeText: (base: string, theirs: string, mine: string) => string };
 } = {} as never;
 runInNewContext(
   [
+    rebase,
     block('function findCmp('),
     block('function allCmps('),
     block('function unsetting('),
@@ -199,6 +204,8 @@ function makeOp(r: ReturnType<typeof random>, board: BoardNode, n: number): Op {
       cmpId: part(),
       patch: r.pick([{ text: `edit ${n}` }, { items: ['x'], done: [true] }, { textSize: 'l' }, { open: false }, {}]),
       ...r.pick([{}, {}, { unset: ['textSize'] }]),
+      // Written from an older copy of the text, so it merges with what is there now (KOB-101).
+      ...r.pick([{}, {}, { base: { text: `words ${r.int(12)}` } }, { base: { text: 'words', items: 'x' } }]),
     }),
     () => ({
       type: 'createCard',
@@ -341,6 +348,59 @@ describe('the server applies board ops exactly as the canvas does', () => {
       JSON.stringify({ type: 'patchComponent', cardId: 'c_1', cmpId: 'k_1', patch: { text: 'new' } }),
     ]);
     expect((out.cards as BoardNode[])[0]).toMatchObject({ id: 'c_1', components: [{ id: 'k_1', text: 'new' }] });
+  });
+
+  test('text merges the same way on both sides', () => {
+    const r = random(7);
+    const word = () =>
+      Array.from({ length: 1 + r.int(6) }, () => r.pick(['a', 'b', ' ', 'c', 'é', '🌍', '\n'])).join('');
+    const edit = (text: string) => {
+      const chars = Array.from(text);
+      const at = r.int(chars.length + 1);
+      chars.splice(at, r.int(4), ...Array.from(r.next() < 0.7 ? word() : ''));
+      return chars.join('');
+    };
+    for (let i = 0; i < 2000; i++) {
+      const base = Array.from({ length: r.int(6) }, word).join(' ');
+      let theirs = edit(base),
+        mine = edit(base);
+      if (r.next() < 0.3) theirs = edit(theirs);
+      if (r.next() < 0.3) mine = edit(mine);
+      expect(mergeText(base, theirs, mine), JSON.stringify([base, theirs, mine])).toBe(
+        canvas.Rebase.mergeText(base, theirs, mine),
+      );
+    }
+  });
+
+  test('two people adding to one text both keep their words, and each undo takes out only its own', () => {
+    const board = () => ({
+      cards: [{ id: 'c1', chrome: {}, components: [{ id: 'k1', kind: 'text', text: 'Original' }], children: [] }],
+    });
+    const cases: Array<[string, string, string]> = [
+      ['Original apples', 'Original bananas', 'Original apples bananas'],
+      ['Hello Original', 'Original!', 'Hello Original!'],
+      ['The Original', 'Original text', 'The Original text'],
+    ];
+    for (const [a, b, kept] of cases) {
+      const canvasBoard = board(),
+        serverBoard = board();
+      const edit = (text: string): Op => ({
+        type: 'patchComponent',
+        cardId: 'c1',
+        cmpId: 'k1',
+        patch: { text },
+        base: { text: 'Original' },
+      });
+      const undoA = both(canvasBoard, serverBoard, edit(a))!;
+      const undoB = both(canvasBoard, serverBoard, edit(b))!;
+      const text = () => ((serverBoard.cards as BoardNode[])[0].components as BoardNode[])[0].text;
+      expect(text()).toBe(kept);
+      // A's undo comes after B's change, and takes back only A's words.
+      both(canvasBoard, serverBoard, undoA);
+      expect(text()).toBe(b);
+      both(canvasBoard, serverBoard, undoB);
+      expect(text()).toBe('Original');
+    }
   });
 
   test('a field named __proto__ stays a field', () => {

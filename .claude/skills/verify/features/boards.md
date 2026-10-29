@@ -30,12 +30,19 @@ Preconditions: `doctor` is healthy; routes `boards` and `board`.
 
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-converge.mjs`
 makes a board, opens it in two pages of one browser context (`page.context().newPage()`) and checks
-what the canvas promises when two people edit at once: the same card's text typed in both pages ends
-the same in both and in a page opened afterwards; two "Note" cards made at once do not overlap; the
-"Add component" list has no "HTML widget". The logic is in `hub/public/canvas/rebase.js` (the server's
-order wins; unconfirmed changes go back on top) and `Atlas.receive` in `app.js`. Its unit tests are
-`hub/tests/canvasRebase.test.ts`. Reach the canvas of a page with `p.frames().find((f) => f.url().includes('/canvas/'))`
-and read the model with `frame.evaluate(() => Atlas.component('cardA', 'k1').text)`.
+what the canvas promises when two people edit at once: words added to one card's text in both pages
+at once are all kept, three rounds running, in both pages and in a page opened afterwards (KOB-101);
+words added at the start in one page and the end in the other both stay, and Undo in each page takes
+out only its own; two "Note" cards made at once do not overlap; the "Add component" list has no
+"HTML widget". The logic is in `hub/public/canvas/rebase.js` (the server's order wins; unconfirmed
+changes go back on top; `mergeText` merges text written from the same starting point) and
+`Atlas.receive` in `app.js`. A text edit carries `base`, the text its editor started from, and both
+`OPS.patchComponent` and the server's copy (`hub/convex/lib/boardOps.ts`, `textMerge.ts`) merge with
+it. Undo only takes back the page's own changes; others' are marked `theirs` in `Atlas.log`, and the
+History tab's revert still takes everyone's back. Unit tests: `hub/tests/canvasRebase.test.ts` and
+`hub/tests/boardOpsParity.test.ts`. Reach the canvas of a page with `p.frames().find((f) => f.url().includes('/canvas/'))`
+and read the model with `frame.evaluate(() => Atlas.component('cardA', 'k1').text)`. Long text wraps,
+so jump with `Control+End` and `Control+Home`, not `End`.
 
 ## The look
 
@@ -81,6 +88,18 @@ jumps back. Double-click counts presses itself, because Chrome reports `detail` 
 drags with the mouse and reads back what the canvas saved: a drag over neighbours, a connected
 card dropped with the layout on (and its undo), connecting two cards, and double-clicking a board
 link. `board-bench.mjs` reports `createToCaretMs.failed`, which should be 0.
+
+## Editing, History and phones
+
+- `board-editing.mjs`: bold, italic and underline that save (KOB-92), Undo and Redo on the view bar
+  (KOB-95), connecting cards from the keyboard with C (KOB-98), a label on an arrow (KOB-103), zoom
+  to the selection with Shift+2 (KOB-111), zoom buttons that turn off at their limits (KOB-113) and
+  an SVG refused in plain words (KOB-99).
+- `board-history.mjs`: History after three reloads, each row saying who and when (KOB-96), and a
+  revert from History that a second page sees.
+- `board-phone.mjs --phone`: the owner edits at 390 px (KOB-89). A tap selects a card, a tap on its
+  text writes there, Note adds a card, and swipes and pinches move only the camera. It sends real
+  touches through CDP (`Input.dispatchTouchEvent`), one or two fingers at a time.
 
 ## The usability fixes
 
