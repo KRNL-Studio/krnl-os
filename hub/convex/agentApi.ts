@@ -19,7 +19,9 @@ import { limiter } from './agentLimits';
 import { archivedText, assertCanWrite, editMessage, postMessage, removeMessage } from './messages';
 import { deciderFor, deleteForeverFor } from './deleteForever';
 import type { Target } from './deleteForever';
-import { checkItem, commentOn, createIssue, moveIssueFor, shown, updateIssue, validPriority } from './issues';
+import { checkItem, commentOn, createIssue, landsIn, moveIssueFor, shown, updateIssue, validPriority, type CreateIssueArgs } from './issues';
+import { duplicatesOf, openTitles, wordsOf, type Candidate } from './lib/duplicates';
+import { addActivity } from './lib/issueActivity';
 import { CHILDREN_MAX, keyOf } from './lib/subIssues';
 import { checklistOf } from '../shared/checklist';
 import { claimWork, listWork, submitWork } from './workQueue';
@@ -53,7 +55,7 @@ import { addReview, REVIEW_DEFAULTS, reviewRulesOf, reviewRulesOut, roundsOf } f
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
 
-export const STATUS = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
+export const STATUS = ['triage', 'backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUS)[number];
 // Other words for a status, only where they mean the same thing. There is no alias for "blocked": it is
 // not a state an issue can be in here, so it is refused (statusArg) rather than filed under another one.
@@ -91,7 +93,9 @@ const optionalRef = (a: Args, k: string, max = 20000) => {
 };
 const projectArg = (a: Args) => optionalRef(a, 'project');
 /** The fields each entry of issue_add's issues takes. */
-const ISSUE_ENTRY = ['project', 'title', 'description', 'assignee', 'priority', 'due', 'labels', 'status', 'folder', 'create_project', 'parent'];
+const ISSUE_ENTRY = ['project', 'title', 'description', 'assignee', 'priority', 'due', 'labels', 'status', 'folder', 'create_project', 'parent', 'not_duplicate'];
+/** More findings than this filed at once in one project go under one parent (KOB-126). */
+const AUDIT_LOOSE_MAX = 5;
 /** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
  *  other types are refused as the app refuses them, and the limit counts what the app keeps: by default what is left
  *  once trimmed, or what `kept` makes of it for a field the app cleans another way. */
@@ -1465,8 +1469,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async issue_add(ctx, me, a) {
     const batch = Array.isArray(a.issues);
     const items = batch ? fewer('issues', a.issues as Args[], 50, '. Send them in smaller batches.') : [a];
-    const made = [];
-    // The whole call is one transaction: a refusal part way through files none of the batch.
+    // A refusal in a batch says which issue it is about.
+    const about = async <T>(n: number, run: () => Promise<T>) => {
+      try {
+        return await run();
+      } catch (error) {
+        if (batch && error instanceof ConvexError) fail(error.data.code, `issues[${n}]: ${error.data.message}`);
+        throw error;
+      }
+    };
+    const ac = access(ctx, me);
+    // Everything is read and checked first. The whole call is one transaction: a refusal part way through files none of it.
+    const entries = [];
     for (const [n, item] of items.entries()) {
       // Each entry is checked as the call is: a misspelt field was merged in and dropped, and the issue filed without it.
       if (batch) {
@@ -1475,30 +1489,71 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         if (odd.length) fail('bad_request', `issues[${n}] takes ${ISSUE_ENTRY.join(', ')}; not ${odd.join(', ')}`);
       }
       const merged = { ...a, ...item };
-      try {
-        // A new project only when asked for: a mistyped name must not become one.
-        const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
-        const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
-        const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
-        const parentRef = optionalRef(merged, 'parent', 200);
-        const r = await createIssue(ctx, me, {
-          parentId: parentRef ? (await issueFor(ctx, me, parentRef))._id : undefined,
-          projectId: project._id,
-          folderId: folder?._id,
-          title: need(merged, 'title', 300),
-          description: str(merged, 'description'),
-          status: statusArg(merged),
-          priority: priorityArg(merged),
-          assigneeId: assignee?._id,
-          dueDate: str(merged, 'due', 10),
-          labels: labelsArg(merged),
-        });
-        made.push(r);
-      } catch (error) {
-        // In a batch, a refusal says which issue it is about.
-        if (batch && error instanceof ConvexError) fail(error.data.code, `issues[${n}]: ${error.data.message}`);
-        throw error;
+      entries.push(
+        await about(n, async () => {
+          // A new project only when asked for: a mistyped name must not become one.
+          const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
+          const folder = await folderFor(ac, project, str(merged, 'folder', 200));
+          const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
+          const parentRef = optionalRef(merged, 'parent', 200);
+          const parent = parentRef ? await issueFor(ctx, me, parentRef) : null;
+          const args: CreateIssueArgs = {
+            parentId: parent?._id,
+            projectId: project._id,
+            folderId: folder?._id,
+            title: need(merged, 'title', 300),
+            description: str(merged, 'description'),
+            status: statusArg(merged),
+            priority: priorityArg(merged),
+            assigneeId: assignee?._id,
+            dueDate: str(merged, 'due', 10),
+            labels: labelsArg(merged),
+          };
+          const waits = landsIn(me, args.status ?? 'todo', !!assignee, parent) === 'triage';
+          return { n, project, args, waits, notDuplicate: flag(merged, 'not_duplicate') };
+        }),
+      );
+    }
+    // KOB-126: an audit's findings file under one parent per project, which stands for them in Triage.
+    const source = str(a, 'source', 100)?.trim() || `${me.name}, ${new Date().toISOString().slice(0, 10)}`;
+    const loose = new Map<Id<'projects'>, typeof entries>();
+    for (const e of entries) if (e.waits && !e.args.parentId) loose.set(e.project._id, [...(loose.get(e.project._id) ?? []), e]);
+    const filedUnder = new Map<number, string>();
+    for (const group of loose.values()) {
+      if (group.length <= AUDIT_LOOSE_MAX) continue;
+      const parent = await createIssue(ctx, me, {
+        projectId: group[0].project._id,
+        title: `${source}: findings`,
+        description: `${group.length} findings ${me.name} filed at once. Accepting or declining this issue does the same to the findings still waiting with it; each can also be triaged on its own.`,
+      });
+      for (const e of group) {
+        e.args.parentId = parent.id;
+        filedUnder.set(e.n, parent.key);
       }
+    }
+    // KOB-126: a finding that looks like an open issue is refused unless the agent says it is not a duplicate.
+    const open = new Map<Id<'projects'>, Candidate[]>();
+    const made = [];
+    for (const e of entries) {
+      made.push(
+        await about(e.n, async () => {
+          if (!open.has(e.project._id)) open.set(e.project._id, await openTitles(ctx, ac, e.project));
+          const candidates = open.get(e.project._id)!;
+          const alike = duplicatesOf(e.args.title, candidates, e.args.parentId);
+          if (alike.length && !e.notDuplicate)
+            fail(
+              'conflict',
+              `"${e.args.title}" looks like ${alike.map((c) => `${c.key} "${c.title}"`).join(', ')}. Comment there instead, or pass not_duplicate: true to file it anyway.`,
+            );
+          const r = await createIssue(ctx, me, e.args);
+          if (alike.length)
+            await addActivity(ctx, r.id, { authorId: me._id, kind: 'change', body: `filed it although it looks like ${alike.map((c) => c.key).join(', ')}` });
+          // Later issues in the same call are checked against this one too.
+          candidates.push({ id: r.id, key: r.key, title: e.args.title, words: wordsOf(e.args.title) });
+          const status = (await ctx.db.get('issues', r.id))!.status;
+          return { ...r, ...(status === 'triage' ? { status } : {}), ...(filedUnder.has(e.n) ? { parent: filedUnder.get(e.n) } : {}) };
+        }),
+      );
     }
     return made;
   },

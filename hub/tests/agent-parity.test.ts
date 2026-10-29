@@ -146,6 +146,8 @@ const PEOPLE: Record<string, string> = {
   'members.leave': 'A person leaves a workspace for themselves. Nobody, agents included, leaves on their behalf.',
   'moveKnowledge.start':
     "Moving a project's docs, databases and boards out is the first step of deleting the project for good, which an owner or admin does in person.",
+  'issues.triage':
+    'People decide which issues agents file are worth taking on (KOB-126). An agent that could accept its own findings would fill the board again.',
   'reviews.allowRound':
     'Past the project\'s limit, a person decides whether an issue gets one more review round. An agent that could would never stop reviewing.',
   'reviews.promote':

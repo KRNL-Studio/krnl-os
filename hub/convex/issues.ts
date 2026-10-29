@@ -16,12 +16,14 @@ import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
 import { assertNoBlockingFindings, reviewRulesOf } from './reviews';
-import { assertMayClose, assertParent, CHILDREN_MAX, isClosed, keyOf, recountChildren } from './lib/subIssues';
+import { assertMayClose, assertParent, CHILDREN_MAX, childrenOf, isClosed, keyOf, recountChildren } from './lib/subIssues';
 import { checklistOf, itemKey, plainItem } from '../shared/checklist';
+import { likeness, LIKELY, wordsOf } from './lib/duplicates';
 
-export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
+export const STATUSES = ['triage', 'backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
 const STATUS_LABEL: Record<Status, string> = {
+  triage: 'Triage',
   backlog: 'Backlog',
   todo: 'Todo',
   in_progress: 'In progress',
@@ -119,6 +121,8 @@ export const list = query({
       labels: v.array(v.object({ label: v.string(), count: v.number() })),
       /** How many review rounds the project allows, for "Review round 2 of 2" on each row (KOB-125). */
       reviewRounds: v.number(),
+      /** How many issues wait in Triage, which is left out unless the filter asks for it by name (KOB-126). */
+      triage: v.number(),
     }),
   ),
   handler: async (ctx, { projectId, closedLimit, filter: asked }) => {
@@ -134,18 +138,34 @@ export const list = query({
       { shown: number; total: number; capped?: boolean }
     >;
     const people = new Map<string, Awaited<ReturnType<typeof personOf>>>();
+    // The findings an agent filed under one parent wait inside it: the parent stands for them until it is triaged.
+    const triageParents = new Map<Id<'issues'>, boolean>();
+    const insideTriage = async (issue: Doc<'issues'>) => {
+      if (!issue.parentId) return false;
+      if (!triageParents.has(issue.parentId))
+        triageParents.set(issue.parentId, (await ctx.db.get('issues', issue.parentId))?.status === 'triage');
+      return triageParents.get(issue.parentId)!;
+    };
+    let triage = 0;
     for (const status of STATUSES) {
-      if (filter.statuses.length && !filter.statuses.includes(status)) continue;
-      const closed = status === 'done' || status === 'canceled';
       const index = ctx.db
         .query('issues')
         .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status));
+      // Triage is shown only when asked for by name. Otherwise the page says how many wait there.
+      if (status === 'triage' && !filter.statuses.includes('triage')) {
+        const waiting = await collectVisible(index, 0, async (issue) => (await r.ac.open(issue.folderId)) && !(await insideTriage(issue)), OPEN_MAX, READ_MAX);
+        triage = waiting.total;
+        continue;
+      }
+      if (filter.statuses.length && !filter.statuses.includes(status)) continue;
+      const closed = status === 'done' || status === 'canceled';
       // A card moved into a column goes to its end, so the highest ranks in a closed column are the latest closed.
       const found = await collectVisible(
         closed ? index.order('desc') : index,
         closed ? closedShown : OPEN_MAX,
         async (issue) => {
           if (!(await r.ac.open(issue.folderId))) return false;
+          if (status === 'triage' && (await insideTriage(issue))) return false;
           // Counted before the filter, so the choices of labels stay the same whichever is chosen.
           for (const label of new Set(issue.labels.map((l) => l.toLowerCase()))) inUse.set(label, (inUse.get(label) ?? 0) + 1);
           return matchesFilter(issue, filter);
@@ -172,6 +192,7 @@ export const list = query({
         .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
         .slice(0, LABEL_CHOICES),
       reviewRounds: (await reviewRulesOf(ctx, r.project.workspaceId, projectId)).maxRounds,
+      triage,
     };
   },
 });
@@ -539,6 +560,15 @@ async function parentFor(ctx: MutationCtx, me: Doc<'members'>, parentId: Id<'iss
   return parent;
 }
 
+/** Where an issue someone files starts (KOB-126). An agent's finding waits in Triage for a person, as do findings
+ *  filed under a parent still in Triage. Work an agent hands to someone, has started itself, or files under an accepted
+ *  issue does not wait. */
+export function landsIn(me: Doc<'members'>, asked: Status, assigned: boolean, parent: Doc<'issues'> | null): Status {
+  if (asked !== 'backlog' && asked !== 'todo') return asked;
+  if (parent) return parent.status === 'triage' ? 'triage' : asked;
+  return me.kind === 'agent' && !assigned ? 'triage' : asked;
+}
+
 /** Create as a member — used by the browser and by agents over the API. */
 export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: CreateIssueArgs) {
   const project = await ctx.db.get('projects', a.projectId);
@@ -549,7 +579,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
   if (!title) fail('bad_request', 'Give the issue a title');
   const assignee = await validAssignee(ctx, project, a.folderId, a.assigneeId);
   const parent = a.parentId ? await parentFor(ctx, me, a.parentId, null, project._id) : null;
-  const status = a.status ?? 'todo';
+  const status = landsIn(me, a.status ?? 'todo', !!assignee, parent);
   const number = project.nextIssueNumber;
   await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
   const id = await ctx.db.insert('issues', {
@@ -642,6 +672,8 @@ export type UpdateIssueArgs = {
   parentId?: Id<'issues'> | null;
   /** Closes a parent whose sub-issues are still open. Without it, that is refused. */
   closeWithOpenChildren?: boolean;
+  /** What the activity says of the status change, in place of "moved it from … to …" (a triage decision). */
+  statusNote?: string;
 };
 
 /** Change an issue as a member. Each visible change is written to the activity. With `told`, whoever should hear of it
@@ -666,6 +698,16 @@ export async function updateIssue(
     fail('conflict', openQueueJob(issue) ? 'Queued scope is fixed. Cancel this job and create a new issue to change it' : 'Reviewed scope is fixed. Create a new issue to change it');
   const project = (await ctx.db.get('projects', issue.projectId))!;
   const key = `${project.key}-${issue.number}`;
+  // A finding leaves Triage by a person's decision (KOB-126). The agent that filed it may start work on it or withdraw
+  // it, but not accept it; other agents wait.
+  if (issue.status === 'triage' && me.kind === 'agent' && a.status !== undefined && a.status !== 'triage') {
+    const accepting = a.status === 'backlog' || a.status === 'todo';
+    if (issue.creatorId !== me._id || accepting)
+      fail(
+        'conflict',
+        `${key} is waiting for triage: a person accepts it, closes it as a duplicate or declines it first.${accepting ? '' : ' To file work you will do yourself, assign it to yourself as you file it.'}`,
+      );
+  }
   if (a.status === 'done' && issue.status !== 'done') assertNoBlockingFindings(me, issue, key);
   // The work queue closes what its review accepted, whatever the sub-issues say.
   if (a.status !== undefined && isClosed(a.status) && !isClosed(issue.status) && !fromQueue && !a.closeWithOpenChildren)
@@ -700,7 +742,12 @@ export async function updateIssue(
     patch.statusAt = Date.now();
     patch.rank = await nextRank(ctx, issue.projectId, a.status);
     patch.completedAt = a.status === 'done' ? Date.now() : undefined;
-    changes.push(`moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[a.status]}`);
+    changes.push(
+      a.statusNote ??
+        (issue.status === 'triage' && (a.status === 'backlog' || a.status === 'todo')
+          ? `accepted it into ${STATUS_LABEL[a.status]}`
+          : `moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[a.status]}`),
+    );
   }
   if (a.priority !== undefined && validPriority(a.priority) !== issue.priority) {
     patch.priority = a.priority;
@@ -865,6 +912,95 @@ export const update = mutation({
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
     await updateIssue(ctx, me, issueId, a);
+    return null;
+  },
+});
+
+const DUPLICATE_CHOICES = 200;
+
+/** The open issues of its project that a finding in Triage could be a duplicate of, likeliest first by title. */
+export const duplicateChoices = query({
+  args: { issueId: v.id('issues') },
+  returns: v.array(v.object({ ...family.fields, likely: v.boolean() })),
+  handler: async (ctx, { issueId }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) return [];
+    const r = await readableProject(ctx, issue.projectId);
+    if (!r || !(await r.ac.open(issue.folderId))) return [];
+    const { rows } = await takeVisible(
+      ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', issue.projectId)).order('desc'),
+      DUPLICATE_CHOICES,
+      async (c) => c._id !== issueId && c.parentId !== issueId && !isClosed(c.status) && (await r.ac.open(c.folderId)),
+      READ_MAX,
+    );
+    const words = wordsOf(issue.title);
+    return rows
+      .map((c) => ({ c, score: likeness(words, wordsOf(c.title)) }))
+      .sort((a, b) => b.score - a.score)
+      .map(({ c, score }) => ({ _id: c._id, key: `${r.project.key}-${c.number}`, title: c.title, status: c.status, likely: score >= LIKELY }));
+  },
+});
+
+export type TriageDecision =
+  | { decision: 'accept'; status?: 'backlog' | 'todo' }
+  | { decision: 'duplicate'; duplicateOf: Id<'issues'> }
+  | { decision: 'decline'; reason: string };
+
+/** A person's decision on an issue waiting in Triage (KOB-126): accept it into Backlog or Todo, close it as a duplicate
+ *  of another issue, or decline it with a reason. A parent's findings still in Triage are accepted or declined with
+ *  it. Each decision is on the activity. */
+export async function triageIssue(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, d: TriageDecision) {
+  const issue = await ctx.db.get('issues', issueId);
+  if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
+  await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+  const key = await keyOf(ctx, issue);
+  if (me.kind === 'agent') fail('forbidden', `A person triages ${key}: agents file issues, and people decide which to take on.`);
+  if (issue.status !== 'triage') fail('conflict', `${key} is not waiting for triage. It is ${STATUS_LABEL[issue.status]}.`);
+  const waiting = (await childrenOf(ctx, issue._id)).filter((c) => c.status === 'triage');
+  if (d.decision === 'accept') {
+    const status = d.status ?? 'todo';
+    for (const c of waiting) await updateIssue(ctx, me, c._id, { status, statusNote: `accepted it into ${STATUS_LABEL[status]} with ${key}` });
+    await updateIssue(ctx, me, issueId, { status });
+    return;
+  }
+  if (d.decision === 'decline') {
+    const reason = d.reason.trim().slice(0, 500);
+    if (!reason) fail('bad_request', 'Say why it is declined, so whoever filed it knows');
+    for (const c of waiting) await updateIssue(ctx, me, c._id, { status: 'canceled', statusNote: `declined it with ${key}: ${reason}` });
+    await updateIssue(ctx, me, issueId, { status: 'canceled', statusNote: `declined it: ${reason}`, closeWithOpenChildren: true });
+    return;
+  }
+  const original = await ctx.db.get('issues', d.duplicateOf);
+  if (!original || original.workspaceId !== me.workspaceId) fail('not_found', 'No such issue to close it as a duplicate of');
+  await assertCanAt(ctx, me, original, 'issues', 'view', 'issue');
+  if (original._id === issue._id) fail('bad_request', 'An issue cannot be a duplicate of itself');
+  const originalKey = await keyOf(ctx, original);
+  if (waiting.length) fail('conflict', `${key} has findings of its own waiting for triage. Decline it, or triage them first.`);
+  await updateIssue(ctx, me, issueId, { status: 'canceled', statusNote: `closed it as a duplicate of ${originalKey}`, closeWithOpenChildren: true });
+  await ctx.db.patch('issues', issueId, { duplicateOf: original._id });
+  await addActivity(ctx, original._id, { authorId: me._id, kind: 'change', body: `closed ${key} as a duplicate of this` });
+}
+
+export const triage = mutation({
+  args: {
+    issueId: v.id('issues'),
+    decision: v.union(v.literal('accept'), v.literal('duplicate'), v.literal('decline')),
+    status: v.optional(v.union(v.literal('backlog'), v.literal('todo'))),
+    duplicateOf: v.optional(v.id('issues')),
+    reason: v.optional(v.string()),
+  },
+  returns: v.null(),
+  handler: async (ctx, { issueId, decision, status, duplicateOf, reason }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) fail('not_found', 'No such issue');
+    const me = await requireMember(ctx, issue.workspaceId);
+    if (decision === 'duplicate' && !duplicateOf) fail('bad_request', 'Name the issue it duplicates');
+    await triageIssue(
+      ctx,
+      me,
+      issueId,
+      decision === 'accept' ? { decision, status } : decision === 'duplicate' ? { decision, duplicateOf: duplicateOf! } : { decision, reason: reason ?? '' },
+    );
     return null;
   },
 });

@@ -230,6 +230,7 @@ export const cascade: Record<TableNames, Entry> = {
     references: {
       workQueue: 'it lists the issues it waits on; one that is gone is simply not waited for',
       parentId: 'an issue deleted for good leaves its family first (deleteForever.ts), and a project takes parent and sub-issues together',
+      duplicateOf: 'the issue it was closed as a duplicate of; one that is gone is simply not linked',
     },
   },
   issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },

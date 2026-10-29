@@ -59,7 +59,7 @@ const T = (name, description, properties = {}, required = [], action = name) => 
 });
 
 // The statuses an issue can have (convex/agentApi.ts STATUS; tests/agent-issue-writes.test.ts keeps them equal).
-const status = { type: 'string', enum: ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] };
+const status = { type: 'string', enum: ['triage', 'backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] };
 const priority = { type: 'integer', minimum: 0, maximum: 4, description: '0 none, 1 urgent, 2 high, 3 medium, 4 low' };
 const database = { database: { type: 'string', description: 'Database ID from db_list.' } };
 const query = {
@@ -214,7 +214,7 @@ const tools = [
     cursor: { type: 'string', description: 'The nextCursor of the previous page, with the same filters.' },
   }),
   T('issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id. When its description has a "Done when" list, checklist gives each item with whether it is ticked, by whom and with what proof; a parent lists its sub_issues.', issueRef),
-  T('issue_add', 'File an issue, or up to 50 with `issues: [...]` (each inherits the call\'s fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it.', {
+  T('issue_add', 'File an issue, or up to 50 with `issues: [...]` (each inherits the call\'s fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it. An issue you file with no assignee waits in Triage until a person accepts it; one you assign, or file in progress, does not. More than 5 such issues at once in a project go under one parent, "<source>: findings". An issue whose title looks like an open one is refused, naming it: comment there, or pass not_duplicate: true.', {
     project: { type: 'string' },
     title: { type: 'string' },
     description: { type: 'string' },
@@ -226,6 +226,8 @@ const tools = [
     folder: { type: 'string', description: 'Folder path in the project, e.g. "Marketing / Campaigns".' },
     create_project: { type: 'boolean', description: 'Create the project if no project has that name. Otherwise an unknown name fails and suggests the closest one.' },
     parent: { type: 'string', description: 'Make it a sub-issue of this issue (key or id), which must be in the same project. Sub-issues go one level deep. Split long work this way rather than keeping progress in comments.' },
+    source: { type: 'string', description: 'What the findings came from, e.g. "Boards audit". Names the parent of more than 5 issues filed at once.' },
+    not_duplicate: { type: 'boolean', description: 'File it although its title looks like an open issue. Only once you have read that issue and it is different.' },
     issues: { type: 'array', items: { type: 'object' } },
   }),
   T('issue_update', 'Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. While you hold it, only you or a person can change its status or assignee; the claim lapses 30 minutes after your last call, and ends when you finish it, hand it back or post a result for it. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.', {

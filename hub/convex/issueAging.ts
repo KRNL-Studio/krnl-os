@@ -1,5 +1,5 @@
 // Issues that have gone stale (KOB-129): In review, or In progress with nothing on their activity, for more than three
-// days (shared/issueView.ts, staleSince). Once a day a workspace's owners hear which, in one inbox item per project,
+// days, or waiting in Triage for more than two (KOB-126; shared/issueView.ts, staleSince). Once a day a workspace's owners hear which, in one inbox item per project,
 // longest waiting first, with how long each has waited. Twelve issues sat In review for eleven days before this, with
 // nothing to say so.
 import { v } from 'convex/values';
@@ -30,6 +30,7 @@ type Stale = { issue: Doc<'issues'>; key: string; since: number };
 
 function line({ issue, key, since }: Stale, now: number) {
   const days = daysWaited(since, now);
+  if (issue.status === 'triage') return `${key} waiting for triage for ${days} days`;
   return issue.status === 'in_review'
     ? `${key} in review for ${days} days`
     : `${key} in progress, quiet for ${days} days`;
@@ -64,7 +65,7 @@ async function clearEarlier(ctx: MutationCtx, recipientId: Id<'members'>, now: n
 /** A project's stale issues, longest waiting first. */
 async function staleIn(ctx: MutationCtx, project: Doc<'projects'>, now: number) {
   const stale: Stale[] = [];
-  for (const status of ['in_review', 'in_progress'] as const) {
+  for (const status of ['triage', 'in_review', 'in_progress'] as const) {
     const issues = await ctx.db
       .query('issues')
       .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', project._id).eq('status', status))
@@ -102,7 +103,9 @@ async function tellWorkspace(ctx: MutationCtx, workspace: Doc<'workspaces'>, now
       await notify(ctx, owner._id, {
         workspaceId: workspace._id,
         kind: 'stale',
-        title: `${project.name}: ${seen.length} ${seen.length === 1 ? 'issue has' : 'issues have'} gone quiet`,
+        title: seen.some((s) => s.issue.status === 'triage')
+          ? `${project.name}: ${seen.length} ${seen.length === 1 ? 'issue has' : 'issues have'} waited too long`
+          : `${project.name}: ${seen.length} ${seen.length === 1 ? 'issue has' : 'issues have'} gone quiet`,
         preview: preview(seen, now),
         issueIds: seen.slice(0, LINKED).map((s) => s.issue._id),
       });

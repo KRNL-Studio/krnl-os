@@ -35,6 +35,7 @@ import { LABEL_MAX, LABELS_MAX, STATUS } from './meta';
 import { staleSince, statusSince } from '../../shared/issueView';
 import { IssueReviews } from './IssueReviews';
 import { CloseParentDialog, IssueChecklist, ParentField, SubIssues } from './IssueFamily';
+import { IssueTriage } from './IssueTriage';
 import type { Status } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
@@ -307,6 +308,8 @@ function IssueDetailView() {
                 className="w-full rounded-md bg-transparent font-display text-[1.5rem] leading-tight font-bold tracking-[-0.03em] sm:text-[1.75rem]"
               />
             </h1>
+
+            <IssueTriage issue={issue} issueKey={data.key} filedBy={data.creator?.name} canEdit={canEdit} />
 
             <div className="mt-4">
               {editingDesc ? (

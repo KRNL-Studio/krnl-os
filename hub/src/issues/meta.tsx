@@ -1,11 +1,12 @@
-import { Circle, CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleEllipsis, SignalHigh, SignalLow, SignalMedium, AlertOctagon, Minus } from 'lucide-react';
+import { Circle, CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleEllipsis, Inbox, SignalHigh, SignalLow, SignalMedium, AlertOctagon, Minus } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 
-export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
+export const STATUSES = ['triage', 'backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 export type Status = (typeof STATUSES)[number];
 
 export const STATUS: Record<Status, { label: string; icon: typeof Circle; className: string; tone: BadgeTone }> = {
+  triage: { label: 'Triage', icon: Inbox, className: 'text-info-fg', tone: 'info' },
   backlog: { label: 'Backlog', icon: CircleDashed, className: 'text-status-backlog-fg', tone: 'backlog' },
   todo: { label: 'Todo', icon: Circle, className: 'text-status-todo-fg', tone: 'todo' },
   in_progress: { label: 'In progress', icon: CircleDot, className: 'text-status-progress-fg', tone: 'progress' },
