@@ -102,10 +102,22 @@ Below 20% zoom (`FAR_ZOOM`) the canvas draws each card as its box: `.card.far` s
 is inside (`content-visibility: hidden`), which was most of the cost of a big board, at its open and
 while panning. The selected card, and cards with a picture or a title (`.showsfar`), are drawn whole.
 Coming back in past 20%, cards get their contents 40 a frame, nearest the middle first (`setFar`).
+Far-out boxes have square corners: five hundred rounded ones made each redraw miss frames.
+
+A wheel or pinch zoom scales the board as one picture (`zoomGesture`: `will-change: transform` on
+`#viewport`), so Chrome does not draw every card again at each scale. When the zoom has rested for
+200 ms the board is drawn sharp and cards turn to boxes or back; mid-zoom `camera.zooming` holds them.
+The zoom buttons and Fit are single steps and do not use it.
 
 `journeys/board-preview.mjs` (also `--phone`) checks the preview shows every card, sits within a pixel
 and a half of each card the canvas draws, takes no clicks and goes. `board-bench.mjs` reports
 `openWarmMs` (to the canvas's cards) and `firstViewWarmMs` (to the preview); time them on `up --built`.
+
+`journeys/board-motion.mjs` is the frame-rate check (KOB-114, KOB-91): 500 cards and 300 arrows, three
+5 s ctrl+wheel zooms from Fit and three at 100%, and three drags of a card with five arrows. Each run
+fails on more than 1% of frames over 17.5 ms or any over 50 ms, and the drag on a card that leaves the
+pointer or an arrow that stays behind. Run it on `up --built` with `run ... --gpu`: headless Chromium
+draws in software, so without `--gpu` it prints the frame times and does not judge them.
 
 ## Editing, History and phones
 

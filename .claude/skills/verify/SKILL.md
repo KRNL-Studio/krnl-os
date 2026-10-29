@@ -31,6 +31,9 @@ accepted, and the server never sees `hub/.env.local`, `R2_*`, `WORKOS_*` or `SUP
    here (`board-bench.mjs`); on the dev server about 700ms of every load is Vite. It builds to
    `.verify/dist` in a few seconds, and serves what was built: after changing the app, `down` and
    `up --built` again. `/api` still runs from source.
+5. `run <journey> --gpu` drives the installed Chrome in a window, drawing on the graphics card
+   (on Linux, on the Wayland desktop). Headless Chromium draws in software, so check frame rates
+   (`board-motion.mjs`) this way, on `up --built`.
 
 Sign-in is a stand-in (`hub/verify/authkit.tsx`) that sends the token `dev`, which the server
 accepts only with `ATLAS_DEV_AS` set and never on Vercel. The user is "Verify Owner".
