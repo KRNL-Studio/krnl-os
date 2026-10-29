@@ -8,6 +8,9 @@ export type Call = {
   method: string;
   command?: string;
   args?: Record<string, any>;
+  /** On a product token's route: the highest role the request may use, and who it acts for. */
+  maxRole?: string;
+  actor?: { id: string; name: string };
   authorization: string | null;
   /** Who the assertion named, once it had passed every check. Null when it was refused. */
   identity: Identity | null;

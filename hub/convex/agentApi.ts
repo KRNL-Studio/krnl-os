@@ -54,6 +54,11 @@ import { issueAt } from './lib/issueKeys';
 import { mergesMove } from './lib/mergeMoves';
 import { AGENTS_CANNOT_WRITE, rulesOf, rulesOut } from './workingRules';
 import { updateWorkspace, WORKSPACE_NAME_MAX } from './workspaces';
+import { linksOf as releaseLinks, productNamed, rights as releaseRights } from './whatChanged';
+import { feedsFor, retryFeedFor, setFeedFor } from './releaseFeeds';
+import { moveManyFor, undoManyFor, updateManyFor, type UndoItem } from './issueBulk';
+import { BULK_MAX, MOVE_MAX } from '../shared/bulk';
+import { provisioning } from './lib/provision';
 import { addReview, REVIEW_DEFAULTS, reviewRulesOf, reviewRulesOut, roundsOf } from './reviews';
 
 type Ctx = MutationCtx;
@@ -447,7 +452,7 @@ export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | und
 }
 
 /** An issue this agent can see, by id or key. One it cannot see is answered exactly as one that does not exist. */
-async function issueFor(ctx: Ctx, me: Doc<'members'>, ref: string) {
+export async function issueFor(ctx: Ctx, me: Doc<'members'>, ref: string) {
   const i = await findIssue(ctx, me, ref);
   if (!i || !(await access(ctx, me).can(i, 'issues', 'view'))) fail('not_found', `No issue "${ref}". Use a key like VAL-12.`);
   return i;
@@ -751,6 +756,105 @@ function addCardsAndArrows(w: BoardWriter, fresh: NewCard[], arrows: { from: unk
 async function inProject(ctx: Ctx, me: Doc<'members'>, projectRef: string | undefined, item: { projectId?: Id<'projects'> }, what: string) {
   const project = await projectFor(ctx, me, projectRef);
   if (project && item.projectId !== project._id) fail('bad_request', `That ${what} is not in ${project.name}`);
+}
+
+/** The project a Releases call names and the linked product it means: the one named, or the only one (KOB-142). */
+async function releaseProduct(ctx: Ctx, me: Doc<'members'>, a: Args) {
+  const project = (await projectFor(ctx, me, need(a, 'project')))!;
+  const links = releaseLinks(project);
+  const ref = str(a, 'product', 200);
+  if (ref !== undefined) {
+    const productId = productNamed(links, ref);
+    if (!links.some((l) => l.productId === productId)) fail('not_found', `${project.name} does not link a product called ${ref}. release_status lists what it links.`);
+    return { project, productId };
+  }
+  if (links.length !== 1) fail('bad_request', links.length ? `${project.name} links ${links.length} products: name one as product. release_status lists them.` : `${project.name} links no product yet`);
+  return { project, productId: links[0].productId };
+}
+
+/** The issues a call names in ids, each as the agent may see it (KOB-148). One it cannot find is skipped, as the bulk
+ *  bar skips one it cannot change, and never fails the rest. */
+async function issuesNamed(ctx: Ctx, me: Doc<'members'>, a: Args, max: number) {
+  if (!Array.isArray(a.ids) || !a.ids.length || !a.ids.every((x) => typeof x === 'string' && x)) fail('bad_request', 'ids must be a list of issue keys or ids, like ["VAL-3", "VAL-4"]');
+  fewer('ids', a.ids, max);
+  const found: Doc<'issues'>[] = [];
+  const skipped: { issue: string; reason: string }[] = [];
+  const keyOf = new Map<Id<'issues'>, string>();
+  for (const ref of new Set(a.ids as string[])) {
+    try {
+      const issue = await issueFor(ctx, me, ref);
+      if (keyOf.has(issue._id)) continue;
+      found.push(issue);
+      keyOf.set(issue._id, await issueKey(ctx, issue));
+    } catch (e) {
+      if (!(e instanceof ConvexError)) throw e;
+      skipped.push({ issue: ref, reason: 'no such issue here' });
+    }
+  }
+  return { found, skipped, keyOf };
+}
+
+/** What issue_update takes for many issues at once, as the bulk bar sets them (KOB-148). */
+const MANY = new Set(['ids', 'status', 'priority', 'assignee', 'due', 'add_labels', 'remove_labels', 'comment']);
+
+/** issue_update with ids: each issue changed as it would be alone, one that cannot be is skipped and said why. */
+async function updateMany(ctx: Ctx, me: Doc<'members'>, a: Args) {
+  const other = Object.keys(a).filter((k) => !MANY.has(k) && !k.startsWith('__') && a[k] !== undefined);
+  if (other.length) fail('bad_request', `With ids, issue_update changes status, priority, assignee, due and labels (add_labels, remove_labels), and comments. Change ${other.join(', ')} one issue at a time.`);
+  const labels = (k: string) => {
+    const x = a[k];
+    if (x === undefined) return undefined;
+    if (!Array.isArray(x) || !x.every((l) => typeof l === 'string')) fail('bad_request', `${k} must be a list of labels`);
+    return x;
+  };
+  const comment = str(a, 'comment');
+  const { found, skipped, keyOf } = await issuesNamed(ctx, me, a, BULK_MAX);
+  const assigneeRef = a.assignee === null ? null : str(a, 'assignee');
+  const change = {
+    status: statusArg(a),
+    priority: priorityArg(a),
+    assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
+    dueDate: a.due === null ? null : str(a, 'due', 10),
+    addLabels: labels('add_labels'),
+    removeLabels: labels('remove_labels'),
+  };
+  const fields = Object.values(change).some((x) => x !== undefined);
+  if (!fields && !comment) fail('bad_request', 'Choose what to change: status, priority, assignee, due, add_labels, remove_labels or comment');
+  const sessionId = a[VERIFIED_SESSION] as Id<'liveSessions'> | undefined;
+  const r = fields && found.length ? await updateManyFor(ctx, me, { issueIds: found.map((i) => i._id), ...change, ...(sessionId ? { sessionId } : {}) }) : { updated: 0, skipped: [], undo: [] };
+  const refused = new Set(r.skipped.map((x) => x.issueId));
+  if (comment) {
+    const body = await linkMentions(ctx, me, comment);
+    for (const i of found) if (!refused.has(i._id)) await commentOn(ctx, me, i._id, body);
+    // The comment is part of this change, so Undo does not take it for something done since.
+    for (const item of r.undo) item.seen = (await ctx.db.get('issues', item.issueId))!.revision ?? 0;
+  }
+  return {
+    updated: r.undo.map((u) => keyOf.get(u.issueId)),
+    skipped: [...skipped, ...r.skipped.map((x) => ({ issue: keyOf.get(x.issueId), reason: x.reason }))],
+    ...(r.undo.length ? { undo: r.undo } : {}),
+  };
+}
+
+const UNDO_FIELDS = ['status', 'priority', 'assigneeId', 'dueDate', 'labels'];
+/** One item of an undo list, as a bulk issue_update gave it. Anything else is refused: Undo changes issues only
+ *  through updateIssue, which checks each value again. */
+function undoItemOf(ctx: Ctx, x: unknown): UndoItem {
+  const bad = () => fail('bad_request', 'undo must be the undo list a bulk issue_update returned, unchanged');
+  if (!x || typeof x !== 'object') return bad();
+  const { issueId, before, after, seen } = x as Record<string, unknown>;
+  const id = typeof issueId === 'string' ? ctx.db.normalizeId('issues', issueId) : null;
+  if (!id || !Number.isInteger(seen)) return bad();
+  const side = (f: unknown) => {
+    if (!f || typeof f !== 'object' || Object.keys(f).some((k) => !UNDO_FIELDS.includes(k))) return bad();
+    const o = f as Record<string, unknown>;
+    const assigneeId = o.assigneeId === null ? null : typeof o.assigneeId === 'string' ? ctx.db.normalizeId('members', o.assigneeId) : undefined;
+    if (!(STATUS as readonly unknown[]).includes(o.status) || typeof o.priority !== 'number' || assigneeId === undefined || (o.dueDate !== null && typeof o.dueDate !== 'string')) return bad();
+    if (!Array.isArray(o.labels) || !o.labels.every((l) => typeof l === 'string')) return bad();
+    if (assigneeId === null && o.assigneeId !== null) return bad();
+    return { status: o.status as Status, priority: o.priority, assigneeId, dueDate: o.dueDate, labels: o.labels };
+  };
+  return { issueId: id, before: side(before), after: side(after), seen: seen as number };
 }
 
 /** A project's live dev mode site, by id or name (KOB-138). */
@@ -1658,6 +1762,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async issue_update(ctx, me, a) {
+    if (a.ids !== undefined) return await updateMany(ctx, me, a);
     const i = await issueFor(ctx, me, issueRef(a));
     // Everything sent is checked before anything is written, so a refused call changes nothing.
     const claim = flag(a, 'claim');
@@ -1743,6 +1848,33 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = { ...(rulesOut(projectRow) ?? {}), review: reviewRulesOut(projectRow?.review ?? REVIEW_DEFAULTS) };
     const rules = { ...(workspaceRules ? { workspace: workspaceRules } : {}), project };
     return { ...out, suggested_branch: branchName(out.key, out.title), reminder, rules };
+  },
+
+  /** Move issues to another project, into a folder of it or none. Their old keys keep working (KOB-148). */
+  async issue_move(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
+    const { found, skipped, keyOf } = await issuesNamed(ctx, me, a, MOVE_MAX);
+    const r = found.length ? await moveManyFor(ctx, me, { issueIds: found.map((i) => i._id), project, folderId: folder?._id }) : { moved: [], skipped: [] };
+    return {
+      moved: r.moved.map((m) => ({ from: keyOf.get(m.issueId), to: m.key })),
+      skipped: [...skipped, ...r.skipped.map((x) => ({ issue: keyOf.get(x.issueId), reason: x.reason }))],
+    };
+  },
+
+  /** Put back what a bulk issue_update changed, from the undo list it returned (KOB-148). An issue changed since is
+   *  kept as it is, and counted. */
+  async issue_undo(ctx, me, a) {
+    if (!Array.isArray(a.undo) || !a.undo.length) fail('bad_request', 'undo must be the undo list a bulk issue_update returned');
+    fewer('undo', a.undo, BULK_MAX);
+    const items = a.undo.map((x) => undoItemOf(ctx, x));
+    const r = await undoManyFor(ctx, me, items);
+    const skipped = [];
+    for (const x of r.skipped) {
+      const issue = await ctx.db.get('issues', x.issueId);
+      skipped.push({ issue: issue && issue.workspaceId === me.workspaceId && (await access(ctx, me).can(issue, 'issues', 'view')) ? await issueKey(ctx, issue) : x.issueId, reason: x.reason });
+    }
+    return { restored: r.restored, kept: r.kept, skipped };
   },
 
   async issue_check(ctx, me, a) {
@@ -2283,6 +2415,48 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const site = await siteFor(ctx, project._id, need(a, 'site', 100));
     await archiveSiteFor(ctx, site, me);
     return { ok: true, removed: site.name };
+  },
+
+  /** A project's Releases: the what changed? products it links, and what this agent may do there (KOB-142). An agent
+   *  goes through the link as itself, never above editor. */
+  async release_status(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    const r = await releaseRights(ctx, project._id, me);
+    return {
+      products: releaseLinks(r.project).map((l) => ({ id: l.productId, ...(l.name ? { name: l.name } : {}), ...(l.slug ? { slug: l.slug, url: `${l.origin}/${l.slug}` } : { origin: l.origin }) })),
+      role: r.role,
+      canManage: r.canManage,
+      canEnable: r.canManage && !!provisioning(),
+    };
+  },
+
+  /** What each of a project's repositories sends to a linked product (KOB-142). */
+  async release_feeds(ctx, me, a) {
+    const { project, productId } = await releaseProduct(ctx, me, a);
+    const f = (await feedsFor(ctx, project._id, productId, me)) ?? fail('forbidden', 'This agent cannot reach that product');
+    return {
+      canManage: f.canManage,
+      repos: f.repos.map((x) => ({ repo: x.fullName, branch: x.defaultBranch, mode: x.mode, waiting: x.waiting, stopped: x.stopped, ...(x.last ? { last: { ...x.last, at: new Date(x.last.at).toISOString() } } : {}) })),
+    };
+  },
+
+  /** Choose what a connected repository sends to a linked product: merged pull requests, pushes to its default branch,
+   *  or nothing (KOB-142). The device owner's call. */
+  async release_feed_set(ctx, me, a) {
+    const { project, productId } = await releaseProduct(ctx, me, a);
+    const repo = await connectedRepo(ctx, project._id, need(a, 'repo', 200));
+    const mode = a.mode;
+    if (mode !== 'off' && mode !== 'pulls' && mode !== 'pushes') fail('bad_request', `mode must be off, pulls or pushes; got ${shown(mode)}`);
+    await setFeedFor(ctx, { projectId: project._id, productId, githubRepoId: repo._id, mode }, me);
+    return { repo: repo.fullName, mode };
+  },
+
+  /** Send again every change a repository stopped trying to send to a linked product (KOB-142). The device owner's
+   *  call. */
+  async release_feed_retry(ctx, me, a) {
+    const { project, productId } = await releaseProduct(ctx, me, a);
+    const repo = await connectedRepo(ctx, project._id, need(a, 'repo', 200));
+    return { repo: repo.fullName, sent: await retryFeedFor(ctx, { projectId: project._id, productId, githubRepoId: repo._id }, me) };
   },
 
   /** A project's GitHub connection, as its page shows it (KOB-140). */
@@ -2841,7 +3015,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'invites', 'devmode_sites', 'github_status', 'github_proposals', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
+export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'invites', 'devmode_sites', 'github_status', 'github_proposals', 'release_status', 'release_feeds', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.

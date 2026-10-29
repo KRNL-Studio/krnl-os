@@ -1,11 +1,13 @@
 import { ConvexError, v, type Infer } from 'convex/values';
 import { MINUTE, RateLimiter } from '@convex-dev/rate-limiter';
-import { action, internalMutation, internalQuery, query } from './_generated/server';
+import { action, internalAction, internalMutation, internalQuery, query } from './_generated/server';
 import { components, internal } from './_generated/api';
-import type { ActionCtx, QueryCtx } from './_generated/server';
+import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { whatChangedLink } from './schema';
-import { access, fail, isAdmin, liveProject, requireMember } from './lib/access';
+import { access, fail, isAdmin, liveProject, requireMember, visibleProjectIds } from './lib/access';
+import { deciderFor } from './deleteForever';
+import { agentMember, caller as callerV, passing, type Caller } from './lib/agentCaller';
 import {
   PROVISION_MESSAGES,
   ProvisionError,
@@ -33,17 +35,34 @@ import {
   unseal,
 } from './lib/whatChanged';
 import { dropProductFeeds } from './lib/releaseFeeds';
+import { issueFor, projectFor } from './agentApi';
 
-export async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
+/** What the signed-in person, or the agent `as` over the agent API (KOB-142), may do with a project's releases. An
+ *  agent goes through the project's link as itself, never above editor, so it never approves or publishes. What only
+ *  an owner or admin may do it does as its device's owner (`decider`), never in a run. */
+export async function rights(ctx: QueryCtx, projectId: Id<'projects'>, as?: Doc<'members'>) {
   const project = await liveProject(ctx, projectId);
-  if (!project) fail('not_found', 'No such project');
-  const member = await requireMember(ctx, project.workspaceId);
-  // Agents use their existing agent transport. Never lend them a human integration credential.
-  if (member.kind !== 'human') fail('forbidden', 'Use a human session');
+  if (!project || (as && project.workspaceId !== as.workspaceId)) fail('not_found', 'No such project');
+  if (as) {
+    const visible = await visibleProjectIds(ctx, as);
+    if (visible !== 'all' && !visible.has(projectId)) fail('not_found', 'No such project');
+  }
+  const member = as ?? (await requireMember(ctx, project.workspaceId));
+  // A person's session is never lent to an agent: an agent is named by its own key, with `as`.
+  if (!as && member.kind !== 'human') fail('forbidden', 'Use a human session');
   const perms = await access(ctx, member).perms(projectId);
-  const role = delegatedRole(isAdmin(member), perms.issues, perms.docs);
+  const role = delegatedRole(member.kind === 'human' && isAdmin(member), perms.issues, perms.docs);
   if (!role) fail('forbidden', 'You need access to issues and knowledge in this project');
-  return { project, member, role, canManage: isAdmin(member) };
+  const decider = member.kind === 'human' ? member : await deciderFor(ctx, member, 'decide').catch(() => null);
+  return { project, member, role, canManage: !!decider && isAdmin(decider), decider };
+}
+
+/** Refuses someone who may not manage the project's links, saying why. An agent in a run hears that a run cannot
+ *  decide, not that its device's owner may not. */
+export async function mustManage(ctx: QueryCtx, r: Awaited<ReturnType<typeof rights>>, refused: string) {
+  if (r.canManage) return;
+  if (r.member.kind !== 'human') await deciderFor(ctx, r.member, 'decide');
+  fail('forbidden', refused);
 }
 
 type Link = Infer<typeof whatChangedLink>;
@@ -97,8 +116,28 @@ export const status = query({
   },
 });
 export const authority = internalQuery({
-  args: { projectId: v.id('projects') },
-  handler: async (ctx, { projectId }) => await rights(ctx, projectId),
+  args: { projectId: v.id('projects'), caller: v.optional(v.object(callerV)) },
+  handler: async (ctx, { projectId, caller: c }) => await rights(ctx, projectId, await agentMember(ctx, c)),
+});
+const MANAGE = 'Only an owner or admin can link a product';
+/** The rights of whoever an action runs for, refused unless they may manage the project's links. */
+async function managing(ctx: ActionCtx, projectId: Id<'projects'>, by?: Caller) {
+  const r = await ctx.runQuery(internal.whatChanged.authority, { projectId, ...passing(by) });
+  if (!r.canManage) {
+    // An agent's refusal says why, as mustManage does: asked again strictly, so a run hears that it cannot decide.
+    if (by) await ctx.runQuery(internal.whatChanged.decides, { caller: by });
+    fail('forbidden', MANAGE);
+  }
+  return r;
+}
+/** Refuses an agent that cannot decide here: in a run, or on someone else's run. */
+export const decides = internalQuery({
+  args: { caller: v.object(callerV) },
+  returns: v.null(),
+  handler: async (ctx, { caller: c }) => {
+    await deciderFor(ctx, (await agentMember(ctx, c))!, 'decide');
+    return null;
+  },
 });
 /** How long one change to a project's links may hold it. Longer than the calls a change makes (WorkOS, given up
  *  after 15 seconds, and at most three to what changed?, each given up after 25), so it runs out only for a change
@@ -113,11 +152,11 @@ const BUSY = 'Another change to this project’s products is still going. Try ag
  *  product being added is counted before what changed? is asked to make it. Returns the links as they are now, for
  *  the change to work from; `release` ends it. */
 export const claim = internalMutation({
-  args: { projectId: v.id('projects'), lease: v.string(), adds: v.boolean(), productId: v.optional(v.string()) },
+  args: { projectId: v.id('projects'), lease: v.string(), adds: v.boolean(), productId: v.optional(v.string()), caller: v.optional(v.object(callerV)) },
   returns: v.array(whatChangedLink),
-  handler: async (ctx, { projectId, lease, adds, productId }) => {
-    const r = await rights(ctx, projectId);
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+  handler: async (ctx, { projectId, lease, adds, productId, caller: c }) => {
+    const r = await rights(ctx, projectId, await agentMember(ctx, c));
+    await mustManage(ctx, r, MANAGE);
     const now = Date.now();
     if (r.project.whatChangedLease && r.project.whatChangedLease.until > now) fail('conflict', BUSY);
     const links = linksOf(r.project);
@@ -131,11 +170,11 @@ export const claim = internalMutation({
  *  someone made a member meanwhile changes nothing there, and a change that outlived its lease stops before it can
  *  undo the one that took over. */
 export const proceed = internalQuery({
-  args: { projectId: v.id('projects'), lease: v.string() },
+  args: { projectId: v.id('projects'), lease: v.string(), caller: v.optional(v.object(callerV)) },
   returns: v.null(),
-  handler: async (ctx, { projectId, lease }) => {
-    const r = await rights(ctx, projectId);
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+  handler: async (ctx, { projectId, lease, caller: c }) => {
+    const r = await rights(ctx, projectId, await agentMember(ctx, c));
+    await mustManage(ctx, r, MANAGE);
     const held = r.project.whatChangedLease;
     if (held?.id !== lease || held.until < Date.now() + CALLS_MS) fail('conflict', BUSY);
     return null;
@@ -156,9 +195,10 @@ async function leased<T>(
   ctx: ActionCtx,
   claim: { projectId: Id<'projects'>; adds: boolean; productId?: string },
   change: (links: Link[], lease: string) => Promise<T>,
+  by?: Caller,
 ): Promise<T> {
   const lease = crypto.randomUUID();
-  const links = await ctx.runMutation(internal.whatChanged.claim, { ...claim, lease });
+  const links = await ctx.runMutation(internal.whatChanged.claim, { ...claim, lease, ...passing(by) });
   try {
     return await change(links, lease);
   } finally {
@@ -178,11 +218,12 @@ export const save = internalMutation({
     changedThere: v.boolean(),
     put: v.optional(whatChangedLink),
     drop: v.optional(v.string()),
+    caller: v.optional(v.object(callerV)),
   },
   returns: v.null(),
-  handler: async (ctx, { projectId, lease, changedThere, put, drop }) => {
-    const r = changedThere ? null : await rights(ctx, projectId);
-    if (r && !r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+  handler: async (ctx, { projectId, lease, changedThere, put, drop, caller: c }) => {
+    const r = changedThere ? null : await rights(ctx, projectId, await agentMember(ctx, c));
+    if (r) await mustManage(ctx, r, MANAGE);
     // A project being deleted takes no link, so a token made for it is revoked: enable does that when this fails.
     const project = r?.project ?? (await liveProject(ctx, projectId));
     if (!project) fail('not_found', 'No such project');
@@ -224,8 +265,7 @@ export const link = action({
   args: { projectId: v.id('projects'), origin: v.string(), productId: v.string(), token: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId: args.projectId });
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    const r = await managing(ctx, args.projectId);
     if (!args.productId.trim() || args.productId.length > 200 || !args.token || args.token.length > 4096)
       fail('bad_request', 'Enter a product and its scoped integration credential');
     const origin = serviceOrigin(args.origin);
@@ -267,11 +307,23 @@ const limiter = new RateLimiter(components.rateLimiter, {
   provisioning: { kind: 'token bucket', rate: 30, period: 10 * MINUTE, capacity: 30 },
 });
 export const spend = internalMutation({
-  args: { projectId: v.id('projects') },
+  args: { projectId: v.id('projects'), caller: v.optional(v.object(callerV)) },
   returns: v.boolean(),
-  handler: async (ctx, { projectId }) => {
-    const r = await rights(ctx, projectId);
-    return (await limiter.limit(ctx, 'provisioning', { key: r.member.userId })).ok;
+  handler: async (ctx, { projectId, caller: c }) => {
+    const r = await rights(ctx, projectId, await agentMember(ctx, c));
+    // An agent spends its device owner's allowance: what changed? is asked in their name.
+    return (await limiter.limit(ctx, 'provisioning', { key: r.decider?.userId ?? r.member._id })).ok;
+  },
+});
+
+/** The WorkOS user an agent's device owner signed in as: what changed? is asked in their name (KOB-142). */
+export const deciderSubject = internalQuery({
+  args: { caller: v.object(callerV) },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, { caller: c }) => {
+    const decider = await deciderFor(ctx, (await agentMember(ctx, c))!, 'decide');
+    const id = decider.userId ? (await ctx.db.get('users', decider.userId))?.tokenIdentifier : undefined;
+    return id ? id.slice(id.lastIndexOf('|') + 1) : null;
   },
 });
 
@@ -281,13 +333,14 @@ type Session = { p: Provisioning; who: VerifiedPerson };
 /** The session for the signed-in person, made in the request that uses it. Rights are the caller's business and
  *  are checked first. A deployment that cannot enable releases says so, and an email WorkOS has not verified is
  *  refused here, so no call is ever made for it. */
-async function openSession(ctx: ActionCtx, projectId: Id<'projects'>): Promise<Session> {
+async function openSession(ctx: ActionCtx, projectId: Id<'projects'>, by?: Caller): Promise<Session> {
   const p = provisioning();
   if (!p) fail('not_configured', 'Enable releases is not set up on this KRNL OS. Use Self-hosted what changed? instead.');
-  if (!(await ctx.runMutation(internal.whatChanged.spend, { projectId }))) fail('rate_limited', PROVISION_MESSAGES.limited);
-  const identity = await ctx.auth.getUserIdentity();
-  if (!identity) fail('unauthenticated', 'Sign in first');
-  return { p, who: await verifiedPerson(identity.subject) };
+  if (!(await ctx.runMutation(internal.whatChanged.spend, { projectId, ...passing(by) }))) fail('rate_limited', PROVISION_MESSAGES.limited);
+  // An agent's request is its device owner's, as WorkOS knows them: never the agent's own (KOB-142).
+  const subject = by ? await ctx.runQuery(internal.whatChanged.deciderSubject, { caller: by }) : (await ctx.auth.getUserIdentity())?.subject;
+  if (!subject) fail('unauthenticated', 'Sign in first');
+  return { p, who: await verifiedPerson(subject) };
 }
 
 /** A command to what changed?, answered with what it says checked, or with an error that tells the person in our words. */
@@ -337,9 +390,9 @@ async function revokeLinkToken(s: Session | null, link: Link, projectId: Id<'pro
 }
 
 /** A session for a step that must not stop the one before it, or null if there cannot be one. */
-async function tryOpen(ctx: ActionCtx, projectId: Id<'projects'>) {
+async function tryOpen(ctx: ActionCtx, projectId: Id<'projects'>, by?: Caller) {
   try {
-    return await openSession(ctx, projectId);
+    return await openSession(ctx, projectId, by);
   } catch (e) {
     if (!(e instanceof ConvexError)) console.error('[provision]', e);
     return null;
@@ -363,24 +416,26 @@ export const products = action({
       products: v.array(v.object({ id: v.string(), name: v.string(), slug: v.string(), linkedElsewhere: v.boolean() })),
     }),
   ),
-  handler: async (ctx, { projectId }): Promise<WorkspaceChoice[]> => {
-    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId });
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
-    const s = await openSession(ctx, projectId);
-    const listed = await ask(s, 'products.list', {}, parseWorkspaces);
-    // A product already linked to another KRNL OS project is shown as taken, without saying which project.
-    return listed.map((w) => ({
-      id: w.id,
-      name: w.name,
-      products: w.products.map(({ id, name, slug, krnlProjectId }) => ({
-        id,
-        name,
-        slug,
-        linkedElsewhere: krnlProjectId !== null && krnlProjectId !== projectId,
-      })),
-    }));
-  },
+  handler: async (ctx, { projectId }): Promise<WorkspaceChoice[]> => await productsFor(ctx, projectId),
 });
+
+/** The what changed? workspaces the person owns, or with `by` the agent's device owner (KOB-142). */
+async function productsFor(ctx: ActionCtx, projectId: Id<'projects'>, by?: Caller): Promise<WorkspaceChoice[]> {
+  await managing(ctx, projectId, by);
+  const s = await openSession(ctx, projectId, by);
+  const listed = await ask(s, 'products.list', {}, parseWorkspaces);
+  // A product already linked to another KRNL OS project is shown as taken, without saying which project.
+  return listed.map((w) => ({
+    id: w.id,
+    name: w.name,
+    products: w.products.map(({ id, name, slug, krnlProjectId }) => ({
+      id,
+      name,
+      slug,
+      linkedElsewhere: krnlProjectId !== null && krnlProjectId !== projectId,
+    })),
+  }));
+}
 
 /** A zone as what changed? reads one (lib/dates.ts parseZone): a place such as Asia/Kolkata, or UTC. Offsets and
  *  abbreviations name no place, and it refuses them. */
@@ -423,106 +478,112 @@ export const enable = action({
     timezone: v.optional(v.string()),
   },
   returns: v.object({ productId: v.string(), slug: v.string(), publicUrl: v.string(), notice: v.union(v.string(), v.null()) }),
-  handler: async (ctx, args): Promise<Enabled> => {
-    // Rights first, in this request, before anything is read from WorkOS or sent to what changed?.
-    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId: args.projectId });
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
-    const { projectId, workspaceId } = args;
-    if (!workspaceId.trim() || workspaceId.length > 200 || (args.productId !== undefined && (!args.productId.trim() || args.productId.length > 200)))
-      fail('bad_request', 'Choose a what changed? workspace and product');
-    if (args.slug !== undefined && !SLUG.test(args.slug))
-      fail('bad_request', 'An address is 2 to 71 lowercase letters, numbers and hyphens, and starts with a letter or number');
-    const name = fit(r.project.name.replace(/\s+/g, ' ').trim(), 200);
-    if (!name) fail('bad_request', 'Name the project first');
-    const productName = args.name === undefined ? undefined : fit(args.name.replace(/\s+/g, ' ').trim(), 200);
-    if (productName === '') fail('bad_request', 'Name the product');
-    const timezone = knownZone(args.timezone);
-    // A token that cannot be stored must not be made: check the encryption key before anything is sent.
-    seal('check', projectId);
-    return await leased(ctx, { projectId, adds: true, productId: args.productId }, async (links, lease) => {
-      const s = await openSession(ctx, projectId);
-      await ctx.runQuery(internal.whatChanged.proceed, { projectId, lease });
-      const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
-      const made = await ask(
-        s,
-        'product.enable',
-        {
-          workspaceId,
-          krnlProject: { id: projectId, name, url },
-          ...(args.productId ? { productId: args.productId } : {}),
-          ...(args.slug ? { slug: args.slug } : {}),
-          ...(productName && !args.productId ? { name: productName } : {}),
-          ...(timezone ? { timezone } : {}),
-        },
-        parseEnabled,
-      );
-      // Saved only now that what changed? has answered with a token, and as a manual link is saved: sealed.
-      try {
-        // A new product is called what it was asked to be; for one that was there, what changed? may say.
-        const called = made.name ?? (args.productId ? undefined : (productName ?? name));
-        await ctx.runMutation(internal.whatChanged.save, {
-          projectId,
-          lease,
-          changedThere: true,
-          put: {
-            origin: s.p.origin,
-            productId: made.productId,
-            credential: seal(made.token, projectId),
-            tokenId: made.tokenId,
-            workspaceId,
-            slug: made.slug,
-            ...(called ? { name: called } : {}),
-          },
-        });
-      } catch (e) {
-        // The link could not be kept, so the token it would have held must not stay live with no one holding it.
-        await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token: made.token }).catch(() => undefined);
-        throw e;
-      }
-      // Enabling a product the project already links is settled by what changed?, which revokes the token it made for
-      // that product before. A token made by hand, or on another what changed? or workspace, it leaves alone, so the one
-      // replaced goes here. The project's other products keep their links and tokens.
-      const before = links.find((l) => l.productId === made.productId);
-      const settled = !before || (before.tokenId !== undefined && before.origin === s.p.origin && before.workspaceId === workspaceId);
-      const replaced = settled || (await revokeLinkToken(s, before, projectId)) === 'revoked';
-      return {
-        productId: made.productId,
-        slug: made.slug,
-        publicUrl: `${s.p.origin}/${made.slug}`,
-        notice: replaced ? null : PROVISION_MESSAGES.replacedNotRevoked,
-      };
-    });
-  },
+  handler: async (ctx, args): Promise<Enabled> => await enableFor(ctx, args),
 });
+
+type EnableArgs = { projectId: Id<'projects'>; workspaceId: string; productId?: string; slug?: string; name?: string; timezone?: string };
+
+/** Enable releases for the signed-in person, or with `by` for an agent as its device's owner (KOB-142). */
+async function enableFor(ctx: ActionCtx, args: EnableArgs, by?: Caller): Promise<Enabled> {
+  // Rights first, in this request, before anything is read from WorkOS or sent to what changed?.
+  const r = await managing(ctx, args.projectId, by);
+  const { projectId, workspaceId } = args;
+  if (!workspaceId.trim() || workspaceId.length > 200 || (args.productId !== undefined && (!args.productId.trim() || args.productId.length > 200)))
+    fail('bad_request', 'Choose a what changed? workspace and product');
+  if (args.slug !== undefined && !SLUG.test(args.slug))
+    fail('bad_request', 'An address is 2 to 71 lowercase letters, numbers and hyphens, and starts with a letter or number');
+  const name = fit(r.project.name.replace(/\s+/g, ' ').trim(), 200);
+  if (!name) fail('bad_request', 'Name the project first');
+  const productName = args.name === undefined ? undefined : fit(args.name.replace(/\s+/g, ' ').trim(), 200);
+  if (productName === '') fail('bad_request', 'Name the product');
+  const timezone = knownZone(args.timezone);
+  // A token that cannot be stored must not be made: check the encryption key before anything is sent.
+  seal('check', projectId);
+  return await leased(ctx, { projectId, adds: true, productId: args.productId }, async (links, lease) => {
+    const s = await openSession(ctx, projectId, by);
+    await ctx.runQuery(internal.whatChanged.proceed, { projectId, lease, ...passing(by) });
+    const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
+    const made = await ask(
+      s,
+      'product.enable',
+      {
+        workspaceId,
+        krnlProject: { id: projectId, name, url },
+        ...(args.productId ? { productId: args.productId } : {}),
+        ...(args.slug ? { slug: args.slug } : {}),
+        ...(productName && !args.productId ? { name: productName } : {}),
+        ...(timezone ? { timezone } : {}),
+      },
+      parseEnabled,
+    );
+    // Saved only now that what changed? has answered with a token, and as a manual link is saved: sealed.
+    try {
+      // A new product is called what it was asked to be; for one that was there, what changed? may say.
+      const called = made.name ?? (args.productId ? undefined : (productName ?? name));
+      await ctx.runMutation(internal.whatChanged.save, {
+        projectId,
+        lease,
+        changedThere: true,
+        put: {
+          origin: s.p.origin,
+          productId: made.productId,
+          credential: seal(made.token, projectId),
+          tokenId: made.tokenId,
+          workspaceId,
+          slug: made.slug,
+          ...(called ? { name: called } : {}),
+        },
+      });
+    } catch (e) {
+      // The link could not be kept, so the token it would have held must not stay live with no one holding it.
+      await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token: made.token }).catch(() => undefined);
+      throw e;
+    }
+    // Enabling a product the project already links is settled by what changed?, which revokes the token it made for
+    // that product before. A token made by hand, or on another what changed? or workspace, it leaves alone, so the one
+    // replaced goes here. The project's other products keep their links and tokens.
+    const before = links.find((l) => l.productId === made.productId);
+    const settled = !before || (before.tokenId !== undefined && before.origin === s.p.origin && before.workspaceId === workspaceId);
+    const replaced = settled || (await revokeLinkToken(s, before, projectId)) === 'revoked';
+    return {
+      productId: made.productId,
+      slug: made.slug,
+      publicUrl: `${s.p.origin}/${made.slug}`,
+      notice: replaced ? null : PROVISION_MESSAGES.replacedNotRevoked,
+    };
+  }, by);
+}
 
 /** Unlinks one product, revoking only its token. The project's other products keep theirs. */
 export const unlink = action({
   args: { projectId: v.id('projects'), productId: v.optional(v.string()) },
   returns: v.object({ revoked: v.boolean(), notice: v.union(v.string(), v.null()) }),
-  handler: async (ctx, args): Promise<{ revoked: boolean; notice: string | null }> => {
-    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId: args.projectId });
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
-    if (!linksOf(r.project).length) return { revoked: false, notice: null };
-    return await leased(ctx, { projectId: args.projectId, adds: false }, async (links, lease) => {
-      if (!links.length) return { revoked: false, notice: null };
-      const link = linkFor(links, args.productId);
-      // The token is revoked first, so nothing is left live that nothing refers to. If that cannot be done the link
-      // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
-      const s = await tryOpen(ctx, args.projectId);
-      await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease });
-      const outcome = await revokeLinkToken(s, link, args.projectId);
-      // Once the token may be revoked, the link goes whatever the person's rights are now, so it never holds a dead
-      // token. Only when nothing was revoked are their rights checked again in the write.
-      await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, changedThere: outcome !== 'kept', drop: link.productId });
-      const revoked = outcome === 'revoked';
-      return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
-    });
-  },
+  handler: async (ctx, args): Promise<{ revoked: boolean; notice: string | null }> => await unlinkFor(ctx, args),
 });
+
+/** Unlink for the signed-in person, or with `by` for an agent as its device's owner (KOB-142). */
+async function unlinkFor(ctx: ActionCtx, args: { projectId: Id<'projects'>; productId?: string }, by?: Caller): Promise<{ revoked: boolean; notice: string | null }> {
+  const r = await managing(ctx, args.projectId, by);
+  if (!linksOf(r.project).length) return { revoked: false, notice: null };
+  return await leased(ctx, { projectId: args.projectId, adds: false }, async (links, lease) => {
+    if (!links.length) return { revoked: false, notice: null };
+    const link = linkFor(links, args.productId);
+    // The token is revoked first, so nothing is left live that nothing refers to. If that cannot be done the link
+    // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
+    const s = await tryOpen(ctx, args.projectId, by);
+    await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease, ...passing(by) });
+    const outcome = await revokeLinkToken(s, link, args.projectId);
+    // Once the token may be revoked, the link goes whatever the person's rights are now, so it never holds a dead
+    // token. Only when nothing was revoked are their rights checked again in the write.
+    await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, changedThere: outcome !== 'kept', drop: link.productId, ...passing(by) });
+    const revoked = outcome === 'revoked';
+    return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
+  }, by);
+}
 /** The one way a command reaches a linked product: live project rights, the product it names (bound into the
  *  arguments) and that product's sealed credential. */
-async function dispatch(ctx: ActionCtx, projectId: Id<'projects'>, productId: string | undefined, command: string, args: unknown) {
-  const r = await ctx.runQuery(internal.whatChanged.authority, { projectId });
+async function dispatch(ctx: ActionCtx, projectId: Id<'projects'>, productId: string | undefined, command: string, args: unknown, by?: Caller) {
+  const r = await ctx.runQuery(internal.whatChanged.authority, { projectId, ...passing(by) });
   const link = linkFor(linksOf(r.project), productId);
   if (!permitted(command, r.role)) fail('forbidden', 'This operation is not available with your current project access');
   if (!args || typeof args !== 'object' || Array.isArray(args) || JSON.stringify(args).length > 1_000_000)
@@ -552,9 +613,9 @@ export const command = action({
 
 /** Read the issue again at capture time, including folder visibility. Never trust browser copy. */
 export const issueCapture = internalQuery({
-  args: { projectId: v.id('projects'), issueId: v.id('issues') },
-  handler: async (ctx, { projectId, issueId }) => {
-    const r = await rights(ctx, projectId);
+  args: { projectId: v.id('projects'), issueId: v.id('issues'), caller: v.optional(v.object(callerV)) },
+  handler: async (ctx, { projectId, issueId, caller: c }) => {
+    const r = await rights(ctx, projectId, await agentMember(ctx, c));
     if (r.role === 'viewer') fail('forbidden', 'You need edit access to capture an issue');
     const issue = await ctx.db.get('issues', issueId);
     if (!issue || issue.projectId !== projectId || !(await access(ctx, r.member).can(issue, 'issues', 'view')))
@@ -580,5 +641,106 @@ export const captureIssue = action({
   handler: async (ctx, { productId, ...args }): Promise<Awaited<ReturnType<typeof remote>>> => {
     const entry = await ctx.runQuery(internal.whatChanged.issueCapture, args);
     return await dispatch(ctx, args.projectId, productId, 'entry.create', entry);
+  },
+});
+
+
+/* ---- agents (KOB-142): through the project's link as themselves, never above editor ---- */
+
+/** A product the project links, by its id, address or name. One it does not link is passed on as named, for
+ *  linkFor to refuse. */
+export function productNamed(links: Link[], ref: string) {
+  const want = ref.trim().toLowerCase();
+  const hit = links.find((l) => l.productId === ref) ?? links.find((l) => l.slug === want) ?? links.find((l) => l.name?.toLowerCase() === want);
+  return hit?.productId ?? ref;
+}
+
+/** The project, issue and linked product an agent's Releases call names, as it may see them. */
+export const agentTarget = internalQuery({
+  args: { caller: v.object(callerV), project: v.optional(v.string()), issue: v.optional(v.string()), product: v.optional(v.string()) },
+  returns: v.object({ projectId: v.id('projects'), issueId: v.optional(v.id('issues')), productId: v.optional(v.string()) }),
+  handler: async (ctx, a) => {
+    const me = (await agentMember(ctx, a.caller))!;
+    // Both only read.
+    const db = ctx as unknown as MutationCtx;
+    const issue = a.issue === undefined ? undefined : await issueFor(db, me, a.issue);
+    const project = a.project !== undefined ? (await projectFor(db, me, a.project))! : issue && (await ctx.db.get('projects', issue.projectId));
+    if (!project) fail('bad_request', 'Name the project: its name, key or id');
+    if (issue && issue.projectId !== project._id) fail('bad_request', `That issue is not in ${project.name}`);
+    return {
+      projectId: project._id,
+      ...(issue ? { issueId: issue._id } : {}),
+      ...(a.product !== undefined ? { productId: productNamed(linksOf(project), a.product) } : {}),
+    };
+  },
+});
+
+/** Text an agent's call gives, refused as the app would refuse it rather than cut. */
+function text(a: Record<string, unknown>, k: string, max: number) {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'string' || !x.trim() || x.length > max) fail('bad_request', `${k} must be text of at most ${max} characters`);
+  return x;
+}
+
+/** What what changed? answered, or its refusal in our words. */
+function answered(res: Awaited<ReturnType<typeof remote>>) {
+  if (res.ok) return res.data;
+  const code = res.error?.code === 'not_found' ? 'not_found' : res.error?.code === 'unauthorized' || res.error?.code === 'forbidden' ? 'forbidden' : 'bad_request';
+  return fail(code, `what changed?: ${res.error?.message ?? 'no reason given'}`);
+}
+
+type Row = Record<string, unknown>;
+const rows = (x: unknown) => (Array.isArray(x) ? x : []).filter((y): y is Row => !!y && typeof y === 'object');
+const when = (x: unknown) => (typeof x === 'number' ? new Date(x).toISOString() : undefined);
+
+/** The changes not yet released and the releases not yet published, from a product's workspace.get. */
+function draftsOf(data: unknown) {
+  const d = (data ?? {}) as Row;
+  return {
+    changes: rows(d.entries)
+      .filter((e) => e.state !== 'released')
+      .slice(0, 200)
+      .map((e) => ({ id: e.id, title: e.title, kind: e.kind, state: e.state, sources: rows(e.sources).map((x) => x.label ?? x.url ?? x.type) })),
+    releases: rows(d.releases)
+      .filter((r) => r.state !== 'published')
+      .slice(0, 50)
+      .map((r) => ({ id: r.id, title: r.title, version: r.version, kind: r.kind, state: r.state, changes: Array.isArray(r.entryIds) ? r.entryIds.length : 0, updated: when(r.updatedAt) })),
+  };
+}
+
+/** The Releases tools that ask what changed?. Enabling, listing what could be enabled and unlinking are an owner's or
+ *  admin's decision, made as the device's owner and never in a run; reading drafts and capturing an issue go through
+ *  the project's link as the agent, never above editor. */
+export const agentCall = internalAction({
+  args: { ...callerV, action: v.string(), args: v.any() },
+  returns: v.any(),
+  handler: async (ctx, { action, args, ...c }): Promise<unknown> => {
+    const a = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
+    const by: Caller = { tokenHash: c.tokenHash, agent: c.agent, ...(c.grantTokenHash !== undefined ? { grantTokenHash: c.grantTokenHash } : {}) };
+    const target = (named: { project?: string; issue?: string; product?: string }) => ctx.runQuery(internal.whatChanged.agentTarget, { caller: by, ...named });
+    const project = text(a, 'project', 200);
+    const product = text(a, 'product', 200);
+    if (action === 'release_capture') {
+      const issue = text(a, 'issue', 200) ?? fail('bad_request', 'Name the issue: its key, like KOB-3, or its id');
+      const t = await target({ issue, ...(project ? { project } : {}), ...(product ? { product } : {}) });
+      const entry = await ctx.runQuery(internal.whatChanged.issueCapture, { projectId: t.projectId, issueId: t.issueId!, caller: by });
+      return answered(await dispatch(ctx, t.projectId, t.productId, 'entry.create', entry, by));
+    }
+    if (!project) fail('bad_request', 'Name the project: its name, key or id');
+    if (action === 'release_products') return await productsFor(ctx, (await target({ project })).projectId, by);
+    if (action === 'release_enable') {
+      const { projectId } = await target({ project });
+      const workspaceId = text(a, 'workspace', 200) ?? fail('bad_request', 'Name the what changed? workspace: its id from release_products');
+      const slug = text(a, 'slug', 100);
+      const name = text(a, 'name', 200);
+      const timezone = text(a, 'timezone', 100);
+      const made = await enableFor(ctx, { projectId, workspaceId, ...(product ? { productId: product } : {}), ...(slug ? { slug } : {}), ...(name ? { name } : {}), ...(timezone ? { timezone } : {}) }, by);
+      return { product: made.productId, slug: made.slug, url: made.publicUrl, ...(made.notice ? { notice: made.notice } : {}) };
+    }
+    const t = await target({ project, ...(product ? { product } : {}) });
+    if (action === 'release_unlink') return await unlinkFor(ctx, { projectId: t.projectId, productId: t.productId }, by);
+    if (action === 'release_drafts') return draftsOf(answered(await dispatch(ctx, t.projectId, t.productId, 'workspace.get', {}, by)));
+    return fail('bad_request', 'Unknown Releases tool');
   },
 });

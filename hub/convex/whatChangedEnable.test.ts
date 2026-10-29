@@ -9,6 +9,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { seal, unseal } from './lib/whatChanged';
 import { MAX_PRODUCTS, linksOf } from './whatChanged';
+import { DECIDE_IN_A_RUN } from './deleteForever';
 import { setup } from '../tests/setup';
 import { CHANGES, OS, S1, S2, enableEnv, routedFetch, whatChanged, workosStub, type Standin } from '../tests/helpers/provisioning';
 
@@ -1072,4 +1073,97 @@ test('a person who keeps asking is slowed down before WorkOS or what changed? ar
   expect(w.workos.calls.length).toBe(40 - refused);
   // Someone else is not held up by it.
   await w.bea.action(api.whatChanged.products, { projectId: w.projectId });
+});
+
+/* ---- agents (KOB-142) ---- */
+
+/** An agent on a device key of `who`, calling the agent API as an MCP client does. A member's key is made while they
+ *  are briefly an admin, as only owners and admins make keys. */
+async function agentOf(w: World, who: typeof w.asha, sub: string, agent: string) {
+  const id = w.memberOf[sub];
+  if (id) await w.t.run((ctx: any) => ctx.db.patch('members', id, { role: 'admin' }));
+  const { key } = await who.mutation(api.keys.create, { workspaceId: w.workspaceId, label: agent });
+  if (id) await w.t.run((ctx: any) => ctx.db.patch('members', id, { role: 'member' }));
+  const call = async (action: string, args: object = {}) =>
+    (await (
+      await w.t.fetch('/api/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ agent, action, args }),
+      })
+    ).json()) as { result?: any; error?: { code: string; message: string } };
+  await call('checkin');
+  return call;
+}
+
+test('an agent enables releases as its device owner and captures a finished issue as itself, never above editor (KOB-142)', async () => {
+  const w = await world();
+  const codex = await agentOf(w, w.asha, PEOPLE.asha.sub, 'codex@mac');
+  expect((await codex('release_status', { project: 'Cube Arena' })).result).toEqual({ products: [], role: 'editor', canManage: true, canEnable: true });
+
+  // What changed? is asked in Asha's name, as WorkOS knows her: never the agent's.
+  const listed = (await codex('release_products', { project: 'Cube Arena' })).result;
+  expect(listed.map((x: any) => x.id)).toEqual([w.personal]);
+  expect(w.standin.calls.at(-1)!.identity).toMatchObject({ sub: PEOPLE.asha.sub, email: PEOPLE.asha.email });
+  const made = (await codex('release_enable', { project: 'Cube Arena', workspace: w.personal, slug: 'cube-arena' })).result;
+  expect(made).toEqual({ product: expect.any(String), slug: 'cube-arena', url: `${CHANGES}/cube-arena` });
+  expect(w.standin.calls.at(-1)).toMatchObject({ command: 'product.enable', identity: { sub: PEOPLE.asha.sub } });
+  // The token is sealed in the link, as when Asha enables it herself, and the agent never sees it.
+  const [token] = w.standin.liveTokens();
+  expect(unseal((await w.stored()).credential, w.projectId)).toBe(token.token);
+  expect(await w.status()).toMatchObject({ products: [{ productId: made.product, slug: 'cube-arena' }] });
+  const status = await codex('release_status', { project: 'Cube Arena' });
+  expect(status.result.products).toEqual([{ id: made.product, name: 'Cube Arena', slug: 'cube-arena', url: `${CHANGES}/cube-arena` }]);
+  expect(JSON.stringify(status)).not.toContain(token.token);
+
+  // Eli's agent captures a finished issue through the link as itself, at most an editor; enabling is not its to do.
+  const claude = await agentOf(w, w.eli, PEOPLE.eli.sub, 'claude@pad');
+  expect((await claude('release_status', { project: 'Cube Arena' })).result).toMatchObject({ role: 'editor', canManage: false, canEnable: false });
+  expect((await claude('release_enable', { project: 'Cube Arena', workspace: w.personal })).error?.message).toBe('Only an owner or admin can link a product');
+  expect((await claude('release_unlink', { project: 'Cube Arena' })).error?.message).toBe('Only an owner or admin can link a product');
+  const open = await w.asha.mutation(api.issues.create, { projectId: w.projectId, title: 'Not finished' });
+  const issue = await w.asha.mutation(api.issues.create, { projectId: w.projectId, title: 'Arena shows the score', status: 'done' });
+  expect((await claude('release_capture', { issue: open.id })).error?.message).toMatch(/Complete the issue/);
+  const before = w.standin.calls.length;
+  expect((await claude('release_capture', { issue: issue.id, product: 'cube-arena' })).error).toBeUndefined();
+  const sent = w.standin.calls.slice(before).find((c) => c.command === 'entry.create')!;
+  expect(sent).toMatchObject({ authorization: `Bearer ${token.token}`, args: { title: 'Arena shows the score', sources: [{ type: 'krnl', id: `issue:${issue.id}` }] } });
+  expect(sent.maxRole).toBe('editor');
+  expect(sent.actor).toMatchObject({ name: 'claude@pad' });
+  expect((await claude('release_drafts', { project: 'Cube Arena' })).result).toEqual({ changes: [], releases: [] });
+  expect((await claude('release_drafts', { project: 'Cube Arena', product: 'elsewhere' })).error?.message).toMatch(/not linked to this project/);
+
+  // In a run nothing is decided, even by the owner's agent; reading still works.
+  const agentId = (await w.asha.query(api.members.list, { workspaceId: w.workspaceId })).find((m) => m.member.name === 'codex@mac')!.member._id;
+  const runId = await w.asha.action(api.runs.start, { agentId, prompt: 'Tidy up' });
+  const claimed = (await codex('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true, levels: true })).result;
+  const inRun = async (action: string, args: object) =>
+    (await (await w.t.fetch('/api/agent', { method: 'POST', headers: { authorization: `Bearer ${claimed.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ action, args }) })).json()) as { result?: any; error?: { message: string } };
+  const calls = w.standin.calls.length;
+  expect((await inRun('release_unlink', { project: 'Cube Arena' })).error?.message).toBe(DECIDE_IN_A_RUN);
+  expect((await inRun('release_enable', { project: 'Cube Arena', workspace: w.personal })).error?.message).toBe(DECIDE_IN_A_RUN);
+  expect(w.standin.calls.length).toBe(calls);
+  expect((await inRun('release_status', { project: 'Cube Arena' })).result).toMatchObject({ canManage: false });
+
+  expect((await codex('release_unlink', { project: 'Cube Arena', product: 'Cube Arena' })).result).toEqual({ revoked: true, notice: null });
+  expect(w.standin.liveTokens()).toEqual([]);
+  expect(await w.stored()).toBeUndefined();
+});
+
+test('an agent chooses what a repository sends to a linked product as its device owner, never in a run (KOB-142)', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  const addedBy = w.memberOf[PEOPLE.bea.sub];
+  await w.t.run((ctx: any) =>
+    ctx.db.insert('githubRepos', { workspaceId: w.workspaceId, projectId: w.projectId, installationId: 7, repoId: 8, fullName: 'studio/arena', defaultBranch: 'main', private: true, automation: true, addedBy }),
+  );
+  const codex = await agentOf(w, w.asha, PEOPLE.asha.sub, 'codex@mac');
+  expect((await codex('release_feeds', { project: 'Cube Arena' })).result).toEqual({ canManage: true, repos: [{ repo: 'studio/arena', branch: 'main', mode: 'off', waiting: 0, stopped: 0 }] });
+  expect((await codex('release_feed_set', { project: 'Cube Arena', repo: 'studio/arena', mode: 'pulls' })).result).toEqual({ repo: 'studio/arena', mode: 'pulls' });
+  expect((await codex('release_feed_set', { project: 'Cube Arena', repo: 'studio/arena', mode: 'all' })).error?.message).toMatch(/mode must be off, pulls or pushes/);
+  expect((await codex('release_feed_retry', { project: 'Cube Arena', repo: 'studio/arena' })).result).toEqual({ repo: 'studio/arena', sent: 0 });
+  expect((await codex('release_feeds', { project: 'Cube Arena', product: 'cube-arena' })).result.repos[0].mode).toBe('pulls');
+  const claude = await agentOf(w, w.eli, PEOPLE.eli.sub, 'claude@pad');
+  expect((await claude('release_feeds', { project: 'Cube Arena' })).result).toMatchObject({ canManage: false });
+  expect((await claude('release_feed_set', { project: 'Cube Arena', repo: 'studio/arena', mode: 'off' })).error?.message).toBe('Only an owner or admin can choose what GitHub sends');
 });

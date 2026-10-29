@@ -42,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['invites','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
+const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -231,8 +231,11 @@ const tools = [
     not_duplicate: { type: 'boolean', description: 'File it although its title looks like an open issue. Only once you have read that issue and it is different.' },
     issues: { type: 'array', items: { type: 'object' } },
   }),
-  T('issue_update', 'Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. While you hold it, only you or a person can change its status or assignee; the claim lapses 30 minutes after your last call, and ends when you finish it, hand it back or post a result for it. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.', {
+  T('issue_update', 'Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. While you hold it, only you or a person can change its status or assignee; the claim lapses 30 minutes after your last call, and ends when you finish it, hand it back or post a result for it. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity. With ids it changes many issues at once: status, priority, assignee, due, add_labels, remove_labels and comment only, each issue as it would be alone; one that cannot be changed is skipped and said why, and the reply has an undo list for issue_undo.', {
     ...issueRef,
+    ids: { type: 'array', items: { type: 'string' }, description: 'Keys or ids of up to 500 issues to change at once, in place of id.' },
+    add_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to add, keeping the others.' },
+    remove_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to take off.' },
     claim: { type: 'boolean', description: 'Returns the project\'s working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead.' },
     take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
     reopen: { type: 'boolean', description: 'With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused.' },
@@ -250,6 +253,14 @@ const tools = [
     before: { type: 'string', description: 'Place it right before (above) this issue in its board column.' },
     comment: { type: 'string' },
   }),
+  T('issue_move', 'Move issues to another project, into a folder of it or none. Their old keys keep working, and their GitHub links go with them. Owners and admins move them anywhere they can edit; anyone else only where nobody new would see them. One that cannot move is skipped and said why.', {
+    ids: { type: 'array', items: { type: 'string' }, description: 'Keys or ids of up to 100 issues.' },
+    project: { type: 'string', description: 'The project to move them to: name, key or ID.' },
+    folder: { type: 'string', description: 'A folder of that project, by path or id.' },
+  }, ['ids', 'project']),
+  T('issue_undo', 'Put back what a bulk issue_update changed. An issue anything has happened to since is kept as it is, and counted as kept.', {
+    undo: { type: 'array', items: { type: 'object' }, description: 'The undo list the bulk issue_update returned, unchanged.' },
+  }, ['undo']),
   T('issue_comment', 'Comment on an issue, by key or id.', { ...issueRef, text: { type: 'string' } }, ['text']),
   T('issue_check', 'Tick or untick one item of an issue\'s "Done when" list, by key or id. Tick an item only once you have checked that it holds, and say how in ref. Reading the issue gives the list as checklist.', {
     ...issueRef,
@@ -318,6 +329,26 @@ const tools = [
   T('github_dismiss_stray', 'Say a repository whose pull requests named this project\'s issues is not for this project, so its page stops showing it. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, stray: { type: 'string', description: 'Its id from github_status.' } }, ['project', 'stray']),
   T('github_import_issues', 'Copy a connected repository\'s open GitHub issues into the project, once each: ones already copied are skipped. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, repo: { type: 'string', description: 'The repository\'s full name, like rohit3a/krnl-os.' } }, ['project', 'repo']),
   T('github_proposals', 'Pull requests merged before a repository was connected that say they finish an issue here that is still open, newest first, and where accepting each moves its issue.', { project: { type: 'string', description: 'Project name, key or ID.' } }, ['project']),
+  T('release_status', 'A project\'s Releases: the what changed? products it links, your role there (editor at most: you never approve or publish), and whether you may enable, link or unlink products.', { project: { type: 'string', description: 'Project name, key or ID.' } }, ['project']),
+  T('release_products', 'The what changed? workspaces your device\'s owner owns and their products, to choose from before release_enable. A product linkedElsewhere belongs to another project. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' } }, ['project']),
+  T('release_enable', 'Turn on releases for a project: what changed? makes the product (or uses one named as product) and a token, which KRNL OS keeps sealed; you never see it. Linking a product another project holds is refused. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', {
+    project: { type: 'string', description: 'Project name, key or ID.' },
+    workspace: { type: 'string', description: 'The what changed? workspace id, from release_products.' },
+    product: { type: 'string', description: 'An existing product id, from release_products. Leave it out to make a new one.' },
+    slug: { type: 'string', description: 'A new product\'s address: 2 to 71 lowercase letters, numbers and hyphens.' },
+    name: { type: 'string', description: 'A new product\'s name; the project\'s name when left out.' },
+    timezone: { type: 'string', description: 'A new product\'s time zone, like Asia/Kolkata.' },
+  }, ['project', 'workspace']),
+  T('release_unlink', 'Unlink a product from a project and revoke its token in what changed?. The product and its releases stay there. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, product: { type: 'string', description: 'A product the project links, by name, address or id. Needed only when it links more than one.' } }, ['project']),
+  T('release_drafts', 'A linked product\'s changes not yet released and its releases not yet published, with their state.', { project: { type: 'string', description: 'Project name, key or ID.' }, product: { type: 'string', description: 'A product the project links, by name, address or id. Needed only when it links more than one.' } }, ['project']),
+  T('release_capture', 'Capture a finished issue as a change in a linked product\'s log, with a link back to the issue. It never approves or publishes. Needs edit on the project\'s issues and docs.', {
+    issue: { type: 'string', description: 'Issue key, like KOB-3, or id. It must be Done.' },
+    project: { type: 'string', description: 'Project name, key or ID; the issue\'s project when left out.' },
+    product: { type: 'string', description: 'A product the project links, by name, address or id. Needed only when it links more than one.' },
+  }, ['issue']),
+  T('release_feeds', 'What each of a project\'s connected repositories sends to a linked product: merged pull requests, pushes, or nothing, with changes waiting and stopped.', { project: { type: 'string', description: 'Project name, key or ID.' }, product: { type: 'string', description: 'A product the project links, by name, address or id. Needed only when it links more than one.' } }, ['project']),
+  T('release_feed_set', 'Choose what a connected repository sends to a linked product: pulls (merged pull requests), pushes (to its default branch) or off. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, repo: { type: 'string', description: 'A connected repository\'s full name, like rohit3a/krnl-os.' }, mode: { type: 'string', enum: ['off', 'pulls', 'pushes'] }, product: { type: 'string', description: 'A product the project links, by name, address or id. Needed only when it links more than one.' } }, ['project', 'repo', 'mode']),
+  T('release_feed_retry', 'Send again every change a repository stopped trying to send to a linked product. It is an owner\'s or admin\'s decision: you make it as your device\'s owner, never in a run.', { project: { type: 'string', description: 'Project name, key or ID.' }, repo: { type: 'string', description: 'A connected repository\'s full name, like rohit3a/krnl-os.' }, product: { type: 'string', description: 'A product the project links, by name, address or id. Needed only when it links more than one.' } }, ['project', 'repo']),
   T('github_proposals_decide', 'Accept proposals, which links each pull request to its issue and moves the issue as the merge would have, or dismiss them, which moves nothing. Needs edit on the issues.', {
     project: { type: 'string', description: 'Project name, key or ID.' },
     accept: { type: 'array', items: { type: 'string' }, description: 'Proposal ids from github_proposals. At most 50.' },

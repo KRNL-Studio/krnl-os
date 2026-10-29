@@ -23,6 +23,8 @@ const TOOL_OF = new Map(createTools().map((t) => [t.action, t]));
 
 // The GitHub tools that ask GitHub itself, so they run as an action (github.ts, KOB-140).
 const GITHUB = ['github_repos', 'github_link', 'github_import_issues'];
+// The Releases tools that ask what changed?, as an action too (whatChanged.ts, KOB-142).
+const RELEASES = ['release_products', 'release_enable', 'release_unlink', 'release_drafts', 'release_capture'];
 const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
 
 type Reply =
@@ -78,6 +80,12 @@ export const dispatch = internalAction({
         const { ok, retryAfter } = await limiter.limit(ctx, action === 'github_repos' ? 'agentRead' : 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, action === 'github_repos');
         return { result: await ctx.runAction(internal.github.agentCall, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
+      }
+      if (RELEASES.includes(action)) {
+        const reads = action === 'release_products' || action === 'release_drafts';
+        const { ok, retryAfter } = await limiter.limit(ctx, reads ? 'agentRead' : 'agentWrite', { key: tokenHash });
+        if (!ok) return limited(retryAfter, reads);
+        return { result: await ctx.runAction(internal.whatChanged.agentCall, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       if (RICH.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });

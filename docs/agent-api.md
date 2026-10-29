@@ -59,6 +59,8 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`issue`](#issue) | reads | read | yes |
 | [`issue_add`](#issue_add) | writes | no | yes |
 | [`issue_update`](#issue_update) | writes | no | yes |
+| [`issue_move`](#issue_move) | writes | no | yes |
+| [`issue_undo`](#issue_undo) | writes | no | yes |
 | [`issue_comment`](#issue_comment) | writes | no | yes |
 | [`issue_check`](#issue_check) | writes | no | yes |
 | [`review_add`](#review_add) | writes | no | yes |
@@ -88,6 +90,15 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`github_dismiss_stray`](#github_dismiss_stray) | writes | no | yes |
 | [`github_import_issues`](#github_import_issues) | writes | no | yes |
 | [`github_proposals`](#github_proposals) | reads | no | yes |
+| [`release_status`](#release_status) | reads | no | yes |
+| [`release_products`](#release_products) | reads | no | yes |
+| [`release_enable`](#release_enable) | writes | no | yes |
+| [`release_unlink`](#release_unlink) | writes | no | yes |
+| [`release_drafts`](#release_drafts) | reads | no | yes |
+| [`release_capture`](#release_capture) | writes | no | yes |
+| [`release_feeds`](#release_feeds) | reads | no | yes |
+| [`release_feed_set`](#release_feed_set) | writes | no | yes |
+| [`release_feed_retry`](#release_feed_retry) | writes | no | yes |
 | [`github_proposals_decide`](#github_proposals_decide) | writes | no | yes |
 | [`folders`](#folders) | reads | read | yes |
 | [`folder_add`](#folder_add) | writes | no | yes |
@@ -617,12 +628,15 @@ File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields
 
 ## issue_update
 
-Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. While you hold it, only you or a person can change its status or assignee; the claim lapses 30 minutes after your last call, and ends when you finish it, hand it back or post a result for it. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.
+Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. While you hold it, only you or a person can change its status or assignee; the claim lapses 30 minutes after your last call, and ends when you finish it, hand it back or post a result for it. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity. With ids it changes many issues at once: status, priority, assignee, due, add_labels, remove_labels and comment only, each issue as it would be alone; one that cannot be changed is skipped and said why, and the reply has an undo list for issue_undo.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `id` | string | no | Key like VAL-3, or id. |
 | `key` | string | no | Key like VAL-3; the same as id. |
+| `ids` | list of string | no | Keys or ids of up to 500 issues to change at once, in place of id. |
+| `add_labels` | list of string | no | With ids: labels to add, keeping the others. |
+| `remove_labels` | list of string | no | With ids: labels to take off. |
 | `claim` | boolean | no | Returns the project's working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
 | `take_over` | boolean | no | With claim: take the issue from the person assigned to it. Only when they asked you to. |
 | `reopen` | boolean | no | With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused. |
@@ -639,6 +653,24 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `after` | string | no | Place it right after (below) this issue in its board column. The two share a status. |
 | `before` | string | no | Place it right before (above) this issue in its board column. |
 | `comment` | string | no |  |
+
+## issue_move
+
+Move issues to another project, into a folder of it or none. Their old keys keep working, and their GitHub links go with them. Owners and admins move them anywhere they can edit; anyone else only where nobody new would see them. One that cannot move is skipped and said why.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `ids` | list of string | yes | Keys or ids of up to 100 issues. |
+| `project` | string | yes | The project to move them to: name, key or ID. |
+| `folder` | string | no | A folder of that project, by path or id. |
+
+## issue_undo
+
+Put back what a bulk issue_update changed. An issue anything has happened to since is kept as it is, and counted as kept.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `undo` | list of object | yes | The undo list the bulk issue_update returned, unchanged. |
 
 ## issue_comment
 
@@ -913,6 +945,93 @@ Pull requests merged before a repository was connected that say they finish an i
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `project` | string | yes | Project name, key or ID. |
+
+## release_status
+
+A project's Releases: the what changed? products it links, your role there (editor at most: you never approve or publish), and whether you may enable, link or unlink products.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+
+## release_products
+
+The what changed? workspaces your device's owner owns and their products, to choose from before release_enable. A product linkedElsewhere belongs to another project. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+
+## release_enable
+
+Turn on releases for a project: what changed? makes the product (or uses one named as product) and a token, which KRNL OS keeps sealed; you never see it. Linking a product another project holds is refused. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `workspace` | string | yes | The what changed? workspace id, from release_products. |
+| `product` | string | no | An existing product id, from release_products. Leave it out to make a new one. |
+| `slug` | string | no | A new product's address: 2 to 71 lowercase letters, numbers and hyphens. |
+| `name` | string | no | A new product's name; the project's name when left out. |
+| `timezone` | string | no | A new product's time zone, like Asia/Kolkata. |
+
+## release_unlink
+
+Unlink a product from a project and revoke its token in what changed?. The product and its releases stay there. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `product` | string | no | A product the project links, by name, address or id. Needed only when it links more than one. |
+
+## release_drafts
+
+A linked product's changes not yet released and its releases not yet published, with their state.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `product` | string | no | A product the project links, by name, address or id. Needed only when it links more than one. |
+
+## release_capture
+
+Capture a finished issue as a change in a linked product's log, with a link back to the issue. It never approves or publishes. Needs edit on the project's issues and docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `issue` | string | yes | Issue key, like KOB-3, or id. It must be Done. |
+| `project` | string | no | Project name, key or ID; the issue's project when left out. |
+| `product` | string | no | A product the project links, by name, address or id. Needed only when it links more than one. |
+
+## release_feeds
+
+What each of a project's connected repositories sends to a linked product: merged pull requests, pushes, or nothing, with changes waiting and stopped.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `product` | string | no | A product the project links, by name, address or id. Needed only when it links more than one. |
+
+## release_feed_set
+
+Choose what a connected repository sends to a linked product: pulls (merged pull requests), pushes (to its default branch) or off. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `repo` | string | yes | A connected repository's full name, like rohit3a/krnl-os. |
+| `mode` | `off` or `pulls` or `pushes` | yes |  |
+| `product` | string | no | A product the project links, by name, address or id. Needed only when it links more than one. |
+
+## release_feed_retry
+
+Send again every change a repository stopped trying to send to a linked product. It is an owner's or admin's decision: you make it as your device's owner, never in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project name, key or ID. |
+| `repo` | string | yes | A connected repository's full name, like rohit3a/krnl-os. |
+| `product` | string | no | A product the project links, by name, address or id. Needed only when it links more than one. |
 
 ## github_proposals_decide
 

@@ -220,7 +220,7 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     const raw = await request.text();
     let body;
     try { body = raw ? JSON.parse(raw) : {}; } catch { body = undefined; }
-    const record = { path: url.pathname, method: request.method, command: body?.command, args: body?.args, authorization: request.headers.get('authorization'), identity: null, status: 0 };
+    const record = { path: url.pathname, method: request.method, command: body?.command, args: body?.args, maxRole: body?.maxRole, actor: body?.actor, authorization: request.headers.get('authorization'), identity: null, status: 0 };
     standin.calls.push(record);
     const send = (status, json) => { record.status = status; return Response.json(json, { status, headers: { 'cache-control': 'no-store' } }); };
     try {
