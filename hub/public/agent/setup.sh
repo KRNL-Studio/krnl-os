@@ -78,6 +78,23 @@ rm -rf "$DIR/node_modules" "$DIR/package-lock.json"
 
 node "$DIR/atlas-runner.mjs" --pair "$SITE" "$CODE"
 
+# The folder edit runs work in (KOB-11), asked for with no default: without one, every run works in an empty folder of
+# its own. The answer comes from the terminal, since this script arrives on stdin; with no terminal it is left for later.
+CURRENT=$(node "$DIR/atlas-runner.mjs" --projects || true)
+if ( : </dev/tty ) 2>/dev/null; then
+  echo
+  echo "Which folder are your projects in? Runs that you, or people you let edit, start can change files there."
+  if [ -n "$CURRENT" ]; then echo "Leave it empty to keep $CURRENT."; else echo "Leave it empty for none: every run then works in an empty folder of its own."; fi
+  TRIES=0
+  while [ "$TRIES" -lt 3 ]; do
+    printf 'Projects folder: '
+    read -r PROJECTS </dev/tty || PROJECTS=
+    [ -z "$PROJECTS" ] && break
+    node "$DIR/atlas-runner.mjs" --projects "$PROJECTS" && break
+    TRIES=$((TRIES + 1))
+  done
+fi
+
 # The KRNL OS tools in your own Claude Code and Codex sessions too, not only in runs. They are added as
 # "krnl-os"; the "atlas" entry an older setup made is swapped for it, but only when it is ours. Anything
 # else called "atlas" or "krnl-os" is left alone. This never fails the setup.
@@ -91,4 +108,9 @@ node "$DIR/atlas-hook.mjs" install || true
 sh "$DIR/install.sh"
 echo
 echo "Done. Mention an agent in KRNL OS and it starts here."
-echo "Agents may work anywhere in your home folder; narrow \"dirs\" in $DIR/agent.json if you like."
+PROJECTS=$(node "$DIR/atlas-runner.mjs" --projects || true)
+if [ -n "$PROJECTS" ]; then
+  echo "Edit runs work in $PROJECTS. Chat-only runs, and runs about nothing there, work in an empty folder of their own."
+else
+  echo "No projects folder: every run works in an empty folder of its own. To choose one: node \"$DIR/atlas-runner.mjs\" --projects <folder>"
+fi

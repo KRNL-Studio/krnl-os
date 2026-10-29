@@ -250,7 +250,7 @@ test('a queued run moved to another device starts only under that device policy 
   expect(await t.run((ctx) => ctx.db.get('runs', refused))).toMatchObject({ status: 'failed', deviceKeyId: keyOf('MacBook') });
   // Once the desktop's owner allows her, the same kind of run is handed over under the desktop's own limits.
   await owner.mutation(api.runLimits.update, { keyId: keyOf('Desktop'), settings: { allowed: [priyaId], dailyLimit: 20, overrides: [] } });
-  expect(await desktop('run_claim', { id: allowed, device: 'desktop', runner: 'r1', hold: true })).toMatchObject({ won: true });
+  expect(await desktop('run_claim', { id: allowed, device: 'desktop', runner: 'r1', hold: true, levels: true })).toMatchObject({ won: true });
   expect(await t.run((ctx) => ctx.db.get('runs', allowed))).toMatchObject({ status: 'running', deviceKeyId: keyOf('Desktop') });
 });
 
@@ -266,7 +266,7 @@ test('an agent cannot move devices while a run it has is still held on the old o
 
 /** A claim the way the runner sends it: with its nonce, holding the run. */
 type As = (agent: string, action: string, args?: object) => Promise<any>;
-const claim = (as: As, id: unknown, nonce?: string) => as('claude-code@macbook', 'run_claim', { id, device: 'macbook', runner: 'r1', hold: true, ...(nonce ? { nonce } : {}) });
+const claim = (as: As, id: unknown, nonce?: string) => as('claude-code@macbook', 'run_claim', { id, device: 'macbook', runner: 'r1', hold: true, levels: true, ...(nonce ? { nonce } : {}) });
 
 test('an ended run whose processes are still going holds the agent on its device until let go of (AG-9)', async () => {
   const { owner, as, scout, desktopHost, priya } = await movable();

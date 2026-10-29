@@ -27,3 +27,37 @@ test('Claude Code runs can use Bash, inside its sandbox, as well as every KRNL O
   expect(JSON.parse(cmd[cmd.indexOf('--settings') + 1])).toEqual({ sandbox: { enabled: true, autoAllowBashIfSandboxed: true } });
   expect(cmd[cmd.indexOf('--permission-mode') + 1]).toBe('acceptEdits');
 });
+
+// A chat run (KOB-11) has the KRNL OS tools and nothing else: no shell, no files, no other MCP server or setting of the owner's.
+const chat = runPresets('/kit/atlas-mcp.mjs', '/usr/bin/node', 'chat');
+
+test('a chat run is offered no tool that reads the device’s files', () => {
+  expect(runTools('chat')).toEqual(runTools().filter((n) => n !== 'board_image' && n !== 'db_row_file'));
+  expect(runTools()).toEqual(expect.arrayContaining(['board_image', 'db_row_file']));
+});
+
+test('Claude Code chat runs have no built-in tools, no sandbox to ask for, and none of the owner’s settings', () => {
+  const cmd = chat.claude('claude');
+  expect(cmd.slice(cmd.indexOf('--tools'), cmd.indexOf('--tools') + 2)).toEqual(['--tools', '']);
+  expect(cmd).toContain('--restricted');
+  expect(cmd).toContain('--strict-mcp-config');
+  expect(cmd[cmd.indexOf('--permission-mode') + 1]).toBe('dontAsk');
+  expect(cmd[cmd.indexOf('--allowedTools') + 1]).toBe('mcp__krnl-os');
+  expect(cmd).not.toContain('--settings');
+  expect(cmd.join(' ')).not.toMatch(/acceptEdits|bypassPermissions|Bash/);
+});
+
+test('Codex chat runs have a read-only sandbox, none of the owner’s config, and every feature that reaches the machine off', () => {
+  const cmd = chat.codex('codex');
+  expect(cmd.slice(cmd.indexOf('--sandbox'), cmd.indexOf('--sandbox') + 2)).toEqual(['--sandbox', 'read-only']);
+  expect(cmd).toContain('--ignore-user-config');
+  expect(cmd).toContain('web_search="disabled"');
+  for (const f of ['shell_tool', 'unified_exec', 'code_mode_host', 'view_image', 'browser_use', 'computer_use', 'apps', 'plugins', 'multi_agent']) {
+    expect(cmd).toContain(`features.${f}=false`);
+  }
+  // As config, which a Codex without one of them ignores: --disable refuses a feature it does not know.
+  expect(cmd).not.toContain('--disable');
+  const enabled = cmd.find((x) => x.startsWith('mcp_servers.krnl-os.enabled_tools='))!;
+  expect(JSON.parse(enabled.split('=').slice(1).join('='))).toEqual(runTools('chat'));
+  for (const preset of [presets.codex('codex'), cmd]) expect(preset.join(' ')).toContain('"ATLAS_RUN_LEVEL"');
+});

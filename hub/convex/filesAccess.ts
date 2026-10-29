@@ -5,7 +5,8 @@ import { v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, atLeast, fail, memberOf, REVOKED_CONNECTION } from './lib/access';
+import { access, atLeast, fail, memberOf, REVOKED_CONNECTION, sealedRun } from './lib/access';
+import { CHAT_NO_FILES } from './lib/runPolicy';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
 import { claimsOf } from './lib/media';
@@ -36,6 +37,8 @@ export async function uploadTarget(ctx: Ctx, docId: Id<'docs'>, credential?: Fil
   const doc = await ctx.db.get('docs', docId);
   if (!doc || doc.archived) fail('not_found', 'No such document');
   const me = await fileMember(ctx, doc.workspaceId, credential, true);
+  // A chat run has no files of its device to upload (KOB-11).
+  if (sealedRun(ctx, me)?.level === 'chat') fail('forbidden', CHAT_NO_FILES);
   const ac = access(ctx, me);
   if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
   return { doc, me };

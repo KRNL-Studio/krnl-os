@@ -48,6 +48,16 @@
  * stdin); the working directory must resolve inside a `dirs` entry after
  * realpath; the key goes only to the Authorization header.
  *
+ * Levels and folders (KOB-11): the claim says how far a run reaches. An edit
+ * run (the owner's, and people the owner lets edit) has a shell and files, in
+ * the projects folder: `dirs`, which setup asks for (--projects sets it). A
+ * chat run has the KRNL OS tools only (atlas-tools.mjs runPresets), so only the
+ * claude and codex presets take one. A run with no projects folder to use, and
+ * every chat run, works in an empty folder of its own under runs/ beside this
+ * file, removed a week after it was last used. The {"default": "~"} that older
+ * setups wrote (the whole home folder) counts as no projects folder. A claim
+ * that does not say edit is taken as chat.
+ *
  * Sealed runs: claiming a run returns its own token, and the child gets that
  * (ATLAS_RUN_TOKEN), never the device key. The token speaks only as the run's
  * agent, with no more than its starter can reach, and only while the run is
@@ -91,7 +101,9 @@
  *
  * Flags: --once (one cycle, wait for what it started, exit), --check
  * (validate config and connection, exit), --verbose,
- * --pair <site url> <code> (connect this device and write the config).
+ * --pair <site url> <code> (connect this device and write the config),
+ * --projects <folder> (the folder edit runs work in, written to the config;
+ * with no folder, prints the one set).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -192,6 +204,7 @@ function throughShim(file) {
 const MCP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'atlas-mcp.mjs');
 /** The command lines for the built-in agents (atlas-tools.mjs). */
 const PRESETS = runPresets(MCP_PATH);
+const CHAT_PRESETS = runPresets(MCP_PATH, process.execPath, 'chat');
 const PRESET_BIN = { claude: 'claude', codex: 'codex' };
 
 /** Is this CLI here, and signed in? Asks the CLI itself; reads no tokens. */
@@ -246,7 +259,8 @@ async function pair(site, code) {
     device,
     agent: `${here[0][0]}@${device}`,
     agents,
-    dirs: old.dirs && Object.keys(old.dirs).length ? old.dirs : { default: '~' },
+    // The projects folder survives re-pairing; setup asks for one when there is none (--projects).
+    dirs: old.dirs && typeof old.dirs === 'object' && !homeOnly(old.dirs) ? old.dirs : {},
     maxConcurrent: old.maxConcurrent ?? 1,
     timeoutMinutes: old.timeoutMinutes ?? 60,
     // The owner's opt-out survives re-pairing: an absent setting would otherwise load as on.
@@ -265,6 +279,53 @@ if (flag('pair')) {
   await pair(argv[i + 1], argv[i + 2]);
 }
 
+const norm = (p) => (WIN ? p.toLowerCase() : p);
+const inside = (root, p) => norm(p) === norm(root) || norm(p).startsWith(norm(root.endsWith(path.sep) ? root : root + path.sep));
+
+/** The `{"default": "~"}` older setups wrote: agents anywhere in the home folder. It counts as no projects folder (KOB-11). */
+function homeOnly(dirs) {
+  const names = Object.keys(dirs || {});
+  return names.length === 1 && names[0] === 'default' && ['~', '~/', '~\\'].includes(String(dirs.default).trim());
+}
+
+/** --projects <folder>: the one folder edit runs work in, kept in the config as dirs.default. Not the whole home
+ *  folder or drive, and not the kit's own folder, which holds the device key. With no folder, it prints the one
+ *  set, if any (setup.sh shows it). */
+function setProjects(folder) {
+  if (!folder || folder.startsWith('--')) {
+    try {
+      const dirs = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')).dirs;
+      if (dirs && typeof dirs === 'object' && !homeOnly(dirs) && typeof dirs.default === 'string') console.log(dirs.default);
+    } catch {
+      /* not connected yet: none */
+    }
+    process.exit(0);
+  }
+  let real;
+  try {
+    real = fs.realpathSync(path.resolve(expandHome(folder)));
+  } catch (e) {
+    die(`${folder} cannot be used (${e.code || e.message}). Make the folder first, then run this again.`);
+  }
+  if (!fs.statSync(real).isDirectory()) die(`${folder} is not a folder`);
+  if (real === fs.realpathSync(os.homedir()) || path.dirname(real) === real) die('Choose the folder your projects are in, not your whole home folder or drive.');
+  const kitDir = path.dirname(CONFIG_PATH);
+  if (inside(fs.existsSync(kitDir) ? fs.realpathSync(kitDir) : kitDir, real)) die(`Choose a folder outside ${kitDir}: it holds this device's key.`);
+  let c;
+  try {
+    c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  } catch (e) {
+    die(`cannot read ${CONFIG_PATH} (${e.code || e.message}). Connect this device first: run the setup command from Agents → Connect a device.`);
+  }
+  c.dirs = { ...(c.dirs && typeof c.dirs === 'object' && !homeOnly(c.dirs) ? c.dirs : {}), default: real };
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(c, null, 2) + '\n', { mode: 0o600 });
+  fs.chmodSync(CONFIG_PATH, 0o600);
+  console.log(`✓ edit runs work in ${real}`);
+  process.exit(0);
+}
+
+if (flag('projects')) setProjects(opt('projects'));
+
 // ------------------------------------------------------------ config
 
 const TEMPLATE = JSON.stringify(
@@ -273,7 +334,7 @@ const TEMPLATE = JSON.stringify(
     key: '<key from Settings → Agents>',
     device: os.hostname().split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, ''),
     agents: { 'claude-code': { preset: 'claude' }, codex: { preset: 'codex' } },
-    dirs: { default: '~' },
+    dirs: { default: '~/code' },
     maxConcurrent: 1,
     timeoutMinutes: 60,
   },
@@ -301,17 +362,21 @@ function loadConfig() {
   if (typeof c.key !== 'string' || c.key.length < 20) bad.push('key must be a key from Settings → Agents');
   if (typeof c.device !== 'string' || !/^[A-Za-z0-9_-]+$/.test(c.device || '')) bad.push('device must be a short name with no spaces or "@"');
   const agents = {};
+  const chat = {}; // the command line for a chat run: presets only (atlas-tools.mjs runPresets)
   for (const [name, a] of Object.entries(c.agents || {})) {
     if (!/^[A-Za-z0-9_.-]+$/.test(name)) bad.push(`agent name "${name}" must have no spaces or "@"`);
     else if (a?.preset) {
       if (!PRESETS[a.preset]) bad.push(`agents["${name}"].preset must be "claude" or "codex"`);
-      else agents[name] = PRESETS[a.preset](resolveCommand(PRESET_BIN[a.preset]) || PRESET_BIN[a.preset]);
+      else {
+        agents[name] = PRESETS[a.preset](resolveCommand(PRESET_BIN[a.preset]) || PRESET_BIN[a.preset]);
+        chat[name] = CHAT_PRESETS[a.preset](resolveCommand(PRESET_BIN[a.preset]) || PRESET_BIN[a.preset]);
+      }
     } else if (!Array.isArray(a?.cmd) || !a.cmd.length || a.cmd.some((x) => typeof x !== 'string' || !x)) bad.push(`agents["${name}"] needs a preset ("claude" or "codex") or a cmd array`);
     else agents[name] = a.cmd.slice();
   }
   if (!Object.keys(agents).length) bad.push('agents needs at least one entry');
-  const dirs = c.dirs && typeof c.dirs === 'object' ? c.dirs : {};
-  if (!Object.keys(dirs).length) bad.push('dirs needs at least one entry, e.g. {"default": "~/code"}; runs may only work inside these');
+  const dirs = c.dirs === undefined ? {} : c.dirs;
+  if (!dirs || typeof dirs !== 'object' || Array.isArray(dirs) || Object.values(dirs).some((d) => typeof d !== 'string' || !d)) bad.push('dirs must name folders, e.g. {"default": "~/code"}; edit runs work only inside these');
   const maxConcurrent = c.maxConcurrent === undefined ? 1 : Number(c.maxConcurrent);
   const timeoutMinutes = c.timeoutMinutes === undefined ? 60 : Number(c.timeoutMinutes);
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) bad.push('maxConcurrent must be a whole number ≥ 1');
@@ -319,7 +384,7 @@ function loadConfig() {
   if (c.autoUpdate !== undefined && typeof c.autoUpdate !== 'boolean') bad.push('autoUpdate must be true or false');
   if (bad.length) die(`${CONFIG_PATH} is not usable:\n  - ${bad.join('\n  - ')}\n\nThe shape is:\n\n${TEMPLATE}\n`);
   const presets = Object.fromEntries(Object.entries(c.agents || {}).filter(([, a]) => a?.preset).map(([n, a]) => [n, a.preset]));
-  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, presets, dirs, maxConcurrent, timeoutMinutes, autoUpdate: c.autoUpdate !== false };
+  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, chat, presets, dirs, maxConcurrent, timeoutMinutes, autoUpdate: c.autoUpdate !== false };
 }
 
 const cfg = loadConfig();
@@ -345,21 +410,79 @@ async function api(action, args = {}) {
 
 // ------------------------------------------------------------ where a run may work
 
-const norm = (p) => (WIN ? p.toLowerCase() : p);
-const inside = (root, p) => norm(p) === norm(root) || norm(p).startsWith(norm(root.endsWith(path.sep) ? root : root + path.sep));
+/** The folders edit runs may work in, read from the config each time, so --projects takes effect without a restart.
+ *  The whole home folder that older setups gave is none. */
+function projectDirs() {
+  let dirs = cfg.dirs;
+  try {
+    const c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    dirs = c.dirs && typeof c.dirs === 'object' && !Array.isArray(c.dirs) ? c.dirs : {};
+  } catch {
+    /* unreadable for now: the folders it had when the runner started */
+  }
+  return homeOnly(dirs) ? {} : Object.fromEntries(Object.entries(dirs).filter(([, d]) => typeof d === 'string' && d));
+}
 
-async function resolveCwd(run) {
+async function rootsOf(dirs) {
   const roots = [];
-  for (const [name, raw] of Object.entries(cfg.dirs)) {
+  for (const [name, raw] of Object.entries(dirs)) {
     try {
       roots.push({ name, real: await fs.promises.realpath(path.resolve(expandHome(String(raw)))) });
     } catch {
       log(`dirs["${name}"] does not exist here`);
     }
   }
-  const raw = run.cwd || (run.project && cfg.dirs[run.project]) || cfg.dirs.default;
-  const allowed = roots.map((r) => `${r.name} → ${r.real}`).join(', ') || '(none exist)';
-  if (!raw) throw new Error(`no working directory: the run named none, no dirs entry matches its project, and dirs.default is unset. Allowed: ${allowed}`);
+  return roots;
+}
+
+/** A run's own empty folder (KOB-11), for a chat run and for an edit run with no projects folder to use. It is
+ *  removed a week after it was last used (sweepScratch). */
+const SCRATCH = path.join(path.dirname(CONFIG_PATH), 'runs');
+const SCRATCH_KEEP_MS = 7 * 86_400_000;
+const scratchName = (id) => String(id).replace(/[^A-Za-z0-9_-]/g, '_');
+
+async function scratchFor(run) {
+  await fs.promises.mkdir(SCRATCH, { recursive: true, mode: 0o700 });
+  const dir = path.join(SCRATCH, scratchName(run.id));
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  return touch(await fs.promises.realpath(dir));
+}
+
+/** A run folder is kept for a week from when it was last used. */
+async function touch(dir) {
+  const now = new Date();
+  await fs.promises.utimes(dir, now, now).catch(() => {});
+  return dir;
+}
+
+/** Remove run folders not used for a week. One a run is using is left, however old. */
+function sweepScratch() {
+  let names;
+  try {
+    names = fs.readdirSync(SCRATCH);
+  } catch {
+    return;
+  }
+  const busy = new Set([...active.keys()].map(scratchName));
+  for (const name of names) {
+    if (busy.has(name)) continue;
+    const dir = path.join(SCRATCH, name);
+    try {
+      if (Date.now() - fs.lstatSync(dir).mtimeMs > SCRATCH_KEEP_MS) fs.rmSync(dir, { recursive: true, force: true });
+    } catch (e) {
+      log(`could not remove ${dir}: ${e.message}`);
+    }
+  }
+}
+
+/** Where a run works. A chat run, and an edit run with no projects folder that fits, works in a folder of its own. */
+async function resolveCwd(run, level) {
+  if (level !== 'edit') return scratchFor(run);
+  const dirs = projectDirs();
+  const raw = run.cwd || (run.project && dirs[run.project]) || dirs.default;
+  if (!raw) return scratchFor(run);
+  const roots = await rootsOf(dirs);
+  const allowed = roots.map((r) => `${r.name} → ${r.real}`).join(', ') || (Object.keys(dirs).length ? '(none exist)' : '(none: this device has no projects folder)');
   const want = path.resolve(expandHome(String(raw)));
   let real;
   try {
@@ -370,6 +493,20 @@ async function resolveCwd(run) {
   }
   if (!roots.some((r) => inside(r.real, real))) throw new Error(`refusing to run in ${want}: it is not inside any dirs entry. Allowed: ${allowed}`);
   return real;
+}
+
+/** Where a conversation being resumed was made, if this run may work there: a run's own folder, or for an edit run
+ *  a projects folder. Null otherwise. */
+async function resumeCwd(raw, level) {
+  try {
+    const real = await fs.promises.realpath(path.resolve(expandHome(String(raw))));
+    const scratch = await fs.promises.realpath(SCRATCH).catch(() => null);
+    if (scratch && real !== scratch && inside(scratch, real)) return touch(real);
+    if (level === 'edit' && (await rootsOf(projectDirs())).some((r) => inside(r.real, real))) return real;
+  } catch {
+    /* gone */
+  }
+  return null;
 }
 
 // ------------------------------------------------------------ agent sessions
@@ -507,16 +644,17 @@ function codexResume(cmd, id) {
 /** How a run starts its agent: its command line, where, and the CLI session it continues or starts.
  *  It resumes the hub's `resume` only when that session is still here and the run may work where it
  *  was made; otherwise it starts fresh, with a note saying why. */
-async function sessionFor(agent, run, attempt) {
-  const cmd = cfg.agents[agent];
+async function sessionFor(agent, run, attempt, level) {
+  const cmd = (level === 'edit' ? cfg.agents : cfg.chat)[agent];
+  if (!cmd) throw new Error(`this run may use the KRNL OS tools only, and ${agent} has a command line of its own in ${CONFIG_PATH}, which cannot be held to that. Only the claude and codex presets take chat-only runs.`);
   const preset = cfg.presets[agent];
-  const cwd = await resolveCwd(run);
+  const cwd = await resolveCwd(run, level);
   if (!preset) return { cmd, cwd, session: { resumed: false } };
   let note = attempt.note;
   const want = !attempt.fresh && run.resume;
   if (want) {
     const id = typeof want.sessionId === 'string' && SESSION_ID.test(want.sessionId) ? want.sessionId : null;
-    const there = id && typeof want.cwd === 'string' ? await resolveCwd({ ...run, cwd: want.cwd }).catch(() => null) : null;
+    const there = id && typeof want.cwd === 'string' ? await resumeCwd(want.cwd, level) : null;
     if (!there || (run.cwd && there !== cwd)) note = 'its conversation was in a directory this run cannot use; started a fresh one';
     else if (!(await hasSession(preset, id))) note = 'its conversation is no longer on this device; started a fresh one';
     else return { cmd: preset === 'claude' ? [...cmd, '--resume', id] : codexResume(cmd, id), cwd: there, session: { preset, id, resumed: true } };
@@ -678,17 +816,19 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
   const finalReport = (args, letGo = true) => report(run.id, { ...args, ...(letGo && held ? { release: claim.release } : {}) });
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
+  // How far it reaches: a claim that does not say edit (a hub from before levels) is chat.
+  const level = claim.level === 'edit' ? 'edit' : 'chat';
   let cwd, p, session;
   try {
     let cmd;
-    ({ cmd, cwd, session } = await sessionFor(agent, run, attempt));
+    ({ cmd, cwd, session } = await sessionFor(agent, run, attempt, level));
     p = plan(cmd, run.prompt, run.agent);
   } catch (e) {
     started();
     say(`run ${run.id} refused: ${e.message}`);
     return finalReport({ status: 'failed', tail: `[atlas-runner] ${e.message}` });
   }
-  const env = { ...process.env, ATLAS_AGENT: run.agent, ATLAS_URL: cfg.url, ATLAS_RUN_ID: run.id };
+  const env = { ...process.env, ATLAS_AGENT: run.agent, ATLAS_URL: cfg.url, ATLAS_RUN_ID: run.id, ATLAS_RUN_LEVEL: level };
   // The run's own token, not the device key; only a hub that issues none gets the key.
   if (claim.token) {
     env.ATLAS_RUN_TOKEN = claim.token;
@@ -707,7 +847,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
   const entry = { run, child, box, held, session, ring: session.note ? `[atlas-runner] ${session.note}\n` : '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
-  say(`▸ ${run.agent} started run ${run.id} in ${cwd}`);
+  say(`▸ ${run.agent} started ${level === 'chat' ? 'chat-only ' : ''}run ${run.id} in ${cwd}`);
 
   const soak = (b) => {
     entry.ring = (entry.ring + b.toString('utf8')).slice(-RING_BYTES);
@@ -763,6 +903,7 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
       session.id = await codexSessionOf(cwd, entry.started - 1000, run.prompt, taken);
     }
     const kept = !err && session.id && (session.resumed || (await hasSession(session.preset, session.id))) ? { session: { id: session.id, cwd } } : {};
+    if (inside(SCRATCH, cwd)) await touch(cwd);
     const tail = tailOf(entry.ring);
     const note = (t) => (tail ? `${tail}\n[atlas-runner] ${t}` : `[atlas-runner] ${t}`);
     let status, exit, out;
@@ -822,8 +963,10 @@ function terminate(entry, why) {
 }
 
 async function cycle() {
-  // sealed: this runner holds its runs (an older hub ignores it), so it may be handed other people's.
-  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true });
+  // sealed: this runner holds its runs (an older hub ignores it), so it may be handed other people's. levels: it keeps a
+  // chat run to the KRNL OS tools, so it may be handed one. projects: whether edit runs have a projects folder here.
+  const projects = Object.values(projectDirs()).some((d) => fs.existsSync(path.resolve(expandHome(d))));
+  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true, levels: true, projects });
   updateRequested(r.update);
   for (const id of r.cancelled) {
     const e = active.get(id);
@@ -883,7 +1026,7 @@ async function claimRun(id) {
     for (let tries = 1; ; tries++) {
       try {
         // hold: the hub returns the run's token and a release secret (an older hub ignores it and returns neither).
-        return await api('run_claim', { id, device: cfg.device, runner: RUNNER_ID, hold: true, nonce });
+        return await api('run_claim', { id, device: cfg.device, runner: RUNNER_ID, hold: true, levels: true, nonce });
       } catch (e) {
         const refused = e.status && e.status < 500 && e.status !== 429;
         if (refused || tries >= CLAIM_TRIES) throw e;
@@ -1132,6 +1275,11 @@ for (let i = 0; replaces && i < 120; i++) {
 }
 
 say(`offering ${Object.keys(MINE).join(', ')} from ${cfg.device}${KIT ? ` (kit ${KIT})` : ''}`);
+if (!Object.keys(projectDirs()).length) {
+  say(`no projects folder: every run works in an empty folder of its own. To let edit runs work on your projects, run: node ${JSON.stringify(path.join(path.dirname(fileURLToPath(import.meta.url)), 'atlas-runner.mjs'))} --projects <folder>`);
+}
+sweepScratch();
+if (!ONCE) setInterval(sweepScratch, 3_600_000).unref();
 if (!ONCE) scheduleKitChecks();
 if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
 await loop();

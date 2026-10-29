@@ -84,8 +84,19 @@ export const runStatus = v.union(
   v.literal('cancelled'),
 );
 
+/* How far a run reaches on its device (KOB-11). A chat run has the KRNL OS tools only: no shell, no files.
+   An edit run also has a shell and files, in the device's projects folder. */
+export const runLevel = v.union(v.literal('chat'), v.literal('edit'));
+
 export const runSettings = v.object({
   allowed: v.array(v.id('members')),
+  // Each allowed person's level (KOB-11): `level` for every agent on the device not named in `agents`. A person
+  // allowed before levels existed has no entry and keeps edit; runLimits.update gives everyone it saves an entry.
+  levels: v.optional(v.array(v.object({
+    memberId: v.id('members'),
+    level: runLevel,
+    agents: v.optional(v.array(v.object({ agentId: v.id('members'), level: runLevel }))),
+  }))),
   dailyLimit: v.number(),
   overrides: v.array(v.object({ memberId: v.id('members'), limit: v.union(v.number(), v.null()) })),
   // Runs the agents on this device may start in a rolling day, the owner's own agents too (runs.ts,
@@ -1080,6 +1091,9 @@ export default defineSchema({
     lastSeen: v.number(),
     kit: v.optional(v.string()), // the agent kit version the device's runner reports
     platform: v.optional(v.string()), // the runner's process.platform: win32, darwin, linux
+    // Whether the runner has a projects folder for edit runs (KOB-11). Without one every run works in an empty
+    // folder of its own. Absent from runners older than that.
+    projects: v.optional(v.boolean()),
     updateRequestedAt: v.optional(v.number()), // a copy of apiKeys.updateRequestedAt, for the Agents page
   })
     .index('by_memberId', ['memberId'])
@@ -1097,7 +1111,10 @@ export default defineSchema({
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing
     deviceKeyId: v.optional(v.id('apiKeys')),
-    prompt: v.string(),
+    prompt: v.string(), // the request: what was asked, and where; handed to the agent fenced as data (runs.ts promptFor)
+    // The fixed words in front of the request: who the agent is, who asked, how to report. Absent on runs queued
+    // before requests were fenced, whose prompt starts with them.
+    preamble: v.optional(v.string()),
     projectId: v.optional(v.id('projects')),
     issueId: v.optional(v.id('issues')),
     channelId: v.optional(v.id('channels')),
@@ -1120,6 +1137,8 @@ export default defineSchema({
     // When the run's own token first changed something in Atlas (agentApi.ts agentFor). The runner
     // starts a resume that failed again, fresh, only when it has not, so nothing is posted twice.
     actedAt: v.optional(v.number()),
+    // How far the run reaches on its device, fixed when it is claimed (lib/runPolicy.ts runLevelOf).
+    level: v.optional(runLevel),
     status: runStatus,
     device: v.optional(v.string()),
     claimedBy: v.optional(v.string()), // the runner instance that won it

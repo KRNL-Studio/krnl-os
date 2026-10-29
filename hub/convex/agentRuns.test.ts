@@ -26,7 +26,7 @@ async function world() {
     call: (action: string, args: Record<string, unknown> = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>,
   });
   const runner = as('lead@mac');
-  await runner.call('runner_poll', { device: 'mac', agents: ['lead@mac', 'scout@mac', 'codex@mac'], sealed: true });
+  await runner.call('runner_poll', { device: 'mac', agents: ['lead@mac', 'scout@mac', 'codex@mac'], sealed: true, levels: true });
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
   const ids = { rohit: id('Rohit'), lead: id('lead@mac'), scout: id('scout@mac'), codex: id('codex@mac') };
@@ -40,7 +40,7 @@ async function world() {
     });
   const lastRun = async (agentId: Id<'members'>) => (await runsOf(agentId)).at(-1);
   const claim = async (runId: Id<'runs'>) => {
-    const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true });
+    const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true, levels: true });
     expect(r).toMatchObject({ won: true });
     return r.token as string;
   };
@@ -85,9 +85,9 @@ test('2. a mention while the agent is busy in that thread is queued or merged, a
   expect(runs).toHaveLength(2);
   expect(runs[1]).toMatchObject({ status: 'queued', afterRunId: runs[0]._id });
   expect(runs[1].prompt).toContain('also add the date');
-  const offered = async () => (await w.runner.call('runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true })).runs.map((r: any) => r.id);
+  const offered = async () => (await w.runner.call('runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true, levels: true })).runs.map((r: any) => r.id);
   expect(await offered()).not.toContain(runs[1]._id);
-  expect(await w.runner.call('run_claim', { id: runs[1]._id, device: 'mac', runner: 'r1', hold: true })).toMatchObject({ won: false });
+  expect(await w.runner.call('run_claim', { id: runs[1]._id, device: 'mac', runner: 'r1', hold: true, levels: true })).toMatchObject({ won: false });
   await w.runner.call('run_update', { id: runs[0]._id, status: 'done', exit: 0 });
   expect(await offered()).toContain(runs[1]._id);
 });

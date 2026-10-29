@@ -19,6 +19,14 @@ every time an agent starts, live. MCP clients connect here too.
   "Who can start runs: <device>" opens the form; each other person has a checkbox "<name> can message your
   running sessions on <device>", saved by "Save run limits" and read back as `settings.push` from
   `runLimits:devices`. It needs a device key and a second person (`as-person.mts`, as in `journeys/leave.mjs`).
+- `agents-levels` sets how far each allowed person's runs reach on a device (KOB-11). In the same form,
+  ticking "<name> on <device>" under "Allow people" shows a select "Level for <name> on <device>" (`chat`,
+  the default for someone newly allowed, or `edit`) and, when the device has more than one agent, one
+  "<name>'s level for <agent>" select per agent (`default`, `chat`, `edit`). Read back as `settings.levels`
+  from `runLimits:devices`, which also lists the device's `agents` for its owner.
+- `agents-projects` asks a device's owner for a projects folder (KOB-11). When the runner polls with
+  `projects: false`, the device row says "No projects folder, so every run here works in an empty folder of
+  its own." and shows the `--projects <folder>` command; a poll with `projects: true` takes it away.
 - `agents-idle` folds agents not about for 7 days under the "Idle (N)" button. A named agent is
   about when the device agent it runs as is.
 

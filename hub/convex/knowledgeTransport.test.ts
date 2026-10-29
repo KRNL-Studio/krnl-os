@@ -194,7 +194,7 @@ test('current run seals limit rich read/write/export and reading does not mark t
     tokenHash,
     agent,
     action: 'run_claim',
-    args: { id: runId, device: 'rog', hold: true },
+    args: { id: runId, device: 'rog', hold: true, levels: true },
   })) as { token: string };
   await t.run((ctx) => ctx.db.patch('runs', runId, { actedAt: undefined }));
   expect((await http(claimed.token, undefined, 'doc_read', { id: publicPage.id })).status).toBe(200);

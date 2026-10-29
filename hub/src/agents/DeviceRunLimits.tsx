@@ -16,6 +16,15 @@ import { rowAction } from '@/lib/labels';
 type Device = FunctionReturnType<typeof api.runLimits.devices>[number];
 type Member = FunctionReturnType<typeof api.members.list>[number];
 
+type Level = 'chat' | 'edit';
+/** A person's level on this device: `level` for every agent not named in `agents` (convex/schema.ts runSettings). */
+type PersonLevel = { level: Level; agents: Record<string, Level> };
+const LEVELS = [
+  { value: 'chat', label: 'Chat only: no shell or files' },
+  { value: 'edit', label: 'Edit: shell and project files' },
+];
+const SHORT: Record<Level, string> = { chat: 'chat only', edit: 'edit' };
+
 function usageText(a: Device['access']) {
   return `${a.used}${a.usageCapped ? '+' : ''} used · ${a.limit === null ? 'unlimited' : `${a.remaining} of ${a.limit} left`}`;
 }
@@ -85,10 +94,15 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
   const [daily, setDaily] = useState(String(device.settings!.dailyLimit));
   const [agents, setAgents] = useState(String(device.settings!.agentDailyLimit ?? 30));
   const [overrides, setOverrides] = useState<Record<string, string>>(() => Object.fromEntries(device.settings!.overrides.map((o) => [o.memberId, o.limit === null ? 'unlimited' : String(o.limit)])));
+  const [levels, setLevels] = useState<Record<string, PersonLevel>>(() => Object.fromEntries((device.settings!.levels ?? []).map((l) => [l.memberId, { level: l.level, agents: Object.fromEntries((l.agents ?? []).map((a) => [a.agentId, a.level])) }])));
   const [saving, setSaving] = useState(false);
+  const agentsHere = device.agents ?? [];
+  // Someone newly allowed starts at chat (KOB-11).
+  const levelOf = (id: Id<'members'>): PersonLevel => levels[id] ?? { level: 'chat', agents: {} };
   const toggle = (id: Id<'members'>, yes: boolean) => {
     setAllowed((ids) => yes ? [...ids, id] : ids.filter((x) => x !== id));
     if (!yes) setOverrides((prev) => { const next = { ...prev }; delete next[id]; return next; });
+    if (!yes) setLevels((prev) => { const next = { ...prev }; delete next[id]; return next; });
   };
   return <details className="border-t border-border/70 px-3 py-3">
     <summary className="cursor-pointer text-base font-medium" aria-label={rowAction('Who can start runs', device.label)}>Who can start runs</summary>
@@ -100,6 +114,10 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
         await update({ keyId: device.keyId, settings: { allowed: currentAllowed, push: push.filter((id) => people.some((p) => p.member._id === id)), dailyLimit: Number(daily), agentDailyLimit: Number(agents), overrides: currentAllowed.flatMap((memberId) => {
           const value = overrides[memberId];
           return value === undefined ? [] : [{ memberId, limit: value === 'unlimited' ? null : Number(value) }];
+        }), levels: currentAllowed.map((memberId) => {
+          const { level, agents: byAgent } = levelOf(memberId);
+          const named = agentsHere.flatMap((a) => (byAgent[a.agentId] ? [{ agentId: a.agentId, level: byAgent[a.agentId] }] : []));
+          return { memberId, level, ...(named.length ? { agents: named } : {}) };
         }) } });
         toast.success('Run limits saved');
       } catch (err) { toast.error(errorText(err)); }
@@ -113,7 +131,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       </label>
       <fieldset className="space-y-2">
         <legend className="mb-2 text-xs font-medium">Allow people</legend>
-        <p className="mb-2 text-xs text-muted-foreground">Allowing someone here means trusting them with this device. Their runs work as your user account: KRNL OS limits what a run reaches through KRNL OS, but a run with a shell can read your files, this device's KRNL OS key and your browser's sign-ins. Only allow people you would hand this machine to.</p>
+        <p className="mb-2 text-xs text-muted-foreground">At chat only, someone's runs here have the KRNL OS tools and nothing else: no shell, and no files on this device. At edit, they also get a shell and can change files in your projects folder, working as your user account, so they could read your files, this device's KRNL OS key and your browser's sign-ins. Only let people edit whom you would hand this machine to.</p>
         {people.length === 0 && <p className="text-xs text-muted-foreground">Invite people to this workspace to allow them here.</p>}
         {people.map(({ member: person }) => {
           const checked = allowed.includes(person._id);
@@ -131,6 +149,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
               {value !== undefined && value !== 'unlimited' && <Input type="number" min={0} step={1} required value={value} aria-label={`Custom daily limit for ${person.name} on ${device.label}`}
                 onChange={(e) => setOverrides((prev) => ({ ...prev, [person._id]: e.target.value }))} />}
               {usage && <p className="text-xs text-muted-foreground">{usageText(usage)} today (rolling 24 hours)</p>}
+              <PersonLevels name={person.name} device={device.label} agents={agentsHere} value={levelOf(person._id)} onChange={(next) => setLevels((prev) => ({ ...prev, [person._id]: next }))} />
             </>}
           </div>;
         })}
@@ -153,4 +172,26 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       <Button type="submit" size="sm" disabled={saving}>{saving ? 'Saving…' : 'Save run limits'}</Button>
     </form>
   </details>;
+}
+
+/** A person's level on a device, and per agent when it has more than one: Default follows their level. */
+function PersonLevels({ name, device, agents, value, onChange }: { name: string; device: string; agents: NonNullable<Device['agents']>; value: PersonLevel; onChange: (next: PersonLevel) => void }) {
+  return <>
+    <NativeSelect className="w-full" aria-label={`Level for ${name} on ${device}`} value={value.level} onChange={(level) => onChange({ ...value, level: level as Level })} options={LEVELS} />
+    {agents.length > 1 && <div className="space-y-1">
+      {agents.map((a) => (
+        <label key={a.agentId} className="flex min-h-8 items-center gap-2 text-xs">
+          <span className="min-w-0 flex-1 truncate">{a.name}</span>
+          <NativeSelect aria-label={`${name}'s level for ${a.name}`} value={value.agents[a.agentId] ?? 'default'}
+            onChange={(mode) => {
+              const next = { ...value.agents };
+              if (mode === 'default') delete next[a.agentId];
+              else next[a.agentId] = mode as Level;
+              onChange({ ...value, agents: next });
+            }}
+            options={[{ value: 'default', label: `Default (${SHORT[value.level]})` }, { value: 'chat', label: 'Chat only' }, { value: 'edit', label: 'Edit' }]} />
+        </label>
+      ))}
+    </div>}
+  </>;
 }

@@ -111,13 +111,13 @@ test('a run, which has its own token, records no session', async () => {
   const tokenHash = await sha256(w.key);
   const runner = (action: string, args: Record<string, unknown>) =>
     w.t.mutation(internal.agentApi.call, { tokenHash, agent: 'lead@rog', action, args }) as Promise<any>;
-  await runner('runner_poll', { device: 'rog', agents: ['lead@rog'], sealed: true });
+  await runner('runner_poll', { device: 'rog', agents: ['lead@rog'], sealed: true, levels: true });
   const members = await w.owner.query(api.members.list, { workspaceId: w.ws });
   const lead: Id<'members'> = members.find((m) => m.member.name === 'lead@rog')!.member._id;
   const general = (await w.owner.query(api.workspaces.get, { workspaceId: w.ws }))!.channels.find((c) => c.name === 'general')!._id;
   await w.owner.mutation(api.messages.send, { channelId: general, body: `<@${lead}> say hello` });
   const run = await w.t.run(async (ctx: any) => ctx.db.query('runs').withIndex('by_agentId_and_status', (q: any) => q.eq('agentId', lead).eq('status', 'queued')).first());
-  const { token } = await runner('run_claim', { id: run._id, device: 'rog', runner: 'r1', hold: true });
+  const { token } = await runner('run_claim', { id: run._id, device: 'rog', runner: 'r1', hold: true, levels: true });
   expect((await w.http({ agent: 'lead@rog', action: 'checkin', session: { cli: 'claude', id: A } }, token)).status).toBe(200);
   expect(await w.rows()).toEqual([]);
 });

@@ -21,7 +21,7 @@
  */
 import fs from 'node:fs';
 import { agentFor, processName, readSession } from './atlas-hook.mjs';
-import { createTools, findTool, SERVER, SERVER_TITLE, unknownArguments, unknownArgumentsError } from './atlas-tools.mjs';
+import { createTools, findTool, runTools, SERVER, SERVER_TITLE, unknownArguments, unknownArgumentsError } from './atlas-tools.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -77,8 +77,11 @@ async function api(action, args, agent, timeout = 60_000) {
 
 const TOOLS = createTools(DEFAULT_AGENT);
 
-// A run is started by whoever asked in chat, so history stays out of reach there (the hub refuses it too).
-const visible = () => TOOLS.filter((t) => !(IN_RUN && /history/.test(t.action)));
+// A run is started by whoever asked in chat, so it is offered only the run tools (the hub refuses the rest too): no
+// history, and nothing deleted for good. A run that is not an edit run reads no files from the device either (KOB-11);
+// the runner says edit when it is one.
+const RUN_TOOLS = IN_RUN ? new Set(runTools(process.env.ATLAS_RUN_LEVEL === 'edit' ? 'edit' : 'chat')) : null;
+const visible = () => (RUN_TOOLS ? TOOLS.filter((t) => RUN_TOOLS.has(t.name)) : TOOLS);
 
 async function call(name, args) {
   const tool = findTool(visible(), name);

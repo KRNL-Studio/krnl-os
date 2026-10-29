@@ -192,7 +192,7 @@ test("archiving one of a device's agents leaves the runner working for the other
   const poll = await w.as('codex@mac', 'runner_poll', {
     device: 'mac',
     agents: ['codex@mac', 'claude-code@mac'],
-    sealed: true,
+    sealed: true, levels: true,
   });
   expect(poll.runs.map((r: any) => [r.id, r.agent])).toEqual([[run, 'Scout']]);
   expect(await w.as('codex@mac', 'run_claim', { id: run, device: 'mac', runner: 'r1' })).toMatchObject({ won: true });
@@ -220,7 +220,7 @@ test('archiving cancels every queued run, a batch at a time, and none starts in 
   const left = await queued();
   expect(left.length).toBeGreaterThan(0);
   expect(
-    (await w.as('claude-code@mac', 'runner_poll', { device: 'mac', agents: ['claude-code@mac'], sealed: true })).runs,
+    (await w.as('claude-code@mac', 'runner_poll', { device: 'mac', agents: ['claude-code@mac'], sealed: true, levels: true })).runs,
   ).toEqual([]);
   expect(await w.as('claude-code@mac', 'run_claim', { id: left.at(-1)!._id, device: 'mac', runner: 'r1' })).toEqual({
     won: false,
@@ -276,7 +276,7 @@ test('a run its runner has not let go of keeps the agent from archive and from m
   // Sam's run, so the runner holds a secret to let go of it with once everything it started is gone.
   const runId = await sam.action(api.runs.start, { agentId: w.scout, prompt: 'Leave a process to clean up' });
   expect(
-    (await w.as('claude-code@mac', 'run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true })).release,
+    (await w.as('claude-code@mac', 'run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true, levels: true })).release,
   ).toBeTruthy();
   await w.owner.mutation(api.runs.cancel, { runId });
   // Its process has ended; what it started may not have.
@@ -399,7 +399,7 @@ test('a poll does not keep an archived agent about, and a full check-in does not
   await w.as('claude-code@mac', 'runner_poll', {
     device: 'mac',
     agents: ['claude-code@mac', 'codex@mac'],
-    sealed: true,
+    sealed: true, levels: true,
   });
   expect(await status()).toEqual(before);
   const checkin = await w.as('codex@mac', 'checkin', { full: true });

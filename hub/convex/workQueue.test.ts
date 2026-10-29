@@ -177,7 +177,7 @@ test('real agent API claims and submits without gaining review authority or bypa
     return body.result;
   };
   await call('checkin');
-  await call('runner_poll', { device: 'synthetic', agents: ['worker@test'], sealed: true });
+  await call('runner_poll', { device: 'synthetic', agents: ['worker@test'], sealed: true, levels: true });
   const member = (await owner.query(api.members.list, { workspaceId })).find(
     (m) => m.member.name === 'worker@test',
   )!.member;
@@ -204,7 +204,7 @@ test('real agent API claims and submits without gaining review authority or bypa
     projectId,
     prompt: 'Implement the bounded queue job and submit evidence for review',
   });
-  const run = (await call('run_claim', { id: runId, device: 'synthetic', runner: 'queue-test', hold: true })) as {
+  const run = (await call('run_claim', { id: runId, device: 'synthetic', runner: 'queue-test', hold: true, levels: true })) as {
     won: boolean;
     token: string;
   };
