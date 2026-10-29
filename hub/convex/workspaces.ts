@@ -84,8 +84,8 @@ export const mine = query({
 /** A project as a browser is given it: without its what changed? link, which holds a sealed token (KOB-67). The
  *  Releases page asks `whatChanged.status` for what it shows. The engine refuses an answer with a field the
  *  validator does not list, so handing over the whole document fails here rather than leaking. */
-const shownProject = schema.doc('projects').omit('whatChanged', 'whatChangedLease', 'whatsTrueLease');
-const shown = ({ whatChanged: _link, whatChangedLease: _lease, whatsTrueLease: _docsLease, ...project }: Doc<'projects'>) => project;
+const shownProject = schema.doc('projects').omit('whatChanged', 'whatChangedLease', 'whatChangedOpen', 'whatsTrueLease');
+const shown = ({ whatChanged: _link, whatChangedLease: _lease, whatChangedOpen: _open, whatsTrueLease: _docsLease, ...project }: Doc<'projects'>) => project;
 
 /** Everything the shell needs to draw a workspace: who I am here, what I can
  *  do, and the rooms I can see. */

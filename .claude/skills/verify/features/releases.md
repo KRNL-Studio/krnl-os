@@ -130,6 +130,12 @@ and an unlink whose revoke fails (the link is still dropped and the person is to
 changed? was asked in the owner's name), the Releases page showing the new product, `release_drafts`, and
 `release_unlink`, after which the page offers **Enable releases** again.
 
+An enable records itself on the project (`whatChangedOpen`, never shown or exported) and sends its id as `enableId`
+before what changed? makes a token (KOB-119). A lost or unreadable answer, or a link that cannot be saved, ends it with
+`token.revoke {enableId}`, which also refuses a late enable with that id; failing that, `whatChanged.settle` tries again
+from the end of the lease, and the project cannot be deleted for good until it has. With what changed? down, the
+dialog's error therefore takes a few seconds longer. `convex/whatChangedEnable.test.ts` covers the cases.
+
 `features/releases/switch-while-writing.mjs` records a change on one product, holds what changed?'s answer, switches
 to the other product and types there, then lets the answer through: the second product's log and the typed text
 must stay on screen.

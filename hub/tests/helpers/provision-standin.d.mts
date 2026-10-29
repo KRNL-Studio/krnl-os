@@ -35,6 +35,7 @@ export type StandinToken = {
   token: string;
   name?: string;
   krnlProject?: string;
+  enableId?: string;
   revokedAt: number | null;
 };
 export type StandinWorkspace = { id: string; name: string; owners: Set<string> };
@@ -50,6 +51,8 @@ export type Standin = {
   workspaces: Map<string, StandinWorkspace>;
   products: StandinProduct[];
   tokens: StandinToken[];
+  /** Enables ended by a revoke by enableId: a late enable with one of these ids is refused. */
+  ended: Set<string>;
   personalId(email: string): string;
   addWorkspace(id: string, name: string, owners: string[]): string;
   addProduct(workspaceId: string, name: string, slug: string, extra?: Partial<StandinProduct>): StandinProduct;

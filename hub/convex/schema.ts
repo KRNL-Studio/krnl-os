@@ -156,6 +156,18 @@ export const whatChangedLink = v.object({
   change: v.optional(v.string()),
 });
 
+/** An Enable releases that has not settled (KOB-119), recorded before what changed? is asked to make its token. `id`
+ *  names the enable there, so its token can be revoked without KRNL OS ever having seen it. `subject` is the WorkOS
+ *  user who pressed Enable, in whose name it is ended, and `tries` counts the later tries to end it. */
+export const whatChangedOpen = v.object({
+  id: v.string(),
+  origin: v.string(),
+  workspaceId: v.string(),
+  subject: v.string(),
+  at: v.number(),
+  tries: v.number(),
+});
+
 export default defineSchema({
   databaseRelationEdges: defineTable({
     sourceId: v.id('databaseRows'),
@@ -376,6 +388,9 @@ export default defineSchema({
     // The change to those links going on now, if any (whatChanged.ts claim): one at a time per project.
     // `productId` is the product it changes, when that is one the project has already (KOB-35).
     whatChangedLease: v.optional(v.object({ id: v.string(), until: v.number(), productId: v.optional(v.string()) })),
+    // Enables whose token may be live in what changed? with no link holding it (whatChanged.ts endEnable). The project
+    // cannot be deleted for good while one is here.
+    whatChangedOpen: v.optional(v.array(whatChangedOpen)),
     // The change to its what's true? link going on now, if any (whatsTrue.ts claim): one at a time per project.
     whatsTrueLease: v.optional(v.object({ id: v.string(), until: v.number() })),
     workspaceId: v.id('workspaces'),
