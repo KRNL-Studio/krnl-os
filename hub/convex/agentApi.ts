@@ -46,6 +46,7 @@ import { branchName } from '../shared/branchName';
 import { issueAt } from './lib/issueKeys';
 import { mergesMove } from './lib/mergeMoves';
 import { AGENTS_CANNOT_WRITE, rulesOf, rulesOut } from './workingRules';
+import { addReview, REVIEW_DEFAULTS, reviewRulesOf, reviewRulesOut, roundsOf } from './reviews';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -1531,15 +1532,17 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // Claiming is the start of the work, which is when a branch gets named. GitHub links a pull request to
     // an issue by its key in the branch, title or body, so give the agent a branch that carries it.
     if (a.claim !== true) return out;
-    const project = (await ctx.db.get('projects', i.projectId))!;
+    const where = (await ctx.db.get('projects', i.projectId))!;
     const reminder = (await mergesMove(ctx, i.projectId))
       ? `Put ${out.key} at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write "Part of ${out.key}" in the title instead.`
-      : `Put ${out.key} at the start of the PR title, so the PR links to the issue. ${afterMerge([project.name])} If the PR is only part of it, write "Part of ${out.key}" in the title and leave the status.`;
-    // KOB-124: the rules it works under here, from the moment it takes the issue.
+      : `Put ${out.key} at the start of the PR title, so the PR links to the issue. ${afterMerge([where.name])} If the PR is only part of it, write "Part of ${out.key}" in the title and leave the status.`;
+    // KOB-124: the rules it works under here, from the moment it takes the issue, with the project's limit on review
+    // rounds (KOB-125), which holds even when nobody has written any rules.
     const workspaceRules = rulesOut(await rulesOf(ctx, i.workspaceId));
-    const projectRules = rulesOut(await rulesOf(ctx, i.workspaceId, i.projectId));
-    const rules = workspaceRules || projectRules ? { ...(workspaceRules ? { workspace: workspaceRules } : {}), ...(projectRules ? { project: projectRules } : {}) } : undefined;
-    return { ...out, suggested_branch: branchName(out.key, out.title), reminder, ...(rules ? { rules } : {}) };
+    const projectRow = await rulesOf(ctx, i.workspaceId, i.projectId);
+    const project = { ...(rulesOut(projectRow) ?? {}), review: reviewRulesOut(projectRow?.review ?? REVIEW_DEFAULTS) };
+    const rules = { ...(workspaceRules ? { workspace: workspaceRules } : {}), project };
+    return { ...out, suggested_branch: branchName(out.key, out.title), reminder, rules };
   },
 
   async work_queue(ctx, me, a) {
@@ -1551,6 +1554,49 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (typeof a.revision !== 'number' || !Number.isInteger(a.revision)) fail('bad_request', 'revision must be the current job revision');
     const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
     return submitWork(ctx, me, { issueId: issue._id, revision: a.revision, summary: need(a, 'summary', 4000), pullRequest: need(a, 'pull_request', 2000), evidenceUrl: need(a, 'evidence_url', 2000), runId });
+  },
+
+  async review_add(ctx, me, a) {
+    const i = await issueFor(ctx, me, issueRef(a));
+    const verdict = need(a, 'verdict');
+    if (verdict !== 'approve' && verdict !== 'changes') fail('bad_request', 'verdict is approve or changes');
+    const raw = a.findings === undefined ? [] : a.findings;
+    if (!Array.isArray(raw)) fail('bad_request', 'findings is a list of {text, blocking}');
+    const findings = raw.map((f, n) => {
+      const x = f as { text?: unknown; blocking?: unknown };
+      if (typeof x?.text !== 'string') fail('bad_request', `findings[${n}] needs text`);
+      return { text: x.text, blocking: x.blocking === true };
+    });
+    const r = await addReview(ctx, me, i, {
+      reviewer: str(a, 'reviewer', 100) ?? me.name,
+      model: str(a, 'model', 100),
+      verdict,
+      findings,
+      pr: str(a, 'pr', 300),
+      commit: str(a, 'commit', 64),
+    });
+    const rules = await reviewRulesOf(ctx, i.workspaceId, i.projectId);
+    return { ...r, rules: reviewRulesOut(rules), ...(r.round >= r.of ? { last: `That was the last round allowed. Don't ask for another review: merge, or leave what is left as findings.` } : {}) };
+  },
+
+  async review_list(ctx, me, a) {
+    const i = await issueFor(ctx, me, issueRef(a));
+    const rules = await reviewRulesOf(ctx, i.workspaceId, i.projectId);
+    const rounds = await roundsOf(ctx, i._id);
+    return {
+      rules: reviewRulesOut(rules),
+      allowed: rules.maxRounds + (i.extraRounds ?? 0),
+      rounds: rounds.map((r) => ({
+        round: r.round,
+        reviewer: r.reviewer,
+        ...(r.model ? { model: r.model } : {}),
+        verdict: r.verdict,
+        ...(r.pr ? { pr: r.pr } : {}),
+        ...(r.commit ? { commit: r.commit } : {}),
+        findings: r.findings.map((f) => ({ text: f.text, blocking: f.blocking, ...(f.issueKey ? { issue: f.issueKey } : {}) })),
+        at: new Date(r.at).toISOString(),
+      })),
+    };
   },
 
   async issue_comment(ctx, me, a) {
@@ -2302,7 +2348,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
+export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.

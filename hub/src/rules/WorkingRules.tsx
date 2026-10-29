@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { PageHeader } from '@/shell/PageHeader';
@@ -135,6 +136,119 @@ export function RulesEditor({
   );
 }
 
+/** The same bounds the hub enforces (convex/reviews.ts). */
+const ROUNDS_MAX = 10;
+const BLOCKING_MAX = 10;
+
+const lines = (text: string) => [...new Set(text.split('\n').map((l) => l.trim()).filter(Boolean))];
+
+/**
+ * A project's limit on review rounds and which findings block (KOB-125). They travel with its working rules, so an
+ * agent knows when to stop reviewing, and they share the rules' revision.
+ */
+function ReviewRulesEditor({ workspaceId, projectId }: { workspaceId: Id<'workspaces'>; projectId: Id<'projects'> }) {
+  const rules = useQuery(api.workingRules.get, { workspaceId, projectId });
+  const save = useMutation(api.workingRules.saveReview);
+  const review = rules?.review;
+  const savedRounds = review ? String(review.maxRounds) : '';
+  const savedBlocking = review ? review.blocking.join('\n') : '';
+  const [base, setBase] = useState<number | null>(null);
+  const [rounds, setRounds] = useState('');
+  const [blocking, setBlocking] = useState('');
+  const [busy, setBusy] = useState(false);
+  const dirty = base !== null && (rounds !== savedRounds || lines(blocking).join('\n') !== savedBlocking);
+  useEffect(() => {
+    if (review && !dirty) {
+      setBase(rules.revision);
+      setRounds(savedRounds);
+      setBlocking(savedBlocking);
+    }
+    // Only a new revision from the server resets the form, never the person's own typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rules?.revision, savedRounds, savedBlocking]);
+
+  if (!rules || !review) return null;
+  const n = Number(rounds);
+  const roundsOk = Number.isInteger(n) && n >= 1 && n <= ROUNDS_MAX;
+  const kinds = lines(blocking);
+  if (!rules.canEdit) {
+    return (
+      <p className="text-base text-muted-foreground">
+        Up to {review.maxRounds} review {review.maxRounds === 1 ? 'round' : 'rounds'} per issue. Only these findings block: {review.blocking.join('; ') || 'none'}.
+      </p>
+    );
+  }
+  const submit = async () => {
+    if (base === null || !roundsOk) return;
+    setBusy(true);
+    try {
+      const revision = await save({ workspaceId, projectId, maxRounds: n, blocking: kinds, expectedRevision: base });
+      setBase(revision);
+      toast.success(`Saved revision ${revision}`);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      <div className="space-y-1">
+        <Label htmlFor="review-rounds">Review rounds allowed per issue</Label>
+        <Input
+          id="review-rounds"
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={ROUNDS_MAX}
+          value={rounds}
+          onChange={(e) => setRounds(e.target.value)}
+          aria-invalid={!roundsOk}
+          className="w-24"
+        />
+        <p className="text-xs text-muted-foreground">
+          A round past this is refused. A person can allow one more on the issue's page.
+        </p>
+      </div>
+      <div className="space-y-1">
+        <Label htmlFor="review-blocking">Findings that block, one per line</Label>
+        <Textarea id="review-blocking" value={blocking} onChange={(e) => setBlocking(e.target.value)} rows={4} className="text-sm" />
+        <p className={cn('text-xs text-muted-foreground', kinds.length > BLOCKING_MAX && 'text-destructive')}>
+          Any other finding stays open on the issue and does not hold up Done. At most {BLOCKING_MAX} lines.
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        {!review.custom && <p className="text-xs text-muted-foreground">These are the defaults.</p>}
+        <div className="ml-auto flex gap-2">
+          {dirty && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setBase(rules.revision);
+                setRounds(savedRounds);
+                setBlocking(savedBlocking);
+              }}
+            >
+              Discard
+            </Button>
+          )}
+          <Button type="submit" size="sm" disabled={!dirty || busy || !roundsOk || kinds.length > BLOCKING_MAX}>
+            {busy ? 'Saving…' : 'Save'}
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
 const ABOUT =
   'Agents receive these when they check in, and again with each issue they claim. Each live agent session is told once when they change.';
 
@@ -204,6 +318,14 @@ export function ProjectRules() {
             label={`Working rules for ${entry.project.name}`}
           />
         </div>
+        <section className="mt-10" aria-label="Review rounds">
+          <h2 className="text-md font-semibold">Review rounds</h2>
+          <p className="mt-1 mb-4 text-base text-muted-foreground">
+            How many rounds of review an issue gets, and which findings stop it being done. Agents receive these with the
+            rules.
+          </p>
+          <ReviewRulesEditor workspaceId={w.workspace._id} projectId={entry.project._id} />
+        </section>
       </div>
     </>
   );

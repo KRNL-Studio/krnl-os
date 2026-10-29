@@ -522,6 +522,16 @@ async function world() {
       updatedBy: aliceM,
       updatedAt: 1,
     });
+    await ctx.db.insert('reviews', {
+      workspaceId: W,
+      issueId: issue1.id,
+      round: 1,
+      reviewer: `Reviewer ${A}`,
+      verdict: 'changes',
+      findings: [{ text: `Finding ${A}`, blocking: false }],
+      by: aliceM,
+      at: 1,
+    });
     await ctx.db.insert('workingRules', {
       workspaceId: W,
       projectId: P1,

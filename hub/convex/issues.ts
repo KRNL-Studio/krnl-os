@@ -15,6 +15,7 @@ import { addActivity, touchIssue } from './lib/issueActivity';
 import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 import { assertMayMoveClaimed, claimHolder, claimLapsesAt } from './lib/claims';
+import { assertNoBlockingFindings, reviewRulesOf } from './reviews';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
@@ -114,6 +115,8 @@ export const list = query({
       truncated: v.boolean(),
       columns: v.object({ done: column, canceled: column }),
       labels: v.array(v.object({ label: v.string(), count: v.number() })),
+      /** How many review rounds the project allows, for "Review round 2 of 2" on each row (KOB-125). */
+      reviewRounds: v.number(),
     }),
   ),
   handler: async (ctx, { projectId, closedLimit, filter: asked }) => {
@@ -166,6 +169,7 @@ export const list = query({
         .map(([label, count]) => ({ label, count }))
         .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
         .slice(0, LABEL_CHOICES),
+      reviewRounds: (await reviewRulesOf(ctx, r.project.workspaceId, projectId)).maxRounds,
     };
   },
 });
@@ -539,6 +543,7 @@ export async function updateIssue(
   if ((openQueueJob(issue) || issue.workQueue?.state === 'accepted') && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
     fail('conflict', openQueueJob(issue) ? 'Queued scope is fixed. Cancel this job and create a new issue to change it' : 'Reviewed scope is fixed. Create a new issue to change it');
   const project = (await ctx.db.get('projects', issue.projectId))!;
+  if (a.status === 'done' && issue.status !== 'done') assertNoBlockingFindings(me, issue, `${project.key}-${issue.number}`);
   const patch: Partial<Doc<'issues'>> = {};
   const changes: string[] = [];
 

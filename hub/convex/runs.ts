@@ -77,10 +77,11 @@ function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issu
     issueKey ? `It is about issue ${issueKey}. Put ${issueKey} in the title of any pull request you open.` : '',
     `Use the KRNL OS tools: call checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with issue_update {claim: true}` : ''},`,
     'post a result with post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
-    // KOB-15: a resumed conversation keeps its history but not its tools, and a smaller model read the tools it had
-    // lost as the KRNL OS tools being disconnected.
+    // KOB-15: a resumed conversation keeps its history but not its tools. Told only that other tools may be gone, Haiku
+    // still read the removal notice as the KRNL OS tools being disconnected in half of the trials on the ROG; with the
+    // tool search spelt out, it loaded them every time.
     resumes
-      ? 'If this run continues an earlier conversation of yours, its tools are this run\'s: the KRNL OS tools come from the krnl-os server (load them through tool search if they are deferred), and other tools that conversation had may be gone.'
+      ? 'If this run continues an earlier conversation of yours, it has this run\'s own tools: tools from other servers that the conversation had are gone, and anything it said about tools being disconnected is out of date. The KRNL OS tools are connected, from the krnl-os server. If they are deferred, load them first with tool search ("select:mcp__krnl-os__checkin,mcp__krnl-os__post") and call checkin. Never report them as unavailable without trying that.'
       : '',
   ]
     .filter(Boolean)

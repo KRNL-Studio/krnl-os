@@ -245,6 +245,16 @@ const tools = [
     comment: { type: 'string' },
   }),
   T('issue_comment', 'Comment on an issue, by key or id.', { ...issueRef, text: { type: 'string' } }, ['text']),
+  T('review_add', 'Record a review round of an issue\'s work: who reviewed it and with which model, the pull request and commit, approve or changes, and the findings, each blocking or not. Its project allows a limited number of rounds (claiming the issue returns the limit in rules.project.review); a round past it is refused, and then you stop reviewing and merge, or leave what is left as findings. Findings that do not block stay open on the issue and do not stop it being marked done; blocking ones do, until a round approves.', {
+    ...issueRef,
+    verdict: { type: 'string', enum: ['approve', 'changes'] },
+    findings: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' }, blocking: { type: 'boolean' } }, required: ['text'] }, description: 'Blocking only for the kinds the project names (rules.project.review.blocking).' },
+    reviewer: { type: 'string', description: 'Who reviewed, e.g. "Terra". Defaults to you.' },
+    model: { type: 'string', description: 'The model that reviewed, e.g. "gpt-5-codex".' },
+    pr: { type: 'string', description: 'The pull request reviewed: its URL or number.' },
+    commit: { type: 'string', description: 'The commit reviewed.' },
+  }, ['verdict']),
+  T('review_list', 'The review rounds recorded on an issue, with the project\'s limit and how many rounds are allowed.', { ...issueRef }),
   T('work_queue', 'Read a project work queue with dependencies, budgets, attempts, owners and independent review state. Claim a ready job with issue_update {id,claim:true}; configured ownership and dependencies are enforced. Read the new revision after claiming. This does not start a runner.', { project: { type: 'string' } }, ['project']),
   T('work_result', 'Submit your claimed queue job for human review within its time budget. Requires a PR and evidence link. Only its worker may submit. Read revision from work_queue after claiming. Review and recovery are human-only in KRNL OS. A run token attaches its verified run automatically.', {
     id: { type: 'string' }, revision: { type: 'integer' }, summary: { type: 'string' }, pull_request: { type: 'string' }, evidence_url: { type: 'string' },

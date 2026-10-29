@@ -74,7 +74,7 @@ test("the owner's mention of a session that ended resumes it, in the folder the 
   expect(runs).toHaveLength(1);
   expect(runs[0].resume).toEqual({ sessionId: A, live: sessionId });
   // Its tools are this run's, not the conversation's: said up front, so the agent loads them instead of giving up.
-  expect(runs[0].prompt).toContain("its tools are this run's: the KRNL OS tools come from the krnl-os server");
+  expect(runs[0].prompt).toContain('The KRNL OS tools are connected, from the krnl-os server. If they are deferred, load them first with tool search');
 });
 
 test('a session quiet for 10 minutes without ending is resumed as well', async () => {

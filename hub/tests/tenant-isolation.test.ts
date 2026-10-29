@@ -208,6 +208,17 @@ async function seed() {
   const issue = await alice.mutation(api.issues.create, { projectId, title: `Issue ${CANARY} ${FIND}`, description: `Details ${CANARY}`, assigneeId: hostId });
   await alice.mutation(api.issues.update, { issueId: issue.id, description: `Revised ${CANARY}` });
   await alice.mutation(api.issues.comment, { issueId: issue.id, body: `Comment ${CANARY}` });
+  // A review round with two findings, so promoting either is a real call (KOB-125).
+  await alice.mutation(api.reviews.add, {
+    issueId: issue.id,
+    reviewer: `Reviewer ${CANARY}`,
+    verdict: 'changes',
+    findings: [
+      { text: `Finding ${CANARY}`, blocking: true },
+      { text: `Note ${CANARY}`, blocking: false },
+    ],
+  });
+  const reviewId = (await alice.query(api.reviews.list, { issueId: issue.id }))!.rounds[0]._id;
   await alice.mutation(api.issueViews.save, {
     projectId,
     name: `View ${CANARY}`,
@@ -424,6 +435,7 @@ async function seed() {
     messages: messageId,
     issues: issue.id,
     issueViews: issueViewId,
+    reviews: reviewId,
     docs: docId,
     boards: boardId,
     databases: databaseId,

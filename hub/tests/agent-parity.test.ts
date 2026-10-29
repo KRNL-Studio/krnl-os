@@ -82,6 +82,7 @@ const AGENT: Record<string, string> = {
   'messages.remove': 'delete_message',
   'messages.resolve': 'resolve',
   'projects.create': 'project_add',
+  'reviews.add': 'review_add',
   'runs.cancel': 'run_cancel',
   'runs.start': 'summon',
   'workQueue.claim': 'issue_update',
@@ -144,6 +145,10 @@ const PEOPLE: Record<string, string> = {
   'members.leave': 'A person leaves a workspace for themselves. Nobody, agents included, leaves on their behalf.',
   'moveKnowledge.start':
     "Moving a project's docs, databases and boards out is the first step of deleting the project for good, which an owner or admin does in person.",
+  'reviews.allowRound':
+    'Past the project\'s limit, a person decides whether an issue gets one more review round. An agent that could would never stop reviewing.',
+  'reviews.promote':
+    'A person decides which review finding becomes an issue of its own; agents file issues with issue_add.',
   'rooms.enter': 'A person joins a workspace with a room code. An agent already belongs to its workspace.',
   'runLimits.update':
     "A device's owner sets who may start runs on it and how many. An agent changing them could raise its own limits.",
@@ -158,6 +163,8 @@ const PEOPLE: Record<string, string> = {
   'users.rename': "A person's own name is theirs to set. An agent's name comes from its device or the Agents page.",
   'whatChanged.command':
     "The Releases page's way through to what changed?, approving and publishing included. Agents get named tools instead and never approve or publish a release.",
+  'workingRules.saveReview':
+    'The limit on review rounds is part of the working rules people set. An agent that could change it could review without end.',
   'workspaceDeletion.cancel': 'An owner keeps a workspace that was going to be deleted, from Settings or its banner.',
   'workspaceDeletion.schedule':
     'Deleting a workspace takes an owner typing its name after a fresh sign-in; no agent may ask for it.',

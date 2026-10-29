@@ -59,6 +59,8 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`issue_add`](#issue_add) | writes | no | yes |
 | [`issue_update`](#issue_update) | writes | no | yes |
 | [`issue_comment`](#issue_comment) | writes | no | yes |
+| [`review_add`](#review_add) | writes | no | yes |
+| [`review_list`](#review_list) | writes | no | yes |
 | [`work_queue`](#work_queue) | reads | no | yes |
 | [`work_result`](#work_result) | writes | no | yes |
 | [`projects`](#projects) | reads | read | yes |
@@ -602,6 +604,30 @@ Comment on an issue, by key or id.
 | `id` | string | no | Key like VAL-3, or id. |
 | `key` | string | no | Key like VAL-3; the same as id. |
 | `text` | string | yes |  |
+
+## review_add
+
+Record a review round of an issue's work: who reviewed it and with which model, the pull request and commit, approve or changes, and the findings, each blocking or not. Its project allows a limited number of rounds (claiming the issue returns the limit in rules.project.review); a round past it is refused, and then you stop reviewing and merge, or leave what is left as findings. Findings that do not block stay open on the issue and do not stop it being marked done; blocking ones do, until a round approves.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | no | Key like VAL-3, or id. |
+| `key` | string | no | Key like VAL-3; the same as id. |
+| `verdict` | `approve` or `changes` | yes |  |
+| `findings` | list of object | no | Blocking only for the kinds the project names (rules.project.review.blocking). |
+| `reviewer` | string | no | Who reviewed, e.g. "Terra". Defaults to you. |
+| `model` | string | no | The model that reviewed, e.g. "gpt-5-codex". |
+| `pr` | string | no | The pull request reviewed: its URL or number. |
+| `commit` | string | no | The commit reviewed. |
+
+## review_list
+
+The review rounds recorded on an issue, with the project's limit and how many rounds are allowed.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | no | Key like VAL-3, or id. |
+| `key` | string | no | Key like VAL-3; the same as id. |
 
 ## work_queue
 
