@@ -7,6 +7,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, closingAt, isAdmin, requireMember, requireUser, fail } from './lib/access';
 import { callerKey, newSecret, sha256 } from './keys';
+import { eachOnce, manyV } from './lib/many';
 import { knownScopes, mcpResource, sameResource, validRedirect, verifiedApp } from '../server/mcpConfig';
 
 const scopeV = v.union(v.literal('read'), v.literal('write'));
@@ -566,6 +567,21 @@ export const list = query({
         })),
       ),
     };
+  },
+});
+
+/** Disconnect several of your own MCP clients at once (KOB-147). Anyone else's is gone, as far as you can tell. */
+export const revokeMany = mutation({
+  args: { grantIds: v.array(v.id('mcpGrants')) },
+  returns: manyV,
+  handler: async (ctx, { grantIds }) => {
+    const user = await requireUser(ctx);
+    return await eachOnce(grantIds, 'connections', async (id) => {
+      const grant = await ctx.db.get('mcpGrants', id);
+      if (!grant || grant.userId !== user._id) return 'gone';
+      if (grant.revokedAt !== undefined) return 'already revoked';
+      await ctx.db.patch('mcpGrants', grant._id, { revokedAt: Date.now() });
+    });
   },
 });
 

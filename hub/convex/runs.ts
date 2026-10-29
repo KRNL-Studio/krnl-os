@@ -6,6 +6,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
 import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, liveProject, memberOf, permsAt, requireMember, sealedRun, starterFor, widens, workspaceKeyOf } from './lib/access';
 import { takeVisible } from './lib/scan';
+import { eachOnce, manyV } from './lib/many';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -329,6 +330,20 @@ export const cancel = mutation({
     if (!run) fail('not_found', 'No such run');
     await cancelRun(ctx, await requireMember(ctx, run.workspaceId), run);
     return null;
+  },
+});
+
+/** Cancel several runs at once (KOB-147), each as one cancel does it. One that has ended is skipped. */
+export const cancelMany = mutation({
+  args: { workspaceId: v.id('workspaces'), runIds: v.array(v.id('runs')) },
+  returns: manyV,
+  handler: async (ctx, { workspaceId, runIds }) => {
+    const me = await requireMember(ctx, workspaceId);
+    return await eachOnce(runIds, 'runs', async (id) => {
+      const run = await ctx.db.get('runs', id);
+      if (!run || run.workspaceId !== workspaceId) return 'gone';
+      if (!(await cancelRun(ctx, me, run))) return 'it already ended';
+    });
   },
 });
 

@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Copy, Monitor, Moon, Plus, Sun } from 'lucide-react';
+import { Copy, KeyRound, Monitor, Moon, Plus, Sun, UserCog, UserMinus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -15,6 +15,8 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { NativeSelect } from '@/components/NativeSelect';
+import { SelectionDock } from '@/components/SelectionBar';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
@@ -31,6 +33,7 @@ import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import { rowAction } from '@/lib/labels';
 import { reveal } from '@/lib/reveal';
+import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
 
 const TABS = [
@@ -84,8 +87,7 @@ export function Settings() {
           {tab === 'members' && <Members />}
           {tab === 'rules' && <WorkspaceRules />}
           {tab === 'codes' && isAdmin(w) && <Codes />}
-          {tab === 'agents' && isAdmin(w) && <AgentKeys />}
-          {tab === 'agents' && w.me.role === 'owner' && <WorkspaceKeys />}
+          {tab === 'agents' && isAdmin(w) && <Keys />}
           {tab === 'archive' && isAdmin(w) && <SettingsArchive />}
           {tab === 'export' && <Exports />}
         </section>
@@ -207,6 +209,11 @@ function Appearance() {
 
 type Row = FunctionReturnType<typeof api.members.list>[number];
 
+/** What a change to several returns (lib/many.ts). */
+type Many = { done: number; skipped: { id: string; reason: string }[] };
+/** Ticking rows of a list on this page: the ticked ones, and how a row is ticked (Shift for a range). */
+type Ticks = { checked: ReadonlySet<string>; onCheck: (id: string, range: boolean) => void };
+
 function Members() {
   const w = useWorkspace();
   const rows = useQuery(api.members.list, { workspaceId: w.workspace._id });
@@ -214,25 +221,129 @@ function Members() {
   const admin = isAdmin(w);
   const humans = rows?.filter((r) => r.member.kind === 'human') ?? [];
   const agents = rows?.filter((r) => r.member.kind === 'agent') ?? [];
+  // An owner or admin ticks people and agents to change their role or remove them together (KOB-147); never
+  // themselves, who leave from General.
+  const { checked, toggle, clear } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const ticks = (list: Row[]): Ticks | undefined => {
+    if (!admin) return undefined;
+    const ids = list.filter((r) => r.member._id !== w.me._id).map((r) => r.member._id as string);
+    return { checked, onCheck: (id, range) => toggle(ids, ids.indexOf(id), range) };
+  };
   return (
     <>
-      <Section title="People" desc={admin ? 'Change roles, and what each person can reach.' : undefined}>
-        <MemberList rows={humans} onEdit={admin ? setEditing : undefined} />
+      <Section title="People" desc={admin ? 'Change roles, and what each person can reach. Tick several to change them together.' : undefined}>
+        <MemberList rows={humans} onEdit={admin ? setEditing : undefined} ticks={ticks(humans)} />
       </Section>
       <Section title="Agents" desc="Agents are members too: they can be mentioned, assigned issues and given access like anyone else.">
-        {agents.length ? <MemberList rows={agents} onEdit={admin ? setEditing : undefined} /> : <p className="text-base text-muted-foreground">No agents yet.</p>}
+        {agents.length ? <MemberList rows={agents} onEdit={admin ? setEditing : undefined} ticks={ticks(agents)} /> : <p className="text-base text-muted-foreground">No agents yet.</p>}
       </Section>
+      {admin && <MembersBar chosen={(rows ?? []).filter((r) => checked.has(r.member._id))} onClear={clear} />}
       {editing && <AccessDialog row={editing} onClose={() => setEditing(null)} />}
     </>
   );
 }
 
-function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }) {
+/** A row's tick box, for a list on this page: the same box every list uses (selection-bar.css). */
+function Tick({ ticks, id, name }: { ticks: Ticks; id: string; name: string }) {
+  return (
+    <input
+      type="checkbox"
+      className="select-check"
+      aria-label={`Select ${name}`}
+      checked={ticks.checked.has(id)}
+      onChange={() => undefined}
+      onClick={(e) => ticks.onCheck(id, e.shiftKey)}
+    />
+  );
+}
+
+/** Role and Remove for the ticked people and agents (KOB-147). */
+function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void }) {
+  const w = useWorkspace();
+  const setRoleMany = useMutation(api.members.setRoleMany);
+  const removeMany = useMutation(api.members.removeMany);
+  const [busy, setBusy] = useState(false);
+  // Which members the remove dialog is about, fixed when Remove is pressed.
+  const [removing, setRemoving] = useState<{ rows: Row[]; open: boolean } | null>(null);
+  const nameOf = (rows: Row[]) => (id: string) => rows.find((r) => r.member._id === id)?.member.name ?? 'one';
+  const act = async (rows: Row[], change: () => Promise<Many>, title: (r: Many) => string) => {
+    setBusy(true);
+    try {
+      const r = await change();
+      manyToast(r, title(r), nameOf(rows));
+      onClear();
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const memberIds = chosen.map((r) => r.member._id);
+  const roles = (
+    [
+      ['owner', 'Owner'],
+      ['admin', 'Admin'],
+      ['member', 'Member'],
+      ['guest', 'Guest'],
+    ] as const
+  ).filter(([role]) => role !== 'owner' || w.me.role === 'owner');
+  const names = removing?.rows.map((r) => r.member.name) ?? [];
+  return (
+    <>
+      {chosen.length > 0 && (
+        <SelectionDock count={chosen.length} label="Selected members" onClear={onClear}>
+          <DropdownMenu>
+            <DropdownMenuTrigger render={<Button size="sm" variant="ghost" disabled={busy} />}>
+              <UserCog />
+              Role
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="center" side="top">
+              {roles.map(([role, label]) => (
+                <DropdownMenuItem
+                  key={role}
+                  onClick={() =>
+                    void act(chosen, () => setRoleMany({ workspaceId: w.workspace._id, memberIds, role }), (r) =>
+                      r.done ? `${plural(r.done, 'member')} made ${label.toLowerCase()}` : 'No roles changed',
+                    )
+                  }
+                >
+                  {label}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} aria-haspopup="dialog" onClick={() => setRemoving({ rows: chosen, open: true })}>
+            <UserMinus />
+            Remove
+          </Button>
+        </SelectionDock>
+      )}
+      <ConfirmDialog
+        open={!!removing?.open}
+        onOpenChange={(open) => !open && setRemoving((r) => r && { ...r, open: false })}
+        title={`Remove ${names.length === 1 ? names[0] : plural(names.length, 'member')} from ${w.workspace.name}?`}
+        description={`${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''} lose access to ${w.workspace.name} and everything in it. Devices people connected are disconnected, and their agents leave too. What they wrote stays under their names. A person comes back only with a new room code.`}
+        confirmLabel="Remove"
+        destructive
+        onConfirm={() =>
+          removing &&
+          act(removing.rows, () => removeMany({ workspaceId: w.workspace._id, memberIds: removing.rows.map((r) => r.member._id) }), (r) =>
+            r.done ? `${plural(r.done, 'member')} removed` : 'Nobody removed',
+          )
+        }
+      />
+    </>
+  );
+}
+
+function MemberList({ rows, onEdit, ticks }: { rows: Row[]; onEdit?: (r: Row) => void; ticks?: Ticks }) {
   const w = useWorkspace();
   return (
-    <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+    <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" data-selecting={(ticks && ticks.checked.size > 0) || undefined}>
       {rows.map((r) => (
-        <li key={r.member._id} className="member-list-row flex items-center gap-3 px-3 py-2.5">
+        <li key={r.member._id} data-select-row className={cn('member-list-row flex items-center gap-3 px-3 py-2.5', ticks?.checked.has(r.member._id) && 'bg-accent')}>
+          {ticks && (r.member._id === w.me._id ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={r.member._id} name={r.member.name} />)}
           <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
           <div className="min-w-0 flex-1">
             <p className="member-list-title truncate text-base font-medium">
@@ -503,16 +614,73 @@ function describePerms(p: Perms) {
   return (Object.keys(p) as (keyof Perms)[]).map((f) => `${FEATURE_LABELS[f]}: ${LEVEL_LABELS[p[f]]}`).join(', ');
 }
 
-function AgentKeys() {
+/** Device keys, and for an owner workspace API keys, ticked together to revoke several at once (KOB-147). */
+function Keys() {
   const w = useWorkspace();
-  const keys = useQuery(api.keys.list, { workspaceId: w.workspace._id });
+  const devices = useQuery(api.keys.list, { workspaceId: w.workspace._id });
+  const owner = w.me.role === 'owner';
+  const scoped = useQuery(api.keys.workspaceKeys, owner ? { workspaceId: w.workspace._id } : 'skip');
+  const { checked, toggle, clear } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const ticks = (live: string[]): Ticks => ({ checked, onCheck: (id, range) => toggle(live, live.indexOf(id), range) });
+  const named = [...(devices ?? []).map((k) => ({ id: k._id, name: k.label, live: !k.revoked })), ...(scoped ?? []).map((k) => ({ id: k._id, name: k.name, live: !k.revoked }))];
+  return (
+    <>
+      <AgentKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
+      {owner && <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />}
+      <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />
+    </>
+  );
+}
+
+/** Revoke for the ticked keys (KOB-147), after one confirm. */
+function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; onClear: () => void }) {
+  const w = useWorkspace();
+  const revokeMany = useMutation(api.keys.revokeMany);
+  // Which keys the dialog is about, fixed when Revoke is pressed.
+  const [revoking, setRevoking] = useState<{ keys: { id: string; name: string }[]; open: boolean } | null>(null);
+  const names = revoking?.keys.map((k) => k.name) ?? [];
+  return (
+    <>
+      {chosen.length > 0 && (
+        <SelectionDock count={chosen.length} label="Selected keys" onClear={onClear}>
+          <Button size="sm" variant="ghost" className="text-destructive" aria-haspopup="dialog" onClick={() => setRevoking({ keys: chosen, open: true })}>
+            <KeyRound />
+            Revoke
+          </Button>
+        </SelectionDock>
+      )}
+      <ConfirmDialog
+        open={!!revoking?.open}
+        onOpenChange={(open) => !open && setRevoking((r) => r && { ...r, open: false })}
+        title={`Revoke ${names.length === 1 ? names[0] : plural(names.length, 'key')}?`}
+        description={`${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''} stop working at once: every agent on them is cut off, and runs waiting for them end. This can’t be undone; a device connects again with a new key.`}
+        confirmLabel="Revoke"
+        destructive
+        onConfirm={async () => {
+          if (!revoking) return;
+          try {
+            const r = await revokeMany({ workspaceId: w.workspace._id, keyIds: revoking.keys.map((k) => k.id as Id<'apiKeys'>) });
+            manyToast(r, r.done ? `${plural(r.done, 'key')} revoked` : 'No keys revoked', (id) => revoking.keys.find((k) => k.id === id)?.name ?? 'one');
+            onClear();
+          } catch (e) {
+            toast.error(errorText(e));
+          }
+        }}
+      />
+    </>
+  );
+}
+
+function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.list> | undefined; ticks: Ticks }) {
   const revoke = useMutation(api.keys.revoke);
   return (
     <>
       <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
-        <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+        <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" data-selecting={ticks.checked.size > 0 || undefined}>
           {keys?.map((k) => (
-            <li key={k._id} className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60')}>
+            <li key={k._id} data-select-row className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60', ticks.checked.has(k._id) && 'bg-accent')}>
+              {k.revoked ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={k._id} name={k.label} />}
               <span className="min-w-0 flex-1">
                 <span className="block text-base font-medium">{k.label} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
                 <span className="block text-xs text-muted-foreground">
@@ -535,9 +703,7 @@ function AgentKeys() {
 }
 
 /** Keys for an agent that runs off any device, such as a bot or a script (KOB-144). Owners only. */
-function WorkspaceKeys() {
-  const w = useWorkspace();
-  const keys = useQuery(api.keys.workspaceKeys, { workspaceId: w.workspace._id });
+function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.workspaceKeys> | undefined; ticks: Ticks }) {
   const revoke = useMutation(api.keys.revoke);
   const [making, setMaking] = useState(false);
   const now = Date.now();
@@ -549,11 +715,12 @@ function WorkspaceKeys() {
       <Button size="sm" aria-haspopup="dialog" onClick={() => setMaking(true)}>
         <Plus /> New key
       </Button>
-      <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+      <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" data-selecting={ticks.checked.size > 0 || undefined}>
         {keys?.map((k) => {
           const expired = k.expiresAt <= now;
           return (
-            <li key={k._id} className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', (k.revoked || expired) && 'opacity-60')}>
+            <li key={k._id} data-select-row className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', (k.revoked || expired) && 'opacity-60', ticks.checked.has(k._id) && 'bg-accent')}>
+              {k.revoked ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={k._id} name={k.name} />}
               <span className="min-w-0 flex-1">
                 <span className="block text-base font-medium">{k.name} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
                 <span className="block text-xs text-muted-foreground">

@@ -17,6 +17,7 @@ import { NativeSelect } from '@/components/NativeSelect';
 import { SelectionBar } from '@/components/SelectionBar';
 import { useWorkspace } from '@/shell/workspace';
 import { useFolders } from '@/folders/model';
+import { skippedText } from '@/lib/selection';
 import { errorText } from '@/lib/errors';
 import { BULK_MAX, MOVE_MAX } from '../../shared/bulk';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon } from './meta';
@@ -30,16 +31,7 @@ type Checked = { id: Id<'issues'>; key: string; folderId?: Id<'folders'>; assign
 const issues = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'issue' : 'issues'}`;
 
 /** Which issues were skipped and why, by their keys: "LAU-3, LAU-9: you can’t edit it". */
-function skippedText(skipped: Skipped, keys: Map<string, string>) {
-  const why = new Map<string, string[]>();
-  for (const s of skipped) why.set(s.reason, [...(why.get(s.reason) ?? []), keys.get(s.issueId) ?? 'one']);
-  return [...why]
-    .map(
-      ([reason, which]) =>
-        `${which.slice(0, 5).join(', ')}${which.length > 5 ? ` and ${which.length - 5} more` : ''}: ${reason}`,
-    )
-    .join('. ');
-}
+const skippedIssues = (skipped: Skipped, keys: Map<string, string>) => skippedText(skipped, (s) => keys.get(s.issueId) ?? 'one');
 
 /** Acts on the checked issues of a list or board at once (KOB-52): status, priority, assignee, due date, labels, or a
  *  move to another project. Each change says what it did and what it skipped, and can be undone, except a move.
@@ -73,7 +65,7 @@ export function IssueBulkBar({
   const putBack = async (items: Undo) => {
     const { kept, skipped } = await undo({ workspaceId: w.workspace._id, items });
     const later = kept ? ` ${kept} later ${kept === 1 ? 'change' : 'changes'} kept.` : '';
-    toast.success(`Undone.${later}`, skipped.length ? { description: skippedText(skipped, keys) } : undefined);
+    toast.success(`Undone.${later}`, skipped.length ? { description: skippedIssues(skipped, keys) } : undefined);
   };
 
   const run = async (change: Change) => {
@@ -85,7 +77,7 @@ export function IssueBulkBar({
         ? `Updated ${issues(updated)}, skipped ${skipped.length}`
         : `Updated ${issues(updated)}`;
       toast.success(title, {
-        description: skipped.length ? skippedText(skipped, keys) : undefined,
+        description: skipped.length ? skippedIssues(skipped, keys) : undefined,
         action: items.length
           ? { label: 'Undo', onClick: () => void putBack(items).catch((e) => toast.error(errorText(e))) }
           : undefined,
@@ -112,14 +104,14 @@ export function IssueBulkBar({
       if (moved.length) onClear();
       if (!moved.length && !skipped.length) return;
       const title = `Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}`;
-      toast.success(title, skipped.length ? { description: skippedText(skipped, keys) } : undefined);
+      toast.success(title, skipped.length ? { description: skippedIssues(skipped, keys) } : undefined);
     } catch (e) {
       // Those moved before a call failed stay moved, and the person is told so, with what was skipped. The rest stay
       // selected (moved ones leave this list), to try again.
       if (!moved.length && !skipped.length) toast.error(errorText(e));
       else
         toast.error(`Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}, then stopped`, {
-          description: [errorText(e), skipped.length ? skippedText(skipped, keys) : ''].filter(Boolean).join(' '),
+          description: [errorText(e), skipped.length ? skippedIssues(skipped, keys) : ''].filter(Boolean).join(' '),
         });
     } finally {
       setWorking(false);

@@ -28,6 +28,9 @@ import { NewAgent } from './NewAgent';
 import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
+import { SelectionDock } from '@/components/SelectionBar';
+import { ConfirmDialog } from '@/databases/Confirm';
+import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
 import { askAgainFor, useSkippedAgents } from '@/chat/runConfirm';
 
@@ -89,6 +92,10 @@ export function AgentsPage() {
   const [params] = useSearchParams();
   const focusRun = params.get('run');
   const canUse = atLeast(w.perms.agents, 'edit');
+  // Runs still going are ticked to stop several at once (KOB-147).
+  const { checked: checkedRuns, toggle: toggleRun, clear: clearRuns } = useChecked();
+  useEscapeClears(checkedRuns.size > 0, clearRuns);
+  const liveRuns = useMemo(() => (runs ?? []).filter((r) => isLive(r.run)).map((r) => r.run._id as string), [runs]);
   const now = refreshAt * 60_000;
   const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent'), [members]);
   const devices = useMemo(() => devicesOf(agents), [agents]);
@@ -264,12 +271,13 @@ export function AgentsPage() {
               Every time an agent is started, by you, a mention or another agent, it shows up here live.
             </Empty>
           ) : (
-            <ul className="space-y-2">
+            <ul className="space-y-2" data-selecting={checkedRuns.size > 0 || undefined}>
               {runs?.map((r) => (
-                <RunRow key={r.run._id} r={r} open={r.run._id === focusRun} canUse={canUse} />
+                <RunRow key={r.run._id} r={r} open={r.run._id === focusRun} canUse={canUse} checked={checkedRuns.has(r.run._id)} onCheck={(range) => toggleRun(liveRuns, liveRuns.indexOf(r.run._id), range)} />
               ))}
             </ul>
           )}
+          <RunsBar chosen={(runs ?? []).filter((r) => isLive(r.run) && checkedRuns.has(r.run._id))} onClear={clearRuns} />
         </section>
         <div className="border-t pt-6 lg:col-span-2">
           <Suspense fallback={<p className="text-base text-muted-foreground">Loading MCP connections…</p>}>
@@ -633,26 +641,77 @@ function Chain({ r }: { r: Run }) {
   );
 }
 
-function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean }) {
+const isLive = (run: Run['run']) => run.status === 'queued' || run.status === 'running';
+
+/** Stop for the ticked runs (KOB-147), after one confirm: waiting ones never start, going ones stop where they are. */
+function RunsBar({ chosen, onClear }: { chosen: Run[]; onClear: () => void }) {
+  const w = useWorkspace();
+  const cancelMany = useMutation(api.runs.cancelMany);
+  // Which runs the dialog is about, fixed when Stop is pressed.
+  const [stopping, setStopping] = useState<{ runs: Run[]; open: boolean } | null>(null);
+  return (
+    <>
+      {chosen.length > 0 && (
+        <SelectionDock count={chosen.length} label="Selected runs" onClear={onClear}>
+          <Button size="sm" variant="ghost" className="text-destructive" aria-haspopup="dialog" onClick={() => setStopping({ runs: chosen, open: true })}>
+            <Square />
+            Stop
+          </Button>
+        </SelectionDock>
+      )}
+      <ConfirmDialog
+        open={!!stopping?.open}
+        onOpenChange={(open) => !open && setStopping((s) => s && { ...s, open: false })}
+        title={`Stop ${plural(stopping?.runs.length ?? 0, 'run')}?`}
+        description="Runs still waiting for their device never start, and runs going stop where they are. Whoever asked for each is told."
+        confirmLabel="Stop"
+        destructive
+        onConfirm={async () => {
+          if (!stopping) return;
+          try {
+            const r = await cancelMany({ workspaceId: w.workspace._id, runIds: stopping.runs.map((x) => x.run._id) });
+            const nameOf = (id: string) => {
+              const run = stopping.runs.find((x) => x.run._id === id);
+              return run ? `${run.agent.name} (${formatDistanceToNowStrict(run.run._creationTime, { addSuffix: true })})` : 'one';
+            };
+            manyToast(r, r.done ? `${plural(r.done, 'run')} stopped` : 'No runs stopped', nameOf);
+            onClear();
+          } catch (e) {
+            toast.error(errorText(e));
+          }
+        }}
+      />
+    </>
+  );
+}
+
+function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; canUse: boolean; checked: boolean; onCheck: (range: boolean) => void }) {
   const cancel = useMutation(api.runs.cancel);
   const mobile = useIsMobile();
   const [expanded, setExpanded] = useState(open);
   const { run } = r;
-  const live = run.status === 'queued' || run.status === 'running';
+  const live = isLive(run);
   // A run queued before requests were kept apart has its fixed words in front of the request.
   const ask = (run.preamble === undefined ? run.prompt.split('\n\n').slice(1).join('\n\n').trim() : run.prompt) || run.prompt;
   const stop = () => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)));
   // A run has no title of its own: the agent and what it was asked say which row a button is for.
   const runName = `${r.agent.name}, ${ask}`;
+  const tick =
+    canUse && live ? (
+      <input type="checkbox" className="select-check" aria-label={rowAction('Select', runName)} checked={checked} onChange={() => undefined} onClick={(e) => onCheck(e.shiftKey)} />
+    ) : null;
   return (
     <li
+      data-select-row
       className={cn(
         'agent-run-row animate-rise overflow-hidden rounded-xl bg-card shadow-raised',
         open && 'ring-2 ring-primary/40',
+        checked && 'bg-accent',
       )}
     >
       {mobile ? (
         <div className="flex items-center gap-2 px-3 py-2">
+          {tick}
           <Avatar name={r.agent.name} agent size={26} />
           <div className="min-w-0 flex-1">
             <p className="phone-list-title">{ask}</p>
@@ -679,6 +738,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
         </div>
       ) : (
         <div className="flex items-start gap-3 p-3">
+          {tick && <span className="flex h-[26px] items-center">{tick}</span>}
           <Avatar name={r.agent.name} agent size={26} />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2 text-base">

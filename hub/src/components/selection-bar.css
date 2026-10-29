@@ -71,3 +71,10 @@ body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
     bottom: calc(var(--mobile-offset-bottom) + 52px);
   }
 }
+/* A page that scrolls as a whole keeps its bar in a dock after the list (SelectionDock, KOB-147). */
+.selection-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 14;
+  height: 64px;
+}

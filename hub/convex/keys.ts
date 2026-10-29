@@ -9,6 +9,7 @@ import { ALL_EDIT, assertOpen, closingAt, currentMembers, fail, isAdmin, KEY_LEV
 import { expiredKeyText, KEY_DAY, KEY_MAX_DAYS } from '../shared/workspaceKeys';
 import { takeVisible } from './lib/scan';
 import { DISCONNECTED, failQueued } from './runs';
+import { eachOnce, manyV } from './lib/many';
 
 export async function sha256(text: string) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
@@ -209,6 +210,22 @@ export const revoke = mutation({
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke keys');
     await disconnectKey(ctx, k);
     return null;
+  },
+});
+
+/** Revoke several keys at once (KOB-147): device keys and workspace API keys alike, each as one revoke does it. */
+export const revokeMany = mutation({
+  args: { workspaceId: v.id('workspaces'), keyIds: v.array(v.id('apiKeys')) },
+  returns: manyV,
+  handler: async (ctx, { workspaceId, keyIds }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke keys');
+    return await eachOnce(keyIds, 'keys', async (id) => {
+      const k = await ctx.db.get('apiKeys', id);
+      if (!k || k.workspaceId !== workspaceId) return 'gone';
+      if (k.revoked) return 'already revoked';
+      await disconnectKey(ctx, k);
+    });
   },
 });
 

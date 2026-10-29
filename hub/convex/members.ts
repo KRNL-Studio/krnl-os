@@ -5,6 +5,7 @@ import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, keyAgent
 import { agentInProject, directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { disconnectKey } from './keys';
+import { eachOnce, manyV } from './lib/many';
 import { deciderFor } from './deleteForever';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -207,6 +208,41 @@ export const remove = mutation({
     if (!target) fail('not_found', 'No such member');
     await removeMemberFor(ctx, await requireMember(ctx, target.workspaceId), target);
     return null;
+  },
+});
+
+/** Change several people's or agents' role at once (KOB-147). Each is checked as one change is; one refused is
+ *  skipped, saying why, and the rest still change. */
+export const setRoleMany = mutation({
+  args: { workspaceId: v.id('workspaces'), memberIds: v.array(v.id('members')), role: roleV },
+  returns: manyV,
+  handler: async (ctx, { workspaceId, memberIds, role }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change roles');
+    return await eachOnce(memberIds, 'members', async (id) => {
+      const target = await ctx.db.get('members', id);
+      if (!target || target.workspaceId !== workspaceId || target.removed) return 'gone';
+      if (target._id === me._id) return 'that’s you';
+      if (target.role === role) return `already ${role}`;
+      await setRoleFor(ctx, me, target, role);
+    });
+  },
+});
+
+/** Remove several people or agents at once (KOB-147), as one removal does each. You are skipped: leaving has its
+ *  own place, which checks you are not the last owner. */
+export const removeMany = mutation({
+  args: { workspaceId: v.id('workspaces'), memberIds: v.array(v.id('members')) },
+  returns: manyV,
+  handler: async (ctx, { workspaceId, memberIds }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can remove people');
+    return await eachOnce(memberIds, 'members', async (id) => {
+      const target = await ctx.db.get('members', id);
+      if (!target || target.workspaceId !== workspaceId || target.removed) return 'gone';
+      if (target._id === me._id) return 'that’s you: leave in General instead';
+      await removeMemberFor(ctx, me, target);
+    });
   },
 });
 

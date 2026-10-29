@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useAuth } from '@/auth';
 import { Link, useLocation } from 'react-router';
-import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Loader2, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Loader2, Unplug, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -15,6 +15,9 @@ import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
 import { rowAction } from '@/lib/labels';
+import { SelectionDock } from '@/components/SelectionBar';
+import { ConfirmDialog } from '@/databases/Confirm';
+import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 
 function McpFrame({ children, className }: { children: ReactNode; className?: string }) {
   return (
@@ -388,9 +391,17 @@ export function McpConnections({
 }) {
   const { results: connections, status, loadMore } = usePaginatedQuery(api.mcpOAuth.list, {}, { initialNumItems: 20 });
   const revoke = useMutation(api.mcpOAuth.revoke);
+  const revokeMany = useMutation(api.mcpOAuth.revokeMany);
   const [busy, setBusy] = useState<string | null>(null);
+  // Several connections are ticked to disconnect together (KOB-147); the dialog's are fixed when Disconnect is pressed.
+  const { checked, toggle, clear } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const [revoking, setRevoking] = useState<{ ids: Id<'mcpGrants'>[]; open: boolean } | null>(null);
   const endpoint = `${(import.meta.env.VITE_ATLAS_API_URL || window.location.origin).replace(/\/+$/, '')}/api/mcp`;
   const shown = connections.filter((connection) => !workspaceId || connection.workspaceId === workspaceId);
+  const live = shown.filter((c) => !c.revoked).map((c) => c.id as string);
+  const chosen = shown.filter((c) => !c.revoked && checked.has(c.id));
+  const nameOf = (id: string) => connections.find((c) => c.id === id)?.name ?? 'one';
   const Heading = standalone ? 'h1' : 'h2';
   return (
     <section aria-labelledby="mcp-connections-title" className="space-y-4">
@@ -445,10 +456,22 @@ export function McpConnections({
             : 'No connections on this page. Load older connections to continue.'}
         </p>
       ) : (
-        <ul className="divide-y border-y">
+        <ul className="divide-y border-y" data-selecting={checked.size > 0 || undefined}>
           {shown.map((connection) => (
-            <li key={connection.id} className="flex items-start justify-between gap-3 py-4">
-              <div className="min-w-0">
+            <li key={connection.id} data-select-row className={cn('flex items-start justify-between gap-3 py-4', checked.has(connection.id) && 'bg-accent')}>
+              {connection.revoked ? (
+                <span className="w-4 shrink-0" aria-hidden />
+              ) : (
+                <input
+                  type="checkbox"
+                  className="select-check mt-1"
+                  aria-label={rowAction('Select', `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`, 120)}
+                  checked={checked.has(connection.id)}
+                  onChange={() => undefined}
+                  onClick={(e) => toggle(live, live.indexOf(connection.id), e.shiftKey)}
+                />
+              )}
+              <div className="min-w-0 flex-1">
                 <p className="break-words text-base font-medium">{connection.name}</p>
                 <p className="mt-1 break-words text-xs text-muted-foreground">{connection.workspaceName}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
@@ -494,6 +517,32 @@ export function McpConnections({
           {status === 'LoadingMore' ? 'Loading…' : 'Load older connections'}
         </Button>
       )}
+      {chosen.length > 0 && (
+        <SelectionDock count={chosen.length} label="Selected connections" onClear={clear}>
+          <Button size="sm" variant="ghost" className="text-destructive" aria-haspopup="dialog" onClick={() => setRevoking({ ids: chosen.map((c) => c.id), open: true })}>
+            <Unplug />
+            Revoke
+          </Button>
+        </SelectionDock>
+      )}
+      <ConfirmDialog
+        open={!!revoking?.open}
+        onOpenChange={(open) => !open && setRevoking((r) => r && { ...r, open: false })}
+        title={`Revoke ${plural(revoking?.ids.length ?? 0, 'connection')}?`}
+        description="Those MCP clients lose their access to KRNL OS at once. Each comes back only when you connect it again."
+        confirmLabel="Revoke"
+        destructive
+        onConfirm={async () => {
+          if (!revoking) return;
+          try {
+            const r = await revokeMany({ grantIds: revoking.ids });
+            manyToast(r, r.done ? `${plural(r.done, 'connection')} revoked` : 'No connections revoked', nameOf);
+            clear();
+          } catch (failure) {
+            toast.error(errorText(failure));
+          }
+        }}
+      />
     </section>
   );
 }
