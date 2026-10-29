@@ -104,7 +104,14 @@ const inFolder = under('folders', 'by_folderId', 'folderId');
  */
 export const cascade: Record<TableNames, Entry> = {
   // Ways in: keys, connections, codes and grants.
-  apiKeys: { export: workspaceRows('tokenHash', 'hint'), parents: [inWorkspace('by_workspaceId')] },
+  apiKeys: {
+    export: workspaceRows('tokenHash', 'hint'),
+    parents: [inWorkspace('by_workspaceId')],
+    references: {
+      scope:
+        "a workspace API key's projects (KOB-144); one that is gone gives its agent nothing there (access.ts, ownPerms checks the project is live) and Settings leaves it out",
+    },
+  },
   runRefusals: {
     export: leftOut('a receipt that a run was refused for someone; the app shows it nowhere'),
     parents: [under('apiKeys', 'by_deviceKeyId_and_starterId', 'deviceKeyId')],

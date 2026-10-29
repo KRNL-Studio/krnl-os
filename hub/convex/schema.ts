@@ -1430,6 +1430,16 @@ export default defineSchema({
     // An agent invited from outside (a hosted bot), not one of the owner's own devices: it
     // never reads the owner's private history.
     invited: v.optional(v.boolean()),
+    // A workspace API key (KOB-144): an owner made it in Settings for one agent, limited to these projects, read or
+    // write, until expiresAt (a year at most). It has no device, so its agent decides nothing an owner decides, runs
+    // no work and reads no one's history. Device keys have none.
+    scope: v.optional(
+      v.object({
+        projects: v.array(v.id('projects')),
+        level: v.union(v.literal('read'), v.literal('write')),
+        expiresAt: v.number(),
+      }),
+    ),
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_workspaceId', ['workspaceId']),

@@ -18,6 +18,7 @@ taken from the running app; when one stops matching, fix the file.
 | Export: workspace and personal ZIP | [export.md](export.md) | `settings` + `/export` | Workspace and personal ZIP, unzipped and checked; cancel; reload and resume; phone |
 | History | [history.md](history.md) | `history` | Setup until the watcher reports; Claude's labels found by the filters; "Labelled by your Claude" and "Checked by Jev"; phone |
 | Leave a workspace | [leave.md](leave.md) | `settings` | Sole owner stopped; co-owner added; leave through the dialog; key revoked and message kept, read back as both people; phone |
+| Workspace API keys | [workspace-keys.md](workspace-keys.md) | `settings` + `/agents` | Make a read-only key, shown once; its agent reads Launch only and its write is refused; Members & access; revoke; phone |
 
 `atlas-verify.mjs dogfood [--phone]` runs the checked-in issue, named agent/run, chat and
 disconnected changelog journey on a fresh schema, with API read-backs and cleanup. The script

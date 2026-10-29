@@ -164,6 +164,8 @@ const PEOPLE: Record<string, string> = {
   'issueViews.remove': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
   'issueViews.rename': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
   'issueViews.save': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
+  'keys.createWorkspaceKey':
+    'An owner makes a workspace API key for an agent (KOB-144). Making keys is a person\'s act: an agent that could mint them could widen its own reach.',
   'keys.revoke':
     'Revoking a key cuts a device off. A person does that where they can see which device it is, and an agent cannot cut off others or keep its own key alive.',
   'keys.startPairing':

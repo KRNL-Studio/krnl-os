@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Monitor, Moon, Plus, Sun } from 'lucide-react';
+import { Copy, Monitor, Moon, Plus, Sun } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { NativeSelect } from '@/components/NativeSelect';
@@ -30,6 +31,7 @@ import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import { rowAction } from '@/lib/labels';
 import { reveal } from '@/lib/reveal';
+import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -83,6 +85,7 @@ export function Settings() {
           {tab === 'rules' && <WorkspaceRules />}
           {tab === 'codes' && isAdmin(w) && <Codes />}
           {tab === 'agents' && isAdmin(w) && <AgentKeys />}
+          {tab === 'agents' && w.me.role === 'owner' && <WorkspaceKeys />}
           {tab === 'archive' && isAdmin(w) && <SettingsArchive />}
           {tab === 'export' && <Exports />}
         </section>
@@ -252,6 +255,7 @@ function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }
 
 function summarize(r: Row, w: ReturnType<typeof useWorkspace>) {
   if (r.member.role === 'owner' || r.member.role === 'admin') return 'Everything';
+  if (r.workspaceKey) return `Workspace key · ${keyReach(r.workspaceKey, w)}`;
   if (!r.grants.length) return r.member.kind === 'agent' ? 'Agent' : '';
   return r.grants
     .map((g) => (g.projectId ? w.projects.find((p) => p.project._id === g.projectId)?.project.name ?? 'A project' : 'Whole workspace'))
@@ -291,7 +295,9 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
         <DialogHeader>
           <DialogTitle>{row.member.name}</DialogTitle>
           <DialogDescription>
-            {isAgent
+            {row.workspaceKey
+              ? 'An agent on a workspace API key.'
+              : isAgent
               ? 'Decide what this agent reaches in each room.'
               : 'Role sets the baseline. Access decides what they reach in each room.'}
           </DialogDescription>
@@ -300,6 +306,12 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           {isAgent && deviceKey && (
             <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">
               Never more than its device, {deviceKey.label}, allows: {describePerms(deviceKey.perms)}.
+            </p>
+          )}
+          {row.workspaceKey && (
+            <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">
+              Its workspace API key decides what it reaches: {keyReach(row.workspaceKey, w)}, until {keyDay(row.workspaceKey.expiresAt)}. To change that, an
+              owner makes a new key under Devices.
             </p>
           )}
           <div className={isAgent ? 'hidden' : 'flex items-center justify-between gap-3'}>
@@ -334,7 +346,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
               Whole workspace below and remove it to keep them to their projects.
             </p>
           )}
-          {elevated ? (
+          {row.workspaceKey ? null : elevated ? (
             <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">Owners and admins can do everything, in every room.</p>
           ) : (
             <div className="space-y-4 rounded-xl bg-card p-4 shadow-raised">
@@ -479,6 +491,12 @@ function Exports() {
   );
 }
 
+/** What a workspace API key lets its agent do, and where: "read only in Vale, Launch". */
+function keyReach(k: { level: 'read' | 'write'; projects: Id<'projects'>[] }, w: ReturnType<typeof useWorkspace>) {
+  const names = k.projects.map((id) => w.projects.find((p) => p.project._id === id)?.project.name).filter(Boolean);
+  return `${k.level === 'read' ? 'read only' : 'read and write'} in ${names.length ? names.join(', ') : 'no project left'}`;
+}
+
 function describePerms(p: Perms) {
   const key = presetOf(p);
   if (key !== 'custom') return PRESETS.find((x) => x.key === key)!.label;
@@ -513,5 +531,165 @@ function AgentKeys() {
         </ul>
       </Section>
     </>
+  );
+}
+
+/** Keys for an agent that runs off any device, such as a bot or a script (KOB-144). Owners only. */
+function WorkspaceKeys() {
+  const w = useWorkspace();
+  const keys = useQuery(api.keys.workspaceKeys, { workspaceId: w.workspace._id });
+  const revoke = useMutation(api.keys.revoke);
+  const [making, setMaking] = useState(false);
+  const now = Date.now();
+  return (
+    <Section
+      title="Workspace API keys"
+      desc="A key for one agent that runs off any device, such as a bot or a script. It reaches only the projects you choose, read only or read and write, and stops on the day it expires, a year at most. It makes no owner's decisions and starts no runs."
+    >
+      <Button size="sm" aria-haspopup="dialog" onClick={() => setMaking(true)}>
+        <Plus /> New key
+      </Button>
+      <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+        {keys?.map((k) => {
+          const expired = k.expiresAt <= now;
+          return (
+            <li key={k._id} className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', (k.revoked || expired) && 'opacity-60')}>
+              <span className="min-w-0 flex-1">
+                <span className="block text-base font-medium">{k.name} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
+                <span className="block text-xs text-muted-foreground">
+                  {k.level === 'read' ? 'Read only' : 'Read and write'} in {k.projects.map((p) => p.name).join(', ') || 'no project left'}
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  {k.revoked ? 'Revoked' : `${expired ? 'Expired' : 'Expires'} on ${keyDay(k.expiresAt)}`}
+                  {' · '}
+                  {k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used'}
+                </span>
+              </span>
+              {!k.revoked && (
+                <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.name)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
+                  Revoke
+                </Button>
+              )}
+            </li>
+          );
+        })}
+        {keys && !keys.length && <li className="px-3 py-6 text-center text-base text-muted-foreground">No workspace API keys.</li>}
+      </ul>
+      {making && <NewWorkspaceKey onClose={() => setMaking(false)} />}
+    </Section>
+  );
+}
+
+/** Make a workspace API key, then show it once. */
+function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
+  const w = useWorkspace();
+  const create = useMutation(api.keys.createWorkspaceKey);
+  const projects = w.projects.filter((p) => p.project.status !== 'archived');
+  const [name, setName] = useState('');
+  const [picked, setPicked] = useState<Set<Id<'projects'>>>(new Set());
+  const [level, setLevel] = useState<'read' | 'write'>('read');
+  const [days, setDays] = useState('30');
+  const [busy, setBusy] = useState(false);
+  const [made, setMade] = useState<{ key: string; name: string; until: number } | null>(null);
+  const ready = !!name.trim() && picked.size > 0 && !busy;
+
+  const make = async () => {
+    setBusy(true);
+    try {
+      const n = Number(days);
+      const { key } = await create({ workspaceId: w.workspace._id, name: name.trim(), projectIds: [...picked], level, days: n });
+      setMade({ key, name: name.trim(), until: Date.now() + n * KEY_DAY });
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{made ? `Key for ${made.name}` : 'New workspace API key'}</DialogTitle>
+          <DialogDescription>
+            {made
+              ? `Copy it now: it is shown once. It works until ${keyDay(made.until)}.`
+              : 'For one agent that runs off any device. It reaches only what you choose here.'}
+          </DialogDescription>
+        </DialogHeader>
+        {made ? (
+          <div className="flex items-center gap-2 py-2">
+            <Input readOnly value={made.key} aria-label="The new key" className="font-mono text-sm" onFocus={(e) => e.currentTarget.select()} />
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void navigator.clipboard.writeText(made.key).then(() => toast.success('Key copied'), () => toast.error('Copy it by hand'))}
+            >
+              <Copy /> Copy
+            </Button>
+          </div>
+        ) : (
+          <div className="space-y-5 py-2">
+            <div className="space-y-2">
+              <Label htmlFor="key-name">Agent name</Label>
+              <Input id="key-name" value={name} maxLength={60} placeholder="release-bot" onChange={(e) => setName(e.target.value)} />
+            </div>
+            <fieldset className="space-y-1">
+              <legend className="mb-1 text-base font-medium">Projects</legend>
+              <ul className="-mx-1 max-h-56 overflow-y-auto">
+                {projects.map(({ project: p }) => (
+                  <li key={p._id}>
+                    <label className="flex min-h-10 cursor-pointer items-center gap-3 rounded-lg px-2 hover:bg-muted/60">
+                      <Checkbox
+                        checked={picked.has(p._id)}
+                        onCheckedChange={(on) => {
+                          const next = new Set(picked);
+                          if (on) next.add(p._id);
+                          else next.delete(p._id);
+                          setPicked(next);
+                        }}
+                        aria-label={p.name}
+                      />
+                      <span className="min-w-0 flex-1 truncate text-base">{p.name}</span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </fieldset>
+            <fieldset>
+              <legend className="mb-2 text-base font-medium">Access</legend>
+              <RadioGroup value={level} onValueChange={(v) => setLevel(v as 'read' | 'write')} className="gap-2">
+                <label className="flex items-center gap-3 text-base">
+                  <RadioGroupItem value="read" /> Read only
+                </label>
+                <label className="flex items-center gap-3 text-base">
+                  <RadioGroupItem value="write" /> Read and write
+                </label>
+              </RadioGroup>
+            </fieldset>
+            <div className="flex items-center justify-between gap-3">
+              <Label htmlFor="key-days">Expires after</Label>
+              <NativeSelect
+                id="key-days"
+                className="w-40"
+                value={days}
+                onChange={setDays}
+                options={KEY_DAYS.map((d) => ({ value: String(d), label: d === 365 ? '1 year' : `${d} days` }))}
+              />
+            </div>
+          </div>
+        )}
+        <DialogFooter>
+          {made ? (
+            <Button onClick={onClose}>Done</Button>
+          ) : (
+            <>
+              <Button variant="ghost" onClick={onClose}>Cancel</Button>
+              <Button disabled={!ready} onClick={() => void make()}>Make key</Button>
+            </>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

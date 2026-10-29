@@ -1,7 +1,7 @@
 import { v } from 'convex/values';
 import { internalMutation, mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
-import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, keyAgents, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
+import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, keyAgents, memberOf, permsFor, requireMember, visibleProjectIds, workspaceKeyOf } from './lib/access';
 import { agentInProject, directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { disconnectKey } from './keys';
@@ -15,6 +15,8 @@ const memberOut = v.object({
   email: v.optional(v.string()),
   status: v.optional(schema.doc('agentStatus')),
   grants: v.array(v.object({ _id: v.id('grants'), projectId: v.optional(v.id('projects')), perms: permsV })),
+  // For owners and admins: an agent on a workspace API key reaches what its key allows, never its grants (KOB-144).
+  workspaceKey: v.optional(v.object({ level: v.union(v.literal('read'), v.literal('write')), projects: v.array(v.id('projects')), expiresAt: v.number() })),
 });
 
 /** Whether a member may read what agents say they are doing. It can name work anywhere in the
@@ -57,6 +59,7 @@ export const list = query({
               (g) => ({ _id: g._id, projectId: g.projectId, perms: g.perms }),
             )
           : [];
+        const key = admin && kind === 'agent' ? await workspaceKeyOf(ctx, m) : null;
         out.push({
           member: shownTo(me, m),
           avatarUrl: user?.avatarUrl,
@@ -64,6 +67,7 @@ export const list = query({
           // Without leave to see agents' work, only whether the agent is about: not what it is doing, or where.
           status: status ? (work ? status : { ...status, doing: '', device: undefined }) : undefined,
           grants,
+          ...(key ? { workspaceKey: key.scope } : {}),
         });
       }
     }

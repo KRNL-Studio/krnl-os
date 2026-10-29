@@ -144,6 +144,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, received: (t
 
 export const HISTORY_RUN = 'History is private to the device owner; runs cannot read it';
 export const HISTORY_INVITED = "History is private to the owner's own devices; invited agents cannot read it";
+export const HISTORY_WORKSPACE_KEY = "key: history is private to the owner's own devices; a workspace API key reads no one's history";
 
 /** The one way from a device key to a person's history. Everything that reads or writes history for
  *  a key (the CLI's /api/history, the agent API's history actions) gets the owner here, so the
@@ -152,6 +153,7 @@ export const HISTORY_INVITED = "History is private to the owner's own devices; i
 export async function historyOwner(ctx: QueryCtx, key: Doc<'apiKeys'>, run?: Doc<'runs'> | null): Promise<Id<'users'>> {
   if (run) fail('forbidden', HISTORY_RUN);
   if (key.invited) fail('forbidden', HISTORY_INVITED);
+  if (key.scope) fail('forbidden', HISTORY_WORKSPACE_KEY);
   if ((await foreignStarters(ctx, key)).length) fail('forbidden', HISTORY_CLOSED);
   const creator = await ctx.db.get('members', key.createdBy);
   if (!creator?.userId || creator.removed) fail('forbidden', 'This key was not made by a person who can own history');

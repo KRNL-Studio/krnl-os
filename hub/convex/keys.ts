@@ -3,9 +3,10 @@ import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
-import type { Doc } from './_generated/dataModel';
+import type { Doc, Id } from './_generated/dataModel';
 import { perms as permsV } from './schema';
-import { ALL_EDIT, assertOpen, closingAt, currentMembers, fail, isAdmin, keyAgents, requireMember } from './lib/access';
+import { ALL_EDIT, assertOpen, closingAt, currentMembers, fail, isAdmin, KEY_LEVELS, keyAgents, liveProject, requireMember } from './lib/access';
+import { expiredKeyText, KEY_DAY, KEY_MAX_DAYS } from '../shared/workspaceKeys';
 import { takeVisible } from './lib/scan';
 import { DISCONNECTED, failQueued } from './runs';
 
@@ -183,7 +184,8 @@ export const list = query({
   handler: async (ctx, { workspaceId }) => {
     const me = await requireMember(ctx, workspaceId);
     if (!isAdmin(me)) return [];
-    const keys = await ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).order('desc').take(100);
+    // Device keys only: workspace API keys have their own list, for owners (workspaceKeys).
+    const { rows: keys } = await takeVisible(ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).order('desc'), 100, (k) => !k.scope);
     return await Promise.all(keys.map(async (k) => ({
       _id: k._id,
       label: k.label,
@@ -229,9 +231,100 @@ export async function disconnectKey(ctx: MutationCtx, key: Doc<'apiKeys'>) {
 export async function keyFor(ctx: QueryCtx | MutationCtx, tokenHash: string) {
   const k = await ctx.db.query('apiKeys').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
   if (!k || k.revoked) return null;
+  if (k.scope && k.scope.expiresAt <= Date.now()) fail('unauthorized', expiredKeyText(k.scope.expiresAt));
   await assertOpen(ctx, k.workspaceId);
   return k;
 }
+
+/** Whether a bearer token is a read-only workspace API key (KOB-144). The dispatcher refuses its writes before they
+ *  reach anything; its rights refuse them too. */
+export const readOnly = internalQuery({
+  args: { tokenHash: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, { tokenHash }) => {
+    const key = await ctx.db.query('apiKeys').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
+    return key?.scope?.level === 'read';
+  },
+});
+
+const level = v.union(v.literal('read'), v.literal('write'));
+const PROJECTS_MAX = 50;
+
+/** Make a workspace API key for one agent (KOB-144): owners only, limited to chosen projects, read or write, for a
+ *  year at most. Its agent is made with it and has no grant of its own: the key's projects are all it reaches. The
+ *  key is returned once and never stored. */
+export const createWorkspaceKey = mutation({
+  args: { workspaceId: v.id('workspaces'), name: v.string(), projectIds: v.array(v.id('projects')), level, days: v.number() },
+  returns: v.object({ id: v.id('apiKeys'), key: v.string(), agentId: v.id('members') }),
+  handler: async (ctx, a) => {
+    const me = await requireMember(ctx, a.workspaceId);
+    if (me.role !== 'owner') fail('forbidden', 'role: only an owner can make a workspace API key');
+    await assertOpen(ctx, a.workspaceId);
+    const name = a.name.trim().slice(0, 60);
+    if (!name || /[<>\n@]/.test(name)) fail('bad_request', 'name: give the agent a name, without @, < or >');
+    const taken = await ctx.db.query('members').withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', a.workspaceId).eq('name', name)).first();
+    if (taken) fail('conflict', `name: "${name}" is already someone here; choose another`);
+    const projectIds = [...new Set(a.projectIds)];
+    if (!projectIds.length) fail('bad_request', 'projects: choose at least one project');
+    if (projectIds.length > PROJECTS_MAX) fail('bad_request', `projects: a key reaches at most ${PROJECTS_MAX} projects`);
+    for (const id of projectIds) {
+      const project = await liveProject(ctx, id);
+      if (!project || project.workspaceId !== a.workspaceId) fail('bad_request', `projects: ${id} is not a project in this workspace`);
+    }
+    if (!Number.isInteger(a.days) || a.days < 1 || a.days > KEY_MAX_DAYS) fail('bad_request', `days: a workspace key lasts from 1 day to a year (${KEY_MAX_DAYS} days)`);
+    const key = newKey();
+    const id = await ctx.db.insert('apiKeys', {
+      workspaceId: a.workspaceId,
+      label: name,
+      tokenHash: await sha256(key),
+      hint: key.slice(-4),
+      perms: KEY_LEVELS[a.level],
+      createdBy: me._id,
+      revoked: false,
+      scope: { projects: projectIds, level: a.level, expiresAt: Date.now() + a.days * KEY_DAY },
+    });
+    const agentId = await ctx.db.insert('members', {
+      workspaceId: a.workspaceId,
+      kind: 'agent',
+      name,
+      role: 'member',
+      agent: { runtime: 'local', createdBy: me._id, keyId: id },
+    });
+    return { id, key, agentId };
+  },
+});
+
+/** The workspace API keys, for Settings: owners only, never the key itself. */
+export const workspaceKeys = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.array(
+    v.object({
+      _id: v.id('apiKeys'),
+      name: v.string(),
+      hint: v.string(),
+      level,
+      projects: v.array(v.object({ _id: v.id('projects'), name: v.string() })),
+      expiresAt: v.number(),
+      lastUsedAt: v.optional(v.number()),
+      revoked: v.boolean(),
+      createdAt: v.number(),
+    }),
+  ),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (me.role !== 'owner') return [];
+    const { rows } = await takeVisible(ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).order('desc'), 100, (k) => !!k.scope);
+    return await Promise.all(rows.map(async (k) => {
+      const scope = k.scope!;
+      const projects: { _id: Id<'projects'>; name: string }[] = [];
+      for (const id of scope.projects) {
+        const p = await liveProject(ctx, id);
+        if (p) projects.push({ _id: p._id, name: p.name });
+      }
+      return { _id: k._id, name: k.label, hint: k.hint, level: scope.level, projects, expiresAt: scope.expiresAt, lastUsedAt: k.lastUsedAt, revoked: k.revoked, createdAt: k._creationTime };
+    }));
+  },
+});
 
 /** A live agent key, for the remote MCP endpoint: the agent it speaks as by default. */
 export const agentKey = internalQuery({
