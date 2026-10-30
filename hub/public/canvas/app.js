@@ -2855,6 +2855,79 @@ const Overview = (() => {
   };
 })();
 
+/* ---------------------------------------------------------------- export
+   Saving the board, or the selected cards, as a picture or a PDF (KOB-108). The page around the frame
+   draws #viewport into an image; this readies it and puts it back after. Every card in the region is
+   mounted, however far off, and drawn whole rather than as the box a far-out view shows, and the marks
+   of editing (handles, outlines, the faded arrows) are off while it is drawn. */
+const EXPORT_PAD = 40;
+let exportWas = null;
+
+/** The cards an export of the selection takes: the picked cards, or the one selected. */
+function exportPicked() {
+  if (!Atlas.board) return [];
+  if (Atlas.picked.size) return [...Atlas.picked];
+  const id = Atlas.sel.cardId && rootCardId(Atlas.sel.cardId);
+  return id ? [id] : [];
+}
+
+/** Ready the board to be drawn, and say where on it: the whole board, or around the selected cards. */
+function exportScene(which) {
+  if (!Atlas.board || exportWas) return null;
+  const only = which === 'selection' ? new Set(exportPicked()) : null;
+  if (only && !only.size) return null;
+  exportWas = { far: camera.far };
+  camera.far = false;
+  document.body.classList.add('exporting');
+  // Mount everything first: a card that has never been on screen has no measured size yet.
+  pinned = new Set(Atlas.board.cards.map(c => c.id));
+  render();
+  farQueue.clear();
+  for (const el of mountedEls.values()) el.classList.remove('far');
+  markClipped();
+  const cards = Atlas.board.cards.filter(c => !only || only.has(c.id));
+  if (!cards.length) { exportDone(); return null; }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const take = (x, y, w, h) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + w); y1 = Math.max(y1, y + h); };
+  for (const c of cards) take(c.x, c.y, c._w || DEFAULT_W, c._h || 160);
+  // The whole board takes its arrows too, labels and all, which can run outside every card.
+  const wires = only ? null : document.getElementById('wires')?.getBBox?.();
+  if (wires && wires.width + wires.height > 0) take(wires.x, wires.y, wires.width, wires.height);
+  const scene = {
+    x: Math.floor(x0 - EXPORT_PAD), y: Math.floor(y0 - EXPORT_PAD),
+    width: Math.ceil(x1 - x0 + 2 * EXPORT_PAD), height: Math.ceil(y1 - y0 + 2 * EXPORT_PAD),
+    cards: cards.length, background: getComputedStyle(document.body).backgroundColor,
+  };
+  /* The arrows' layer is a pixel wide and lets them spill out of it, which a drawn copy cuts off. For the
+     picture it covers the region instead, with the same coordinates inside. */
+  const layer = document.getElementById('wires');
+  if (layer) {
+    Object.assign(layer.style, { left: scene.x + 'px', top: scene.y + 'px', width: scene.width + 'px', height: scene.height + 'px' });
+    layer.setAttribute('viewBox', `${scene.x} ${scene.y} ${scene.width} ${scene.height}`);
+  }
+  return scene;
+}
+
+/** Back as it was: only the cards near the view mounted, far out drawn as boxes again. */
+function exportDone() {
+  if (!exportWas) return;
+  document.body.classList.remove('exporting');
+  const layer = document.getElementById('wires');
+  if (layer) {
+    for (const k of ['left', 'top', 'width', 'height']) layer.style.removeProperty(k);
+    layer.removeAttribute('viewBox');
+  }
+  pinned = new Set();
+  camera.far = exportWas.far;
+  exportWas = null;
+  render();
+  if (camera.far) setFar();
+}
+
+Atlas.exportPicked = exportPicked;
+Atlas.exportScene = exportScene;
+Atlas.exportDone = exportDone;
+
 const camera = {
   x: 40, y: 30, z: 1, far: false, zooming: false,
   apply() {
@@ -2875,7 +2948,7 @@ const camera = {
     // A little way past the line before turning back, so a pinch held at 20% does not flicker.
     // Mid-zoom the cards stay as they are, and turn once it rests (zoomGesture).
     const far = this.z < FAR_ZOOM * (this.far ? 1.1 : 1);
-    if (far !== this.far && !this.zooming) { this.far = far; setFar(); }
+    if (far !== this.far && !this.zooming && !exportWas) { this.far = far; setFar(); }
     // The buttons say when there is no further to go (KOB-113).
     const atFloor = this.z <= MIN_ZOOM, atTop = this.z >= MAX_ZOOM;
     if (atFloor !== this._atFloor || atTop !== this._atTop) {

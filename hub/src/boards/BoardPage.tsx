@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { Link, useNavigate, useParams } from 'react-router';
-import { Archive, MoreHorizontal, Play } from 'lucide-react';
+import { Archive, FileDown, ImageDown, MoreHorizontal, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -11,6 +11,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
@@ -25,6 +26,7 @@ import { canvasFonts } from '@/boards/canvasLook';
 import { BoardPreview } from '@/boards/BoardPreview';
 import { useTheme } from '@/lib/theme';
 import { composing } from '@/lib/keys';
+import type { ExportCanvas, ExportFormat, ExportWhich } from '@/boards/boardExport';
 
 type Msg = {
   atlas: 1;
@@ -38,7 +40,7 @@ type Msg = {
 
 type Snapshot = { board: string; at: number; pending: number };
 type CanvasWindow = Window & {
-  Atlas?: { settleRun?: () => void };
+  Atlas?: { settleRun?: () => void } & Partial<ExportCanvas>;
   Store?: { takeUnsent?: () => unknown[] };
 };
 
@@ -100,6 +102,9 @@ function BoardPage() {
   const [ready, setReady] = useState(false);
   const [presenting, setPresenting] = useState(false);
   const [name, setName] = useState('');
+  // How many cards are selected on the canvas when Board actions opens: they can be downloaded on their own.
+  const [picked, setPicked] = useState(0);
+  const [exporting, setExporting] = useState(false);
 
   // Bookkeeping for the snapshot rule.
   // Ops already handed to the canvas, by id, with their creation time. Entries at or
@@ -283,7 +288,11 @@ function BoardPage() {
             typing?: boolean;
           };
           // A key typed into text on the canvas is the canvas's (⌘B means bold there); only ⌘K reaches the app.
-          if ((key.metaKey || key.ctrlKey) && typeof key.key === 'string' && (!key.typing || key.key.toLowerCase() === 'k')) {
+          if (
+            (key.metaKey || key.ctrlKey) &&
+            typeof key.key === 'string' &&
+            (!key.typing || key.key.toLowerCase() === 'k')
+          ) {
             window.dispatchEvent(
               new KeyboardEvent('keydown', {
                 key: key.key,
@@ -352,7 +361,15 @@ function BoardPage() {
               history = rows
                 .map((r) =>
                   // `mine`: Undo after a reload takes back only this person's changes (KOB-101).
-                  JSON.stringify({ hid: r.hid, label: r.label, op: JSON.parse(r.op), inv: JSON.parse(r.inv), t: r._creationTime, by: names.get(r.by) ?? 'someone', mine: r.by === w.me._id }),
+                  JSON.stringify({
+                    hid: r.hid,
+                    label: r.label,
+                    op: JSON.parse(r.op),
+                    inv: JSON.parse(r.inv),
+                    t: r._creationTime,
+                    by: names.get(r.by) ?? 'someone',
+                    mine: r.by === w.me._id,
+                  }),
                 )
                 .join('\n');
             }
@@ -400,7 +417,8 @@ function BoardPage() {
             const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: bytes });
             const sent = (await res.json().catch(() => ({}))) as { storageId?: Id<'_storage'>; error?: string };
             // The server's own words (errorText shows a ConvexError's): this workspace is full, or KRNL OS storage is and who to ask.
-            if (!res.ok || !sent.storageId) throw new ConvexError(sent.error ?? 'The image could not be uploaded. Try again.');
+            if (!res.ok || !sent.storageId)
+              throw new ConvexError(sent.error ?? 'The image could not be uploaded. Try again.');
             const { storageId } = sent;
             const served = await addMedia({ boardId: id, name, storageId });
             return reply({ name, url: served });
@@ -479,6 +497,33 @@ function BoardPage() {
     frame.current?.focus();
   };
 
+  /** Save the board, or the selected cards, as a picture or a PDF (KOB-108). */
+  const download = async (format: ExportFormat, which: ExportWhich) => {
+    const win = frame.current?.contentWindow as CanvasWindow | null;
+    if (!win || exporting) return;
+    setExporting(true);
+    const toastId = toast.loading(which === 'board' ? 'Drawing the board…' : 'Drawing the selection…');
+    try {
+      const { drawBoard, exportFile, exportFileName, saveFile } = await import('@/boards/boardExport');
+      const drawn = await drawBoard(win, which);
+      if (!drawn) {
+        toast.message(
+          which === 'board' ? 'This board has no cards to download yet.' : 'Select a card to download it.',
+          { id: toastId },
+        );
+        return;
+      }
+      const title = load?.name || name || 'Board';
+      const file = exportFileName(title, format);
+      saveFile(await exportFile(drawn.picture, drawn.scene, format, title), file);
+      toast.success(`Downloaded ${file}`, { id: toastId });
+    } catch (e) {
+      toast.error(`Could not download the board: ${errorText(e)}`, { id: toastId });
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div
       data-presenting={presenting || undefined}
@@ -491,19 +536,19 @@ function BoardPage() {
             { label: 'Boards', to: base },
             {
               label: (
-            <input
-              aria-label="Board name"
-              value={name}
-              readOnly={!load?.canEdit}
-              onChange={(e) => setName(e.target.value)}
-              onBlur={() =>
-                name.trim() &&
-                name !== load?.name &&
-                void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))
-              }
-              onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-              className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
+                <input
+                  aria-label="Board name"
+                  value={name}
+                  readOnly={!load?.canEdit}
+                  onChange={(e) => setName(e.target.value)}
+                  onBlur={() =>
+                    name.trim() &&
+                    name !== load?.name &&
+                    void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))
+                  }
+                  onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
+                  className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
               ),
             },
           ]}
@@ -511,30 +556,56 @@ function BoardPage() {
           <Button size="sm" onClick={() => command('present')} disabled={!ready}>
             <Play /> Present
           </Button>
-          {load?.canEdit && (
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
-                <MoreHorizontal />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-44">
-                <DropdownMenuItem
-                  variant="destructive"
-                  onClick={async () => {
-                    await update({ boardId: id, archived: true });
-                    toast.success('Board archived');
-                    navigate(base);
-                  }}
-                >
-                  <Archive /> Archive board
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
+          <DropdownMenu
+            onOpenChange={(open) => {
+              if (open)
+                setPicked((frame.current?.contentWindow as CanvasWindow | null)?.Atlas?.exportPicked?.().length ?? 0);
+            }}
+          >
+            <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
+              <MoreHorizontal />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-60">
+              <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('png', 'board')}>
+                <ImageDown /> Download as PNG
+              </DropdownMenuItem>
+              <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('pdf', 'board')}>
+                <FileDown /> Download as PDF
+              </DropdownMenuItem>
+              {picked > 0 && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('png', 'selection')}>
+                    <ImageDown /> Download selection as PNG
+                  </DropdownMenuItem>
+                  <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('pdf', 'selection')}>
+                    <FileDown /> Download selection as PDF
+                  </DropdownMenuItem>
+                </>
+              )}
+              {load?.canEdit && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    variant="destructive"
+                    onClick={async () => {
+                      await update({ boardId: id, archived: true });
+                      toast.success('Board archived');
+                      navigate(base);
+                    }}
+                  >
+                    <Archive /> Archive board
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </PageHeader>
       )}
       {stuck && unsaved > 0 && !presenting && (
         <p role="status" className="flex shrink-0 items-center gap-3 border-b px-3 py-2 text-xs text-muted-foreground">
-          {unsaved} {unsaved === 1 ? 'change is' : 'changes are'} not saved yet. They will be sent as soon as the connection allows.
+          {unsaved} {unsaved === 1 ? 'change is' : 'changes are'} not saved yet. They will be sent as soon as the
+          connection allows.
           <Button size="sm" variant="outline" onClick={() => box.retry()}>
             Retry now
           </Button>

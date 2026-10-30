@@ -314,7 +314,11 @@ body.dragging .card { transition: none; }
 .wire.preview { stroke: var(--ring); stroke-dasharray: 5 4; }
 .wirehead { fill: var(--muted-foreground); pointer-events: auto; }
 .wirehead.on { fill: var(--ring); }
-.wirelabel { fill: var(--muted-foreground); font: 500 12px var(--font-sans); text-anchor: middle; }
+/* A ring of the board's colour round each letter, so a label stays readable where its arrow runs through it. */
+.wirelabel {
+  fill: var(--muted-foreground); font: 500 12px var(--font-sans); text-anchor: middle;
+  paint-order: stroke; stroke: var(--background); stroke-width: 4px; stroke-linejoin: round;
+}
 
 /* ---------------------------------------------------------------- handles */
 
@@ -358,6 +362,14 @@ body.dragging .card { transition: none; }
 .cmp, .cmp li { transition: opacity var(--t-base) linear, transform var(--t-base) var(--ease); }
 body.presenting .dot, body.presenting .rz, body.presenting .adder, body.presenting .grip { display: none !important; }
 body.readonly .dot, body.readonly .rz, body.readonly .adder, body.readonly .grip { display: none !important; }
+/* Exporting (KOB-108): the board as it reads, with nothing of editing on it. */
+body.exporting .dot, body.exporting .rz, body.exporting .adder, body.exporting .grip, body.exporting .cmp .ph { display: none !important; }
+body.exporting .card.sel, body.exporting .card.picked, body.exporting .card.connect-from, body.exporting .card.connect-to { outline: none; }
+body.exporting .cmp.selcmp::before { content: none; }
+body.exporting #wires .lane { opacity: 1; transition: none; }
+body.exporting .wire.on { stroke: var(--muted-foreground); stroke-width: 1.5; }
+body.exporting .wirehead.on { fill: var(--muted-foreground); }
+body.exporting .wire.preview { display: none; }
 body.presenting .card.sel, body.presenting .card.picked { outline: none; }
 /* Left alone for a moment, the frame is only the board: the pointer and the bar go. */
 body.presenting.idle, body.presenting.idle * { cursor: none !important; }

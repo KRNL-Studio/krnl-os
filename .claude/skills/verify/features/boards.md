@@ -8,7 +8,8 @@ A board is an infinite canvas of cards, arrows and images that can be presented 
 - `board-rename` edits the name in the header.
 - `board-canvas` places and moves cards (inside an iframe).
 - `board-present` steps through it ("Present").
-- `board-actions` holds the rest ("Board actions").
+- `board-actions` holds the rest ("Board actions"): downloads, and Archive board for editors.
+- `board-export` saves the board, or the selected cards, as a PNG or a PDF.
 
 ## How to get to it (user POV)
 
@@ -87,6 +88,26 @@ zoom buttons are hidden (a pinch zooms) so the map's button and Find fit the vie
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-overview.mjs`
 (and `--phone`) opens it on a 2,000-card board, checks it draws the whole board, clicks the board's
 far corner on it and drags back, and checks no card moved and no op was stored.
+
+## Downloading a board
+
+Board actions (shown to everyone who can open the board; Archive board only to editors) offers
+"Download as PNG" and "Download as PDF", and with cards selected "Download selection as PNG" and
+"Download selection as PDF" (KOB-108). `Atlas.exportScene(which)` in `app.js` readies the region: every
+card mounted, none far (boxes), `body.exporting` hiding handles, outlines, image placeholders and faded
+arrow lanes, and `#wires` sized to the region. `src/boards/boardExport.ts` clones `#viewport`, carries the
+canvas's own stylesheets (rules for `html`, `body` and `:root` moved to `.x-html` and `.x-body`, media
+queries settled as the canvas sees them), the fonts and same-origin images inlined, into an SVG that a
+canvas draws; `pdf.ts` wraps the pixels in a one-page PDF (a board pixel is ¾ point, pages at most 200
+inches). Twice the board's size, capped at 16 million pixels for phones: a 2,000-card board takes about
+2.5 seconds. A link's preview picture from another site is left out, and a live widget is drawn as a box
+saying "Live widget".
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-export.mjs`
+(and `--phone`, `--dark`) downloads the whole board as a PNG and a PDF and the two selected cards as a
+PNG, and opens each: its name, its shape against the region, the board's colour in every corner, the
+uploaded picture's colours, ink where the far card and the arrow are, no selection outline, and for the
+PDF `pdfinfo` (one page, the size, the title) and `pdftoppm`. The canvas must be as it was after each.
 
 ## The bar over the selection
 
