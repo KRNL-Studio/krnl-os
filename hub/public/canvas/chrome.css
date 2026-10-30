@@ -19,7 +19,7 @@
   --tab-on-bg: color-mix(in oklch, var(--input) 30%, transparent); --tab-on-border: var(--input); --tab-on-shadow: none;
   --field-bg: color-mix(in oklch, var(--input) 30%, transparent);
 }
-.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, #shapeMenu, .adder, .grip {
+.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, #shapeMenu, #overview, .adder, .grip {
   background: var(--popover); color: var(--foreground);
   border-radius: 10px; box-shadow: var(--elev-1);
 }
@@ -304,6 +304,17 @@ body.readonly #find { top: 44px; }
 #selbar button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 body.dragging #selbar { opacity: 0; pointer-events: none; }
 
+/* ---------------------------------------------------------------- overview map (KOB-110) */
+
+#overview {
+  position: fixed; right: 12px; bottom: 60px; z-index: 31; padding: 4px;
+  transition: right var(--t-base) var(--ease);
+}
+#overview[hidden] { display: none; }
+#overview canvas { display: block; width: 220px; height: 150px; border-radius: 6px; cursor: pointer; touch-action: none; }
+body:not(.sidehidden) #overview { right: calc(var(--side-w, 320px) + 12px); }
+body.presenting #overview { display: none; }
+
 /* ---------------------------------------------------------------- keys */
 
 #keys {
@@ -351,6 +362,8 @@ body.presenting #keys, body.presenting #hint, body.presenting #find { display: n
   #tools button { width: 44px; }
   #tools span { display: none; }
   #tools hr { width: 1px; height: auto; margin: 6px 2px; }
+  /* Above the rail, which runs along the bottom of a phone. */
+  #overview { bottom: 128px; }
   /* Undo, zoom and Fit fit across a phone; Layout and Tidy stay in the inspector's Board tab. */
   #status [data-act='toggleFlow'], #status [data-act='tidy'], #status [data-act='tidy'] + .statsep { display: none; }
   /* Find takes the place of the keyboard list, which a phone has no keys for. */
@@ -370,6 +383,10 @@ body.presenting #keys, body.presenting #hint, body.presenting #find { display: n
   #presentbar .pdot { display: none; }
   #readonly { top: max(12px, env(safe-area-inset-top)); }
   input, textarea, select, [contenteditable] { font-size: 16px; }
+}
+/* A phone zooms with a pinch, so − and + give their room to the overview map and Find (KOB-110). */
+@media (max-width: 640px) and (pointer: coarse) {
+  #status [data-act='zoomOut'], #status [data-act='zoomIn'] { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }

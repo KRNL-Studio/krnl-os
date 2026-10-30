@@ -75,6 +75,19 @@ its outline filled in. The inspector's Selection tab has a "Shape" row (buttons 
 with S, turns a card into a rectangle in the inspector, and reads all of it back from the snapshot
 and after a reload.
 
+## The overview map
+
+The view bar's "Overview map" button (key M, `aria-pressed` while open) shows `#overview` (a region
+named "Overview map") above the view bar: a canvas (`#overviewMap`) with every top-level card as a
+small box and the part of the board in view as a frame (KOB-110). A click or a drag on it puts that
+point in the middle of the view; only the camera moves, and nothing is sent. It is drawn at most once
+a frame, from `camera.apply` and `draw`. Opening the list of keys closes it. On a phone the − and +
+zoom buttons are hidden (a pinch zooms) so the map's button and Find fit the view bar.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-overview.mjs`
+(and `--phone`) opens it on a 2,000-card board, checks it draws the whole board, clicks the board's
+far corner on it and drags back, and checks no card moved and no op was stored.
+
 ## The bar over the selection
 
 Selecting a card, several cards or an arrow puts a toolbar just above it (`#selbar`, role

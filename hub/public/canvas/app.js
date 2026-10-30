@@ -519,7 +519,7 @@ const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
 const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard', 'selectAll',
   'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
   'toggleFlow', 'togglePush', 'toggleWrap', 'newWidget', 'reveal', 'inspect', 'reverseArrow', 'zoomSelection', 'connect',
-  'labelArrow', 'shapes']);
+  'labelArrow', 'shapes', 'overview']);
 const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
 
 const LABELS = {
@@ -2165,6 +2165,7 @@ function draw() {
     positionAll();
   }
   markClipped();
+  Overview.schedule();
   // The layout switch lives in the status bar, so it has to say which way it is.
   const fb = document.getElementById('flowBtn');
   if (fb) {
@@ -2758,6 +2759,102 @@ function setSidebar(hidden) {
   Store.writeSettings(settings);
 }
 
+/* The overview map (KOB-110): every card on the board as a small box, and the part of the board in view
+   as a frame. A click or a drag on it moves the camera there; nothing on the board moves. It is drawn on
+   a canvas element, once a frame at most, so a 2,000-card board costs a few milliseconds. */
+const Overview = (() => {
+  const W = 220, H = 150, PAD = 8;
+  let on = false, queued = 0, map = null, dragging = false;
+  const box = () => document.getElementById('overview');
+  /** The board's cards and the view, in board units, and how they fit the map. */
+  function layout() {
+    const cards = Atlas.board?.cards || [];
+    const side = document.getElementById('side');
+    const right = innerWidth - (side.classList.contains('hidden') ? 0 : side.offsetWidth);
+    const a = camera.toBoard(railInset(), 0), b = camera.toBoard(right, innerHeight);
+    const view = { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+    let x0 = view.x, y0 = view.y, x1 = view.x + view.w, y1 = view.y + view.h;
+    for (const c of cards) {
+      x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y);
+      x1 = Math.max(x1, c.x + (c._w || DEFAULT_W)); y1 = Math.max(y1, c.y + (c._h || 120));
+    }
+    const s = Math.min((W - 2 * PAD) / Math.max(x1 - x0, 1), (H - 2 * PAD) / Math.max(y1 - y0, 1));
+    const ox = PAD + ((W - 2 * PAD) - (x1 - x0) * s) / 2 - x0 * s;
+    const oy = PAD + ((H - 2 * PAD) - (y1 - y0) * s) / 2 - y0 * s;
+    return { cards, view, s, ox, oy };
+  }
+  function draw() {
+    const canvas = document.getElementById('overviewMap');
+    if (!on || !canvas || !Atlas.board) return;
+    const dpr = devicePixelRatio || 1;
+    if (canvas.width !== W * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
+    const g = canvas.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    map = layout();
+    const css = getComputedStyle(document.documentElement);
+    const ink = css.getPropertyValue('--muted-foreground').trim() || '#888';
+    const ring = css.getPropertyValue('--ring').trim() || '#55f';
+    g.globalAlpha = 0.45;
+    g.fillStyle = ink;
+    for (const c of map.cards) {
+      g.fillRect(map.ox + c.x * map.s, map.oy + c.y * map.s,
+        Math.max((c._w || DEFAULT_W) * map.s, 1.5), Math.max((c._h || 120) * map.s, 1.5));
+    }
+    const v = map.view;
+    g.globalAlpha = 0.12;
+    g.fillStyle = ring;
+    g.fillRect(map.ox + v.x * map.s, map.oy + v.y * map.s, v.w * map.s, v.h * map.s);
+    g.globalAlpha = 1;
+    g.strokeStyle = ring;
+    g.lineWidth = 1.5;
+    g.strokeRect(map.ox + v.x * map.s, map.oy + v.y * map.s, v.w * map.s, v.h * map.s);
+  }
+  /** The board at a point on the map goes to the middle of the view. */
+  function go(e) {
+    if (!map) return;
+    const r = document.getElementById('overviewMap').getBoundingClientRect();
+    const bx = (e.clientX - r.left - map.ox) / map.s, by = (e.clientY - r.top - map.oy) / map.s;
+    const mid = visibleCentre();
+    camera.x = mid.x - bx * camera.z;
+    camera.y = mid.y - by * camera.z;
+    camera.apply();
+  }
+  function wire() {
+    const canvas = document.getElementById('overviewMap');
+    if (!canvas || canvas.dataset.wired) return;
+    canvas.dataset.wired = '1';
+    canvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      dragging = true;
+      canvas.setPointerCapture?.(e.pointerId);
+      go(e);
+    });
+    canvas.addEventListener('pointermove', (e) => { if (dragging) go(e); });
+    const stop = () => { dragging = false; };
+    canvas.addEventListener('pointerup', stop);
+    canvas.addEventListener('pointercancel', stop);
+  }
+  function show(next) {
+    on = next;
+    const el = box();
+    if (el) el.hidden = !on;
+    const btn = document.querySelector('#status [data-act="overview"]');
+    btn?.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn?.classList.toggle('on', on);
+    if (on) { showKeys(false); wire(); draw(); }
+  }
+  return {
+    toggle: () => show(!on),
+    hide: () => { if (on) show(false); },
+    /** Draw again on the next frame: the camera or the board changed. */
+    schedule() {
+      if (!on || queued) return;
+      queued = requestAnimationFrame(() => { queued = 0; draw(); });
+    },
+  };
+})();
+
 const camera = {
   x: 40, y: 30, z: 1, far: false, zooming: false,
   apply() {
@@ -2795,6 +2892,7 @@ const camera = {
        the one already on screen, at 104ms a frame on a 2,000-card board — ten
        frames a second, for nothing. */
     if (Atlas.board && virtualising()) syncMounted();
+    Overview.schedule();
   },
   toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
 
@@ -3430,6 +3528,7 @@ const MENU = {
     typeIn(card.id);
   },
   shapes: () => openShapeMenu(),
+  overview: () => Overview.toggle(),
   /* Duplicating several cards copies the arrows between them too, so a group comes
      out wired the way it went in. The copies are what is selected afterwards. */
   duplicate: () => {
@@ -3739,7 +3838,6 @@ function visibleCentre() {
   return { x: (railInset() + right) / 2, y: innerHeight / 2 };
 }
 
-/** A card holding one empty line, ready to be written in. */
 /** Where a new card goes: under the card you are on, like the next line in a document, otherwise in the
  *  middle of the view. Either way, never on top of another card. */
 function newCardPlace(w) {
@@ -3793,6 +3891,7 @@ function wireShapeMenu() {
   }, true);
 }
 
+/** A card holding one empty line, ready to be written in. */
 function blankCard(bx, by) {
   return newCard({ x: Math.round(bx), y: Math.round(by),
                    components: [{ ...newComponent('text'), text: '' }] });
@@ -5060,6 +5159,7 @@ const BINDINGS = [
   { cmd: 'connect', key: 'c' },
   { cmd: 'zoomSelection', code: 'Digit2', shift: true },
   { cmd: 'find', key: 'f', mod: true },
+  { cmd: 'overview', key: 'm' },
 ];
 
 const bindingFor = e => BINDINGS.find(b =>
@@ -5116,6 +5216,7 @@ const KEYS = [
     ['Zoom to the selection', 'zoomSelection'],
     ['Actual size', 'zoom100'],
     ['Find on this board', 'find'],
+    ['Overview map', 'overview'],
   ]],
   ['Writing', [
     ['Edit the selected card', '↩'],
@@ -5169,6 +5270,7 @@ function showKeys(on) {
   const head = document.getElementById('keysHead');
   if (!box) return;
   if (on === undefined) on = !box.classList.contains('open');
+  if (on) Overview.hide();
   drawKeys();
   box.classList.toggle('open', on);
   body.hidden = !on;

@@ -52,9 +52,15 @@
   <button class="b" id="zoomLabel" data-act="zoom100" title="Actual size">100%</button>
   <button class="b ico" data-act="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
   <button class="b" data-act="fit" title="Fit the board (⌘0)">Fit</button>
+  <button class="b ico" data-act="overview" title="Overview map" aria-label="Overview map" aria-pressed="false" aria-controls="overview"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="11" y="9" width="6" height="5" rx="1"/></svg></button>
   <span class="statsep"></span>
   <button class="b ico" data-act="find" title="Find on this board" aria-label="Find on this board"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></svg></button>
   <button class="b ico" id="keysBtn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+</div>
+
+<!-- The overview map (KOB-110): the whole board and the part in view; a click goes there. -->
+<div id="overview" role="region" aria-label="Overview map" hidden>
+  <canvas id="overviewMap" width="220" height="150" role="img" aria-label="The whole board, with the part in view framed. Click or drag to move the view."></canvas>
 </div>
 
 <!-- Find on this board: every card, mounted or not (KOB-102). -->
