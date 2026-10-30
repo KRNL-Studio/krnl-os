@@ -252,6 +252,14 @@ and a half of each card the canvas draws, takes no clicks and goes. `board-bench
 fails on more than 1% of frames over 17.5 ms or any over 50 ms, and the drag on a card that leaves the
 pointer or an arrow that stays behind. Run it on `up --built` with `run ... --gpu`: headless Chromium
 draws in software, so without `--gpu` it prints the frame times and does not judge them.
+Run it after any change to cards, the canvas's CSS or the camera. Comment badges took zoom at Fit from 60 to
+40 fps through three merges without it (KOB-75): a custom property set on `#viewport` restyles every card,
+so set one only on the small layer that needs it.
+
+`journeys/board-walkthrough.mjs` is the ten-task walkthrough (KOB-75): it counts each task's steps as a
+person takes them and records a video of the whole thing (`WALKTHROUGH_OUT`). It needs the dev `up`, not
+`--built`, because the Realtime stand-in is what shows who's here. Run it with `--gpu`.
+`board-bench.mjs` reports `fps` for pan and zoom, and for dragging, beside the frame counts.
 
 ## Editing, History and phones
 
