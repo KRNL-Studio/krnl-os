@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { Link, useNavigate, useParams } from 'react-router';
-import { Archive, FileDown, ImageDown, MoreHorizontal, Play } from 'lucide-react';
+import { Archive, FileDown, ImageDown, LayoutTemplate, MoreHorizontal, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -12,6 +12,9 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
@@ -27,6 +30,7 @@ import { BoardPreview } from '@/boards/BoardPreview';
 import { useTheme } from '@/lib/theme';
 import { composing } from '@/lib/keys';
 import type { ExportCanvas, ExportFormat, ExportWhich } from '@/boards/boardExport';
+import { BOARD_TEMPLATES } from '@/boards/templates';
 
 type Msg = {
   atlas: 1;
@@ -585,6 +589,27 @@ function BoardPage() {
               )}
               {load?.canEdit && (
                 <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuSub>
+                    <DropdownMenuSubTrigger disabled={!ready}>
+                      <LayoutTemplate /> Insert template
+                    </DropdownMenuSubTrigger>
+                    <DropdownMenuSubContent className="min-w-44">
+                      {BOARD_TEMPLATES.map((t) => (
+                        // A fresh copy each time: the canvas places it beside what is there (KOB-106). The board
+                        // gets the keys back once the menu has closed, so Undo takes it straight off again.
+                        <DropdownMenuItem
+                          key={t.id}
+                          onClick={() => {
+                            push('template', t.make(t.name));
+                            setTimeout(() => frame.current?.focus(), 0);
+                          }}
+                        >
+                          {t.name}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     variant="destructive"

@@ -4,12 +4,13 @@ A board is an infinite canvas of cards, arrows and images that can be presented 
 
 ## Sub-features
 
-- `board-list` lists a project's or workspace's boards; "New board" creates one.
+- `board-list` lists a project's or workspace's boards; "New board" creates one, blank or from a template.
 - `board-rename` edits the name in the header.
 - `board-canvas` places and moves cards (inside an iframe).
 - `board-present` steps through it ("Present").
 - `board-actions` holds the rest ("Board actions"): downloads, and Archive board for editors.
 - `board-export` saves the board, or the selected cards, as a PNG or a PDF.
+- `board-templates` starts a board from a template, or puts one on a board already open.
 
 ## How to get to it (user POV)
 
@@ -108,6 +109,24 @@ saying "Live widget".
 PNG, and opens each: its name, its shape against the region, the board's colour in every corner, the
 uploaded picture's colours, ink where the far card and the arrow are, no selection outline, and for the
 PDF `pdfinfo` (one page, the size, the title) and `pdftoppm`. The canvas must be as it was after each.
+
+## Templates
+
+"New board" on the boards list opens a dialog, "New board", whose list "Ways to start" has a button for
+"Blank board" and one per template: "Retrospective", "Project plan" and "Decision flow" (KOB-106), each
+drawn as it opens (`BoardThumbnail` from `templatePreview`). A template is ordinary cards and arrows
+(`src/boards/templates.ts`, fresh ids each time) sent to `boards.create` as the board's JSON, with the
+template's name as the board's; it is laid out as drawn (`flow: false`). Board actions has "Insert
+template" for editors: `MENU.insertTemplate` in `app.js` renames the ids, puts it right of the cards there
+(or at the middle of the view on an empty board), applies it as one step ("Insert Retrospective") that one
+Undo takes back, and selects it. On a board laid out along its arrows (the default for a new blank board)
+the inserted decision flow is laid out with the rest, so it runs left to right. New board is not offered at
+phone width, where boards are made on a computer, but Insert template is.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-templates.mjs`
+(and `--phone`) checks the picker, makes a project plan (six cards, six arrows), edits it and reloads, then
+inserts a retrospective beside it, undoes it in one step, and inserts a decision flow whose Yes and No
+labels are drawn after a reload.
 
 ## The bar over the selection
 

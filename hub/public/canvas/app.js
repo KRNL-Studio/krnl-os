@@ -3602,6 +3602,37 @@ const MENU = {
   },
   shapes: () => openShapeMenu(),
   overview: () => Overview.toggle(),
+  /* A template put on the open board (KOB-106), sent by the page's Insert template: fresh ids, so a board can
+     hold one twice, placed to the right of everything there (where the view is, on an empty board), as one
+     step to undo, then selected and shown so it can be moved as one. */
+  insertTemplate: (tpl) => {
+    if (window.READONLY || !Atlas.board || !Array.isArray(tpl?.cards) || !tpl.cards.length) return;
+    measure();
+    const ids = new Map();
+    const rename = x => {
+      const id = nid('c');
+      ids.set(x.id, id);
+      x.id = id; (x.components || []).forEach(k => k.id = nid('k')); (x.children || []).forEach(rename);
+    };
+    const cards = tpl.cards.map(c => { const copy = JSON.parse(JSON.stringify(c)); rename(copy); return copy; });
+    const x0 = Math.min(...cards.map(c => c.x)), y0 = Math.min(...cards.map(c => c.y));
+    const there = Atlas.board.cards;
+    const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
+    const at = there.length
+      ? { x: Math.max(...there.map(c => c.x + (c._w || DEFAULT_W))) + 160, y: Math.min(...there.map(c => c.y)) }
+      : { x: mid.x - 300, y: mid.y - 200 };
+    for (const c of cards) { c.x = Math.round(c.x - x0 + at.x); c.y = Math.round(c.y - y0 + at.y); }
+    const ops = cards.map(card => ({ type: 'createCard', parentId: null, card }));
+    for (const a of tpl.arrows || []) {
+      if (!ids.has(a.from?.cardId) || !ids.has(a.to?.cardId)) continue;
+      ops.push({ type: 'createArrow', arrow: { ...JSON.parse(JSON.stringify(a)), id: nid('a'),
+        from: { ...a.from, cardId: ids.get(a.from.cardId) }, to: { ...a.to, cardId: ids.get(a.to.cardId) } } });
+    }
+    Atlas.apply({ type: 'batch', ops }, { label: `Insert ${String(tpl.name || 'template').slice(0, 60)}` });
+    Atlas.pick(cards.map(c => c.id));
+    measure();
+    camera.fitTo(cards.map(c => Atlas.card(c.id)).filter(Boolean), 1);
+  },
   /* Duplicating several cards copies the arrows between them too, so a group comes
      out wired the way it went in. The copies are what is selected afterwards. */
   duplicate: () => {
@@ -5616,6 +5647,7 @@ async function boot() {
   });
   Bridge.on('media', (map) => { Object.assign(Store.media, map); pendingReflow = true; Atlas.emit(); });
   Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
+  Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
   Bridge.on('boards', (list) => { UI.lib.index = list; });
   Bridge.on('flush', () => Atlas.flush());
