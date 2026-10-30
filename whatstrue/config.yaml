@@ -1,0 +1,10 @@
+# KRNL OS's legal pages, read by what's true?.
+product: krnl-os
+docs: ["hub/src/pages/legal/*.md"]
+guard:
+  people: []
+  internal: []
+  # The services the legal pages name.
+  publicVendors: [Vercel, Supabase, Cloudflare, WorkOS, Google, GitHub]
+review: { support: P90D, legal: P365D }
+skipLabels: [not-user-facing]

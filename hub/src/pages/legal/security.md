@@ -1,3 +1,13 @@
+---
+id: legal/security
+title: Security
+tier: legal
+status: draft
+covers:
+  paths: ["hub/convex/auth.config.ts", "hub/convex/filesAccess.ts", "hub/vercel.json"]
+  features: [security, auth, files]
+  routes: [/security]
+---
 *What we can see, and how we protect your data.*
 
 ## What we can and can't see
