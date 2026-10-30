@@ -651,6 +651,10 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         const r = await ctx.db.get('runs', n.runId);
         if (!r || !(await a.runVisible(r))) return false;
       }
+      if (n.boardId) {
+        const b = await ctx.db.get('boards', n.boardId);
+        if (!b || b.archived || !(await a.can(b, 'boards', 'view'))) return false;
+      }
       return true;
     },
   };

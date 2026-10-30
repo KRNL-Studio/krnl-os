@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
-import { Link, useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Archive, FileDown, ImageDown, LayoutTemplate, MessageSquare, MoreHorizontal, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -108,6 +108,8 @@ function BoardPage() {
   const comments = useQuery(api.boardComments.list, { boardId: id });
   // The comments beside the board: one card's (its id), every card's (''), or closed (null).
   const [talk, setTalk] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+  const askedCard = params.get('card');
   const [ready, setReady] = useState(false);
   const [presenting, setPresenting] = useState(false);
   const [name, setName] = useState('');
@@ -216,6 +218,19 @@ function BoardPage() {
   useEffect(() => {
     if (ready) push('dark', dark);
   }, [ready, dark, push]);
+  // An inbox item about a comment opens the board at its card, with the card's comments showing (KOB-156).
+  useEffect(() => {
+    if (!ready || !askedCard) return;
+    setTalk(askedCard);
+    push('showCard', askedCard);
+    setParams(
+      (now) => {
+        now.delete('card');
+        return now;
+      },
+      { replace: true },
+    );
+  }, [ready, askedCard, push, setParams]);
   // A canvas that has just opened (or reopened) has drawn nobody yet.
   useEffect(() => {
     if (ready) push('people', others.current);

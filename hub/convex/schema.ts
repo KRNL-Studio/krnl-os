@@ -1539,6 +1539,10 @@ export default defineSchema({
     // For an agent: the one session it is for (lib/sessionRoute.ts). Without one, every session of the agent sees it.
     sessionId: v.optional(v.id('liveSessions')),
     channelId: v.optional(v.id('channels')),
+    // A comment on a board's card (KOB-156): the item opens the board at that card's comments.
+    boardId: v.optional(v.id('boards')),
+    cardId: v.optional(v.string()),
+    boardCommentId: v.optional(v.id('boardComments')),
     readAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),
     // Snoozed: hidden from the list and the badge until this time (convex/inbox.ts). The row belongs to
@@ -1553,7 +1557,9 @@ export default defineSchema({
     .index('by_issueId', ['issueId'])
     .index('by_docId', ['docId'])
     .index('by_runId', ['runId'])
-    .index('by_channelId', ['channelId']),
+    .index('by_channelId', ['channelId'])
+    .index('by_boardId', ['boardId'])
+    .index('by_boardCommentId', ['boardCommentId']),
   /* History: a user's own chat transcripts from Claude Code, Codex and the like,
      imported by the local CLI. Private to `userId`: no member of any workspace
      ever reads these, and nothing here is shared. */

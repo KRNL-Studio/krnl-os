@@ -182,6 +182,8 @@ export const cascade: Record<TableNames, Entry> = {
       under('docs', 'by_docId', 'docId'),
       under('runs', 'by_runId', 'runId'),
       under('channels', 'by_channelId', 'channelId'),
+      under('boards', 'by_boardId', 'boardId'),
+      under('boardComments', 'by_boardCommentId', 'boardCommentId'),
     ],
     references: {
       issueIds:

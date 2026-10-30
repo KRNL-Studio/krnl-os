@@ -68,7 +68,11 @@ function useOpenItem() {
   return (item: Item) => {
     const { n, projectId } = item;
     if (n.issueId && projectId) navigate(`${base}/p/${projectId}/issues/${n.issueId}`);
-    else if (n.docId) {
+    // A comment on a card opens the board with that card's comments showing (KOB-156).
+    else if (n.boardId) {
+      const card = n.cardId ? `?card=${encodeURIComponent(n.cardId)}` : '';
+      navigate(`${base}${projectId ? `/p/${projectId}` : ''}/boards/${n.boardId}${card}`);
+    } else if (n.docId) {
       // A mention opens the page at its block (KOB-60). A page outside a project lives at the workspace.
       const block = n.blockId ? `?block=${encodeURIComponent(n.blockId)}` : '';
       navigate(`${base}${projectId ? `/p/${projectId}` : ''}/docs/${n.docId}${block}`);

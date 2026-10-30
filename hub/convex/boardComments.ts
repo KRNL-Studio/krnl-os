@@ -8,6 +8,9 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, fail, isAdmin, memberOf, requireMember, type Level } from './lib/access';
+import { findCard, replayBoard } from './lib/boardOps';
+import { mentionIds, plain } from './lib/mentions';
+import { notify } from './lib/notify';
 
 type Ctx = QueryCtx | MutationCtx;
 
@@ -15,6 +18,10 @@ type Ctx = QueryCtx | MutationCtx;
 export const MAX_BOARD_COMMENTS = 2000;
 const MAX_BODY = 10_000;
 const CARD_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** How many changes past the snapshot are read to name a card in an inbox item. */
+const MAX_OPS_TO_NAME = 2000;
+/** How many of a thread's comments are read to find who wrote in it. */
+const MAX_THREAD_READ = 500;
 
 /** A board `me` may reach at `need`. One they cannot see is answered as one that is not there. */
 export async function commentableBoard(ctx: Ctx, me: Doc<'members'>, board: Doc<'boards'> | null, need: Level) {
@@ -78,6 +85,81 @@ export async function boardThreads(ctx: Ctx, me: Doc<'members'>, board: Doc<'boa
   return { threads: [...threads.values()], truncated, canComment: await ac.can(board, 'boards', 'comment') };
 }
 
+/** What a card is called in an inbox item: the first words on it, as the canvas names it (cardName). */
+async function cardNameOf(ctx: MutationCtx, board: Doc<'boards'>, cardId: string) {
+  const later = await ctx.db
+    .query('boardOps')
+    .withIndex('by_boardId', (q) => q.eq('boardId', board._id).gt('_creationTime', board.snapshotAt))
+    .take(MAX_OPS_TO_NAME);
+  try {
+    const hit = findCard(replayBoard(board.board, later.map((o) => o.op)), cardId);
+    for (const part of (hit?.card.components ?? []) as { text?: unknown; title?: unknown }[]) {
+      const words = [part.text, part.title].find((x) => typeof x === 'string' && x.trim()) as string | undefined;
+      if (words) return words.trim().split('\n')[0].slice(0, 60);
+    }
+  } catch {
+    // A board too long to replay still gets its notice, without the card's words.
+  }
+  return 'Untitled card';
+}
+
+/** Tell people about a comment (KOB-156): whoever it @mentions, and on a reply everyone else who wrote in the
+ *  thread. Only people who can see the board hear of it, and `notify` leaves out the writer. */
+async function tellPeople(ctx: MutationCtx, me: Doc<'members'>, board: Doc<'boards'>, comment: Doc<'boardComments'>) {
+  const names = new Map<string, string>();
+  const mentioned: Doc<'members'>[] = [];
+  for (const raw of mentionIds(comment.body)) {
+    const id = ctx.db.normalizeId('members', raw);
+    const m = id ? await ctx.db.get('members', id) : null;
+    if (m && m.workspaceId === board.workspaceId) {
+      names.set(m._id, m.name);
+      mentioned.push(m);
+    }
+  }
+  const writers = new Set<Id<'members'>>();
+  if (comment.threadId) {
+    const start = await ctx.db.get('boardComments', comment.threadId);
+    if (start) writers.add(start.by);
+    const replies = await ctx.db
+      .query('boardComments')
+      .withIndex('by_threadId', (q) => q.eq('threadId', comment.threadId))
+      .take(MAX_THREAD_READ);
+    for (const r of replies) writers.add(r.by);
+  }
+  const heard: { to: Doc<'members'>; kind: 'mention' | 'comment' }[] = mentioned.map((to) => ({ to, kind: 'mention' }));
+  for (const id of writers) {
+    const to = mentioned.some((m) => m._id === id) ? null : await ctx.db.get('members', id);
+    if (to) heard.push({ to, kind: 'comment' });
+  }
+  let title: string | null = null;
+  for (const { to, kind } of heard) {
+    if (to._id === me._id || !(await access(ctx, to).can(board, 'boards', 'view'))) continue;
+    title ??= `${board.name}: ${await cardNameOf(ctx, board, comment.cardId)}`;
+    await notify(ctx, to._id, {
+      workspaceId: board.workspaceId,
+      kind,
+      actorId: me._id,
+      title,
+      preview: plain(comment.body, names),
+      boardId: board._id,
+      cardId: comment.cardId,
+      boardCommentId: comment._id,
+    });
+  }
+}
+
+/** A removed comment takes its inbox items with it: their previews quote it. */
+async function dropNotices(ctx: MutationCtx, commentId: Id<'boardComments'>) {
+  for (;;) {
+    const items = await ctx.db
+      .query('notifications')
+      .withIndex('by_boardCommentId', (q) => q.eq('boardCommentId', commentId))
+      .take(200);
+    if (!items.length) return;
+    for (const n of items) await ctx.db.delete('notifications', n._id);
+  }
+}
+
 /** Start a thread on a card. */
 export async function commentOnCard(
   ctx: MutationCtx,
@@ -88,13 +170,15 @@ export async function commentOnCard(
 ) {
   if (!CARD_ID.test(cardId)) fail('bad_request', 'cardId must be the id of a card on the board');
   await commentableBoard(ctx, me, board, 'comment');
-  return ctx.db.insert('boardComments', {
+  const id = await ctx.db.insert('boardComments', {
     workspaceId: board.workspaceId,
     boardId: board._id,
     cardId,
     body: bodyOf(body),
     by: me._id,
   });
+  await tellPeople(ctx, me, board, (await ctx.db.get('boardComments', id))!);
+  return id;
 }
 
 /** The comment that starts a thread, and its board, for `me` at `need`. */
@@ -107,7 +191,7 @@ export async function threadFor(ctx: Ctx, me: Doc<'members'>, threadId: Id<'boar
 
 /** Reply in a thread. A reply to a resolved thread opens it again: there is more to say. */
 export async function replyInThread(ctx: MutationCtx, me: Doc<'members'>, threadId: Id<'boardComments'>, body: string) {
-  const { start } = await threadFor(ctx, me, threadId, 'comment');
+  const { start, board } = await threadFor(ctx, me, threadId, 'comment');
   const id = await ctx.db.insert('boardComments', {
     workspaceId: start.workspaceId,
     boardId: start.boardId,
@@ -118,6 +202,7 @@ export async function replyInThread(ctx: MutationCtx, me: Doc<'members'>, thread
   });
   if (start.resolvedAt !== undefined)
     await ctx.db.patch('boardComments', start._id, { resolvedAt: undefined, resolvedBy: undefined });
+  await tellPeople(ctx, me, board, (await ctx.db.get('boardComments', id))!);
   return id;
 }
 
@@ -151,9 +236,13 @@ export async function removeBoardComment(ctx: MutationCtx, me: Doc<'members'>, c
         .withIndex('by_threadId', (q) => q.eq('threadId', c._id))
         .take(200);
       if (!replies.length) break;
-      for (const r of replies) await ctx.db.delete('boardComments', r._id);
+      for (const r of replies) {
+        await dropNotices(ctx, r._id);
+        await ctx.db.delete('boardComments', r._id);
+      }
     }
   }
+  await dropNotices(ctx, c._id);
   await ctx.db.delete('boardComments', c._id);
 }
 

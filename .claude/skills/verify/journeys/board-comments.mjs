@@ -180,4 +180,27 @@ export default async ({ page, url, state, rpc, shot, person }) => {
   // "On Build" goes to that card's threads.
   await sheet.getByRole('button', { name: 'On Build' }).click();
   await page.getByRole('dialog', { name: 'Comments on Build' }).waitFor();
+
+  /* ---- comments reach the inbox (KOB-156). The owner @mentions Bea on her thread, and her inbox says where */
+  const replyBox = page.getByRole('dialog', { name: 'Comments on Build' }).getByRole('article', { name: /^Thread by Bea/ });
+  await replyBox.getByRole('button', { name: 'Reply' }).click();
+  const writing = replyBox.getByRole('textbox', { name: 'Reply' });
+  await writing.pressSequentially('I will, or @Be');
+  await page.getByRole('listbox', { name: 'Mention someone' }).getByRole('option', { name: /Bea/ }).click();
+  await replyBox.getByRole('button', { name: 'Reply', exact: true }).click();
+  await replyBox.getByText('@Bea', { exact: true }).waitFor();
+  await shot('board-comments-mention');
+
+  await bea.page.goto(url(`/w/${workspaceId}/inbox`));
+  const item = bea.page.getByRole('main').getByText(/^Comments .*: Build/).first();
+  await item.waitFor({ timeout: 15_000 });
+  await bea.shot('board-comments-inbox');
+  await item.click();
+  await bea.page.getByRole('dialog', { name: 'Comments on Build' }).waitFor({ timeout: 15_000 });
+  assert.ok(bea.page.url().includes(`/boards/${boardId}`), `the item opened ${bea.page.url()}`);
+  await bea.shot('board-comments-from-inbox');
+
+  // The owner wrote the thread Bea replied in, so their inbox has that too.
+  const mine = await rpc('query', 'inbox:list', { workspaceId, done: false });
+  assert.ok(mine.some((i) => i.n.kind === 'comment' && i.n.cardId === 'cscope'), 'the owner was not told of Bea\'s reply');
 };

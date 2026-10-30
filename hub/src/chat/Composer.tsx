@@ -38,8 +38,13 @@ export const Composer = forwardRef<
     compact?: boolean;
     /** The project of the channel or issue, whose agents access decides whether a mention starts a run. */
     projectId?: string;
+    /** What the box and its button are called, where a placeholder and "Send" would not say. */
+    label?: string;
+    action?: string;
+    /** A mention here only tells them, so nobody is asked before a run starts. */
+    noRuns?: boolean;
   }
->(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId }, ref) {
+>(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId, label, action, noRuns }, ref) {
   const people = useMentionables();
   const availability = useRunAvailability();
   const noRun = useNoRun(projectId);
@@ -116,11 +121,13 @@ export const Composer = forwardRef<
     // While it asks, an Enter that reaches the box before the question takes focus does not ask again.
     if (!body || asking?.open) return;
     // Editing a message only starts runs for agents it newly names (the server does the same).
-    const agents = agentsToConfirm(body, people, {
-      already: new Set(initial?.mentions.map((m) => m.id)),
-      skipped: skippedAgents(),
-      unavailable: noRun,
-    });
+    const agents = noRuns
+      ? []
+      : agentsToConfirm(body, people, {
+          already: new Set(initial?.mentions.map((m) => m.id)),
+          skipped: skippedAgents(),
+          unavailable: noRun,
+        });
     if (agents.length) {
       setAsking((a) => ({ agents, open: true, n: (a?.n ?? 0) + 1 }));
       return;
@@ -250,7 +257,7 @@ export const Composer = forwardRef<
         placeholder={disabled ? 'You can read this channel but not post in it' : placeholder}
         disabled={disabled}
         rows={1}
-        aria-label={placeholder}
+        aria-label={label ?? placeholder}
         aria-autocomplete="list"
         aria-controls={query ? listId : undefined}
         className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
@@ -280,12 +287,12 @@ export const Composer = forwardRef<
           type="button"
           className={cn('composer-send group/send ml-auto md:ml-0', onCancel && 'max-md:border-y-4 max-md:px-3 max-md:shadow-none', !onCancel && 'max-md:order-last max-md:size-11 max-md:rounded-full max-md:bg-transparent max-md:bg-none max-md:p-0 max-md:shadow-none max-md:hover:bg-transparent max-md:disabled:opacity-100')}
           size={onCancel ? 'sm' : 'icon-sm'}
-          aria-label={onCancel ? 'Save changes' : 'Send'}
+          aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
           onClick={() => void send()}
           disabled={disabled || !text.trim()}
         >
           {onCancel ? (
-            <><Check /> Save</>
+            <><Check /> {action ?? 'Save'}</>
           ) : (
             <span className="contents max-md:grid max-md:size-9 max-md:place-items-center max-md:rounded-full max-md:bg-primary-fill max-md:text-primary-foreground max-md:shadow-sm max-md:transition-colors max-md:group-disabled/send:bg-muted max-md:group-disabled/send:text-muted-foreground max-md:group-disabled/send:shadow-none">
               <ArrowUp className="max-md:size-[18px]" />

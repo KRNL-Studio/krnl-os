@@ -661,7 +661,7 @@ function frameNameAt(e: Obj, where: string): string {
 /** A frame's members. As in the canvas, a frame goes round cards on the board itself, not cards inside others. */
 function frameCardsAt(board: BoardNode, e: Obj, where: string): { cardId: string }[] {
   if (!Array.isArray(e.cards) || !e.cards.length) bad(`${where}.cards`, `must list at least one card id from board_read`);
-  const top = new Set(board.cards.map((c) => c.id));
+  const top = new Set((Array.isArray(board.cards) ? (board.cards as Obj[]) : []).map((c) => c.id));
   const ids = [...new Set(e.cards as unknown[])];
   return ids.map((ref, i) => {
     const card = cardAt(board, { card: ref }, `${where}.cards[${i}]`);

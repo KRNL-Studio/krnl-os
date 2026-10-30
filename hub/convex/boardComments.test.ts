@@ -151,6 +151,59 @@ test('someone who cannot see the board reads nothing and cannot comment', async 
   expect(await owner.query(api.boardComments.list, { boardId })).toBeNull();
 });
 
+test('a reply tells the others in the thread, and a mention tells who it names, never the writer', async () => {
+  const { t, owner, ws, boardId, join } = await world();
+  const bea = await join('Bea', 'comment');
+  const cal = await join('Cal', 'comment');
+  const inbox = (who: typeof owner) => who.query(api.inbox.list, { workspaceId: ws, done: false });
+
+  const threadId = await owner.mutation(api.boardComments.add, { boardId, cardId: 'c1', body: 'Too much for one week' });
+  expect(await inbox(bea)).toEqual([]);
+  await bea.mutation(api.boardComments.reply, { threadId, body: 'Cut the importer' });
+
+  // The thread's starter hears of the reply, under the board and the card; the writer hears nothing.
+  const [told] = await inbox(owner);
+  expect(told).toMatchObject({ source: { kind: 'board', name: 'Plan: Scope' }, actor: { name: 'Bea' } });
+  expect(told.n).toMatchObject({ kind: 'comment', preview: 'Cut the importer', boardId, cardId: 'c1' });
+  expect(await inbox(bea)).toEqual([]);
+
+  // A second reply tells both who wrote before it. A mention of someone new reads as a mention, with their name.
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const calId = members.find((m) => m.member.name === 'Cal')!.member._id;
+  await owner.mutation(api.boardComments.reply, { threadId, body: `Agreed, <@${calId}> can you check?` });
+  expect((await inbox(bea))[0].n.kind).toBe('comment');
+  const [mention] = await inbox(cal);
+  expect(mention.n).toMatchObject({ kind: 'mention', preview: 'Agreed, @Cal can you check?' });
+
+  // Removing the comment removes what quotes it.
+  await owner.mutation(api.boardComments.remove, { commentId: mention.n.boardCommentId! });
+  expect(await inbox(cal)).toEqual([]);
+  await t.run(async (ctx) => {
+    expect((await ctx.db.query('notifications').collect()).some((n) => n.preview?.includes('Agreed'))).toBe(false);
+  });
+});
+
+test('nobody hears of a comment on a board they cannot see', async () => {
+  const { owner, ws, boardId, join } = await world();
+  const dee = await join('Dee', 'comment');
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const deeId = members.find((m) => m.member.name === 'Dee')!.member._id;
+  const inbox = () => dee.query(api.inbox.list, { workspaceId: ws, done: false });
+
+  // She wrote in the thread, then lost the board: neither a reply nor a mention reaches her.
+  const threadId = await dee.mutation(api.boardComments.add, { boardId, cardId: 'c1', body: 'First' });
+  await owner.mutation(api.members.setAccess, { memberId: deeId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'none', agents: 'view' } });
+  await owner.mutation(api.boardComments.reply, { threadId, body: `Hello <@${deeId}>` });
+  expect(await inbox()).toEqual([]);
+
+  // An item from when she could see it goes out of sight with the board.
+  await owner.mutation(api.members.setAccess, { memberId: deeId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'comment', agents: 'view' } });
+  await owner.mutation(api.boardComments.reply, { threadId, body: 'Now you can see this' });
+  expect(await inbox()).toHaveLength(1);
+  await owner.mutation(api.members.setAccess, { memberId: deeId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'none', agents: 'view' } });
+  expect(await inbox()).toEqual([]);
+});
+
 test('an agent comments on a card, replies, resolves, reads and deletes, as a person may', async () => {
   const { t, owner, ws, boardId } = await world();
   const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'Test device' });
