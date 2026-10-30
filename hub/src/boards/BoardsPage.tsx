@@ -3,7 +3,7 @@ import { useMutation, useQuery } from 'convex/react';
 import { prefetchBoards } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Plus, Waypoints } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -12,10 +12,12 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { FolderChip, FolderFilter, FolderPicker } from '@/folders/FolderUI';
 import { dragProps, matchesFolder, useFileItem, useFolders } from '@/folders/model';
+import { BoardThumbnail } from './BoardThumbnail';
+import { NewBoardDialog } from './NewBoard';
+import type { BoardTemplate } from './templates';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar } from '@/components/ItemsBar';
@@ -39,10 +41,19 @@ export function BoardsPage() {
   useEscapeClears(checked.size > 0, clear);
   const picked = boards.filter((b) => checked.has(b._id)).map((b) => ({ kind: 'board' as const, id: b._id, name: b.name }));
 
-  const make = async () => {
+  const [choosing, setChoosing] = useState(false);
+  const make = () => setChoosing(true);
+  // A blank board, or one made from a template (KOB-106), in the folder the list is showing.
+  const start = async (template: BoardTemplate | null) => {
     try {
       const folderId = folder !== 'all' && folder !== 'none' ? (folder as Id<'folders'>) : undefined;
-      const id = await create({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'>, folderId });
+      const id = await create({
+        workspaceId: w.workspace._id,
+        projectId: projectId as Id<'projects'>,
+        folderId,
+        ...(template ? { name: template.name, board: JSON.stringify(template.make(template.name)) } : {}),
+      });
+      setChoosing(false);
       navigate(`${base}/${id}`);
     } catch (e) {
       toast.error(errorText(e));
@@ -54,7 +65,7 @@ export function BoardsPage() {
       <PageHeader trail={[homeCrumb(w, projectId), { label: 'Boards' }]}>
         {projectId && <FolderFilter tree={tree} value={folder} onChange={setFolder} />}
         {data?.canEdit && !mobile && (
-          <Button size="sm" onClick={() => void make()}>
+          <Button size="sm" onClick={make}>
             <Plus /> New board
           </Button>
         )}
@@ -74,7 +85,7 @@ export function BoardsPage() {
             action={
               data.canEdit &&
               !mobile && (
-                <Button onClick={() => void make()}>
+                <Button onClick={make}>
                   <Plus /> Make the first one
                 </Button>
               )
@@ -140,54 +151,7 @@ export function BoardsPage() {
           />
         )}
       </div>
+      <NewBoardDialog open={choosing} onOpenChange={setChoosing} onPick={start} />
     </>
-  );
-}
-
-export function BoardThumbnail({
-  cards,
-  className = 'mb-3 h-32',
-}: {
-  cards: { x: number; y: number; w: number; h: number; label: string }[];
-  className?: string;
-}) {
-  if (!cards.length)
-    return (
-      <div className={cn('thumb-dots flex items-center justify-center rounded-lg', className)}>
-        <Waypoints className="size-8 text-muted-foreground/60" aria-hidden />
-      </div>
-    );
-  const minX = Math.min(...cards.map((c) => c.x));
-  const minY = Math.min(...cards.map((c) => c.y));
-  const maxX = Math.max(...cards.map((c) => c.x + c.w));
-  const maxY = Math.max(...cards.map((c) => c.y + c.h));
-  const width = Math.max(500, maxX - minX + 120);
-  const height = Math.max(240, maxY - minY + 100);
-  return (
-    <svg
-      className={cn('thumb-dots w-full rounded-lg', className)}
-      viewBox={`${minX - 60} ${minY - 50} ${width} ${height}`}
-      preserveAspectRatio="xMidYMid meet"
-      role="img"
-      aria-label="Board card preview"
-    >
-      {cards.map((card, i) => (
-        <g key={i}>
-          <rect
-            x={card.x}
-            y={card.y}
-            width={card.w}
-            height={card.h}
-            rx="14"
-            fill="var(--card)"
-            stroke="var(--border)"
-            strokeWidth="3"
-          />
-          <text x={card.x + 18} y={card.y + 36} fill="var(--foreground)" fontSize="22" fontWeight="600">
-            {card.label}
-          </text>
-        </g>
-      ))}
-    </svg>
   );
 }

@@ -82,6 +82,21 @@ export function useMarkDone() {
   };
 }
 
+/** Move ticked items from Done back to open (KOB-52). */
+export function useReopen() {
+  const w = useWorkspace();
+  const reopen = useMutation(api.inbox.reopenMany);
+  return async (ids: Ids) => {
+    let moved = 0;
+    try {
+      for (const piece of pieces(ids)) moved += await reopen({ workspaceId: w.workspace._id, ids: piece });
+    } catch (e) {
+      toastError(e);
+    }
+    if (moved) toast(`Moved ${plural(moved)} back to open`);
+  };
+}
+
 export function useMarkRead() {
   const w = useWorkspace();
   const markRead = useMutation(api.inbox.markManyRead);

@@ -17,6 +17,11 @@ badge. Nothing is deleted.
 - `inbox-mark-all` Mark all as done confirms the count and moves exactly the rows on screen (not snoozed
   or Older ones), with Undo.
 - `inbox-done` lists the ones dealt with; Move back to open returns one.
+- `inbox-select` a row's tick box (shown on hover, focus, once any row is ticked, and always on touch screens)
+  ticks it; Shift ticks a range. A group is one row and its items go together. The "Selected inbox items" bar
+  offers Mark done, Mark read (while one is unread) and Snooze on Open, Bring back now and Mark done on Snoozed,
+  Move back to open on Done, and Select all N. Escape or Clear selection lets go, and so does changing tabs.
+  Agents do the same through `done` with `ids` (and `done: false` to put them back).
 - `inbox-item` opens the message, issue, page or run an item points to. A mention in a page opens it at
   the block that names you (`?block=<id>`); `doc-mentions.mjs` in `knowledge.md` drives it.
 - `no-one-asked` a question that mentions nobody who can see it reaches no inbox, and its chip in chat
@@ -38,6 +43,12 @@ Preconditions: `doctor` is healthy; route `inbox`.
   the groups, a group's Mark done and Undo, snooze and Bring back now, Older, Mark all as done with its
   count and Undo, and the "No one asked" chip in chat. It starts and ends by moving the open list to Done,
   so it can run again on the same `up`.
+- **Ticking rows.** `run ../.claude/skills/verify/journeys/inbox-select.mjs` (and with `--phone`). The same second
+  person mentions Verify Owner three times, asks a question and assigns an issue. It ticks the group and marks
+  it read, ticks the group and the question and marks them done, lets go with Escape (Clear selection on a
+  phone), snoozes from the bar and brings back from the Snoozed tab, moves a range of three back from Done,
+  and uses Select all, reading each step back from `inbox:list` and `inbox:snoozed`. Screenshots
+  `inbox-select-one`, `-two`, `-snoozed`, `-done` and `-all`.
 - **Ageing a question.** Nothing in the API makes an item old, so the journey sets one notification's
   `creation_time` back eight days on the loopback test database. Only do this on the verify schema.
 - **Proof.** Screenshots `inbox-grouped`, `inbox-group-open`, `inbox-snoozed`, `inbox-older`,

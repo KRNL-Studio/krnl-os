@@ -9,6 +9,9 @@ export type PresenceKey = { kty: 'EC'; crv: 'P-256'; x: string; y: string };
 /** What a pass signs: one member, in one room. */
 export const presenceClaim = (topic: string, memberId: string) => `atlas-presence:${topic}:${memberId}`;
 
+/** On a board's room the pass names the member and their name together (convex/presence.ts boardRoom). */
+export const boardPresenceId = (memberId: string, name: string) => JSON.stringify([memberId, name]);
+
 const bytes = (b64url: string) => {
   const raw = atob(b64url.replace(/-/g, '+').replace(/_/g, '/'));
   const out = new Uint8Array(raw.length);

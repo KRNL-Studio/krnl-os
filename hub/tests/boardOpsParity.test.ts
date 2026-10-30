@@ -157,6 +157,7 @@ function makeOp(r: ReturnType<typeof random>, board: BoardNode, n: number): Op {
   const index = () => r.pick(INDEXES);
   const fresh = (id: string) => ({ id, kind: 'text', text: `new ${id}` });
   const arrows = ((board.arrows as BoardNode[]) ?? []).map((a) => a.id);
+  const frames = ((board.frames as BoardNode[]) ?? []).map((f) => f.id as string);
   const ops: (() => Op)[] = [
     () => ({
       type: 'setChrome',
@@ -233,6 +234,25 @@ function makeOp(r: ReturnType<typeof random>, board: BoardNode, n: number): Op {
       patch: r.pick([{}, { name: 'Renamed' }, { flow: true }]),
       ...r.pick([{}, { unset: ['flow'] }]),
     }),
+    // Frames (KOB-105): put, renamed, taken away, and a few that are not frames at all.
+    () => ({
+      type: 'setFrame',
+      frameId: r.pick([...frames, `fn${n}`, 'f-gone']),
+      ...r.pick([
+        { frame: { name: `Frame ${n}`, members: [{ cardId: card() }, { cardId: card() }] } },
+        { frame: { id: 'other', name: 'Renamed', members: [] } },
+        {},
+        { frame: null },
+      ]),
+      ...r.pick([{}, {}, { index: index() }]),
+    }),
+    () =>
+      r.pick([
+        { type: 'setFrame' },
+        { type: 'setFrame', frameId: 3 },
+        { type: 'setFrame', frameId: 'f1', frame: 'x' },
+        { type: 'setFrame', frameId: 'f1', frame: [] },
+      ]),
     () => ({ type: 'noop' }),
   ];
   return r.pick(ops)();

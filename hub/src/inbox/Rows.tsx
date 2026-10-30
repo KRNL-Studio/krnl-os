@@ -33,6 +33,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Avatar } from '@/shell/Avatar';
+import { rowAction } from '@/lib/labels';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { noticeKind, type SnoozeChoice } from '../../shared/inbox';
@@ -55,6 +56,9 @@ const KIND: Record<Doc<'notifications'>['kind'], { icon: typeof AtSign; label: s
 
 /** Which list a row is in: it decides what its buttons do. */
 export type Mode = 'open' | 'snoozed' | 'done';
+
+/** A row's tick box, for acting on several rows at once (KOB-52). A group is one row. */
+export type Tick = { checked: boolean; onCheck: (range: boolean) => void };
 
 /** Where a notice leads. */
 function useOpenItem() {
@@ -91,7 +95,7 @@ function useOpenItem() {
 }
 
 /** One item. `nested` is one of the rest of a group, shown under its first. */
-export function Row({ item, mode, nested }: { item: Item; mode: Mode; nested?: boolean }) {
+export function Row({ item, mode, nested, tick }: { item: Item; mode: Mode; nested?: boolean; tick?: Tick }) {
   const markRead = useMutation(api.inbox.markRead);
   const setDone = useMutation(api.inbox.setDone);
   const markDone = useMarkDone();
@@ -112,14 +116,15 @@ export function Row({ item, mode, nested }: { item: Item; mode: Mode; nested?: b
       onDone={() => (mode === 'done' ? void setDone({ id: n._id, done: false }) : void markDone([n._id]))}
       onSnooze={(choice) => void snooze([n._id], choice)}
       onWake={() => void unsnooze([n._id])}
+      tick={tick}
     />
   );
-  return nested ? body : <li>{body}</li>;
+  return nested ? body : <li data-select-row={tick ? '' : undefined}>{body}</li>;
 }
 
 /** Several open items from one source: the newest, with the rest a click away. Opening it marks them
  *  all read, and the buttons on it act on the whole group and on nothing outside it. */
-export function Group({ items }: { items: Item[] }) {
+export function Group({ items, tick }: { items: Item[]; tick?: Tick }) {
   const [expanded, setExpanded] = useState(false);
   const markRead = useMarkRead();
   const markDone = useMarkDone();
@@ -132,7 +137,7 @@ export function Group({ items }: { items: Item[] }) {
   const unread = unreadIds.length > 0;
   return (
     // The tint goes on the whole group, so the row and its toggle read as one.
-    <li className={cn(unread && 'bg-primary/[0.035]')}>
+    <li className={cn(unread && 'bg-primary/[0.035]')} data-select-row={tick ? '' : undefined}>
       <RowBody
         item={head}
         mode="open"
@@ -145,6 +150,7 @@ export function Group({ items }: { items: Item[] }) {
         }}
         onDone={() => void markDone(ids)}
         onSnooze={(choice) => void snooze(ids, choice)}
+        tick={tick}
       />
       <button
         type="button"
@@ -185,6 +191,7 @@ function RowBody({
   onDone,
   onSnooze,
   onWake,
+  tick,
 }: {
   item: Item;
   mode: Mode;
@@ -198,6 +205,7 @@ function RowBody({
   onDone: () => void;
   onSnooze: (choice: SnoozeChoice) => void;
   onWake?: () => void;
+  tick?: Tick;
 }) {
   const { n, actor, source } = item;
   const k = KIND[noticeKind(n)];
@@ -219,6 +227,16 @@ function RowBody({
         tinted && 'bg-primary/[0.035]',
       )}
     >
+      {tick && (
+        <input
+          type="checkbox"
+          className="select-check mt-1.5"
+          aria-label={rowAction('Select', row)}
+          checked={tick.checked}
+          onChange={() => undefined}
+          onClick={(e) => tick.onCheck(e.shiftKey)}
+        />
+      )}
       {actor ? (
         <Avatar name={actor.name} agent={actor.kind === 'agent'} size={nested ? 22 : 28} />
       ) : (

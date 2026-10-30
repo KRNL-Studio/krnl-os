@@ -23,12 +23,19 @@ const Selbar = (() => {
     zoom: '<svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>',
     label: '<svg viewBox="0 0 24 24"><path d="M5 7h14M12 7v11M9 18h6"/></svg>',
     inspect: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>',
+    frame: '<svg viewBox="0 0 24 24"><path d="M7 3v18M17 3v18M3 7h18M3 17h18"/></svg>',
+    comment: '<svg viewBox="0 0 24 24"><path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/></svg>',
   };
 
-  /** What the bar is for right now: some cards, an arrow, or nothing. */
+  /** What the bar is for right now: some cards, an arrow, or nothing. On a board you can only view, it is
+   *  there to comment on one card, for someone who may. */
   function subject() {
-    if (!Atlas.board || window.READONLY || document.body.dataset.route !== 'board') return null;
+    if (!Atlas.board || document.body.dataset.route !== 'board') return null;
     if (document.body.classList.contains('presenting')) return null;
+    if (window.READONLY) {
+      const cards = Talk.canComment ? actedOn() : [];
+      return cards.length === 1 ? { cards, viewing: true } : null;
+    }
     if (Atlas.sel.arrowId) {
       const arrow = (Atlas.board.arrows || []).find(a => a.id === Atlas.sel.arrowId);
       return arrow ? { arrow } : null;
@@ -40,6 +47,12 @@ const Selbar = (() => {
   const button = (attrs, label, inner, pressed) =>
     `<button type="button" ${attrs} aria-label="${attrEsc(label)}" title="${attrEsc(label)}"${
       pressed === undefined ? '' : ` aria-pressed="${pressed}"`}>${inner}</button>`;
+
+  const commentButton = () => button('class="ico" data-comment', 'Comment on this card', ICON.comment);
+
+  function viewingHTML() {
+    return `${commentButton()}${button('class="ico" data-zoomsel', `Zoom to selection (${shortcutFor('zoomSelection')})`, ICON.zoom)}`;
+  }
 
   function cardsHTML(cards) {
     const many = cards.length > 1;
@@ -61,6 +74,8 @@ const Selbar = (() => {
       ${many && unconnected(cards).length ? button('class="ico" data-connect', 'Connect in order', ICON.connect) : ''}
       ${many ? '' : button('class="ico" data-connectto', `Connect to another card (${shortcutFor('connect')})`, ICON.connect)}
       ${button('class="ico" data-zoomsel', `Zoom to selection (${shortcutFor('zoomSelection')})`, ICON.zoom)}
+      ${cards.some(c => Atlas.board.cards.includes(c)) ? button('class="ico" data-frame', many ? `Frame ${cards.length} cards` : 'Frame this card', ICON.frame) : ''}
+      ${!many && Talk.canComment ? commentButton() : ''}
       ${button('class="ico" data-duplicate', many ? `Duplicate ${cards.length} cards` : 'Duplicate card', ICON.duplicate)}
       ${button('class="ico danger" data-remove', many ? `Delete ${cards.length} cards` : 'Delete card', ICON.remove)}
       <span class="sep"></span>
@@ -106,6 +121,8 @@ const Selbar = (() => {
     else if (b.hasAttribute('data-inspect')) MENU.inspect();
     else if (b.hasAttribute('data-connectto')) MENU.connect();
     else if (b.hasAttribute('data-zoomsel')) MENU.zoomSelection();
+    else if (b.hasAttribute('data-frame')) MENU.frame();
+    else if (b.hasAttribute('data-comment')) MENU.comment();
     else if (b.hasAttribute('data-remove')) {
       if (s.arrow) Atlas.apply({ type: 'deleteArrow', arrowId: s.arrow.id });
       else deleteCards(s.cards);
@@ -173,7 +190,7 @@ const Selbar = (() => {
   function update() {
     if (!bar) return;
     const s = subject();
-    const html = !s ? '' : s.arrow ? arrowHTML() : cardsHTML(s.cards);
+    const html = !s ? '' : s.arrow ? arrowHTML() : s.viewing ? viewingHTML() : cardsHTML(s.cards);
     if (html !== shown) {
       // Rebuilding would drop the focus of someone working the bar from the keyboard.
       const focused = document.activeElement && bar.contains(document.activeElement)

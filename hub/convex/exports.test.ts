@@ -335,6 +335,8 @@ async function world() {
       size: 3,
     });
     await ctx.db.insert('boardOps', { boardId, hid: 'h1', by: aliceM, label: `Op ${A}`, op: '{}', inv: '{}' });
+    await ctx.db.insert('boardComments', { workspaceId: W, boardId, cardId: 'c1', body: `Alice on the card ${A}`, by: aliceM });
+    await ctx.db.insert('boardComments', { workspaceId: W, boardId, cardId: 'c1', body: `Mia on the card ${A}`, by: miaM });
 
     // The page text, as the sync component leaves it for search and export.
     await ctx.db.patch('docs', doc1, {
@@ -1099,6 +1101,7 @@ describe('a personal export', () => {
         'messages',
         'issueActivity',
         'databaseComments',
+        'boardComments',
         'historySessions',
         'historyMessages',
         'historyItems',
@@ -1126,7 +1129,8 @@ describe('a personal export', () => {
     expect(e.tables.issueActivity.rows.length).toBe(1);
     expect(e.tables.databaseComments.rows.every((c) => c.by === w.ids.aliceM)).toBe(true);
     expect(e.tables.databaseComments.rows.length).toBe(1);
-    for (const word of [B, 'Mia in', 'Mia commented', 'Mia on the row']) expect(text.includes(word), word).toBe(false);
+    expect(e.tables.boardComments.rows.map((c) => c.body)).toEqual([`Alice on the card ${A}`]);
+    for (const word of [B, 'Mia in', 'Mia commented', 'Mia on the row', 'Mia on the card']) expect(text.includes(word), word).toBe(false);
     // No file or Markdown: it is a list of what they wrote, not a copy of the workspace.
     for (const d of Object.values(e.tables)) {
       expect(d.files.size).toBe(0);

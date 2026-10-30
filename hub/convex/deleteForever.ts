@@ -218,6 +218,7 @@ const WORDS: Partial<Record<TableNames, [string, string]>> = {
   databaseViews: ['view', 'views'],
   databaseForms: ['form', 'forms'],
   boards: ['board', 'boards'],
+  boardComments: ['comment', 'comments'],
   channels: ['channel', 'channels'],
   messages: ['message', 'messages'],
   issues: ['issue', 'issues'],

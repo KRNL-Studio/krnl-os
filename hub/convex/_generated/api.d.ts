@@ -15,6 +15,7 @@ import type * as agentLimits from "../agentLimits.js";
 import type * as agentLive from "../agentLive.js";
 import type * as agents from "../agents.js";
 import type * as archive from "../archive.js";
+import type * as boardComments from "../boardComments.js";
 import type * as boards from "../boards.js";
 import type * as channels from "../channels.js";
 import type * as clientErrors from "../clientErrors.js";
@@ -144,6 +145,7 @@ declare const fullApi: ApiFromModules<{
   agentLive: typeof agentLive;
   agents: typeof agents;
   archive: typeof archive;
+  boardComments: typeof boardComments;
   boards: typeof boards;
   channels: typeof channels;
   clientErrors: typeof clientErrors;

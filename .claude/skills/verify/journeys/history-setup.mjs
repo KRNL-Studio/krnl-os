@@ -114,7 +114,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       ],
     });
     await device({ op: 'watching', claude: true, jev: false });
-    // The verify server runs without Realtime, so the page sees the report on a reload.
+    // A reload, so the check does not wait on when the live update lands.
     await page.reload();
     await settle();
     await page.getByRole('list', { name: 'Sessions' }).waitFor();

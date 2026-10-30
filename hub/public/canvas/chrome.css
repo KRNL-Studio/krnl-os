@@ -19,7 +19,7 @@
   --tab-on-bg: color-mix(in oklch, var(--input) 30%, transparent); --tab-on-border: var(--input); --tab-on-shadow: none;
   --field-bg: color-mix(in oklch, var(--input) 30%, transparent);
 }
-.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, .adder, .grip {
+.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, #shapeMenu, #overview, .adder, .grip {
   background: var(--popover); color: var(--foreground);
   border-radius: 10px; box-shadow: var(--elev-1);
 }
@@ -41,6 +41,15 @@
 #tools svg circle[r="1"] { fill: currentColor; }
 #tools hr { border: 0; height: 1px; margin: 2px 6px; background: var(--border); }
 body.readonly #tools, body.presenting #tools { display: none; }
+#shapeMenu { position: fixed; z-index: 45; display: flex; flex-direction: column; gap: 2px; padding: 4px; min-width: 180px; }
+#shapeMenu[hidden] { display: none; }
+#shapeMenu button {
+  display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 8px;
+  font-size: 13px; font-weight: 500; color: var(--foreground); text-align: left;
+}
+#shapeMenu button:hover, #shapeMenu button:focus-visible { background: var(--muted); }
+#shapeMenu svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; }
+body.readonly #shapeMenu, body.presenting #shapeMenu { display: none; }
 
 /* ---------------------------------------------------------------- ghost buttons
    The status bar, the present bar and the strip under a card: quiet until hovered. */
@@ -184,6 +193,8 @@ body.readonly #find { top: 44px; }
   transition: background var(--t-fast) linear, color var(--t-fast) linear;
 }
 #body .b:hover { background: var(--outline-hover); }
+/* Icons are drawn in lines, as on the bars: the shapes (KOB-104) and the frames' buttons. */
+#body .b.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 #body .b:disabled { opacity: .5; pointer-events: none; }
 #body .b.wide { width: 100%; }
 #body .b.primary { background: var(--primary-fill); border-color: transparent; color: var(--primary-foreground); box-shadow: none; }
@@ -235,6 +246,14 @@ body.readonly #find { top: 44px; }
 #body select.b:hover { background: var(--field-bg); }
 /* Same box as input.num, so a measured size sits where a typed one would. */
 .readout { flex: none; width: 64px; padding: 0 11px; font-size: 13px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+
+/* The board's frames (KOB-105): a name to change in place, how many cards, then show and remove. */
+.framelist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.framelist li { display: flex; align-items: center; gap: 4px; }
+#body .framelist input.url { flex: 1; min-width: 0; }
+.framelist .readout { width: auto; padding: 0 4px; white-space: nowrap; }
+#body .framelist .b.ico { flex: none; width: 32px; padding: 0; }
+.framelist + .muted { margin-top: 8px; }
 
 /* Rows: the parts of a card, and the history. */
 .clist { display: flex; flex-direction: column; gap: 2px; }
@@ -295,6 +314,17 @@ body.readonly #find { top: 44px; }
 #selbar button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 body.dragging #selbar { opacity: 0; pointer-events: none; }
 
+/* ---------------------------------------------------------------- overview map (KOB-110) */
+
+#overview {
+  position: fixed; right: 12px; bottom: 60px; z-index: 31; padding: 4px;
+  transition: right var(--t-base) var(--ease);
+}
+#overview[hidden] { display: none; }
+#overview canvas { display: block; width: 220px; height: 150px; border-radius: 6px; cursor: pointer; touch-action: none; }
+body:not(.sidehidden) #overview { right: calc(var(--side-w, 320px) + 12px); }
+body.presenting #overview { display: none; }
+
 /* ---------------------------------------------------------------- keys */
 
 #keys {
@@ -331,6 +361,8 @@ kbd {
 #presentbar.on { display: flex; }
 #presentbar .pcount { min-width: 56px; text-align: center; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
 #presentbar .pdot { padding: 0 6px; font-size: 12px; color: var(--muted-foreground); white-space: nowrap; }
+/* The frame being shown (KOB-105), by name: the slide's title. */
+#presentbar .pframe { max-width: 28ch; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--foreground); }
 body.presenting.idle #presentbar { opacity: 0; pointer-events: none; }
 body.presenting #side, body.presenting #status, body.presenting #toggleSide, body.presenting #readonly,
 body.presenting #keys, body.presenting #hint, body.presenting #find { display: none !important; }
@@ -342,6 +374,8 @@ body.presenting #keys, body.presenting #hint, body.presenting #find { display: n
   #tools button { width: 44px; }
   #tools span { display: none; }
   #tools hr { width: 1px; height: auto; margin: 6px 2px; }
+  /* Above the rail, which runs along the bottom of a phone. */
+  #overview { bottom: 128px; }
   /* Undo, zoom and Fit fit across a phone; Layout and Tidy stay in the inspector's Board tab. */
   #status [data-act='toggleFlow'], #status [data-act='tidy'], #status [data-act='tidy'] + .statsep { display: none; }
   /* Find takes the place of the keyboard list, which a phone has no keys for. */
@@ -361,6 +395,10 @@ body.presenting #keys, body.presenting #hint, body.presenting #find { display: n
   #presentbar .pdot { display: none; }
   #readonly { top: max(12px, env(safe-area-inset-top)); }
   input, textarea, select, [contenteditable] { font-size: 16px; }
+}
+/* A phone zooms with a pinch, so − and + give their room to the overview map and Find (KOB-110). */
+@media (max-width: 640px) and (pointer: coarse) {
+  #status [data-act='zoomOut'], #status [data-act='zoomIn'] { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }

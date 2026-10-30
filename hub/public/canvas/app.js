@@ -24,6 +24,18 @@ const FILLS = {
 };
 const NOTE_COLOURS = [['white', 'White'], ['butter', 'Yellow'], ['sage', 'Green'], ['sky', 'Blue'], ['blush', 'Pink'], ['paper', 'Grey']];
 
+/* Shapes for diagrams (KOB-104). A shape is a card drawn as its outline, with its words in the middle, so it
+   resizes, takes a colour and connects like any card. A card without one is the usual box. */
+const SHAPES = [['rectangle', 'Rectangle'], ['ellipse', 'Ellipse'], ['diamond', 'Diamond']];
+const SHAPE_SIZE = { rectangle: [200, 110], ellipse: [200, 120], diamond: [220, 150] };
+const shapeOf = c => (SHAPES.some(([s]) => s === c.chrome.shape) ? c.chrome.shape : null);
+const SHAPE_ICONS = {
+  card: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 10h8M8 14h5"/>',
+  rectangle: '<rect x="3" y="6" width="18" height="12" rx="1"/>',
+  ellipse: '<ellipse cx="12" cy="12" rx="9" ry="6.5"/>',
+  diamond: '<path d="M12 3 21 12 12 21 3 12Z"/>',
+};
+
 /* Text comes in three sizes, and that is the only choice about type. What a board
    carries from before (a theme, a font, a weight, a number for a size, a tone, an
    alignment) stays in it as it was and no longer changes how anything looks. */
@@ -507,7 +519,7 @@ const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
 const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard', 'selectAll',
   'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
   'toggleFlow', 'togglePush', 'toggleWrap', 'newWidget', 'reveal', 'inspect', 'reverseArrow', 'zoomSelection', 'connect',
-  'labelArrow']);
+  'labelArrow', 'shapes', 'overview', 'frame']);
 const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
 
 const LABELS = {
@@ -516,7 +528,7 @@ const LABELS = {
   moveComponent: 'Reorder component', placeComponent: 'Move component', patchComponent: 'Edit component',
   createCard: 'New card', deleteCard: 'Delete card', setTheme: 'Theme', setBoard: 'Board',
   createArrow: 'Connect cards', deleteArrow: 'Remove arrow', moveCards: 'Move cards',
-  batch: 'Change cards',
+  setFrame: 'Frame', batch: 'Change cards',
 };
 
 /* A key a change removes is listed in `unset`, not written as undefined: undefined
@@ -704,6 +716,24 @@ const OPS = {
     Object.assign(A.board, op.patch);
     for (const k of op.unset || []) delete A.board[k];
     return unsetting({ type: 'setBoard', patch: before });
+  },
+  /* A frame round some cards (KOB-105), put, changed or taken away whole by its id, so two people
+     framing different cards never undo each other. No `frame` takes it away, and `index` puts one
+     back where it was. */
+  setFrame(A, op) {
+    if (typeof op.frameId !== 'string' || (op.frame != null && (typeof op.frame !== 'object' || Array.isArray(op.frame)))) {
+      throw new Error('Not a frame');
+    }
+    const list = Array.isArray(A.board.frames) ? A.board.frames : [];
+    const i = list.findIndex(f => f && f.id === op.frameId);
+    const before = i < 0 ? null : list[i];
+    if (i >= 0) list.splice(i, 1);
+    if (op.frame) {
+      const at = op.index == null ? (i < 0 ? list.length : i) : Math.max(0, Math.min(op.index, list.length));
+      list.splice(at, 0, { ...op.frame, id: op.frameId });
+    }
+    A.board.frames = list;
+    return before ? { type: 'setFrame', frameId: op.frameId, frame: before, index: i } : { type: 'setFrame', frameId: op.frameId };
   },
   noop() { return { type: 'noop' }; },
 };
@@ -1775,9 +1805,11 @@ const showsFar = (c) => allCmps(c).some(({ cmp }) => cmp.kind === 'image' || cmp
 
 function cardHTML(c, nested = false, placed = !nested) {
   const chrome = c.chrome.background || c.chrome.border;
+  const shape = shapeOf(c);
   const cls = ['card',
     c.chrome.background ? 'bg' : '', c.chrome.border ? 'bd' : '',
     chrome ? '' : 'bare',
+    shape ? `shape shape-${shape}` : '',
     Atlas.sel.cardId === c.id ? 'sel' : '',
     Atlas.picked.has(c.id) ? 'picked' : '',
     c.height.mode === 'fixed' ? 'hfixed' : '',
@@ -1809,7 +1841,11 @@ function cardHTML(c, nested = false, placed = !nested) {
       ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" title="Drag to connect"></div>`).join('')
     : '';
 
+  // An ellipse or a diamond is drawn behind the card's words; a rectangle is the card's own box.
+  const outline = shape === 'ellipse' ? '<ellipse cx="50" cy="50" rx="49.5" ry="49.5"/>'
+    : shape === 'diamond' ? '<path d="M50 .5 99.5 50 50 99.5 .5 50Z"/>' : '';
   return `<div id="${attrEsc(c.id)}" class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
+    ${outline ? `<svg class="shapebg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${outline}</svg>` : ''}
     ${c.height.mode === 'fixed' ? '<div class="cbody">' : ''}${c.components.map(k =>
       componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected && !window.READONLY)).join('')}
     ${kids}${c.height.mode === 'fixed' ? '</div>' : ''}${adder}${handles}
@@ -1845,7 +1881,7 @@ const LOOK = 'krnl-1';
 
 /** What a card's measured size depends on. */
 function sizeKey(c) {
-  const own = x => [x.width, x.height, x.chrome.background, x.chrome.border,
+  const own = x => [x.width, x.height, x.chrome.background, x.chrome.border, x.chrome.shape,
                     // Everything a part shows: an accordion's body and a link's preview grow it too.
                     allCmps(x).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.done, cmp.open,
                                                  textSize(cmp), cmp.height, cmp.body, cmp.url, cmp.title,
@@ -2147,6 +2183,7 @@ function draw() {
     positionAll();
   }
   markClipped();
+  Overview.schedule();
   // The layout switch lives in the status bar, so it has to say which way it is.
   const fb = document.getElementById('flowBtn');
   if (fb) {
@@ -2195,6 +2232,320 @@ function queueArrows() {
   // The flag is cleared before the work, not after, so a throw inside routing
   // cannot leave it stuck on and silently stop arrows redrawing for good.
   arrowFrame = requestAnimationFrame(() => { arrowFrame = 0; renderArrows(); });
+}
+
+// ---------------------------------------------------------------- frames
+//
+/* A frame names a group of cards (KOB-105): it is drawn round them, and Present shows it as one stop.
+   It holds its cards, never a place, so it goes wherever they go, dragged, laid out along the arrows or
+   tidied. A card can be in more than one. Each is changed whole, by its id (the setFrame change). */
+
+const FRAME_PAD = 24, FRAME_HEAD = 34;
+const frameEls = new Map();
+
+/** The board's frames: each `{ id, name, members: [{ cardId }] }`. */
+const framesOf = (board = Atlas.board) =>
+  Array.isArray(board?.frames) ? board.frames.filter(f => f && typeof f.id === 'string') : [];
+const frameById = id => framesOf().find(f => f.id === id) || null;
+const frameName = f => (typeof f?.name === 'string' && f.name.trim()) || 'Frame';
+const memberIds = f => (Array.isArray(f?.members) ? f.members : []).map(m => m?.cardId).filter(id => typeof id === 'string');
+
+/** A frame's cards that are on the board itself (not inside another card), in its own order. */
+function frameCards(f, byId = new Map(Atlas.board.cards.map(c => [c.id, c]))) {
+  return [...new Set(memberIds(f))].map(id => byId.get(id)).filter(Boolean);
+}
+
+/** Where a frame is drawn, in board pixels: round its cards, with room for its name above them. None
+ *  when none of its cards is on the board. */
+function frameBox(f, byId) {
+  const cards = frameCards(f, byId);
+  if (!cards.length) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const c of cards) {
+    x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y);
+    x1 = Math.max(x1, c.x + (c._w || DEFAULT_W)); y1 = Math.max(y1, c.y + (c._h || 160));
+  }
+  return { x: x0 - FRAME_PAD, y: y0 - FRAME_PAD - FRAME_HEAD,
+           w: x1 - x0 + 2 * FRAME_PAD, h: y1 - y0 + 2 * FRAME_PAD + FRAME_HEAD };
+}
+
+/** Draw every frame round its cards, behind them and their arrows. Cheap: a board has a few. */
+function drawFrames() {
+  const vp = document.getElementById('viewport');
+  let layer = document.getElementById('frames');
+  if (!layer) { layer = document.createElement('div'); layer.id = 'frames'; vp.prepend(layer); }
+  const frames = framesOf();
+  const byId = frames.length ? new Map(Atlas.board.cards.map(c => [c.id, c])) : null;
+  const drawn = new Set();
+  for (const f of frames) {
+    const box = frameBox(f, byId);
+    if (!box) continue;
+    drawn.add(f.id);
+    let el = frameEls.get(f.id);
+    if (!el || !el.isConnected) {
+      el = document.createElement('div');
+      el.className = 'frame';
+      el.dataset.frame = f.id;
+      el.innerHTML = '<button type="button" class="framename"></button>';
+      layer.appendChild(el);
+      frameEls.set(f.id, el);
+    }
+    Object.assign(el.style, { left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' });
+    // Being renamed, it holds a field instead, which is left alone.
+    const label = el.querySelector(':scope > .framename');
+    const name = frameName(f);
+    if (label && label.textContent !== name) {
+      label.textContent = name;
+      label.setAttribute('aria-label', `Frame ${name}: select its cards`);
+      label.title = window.READONLY ? name : 'Click to select its cards, double-click to rename';
+    }
+  }
+  for (const [id, el] of frameEls) if (!drawn.has(id)) { el.remove(); frameEls.delete(id); }
+}
+
+/** A name no frame on the board has yet: Frame 1, Frame 2… */
+function freshFrameName() {
+  const taken = new Set(framesOf().map(frameName));
+  let n = 1;
+  while (taken.has(`Frame ${n}`)) n++;
+  return `Frame ${n}`;
+}
+
+/** Frame the selected cards, then let the name be written straight away. */
+function frameSelection() {
+  const top = new Set(Atlas.board.cards);
+  const cards = actedOn().filter(c => top.has(c));
+  if (!cards.length) { flash('Select the cards to frame first'); return; }
+  const id = nid('f');
+  const frame = { id, name: freshFrameName(), members: cards.map(c => ({ cardId: c.id })) };
+  Atlas.apply({ type: 'setFrame', frameId: id, frame }, { label: 'Frame cards' });
+  // The cards are let go, so the bar over them is out of the way of the name.
+  Atlas.select(null, null);
+  renameFrame(id);
+}
+
+/** Rename a frame where it is drawn: its name becomes a field. Enter or leaving it keeps what is
+ *  written, Escape keeps the old name. */
+function renameFrame(id) {
+  if (window.READONLY) return;
+  // Zoomed far out, as a phone opens a board, the name is too small to write: the frame comes close first.
+  if (camera.z < 0.75) showFrame(id);
+  drawFrames();
+  const el = frameEls.get(id), f = frameById(id);
+  const label = el?.querySelector(':scope > .framename');
+  if (!label || !f) return;
+  const input = document.createElement('input');
+  input.className = 'frameinput';
+  input.value = frameName(f);
+  input.maxLength = 80;
+  input.setAttribute('aria-label', 'Frame name');
+  label.replaceWith(input);
+  let done = false;
+  const finish = keep => {
+    if (done) return;
+    done = true;
+    const now = frameById(id);
+    const name = input.value.replace(/\s+/g, ' ').trim();
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'framename';
+    input.replaceWith(back);
+    if (keep && now && name && name !== frameName(now)) {
+      Atlas.apply({ type: 'setFrame', frameId: id, frame: { ...now, name } }, { label: 'Rename frame' });
+    } else drawFrames();
+  };
+  input.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => finish(true));
+  input.focus();
+  input.select();
+}
+
+/** Put the selected cards in a frame, or take them out of it. */
+function setFrameMembers(id, cards, inside) {
+  const f = frameById(id), top = new Set(Atlas.board.cards);
+  cards = cards.filter(c => top.has(c));
+  if (!f || !cards.length) return;
+  const ids = memberIds(f).filter(x => !cards.some(c => c.id === x));
+  if (inside) ids.push(...cards.map(c => c.id));
+  Atlas.apply({ type: 'setFrame', frameId: id, frame: { ...f, members: ids.map(cardId => ({ cardId })) } },
+    { label: inside ? 'Add to frame' : 'Take out of frame' });
+}
+
+function removeFrame(id) {
+  if (frameById(id)) Atlas.apply({ type: 'setFrame', frameId: id }, { label: 'Remove frame' });
+}
+
+/** Bring a frame into view, all of it. */
+function showFrame(id) {
+  const box = frameById(id) && frameBox(frameById(id));
+  if (box) camera.fitTo([{ x: box.x, y: box.y, _w: box.w, _h: box.h }], 1);
+}
+
+// A press on a frame's name selects its cards; two rename it.
+document.addEventListener('click', e => {
+  const label = e.target.closest?.('#frames .framename');
+  if (!label) return;
+  const id = label.closest('[data-frame]')?.dataset.frame;
+  const f = id && frameById(id);
+  if (!f) return;
+  if (e.detail === 2 && !window.READONLY) { renameFrame(id); return; }
+  Atlas.pick(frameCards(f).map(c => c.id));
+});
+
+// ---------------------------------------------------------------- comments
+//
+// Comments on cards (KOB-107) are kept by the page around the board, beside it, so writing one never
+// changes the board. The page says how many open threads each card has and whether this person may
+// comment. A card with open threads wears a badge with their count, over its corner, that moves with
+// it; the badge, or Comment in the bar over one selected card, asks the page to show that card's threads.
+
+const Talk = { counts: new Map(), canComment: false };
+const talkEls = new Map();
+
+/** A short name for a card: the first words it shows. */
+function cardName(id) {
+  const c = Atlas.card(id);
+  if (!c) return null;
+  return cardWords(c).split('\n').map(s => s.trim()).find(Boolean)?.slice(0, 60) || 'Untitled card';
+}
+
+function showComments(cardId) {
+  if (window.Bridge) Bridge.tell('comments', cardId ? { cardId } : {});
+}
+
+function drawTalk() {
+  const vp = document.getElementById('viewport');
+  if (!vp || !Atlas.board) return;
+  let layer = document.getElementById('talk');
+  if (!layer) { layer = document.createElement('div'); layer.id = 'talk'; vp.appendChild(layer); }
+  const drawn = new Set();
+  for (const [cardId, n] of Talk.counts) {
+    const found = Atlas.find(cardId);
+    if (!found || !n) continue;
+    let x, y;
+    if (!found.parent) { x = found.card.x + (found.card._w || 0); y = found.card.y; }
+    else {
+      // A card inside another is placed by its parent's layout: read where it ended up.
+      const el = document.querySelector(`#viewport [data-c="${CSS.escape(cardId)}"]`);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      ({ x, y } = camera.toBoard(r.right, r.top));
+    }
+    drawn.add(cardId);
+    let el = talkEls.get(cardId);
+    if (!el || !el.isConnected) {
+      el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'talk';
+      el.dataset.talk = cardId;
+      layer.appendChild(el);
+      talkEls.set(cardId, el);
+    }
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    const label = `${n} open ${n === 1 ? 'comment' : 'comments'} on ${cardName(cardId)}`;
+    if (el.textContent !== String(n)) el.textContent = String(n);
+    if (el.getAttribute('aria-label') !== label) { el.setAttribute('aria-label', label); el.title = label; }
+  }
+  for (const [id, el] of talkEls) if (!drawn.has(id)) { el.remove(); talkEls.delete(id); }
+}
+
+document.addEventListener('click', e => {
+  const badge = e.target.closest?.('#talk .talk');
+  if (badge) showComments(badge.dataset.talk);
+});
+
+// ---------------------------------------------------------------- people
+//
+// Who else is on the board (KOB-109). The page keeps the board's presence room; it tells the canvas where
+// everyone else's pointer is and which card they have selected, and the canvas tells it the same of this
+// page. Each person is drawn in their colour: a pointer with their name, and a ring round the card they are
+// on, so someone on a phone, with no pointer, still shows where they are. Gone when they leave.
+
+let people = [];
+const personEls = new Map();
+
+/** Where a card is on the board, read off the page for one inside another. */
+function cardBox(id) {
+  const found = Atlas.find(id);
+  if (!found) return null;
+  if (!found.parent) {
+    const c = found.card;
+    return c._w ? { x: c.x, y: c.y, w: c._w, h: c._h || 0 } : null;
+  }
+  const el = document.querySelector(`#viewport [data-c="${CSS.escape(id)}"]`);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const a = camera.toBoard(r.left, r.top), b = camera.toBoard(r.right, r.bottom);
+  return { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+}
+
+function drawPeople() {
+  const vp = document.getElementById('viewport');
+  if (!vp || !Atlas.board) return;
+  let layer = document.getElementById('people');
+  if (!layer) {
+    layer = document.createElement('div');
+    layer.id = 'people';
+    layer.setAttribute('aria-hidden', 'true');
+    vp.appendChild(layer);
+  }
+  const live = new Set();
+  for (const p of people) {
+    live.add(p.tab);
+    let els = personEls.get(p.tab);
+    if (!els || !els.pointer.isConnected) {
+      const pointer = document.createElement('div');
+      pointer.className = 'person';
+      pointer.innerHTML = '<svg viewBox="0 0 16 16"><path d="M2 1.5l11.5 6.2-5.2 1.3-2.5 5z"/></svg><span></span>';
+      const ring = document.createElement('div');
+      ring.className = 'personring';
+      ring.innerHTML = '<span></span>';
+      layer.append(ring, pointer);
+      els = { pointer, ring };
+      personEls.set(p.tab, els);
+    }
+    for (const el of [els.pointer, els.ring]) {
+      el.style.setProperty('--who', p.colour);
+      const label = el.querySelector('span');
+      if (label.textContent !== p.name) label.textContent = p.name;
+    }
+    const at = typeof p.x === 'number' && typeof p.y === 'number';
+    els.pointer.hidden = !at;
+    if (at) { els.pointer.style.left = p.x + 'px'; els.pointer.style.top = p.y + 'px'; }
+    const box = p.card ? cardBox(p.card) : null;
+    els.ring.hidden = !box;
+    if (box) Object.assign(els.ring.style, { left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' });
+  }
+  for (const [tab, els] of personEls) {
+    if (live.has(tab)) continue;
+    els.pointer.remove(); els.ring.remove();
+    personEls.delete(tab);
+  }
+}
+
+/* This page's own pointer and selected card, for the others: the pointer at most every 50ms, and only
+   a mouse's or pen's (a finger on the board is a gesture, not something to point with). */
+const sharePointer = (() => {
+  let last = 0, timer = 0, at = null;
+  const flush = () => { timer = 0; last = performance.now(); if (window.Bridge) Bridge.tell('pointer', at); };
+  return (point) => {
+    at = point;
+    if (timer) return;
+    const wait = 50 - (performance.now() - last);
+    if (wait <= 0) flush(); else timer = setTimeout(flush, wait);
+  };
+})();
+let sharedCard;
+function sharePicked() {
+  const card = Atlas.board && onBoard() ? actedOn()[0]?.id ?? null : null;
+  if (card === sharedCard) return;
+  sharedCard = card;
+  if (window.Bridge) Bridge.tell('picked', card);
 }
 
 // ---------------------------------------------------------------- arrows
@@ -2582,6 +2933,10 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 function renderArrows(preview) {
   const svg = document.getElementById('wires');
   if (!svg) return;
+  // Frames and comment badges are drawn from the same places, so they follow a drag as the arrows do.
+  drawFrames();
+  drawTalk();
+  drawPeople();
   const arrows = Atlas.board.arrows || [];
   // Two groups, each faded as a whole. Which group an arrow is in is the only
   // thing that decides how strongly it draws.
@@ -2740,6 +3095,184 @@ function setSidebar(hidden) {
   Store.writeSettings(settings);
 }
 
+/* The overview map (KOB-110): every card on the board as a small box, and the part of the board in view
+   as a frame. A click or a drag on it moves the camera there; nothing on the board moves. It is drawn on
+   a canvas element, once a frame at most, so a 2,000-card board costs a few milliseconds. */
+const Overview = (() => {
+  const W = 220, H = 150, PAD = 8;
+  let on = false, queued = 0, map = null, dragging = false;
+  const box = () => document.getElementById('overview');
+  /** The board's cards and the view, in board units, and how they fit the map. */
+  function layout() {
+    const cards = Atlas.board?.cards || [];
+    const side = document.getElementById('side');
+    const right = innerWidth - (side.classList.contains('hidden') ? 0 : side.offsetWidth);
+    const a = camera.toBoard(railInset(), 0), b = camera.toBoard(right, innerHeight);
+    const view = { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+    let x0 = view.x, y0 = view.y, x1 = view.x + view.w, y1 = view.y + view.h;
+    for (const c of cards) {
+      x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y);
+      x1 = Math.max(x1, c.x + (c._w || DEFAULT_W)); y1 = Math.max(y1, c.y + (c._h || 120));
+    }
+    const s = Math.min((W - 2 * PAD) / Math.max(x1 - x0, 1), (H - 2 * PAD) / Math.max(y1 - y0, 1));
+    const ox = PAD + ((W - 2 * PAD) - (x1 - x0) * s) / 2 - x0 * s;
+    const oy = PAD + ((H - 2 * PAD) - (y1 - y0) * s) / 2 - y0 * s;
+    return { cards, view, s, ox, oy };
+  }
+  function draw() {
+    const canvas = document.getElementById('overviewMap');
+    if (!on || !canvas || !Atlas.board) return;
+    const dpr = devicePixelRatio || 1;
+    if (canvas.width !== W * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
+    const g = canvas.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    map = layout();
+    const css = getComputedStyle(document.documentElement);
+    const ink = css.getPropertyValue('--muted-foreground').trim() || '#888';
+    const ring = css.getPropertyValue('--ring').trim() || '#55f';
+    g.globalAlpha = 0.45;
+    g.fillStyle = ink;
+    for (const c of map.cards) {
+      g.fillRect(map.ox + c.x * map.s, map.oy + c.y * map.s,
+        Math.max((c._w || DEFAULT_W) * map.s, 1.5), Math.max((c._h || 120) * map.s, 1.5));
+    }
+    const v = map.view;
+    g.globalAlpha = 0.12;
+    g.fillStyle = ring;
+    g.fillRect(map.ox + v.x * map.s, map.oy + v.y * map.s, v.w * map.s, v.h * map.s);
+    g.globalAlpha = 1;
+    g.strokeStyle = ring;
+    g.lineWidth = 1.5;
+    g.strokeRect(map.ox + v.x * map.s, map.oy + v.y * map.s, v.w * map.s, v.h * map.s);
+  }
+  /** The board at a point on the map goes to the middle of the view. */
+  function go(e) {
+    if (!map) return;
+    const r = document.getElementById('overviewMap').getBoundingClientRect();
+    const bx = (e.clientX - r.left - map.ox) / map.s, by = (e.clientY - r.top - map.oy) / map.s;
+    const mid = visibleCentre();
+    camera.x = mid.x - bx * camera.z;
+    camera.y = mid.y - by * camera.z;
+    camera.apply();
+  }
+  function wire() {
+    const canvas = document.getElementById('overviewMap');
+    if (!canvas || canvas.dataset.wired) return;
+    canvas.dataset.wired = '1';
+    canvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      dragging = true;
+      canvas.setPointerCapture?.(e.pointerId);
+      go(e);
+    });
+    canvas.addEventListener('pointermove', (e) => { if (dragging) go(e); });
+    const stop = () => { dragging = false; };
+    canvas.addEventListener('pointerup', stop);
+    canvas.addEventListener('pointercancel', stop);
+  }
+  function show(next) {
+    on = next;
+    const el = box();
+    if (el) el.hidden = !on;
+    const btn = document.querySelector('#status [data-act="overview"]');
+    btn?.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn?.classList.toggle('on', on);
+    if (on) { showKeys(false); wire(); draw(); }
+  }
+  return {
+    toggle: () => show(!on),
+    hide: () => { if (on) show(false); },
+    /** Draw again on the next frame: the camera or the board changed. */
+    schedule() {
+      if (!on || queued) return;
+      queued = requestAnimationFrame(() => { queued = 0; draw(); });
+    },
+  };
+})();
+
+/* ---------------------------------------------------------------- export
+   Saving the board, or the selected cards, as a picture or a PDF (KOB-108). The page around the frame
+   draws #viewport into an image; this readies it and puts it back after. Every card in the region is
+   mounted, however far off, and drawn whole rather than as the box a far-out view shows, and the marks
+   of editing (handles, outlines, the faded arrows) are off while it is drawn. */
+const EXPORT_PAD = 40;
+let exportWas = null;
+
+/** The cards an export of the selection takes: the picked cards, or the one selected. */
+function exportPicked() {
+  if (!Atlas.board) return [];
+  if (Atlas.picked.size) return [...Atlas.picked];
+  const id = Atlas.sel.cardId && rootCardId(Atlas.sel.cardId);
+  return id ? [id] : [];
+}
+
+/** Ready the board to be drawn, and say where on it: the whole board, or around the selected cards. */
+function exportScene(which) {
+  if (!Atlas.board || exportWas) return null;
+  const only = which === 'selection' ? new Set(exportPicked()) : null;
+  if (only && !only.size) return null;
+  exportWas = { far: camera.far };
+  camera.far = false;
+  document.body.classList.add('exporting');
+  // Mount everything first: a card that has never been on screen has no measured size yet.
+  pinned = new Set(Atlas.board.cards.map(c => c.id));
+  render();
+  farQueue.clear();
+  for (const el of mountedEls.values()) el.classList.remove('far');
+  markClipped();
+  const cards = Atlas.board.cards.filter(c => !only || only.has(c.id));
+  if (!cards.length) { exportDone(); return null; }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const take = (x, y, w, h) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + w); y1 = Math.max(y1, y + h); };
+  for (const c of cards) take(c.x, c.y, c._w || DEFAULT_W, c._h || 160);
+  // The whole board takes its arrows too, labels and all, which can run outside every card.
+  const wires = only ? null : document.getElementById('wires')?.getBBox?.();
+  if (wires && wires.width + wires.height > 0) take(wires.x, wires.y, wires.width, wires.height);
+  // And its frames (KOB-105). The selection takes a frame only when every card in it is selected.
+  drawFrames();
+  for (const f of framesOf()) {
+    const box = frameBox(f), inside = !only || frameCards(f).every(c => only.has(c.id));
+    frameEls.get(f.id)?.classList.toggle('out', !inside);
+    if (box && inside) take(box.x, box.y, box.w, box.h);
+  }
+  const scene = {
+    x: Math.floor(x0 - EXPORT_PAD), y: Math.floor(y0 - EXPORT_PAD),
+    width: Math.ceil(x1 - x0 + 2 * EXPORT_PAD), height: Math.ceil(y1 - y0 + 2 * EXPORT_PAD),
+    cards: cards.length, background: getComputedStyle(document.body).backgroundColor,
+  };
+  /* The arrows' layer is a pixel wide and lets them spill out of it, which a drawn copy cuts off. For the
+     picture it covers the region instead, with the same coordinates inside. */
+  const layer = document.getElementById('wires');
+  if (layer) {
+    Object.assign(layer.style, { left: scene.x + 'px', top: scene.y + 'px', width: scene.width + 'px', height: scene.height + 'px' });
+    layer.setAttribute('viewBox', `${scene.x} ${scene.y} ${scene.width} ${scene.height}`);
+  }
+  return scene;
+}
+
+/** Back as it was: only the cards near the view mounted, far out drawn as boxes again. */
+function exportDone() {
+  if (!exportWas) return;
+  document.body.classList.remove('exporting');
+  for (const el of frameEls.values()) el.classList.remove('out');
+  const layer = document.getElementById('wires');
+  if (layer) {
+    for (const k of ['left', 'top', 'width', 'height']) layer.style.removeProperty(k);
+    layer.removeAttribute('viewBox');
+  }
+  pinned = new Set();
+  camera.far = exportWas.far;
+  exportWas = null;
+  render();
+  if (camera.far) setFar();
+}
+
+Atlas.exportPicked = exportPicked;
+Atlas.exportScene = exportScene;
+Atlas.exportDone = exportDone;
+Atlas.cardName = cardName;
+
 const camera = {
   x: 40, y: 30, z: 1, far: false, zooming: false,
   apply() {
@@ -2757,10 +3290,12 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
+    // Comment badges stay one size on screen, so they can be read and pressed at any zoom.
+    document.getElementById('viewport').style.setProperty('--unzoom', String(1 / this.z));
     // A little way past the line before turning back, so a pinch held at 20% does not flicker.
     // Mid-zoom the cards stay as they are, and turn once it rests (zoomGesture).
     const far = this.z < FAR_ZOOM * (this.far ? 1.1 : 1);
-    if (far !== this.far && !this.zooming) { this.far = far; setFar(); }
+    if (far !== this.far && !this.zooming && !exportWas) { this.far = far; setFar(); }
     // The buttons say when there is no further to go (KOB-113).
     const atFloor = this.z <= MIN_ZOOM, atTop = this.z >= MAX_ZOOM;
     if (atFloor !== this._atFloor || atTop !== this._atTop) {
@@ -2777,6 +3312,7 @@ const camera = {
        the one already on screen, at 104ms a frame on a 2,000-card board — ten
        frames a second, for nothing. */
     if (Atlas.board && virtualising()) syncMounted();
+    Overview.schedule();
   },
   toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
 
@@ -2830,7 +3366,9 @@ const camera = {
     this._fitTries = 0;
 
     measure();
-    this.fitTo(cs, 1, { availW, availH, rail });
+    // Frames reach past their cards, their names above them (KOB-105): the whole of each is fitted.
+    const frames = framesOf().map(f => frameBox(f)).filter(Boolean).map(b => ({ x: b.x, y: b.y, _w: b.w, _h: b.h }));
+    this.fitTo([...cs, ...frames], 1, { availW, availH, rail });
     this._fitted = { x: this.x, y: this.y, z: this.z };
   },
   /** Fit these cards in the canvas, zooming in no further than `most`. Zoom to
@@ -2936,8 +3474,52 @@ function boardPanel() {
       : 'A drag moves only the cards you picked. Cards may overlap while you arrange them.'}</div>
   </div>
 
+  ${boardFramesHTML()}
+
   <div class="sec">
     <div class="muted">${count} card${count === 1 ? '' : 's'}, ${parts} part${parts === 1 ? '' : 's'}</div>
+  </div>`;
+}
+
+const ICON_SHOW = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>';
+const ICON_REMOVE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+
+/** The board's frames (KOB-105), each renamed, shown or removed here. */
+function boardFramesHTML() {
+  const frames = framesOf();
+  const ro = !!window.READONLY;
+  return `<div class="sec">
+    <h3>Frames</h3>
+    ${frames.length ? `<ul class="framelist" aria-label="Frames">${frames.map(f => {
+      const name = frameName(f), n = frameCards(f).length;
+      return `<li>
+        <input class="url" data-framename="${attrEsc(f.id)}" value="${attrEsc(name)}" maxlength="80"
+          aria-label="Name of frame ${attrEsc(name)}"${ro ? ' readonly' : ''}>
+        <span class="readout">${n} card${n === 1 ? '' : 's'}</span>
+        <button class="b ico" data-frameshow="${attrEsc(f.id)}" aria-label="Show ${attrEsc(name)}" title="Show"${n ? '' : ' disabled'}>${ICON_SHOW}</button>
+        ${ro ? '' : `<button class="b ico" data-frameremove="${attrEsc(f.id)}" aria-label="Remove frame ${attrEsc(name)}" title="Remove the frame. Its cards stay.">${ICON_REMOVE}</button>`}
+      </li>`;
+    }).join('')}</ul>
+    <div class="muted">Present shows each frame as one stop, under its name.</div>`
+    : `<div class="muted">Select cards, then Frame in the bar over them: Present shows a frame as one stop, under its name.</div>`}
+  </div>`;
+}
+
+/** Which frames the selected cards are in, to put them in or take them out, and a new frame for them. */
+function cardFramesHTML(cards) {
+  const top = new Set(Atlas.board.cards);
+  cards = cards.filter(c => top.has(c));
+  if (!cards.length || window.READONLY) return '';
+  const frames = framesOf();
+  return `<div class="sec">
+    <h3>Frames</h3>
+    ${frames.map(f => {
+      const ids = new Set(memberIds(f));
+      const on = cards.every(c => ids.has(c.id));
+      return `<div class="field"><label for="in-${attrEsc(f.id)}" class="wide">In ${esc(frameName(f))}</label>
+        ${switchHTML(on, `id="in-${attrEsc(f.id)}" data-framein="${attrEsc(f.id)}"`, `In ${frameName(f)}`)}</div>`;
+    }).join('')}
+    <button class="b wide" data-act="frame">${cards.length === 1 ? 'Frame this card' : `Frame these ${cards.length} cards`}</button>
   </div>`;
 }
 
@@ -2964,6 +3546,14 @@ function colourHTML(cards) {
   const shown = same ? (cards[0].chrome.fill === 'ink' ? 'paper' : cards[0].chrome.fill) : null;
   return `<div class="sec"><h3>Colour</h3><div class="swrow">${NOTE_COLOURS.map(([f, name]) =>
     `<button class="sw" data-fill="${f}" style="--fill:var(${FILLS[f]})" title="${name}" aria-label="${name}" aria-pressed="${shown === f}"></button>`).join('')}
+  </div></div>`;
+}
+
+function shapeHTML(cards) {
+  const kinds = new Set(cards.map(c => shapeOf(c) || 'card'));
+  const one = kinds.size === 1 ? [...kinds][0] : null;
+  return `<div class="sec"><h3>Shape</h3><div class="seg">${[['card', 'Card'], ...SHAPES].map(([v, name]) =>
+    `<button class="b ico ${one === v ? 'on' : ''}" data-shape="${v}" aria-label="${name}" aria-pressed="${one === v}" title="${name}"><svg viewBox="0 0 24 24" aria-hidden="true">${SHAPE_ICONS[v]}</svg></button>`).join('')}
   </div></div>`;
 }
 
@@ -2994,6 +3584,13 @@ function applyOps(ops, label) {
 function setFill(fill) {
   applyOps(actedOn().map(card => ({ type: 'setChrome', cardId: card.id, patch: { background: true, fill } })), 'Card colour');
 }
+/** A card becomes a shape, or a card again ('card'). */
+function setShape(v) {
+  const want = v === 'card' ? null : v;
+  applyOps(actedOn().filter(card => shapeOf(card) !== want).map(card => want
+    ? { type: 'setChrome', cardId: card.id, patch: { shape: want } }
+    : { type: 'setChrome', cardId: card.id, patch: {}, unset: ['shape'] }), 'Card shape');
+}
 function toggleBorder() {
   const cards = actedOn();
   const on = !cards.every(card => card.chrome.border);
@@ -3011,8 +3608,10 @@ function selectionPanel() {
     return `<div class="sec"><h3 class="title">${cards.length} cards selected</h3>
       <div class="muted">Drag one to move them all. Shift-click adds or removes a card, and Esc lets go.</div></div>
       ${colourHTML(cards)}
+      ${shapeHTML(cards)}
       ${borderHTML(cards)}
       ${textSizeHTML()}
+      ${cardFramesHTML(cards)}
       <div class="sec row">
         <button class="b" data-act="duplicate">Duplicate</button>
         <button class="b danger" data-act="deleteCard">Delete</button>
@@ -3053,6 +3652,7 @@ function selectionPanel() {
 
   return `
   ${colourHTML([c])}
+  ${shapeHTML([c])}
   ${borderHTML([c])}
   ${textSizeHTML()}
 
@@ -3061,6 +3661,8 @@ function selectionPanel() {
     ${sizing('width')}
     ${sizing('height')}
   </div>
+
+  ${cardFramesHTML([c])}
 
   <div class="sec">
     <h3>Parts</h3>
@@ -3164,6 +3766,7 @@ function wireSidebar() {
   const body = document.getElementById('body');
   const c = () => Atlas.sc, k = () => Atlas.sk;
   body.querySelectorAll('[data-fill]').forEach(b => b.onclick = () => setFill(b.dataset.fill));
+  body.querySelectorAll('[data-shape]').forEach(b => b.onclick = () => setShape(b.dataset.shape));
   const border = body.querySelector('[data-border]');
   if (border) border.onclick = toggleBorder;
   body.querySelectorAll('[data-textsize]').forEach(b => b.onclick = () => setTextSize(b.dataset.textsize));
@@ -3232,6 +3835,23 @@ function wireSidebar() {
   const widgetH = body.querySelector('[data-widgeth]');
   if (widgetH) widgetH.onchange = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
     patch: { height: Math.max(80, parseInt(widgetH.value, 10) || 260) } });
+
+  body.querySelectorAll('[data-framename]').forEach(inp => {
+    const id = inp.dataset.framename;
+    inp.onchange = () => {
+      const f = frameById(id), name = inp.value.replace(/\s+/g, ' ').trim();
+      if (f && name && name !== frameName(f)) Atlas.apply({ type: 'setFrame', frameId: id, frame: { ...f, name } }, { label: 'Rename frame' });
+      else inp.value = frameName(f);
+    };
+    inp.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); inp.blur(); }
+      else if (e.key === 'Escape') { inp.value = frameName(frameById(id)); inp.blur(); }
+    };
+  });
+  body.querySelectorAll('[data-frameshow]').forEach(b => b.onclick = () => showFrame(b.dataset.frameshow));
+  body.querySelectorAll('[data-frameremove]').forEach(b => b.onclick = () => removeFrame(b.dataset.frameremove));
+  body.querySelectorAll('[data-framein]').forEach(b => b.onclick = () =>
+    setFrameMembers(b.dataset.framein, actedOn(), b.getAttribute('aria-checked') !== 'true'));
 
   body.querySelectorAll('[data-revert]').forEach(r => r.onclick = () => Atlas.revertTo(+r.dataset.revert));
   body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
@@ -3366,14 +3986,7 @@ const MENU = {
     if ('text' in cmp && (kind === 'text' || kind === 'title' || kind === 'quote')) cmp.text = '';
     // A heading stands on the board by itself; everything else sits on a card.
     const bare = kind === 'title';
-    // Under the card you are on, like the next line in a document; otherwise in
-    // the middle of the view. Either way, never on top of another card.
-    measure();
-    const from = Atlas.sc && Atlas.board.cards.includes(Atlas.sc) ? Atlas.sc : null;
-    const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
-    let x = from ? from.x : mid.x - DEFAULT_W / 2;
-    let y = from ? from.y + (from._h || 120) + 24 : mid.y - 40;
-    y = clearY(x, y);
+    const { x, y } = newCardPlace(DEFAULT_W);
     const card = blankCard(x, y);
     card.components = [cmp];
     if (bare) card.chrome = { ...card.chrome, background: false, border: false };
@@ -3385,6 +3998,53 @@ const MENU = {
     else if (kind === 'link') requestAnimationFrame(() =>
       document.querySelector(`#viewport [data-k="${CSS.escape(cmp.id)}"] input.urlin`)?.focus());
     else typeIn(card.id);
+  },
+  /** A shape with the caret in it, ready for its label (KOB-104). */
+  addShape: (shape) => {
+    if (!SHAPE_SIZE[shape]) return;
+    const [w, h] = SHAPE_SIZE[shape];
+    const { x, y } = newCardPlace(w);
+    const card = blankCard(x, y);
+    card.width = { mode: 'fixed', value: w };
+    card.height = { mode: 'fixed', value: h };
+    card.chrome = { ...card.chrome, shape };
+    Atlas.apply({ type: 'createCard', parentId: null, card }, { label: 'Add ' + shape });
+    Atlas.select(card.id, card.components[0].id);
+    camera.reveal(Atlas.card(card.id));
+    typeIn(card.id);
+  },
+  shapes: () => openShapeMenu(),
+  overview: () => Overview.toggle(),
+  /* A template put on the open board (KOB-106), sent by the page's Insert template: fresh ids, so a board can
+     hold one twice, placed to the right of everything there (where the view is, on an empty board), as one
+     step to undo, then selected and shown so it can be moved as one. */
+  insertTemplate: (tpl) => {
+    if (window.READONLY || !Atlas.board || !Array.isArray(tpl?.cards) || !tpl.cards.length) return;
+    measure();
+    const ids = new Map();
+    const rename = x => {
+      const id = nid('c');
+      ids.set(x.id, id);
+      x.id = id; (x.components || []).forEach(k => k.id = nid('k')); (x.children || []).forEach(rename);
+    };
+    const cards = tpl.cards.map(c => { const copy = JSON.parse(JSON.stringify(c)); rename(copy); return copy; });
+    const x0 = Math.min(...cards.map(c => c.x)), y0 = Math.min(...cards.map(c => c.y));
+    const there = Atlas.board.cards;
+    const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
+    const at = there.length
+      ? { x: Math.max(...there.map(c => c.x + (c._w || DEFAULT_W))) + 160, y: Math.min(...there.map(c => c.y)) }
+      : { x: mid.x - 300, y: mid.y - 200 };
+    for (const c of cards) { c.x = Math.round(c.x - x0 + at.x); c.y = Math.round(c.y - y0 + at.y); }
+    const ops = cards.map(card => ({ type: 'createCard', parentId: null, card }));
+    for (const a of tpl.arrows || []) {
+      if (!ids.has(a.from?.cardId) || !ids.has(a.to?.cardId)) continue;
+      ops.push({ type: 'createArrow', arrow: { ...JSON.parse(JSON.stringify(a)), id: nid('a'),
+        from: { ...a.from, cardId: ids.get(a.from.cardId) }, to: { ...a.to, cardId: ids.get(a.to.cardId) } } });
+    }
+    Atlas.apply({ type: 'batch', ops }, { label: `Insert ${String(tpl.name || 'template').slice(0, 60)}` });
+    Atlas.pick(cards.map(c => c.id));
+    measure();
+    camera.fitTo(cards.map(c => Atlas.card(c.id)).filter(Boolean), 1);
   },
   /* Duplicating several cards copies the arrows between them too, so a group comes
      out wired the way it went in. The copies are what is selected afterwards. */
@@ -3413,6 +4073,13 @@ const MENU = {
     Atlas.pick(ops.filter(o => o.type === 'createCard').map(o => o.card.id));
   },
   deleteCard: () => deleteCards(actedOn()),
+  frame: () => frameSelection(),
+  /** The threads on the one selected card, beside the board. */
+  comment: () => {
+    const cards = actedOn();
+    if (cards.length !== 1) { flash('Select one card to comment on it'); return; }
+    showComments(cards[0].id);
+  },
   /** Turn the selected arrow round, as one undo step, and keep it selected. */
   // Name what an arrow means (KOB-103): the label field in the inspector's Arrow panel.
   labelArrow: () => {
@@ -3695,6 +4362,59 @@ function visibleCentre() {
   return { x: (railInset() + right) / 2, y: innerHeight / 2 };
 }
 
+/** Where a new card goes: under the card you are on, like the next line in a document, otherwise in the
+ *  middle of the view. Either way, never on top of another card. */
+function newCardPlace(w) {
+  measure();
+  const from = Atlas.sc && Atlas.board.cards.includes(Atlas.sc) ? Atlas.sc : null;
+  const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
+  const x = from ? from.x : mid.x - w / 2;
+  const y = from ? from.y + (from._h || 120) + 24 : mid.y - 40;
+  return { x, y: clearY(x, y) };
+}
+
+/* The rail's Shape button opens a short menu of shapes beside it (KOB-104). Arrow keys move through it,
+   Enter or a click adds one, and Esc or a click elsewhere closes it. */
+function openShapeMenu() {
+  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+  if (!btn || !menu || window.READONLY) return;
+  if (!menu.hidden) { closeShapeMenu(); return; }
+  const r = btn.getBoundingClientRect();
+  menu.hidden = false;
+  const narrow = innerWidth <= 640;
+  menu.style.left = (narrow ? Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8)) : r.right + 8) + 'px';
+  menu.style.top = (narrow ? r.top - menu.offsetHeight - 8 : r.top) + 'px';
+  btn.setAttribute('aria-expanded', 'true');
+  menu.querySelector('[role="menuitem"]')?.focus();
+}
+function closeShapeMenu(refocus = true) {
+  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  btn?.setAttribute('aria-expanded', 'false');
+  if (refocus) btn?.focus();
+}
+function wireShapeMenu() {
+  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+  if (!btn || !menu) return;
+  btn.onclick = () => openShapeMenu();
+  menu.querySelectorAll('[data-shape-add]').forEach(b => b.onclick = () => {
+    closeShapeMenu(false);
+    MENU.addShape(b.dataset.shapeAdd);
+  });
+  menu.addEventListener('keydown', (e) => {
+    const items = [...menu.querySelectorAll('[role="menuitem"]')];
+    const at = items.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeShapeMenu(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); items[(at + 1) % items.length].focus(); }
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); items[(at - 1 + items.length) % items.length].focus(); }
+    else if (e.key === 'Tab') closeShapeMenu(false);
+  });
+  addEventListener('pointerdown', (e) => {
+    if (!menu.hidden && !menu.contains(e.target) && !btn.contains(e.target)) closeShapeMenu(false);
+  }, true);
+}
+
 /** A card holding one empty line, ready to be written in. */
 function blankCard(bx, by) {
   return newCard({ x: Math.round(bx), y: Math.round(by),
@@ -3876,8 +4596,10 @@ function openTapped(el) {
    tap on the selected card's text starts writing there with the phone's keyboard.
    A tap on empty canvas stops writing and clears the selection. */
 function tapped(el, x, y) {
-  if (openTapped(el) || window.READONLY) return;
+  if (openTapped(el)) return;
   const cardEl = el?.closest?.('[data-c]');
+  // On a board you can only view, a tap selects a card (to comment on it, and so others see where you are).
+  if (window.READONLY) { Atlas.select(cardEl ? rootCardId(cardEl.dataset.c) : null, null); return; }
   const writing = document.activeElement?.isContentEditable ? document.activeElement : null;
   if (!cardEl) { writing?.blur(); Atlas.select(null, null); return; }
   const top = rootCardId(cardEl.dataset.c);
@@ -4056,6 +4778,9 @@ function wire() {
 
   stage.addEventListener('pointerdown', e => {
     if (!onBoard()) return;
+    // A frame's name is a button of its own, and the field that renames it is for typing in.
+    // So is a card's comment badge.
+    if (e.target.closest('#frames .framename, #frames .frameinput, #talk .talk')) { commitEdit(); return; }
     const presses = e.pointerType === 'touch' ? 1 : pressCount(e);
     if (e.pointerType === 'touch' && matchMedia('(pointer: coarse)').matches) {
       e.preventDefault();
@@ -4171,6 +4896,13 @@ function wire() {
       const seq = renderSeq;
       Atlas.select(cardId, already && cmpEl ? cmpEl.dataset.k : null);
       if (already && cmpEl && renderSeq !== seq) caretFromPoint(e.clientX, e.clientY);
+
+      // On a board you can only view, the press selects the card (to comment on it) and a drag pans.
+      if (window.READONLY) {
+        mode = 'pan'; start = { x: camera.x, y: camera.y };
+        stage.setPointerCapture(e.pointerId);
+        return;
+      }
 
       // Text and fields on a card take the press themselves; anywhere else on it picks it up.
       if (!e.target.closest('[contenteditable], input, textarea, select') && !Atlas.find(cardId).parent) {
@@ -4948,6 +5680,7 @@ const BINDINGS = [
   { cmd: 'add:bullets', key: 'l' },
   { cmd: 'add:checklist', key: 'k' },
   { cmd: 'add:image', key: 'i' },
+  { cmd: 'shapes', key: 's' },
   { cmd: 'newCard', key: 'enter', mod: true },
   { cmd: 'duplicate', key: 'd', mod: true },
   { cmd: 'selectAll', key: 'a', mod: true },
@@ -4962,6 +5695,7 @@ const BINDINGS = [
   { cmd: 'connect', key: 'c' },
   { cmd: 'zoomSelection', code: 'Digit2', shift: true },
   { cmd: 'find', key: 'f', mod: true },
+  { cmd: 'overview', key: 'm' },
 ];
 
 const bindingFor = e => BINDINGS.find(b =>
@@ -4998,6 +5732,8 @@ function labelShortcuts() {
     if (base) el.setAttribute('title', key ? `${base} (${key})` : base);
   };
   document.querySelectorAll('#tools [data-tool]').forEach(el => label(el, 'add:' + el.dataset.tool));
+  const shapes = document.getElementById('shapeBtn');
+  if (shapes) label(shapes, 'shapes');
   document.querySelectorAll('#status [data-act]').forEach(el => label(el, el.dataset.act));
   const side = document.getElementById('toggleSide');
   if (side) label(side, 'toggleSide');
@@ -5016,6 +5752,7 @@ const KEYS = [
     ['Zoom to the selection', 'zoomSelection'],
     ['Actual size', 'zoom100'],
     ['Find on this board', 'find'],
+    ['Overview map', 'overview'],
   ]],
   ['Writing', [
     ['Edit the selected card', '↩'],
@@ -5032,6 +5769,7 @@ const KEYS = [
     ['Add a list', 'add:bullets'],
     ['Add a checklist', 'add:checklist'],
     ['Add an image', 'add:image'],
+    ['Add a shape', 'shapes'],
     ['New card', 'newCard'],
     ['Duplicate', 'duplicate'],
     ['Connect to another card', 'connect'],
@@ -5068,6 +5806,7 @@ function showKeys(on) {
   const head = document.getElementById('keysHead');
   if (!box) return;
   if (on === undefined) on = !box.classList.contains('open');
+  if (on) Overview.hide();
   drawKeys();
   box.classList.toggle('open', on);
   body.hidden = !on;
@@ -5324,6 +6063,7 @@ async function boot() {
   document.getElementById('keysHead').onclick = () => showKeys();
   document.getElementById('keysBtn').onclick = () => showKeys();
   document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
+  wireShapeMenu();
   wireFind();
   labelShortcuts();
 
@@ -5339,7 +6079,32 @@ async function boot() {
   });
   Bridge.on('media', (map) => { Object.assign(Store.media, map); pendingReflow = true; Atlas.emit(); });
   Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
+  Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
+  Bridge.on('people', (list) => {
+    people = Array.isArray(list) ? list : [];
+    drawPeople();
+  });
+  Atlas.on(() => sharePicked());
+  const stage = document.getElementById('stage');
+  stage.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+    const p = camera.toBoard(e.clientX, e.clientY);
+    sharePointer({ x: Math.round(p.x), y: Math.round(p.y) });
+  }, { passive: true });
+  stage.addEventListener('pointerleave', () => sharePointer(null));
+  Bridge.on('comments', (v) => {
+    Talk.counts = new Map(Object.entries(v?.counts || {}));
+    Talk.canComment = !!v?.canComment;
+    drawTalk();
+    Selbar.update();
+  });
+  // The page shows a card a comment is on.
+  Bridge.on('showCard', (id) => {
+    if (!Atlas.card(id)) { flash('That card is no longer on the board'); return; }
+    Atlas.select(id, null);
+    MENU.zoomSelection();
+  });
   Bridge.on('boards', (list) => { UI.lib.index = list; });
   Bridge.on('flush', () => Atlas.flush());
   Bridge.on('dark', setDark);

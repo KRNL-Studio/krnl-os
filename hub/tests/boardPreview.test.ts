@@ -80,6 +80,25 @@ describe('the cards a preview draws', () => {
     );
   });
 
+  it('draws a shape as its outline, and only a shape the canvas knows (KOB-104)', () => {
+    const shaped = (id: string, x: number, shape: unknown) =>
+      card(id, x, 0, {
+        width: { mode: 'fixed', value: 200 },
+        height: { mode: 'fixed', value: 100 },
+        chrome: { background: true, border: true, fill: 'white', shape },
+      });
+    const cards = previewCards(
+      board([shaped('e', 0, 'ellipse'), shaped('d', 300, 'diamond'), shaped('r', 600, 'rectangle'), shaped('x', 900, '"/><script>')]),
+      null,
+    );
+    expect(cards.map((c) => c.shape)).toEqual(['ellipse', 'diamond', 'rectangle', undefined]);
+    const markup = previewMarkup(cards);
+    expect(markup).not.toContain('script');
+    expect(markup).toContain('<ellipse cx="100" cy="50" rx="99.5" ry="49.5"');
+    expect(markup).toContain('<path d="M400 0.5L499.5 50L400 99.5L300.5 50Z"');
+    expect(markup).toContain('<rect x="600.5" y="0.5" width="199" height="99" rx="2"');
+  });
+
   it("colours each note with the canvas's own colour for it", () => {
     const fills = Object.fromEntries(
       [...app.match(/const FILLS = \{([^}]*)\}/)![1].matchAll(/(\w+): '(--[\w-]+)'/g)].map((m) => [m[1], m[2]]),

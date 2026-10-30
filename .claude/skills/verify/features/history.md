@@ -35,7 +35,8 @@ Preconditions: `doctor` is healthy; route `history`.
 
 ## Gotchas
 
-- The verify server runs without Realtime: after the watcher reports, reload before looking for the change.
+- Changes are announced through the verify server's Realtime stand-in, as on the live site; if the page has
+  not caught up after the watcher reports, reload before looking for the change.
 - The seed has no history; the page shows "No history yet" until something is uploaded.
 - Never point the CLI at production from a verification run, and never use Rohit's own `~/.atlas/agent.json`: it
   holds his TypeSafe key.

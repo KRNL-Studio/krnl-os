@@ -196,6 +196,29 @@ test('a dropped connection shows no error and the query loads again when it retu
   await client.close();
 });
 
+test('a query refused for too many requests shows no error and loads again after a pause', async () => {
+  const { projectId, client, serve } = await world();
+  const query = nameOf(api.issues.list);
+  const args = { projectId };
+  let refusals = 2;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (refusals-- > 0) {
+      const { calls } = JSON.parse((init as RequestInit).body as string);
+      const results = calls.map(() => ({ status: 'error', errorMessage: 'Too many requests. Wait a moment and try again.', code: 'rate_limited' }));
+      return Response.json({ results }, { status: 429, headers: { 'retry-after': '1' } });
+    }
+    return serve(url, init);
+  });
+  const off = client.subscribe(query, args, () => {});
+  await expect.poll(() => refusals, { timeout: 10_000 }).toBeLessThanOrEqual(0);
+  // A board open in several tabs can go over the limit for a moment (KOB-109); the page must not fall over.
+  expect(client.current(query, args).error).toBeNull();
+  await expect.poll(() => client.current(query, args).loaded, { timeout: 10_000 }).toBe(true);
+  expect(client.current(query, args).error).toBeNull();
+  off();
+  await client.close();
+});
+
 test('writes reach the server one at a time, in the order they were made', async () => {
   const { owner, projectId, client, serve } = await world();
   const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Priority' });

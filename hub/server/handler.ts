@@ -61,10 +61,18 @@ function boot() {
     topicSecret: secret,
     schema: SCHEMA,
     storage: fileStorage(sql, SCHEMA, secret, blobs),
-    // A plain local Postgres has no Realtime: changes are simply not announced.
+    // A plain local Postgres has no Realtime: changes are simply not announced. The verify instance has a
+    // stand-in for it in this process (hub/verify/realtimeStandin.ts), which is handed each notice.
     ...(process.env.ATLAS_REALTIME === 'off' ? { notify: async () => {} } : {}),
+    ...(process.env.ATLAS_REALTIME === 'local' && !process.env.VERCEL ? { notify: localNotify } : {}),
   });
   return sql;
+}
+
+/** A change notice for the verify instance's Realtime stand-in, which listens in this process. */
+async function localNotify(_tx: unknown, topic: string, tables: string[]) {
+  const deliver = (globalThis as Record<symbol, unknown>)[Symbol.for('atlas.verify.realtime')];
+  if (typeof deliver === 'function') deliver(topic, 'changed', { tables });
 }
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>

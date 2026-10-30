@@ -332,6 +332,7 @@ describe('the export runner', () => {
         .sort(),
     ).toEqual(
       [
+        'boardComments',
         'databaseComments',
         'historyItems',
         'historyMessages',

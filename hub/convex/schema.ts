@@ -1237,6 +1237,21 @@ export default defineSchema({
     .index('by_boardId', ['boardId'])
     .index('by_boardId_and_hid', ['boardId', 'hid']), // a resent op is recognised, not applied twice
 
+  /* Comments on a board's cards (KOB-107). A thread starts with a comment naming its card (its id inside
+     board.json); a reply names the comment that starts its thread. Resolving is kept on that first comment. */
+  boardComments: defineTable({
+    workspaceId: v.id('workspaces'),
+    boardId: v.id('boards'),
+    cardId: v.string(),
+    threadId: v.optional(v.id('boardComments')),
+    body: v.string(),
+    by: v.id('members'),
+    resolvedAt: v.optional(v.number()),
+    resolvedBy: v.optional(v.id('members')),
+  })
+    .index('by_boardId', ['boardId'])
+    .index('by_threadId', ['threadId']),
+
   boardMedia: defineTable({
     boardId: v.id('boards'),
     name: v.string(), // content hash + extension, as the engine names it

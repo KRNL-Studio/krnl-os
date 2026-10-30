@@ -4,11 +4,15 @@ A board is an infinite canvas of cards, arrows and images that can be presented 
 
 ## Sub-features
 
-- `board-list` lists a project's or workspace's boards; "New board" creates one.
+- `board-list` lists a project's or workspace's boards; "New board" creates one, blank or from a template.
 - `board-rename` edits the name in the header.
 - `board-canvas` places and moves cards (inside an iframe).
 - `board-present` steps through it ("Present").
-- `board-actions` holds the rest ("Board actions").
+- `board-actions` holds the rest ("Board actions"): downloads, and Archive board for editors.
+- `board-export` saves the board, or the selected cards, as a PNG or a PDF.
+- `board-templates` starts a board from a template, or puts one on a board already open.
+- `board-frames` names a group of cards with a frame, which Present shows as one stop.
+- `board-comments` talks about a card in threads beside the board, without changing the card.
 
 ## How to get to it (user POV)
 
@@ -58,6 +62,136 @@ every text part). The sidebar starts hidden: click `#toggleSide`. The tokens are
 opens a board saved with a theme and typography of its own and checks it renders in the app's look
 with those fields untouched, that each choice works and undoes, that `setTheme` still replays and
 changes nothing, and that the board follows the app into dark mode live and after a reload.
+
+## Shapes
+
+The rail's "Shape" button (`#shapeBtn`, named "Add a shape", key S) opens a menu (`role="menu"`,
+named "Shapes") with "Rectangle", "Ellipse" and "Diamond (decision)" (KOB-104). Arrow keys move
+through it, Enter adds one, Esc closes it. A shape is a card with `chrome.shape` set: it has a fixed
+size, its words sit in the middle with the caret in them, and it resizes, colours and connects like
+any card. An ellipse or a diamond is drawn by an SVG behind its words (`svg.shapebg`); far out it is
+its outline filled in. The inspector's Selection tab has a "Shape" row (buttons "Card", "Rectangle",
+"Ellipse", "Diamond") for one card or several. Agents give `shape` in `board_add` and `board_edit`'s
+`style` (`none` makes it a card again), and `board_read` returns it.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-shapes.mjs`
+(and `--phone`) makes a diamond from the menu, labels, resizes and connects it, adds an ellipse
+with S, turns a card into a rectangle in the inspector, and reads all of it back from the snapshot
+and after a reload.
+
+## The overview map
+
+The view bar's "Overview map" button (key M, `aria-pressed` while open) shows `#overview` (a region
+named "Overview map") above the view bar: a canvas (`#overviewMap`) with every top-level card as a
+small box and the part of the board in view as a frame (KOB-110). A click or a drag on it puts that
+point in the middle of the view; only the camera moves, and nothing is sent. It is drawn at most once
+a frame, from `camera.apply` and `draw`. Opening the list of keys closes it. On a phone the − and +
+zoom buttons are hidden (a pinch zooms) so the map's button and Find fit the view bar.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-overview.mjs`
+(and `--phone`) opens it on a 2,000-card board, checks it draws the whole board, clicks the board's
+far corner on it and drags back, and checks no card moved and no op was stored.
+
+## Downloading a board
+
+Board actions (shown to everyone who can open the board; Archive board only to editors) offers
+"Download as PNG" and "Download as PDF", and with cards selected "Download selection as PNG" and
+"Download selection as PDF" (KOB-108). `Atlas.exportScene(which)` in `app.js` readies the region: every
+card mounted, none far (boxes), `body.exporting` hiding handles, outlines, image placeholders and faded
+arrow lanes, and `#wires` sized to the region. `src/boards/boardExport.ts` clones `#viewport`, carries the
+canvas's own stylesheets (rules for `html`, `body` and `:root` moved to `.x-html` and `.x-body`, media
+queries settled as the canvas sees them), the fonts and same-origin images inlined, into an SVG that a
+canvas draws; `pdf.ts` wraps the pixels in a one-page PDF (a board pixel is ¾ point, pages at most 200
+inches). Twice the board's size, capped at 16 million pixels for phones: a 2,000-card board takes about
+2.5 seconds. A link's preview picture from another site is left out, and a live widget is drawn as a box
+saying "Live widget".
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-export.mjs`
+(and `--phone`, `--dark`) downloads the whole board as a PNG and a PDF and the two selected cards as a
+PNG, and opens each: its name, its shape against the region, the board's colour in every corner, the
+uploaded picture's colours, ink where the far card and the arrow are, no selection outline, and for the
+PDF `pdfinfo` (one page, the size, the title) and `pdftoppm`. The canvas must be as it was after each.
+
+## Templates
+
+"New board" on the boards list opens a dialog, "New board", whose list "Ways to start" has a button for
+"Blank board" and one per template: "Retrospective", "Project plan" and "Decision flow" (KOB-106), each
+drawn as it opens (`BoardThumbnail` from `templatePreview`). A template is ordinary cards and arrows
+(`src/boards/templates.ts`, fresh ids each time) sent to `boards.create` as the board's JSON, with the
+template's name as the board's; it is laid out as drawn (`flow: false`). Board actions has "Insert
+template" for editors: `MENU.insertTemplate` in `app.js` renames the ids, puts it right of the cards there
+(or at the middle of the view on an empty board), applies it as one step ("Insert Retrospective") that one
+Undo takes back, and selects it. On a board laid out along its arrows (the default for a new blank board)
+the inserted decision flow is laid out with the rest, so it runs left to right. New board is not offered at
+phone width, where boards are made on a computer, but Insert template is.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-templates.mjs`
+(and `--phone`) checks the picker, makes a project plan (six cards, six arrows), edits it and reloads, then
+inserts a retrospective beside it, undoes it in one step, and inserts a decision flow whose Yes and No
+labels are drawn after a reload.
+
+## Frames
+
+A frame names a group of cards (KOB-105). Pick cards (click, shift-click) and press "Frame 2 cards" in the
+bar over them ("Frame this card" for one): the cards are let go and the frame's name, "Frame 1", is a
+focused field (textbox "Frame name") drawn where the frame is, zoomed close first when the board is far
+out. Enter or leaving the field keeps it, Escape keeps the old name. The frame is drawn round its cards
+(`#frames .frame` in `#viewport`, before `#wires`, padded, with room for the name above) wherever they go,
+because it holds card ids, not a place: `board.frames = [{ id, name, members: [{ cardId }] }]`, changed
+whole by the `setFrame` op (in the canvas's OPS and `convex/lib/boardOps.ts`, checked by
+`tests/boardOpsParity.test.ts`). A press on its name picks its cards; a double press renames it. The
+inspector's Board tab lists the frames ("Frames": a name field "Name of frame X", how many cards, "Show X",
+"Remove frame X"), and the Selection tab has a switch "In X" per frame and "Frame these cards". Present
+(`framed()` in `present.js`) makes the stops of a frame's cards one stop where the talk first reaches it,
+framing the whole frame, with the frame's name in the bar (`.pframe`, hidden at phone width like the bar's
+other notes; the name is on the canvas). Downloads take frames in, the selection only frames whose cards are
+all selected. Fit takes the whole of each frame. Agents read frames in `board_read` (`frames: [{ id, name,
+cards }]`) but cannot make them yet. Find and the overview map do not show frames.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-frames.mjs`
+(and `--phone`) frames two cards (one at phone width), names the frame, checks the server's board and the
+frame drawn round them, reloads, presents (the frame is one stop, under its name), then renames it in the
+inspector and undoes that, puts a third card in with the switch, and removes it.
+
+## Comments
+
+Comments on cards (KOB-107) live in their own table, `boardComments` (`hub/convex/boardComments.ts`), never in
+the board: a thread starts with a comment naming its card by id, so it stays on the card wherever it goes.
+Select one card and press "Comment on this card" in the bar over it: the sheet (dialog "Comments on Scope",
+right on a computer, from the bottom on a phone) has a box "Comment on this card" and the card's threads,
+each an article named "Thread by <author>[ on <card>][, resolved]" with Reply (a box named "Reply"), Resolve
+or Reopen, and "Remove comment" ("Remove thread" on a first comment with replies). A reply reopens a resolved
+thread. A card with open threads wears a badge (`#talk .talk`, a button "1 open comment on Scope") over its top
+right corner, the same size on screen at any zoom; pressing it opens that card's threads. Board actions >
+Comments lists every thread, each with "On <card>". Who may comment is the `boards` permission at `comment`:
+for someone who may comment but not edit, the board is view only, a press on a card selects it and a drag pans,
+and the bar over one selected card holds just Comment and Zoom. Agents use `board_comments`, `board_comment`
+and `board_comment_delete`. There are no notifications for comments yet.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-comments.mjs`
+(and `--phone`) comments on a card, checks the server holds it on that card and the board is unchanged,
+drags the card and reloads (the badge follows), then lets Bea in (`person('bea')`, a room code and `boards:
+'comment'`): she replies, resolves, cannot move a card, and starts a thread of her own from the bar. The
+owner's page also checks her changes after a reload, so they are shown to last, not only as they arrive.
+
+## Who is here
+
+People on the same board see each other (KOB-109). The header lists them once someone else is there (list
+"On this board", you first as "Name (you)", each with their name for a screen reader and on hover, up to four
+on a computer and two on a phone, then "+n"). On the canvas, each other person has a colour of their own: a
+pointer with their name where their mouse is (`#people .person`, the same size at any zoom), and a ring round
+the card they have selected (`#people .personring`), so a phone, which has no pointer, still shows where its
+person is. A view-only board selects a card with a press or a tap too. All of it lives in the board's
+presence room (`boardRoom` in `hub/convex/presence.ts`, `hub/src/boards/useBoardPresence.ts`): "here" on
+arrival, every 15 seconds and to newcomers, "at" with the pointer and card, "bye" on leaving (also posted to
+Realtime's broadcast endpoint as the page closes, so a closed tab goes at once). Each message carries a pass
+the server signed for the sender's member id and name together, so nobody can pose as someone else. Nothing is
+stored, and a page that goes silent is dropped after 40 seconds.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-presence.mjs`
+(and `--phone`) opens one board as the owner and as Bea, checks both lists name both, the owner's pointer
+on Bea's board (desktop), each one's selected card ringed on the other's, and that Bea is gone, ring and all,
+once she leaves.
 
 ## The bar over the selection
 
@@ -173,7 +307,8 @@ by the canvas when it draws them. `hub/convex/agentBoards.test.ts` covers the to
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-agent.mjs`
 runs the device kit's MCP server (`hub/public/agent/atlas-mcp.mjs`) as Claude Code does, builds a
 plan board, opens it, edits it while it is open, and checks the canvas, a reload and `board_read`
-agree. The verify app has no Realtime: dispatch `online` on the page to make it refetch the ops.
+agree. The agent's changes reach the open board through the verify server's Realtime stand-in; dispatching
+`online` on the page still makes it refetch at once.
 
 ## Gotchas
 

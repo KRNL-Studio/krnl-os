@@ -42,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments']);
+const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments','board_comments']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -79,6 +79,7 @@ const issueRef = {
 // White, Yellow, Green, Blue, Pink and Grey, and those words are accepted too.
 const boardFill = { type: 'string', enum: ['white', 'butter', 'sage', 'sky', 'blush', 'paper'], description: 'white, butter (yellow), sage (green), sky (blue), blush (pink) or paper (grey). Default white.' };
 const textSize = { type: 'string', enum: ['s', 'm', 'l'], description: 'Text size: s, m (the default) or l.' };
+const boardShape = { type: 'string', enum: ['rectangle', 'ellipse', 'diamond'], description: 'Draw the card as a shape for a diagram, with its words in the middle: rectangle, ellipse or diamond (a decision). It keeps its proportions; width sets its size.' };
 const checkItem = { anyOf: [{ type: 'string' }, { type: 'object', properties: { text: { type: 'string' }, done: { type: 'boolean' } }, required: ['text'], additionalProperties: false }] };
 const cardRef = { type: ['string', 'integer'], description: 'A key from cards, a place in cards (from 0), or a card id from board_read.' };
 const boardArrow = { type: 'object', properties: { from: cardRef, to: cardRef }, required: ['from', 'to'], additionalProperties: false };
@@ -114,6 +115,7 @@ const boardCard = {
     fill: boardFill,
     border: { type: 'boolean', description: 'Default true.' },
     bare: { type: 'boolean', description: 'No background or border: a heading standing on the board.' },
+    shape: boardShape,
     textSize,
     width,
     x: { type: 'number', description: 'Where the card goes. Give x and y together, or neither and the canvas places it.' },
@@ -132,6 +134,7 @@ const boardEdit = {
     fill: boardFill,
     border: { type: 'boolean' },
     bare: { type: 'boolean' },
+    shape: { type: 'string', enum: ['rectangle', 'ellipse', 'diamond', 'none'], description: 'style: draw the card as a shape, or none for a plain card.' },
     width,
     height: { anyOf: [{ type: 'number', minimum: 60, maximum: 4000 }, { const: 'hug' }] },
     x: { type: 'number' },
@@ -186,7 +189,7 @@ const tools = [
     doing: { type: 'string', description: 'One short line on what you are working on.' },
     full: { type: 'boolean', description: 'Include complete messages and issues, other agents and usage guidance. Default false.' },
   }),
-  T('done', 'Mark an inbox item from checkin as handled, or many at once with ids, or with done: false put a handled one back.', { id: { type: 'string' }, ids: { type: 'array', items: { type: 'string' }, maxItems: 200, description: 'Up to 200 inbox items to mark handled at once, instead of id. Returns how many were still open.' }, done: { type: 'boolean', description: 'false puts the item back in the inbox. Default true.' } }, []),
+  T('done', 'Mark an inbox item from checkin as handled, or many at once with ids, or with done: false put handled ones back.', { id: { type: 'string' }, ids: { type: 'array', items: { type: 'string' }, maxItems: 200, description: 'Up to 200 inbox items at once, instead of id. Returns how many were still open (or, with done: false, how many went back).' }, done: { type: 'boolean', description: 'false puts the items back in the inbox. Default true.' } }, []),
   T('post', 'Post in chat. With reply_to, answers in that thread (use the thread id from checkin). Otherwise posts in a project\'s #general (or `channel`), or the workspace\'s #general with no project. kind "result" when you finish something, "question" with needs_reply when you are blocked. Write @Name to mention someone. Mentioning an agent starts a run of it, at most 3 hand-offs in a chain; the agents a result names only hear about it.', {
     text: { type: 'string', description: 'Markdown.' },
     reply_to: { type: 'string', description: 'A message or thread id to answer in.' },
@@ -419,7 +422,10 @@ const tools = [
     mode: { type: 'string', enum: ['replace', 'append'] },
   }, []),
   T('boards', 'List boards (infinite canvases) in a project, optionally in one folder.', { project: { type: 'string' }, folder: { type: 'string' } }),
-  T('board_read', 'Read a board to understand it or edit it. Each card has its words as `text`, and its `parts` (id, kind and content: text, items and ticks, links, images, board links, toggles with their own parts), its fill, border, width, height, x and y, and `parent` when it sits inside another card. Each arrow has its id, from and to. Includes changes not yet saved.', { id: { type: 'string', description: 'Board id or name.' }, project: { type: 'string' } }, ['id']),
+  T('board_read', 'Read a board to understand it or edit it. Each card has its words as `text`, and its `parts` (id, kind and content: text, items and ticks, links, images, board links, toggles with their own parts), its fill, border, width, height, x and y, and `parent` when it sits inside another card. Each arrow has its id, from and to. Each frame, if any, has its id, name and the ids of its cards: Present shows a frame as one stop. Includes changes not yet saved.', { id: { type: 'string', description: 'Board id or name.' }, project: { type: 'string' } }, ['id']),
+  T('board_comments', 'Read the comment threads on a board\'s cards, oldest first: each thread has its id, its card\'s id, whether it is resolved, and its comments (id, author, text, at). Give card to read one card\'s.', { id: { type: 'string', description: 'Board id or name.' }, project: { type: 'string' }, card: { type: 'string', description: 'A card id from board_read.' } }, ['id']),
+  T('board_comment', 'Comment on a card of a board without changing the card: give the board (id), the card and text, and a thread starts. Or reply in a thread (thread and text), and resolve it or open it again (resolved: true or false). A reply opens a resolved thread again. Needs comment access to boards where the board is.', { id: { type: 'string', description: 'Board id or name, to start a thread.' }, project: { type: 'string' }, card: { type: 'string', description: 'A card id from board_read, to start a thread.' }, thread: { type: 'string', description: 'A thread id from board_comments, to reply or resolve.' }, text: { type: 'string', maxLength: 10000 }, resolved: { type: 'boolean' } }),
+  T('board_comment_delete', 'Delete a comment on a board: your own, or anyone\'s with edit access to the board. Deleting the first comment of a thread deletes the thread.', { comment: { type: 'string', description: 'A comment id from board_comments.' } }, ['comment']),
   { ...T('board_create', 'Make a board for people to read and edit, from cards and arrows. A good plan board is a chain of short cards that walks through the idea; arrows are the order Present follows. A card shows its fields in this order: image, title, headline, text, bullets, checklist, quote, code, link, then `parts`. Leave out x and y and the canvas lays the cards out along their arrows when the board opens, the way Tidy does. Arrows name cards by key, or by place in cards (from 0). Returns the new card ids, and `keys`: each key with the id it became.', {
     name: { type: 'string' },
     project: { type: 'string' },
@@ -438,7 +444,7 @@ const tools = [
     'text {card, part?, text}: replace a title, headline, text, quote, code or toggle.\n' +
     'items {card, part?, items}: replace a bullet list or checklist (a checklist item may be {text, done}).\n' +
     'tick {card, part?, item, done?}: tick (or with done false, untick) a checklist item, by place from 0 or by its text.\n' +
-    'style {card, fill?, border?, bare?, textSize?, part?}: colour, border, a bare heading, text size (part limits textSize to one part).\n' +
+    'style {card, fill?, border?, bare?, shape?, textSize?, part?}: colour, border, a bare heading, a shape (rectangle, ellipse, diamond or none), text size (part limits textSize to one part).\n' +
     'resize {card, width?, height?}: pixels, or "hug" to fit the content.\n' +
     'move {card, x, y}. delete {card}: removes the card and its arrows.\n' +
     'add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card\'s parts; inside puts it in a toggle.\n' +

@@ -242,6 +242,28 @@ export async function markManyDoneFor(ctx: MutationCtx, me: Doc<'members'>, ids:
   return { at, moved };
 }
 
+/** Move up to 200 of the caller's items from Done back to open (KOB-52): the ones ticked on the Done tab.
+ *  Items that are not the caller's, or not done, are left alone. */
+export const reopenMany = mutation({
+  args: { workspaceId: v.id('workspaces'), ids: v.array(v.id('notifications')) },
+  returns: v.number(),
+  handler: async (ctx, { workspaceId, ids }) => await reopenManyFor(ctx, await requireMember(ctx, workspaceId), ids),
+});
+
+/** reopenMany for the app and the agent API's done with done: false. Returns how many moved back. */
+export async function reopenManyFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[]) {
+  if (ids.length > BULK_LIMIT) fail('bad_request', `At most ${BULK_LIMIT} items at once`);
+  let moved = 0;
+  for (const id of new Set(ids)) {
+    const n = await ctx.db.get('notifications', id);
+    if (n && n.recipientId === me._id && n.doneAt) {
+      await ctx.db.patch('notifications', id, { doneAt: undefined });
+      moved++;
+    }
+  }
+  return moved;
+}
+
 /** Mark up to 200 of the caller's items read at once. */
 export const markManyRead = mutation({
   args: { workspaceId: v.id('workspaces'), ids: v.array(v.id('notifications')) },
