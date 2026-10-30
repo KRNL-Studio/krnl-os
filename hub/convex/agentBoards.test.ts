@@ -438,3 +438,56 @@ test('a person connected over OAuth with write access can build and edit boards;
   ).rejects.toThrow(/write scope/);
   expect(owner).toBeTruthy();
 });
+
+test('an agent draws a decision diagram with shapes, changes one and reads them back (KOB-104)', async () => {
+  const { t, agent, read, ops } = await world();
+  const made = await agent('board_create', {
+    name: 'Release flow',
+    cards: [
+      { key: 'start', text: 'Build ready', shape: 'ellipse' },
+      { key: 'ask', text: 'Tests pass?', shape: 'diamond', width: 330, fill: 'yellow' },
+      { key: 'ship', text: 'Ship it', shape: 'rectangle' },
+      { key: 'note', text: 'A plain card' },
+    ],
+    arrows: [
+      { from: 'start', to: 'ask' },
+      { from: 'ask', to: 'ship' },
+    ],
+  });
+  const board = await read('board_read', { id: made.id });
+  const card = (key: string) => board.cards.find((c: any) => c.id === made.keys[key]);
+  expect(card('start')).toMatchObject({ shape: 'ellipse', width: 200, height: 120 });
+  // A wider diamond keeps its proportions.
+  expect(card('ask')).toMatchObject({ shape: 'diamond', width: 330, height: 225, fill: 'butter' });
+  expect(card('ship')).toMatchObject({ shape: 'rectangle', width: 200, height: 110 });
+  expect(card('note').shape).toBeUndefined();
+  expect(board.arrows).toHaveLength(2);
+
+  const start = await t.run(async (ctx) => (await ctx.db.get('boards', made.id))!.board);
+  const before = (await ops(made.id)).length;
+  await agent('board_edit', {
+    id: made.id,
+    edits: [
+      { op: 'style', card: made.keys.note, shape: 'diamond' },
+      { op: 'style', card: made.keys.start, shape: 'none' },
+      { op: 'style', card: made.keys.ship, shape: 'rectangle' },
+    ],
+  });
+  const after = await read('board_read', { id: made.id });
+  const now = (key: string) => after.cards.find((c: any) => c.id === made.keys[key]);
+  expect(now('note').shape).toBe('diamond');
+  expect(now('start').shape).toBeUndefined();
+  // The same shape again is no change, so it writes nothing.
+  const stored = (await ops(made.id)).slice(before);
+  expect(stored).toHaveLength(2);
+  // Undone, the board is as it was, shape and all.
+  const undone = replayBoard(start, [...stored.map((o) => o.op), ...[...stored].reverse().map((o) => o.inv)]);
+  expect(withoutNulls(undone)).toEqual(withoutNulls(replayBoard(start, [])));
+
+  await expect(agent('board_add', { id: made.id, cards: [{ text: 'x', shape: 'star' }] })).rejects.toThrow(
+    /cards\[0\]\.shape: must be one of rectangle, ellipse, diamond, not/,
+  );
+  await expect(agent('board_add', { id: made.id, cards: [{ text: 'x', shape: 'ellipse', bare: true }] })).rejects.toThrow(
+    /no outline to draw a shape with/,
+  );
+});

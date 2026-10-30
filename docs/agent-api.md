@@ -1228,7 +1228,7 @@ Change what is on a board. `edits` is a list of {op, …}, applied in order, all
 text {card, part?, text}: replace a title, headline, text, quote, code or toggle.
 items {card, part?, items}: replace a bullet list or checklist (a checklist item may be {text, done}).
 tick {card, part?, item, done?}: tick (or with done false, untick) a checklist item, by place from 0 or by its text.
-style {card, fill?, border?, bare?, textSize?, part?}: colour, border, a bare heading, text size (part limits textSize to one part).
+style {card, fill?, border?, bare?, shape?, textSize?, part?}: colour, border, a bare heading, a shape (rectangle, ellipse, diamond or none), text size (part limits textSize to one part).
 resize {card, width?, height?}: pixels, or "hug" to fit the content.
 move {card, x, y}. delete {card}: removes the card and its arrows.
 add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card's parts; inside puts it in a toggle.

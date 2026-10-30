@@ -24,6 +24,18 @@ const FILLS = {
 };
 const NOTE_COLOURS = [['white', 'White'], ['butter', 'Yellow'], ['sage', 'Green'], ['sky', 'Blue'], ['blush', 'Pink'], ['paper', 'Grey']];
 
+/* Shapes for diagrams (KOB-104). A shape is a card drawn as its outline, with its words in the middle, so it
+   resizes, takes a colour and connects like any card. A card without one is the usual box. */
+const SHAPES = [['rectangle', 'Rectangle'], ['ellipse', 'Ellipse'], ['diamond', 'Diamond']];
+const SHAPE_SIZE = { rectangle: [200, 110], ellipse: [200, 120], diamond: [220, 150] };
+const shapeOf = c => (SHAPES.some(([s]) => s === c.chrome.shape) ? c.chrome.shape : null);
+const SHAPE_ICONS = {
+  card: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 10h8M8 14h5"/>',
+  rectangle: '<rect x="3" y="6" width="18" height="12" rx="1"/>',
+  ellipse: '<ellipse cx="12" cy="12" rx="9" ry="6.5"/>',
+  diamond: '<path d="M12 3 21 12 12 21 3 12Z"/>',
+};
+
 /* Text comes in three sizes, and that is the only choice about type. What a board
    carries from before (a theme, a font, a weight, a number for a size, a tone, an
    alignment) stays in it as it was and no longer changes how anything looks. */
@@ -507,7 +519,7 @@ const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
 const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard', 'selectAll',
   'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
   'toggleFlow', 'togglePush', 'toggleWrap', 'newWidget', 'reveal', 'inspect', 'reverseArrow', 'zoomSelection', 'connect',
-  'labelArrow']);
+  'labelArrow', 'shapes']);
 const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
 
 const LABELS = {
@@ -1775,9 +1787,11 @@ const showsFar = (c) => allCmps(c).some(({ cmp }) => cmp.kind === 'image' || cmp
 
 function cardHTML(c, nested = false, placed = !nested) {
   const chrome = c.chrome.background || c.chrome.border;
+  const shape = shapeOf(c);
   const cls = ['card',
     c.chrome.background ? 'bg' : '', c.chrome.border ? 'bd' : '',
     chrome ? '' : 'bare',
+    shape ? `shape shape-${shape}` : '',
     Atlas.sel.cardId === c.id ? 'sel' : '',
     Atlas.picked.has(c.id) ? 'picked' : '',
     c.height.mode === 'fixed' ? 'hfixed' : '',
@@ -1809,7 +1823,11 @@ function cardHTML(c, nested = false, placed = !nested) {
       ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" title="Drag to connect"></div>`).join('')
     : '';
 
+  // An ellipse or a diamond is drawn behind the card's words; a rectangle is the card's own box.
+  const outline = shape === 'ellipse' ? '<ellipse cx="50" cy="50" rx="49.5" ry="49.5"/>'
+    : shape === 'diamond' ? '<path d="M50 .5 99.5 50 50 99.5 .5 50Z"/>' : '';
   return `<div id="${attrEsc(c.id)}" class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
+    ${outline ? `<svg class="shapebg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${outline}</svg>` : ''}
     ${c.height.mode === 'fixed' ? '<div class="cbody">' : ''}${c.components.map(k =>
       componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected && !window.READONLY)).join('')}
     ${kids}${c.height.mode === 'fixed' ? '</div>' : ''}${adder}${handles}
@@ -1845,7 +1863,7 @@ const LOOK = 'krnl-1';
 
 /** What a card's measured size depends on. */
 function sizeKey(c) {
-  const own = x => [x.width, x.height, x.chrome.background, x.chrome.border,
+  const own = x => [x.width, x.height, x.chrome.background, x.chrome.border, x.chrome.shape,
                     // Everything a part shows: an accordion's body and a link's preview grow it too.
                     allCmps(x).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.done, cmp.open,
                                                  textSize(cmp), cmp.height, cmp.body, cmp.url, cmp.title,
@@ -2967,6 +2985,14 @@ function colourHTML(cards) {
   </div></div>`;
 }
 
+function shapeHTML(cards) {
+  const kinds = new Set(cards.map(c => shapeOf(c) || 'card'));
+  const one = kinds.size === 1 ? [...kinds][0] : null;
+  return `<div class="sec"><h3>Shape</h3><div class="seg">${[['card', 'Card'], ...SHAPES].map(([v, name]) =>
+    `<button class="b ico ${one === v ? 'on' : ''}" data-shape="${v}" aria-label="${name}" aria-pressed="${one === v}" title="${name}"><svg viewBox="0 0 24 24" aria-hidden="true">${SHAPE_ICONS[v]}</svg></button>`).join('')}
+  </div></div>`;
+}
+
 function borderHTML(cards) {
   const on = cards.every(c => c.chrome.border);
   return `<div class="sec"><div class="field"><label for="borderSwitch" class="wide">Border</label>
@@ -2994,6 +3020,13 @@ function applyOps(ops, label) {
 function setFill(fill) {
   applyOps(actedOn().map(card => ({ type: 'setChrome', cardId: card.id, patch: { background: true, fill } })), 'Card colour');
 }
+/** A card becomes a shape, or a card again ('card'). */
+function setShape(v) {
+  const want = v === 'card' ? null : v;
+  applyOps(actedOn().filter(card => shapeOf(card) !== want).map(card => want
+    ? { type: 'setChrome', cardId: card.id, patch: { shape: want } }
+    : { type: 'setChrome', cardId: card.id, patch: {}, unset: ['shape'] }), 'Card shape');
+}
 function toggleBorder() {
   const cards = actedOn();
   const on = !cards.every(card => card.chrome.border);
@@ -3011,6 +3044,7 @@ function selectionPanel() {
     return `<div class="sec"><h3 class="title">${cards.length} cards selected</h3>
       <div class="muted">Drag one to move them all. Shift-click adds or removes a card, and Esc lets go.</div></div>
       ${colourHTML(cards)}
+      ${shapeHTML(cards)}
       ${borderHTML(cards)}
       ${textSizeHTML()}
       <div class="sec row">
@@ -3053,6 +3087,7 @@ function selectionPanel() {
 
   return `
   ${colourHTML([c])}
+  ${shapeHTML([c])}
   ${borderHTML([c])}
   ${textSizeHTML()}
 
@@ -3164,6 +3199,7 @@ function wireSidebar() {
   const body = document.getElementById('body');
   const c = () => Atlas.sc, k = () => Atlas.sk;
   body.querySelectorAll('[data-fill]').forEach(b => b.onclick = () => setFill(b.dataset.fill));
+  body.querySelectorAll('[data-shape]').forEach(b => b.onclick = () => setShape(b.dataset.shape));
   const border = body.querySelector('[data-border]');
   if (border) border.onclick = toggleBorder;
   body.querySelectorAll('[data-textsize]').forEach(b => b.onclick = () => setTextSize(b.dataset.textsize));
@@ -3366,14 +3402,7 @@ const MENU = {
     if ('text' in cmp && (kind === 'text' || kind === 'title' || kind === 'quote')) cmp.text = '';
     // A heading stands on the board by itself; everything else sits on a card.
     const bare = kind === 'title';
-    // Under the card you are on, like the next line in a document; otherwise in
-    // the middle of the view. Either way, never on top of another card.
-    measure();
-    const from = Atlas.sc && Atlas.board.cards.includes(Atlas.sc) ? Atlas.sc : null;
-    const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
-    let x = from ? from.x : mid.x - DEFAULT_W / 2;
-    let y = from ? from.y + (from._h || 120) + 24 : mid.y - 40;
-    y = clearY(x, y);
+    const { x, y } = newCardPlace(DEFAULT_W);
     const card = blankCard(x, y);
     card.components = [cmp];
     if (bare) card.chrome = { ...card.chrome, background: false, border: false };
@@ -3386,6 +3415,21 @@ const MENU = {
       document.querySelector(`#viewport [data-k="${CSS.escape(cmp.id)}"] input.urlin`)?.focus());
     else typeIn(card.id);
   },
+  /** A shape with the caret in it, ready for its label (KOB-104). */
+  addShape: (shape) => {
+    if (!SHAPE_SIZE[shape]) return;
+    const [w, h] = SHAPE_SIZE[shape];
+    const { x, y } = newCardPlace(w);
+    const card = blankCard(x, y);
+    card.width = { mode: 'fixed', value: w };
+    card.height = { mode: 'fixed', value: h };
+    card.chrome = { ...card.chrome, shape };
+    Atlas.apply({ type: 'createCard', parentId: null, card }, { label: 'Add ' + shape });
+    Atlas.select(card.id, card.components[0].id);
+    camera.reveal(Atlas.card(card.id));
+    typeIn(card.id);
+  },
+  shapes: () => openShapeMenu(),
   /* Duplicating several cards copies the arrows between them too, so a group comes
      out wired the way it went in. The copies are what is selected afterwards. */
   duplicate: () => {
@@ -3696,6 +3740,59 @@ function visibleCentre() {
 }
 
 /** A card holding one empty line, ready to be written in. */
+/** Where a new card goes: under the card you are on, like the next line in a document, otherwise in the
+ *  middle of the view. Either way, never on top of another card. */
+function newCardPlace(w) {
+  measure();
+  const from = Atlas.sc && Atlas.board.cards.includes(Atlas.sc) ? Atlas.sc : null;
+  const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
+  const x = from ? from.x : mid.x - w / 2;
+  const y = from ? from.y + (from._h || 120) + 24 : mid.y - 40;
+  return { x, y: clearY(x, y) };
+}
+
+/* The rail's Shape button opens a short menu of shapes beside it (KOB-104). Arrow keys move through it,
+   Enter or a click adds one, and Esc or a click elsewhere closes it. */
+function openShapeMenu() {
+  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+  if (!btn || !menu || window.READONLY) return;
+  if (!menu.hidden) { closeShapeMenu(); return; }
+  const r = btn.getBoundingClientRect();
+  menu.hidden = false;
+  const narrow = innerWidth <= 640;
+  menu.style.left = (narrow ? Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8)) : r.right + 8) + 'px';
+  menu.style.top = (narrow ? r.top - menu.offsetHeight - 8 : r.top) + 'px';
+  btn.setAttribute('aria-expanded', 'true');
+  menu.querySelector('[role="menuitem"]')?.focus();
+}
+function closeShapeMenu(refocus = true) {
+  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  btn?.setAttribute('aria-expanded', 'false');
+  if (refocus) btn?.focus();
+}
+function wireShapeMenu() {
+  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+  if (!btn || !menu) return;
+  btn.onclick = () => openShapeMenu();
+  menu.querySelectorAll('[data-shape-add]').forEach(b => b.onclick = () => {
+    closeShapeMenu(false);
+    MENU.addShape(b.dataset.shapeAdd);
+  });
+  menu.addEventListener('keydown', (e) => {
+    const items = [...menu.querySelectorAll('[role="menuitem"]')];
+    const at = items.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeShapeMenu(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); items[(at + 1) % items.length].focus(); }
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); items[(at - 1 + items.length) % items.length].focus(); }
+    else if (e.key === 'Tab') closeShapeMenu(false);
+  });
+  addEventListener('pointerdown', (e) => {
+    if (!menu.hidden && !menu.contains(e.target) && !btn.contains(e.target)) closeShapeMenu(false);
+  }, true);
+}
+
 function blankCard(bx, by) {
   return newCard({ x: Math.round(bx), y: Math.round(by),
                    components: [{ ...newComponent('text'), text: '' }] });
@@ -4948,6 +5045,7 @@ const BINDINGS = [
   { cmd: 'add:bullets', key: 'l' },
   { cmd: 'add:checklist', key: 'k' },
   { cmd: 'add:image', key: 'i' },
+  { cmd: 'shapes', key: 's' },
   { cmd: 'newCard', key: 'enter', mod: true },
   { cmd: 'duplicate', key: 'd', mod: true },
   { cmd: 'selectAll', key: 'a', mod: true },
@@ -4998,6 +5096,8 @@ function labelShortcuts() {
     if (base) el.setAttribute('title', key ? `${base} (${key})` : base);
   };
   document.querySelectorAll('#tools [data-tool]').forEach(el => label(el, 'add:' + el.dataset.tool));
+  const shapes = document.getElementById('shapeBtn');
+  if (shapes) label(shapes, 'shapes');
   document.querySelectorAll('#status [data-act]').forEach(el => label(el, el.dataset.act));
   const side = document.getElementById('toggleSide');
   if (side) label(side, 'toggleSide');
@@ -5032,6 +5132,7 @@ const KEYS = [
     ['Add a list', 'add:bullets'],
     ['Add a checklist', 'add:checklist'],
     ['Add an image', 'add:image'],
+    ['Add a shape', 'shapes'],
     ['New card', 'newCard'],
     ['Duplicate', 'duplicate'],
     ['Connect to another card', 'connect'],
@@ -5324,6 +5425,7 @@ async function boot() {
   document.getElementById('keysHead').onclick = () => showKeys();
   document.getElementById('keysBtn').onclick = () => showKeys();
   document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
+  wireShapeMenu();
   wireFind();
   labelShortcuts();
 

@@ -19,7 +19,7 @@
   --tab-on-bg: color-mix(in oklch, var(--input) 30%, transparent); --tab-on-border: var(--input); --tab-on-shadow: none;
   --field-bg: color-mix(in oklch, var(--input) 30%, transparent);
 }
-.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, .adder, .grip {
+.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, #shapeMenu, .adder, .grip {
   background: var(--popover); color: var(--foreground);
   border-radius: 10px; box-shadow: var(--elev-1);
 }
@@ -41,6 +41,15 @@
 #tools svg circle[r="1"] { fill: currentColor; }
 #tools hr { border: 0; height: 1px; margin: 2px 6px; background: var(--border); }
 body.readonly #tools, body.presenting #tools { display: none; }
+#shapeMenu { position: fixed; z-index: 45; display: flex; flex-direction: column; gap: 2px; padding: 4px; min-width: 180px; }
+#shapeMenu[hidden] { display: none; }
+#shapeMenu button {
+  display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 8px;
+  font-size: 13px; font-weight: 500; color: var(--foreground); text-align: left;
+}
+#shapeMenu button:hover, #shapeMenu button:focus-visible { background: var(--muted); }
+#shapeMenu svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; }
+body.readonly #shapeMenu, body.presenting #shapeMenu { display: none; }
 
 /* ---------------------------------------------------------------- ghost buttons
    The status bar, the present bar and the strip under a card: quiet until hovered. */

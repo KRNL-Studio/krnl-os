@@ -59,6 +59,22 @@ opens a board saved with a theme and typography of its own and checks it renders
 with those fields untouched, that each choice works and undoes, that `setTheme` still replays and
 changes nothing, and that the board follows the app into dark mode live and after a reload.
 
+## Shapes
+
+The rail's "Shape" button (`#shapeBtn`, named "Add a shape", key S) opens a menu (`role="menu"`,
+named "Shapes") with "Rectangle", "Ellipse" and "Diamond (decision)" (KOB-104). Arrow keys move
+through it, Enter adds one, Esc closes it. A shape is a card with `chrome.shape` set: it has a fixed
+size, its words sit in the middle with the caret in them, and it resizes, colours and connects like
+any card. An ellipse or a diamond is drawn by an SVG behind its words (`svg.shapebg`); far out it is
+its outline filled in. The inspector's Selection tab has a "Shape" row (buttons "Card", "Rectangle",
+"Ellipse", "Diamond") for one card or several. Agents give `shape` in `board_add` and `board_edit`'s
+`style` (`none` makes it a card again), and `board_read` returns it.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-shapes.mjs`
+(and `--phone`) makes a diamond from the menu, labels, resizes and connects it, adds an ellipse
+with S, turns a card into a rectangle in the inspector, and reads all of it back from the snapshot
+and after a reload.
+
 ## The bar over the selection
 
 Selecting a card, several cards or an arrow puts a toolbar just above it (`#selbar`, role

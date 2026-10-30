@@ -49,6 +49,8 @@ const FILL_WORDS: Record<string, string> = {
   ink: 'paper',
 };
 const TEXT_SIZES = ['s', 'm', 'l'] as const;
+/** Shapes for diagrams (KOB-104), with the size the canvas gives a new one: [width, height]. */
+const SHAPES: Record<string, [number, number]> = { rectangle: [200, 110], ellipse: [200, 120], diamond: [220, 150] };
 /** Parts whose words have a size (the canvas's TEXT_KINDS). */
 const SIZED = new Set(['title', 'headline', 'text', 'bullets', 'checklist', 'quote', 'code', 'accordion', 'toggle']);
 /** Parts with one piece of text, and how long it may be. */
@@ -157,6 +159,14 @@ function sizeAt(o: Obj, k: string, where: string): 's' | 'm' | 'l' | undefined {
   if (!has(o, k)) return undefined;
   if (!(TEXT_SIZES as readonly unknown[]).includes(o[k])) bad(`${where}.${k}`, `must be s, m or l, not ${shown(o[k])}`);
   return o[k] as 's' | 'm' | 'l';
+}
+/** A shape's name; `none` too where a card can stop being one. */
+function shapeAt(o: Obj, k: string, where: string, none = false): string | undefined {
+  if (!has(o, k)) return undefined;
+  const word = typeof o[k] === 'string' ? o[k].trim().toLowerCase() : '';
+  if (!Object.prototype.hasOwnProperty.call(SHAPES, word) && !(none && word === 'none'))
+    bad(`${where}.${k}`, `must be one of ${Object.keys(SHAPES).join(', ')}${none ? ' or none' : ''}, not ${shown(o[k])}`);
+  return word;
 }
 /** A width or height: pixels, or "hug" to fit the content. */
 function extentAt(
@@ -323,6 +333,7 @@ const CARD_FIELDS = [
   'fill',
   'border',
   'bare',
+  'shape',
   'textSize',
   'width',
   'x',
@@ -374,7 +385,17 @@ export function cardFrom(spec: Obj, where: string, lookups: PartLookups): NewCar
   const bare = boolAt(spec, 'bare', where) ?? false;
   const border = boolAt(spec, 'border', where);
   if (bare && border) bad(`${where}.border`, 'a bare card has no border; leave border out');
-  const width = extentAt(spec, 'width', where, MIN_WIDTH, MAX_WIDTH) ?? { mode: 'fixed', value: DEFAULT_WIDTH };
+  const shape = shapeAt(spec, 'shape', where);
+  if (shape && bare) bad(`${where}.shape`, 'a bare card has no outline to draw a shape with; leave bare out');
+  const width =
+    extentAt(spec, 'width', where, MIN_WIDTH, MAX_WIDTH) ?? { mode: 'fixed', value: shape ? SHAPES[shape][0] : DEFAULT_WIDTH };
+  // A shape keeps its proportions: a wider one is taller too.
+  const height = shape
+    ? {
+        mode: 'fixed',
+        value: Math.round(((width.mode === 'fixed' ? width.value : SHAPES[shape][0]) * SHAPES[shape][1]) / SHAPES[shape][0]),
+      }
+    : { mode: 'hug' };
   const x = numberAt(spec, 'x', where, -MAX_COORD, MAX_COORD);
   const y = numberAt(spec, 'y', where, -MAX_COORD, MAX_COORD);
   if ((x === undefined) !== (y === undefined))
@@ -386,11 +407,12 @@ export function cardFrom(spec: Obj, where: string, lookups: PartLookups): NewCar
       id: rid('c'),
       ...(x !== undefined ? { x, y } : {}),
       width,
-      height: { mode: 'hug' },
+      height,
       chrome: {
         background: !bare,
         border: bare ? false : (border ?? true),
         fill: fillAt(spec, 'fill', where) ?? 'white',
+        ...(shape ? { shape } : {}),
       },
       components: parts,
       children: [],
@@ -579,7 +601,7 @@ const EDIT_FIELDS: Record<string, string[]> = {
   text: ['card', 'part', 'text'],
   items: ['card', 'part', 'items'],
   tick: ['card', 'part', 'item', 'done'],
-  style: ['card', 'part', 'fill', 'border', 'bare', 'textSize'],
+  style: ['card', 'part', 'fill', 'border', 'bare', 'shape', 'textSize'],
   resize: ['card', 'width', 'height'],
   move: ['card', 'x', 'y'],
   delete: ['card'],
@@ -792,12 +814,24 @@ export async function applyEdit(
       const border = boolAt(e, 'border', where);
       const bare = boolAt(e, 'bare', where);
       const size = sizeAt(e, 'textSize', where);
-      if (fill === undefined && border === undefined && bare === undefined && size === undefined)
-        bad(where, 'give at least one of fill, border, bare or textSize');
+      const shape = shapeAt(e, 'shape', where, true);
+      if (fill === undefined && border === undefined && bare === undefined && shape === undefined && size === undefined)
+        bad(where, 'give at least one of fill, border, bare, shape or textSize');
       if (has(e, 'part') && size === undefined)
         bad(`${where}.part`, 'only textSize changes one part; the rest is the whole card');
       if (bare && (fill !== undefined || border))
         bad(where, 'a bare card has no colour or border; leave fill and border out');
+      if (bare && shape && shape !== 'none') bad(where, 'a bare card has no outline to draw a shape with');
+      if (shape !== undefined) {
+        const was = isObject(card.chrome) && typeof card.chrome.shape === 'string' ? card.chrome.shape : 'none';
+        if (shape !== was)
+          w.apply(
+            shape === 'none'
+              ? { type: 'setChrome', cardId: card.id, patch: {}, unset: ['shape'] }
+              : { type: 'setChrome', cardId: card.id, patch: { shape } },
+            'Card shape',
+          );
+      }
       const patch: Obj = {};
       if (fill !== undefined) Object.assign(patch, { background: true, fill });
       if (border !== undefined) patch.border = border;
@@ -987,6 +1021,7 @@ export function readBoard(board: BoardNode) {
         fill,
         border: chrome.border !== false,
         ...(chrome.background === false ? { bare: true } : {}),
+        ...(typeof chrome.shape === 'string' && Object.prototype.hasOwnProperty.call(SHAPES, chrome.shape) ? { shape: chrome.shape } : {}),
         parts,
       });
       walk(c.children, String(c.id), depth + 1);

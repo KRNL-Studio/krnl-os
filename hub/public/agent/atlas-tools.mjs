@@ -79,6 +79,7 @@ const issueRef = {
 // White, Yellow, Green, Blue, Pink and Grey, and those words are accepted too.
 const boardFill = { type: 'string', enum: ['white', 'butter', 'sage', 'sky', 'blush', 'paper'], description: 'white, butter (yellow), sage (green), sky (blue), blush (pink) or paper (grey). Default white.' };
 const textSize = { type: 'string', enum: ['s', 'm', 'l'], description: 'Text size: s, m (the default) or l.' };
+const boardShape = { type: 'string', enum: ['rectangle', 'ellipse', 'diamond'], description: 'Draw the card as a shape for a diagram, with its words in the middle: rectangle, ellipse or diamond (a decision). It keeps its proportions; width sets its size.' };
 const checkItem = { anyOf: [{ type: 'string' }, { type: 'object', properties: { text: { type: 'string' }, done: { type: 'boolean' } }, required: ['text'], additionalProperties: false }] };
 const cardRef = { type: ['string', 'integer'], description: 'A key from cards, a place in cards (from 0), or a card id from board_read.' };
 const boardArrow = { type: 'object', properties: { from: cardRef, to: cardRef }, required: ['from', 'to'], additionalProperties: false };
@@ -114,6 +115,7 @@ const boardCard = {
     fill: boardFill,
     border: { type: 'boolean', description: 'Default true.' },
     bare: { type: 'boolean', description: 'No background or border: a heading standing on the board.' },
+    shape: boardShape,
     textSize,
     width,
     x: { type: 'number', description: 'Where the card goes. Give x and y together, or neither and the canvas places it.' },
@@ -132,6 +134,7 @@ const boardEdit = {
     fill: boardFill,
     border: { type: 'boolean' },
     bare: { type: 'boolean' },
+    shape: { type: 'string', enum: ['rectangle', 'ellipse', 'diamond', 'none'], description: 'style: draw the card as a shape, or none for a plain card.' },
     width,
     height: { anyOf: [{ type: 'number', minimum: 60, maximum: 4000 }, { const: 'hug' }] },
     x: { type: 'number' },
@@ -436,7 +439,7 @@ const tools = [
     'text {card, part?, text}: replace a title, headline, text, quote, code or toggle.\n' +
     'items {card, part?, items}: replace a bullet list or checklist (a checklist item may be {text, done}).\n' +
     'tick {card, part?, item, done?}: tick (or with done false, untick) a checklist item, by place from 0 or by its text.\n' +
-    'style {card, fill?, border?, bare?, textSize?, part?}: colour, border, a bare heading, text size (part limits textSize to one part).\n' +
+    'style {card, fill?, border?, bare?, shape?, textSize?, part?}: colour, border, a bare heading, a shape (rectangle, ellipse, diamond or none), text size (part limits textSize to one part).\n' +
     'resize {card, width?, height?}: pixels, or "hug" to fit the content.\n' +
     'move {card, x, y}. delete {card}: removes the card and its arrows.\n' +
     'add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card\'s parts; inside puts it in a toggle.\n' +

@@ -6,7 +6,10 @@
    and its stylesheets): tests/boardPreview.test.ts reads them from there, and the board-preview
    journey checks each box lands on its card. */
 
-export type PreviewCard = { x: number; y: number; w: number; h: number; fill: string | null; border: boolean };
+/** A shape (KOB-104) is drawn as its outline; a card without one is a rounded box. */
+export type PreviewShape = 'rectangle' | 'ellipse' | 'diamond';
+export type PreviewCard = { x: number; y: number; w: number; h: number; fill: string | null; border: boolean; shape?: PreviewShape };
+const SHAPES = new Set<unknown>(['rectangle', 'ellipse', 'diamond']);
 export type PreviewView = { width: number; height: number; readonly: boolean; sideOpen: boolean; coarse: boolean };
 export type PreviewCamera = { x: number; y: number; z: number };
 
@@ -32,7 +35,7 @@ type StoredCard = {
   y?: unknown;
   width?: { mode?: string; value?: number };
   height?: { mode?: string; value?: number };
-  chrome?: { background?: boolean; border?: boolean; fill?: string };
+  chrome?: { background?: boolean; border?: boolean; fill?: string; shape?: unknown };
 };
 
 /** Numbers only: a board is anyone's to write, and these end up in markup (previewMarkup). */
@@ -61,7 +64,8 @@ export function previewCards(board: string, sizes: string | null): PreviewCard[]
     const w = length(size?.w) || (c.width?.mode === 'fixed' && length(c.width.value)) || DEFAULT_W;
     const h = length(size?.h) || (c.height?.mode === 'fixed' && length(c.height.value)) || DEFAULT_H;
     const fill = c.chrome?.background ? (PREVIEW_FILLS[c.chrome.fill ?? ''] ?? PREVIEW_FILLS.white) : null;
-    out.push({ x: c.x, y: c.y, w, h, fill, border: !!c.chrome?.border });
+    const shape = SHAPES.has(c.chrome?.shape) ? (c.chrome!.shape as PreviewShape) : undefined;
+    out.push({ x: c.x, y: c.y, w, h, fill, border: !!c.chrome?.border, ...(shape ? { shape } : {}) });
   }
   return out;
 }
@@ -101,9 +105,19 @@ export function previewMarkup(cards: PreviewCard[]): string {
   for (const c of cards) {
     // A border is drawn on the box's edge, half in and half out: in by half its width, it ends where the card does.
     const inset = c.border ? 0.5 : 0;
+    if (c.shape === 'ellipse' || c.shape === 'diamond') {
+      const paint = ` fill="${c.fill ?? 'none'}" stroke="${c.border ? 'var(--muted-foreground)' : 'none'}" stroke-width="1.5"/>`;
+      const cx = c.x + c.w / 2,
+        cy = c.y + c.h / 2;
+      out +=
+        c.shape === 'ellipse'
+          ? `<ellipse cx="${cx}" cy="${cy}" rx="${Math.max(c.w / 2 - inset, 0)}" ry="${Math.max(c.h / 2 - inset, 0)}"` + paint
+          : `<path d="M${cx} ${c.y + inset}L${c.x + c.w - inset} ${cy}L${cx} ${c.y + c.h - inset}L${c.x + inset} ${cy}Z"` + paint;
+      continue;
+    }
     out +=
-      `<rect x="${c.x + inset}" y="${c.y + inset}" width="${Math.max(c.w - 2 * inset, 0)}" height="${Math.max(c.h - 2 * inset, 0)}" rx="10"` +
-      ` fill="${c.fill ?? 'none'}" stroke="${c.border ? 'var(--input)' : 'none'}"/>`;
+      `<rect x="${c.x + inset}" y="${c.y + inset}" width="${Math.max(c.w - 2 * inset, 0)}" height="${Math.max(c.h - 2 * inset, 0)}" rx="${c.shape ? 2 : 10}"` +
+      ` fill="${c.fill ?? 'none'}" stroke="${c.border ? (c.shape ? 'var(--muted-foreground)' : 'var(--input)') : 'none'}"/>`;
   }
   return out;
 }
