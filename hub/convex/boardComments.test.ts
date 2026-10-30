@@ -71,7 +71,7 @@ test('a comment on a card is read, replied to and resolved by others, and leaves
   // Bea replies and resolves it.
   await bea.mutation(api.boardComments.reply, { threadId, body: 'Cut the importer' });
   await bea.mutation(api.boardComments.resolve, { threadId, resolved: true });
-  let thread = (await read(owner)).threads[0];
+  const thread = (await read(owner)).threads[0];
   expect(thread).toMatchObject({ resolved: true, resolvedBy: 'Bea' });
   expect(thread.comments.map((c) => c.body)).toEqual(['Is the scope too wide?', 'Cut the importer']);
 

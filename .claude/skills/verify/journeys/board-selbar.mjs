@@ -1,7 +1,7 @@
 /* The bar over the selection: it appears above what is selected, every button does what it
    says and undoes, a press on it keeps the caret in the text being written, it follows the
-   selection when the camera moves, works from the keyboard, and stays away when the board
-   cannot be edited.
+   selection when the camera moves, works from the keyboard, and on a board that cannot be edited
+   offers only Comment, to someone who may comment.
 
    Run it with: node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-selbar.mjs */
 
@@ -190,11 +190,16 @@ export default async ({ page, url, state, rpc, shot }) => {
   await page.waitForTimeout(200);
   expect((await model()).sel.cardId === null && !(await shown()), 'Escape lets go of the card and the bar goes');
 
-  // 9. Dark mode looks right; a board that cannot be edited has no bar.
+  // 9. Dark mode looks right. On a board that cannot be edited there is no bar for someone who may only look,
+  // and only Comment and the zoom for someone who may comment (KOB-107).
   await f.evaluate(() => { document.documentElement.classList.add('dark'); Atlas.select('C'); });
   await page.waitForTimeout(300);
   await shot('selbar-dark');
-  await f.evaluate(() => { document.documentElement.classList.remove('dark'); setReadonly(true); Atlas.select('A'); Selbar.update(); });
+  await f.evaluate(() => { document.documentElement.classList.remove('dark'); setReadonly(true); Talk.canComment = false; Atlas.select('A'); Selbar.update(); });
   await page.waitForTimeout(200);
   expect(!(await shown()), 'no bar on a board you can only view');
+  await f.evaluate(() => { Talk.canComment = true; Selbar.update(); });
+  await page.waitForTimeout(200);
+  const names = await bar.getByRole('button').evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') || el.textContent.trim()));
+  expect(await shown() && names.includes('Comment on this card') && !names.some((n) => /delete|colour|blue|duplicate/i.test(n)), 'someone who may comment gets Comment and nothing that edits', names);
 };

@@ -62,6 +62,8 @@ type Call = { kind: Kind; name: string; args: any; opId?: string; keepalive?: bo
 const REQUEST_TIMEOUT_MS = 90_000;
 /** Marks a request that failed in transit, as opposed to an answer from the server. */
 const NETWORK = 'network';
+/** The answer for each call when the caller is over the per-minute limit (server/rpcLimit.ts): nothing ran. */
+const RATE_LIMITED = 'rate_limited';
 const UNCERTAIN =
   'The connection dropped before the server confirmed this change, so it may or may not have been saved. Check before trying again.';
 /** A resent write refused because the sign-in ran out: the first attempt may still have been saved. */
@@ -270,9 +272,10 @@ export class ConvexReactClient {
           e.failures = 0;
           this.setDeps(e, r.deps ?? []);
           e.loaded = true;
-        } else if (r.code === NETWORK) {
-          // The connection failed, not the query. Keep what was shown and try again soon. Nothing is
-          // thrown into the UI: an error thrown while rendering unmounts the whole app.
+        } else if (r.code === NETWORK || r.code === RATE_LIMITED) {
+          // The connection failed, or the server refused the request before running it, not the query.
+          // Keep what was shown and try again soon. Nothing is thrown into the UI: an error thrown while
+          // rendering unmounts the whole app.
           e.stale = true;
           this.retryLater(e);
         } else {

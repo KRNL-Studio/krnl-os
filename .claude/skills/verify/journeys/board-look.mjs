@@ -149,7 +149,10 @@ export default async ({ page, url, state, rpc, shot }) => {
   f = await open();
   await page.waitForTimeout(300);
   expect((await vars()).dark, 'a board opened in dark mode is dark from the start');
-  const saved = await model();
+  // The board draws its snapshot first. Changes made since the last snapshot follow a moment later, once
+  // the page has read them, so wait for them rather than read the board as it first appears.
+  let saved = await model();
+  for (let t = Date.now(); Date.now() - t < 5000 && saved.cards[0].chrome.fill !== 'butter'; saved = await model()) await page.waitForTimeout(100);
   expect(saved.cards[0].chrome.fill === 'butter' && saved.cards[0].components[1].textSize === 'l', 'the choices survive a reload', saved.cards[0]);
   expect(saved.theme === 'paper' && saved.cards[0].components[1].family === 'serif' && saved.cards[1].chrome.fill === 'ink',
     'the old fields survive a reload, as they were written');
