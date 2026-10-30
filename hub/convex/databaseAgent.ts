@@ -518,7 +518,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_properties_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_form_save', 'db_form_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_duplicate', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_properties_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_form_save', 'db_form_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined)) ||
     // Making a row's page needs only view access, as in the app; attaching files needs edit.
     (action === 'db_row_files' && a.files !== undefined);
@@ -889,6 +889,13 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       reason: 'database agent edit',
     });
     return { pageId, ...result };
+  }
+  if (action === 'db_rows_duplicate') {
+    if (!Array.isArray(a.rows) || !a.rows.every((r) => typeof r === 'string')) fail('bad_request', 'rows must be a list of row IDs');
+    const ids = a.rows.map((r) => ctx.db.normalizeId('databaseRows', r) ?? fail('not_found', `No such row ${r}`));
+    const { duplicateRowsFor } = await import('./databaseRowCopies');
+    const r = await duplicateRowsFor(ctx, me, database._id, ids);
+    return { duplicated: r.done, ids: r.ids, skipped: r.skipped, batch_id: r.batchId };
   }
   if (action !== 'db_rows_update') fail('bad_request', 'Unknown database action');
   const dryRun = a.dry_run !== undefined && yesNo(a.dry_run, 'dry_run');

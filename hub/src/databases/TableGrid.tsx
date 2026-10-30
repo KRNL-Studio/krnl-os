@@ -25,6 +25,7 @@ import {
 } from './rowLayout';
 import { PropertyIcon } from './PropertyIcon';
 import { BulkBar } from './BulkActions';
+import { SelectCheck } from '@/components/SelectionBar';
 import { useChecked } from '@/lib/selection';
 import {
   automatic,
@@ -72,6 +73,9 @@ type Props = {
   bulk?: {
     set: (rows: DatabaseRow[], values: Values) => Promise<void>;
     archive: (rows: DatabaseRow[]) => Promise<void>;
+    duplicate: (rows: DatabaseRow[]) => Promise<void>;
+    /** For Delete forever, which asks the server what goes. */
+    workspaceId: Id<'workspaces'>;
   };
 };
 
@@ -252,6 +256,8 @@ export function TableGrid({
       range,
     );
   const allChecked = checkable.length > 0 && checkedRows.length === checkable.length;
+  const titleProperty = properties.find((p) => p.type === 'title');
+  const titleOf = (r: DatabaseRow) => (titleProperty && displayValue(r.values[titleProperty.id])) || 'Untitled';
   const bulkBar = checkedRows.length > 0 && (
     <BulkBar
       count={checkedRows.length}
@@ -265,6 +271,16 @@ export function TableGrid({
         await bulk?.archive(checkedRows);
         clearChecked();
       }}
+      onDuplicate={async () => {
+        await bulk?.duplicate(checkedRows);
+        clearChecked();
+      }}
+      forever={
+        bulk && {
+          workspaceId: bulk.workspaceId,
+          rows: checkedRows.map((r) => ({ id: r._id, name: titleOf(r) })),
+        }
+      }
       onClear={clearChecked}
     />
   );
@@ -302,7 +318,7 @@ export function TableGrid({
   );
   if (mobile) {
     return (
-      <div>
+      <div data-selecting={checkedRows.length ? '' : undefined}>
         {group && <GroupChips metadata={metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />}
         <CardList
           rows={rows}
@@ -314,7 +330,10 @@ export function TableGrid({
           loadMore={loadMore}
           loading={loading}
           count={metadata.total}
+          // A phone ticks cards as a computer ticks rows (KOB-146), and the bar sits above the bottom bar.
+          ticks={editable && bulk ? { checked, onCheck: toggleCheck } : undefined}
         />
+        {bulkBar && <div className="db-phone-select">{bulkBar}</div>}
       </div>
     );
   }
@@ -678,6 +697,7 @@ function CardList({
   loadMore,
   loading,
   count,
+  ticks,
 }: {
   rows: DatabaseRow[];
   properties: Property[];
@@ -688,6 +708,7 @@ function CardList({
   loadMore: () => void;
   loading: boolean;
   count: number;
+  ticks?: { checked: ReadonlySet<string>; onCheck: (index: number, range: boolean) => void };
 }) {
   const title = properties.find((p) => p.type === 'title');
   const status = properties.find((p) => p.type === 'status') ?? properties.find((p) => p.type === 'select');
@@ -696,10 +717,17 @@ function CardList({
   return (
     <div className="db-card-list">
       <ul className="space-y-2" aria-label="Database rows">
-        {rows.map((row) => {
+        {rows.map((row, index) => {
           const statusValue = status ? row.values[status.id] : undefined;
           return (
-            <li key={row._id} style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}>
+            <li key={row._id} className="db-card-row" data-select-row style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}>
+              {ticks && !row.contextOnly && (
+                <SelectCheck
+                  name={(title && displayValue(row.values[title.id])) || 'Untitled'}
+                  checked={ticks.checked.has(row._id)}
+                  onCheck={(range) => ticks.onCheck(index, range)}
+                />
+              )}
               <button type="button" className="db-card" onClick={() => open(row)}>
                 {status && typeof statusValue === 'string' && statusValue !== '' && (
                   <Badge tone={optionTone(status.settings?.options?.find((o) => o.id === statusValue)?.color)}>

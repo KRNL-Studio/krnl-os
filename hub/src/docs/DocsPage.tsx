@@ -30,9 +30,13 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useCan, useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
 import { FolderChip, FolderLock, FolderPicker } from '@/folders/FolderUI';
 import { dragProps, folderTree, useFileItem, useFolders, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
+import { useChecked, useEscapeClears } from '@/lib/selection';
+import { SelectCheck } from '@/components/SelectionBar';
+import { ItemsBar } from '@/components/ItemsBar';
 
 export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
 type Status = NonNullable<Doc<'docs'>['status']>;
@@ -656,6 +660,25 @@ function DocList({
   }) as KnowledgePage<LibraryDocument> | undefined;
   const docs = page?.page ?? [];
   const ids = new Set(docs.map((doc) => doc._id));
+  // Ticking several pages and databases to move, archive, restore or delete them together (KOB-146).
+  const showDatabases = databases.length > 0 && !previous.length;
+  const tickable = [
+    ...(showDatabases ? databases.map((d) => ({ kind: 'database' as const, id: d._id, name: d.name, archived: false })) : []),
+    ...docs.map((d) => ({ kind: 'doc' as const, id: d._id, name: d.title || 'Untitled', archived: !!d.archived })),
+  ];
+  const order: string[] = tickable.map((t) => t.id);
+  const { checked, toggle, clear, all } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const chosen = tickable.filter((t) => checked.has(t.id));
+  const tick = (id: string, name: string) =>
+    canEdit && (
+      <SelectCheck
+        name={name}
+        checked={checked.has(id)}
+        onCheck={(range) => toggle(order, order.indexOf(id), range)}
+        className="doc-select absolute top-4 left-3"
+      />
+    );
   const children = new Map<string, LibraryDocument[]>();
   for (const doc of docs) {
     const parent = doc.parentId && ids.has(doc.parentId) && doc.parentId !== doc._id ? doc.parentId : '';
@@ -669,11 +692,15 @@ function DocList({
     const canFile = canEdit && !!projectId && !doc.parentId;
     const reviewDue = doc.reviewDueAt !== undefined && doc.reviewDueAt < now && doc.status !== 'approved';
     return (
-      <li key={doc._id} className="relative">
+      <li key={doc._id} className="relative" data-select-row>
+        {tick(doc._id, doc.title || 'Untitled')}
         <Link
           to={documentUrl(doc)}
           {...dragProps({ kind: 'doc', id: doc._id, projectId: projectId ?? '' }, canFile)}
-          className="doc-library-row flex items-start gap-3 px-2 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+          className={cn(
+            'doc-library-row flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
+            canEdit ? 'pl-9' : 'pl-2',
+          )}
         >
           <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>
             {doc.icon ?? <FileText className="size-5 text-muted-foreground" />}
@@ -724,7 +751,6 @@ function DocList({
     );
   };
   const roots = children.get('') ?? [];
-  const showDatabases = databases.length > 0 && !previous.length;
   // Nothing unfiled is fine when folders above it say where things are.
   const nothingHere = !docs.length && !showDatabases && !(root && hasFolders && page?.isDone && !previous.length);
   return (
@@ -759,14 +785,21 @@ function DocList({
                 : 'Create a document or import a Markdown or JSON file.'}
           </Empty>
         ) : docs.length || showDatabases ? (
-          <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+          <ul
+            className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card"
+            data-selecting={checked.size ? '' : undefined}
+          >
             {showDatabases &&
               databases.map((d) => (
-                <li key={d._id}>
+                <li key={d._id} className="relative" data-select-row>
+                  {tick(d._id, d.name)}
                   <Link
                     to={`${base}/databases/${d._id}`}
                     onFocus={() => void import('@/databases/DatabasePage')}
-                    className="flex items-start gap-3 px-2 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+                    className={cn(
+                      'flex items-start gap-3 py-3 pr-2 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring',
+                      canEdit ? 'pl-9' : 'pl-2',
+                    )}
                   >
                     <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>
                       {d.icon ?? <Database className="size-5 text-room-docs" />}
@@ -792,6 +825,21 @@ function DocList({
           </ul>
         ) : null}
       </div>
+      {chosen.length > 0 && (
+        <ItemsBar
+          workspaceId={workspaceId}
+          label="Selected pages and databases"
+          picked={chosen}
+          shown={order.length}
+          onSelectAll={() => all(order)}
+          projectId={projectId}
+          move={!!projectId}
+          archive={chosen.some((t) => t.kind === 'doc' && !t.archived)}
+          restore={chosen.some((t) => t.archived)}
+          remove
+          onClear={clear}
+        />
+      )}
       <Pagination
         page={page}
         previous={previous}

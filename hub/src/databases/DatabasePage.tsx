@@ -579,6 +579,7 @@ export function DatabaseView({
     ...(membersData ?? []).map((m) => ({ id: m.member._id, name: m.member.name })),
     ...(archivedNames ?? []).map((a) => ({ ...a, archived: true })),
   ];
+  const duplicateRows = useMutation(api.databaseRowCopies.duplicate);
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
     for (const query of store.getAllQueries(api.databases.view)) {
       if (query.args.databaseId !== args.databaseId || !query.value) continue;
@@ -772,6 +773,21 @@ export function DatabaseView({
   const bulk = {
     set: (rows: DatabaseRow[], values: Values) => bulkWrite(rows, { values }, `Updated ${rowCount(rows.length)}`),
     archive: (rows: DatabaseRow[]) => bulkWrite(rows, { archive: true }, `Archived ${rowCount(rows.length)}`),
+    // Copies, each with its page, as one batch that Undo takes away (KOB-146).
+    duplicate: async (rows: DatabaseRow[]) => {
+      try {
+        const r = await duplicateRows({ databaseId, rowIds: rows.map((row) => row._id as Id<'databaseRows'>) });
+        setLastBatch(r.batchId);
+        const why = r.skipped.length ? `Skipped ${rowCount(r.skipped.length)}: ${r.skipped[0].reason}` : undefined;
+        (r.done ? toast.success : toast.error)(`Duplicated ${rowCount(r.done)}`, {
+          description: why,
+          ...(r.done ? { action: { label: 'Undo', onClick: () => void undoBatch(r.batchId).catch((e) => toast.error(errorText(e))) } } : {}),
+        });
+      } catch (e) {
+        toast.error(errorText(e));
+      }
+    },
+    workspaceId: data.database.workspaceId,
   };
   const filtersOn = !!config.filters || !!search;
   const newRow = useNewRow(databaseId, add, setLastBatch);

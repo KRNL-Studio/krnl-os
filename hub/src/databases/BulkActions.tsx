@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { ArrowLeft, Archive, Check } from 'lucide-react';
+import { ArrowLeft, Archive, Check, Copy, Trash2 } from 'lucide-react';
+import type { Id } from '../../convex/_generated/dataModel';
+import { DeleteManyDialog } from '@/components/DeleteManyDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -21,6 +23,8 @@ export function BulkBar({
   editable,
   onSet,
   onArchive,
+  onDuplicate,
+  forever,
   onClear,
 }: {
   count: number;
@@ -29,9 +33,13 @@ export function BulkBar({
   editable: boolean;
   onSet: (property: Property, value: CellValue) => Promise<void>;
   onArchive: () => Promise<void>;
+  onDuplicate: () => Promise<void>;
+  /** The checked rows by name, for Delete forever (KOB-146). */
+  forever?: { workspaceId: Id<'workspaces'>; rows: { id: string; name: string }[] };
   onClear: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const act = async (fn: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -50,11 +58,31 @@ export function BulkBar({
             disabled={busy}
             onSet={(property, value) => act(() => onSet(property, value))}
           />
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(onDuplicate)}>
+            <Copy />
+            Duplicate
+          </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(onArchive)}>
             <Archive />
             Archive
           </Button>
+          {forever && (
+            <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} aria-haspopup="dialog" onClick={() => setDeleting(true)}>
+              <Trash2 />
+              Delete forever
+            </Button>
+          )}
         </>
+      )}
+      {forever && (
+        <DeleteManyDialog
+          workspaceId={forever.workspaceId}
+          targets={forever.rows.map((r) => ({ kind: 'row', id: r.id as Id<'databaseRows'> }))}
+          nameOf={(id) => forever.rows.find((r) => r.id === id)?.name ?? 'A row'}
+          open={deleting}
+          onOpenChange={setDeleting}
+          onDeleted={onClear}
+        />
       )}
     </SelectionBar>
   );

@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import type { Infer } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
-import type { Doc, TableNames } from './_generated/dataModel';
+import type { Doc, Id, TableNames } from './_generated/dataModel';
 import {
   access,
   assertCanAt,
@@ -16,7 +16,11 @@ import {
   WORKSPACE_KEY_DECIDES,
 } from './lib/access';
 import type { Feature, Place } from './lib/access';
-import { census, purge } from './lib/purge';
+import { census, purge, PURGE_BATCH, CENSUS_ROWS } from './lib/purge';
+import { eachOnce, MANY_MAX, manyV } from './lib/many';
+import { updateFor } from './databases';
+import { displayValue } from '../shared/databases';
+import { databaseDescendants } from '../server/engine/runtime';
 import { linksOf } from './whatChanged';
 import { linkOf } from './whatsTrue';
 import { sending } from './lib/releaseFeeds';
@@ -32,6 +36,7 @@ import { leaveFamily } from './lib/subIssues';
 export const target = v.union(
   v.object({ kind: v.literal('doc'), id: v.id('docs') }),
   v.object({ kind: v.literal('database'), id: v.id('databases') }),
+  v.object({ kind: v.literal('row'), id: v.id('databaseRows') }),
   v.object({ kind: v.literal('board'), id: v.id('boards') }),
   v.object({ kind: v.literal('channel'), id: v.id('channels') }),
   v.object({ kind: v.literal('issue'), id: v.id('issues') }),
@@ -61,6 +66,13 @@ async function itemOf(ctx: QueryCtx, t: Target): Promise<Item | null> {
     case 'database': {
       const row = await ctx.db.get('databases', t.id);
       return row && { row, name: row.name, workspaceId: row.workspaceId };
+    }
+    case 'row': {
+      const row = await ctx.db.get('databaseRows', t.id);
+      const database = row && (await ctx.db.get('databases', row.databaseId));
+      if (!row || !database) return null;
+      const title = database.properties.find((p) => p.type === 'title');
+      return { row, name: (title && displayValue(row.values[title.id])) || 'Untitled', workspaceId: row.workspaceId };
     }
     case 'board': {
       const row = await ctx.db.get('boards', t.id);
@@ -101,14 +113,20 @@ export async function deciderFor(ctx: QueryCtx, me: Doc<'members'>, why: 'delete
 const FEATURE: Record<Exclude<Target['kind'], 'project'>, Feature> = {
   doc: 'docs',
   database: 'docs',
+  row: 'docs',
   board: 'boards',
   channel: 'chat',
   issue: 'issues',
 };
 
-/** Where the thing is filed, for access. A page inherits its parent's folder. */
+/** Where the thing is filed, for access. A page inherits its parent's folder, and a row its database's. */
 async function placeOf(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item): Promise<Place> {
   if (t.kind === 'doc') return await access(ctx, me).docPlace(item.row as Doc<'docs'>);
+  if (t.kind === 'row') {
+    const database = await ctx.db.get('databases', (item.row as Doc<'databaseRows'>).databaseId);
+    if (!database || database.archived) fail('not_found', 'No such row');
+    return database;
+  }
   if (t.kind === 'project') return { projectId: t.id };
   return item.row as Place;
 }
@@ -180,6 +198,8 @@ async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item)
     if (doc.databaseRowId || doc.databaseTemplateId)
       fail('bad_request', 'A database page goes with its row or template, not on its own');
   }
+  if (t.kind === 'row' && (await ctx.db.get('databases', (item.row as Doc<'databaseRows'>).databaseId))?.conversion)
+    fail('conflict', 'A property is being converted. Try again when it finishes.');
   const made =
     t.kind === 'issue'
       ? (item.row as Doc<'issues'>).creatorId
@@ -290,20 +310,11 @@ export const whatGoes = query({
         stays: [],
         ...settle,
       };
-    const counted = await census(ctx, t);
-    let other = 0;
-    const goes: { count: number; words: string }[] = [];
-    for (const [table, count] of Object.entries(counted.rows) as [TableNames, number][]) {
-      const words = WORDS[table];
-      if (words) goes.push({ count, words: count === 1 ? words[0] : words[1] });
-      else other += count;
-    }
-    goes.sort((a, b) => b.count - a.count);
-    if (other) goes.push({ count: other, words: other === 1 ? 'other record' : 'other records' });
+    const counted = await countFor(ctx, t);
     return {
       kind: t.kind,
       name: item.name,
-      goes,
+      goes: inWords(counted.rows),
       files: counted.files,
       more: counted.more,
       pages: counted.pages,
@@ -312,6 +323,31 @@ export const whatGoes = query({
     };
   },
 });
+
+/** What deleting `t` takes, read as the purge walks. A row's sub-items go with it, as pages beneath a page do. */
+async function countFor(ctx: QueryCtx, t: Target, limit?: number) {
+  const counted = await census(ctx, t, limit);
+  if (t.kind === 'row') {
+    const row = (await ctx.db.get('databaseRows', t.id))!;
+    const below = await databaseDescendants(row.databaseId, row._id);
+    if (below.length) counted.rows.databaseRows = (counted.rows.databaseRows ?? 0) + below.length;
+  }
+  return counted;
+}
+
+/** Counts by table, largest first, in words. A table with no words of its own is counted as other records. */
+function inWords(rows: Partial<Record<TableNames, number>>) {
+  let other = 0;
+  const goes: { count: number; words: string }[] = [];
+  for (const [table, count] of Object.entries(rows) as [TableNames, number][]) {
+    const words = WORDS[table];
+    if (words) goes.push({ count, words: count === 1 ? words[0] : words[1] });
+    else other += count;
+  }
+  goes.sort((a, b) => b.count - a.count);
+  if (other) goes.push({ count: other, words: other === 1 ? 'other record' : 'other records' });
+  return goes;
+}
 
 /** The thing, once `me` can see it and may delete it for good. */
 async function allowed(ctx: MutationCtx, me: Doc<'members'>, t: Target) {
@@ -326,6 +362,11 @@ async function allowed(ctx: MutationCtx, me: Doc<'members'>, t: Target) {
 export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: Target, confirm: string) {
   const item = await allowed(ctx, me, t);
   if (confirm.trim() !== item.name.trim()) fail('bad_request', `Type ${item.name} to delete it for good`);
+  return await deleteAllowed(ctx, me, t, item);
+}
+
+/** Starts the purge of something `me` may delete, within `budget` when one call deletes several. */
+async function deleteAllowed(ctx: MutationCtx, me: Doc<'members'>, t: Target, item: Item, budget?: { left: number }) {
   if (t.kind === 'project') {
     // A project can take more than one call to go. Until it has, it is closed to everyone (lib/access.ts) and nothing
     // restores it or moves into it. Asked again after a batch failed, it carries on from its log.
@@ -342,7 +383,7 @@ export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: 
       );
     }
     const log = project.deletionId && (await ctx.db.get('deletions', project.deletionId));
-    const progress = await purge(ctx, t, { by: me._id, deletionId: log && !log.finishedAt ? log._id : undefined });
+    const progress = await purge(ctx, t, { by: me._id, deletionId: log && !log.finishedAt ? log._id : undefined, budget });
     if (!progress.done)
       await ctx.db.patch('projects', t.id, {
         deletingAt: project.deletingAt ?? Date.now(),
@@ -352,8 +393,29 @@ export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: 
   }
   // Its parent counts one fewer, and its sub-issues stay as issues of their own.
   if (t.kind === 'issue') await leaveFamily(ctx, item.row as Doc<'issues'>, me._id, 'deleted for good');
-  const done = await purge(ctx, t, { by: me._id });
+  if (t.kind === 'row') return await deleteRow(ctx, me, item.row as Doc<'databaseRows'>, budget);
+  const done = await purge(ctx, t, { by: me._id, budget });
   return { done: done.done };
+}
+
+/**
+ * A row goes with its sub-items. Each is archived first, as Archive does it, so other rows' relations to it are taken
+ * out and the database counts one fewer; then the deepest go first, each a purge of its own.
+ */
+async function deleteRow(ctx: MutationCtx, me: Doc<'members'>, row: Doc<'databaseRows'>, budget?: { left: number }) {
+  const database = (await ctx.db.get('databases', row.databaseId))!;
+  const batchId = crypto.randomUUID();
+  if (!row.archived) await updateFor(ctx, me, database, row._id, {}, batchId, undefined, true, true);
+  const below = (await databaseDescendants(database._id, row._id)).sort(
+    (a, b) => (b.ancestors?.length ?? 0) - (a.ancestors?.length ?? 0),
+  );
+  for (const r of below)
+    if (!(await ctx.db.get('databaseRows', r._id as Id<'databaseRows'>))?.archived)
+      await updateFor(ctx, me, database, r._id as Id<'databaseRows'>, {}, batchId, undefined, true, true);
+  let done = true;
+  for (const r of [...below.map((r) => r._id as Id<'databaseRows'>), row._id])
+    done = (await purge(ctx, { kind: 'row', id: r }, { by: me._id, budget })).done && done;
+  return { done };
 }
 
 /** Deletes a doc, database, board, channel, issue or archived project for good, with everything in it. */
@@ -364,5 +426,83 @@ export const remove = mutation({
     const item = await itemOf(ctx, t);
     if (!item) fail('not_found', `No such ${t.kind}`);
     return await deleteForeverFor(ctx, await requireMember(ctx, item.workspaceId), t, confirm);
+  },
+});
+
+/**
+ * Deletes several things for good at once (KOB-146), each by its own rule; one that may not go is skipped, saying why,
+ * and the rest still go. The person types how many, not each name. They share one call's worth of deleting, and what
+ * does not fit carries on in the background. Something that went with another of them, a page beneath a page, counts
+ * as gone.
+ */
+export async function removeManyFor(ctx: MutationCtx, me: Doc<'members'>, targets: Target[], confirm: string) {
+  await deciderFor(ctx, me);
+  const byId = new Map(targets.map((t) => [t.id as string, t]));
+  if (confirm.trim() !== String(byId.size))
+    fail('bad_request', `Type ${byId.size} to delete ${byId.size === 1 ? 'it' : `all ${byId.size}`} for good`);
+  const there = new Set<string>();
+  if (byId.size <= MANY_MAX) for (const [id, t] of byId) if (await itemOf(ctx, t)) there.add(id);
+  const budget = { left: PURGE_BATCH };
+  let going = 0;
+  const r = await eachOnce([...byId.keys()], 'things', async (id) => {
+    const t = byId.get(id)!;
+    if (there.has(id) && !(await itemOf(ctx, t))) return;
+    const { done } = await deleteAllowed(ctx, me, t, await allowed(ctx, me, t), budget);
+    if (!done) going++;
+  });
+  return { ...r, going };
+}
+
+export const removeMany = mutation({
+  args: { workspaceId: v.id('workspaces'), targets: v.array(target), confirm: v.string() },
+  returns: v.object({ ...manyV.fields, going: v.number() }),
+  handler: async (ctx, { workspaceId, targets, confirm }) =>
+    await removeManyFor(ctx, await requireMember(ctx, workspaceId), targets, confirm),
+});
+
+/** What deleting several for good would take, for the confirm dialog: each one's name and, when it may not go, why;
+ *  then what goes with those that may, counted together up to CENSUS_ROWS. Something gone or out of sight is left out. */
+export const whatGoesMany = query({
+  args: { workspaceId: v.id('workspaces'), targets: v.array(target) },
+  returns: v.union(
+    v.null(),
+    v.object({
+      items: v.array(v.object({ id: v.string(), name: v.string(), refused: v.optional(v.string()) })),
+      goes: v.array(v.object({ count: v.number(), words: v.string() })),
+      files: v.number(),
+      more: v.boolean(),
+    }),
+  ),
+  handler: async (ctx, { workspaceId, targets }) => {
+    const me = await requireMember(ctx, workspaceId).catch(() => null);
+    if (!me || targets.length > MANY_MAX) return null;
+    const items: { id: string; name: string; refused?: string }[] = [];
+    const rows: Partial<Record<TableNames, number>> = {};
+    let files = 0;
+    let more = false;
+    let left = CENSUS_ROWS;
+    for (const t of new Map(targets.map((t) => [t.id as string, t])).values()) {
+      const item = await itemOf(ctx, t);
+      if (!item || item.workspaceId !== workspaceId || !(await sees(ctx, me, t, item))) continue;
+      try {
+        await rightTo(ctx, me, t, item);
+      } catch (e) {
+        items.push({ id: t.id, name: item.name, refused: (e as { data?: { message?: string } }).data?.message ?? 'You cannot delete this for good' });
+        continue;
+      }
+      items.push({ id: t.id, name: item.name });
+      if (left <= 0) {
+        more = true;
+        continue;
+      }
+      const counted = await countFor(ctx, t, left);
+      for (const [table, count] of Object.entries(counted.rows) as [TableNames, number][]) {
+        rows[table] = (rows[table] ?? 0) + count;
+        left -= count;
+      }
+      files += counted.files;
+      more ||= counted.more;
+    }
+    return { items, goes: inWords(rows), files, more };
   },
 });
