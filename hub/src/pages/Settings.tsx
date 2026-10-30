@@ -10,6 +10,7 @@ import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -139,10 +140,31 @@ function General() {
           </form>
         </Section>
       )}
+      {isAdmin(w) && <AgentTriage />}
       <LeaveWorkspace />
       <DeleteWorkspace />
       <DeleteAccount />
     </>
+  );
+}
+
+function AgentTriage() {
+  const w = useWorkspace();
+  const set = useMutation(api.workspaces.setAgentTriage);
+  return (
+    <Section
+      title="Triage"
+      desc="Issues agents file with no assignee wait in Triage until a person accepts them. Turn this off and they go straight to the board, and agents can claim what already waits there."
+    >
+      <div className="flex items-center gap-3">
+        <Switch
+          id="agent-triage"
+          checked={w.workspace.agentTriage !== false}
+          onCheckedChange={(on) => void set({ workspaceId: w.workspace._id, on }).catch((e) => toast.error(errorText(e)))}
+        />
+        <Label htmlFor="agent-triage">Hold agents' issues in Triage</Label>
+      </div>
+    </Section>
   );
 }
 
