@@ -3095,8 +3095,8 @@ function setSidebar(hidden) {
   Store.writeSettings(settings);
 }
 
-/* The overview map (KOB-110): every card on the board as a small box, and the part of the board in view
-   as a frame. A click or a drag on it moves the camera there; nothing on the board moves. It is drawn on
+/* The overview map (KOB-110): every card on the board as a small box, the board's frames round them, and
+   the part of the board in view as a highlighted box. A click or a drag on it moves the camera there; nothing on the board moves. It is drawn on
    a canvas element, once a frame at most, so a 2,000-card board costs a few milliseconds. */
 const Overview = (() => {
   const W = 220, H = 150, PAD = 8;
@@ -3105,6 +3105,9 @@ const Overview = (() => {
   /** The board's cards and the view, in board units, and how they fit the map. */
   function layout() {
     const cards = Atlas.board?.cards || [];
+    const list = framesOf();
+    const byId = list.length ? new Map(cards.map(c => [c.id, c])) : null;
+    const frames = list.map(f => frameBox(f, byId)).filter(Boolean);
     const side = document.getElementById('side');
     const right = innerWidth - (side.classList.contains('hidden') ? 0 : side.offsetWidth);
     const a = camera.toBoard(railInset(), 0), b = camera.toBoard(right, innerHeight);
@@ -3114,10 +3117,14 @@ const Overview = (() => {
       x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y);
       x1 = Math.max(x1, c.x + (c._w || DEFAULT_W)); y1 = Math.max(y1, c.y + (c._h || 120));
     }
+    for (const f of frames) {
+      x0 = Math.min(x0, f.x); y0 = Math.min(y0, f.y);
+      x1 = Math.max(x1, f.x + f.w); y1 = Math.max(y1, f.y + f.h);
+    }
     const s = Math.min((W - 2 * PAD) / Math.max(x1 - x0, 1), (H - 2 * PAD) / Math.max(y1 - y0, 1));
     const ox = PAD + ((W - 2 * PAD) - (x1 - x0) * s) / 2 - x0 * s;
     const oy = PAD + ((H - 2 * PAD) - (y1 - y0) * s) / 2 - y0 * s;
-    return { cards, view, s, ox, oy };
+    return { cards, frames, view, s, ox, oy };
   }
   function draw() {
     const canvas = document.getElementById('overviewMap');
@@ -3131,6 +3138,10 @@ const Overview = (() => {
     const css = getComputedStyle(document.documentElement);
     const ink = css.getPropertyValue('--muted-foreground').trim() || '#888';
     const ring = css.getPropertyValue('--ring').trim() || '#55f';
+    g.globalAlpha = 0.7;
+    g.strokeStyle = ink;
+    g.lineWidth = 1;
+    for (const f of map.frames) g.strokeRect(map.ox + f.x * map.s, map.oy + f.y * map.s, f.w * map.s, f.h * map.s);
     g.globalAlpha = 0.45;
     g.fillStyle = ink;
     for (const c of map.cards) {
@@ -5856,7 +5867,7 @@ function cardWords(c) {
   return out.join('\n');
 }
 
-/** Every card holding all the words asked for, top to bottom, then left to right. */
+/** Every frame and card holding all the words asked for, top to bottom, then left to right. */
 function findCards(query) {
   const words = foldText(query).split(/\s+/).filter(Boolean);
   if (!words.length) return [];
@@ -5869,6 +5880,10 @@ function findCards(query) {
     }
   };
   walk(Atlas.board.cards, null);
+  for (const f of framesOf()) {
+    const text = frameName(f), folded = foldText(text), box = frameBox(f);
+    if (box && words.every(w => folded.includes(w))) out.push({ id: `frame:${f.id}`, frame: f.id, root: box, text, folded, words, at: folded.indexOf(words[0]) });
+  }
   return out.sort((a, b) => a.root.y - b.root.y || a.root.x - b.root.x);
 }
 
@@ -5922,11 +5937,15 @@ function runFind() {
 function drawFind() {
   const input = findEl('findInput'), list = findEl('findList');
   const asked = input.value.trim();
-  findEl('findCount').textContent = !asked ? '' : !found.length ? 'No cards' : found.length === 1 ? '1 card' : `${found.length} cards`;
+  const frames = found.filter(r => r.frame).length, cards = found.length - frames;
+  const counted = (n, word) => n === 1 ? `1 ${word}` : `${n} ${word}s`;
+  findEl('findCount').textContent = !asked ? '' : !found.length ? 'No cards'
+    : frames ? [counted(frames, 'frame'), cards && counted(cards, 'card')].filter(Boolean).join(', ') : counted(cards, 'card');
   const shown = found.slice(0, FIND_SHOWN);
   list.innerHTML = shown.map((r, i) => {
     // Found below the card's first line: the first line says which card it is.
-    const card = r.text.lastIndexOf('\n', r.at) >= 0 ? `<span class="fcard">${esc(r.text.split('\n')[0].slice(0, 80))}</span>` : '';
+    const card = r.frame ? '<span class="fcard">Frame</span>'
+      : r.text.lastIndexOf('\n', r.at) >= 0 ? `<span class="fcard">${esc(r.text.split('\n')[0].slice(0, 80))}</span>` : '';
     return `<div role="option" id="find-${i}" class="fres" data-i="${i}" aria-selected="${i === foundAt}"><span class="fsnip">${findSnippet(r)}</span>${card}</div>`;
   }).join('') + (found.length > FIND_SHOWN ? `<div class="fmore">${found.length - FIND_SHOWN} more. Add a word to narrow it down.</div>` : '');
   list.hidden = !shown.length;
@@ -5940,7 +5959,13 @@ function drawFind() {
     it comes in whole, at a size you can read. */
 function goToFound(i) {
   const r = found[i];
-  if (!r || !Atlas.card(r.id) || !Atlas.card(r.root.id)) { runFind(); return; }
+  if (r?.frame && frameById(r.frame)) {
+    foundAt = i;
+    showFrame(r.frame);
+    drawFind();
+    return;
+  }
+  if (!r || r.frame || !Atlas.card(r.id) || !Atlas.card(r.root.id)) { runFind(); return; }
   foundAt = i;
   const fits = (r.root._w || DEFAULT_W) * camera.z <= innerWidth - 140 && (r.root._h || 160) * camera.z <= innerHeight - 140;
   if (camera.z < 0.5 || !fits) camera.fitTo([r.root], 1);
