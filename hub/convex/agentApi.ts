@@ -1428,11 +1428,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (a.ids !== undefined) {
       // Many at once, as the app's "mark all done" does: only your own items that are still open move.
       if (a.id !== undefined) fail('bad_request', 'Give id or ids, not both');
-      if (!done) fail('bad_request', 'ids marks items done. Put one back with id and done: false.');
       const ids = (Array.isArray(a.ids) ? a.ids : fail('bad_request', 'ids must be a list of inbox item IDs')).map(
         (x) => (typeof x === 'string' && ctx.db.normalizeId('notifications', x)) || fail('bad_request', `No such inbox item: ${shown(x)}`),
       );
-      const { markManyDoneFor } = await import('./inbox');
+      const { markManyDoneFor, reopenManyFor } = await import('./inbox');
+      // done: false puts several handled items back, as ticking them on the app's Done tab does (KOB-52).
+      if (!done) return { ok: true, reopened: await reopenManyFor(ctx, me, ids) };
       return { ok: true, done: (await markManyDoneFor(ctx, me, ids)).moved };
     }
     const id = ctx.db.normalizeId('notifications', need(a, 'id'));

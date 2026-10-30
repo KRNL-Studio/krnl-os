@@ -1261,7 +1261,9 @@ test('null is never a default, nothing is cut, and the app and an agent hold the
   );
   expect(await call('codex@test', 'done', { ids: [one, two, rohits] })).toEqual({ ok: true, done: 2 });
   expect((await t.run(async (ctx: any) => ctx.db.get('notifications', rohits))).doneAt).toBeUndefined();
-  await expect(call('codex@test', 'done', { ids: [one], done: false })).rejects.toThrow(/ids marks items done/);
+  // done: false puts several back, as the app's Done tab does (KOB-52): only the agent's own done items move.
+  expect(await call('codex@test', 'done', { ids: [one, two, rohits], done: false })).toEqual({ ok: true, reopened: 2 });
+  expect((await t.run(async (ctx: any) => ctx.db.get('notifications', two))).doneAt).toBeUndefined();
   await expect(call('codex@test', 'done', { ids: Array(201).fill(one) })).rejects.toThrow(/At most 200 items at once/);
 
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Project' });

@@ -530,3 +530,28 @@ test('snoozed items do not use up the page: the visible ones behind them are sti
   expect(await badge(w.owner, w.ws)).toBe(3);
   expect(await w.owner.query(api.inbox.snoozed, { workspaceId: w.ws })).toHaveLength(OPEN_LIMIT);
 }, 60_000);
+
+test('items ticked on the Done tab go back to open together, and only the caller’s own done ones move (KOB-52)', async () => {
+  const { t, owner, ws, me } = await world();
+  const priya = await signIn(t, 'Priya');
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  await priya.mutation(api.rooms.enter, { code: display });
+  const priyaMe = (await priya.query(api.workspaces.get, { workspaceId: ws }))!.me._id;
+  await addNotices(t, { ws, recipientId: me, read: 0, unread: 3 });
+  await addNotices(t, { ws, recipientId: priyaMe, read: 0, unread: 1 });
+  const mine = (await owner.query(api.inbox.list, { workspaceId: ws })).map((i) => i.n._id);
+  const theirs = (await priya.query(api.inbox.list, { workspaceId: ws })).map((i) => i.n._id);
+  await owner.mutation(api.inbox.markManyDone, { workspaceId: ws, ids: [mine[0], mine[1]] });
+  await priya.mutation(api.inbox.markManyDone, { workspaceId: ws, ids: theirs });
+
+  // mine[2] was never done and Priya's is hers: neither counts.
+  expect(
+    await owner.mutation(api.inbox.reopenMany, { workspaceId: ws, ids: [mine[0], mine[1], mine[2], ...theirs] }),
+  ).toBe(2);
+  expect(await openCount(t, me)).toBe(3);
+  expect(await owner.query(api.inbox.list, { workspaceId: ws, done: true })).toEqual([]);
+  expect(await openCount(t, priyaMe)).toBe(0);
+  await expect(
+    owner.mutation(api.inbox.reopenMany, { workspaceId: ws, ids: Array.from({ length: 201 }, () => mine[0]) }),
+  ).rejects.toThrow(/At most 200/);
+});

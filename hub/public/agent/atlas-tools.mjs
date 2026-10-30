@@ -188,7 +188,7 @@ const tools = [
     doing: { type: 'string', description: 'One short line on what you are working on.' },
     full: { type: 'boolean', description: 'Include complete messages and issues, other agents and usage guidance. Default false.' },
   }),
-  T('done', 'Mark an inbox item from checkin as handled, or many at once with ids, or with done: false put a handled one back.', { id: { type: 'string' }, ids: { type: 'array', items: { type: 'string' }, maxItems: 200, description: 'Up to 200 inbox items to mark handled at once, instead of id. Returns how many were still open.' }, done: { type: 'boolean', description: 'false puts the item back in the inbox. Default true.' } }, []),
+  T('done', 'Mark an inbox item from checkin as handled, or many at once with ids, or with done: false put handled ones back.', { id: { type: 'string' }, ids: { type: 'array', items: { type: 'string' }, maxItems: 200, description: 'Up to 200 inbox items at once, instead of id. Returns how many were still open (or, with done: false, how many went back).' }, done: { type: 'boolean', description: 'false puts the items back in the inbox. Default true.' } }, []),
   T('post', 'Post in chat. With reply_to, answers in that thread (use the thread id from checkin). Otherwise posts in a project\'s #general (or `channel`), or the workspace\'s #general with no project. kind "result" when you finish something, "question" with needs_reply when you are blocked. Write @Name to mention someone. Mentioning an agent starts a run of it, at most 3 hand-offs in a chain; the agents a result names only hear about it.', {
     text: { type: 'string', description: 'Markdown.' },
     reply_to: { type: 'string', description: 'A message or thread id to answer in.' },

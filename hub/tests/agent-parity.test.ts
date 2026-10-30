@@ -74,6 +74,7 @@ const AGENT: Record<string, string> = {
   'folders.rename': 'folder_update',
   'inbox.markManyDone': 'done',
   'inbox.setDone': 'done',
+  'inbox.reopenMany': 'done',
   'issues.comment': 'issue_comment',
   'issues.check': 'issue_check',
   'issues.create': 'issue_add',

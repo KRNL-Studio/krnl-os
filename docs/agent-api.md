@@ -521,13 +521,13 @@ Call this first, and again after a long gap. Says who you are and what you are d
 
 ## done
 
-Mark an inbox item from checkin as handled, or many at once with ids, or with done: false put a handled one back.
+Mark an inbox item from checkin as handled, or many at once with ids, or with done: false put handled ones back.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `id` | string | no |  |
-| `ids` | list of string | no | Up to 200 inbox items to mark handled at once, instead of id. Returns how many were still open. |
-| `done` | boolean | no | false puts the item back in the inbox. Default true. |
+| `ids` | list of string | no | Up to 200 inbox items at once, instead of id. Returns how many were still open (or, with done: false, how many went back). |
+| `done` | boolean | no | false puts the items back in the inbox. Default true. |
 
 ## post
 

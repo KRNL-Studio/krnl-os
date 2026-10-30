@@ -1,9 +1,13 @@
 import { useMemo, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Link } from 'react-router';
-import { ArrowRight, ChevronDown, FolderPlus, Hash, UserPlus } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowRight, ChevronDown, Clock, FolderPlus, Hash, ListChecks, MailOpen, Undo2, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { SelectionDock } from '@/components/SelectionBar';
+import { useChecked, useEscapeClears } from '@/lib/selection';
 import {
   Dialog,
   DialogContent,
@@ -17,8 +21,9 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { OPEN_LIMIT } from '../../shared/inbox';
-import { groupBySource, useMarkDone, type Item } from './actions';
-import { Group, Row, type Mode } from './Rows';
+import { groupBySource, useMarkDone, useMarkRead, useReopen, useSnooze, useUnsnooze, type Item } from './actions';
+import { Group, Row, type Mode, type Tick } from './Rows';
+import { SnoozeItems } from './SnoozeItems';
 
 type Tab = 'open' | 'snoozed' | 'done';
 
@@ -29,9 +34,18 @@ function greeting() {
 
 const plural = (n: number) => `${n} ${n === 1 ? 'item' : 'items'}`;
 
+/** A row a person can tick: one item, or a group of items from one source, which go together. */
+type Entry = { key: string; ids: Id<'notifications'>[]; unread: boolean };
+const entryOf = (g: Item[]): Entry => ({
+  key: g.length > 1 ? `group:${g[0].source.key}` : g[0].n._id,
+  ids: g.map((i) => i.n._id),
+  unread: g.some((i) => !i.n.readAt),
+});
+
 export function Inbox() {
   const w = useWorkspace();
-  const [tab, setTab] = useState<Tab>('open');
+  const [tab, setTabState] = useState<Tab>('open');
+  const [olderShown, setOlderShown] = useState(false);
   const listed = useQuery(api.inbox.list, { workspaceId: w.workspace._id, done: tab === 'done' });
   const asleep = useQuery(api.inbox.snoozed, { workspaceId: w.workspace._id });
   // The number on the sidebar: rows with something unread, counted by the same rules as the rows below.
@@ -47,8 +61,26 @@ export function Inbox() {
   const olderGroups = useMemo(() => groupBySource(older), [older]);
   const mode: Mode = tab;
   // Snoozed and done items are listed one by one, so each can be brought back on its own.
-  const flat = tab === 'open' ? [] : (items ?? []);
+  const flat = useMemo(() => (tab === 'open' ? [] : (items ?? [])), [tab, items]);
   const nothing = tab === 'open' ? listed && !current.length : items && !items.length;
+
+  // Ticking rows to act on several (KOB-52): a group is one row, and its items go together.
+  const entries = useMemo(
+    () => (tab === 'open' ? [...groups, ...(olderShown ? olderGroups : [])] : flat.map((i) => [i])).map(entryOf),
+    [tab, groups, olderGroups, olderShown, flat],
+  );
+  const keys = useMemo(() => entries.map((e) => e.key), [entries]);
+  const { checked, toggle, clear, all } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const setTab = (t: Tab) => {
+    clear();
+    setTabState(t);
+  };
+  const tickFor = (g: Item[]): Tick => {
+    const key = entryOf(g).key;
+    return { checked: checked.has(key), onCheck: (range) => toggle(keys, keys.indexOf(key), range) };
+  };
+  const picked = entries.filter((e) => checked.has(e.key));
 
   const doneEverything = async () => {
     setConfirming(false);
@@ -97,12 +129,13 @@ export function Inbox() {
           <ul
             className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised"
             aria-label="Open inbox items"
+            data-selecting={checked.size ? '' : undefined}
           >
             {groups.map((g) =>
               g.length > 1 ? (
-                <Group key={g[0].source.key} items={g} />
+                <Group key={g[0].source.key} items={g} tick={tickFor(g)} />
               ) : (
-                <Row key={g[0].n._id} item={g[0]} mode="open" />
+                <Row key={g[0].n._id} item={g[0]} mode="open" tick={tickFor(g)} />
               ),
             )}
           </ul>
@@ -111,13 +144,16 @@ export function Inbox() {
           <ul
             className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised"
             aria-label={tab === 'snoozed' ? 'Snoozed inbox items' : 'Done inbox items'}
+            data-selecting={checked.size ? '' : undefined}
           >
             {flat.map((i) => (
-              <Row key={i.n._id} item={i} mode={mode} />
+              <Row key={i.n._id} item={i} mode={mode} tick={tickFor([i])} />
             ))}
           </ul>
         )}
-        {tab === 'open' && !!olderGroups.length && <Older groups={olderGroups} count={older.length} />}
+        {tab === 'open' && !!olderGroups.length && (
+          <Older groups={olderGroups} count={older.length} shown={olderShown} onShown={setOlderShown} tickFor={tickFor} />
+        )}
         {tab === 'open' && nothing && !w.projects.length && !older.length && <GetStarted />}
         {nothing && !(tab === 'open' && !w.projects.length && !older.length) && (
           <Empty
@@ -129,6 +165,9 @@ export function Inbox() {
                 ? 'Items you snooze wait here, and come back when their time is up.'
                 : 'Items you mark done move here.'}
           </Empty>
+        )}
+        {picked.length > 0 && (
+          <InboxBar mode={mode} picked={picked} shown={entries.length} onSelectAll={() => all(keys)} onClear={clear} />
         )}
       </div>
       <Dialog open={confirming} onOpenChange={setConfirming}>
@@ -158,8 +197,19 @@ export function Inbox() {
 
 /** Questions nobody has touched for a week. Closed to begin with: they no longer count in the badge, and
  *  nothing here is deleted. */
-function Older({ groups, count }: { groups: Item[][]; count: number }) {
-  const [shown, setShown] = useState(false);
+function Older({
+  groups,
+  count,
+  shown,
+  onShown,
+  tickFor,
+}: {
+  groups: Item[][];
+  count: number;
+  shown: boolean;
+  onShown: (shown: boolean) => void;
+  tickFor: (g: Item[]) => Tick;
+}) {
   return (
     <section className="mt-6" aria-label="Older questions">
       <button
@@ -167,7 +217,7 @@ function Older({ groups, count }: { groups: Item[][]; count: number }) {
         className="flex w-full items-center gap-2 rounded-md px-1 py-2 text-left text-base font-medium"
         aria-expanded={shown}
         aria-controls="inbox-older"
-        onClick={() => setShown((s) => !s)}
+        onClick={() => onShown(!shown)}
       >
         <ChevronDown
           className={cn('size-4 text-muted-foreground transition-transform', !shown && '-rotate-90')}
@@ -185,11 +235,87 @@ function Older({ groups, count }: { groups: Item[][]; count: number }) {
           aria-label="Older inbox items"
         >
           {groups.map((g) =>
-            g.length > 1 ? <Group key={g[0].source.key} items={g} /> : <Row key={g[0].n._id} item={g[0]} mode="open" />,
+            g.length > 1 ? (
+              <Group key={g[0].source.key} items={g} tick={tickFor(g)} />
+            ) : (
+              <Row key={g[0].n._id} item={g[0]} mode="open" tick={tickFor(g)} />
+            ),
           )}
         </ul>
       )}
     </section>
+  );
+}
+
+/** What can be done to the ticked rows together (KOB-52): on Open, mark them done or read, or snooze them; on
+ *  Snoozed, bring them back or mark them done; on Done, move them back to open. A group's items go together. */
+function InboxBar({
+  mode,
+  picked,
+  shown,
+  onSelectAll,
+  onClear,
+}: {
+  mode: Mode;
+  picked: Entry[];
+  shown: number;
+  onSelectAll: () => void;
+  onClear: () => void;
+}) {
+  const markDone = useMarkDone();
+  const markRead = useMarkRead();
+  const snooze = useSnooze();
+  const unsnooze = useUnsnooze();
+  const reopen = useReopen();
+  const [busy, setBusy] = useState(false);
+  const ids = picked.flatMap((e) => e.ids);
+  const run = async (act: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await act();
+      onClear();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <SelectionDock count={picked.length} label="Selected inbox items" onClear={onClear}>
+      {mode !== 'done' && (
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => markDone(ids))}>
+          <Archive /> Mark done
+        </Button>
+      )}
+      {mode === 'open' && picked.some((e) => e.unread) && (
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => markRead(ids))}>
+          <MailOpen /> Mark read
+        </Button>
+      )}
+      {mode === 'open' && (
+        <DropdownMenu>
+          <DropdownMenuTrigger render={<Button size="sm" variant="ghost" disabled={busy} />}>
+            <Clock /> Snooze
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-60">
+            <SnoozeItems onSnooze={(choice) => void run(() => snooze(ids, choice))} />
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+      {mode === 'snoozed' && (
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => unsnooze(ids))}>
+          <Undo2 /> Bring back now
+        </Button>
+      )}
+      {mode === 'done' && (
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => reopen(ids))}>
+          <ArchiveRestore /> Move back to open
+        </Button>
+      )}
+      {picked.length < shown && (
+        <Button size="sm" variant="ghost" disabled={busy} onClick={onSelectAll}>
+          <ListChecks /> Select all {shown}
+        </Button>
+      )}
+    </SelectionDock>
   );
 }
 
