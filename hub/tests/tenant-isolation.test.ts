@@ -211,6 +211,7 @@ const EXPECTED: Record<string, { why: string; refused?: RegExp }> = {
   'users:ensure': { why: "makes or finds the caller's own user row" },
   'users:rename': { why: "renames the caller's own user row" },
   'workspaces:create': { why: 'the caller makes a workspace of their own' },
+  'issueBulk:job': { why: 'a job is counts alone, with nothing of A to find in them; only the person who started it reads it' },
 };
 
 /** Why a call is not good enough: it leaked, changed A, or did not show that an access check turned it away. Empty means fine. */
