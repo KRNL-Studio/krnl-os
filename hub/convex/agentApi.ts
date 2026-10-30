@@ -24,7 +24,7 @@ import { removeMemberFor, setAccessFor, setRoleFor } from './members';
 import { createCodeFor, listCodesFor, revokeCodeFor } from './rooms';
 import { normaliseRoomCode } from '../shared/roomCode';
 import type { Target } from './deleteForever';
-import { checkItem, commentOn, createIssue, landsIn, moveIssueFor, shown, updateIssue, validPriority, type CreateIssueArgs } from './issues';
+import { checkItem, commentOn, createIssue, landsIn, moveIssueFor, shown, triageIsOn, updateIssue, validPriority, type CreateIssueArgs } from './issues';
 import { duplicatesOf, openTitles, wordsOf, type Candidate } from './lib/duplicates';
 import { addActivity } from './lib/issueActivity';
 import { CHILDREN_MAX, keyOf } from './lib/subIssues';
@@ -1736,6 +1736,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     };
     const ac = access(ctx, me);
     // Everything is read and checked first. The whole call is one transaction: a refusal part way through files none of it.
+    const triage = await triageIsOn(ctx, me.workspaceId);
     const entries = [];
     for (const [n, item] of items.entries()) {
       // Each entry is checked as the call is: a misspelt field was merged in and dropped, and the issue filed without it.
@@ -1765,7 +1766,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
             dueDate: str(merged, 'due', 10),
             labels: labelsArg(merged),
           };
-          const waits = landsIn(me, args.status ?? 'todo', !!assignee, parent) === 'triage';
+          const waits = landsIn(me, args.status ?? 'todo', !!assignee, parent, triage) === 'triage';
           return { n, project, args, waits, notDuplicate: flag(merged, 'not_duplicate') };
         }),
       );

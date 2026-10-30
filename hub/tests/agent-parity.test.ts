@@ -244,6 +244,7 @@ const PEOPLE: Record<string, string> = {
   'workingRules.save':
     'Working rules are what people tell agents to follow. An agent that could write them could change the rules it works under; it reads them on check-in and claim.',
   'workspaces.create': 'A person makes a workspace and becomes its owner. An agent belongs to one.',
+  'workspaces.setAgentTriage': 'Triage is what holds agents back until a person accepts their issues, so only a person turns it off.',
   'workspaces.visit': "Remembers the page a person's browser was last on, so the app reopens there.",
 };
 

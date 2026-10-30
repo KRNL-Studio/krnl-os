@@ -105,6 +105,41 @@ test('only a person accepts a finding; the agent that filed it may start it, oth
   );
 });
 
+test('with Triage off an agent files where it asks and takes what already waits; on again, findings wait again', async () => {
+  const w = await world();
+  const off = (on: boolean) => w.owner.mutation(api.workspaces.setAgentTriage, { workspaceId: w.ws, on });
+  const [before] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' });
+  const [other] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Comments on board cards' });
+
+  await off(false);
+  const [filed] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Export is slow' });
+  expect(filed.status).toBeUndefined();
+  expect((await w.read(await w.idOf(filed.key))).status).toBe('todo');
+  const [child] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Export times out', parent: before.key });
+  expect((await w.read(await w.idOf(child.key))).status).toBe('todo');
+
+  await w.codex('issue_update', { id: before.key, claim: true });
+  expect((await w.read(await w.idOf(before.key))).status).toBe('in_progress');
+  await w.codex('issue_update', { id: other.key, status: 'backlog' });
+  expect((await w.read(await w.idOf(other.key))).status).toBe('backlog');
+
+  await off(true);
+  const [again] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Search misses titles' });
+  expect(again.status).toBe('triage');
+  await expect(w.codex('issue_update', { id: again.key, claim: true })).rejects.toThrow('is waiting for triage');
+});
+
+test('only an owner or admin turns Triage off', async () => {
+  const w = await world();
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
+  const sam = await signIn(w.t, 'Sam');
+  await sam.mutation(api.rooms.enter, { code: display });
+  await expect(sam.mutation(api.workspaces.setAgentTriage, { workspaceId: w.ws, on: false })).rejects.toThrow(
+    'Only an owner or admin can change Triage',
+  );
+  expect((await w.owner.query(api.workspaces.get, { workspaceId: w.ws }))!.workspace.agentTriage).toBeUndefined();
+});
+
 test('declining needs a reason; closing as a duplicate links both issues', async () => {
   const w = await world();
   const original = await w.owner.mutation(api.issues.create, {
