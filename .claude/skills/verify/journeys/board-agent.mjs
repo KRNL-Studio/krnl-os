@@ -149,6 +149,13 @@ export default async ({ page, url, state, rpc, shot }) => {
     expect(frameRead.frames?.[0]?.id === framed.edits[0].frame && frameRead.frames[0].cards.length === 2, 'board_read shows the frame', frameRead.frames);
     await mcp.call('board_edit', { id: made.id, edits: [{ op: 'remove_frame', frame: 'Launch week' }] });
     await f.locator('#frames .framename').waitFor({ state: 'detached', timeout: 10_000 });
+    // A person takes an agent's frame back from History. Undo takes back only the page's own changes (KOB-101).
+    await mcp.call('board_edit', { id: made.id, edits: [{ op: 'frame', name: 'Launch week', cards: [made.keys.test, added.keys.ship] }] });
+    await f.locator('#frames .framename').filter({ hasText: 'Launch week' }).waitFor({ timeout: 10_000 });
+    await f.evaluate(() => Atlas.revertTo(Atlas.log.length - 2));
+    await f.locator('#frames .framename').waitFor({ state: 'detached', timeout: 10_000 });
+    await page.waitForTimeout(1200);
+    expect(!(await mcp.call('board_read', { id: made.id })).frames?.length, 'History takes the frame back, for everyone');
     await f.evaluate(() => window.camera?.fit?.());
     await page.waitForTimeout(300);
     await shot('board-agent-2-edited-live');

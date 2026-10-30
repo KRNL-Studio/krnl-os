@@ -86,6 +86,22 @@ export default async ({ page, url, state, rpc, shot, person }) => {
       return Math.abs(x - c.right) < 24 && Math.abs(y - c.top) < 24;
     });
   assert.ok(await onCorner(f), 'the badge is not on the card\'s corner');
+
+  /* ---- a zoom leaves it one size on screen, and only its own layer pays for that (KOB-75) */
+  const zoomed = async (act) => {
+    await f.evaluate((a) => { for (let i = 0; i < 3; i++) document.querySelector(`#status [data-act="${a}"]`).click(); }, act);
+    await page.waitForTimeout(400);
+    return f.evaluate(() => ({
+      height: document.querySelector('#talk [data-talk="cscope"]').getBoundingClientRect().height,
+      scale: new DOMMatrix(getComputedStyle(document.getElementById('viewport')).transform).a,
+    }));
+  };
+  const near = await zoomed('zoomIn');
+  const far = await zoomed('zoomOut');
+  assert.notEqual(near.scale, far.scale, 'the board did not zoom');
+  assert.ok(Math.abs(near.height - far.height) < 1, `the badge changed size with the zoom: ${near.height} and ${far.height}`);
+  assert.equal(await f.evaluate(() => document.getElementById('viewport').style.getPropertyValue('--unzoom')), '',
+    'every card inherits a property set on #viewport, and a zoom restyles them all');
   await f.evaluate(() => Atlas.select(null, null));
   await page.waitForTimeout(300);
   await shot(`board-comments-badge${tag}`);
@@ -180,6 +196,8 @@ export default async ({ page, url, state, rpc, shot, person }) => {
   // "On Build" goes to that card's threads.
   await sheet.getByRole('button', { name: 'On Build' }).click();
   await page.getByRole('dialog', { name: 'Comments on Build' }).waitFor();
+  // The sheet moves focus into itself just after it opens. Faster than any person, typing lost the end of the sentence.
+  await page.waitForTimeout(300);
 
   /* ---- comments reach the inbox (KOB-156). The owner @mentions Bea on her thread, and her inbox says where */
   const replyBox = page.getByRole('dialog', { name: 'Comments on Build' }).getByRole('article', { name: /^Thread by Bea/ });

@@ -2421,7 +2421,7 @@ function drawTalk() {
   const vp = document.getElementById('viewport');
   if (!vp || !Atlas.board) return;
   let layer = document.getElementById('talk');
-  if (!layer) { layer = document.createElement('div'); layer.id = 'talk'; vp.appendChild(layer); }
+  if (!layer) { layer = document.createElement('div'); layer.id = 'talk'; vp.appendChild(layer); unzoomed(layer); }
   const drawn = new Set();
   for (const [cardId, n] of Talk.counts) {
     const found = Atlas.find(cardId);
@@ -2493,6 +2493,7 @@ function drawPeople() {
     layer.id = 'people';
     layer.setAttribute('aria-hidden', 'true');
     vp.appendChild(layer);
+    unzoomed(layer);
   }
   const live = new Set();
   for (const p of people) {
@@ -3284,6 +3285,8 @@ Atlas.exportScene = exportScene;
 Atlas.exportDone = exportDone;
 Atlas.cardName = cardName;
 
+const unzoomed = (layer) => layer?.style.setProperty('--unzoom', String(1 / camera.z));
+
 const camera = {
   x: 40, y: 30, z: 1, far: false, zooming: false,
   apply() {
@@ -3301,8 +3304,10 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
-    // Comment badges stay one size on screen, so they can be read and pressed at any zoom.
-    document.getElementById('viewport').style.setProperty('--unzoom', String(1 / this.z));
+    // Comment badges and people's pointers stay one size on screen, so they can be read and pressed at any
+    // zoom. Only their layers carry this: set on #viewport, every card inherits it and each zoom restyles the
+    // whole board, 40 fps at Fit on 500 cards (KOB-75).
+    for (const id of ['talk', 'people']) unzoomed(document.getElementById(id));
     // A little way past the line before turning back, so a pinch held at 20% does not flicker.
     // Mid-zoom the cards stay as they are, and turn once it rests (zoomGesture).
     const far = this.z < FAR_ZOOM * (this.far ? 1.1 : 1);
