@@ -10,6 +10,7 @@ import { GH_STAND_IN, stepScript, workflowText } from './workflowSteps';
 
 const FILE = 'uptime.yml';
 const HEALTH = 'https://os.krnl.studio/api/health';
+const TRUE_DEEP = 'https://true.krnl.studio/api/health?deep=1';
 const CHANGES = 'https://changes.krnl.studio';
 const RUN_URL = 'https://github.com/krnl/atlas/actions/runs/42';
 
@@ -77,13 +78,13 @@ test('it ships manual-only, with the schedule commented out and the reason given
   expect(text).toMatch(/^on:\n {2}workflow_dispatch:\n(?: {4}.*\n)+ {2}# schedule:\n {2}# {3}- cron: '\*\/15 \* \* \* \*'\n/m);
   expect(text).not.toMatch(/^\s*schedule:/m);
   expect(text).not.toMatch(/^\s*-\s*cron:/m);
-  expect(text).toMatch(/Actions minutes/);
+  expect(text).toMatch(/minutes a month/);
 });
 
 test('a run started by hand can check one more address, to prove an outage opens the issue (KOB-39)', () => {
   const text = workflowText(FILE);
   expect(text).toMatch(/^ {4}inputs:\n {6}also_check:\n(?: {8}.*\n)*? {8}required: false\n/m);
-  expect(text).toContain(`${HEALTH}\n        ${CHANGES}\n        \${{ inputs.also_check }}\n`);
+  expect(text).toContain(`${HEALTH}\n        ${CHANGES}\n        ${TRUE_DEEP}\n        \${{ inputs.also_check }}\n`);
   // The address the input adds is checked like the others, and an empty one (a run without it) is skipped.
   const dead = 'https://dead.example.invalid';
   const extra = run('Check the addresses', { TARGETS: `${HEALTH}\n${CHANGES}\n${dead}\n`, FAILING: dead });
@@ -92,11 +93,13 @@ test('a run started by hand can check one more address, to prove an outage opens
   expect(none.output).toBe('down=');
 });
 
-test('it needs no secrets, no checkout and nothing but the two public addresses', () => {
+test('it needs no checkout and one secret, for one address, which never reaches a command line', () => {
   const text = workflowText(FILE);
-  expect(text).not.toMatch(/secrets\./);
+  expect([...new Set(text.match(/secrets\.\w+/g))]).toEqual(['secrets.WHATS_TRUE_HEALTH_SECRET']);
+  expect(text).toMatch(/\| curl --config - /);
+  expect(text.match(/\$WHATS_TRUE_HEALTH_SECRET\b/g)).toHaveLength(2); // Checked it is set, and written to the config.
   expect(text).not.toMatch(/actions\/checkout/);
-  expect(text).toContain(`${HEALTH}\n        ${CHANGES}\n`);
+  expect(text).toContain(`${HEALTH}\n        ${CHANGES}\n        ${TRUE_DEEP}\n`);
   // Only what it uses: issues to write, and runs to read.
   expect(text).toMatch(/^permissions:\n {2}issues: write.*\n {2}actions: read.*\n/m);
   expect([...text.matchAll(/https?:\/\/[^\s'"$)]+/g)].map((m) => m[0]).filter((u) => !u.includes('github'))).toEqual([
