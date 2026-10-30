@@ -185,7 +185,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const own = names(mine);
   assert.deepEqual(
     own.filter((n) => n.startsWith('tables/')).sort(),
-    ['databaseComments', 'historyItems', 'historyMessages', 'historySessions', 'issueActivity', 'members', 'messages', 'users', 'workspaces'].map((t) => `tables/${t}.json`).sort(),
+    ['boardComments', 'databaseComments', 'historyItems', 'historyMessages', 'historySessions', 'issueActivity', 'members', 'messages', 'users', 'workspaces'].map((t) => `tables/${t}.json`).sort(),
   );
   assert.match(text(mine, 'README.md'), /^# Verify Owner: your data/);
   const users = JSON.parse(text(mine, 'tables/users.json'));

@@ -33,7 +33,7 @@ every list uses (KOB-146). Each goes by its own rule: one that cannot is skipped
 
 ## Gotchas
 
-- The verify server has no live updates: after a change over `rpc`, reload the page before looking for it.
+- The verify server has live updates (a stand-in for Realtime), but they land a moment after a change over `rpc`: wait for the change on the page, or reload it.
 - A page in a folder leaves the project's Tree root, which lists only what is in no folder.
 - A phone has no "Select all loaded rows": tick each card. Its row bar scrolls sideways within itself, so
   "Delete forever" may be past the right edge until scrolled to (Playwright scrolls it for you).

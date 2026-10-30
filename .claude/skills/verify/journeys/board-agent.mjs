@@ -121,10 +121,7 @@ export default async ({ page, url, state, rpc, shot }) => {
     const bad = await mcp.refused('board_edit', { id: made.id, edits: [{ op: 'tick', card: made.keys.build, item: 'Nope' }] });
     expect(/edits\[0\]\.item: no item/.test(bad ?? ''), 'a bad edit is refused, naming its field', bad);
 
-    // The verify server runs without Realtime, so nothing is pushed. The client refetches every query
-    // when the window comes back online, which feeds the open page's ops subscription into the canvas
-    // the way a Realtime nudge would.
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    // The verify server's Realtime stand-in pushes each call's changes to the open page as they land.
     for (let i = 0; i < 100; i++) {
       b = await model();
       if (b.cards.length === 6 && !card(b, made.keys.later)) break;
@@ -142,7 +139,9 @@ export default async ({ page, url, state, rpc, shot }) => {
     const count = (label) => steps.filter((s) => s.label === label).length;
     expect(count('Edit board') === 1 && count('Add a card') === 1, 'one call is one history step', steps);
     const notice = await f.evaluate(() => document.getElementById('hint')?.textContent ?? '');
-    expect(/^2 changes from /.test(notice), 'the notice counts the two calls, not their ops', notice);
+    // Each call arrives on its own, or both together if the page was slow to read them: either way the
+    // notice counts calls, never the eight ops in them.
+    expect(/^(1 change|2 changes) from claude-/.test(notice), 'the notice counts the calls, not their ops', notice);
     await f.evaluate(() => window.camera?.fit?.());
     await page.waitForTimeout(300);
     await shot('board-agent-2-edited-live');
