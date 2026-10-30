@@ -152,6 +152,7 @@ const EXPECTED: Record<string, { why: string; refused?: RegExp }> = {
     refused: /Board not available/,
   },
   'mcpOAuth:inspect': { why: "takes the client id an app was given when it registered; shows that app's own request, no workspace data" },
+  'mcpOAuth:revokeMany': { why: "revokes the caller's own MCP connections only; one that is not theirs is skipped as gone, and the sweep checks that A's are untouched" },
   'rooms:enter': { why: 'a room code is the secret; a made-up one opens nothing' },
   'accountDeletion:cancel': { why: "cancels the caller's own account deletion; takes no id" },
   'accountDeletion:schedule': { why: "deletes the caller's own account only, once they type its email; takes no id" },

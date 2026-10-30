@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
@@ -18,7 +18,7 @@ import { Avatar } from '@/shell/Avatar';
 import { useWorkspace, isAdmin } from '@/shell/workspace';
 import { ConfirmDialog } from '@/databases/Confirm';
 import { errorText } from '@/lib/errors';
-import { modalOpen, pageKey } from '@/lib/keys';
+import { useEscapeClears } from '@/lib/selection';
 import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
 import { Composer, type ComposerHandle } from './Composer';
@@ -125,18 +125,8 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
     return () => io.disconnect();
   }, [status, loadMore]);
 
-  // Esc stops choosing, as in every list.
-  const choosing = !!picking;
-  useEffect(() => {
-    if (!choosing) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || !pageKey(e) || modalOpen()) return;
-      e.preventDefault();
-      setPick(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [choosing]);
+  const stopPicking = useCallback(() => setPick(null), []);
+  useEscapeClears(!!picking, stopPicking);
 
   const openThread = (id: Id<'messages'> | null) => {
     const next = new URLSearchParams(params);
@@ -238,7 +228,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
         />
         </div>
         {picking && (
-          <SelectionBar count={picking.size} label="Selected messages" onClear={() => setPick(null)}>
+          <SelectionBar count={picking.size} label="Selected messages" onClear={stopPicking}>
             <Button size="sm" variant="ghost" className="text-destructive" disabled={!picking.size} aria-haspopup="dialog" onClick={() => setConfirming({ ids: [...picking], open: true })}>
               <Trash2 />
               Delete

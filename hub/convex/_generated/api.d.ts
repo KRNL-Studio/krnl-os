@@ -77,6 +77,7 @@ import type * as lib_github from "../lib/github.js";
 import type * as lib_issueActivity from "../lib/issueActivity.js";
 import type * as lib_issueKeys from "../lib/issueKeys.js";
 import type * as lib_knowledge from "../lib/knowledge.js";
+import type * as lib_many from "../lib/many.js";
 import type * as lib_media from "../lib/media.js";
 import type * as lib_mentions from "../lib/mentions.js";
 import type * as lib_mergeMoves from "../lib/mergeMoves.js";
@@ -203,6 +204,7 @@ declare const fullApi: ApiFromModules<{
   "lib/issueActivity": typeof lib_issueActivity;
   "lib/issueKeys": typeof lib_issueKeys;
   "lib/knowledge": typeof lib_knowledge;
+  "lib/many": typeof lib_many;
   "lib/media": typeof lib_media;
   "lib/mentions": typeof lib_mentions;
   "lib/mergeMoves": typeof lib_mergeMoves;

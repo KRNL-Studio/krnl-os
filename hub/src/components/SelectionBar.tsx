@@ -38,3 +38,15 @@ export function SelectionBar({
     </div>
   );
 }
+
+/**
+ * The bar for a list on a page that scrolls as a whole, such as Settings (KOB-147). It sits after the list, kept in
+ * view at the bottom while the list runs past the screen, and takes its own room, so it never covers the last row.
+ */
+export function SelectionDock(props: Parameters<typeof SelectionBar>[0]) {
+  return (
+    <div className="selection-dock">
+      <SelectionBar {...props} />
+    </div>
+  );
+}

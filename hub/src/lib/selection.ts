@@ -1,4 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import { modalOpen, pageKey } from './keys';
 
 // Ticking rows to act on several at once, one model for every list (KOB-52).
 
@@ -50,4 +52,36 @@ export function useChecked() {
     [],
   );
   return { checked, ...act };
+}
+
+/** Esc stops choosing while some are chosen, as in every list, unless a field, a menu or a dialog has it. */
+export function useEscapeClears(active: boolean, clear: () => void) {
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !pageKey(e) || modalOpen()) return;
+      e.preventDefault();
+      clear();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [active, clear]);
+}
+
+/** "1 key", "2 keys". */
+export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-IN')} ${n === 1 ? one : many}`;
+
+/** Which were skipped and why, by name, five at most per reason: "LAU-3, LAU-9: you can’t edit it. Jev: gone". */
+export function skippedText<S extends { reason: string }>(skipped: readonly S[], nameOf: (s: S) => string) {
+  const why = new Map<string, string[]>();
+  for (const s of skipped) why.set(s.reason, [...(why.get(s.reason) ?? []), nameOf(s)]);
+  return [...why]
+    .map(([reason, which]) => `${which.slice(0, 5).join(', ')}${which.length > 5 ? ` and ${which.length - 5} more` : ''}: ${reason}`)
+    .join('. ');
+}
+
+/** Says what a change to several did (KOB-147), and under it what was skipped and why. Nothing done is an error. */
+export function manyToast(r: { done: number; skipped: readonly { id: string; reason: string }[] }, title: string, nameOf: (id: string) => string) {
+  const description = r.skipped.length ? `Skipped ${skippedText(r.skipped, (s) => nameOf(s.id))}` : undefined;
+  (r.done ? toast.success : toast.error)(title, description ? { description } : undefined);
 }

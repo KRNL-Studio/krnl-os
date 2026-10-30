@@ -98,8 +98,10 @@ const AGENT: Record<string, string> = {
   'knowledge.move': 'doc_move',
   'knowledge.updateMetadata': 'doc_metadata',
   'members.remove': 'member_remove',
+  'members.removeMany': 'member_remove',
   'members.setAccess': 'member_access',
   'members.setRole': 'member_role',
+  'members.setRoleMany': 'member_role',
   'messages.deliver': 'post',
   'messages.edit': 'message_edit',
   'messages.remove': 'delete_message',
@@ -117,6 +119,7 @@ const AGENT: Record<string, string> = {
   'rooms.createCode': 'invite_create',
   'rooms.revokeCode': 'invite_revoke',
   'runs.cancel': 'run_cancel',
+  'runs.cancelMany': 'run_cancel',
   'runs.start': 'summon',
   // The Product docs page reads what docs_list and stale_list give an agent.
   'whatsTrue.overview': 'docs_list',
@@ -167,6 +170,8 @@ const PEOPLE: Record<string, string> = {
   'issueViews.save': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
   'keys.createWorkspaceKey':
     'An owner makes a workspace API key for an agent (KOB-144). Making keys is a person\'s act: an agent that could mint them could widen its own reach.',
+  'keys.revokeMany':
+    'Revoking several keys at once cuts several devices off. As with one key, a person does that where they can see which devices they are.',
   'keys.revoke':
     'Revoking a key cuts a device off. A person does that where they can see which device it is, and an agent cannot cut off others or keep its own key alive.',
   'keys.startPairing':
@@ -175,6 +180,8 @@ const PEOPLE: Record<string, string> = {
     "Fetches a link's title and picture for the editor's preview card. Agents read links themselves.",
   'mcpOAuth.consent':
     "Connecting a remote MCP client is the person's own consent. An agent must never grant itself access.",
+  'mcpOAuth.revokeMany':
+    "Disconnecting several remote MCP clients at once is the person's own choice, as disconnecting one is.",
   'mcpOAuth.revoke':
     "Disconnecting a remote MCP client is the person's own choice, made where they can see which client it is.",
   'accountDeletion.cancel': 'A person keeps the account they asked to delete, from the screen that says when it goes.',
