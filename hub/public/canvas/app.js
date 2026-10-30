@@ -519,7 +519,7 @@ const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
 const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard', 'selectAll',
   'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
   'toggleFlow', 'togglePush', 'toggleWrap', 'newWidget', 'reveal', 'inspect', 'reverseArrow', 'zoomSelection', 'connect',
-  'labelArrow', 'shapes', 'overview']);
+  'labelArrow', 'shapes', 'overview', 'frame']);
 const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
 
 const LABELS = {
@@ -528,7 +528,7 @@ const LABELS = {
   moveComponent: 'Reorder component', placeComponent: 'Move component', patchComponent: 'Edit component',
   createCard: 'New card', deleteCard: 'Delete card', setTheme: 'Theme', setBoard: 'Board',
   createArrow: 'Connect cards', deleteArrow: 'Remove arrow', moveCards: 'Move cards',
-  batch: 'Change cards',
+  setFrame: 'Frame', batch: 'Change cards',
 };
 
 /* A key a change removes is listed in `unset`, not written as undefined: undefined
@@ -716,6 +716,24 @@ const OPS = {
     Object.assign(A.board, op.patch);
     for (const k of op.unset || []) delete A.board[k];
     return unsetting({ type: 'setBoard', patch: before });
+  },
+  /* A frame round some cards (KOB-105), put, changed or taken away whole by its id, so two people
+     framing different cards never undo each other. No `frame` takes it away, and `index` puts one
+     back where it was. */
+  setFrame(A, op) {
+    if (typeof op.frameId !== 'string' || (op.frame != null && (typeof op.frame !== 'object' || Array.isArray(op.frame)))) {
+      throw new Error('Not a frame');
+    }
+    const list = Array.isArray(A.board.frames) ? A.board.frames : [];
+    const i = list.findIndex(f => f && f.id === op.frameId);
+    const before = i < 0 ? null : list[i];
+    if (i >= 0) list.splice(i, 1);
+    if (op.frame) {
+      const at = op.index == null ? (i < 0 ? list.length : i) : Math.max(0, Math.min(op.index, list.length));
+      list.splice(at, 0, { ...op.frame, id: op.frameId });
+    }
+    A.board.frames = list;
+    return before ? { type: 'setFrame', frameId: op.frameId, frame: before, index: i } : { type: 'setFrame', frameId: op.frameId };
   },
   noop() { return { type: 'noop' }; },
 };
@@ -2216,6 +2234,168 @@ function queueArrows() {
   arrowFrame = requestAnimationFrame(() => { arrowFrame = 0; renderArrows(); });
 }
 
+// ---------------------------------------------------------------- frames
+//
+/* A frame names a group of cards (KOB-105): it is drawn round them, and Present shows it as one stop.
+   It holds its cards, never a place, so it goes wherever they go, dragged, laid out along the arrows or
+   tidied. A card can be in more than one. Each is changed whole, by its id (the setFrame change). */
+
+const FRAME_PAD = 24, FRAME_HEAD = 34;
+const frameEls = new Map();
+
+/** The board's frames: each `{ id, name, members: [{ cardId }] }`. */
+const framesOf = (board = Atlas.board) =>
+  Array.isArray(board?.frames) ? board.frames.filter(f => f && typeof f.id === 'string') : [];
+const frameById = id => framesOf().find(f => f.id === id) || null;
+const frameName = f => (typeof f?.name === 'string' && f.name.trim()) || 'Frame';
+const memberIds = f => (Array.isArray(f?.members) ? f.members : []).map(m => m?.cardId).filter(id => typeof id === 'string');
+
+/** A frame's cards that are on the board itself (not inside another card), in its own order. */
+function frameCards(f, byId = new Map(Atlas.board.cards.map(c => [c.id, c]))) {
+  return [...new Set(memberIds(f))].map(id => byId.get(id)).filter(Boolean);
+}
+
+/** Where a frame is drawn, in board pixels: round its cards, with room for its name above them. None
+ *  when none of its cards is on the board. */
+function frameBox(f, byId) {
+  const cards = frameCards(f, byId);
+  if (!cards.length) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const c of cards) {
+    x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y);
+    x1 = Math.max(x1, c.x + (c._w || DEFAULT_W)); y1 = Math.max(y1, c.y + (c._h || 160));
+  }
+  return { x: x0 - FRAME_PAD, y: y0 - FRAME_PAD - FRAME_HEAD,
+           w: x1 - x0 + 2 * FRAME_PAD, h: y1 - y0 + 2 * FRAME_PAD + FRAME_HEAD };
+}
+
+/** Draw every frame round its cards, behind them and their arrows. Cheap: a board has a few. */
+function drawFrames() {
+  const vp = document.getElementById('viewport');
+  let layer = document.getElementById('frames');
+  if (!layer) { layer = document.createElement('div'); layer.id = 'frames'; vp.prepend(layer); }
+  const frames = framesOf();
+  const byId = frames.length ? new Map(Atlas.board.cards.map(c => [c.id, c])) : null;
+  const drawn = new Set();
+  for (const f of frames) {
+    const box = frameBox(f, byId);
+    if (!box) continue;
+    drawn.add(f.id);
+    let el = frameEls.get(f.id);
+    if (!el || !el.isConnected) {
+      el = document.createElement('div');
+      el.className = 'frame';
+      el.dataset.frame = f.id;
+      el.innerHTML = '<button type="button" class="framename"></button>';
+      layer.appendChild(el);
+      frameEls.set(f.id, el);
+    }
+    Object.assign(el.style, { left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' });
+    // Being renamed, it holds a field instead, which is left alone.
+    const label = el.querySelector(':scope > .framename');
+    const name = frameName(f);
+    if (label && label.textContent !== name) {
+      label.textContent = name;
+      label.setAttribute('aria-label', `Frame ${name}: select its cards`);
+      label.title = window.READONLY ? name : 'Click to select its cards, double-click to rename';
+    }
+  }
+  for (const [id, el] of frameEls) if (!drawn.has(id)) { el.remove(); frameEls.delete(id); }
+}
+
+/** A name no frame on the board has yet: Frame 1, Frame 2… */
+function freshFrameName() {
+  const taken = new Set(framesOf().map(frameName));
+  let n = 1;
+  while (taken.has(`Frame ${n}`)) n++;
+  return `Frame ${n}`;
+}
+
+/** Frame the selected cards, then let the name be written straight away. */
+function frameSelection() {
+  const top = new Set(Atlas.board.cards);
+  const cards = actedOn().filter(c => top.has(c));
+  if (!cards.length) { flash('Select the cards to frame first'); return; }
+  const id = nid('f');
+  const frame = { id, name: freshFrameName(), members: cards.map(c => ({ cardId: c.id })) };
+  Atlas.apply({ type: 'setFrame', frameId: id, frame }, { label: 'Frame cards' });
+  // The cards are let go, so the bar over them is out of the way of the name.
+  Atlas.select(null, null);
+  renameFrame(id);
+}
+
+/** Rename a frame where it is drawn: its name becomes a field. Enter or leaving it keeps what is
+ *  written, Escape keeps the old name. */
+function renameFrame(id) {
+  if (window.READONLY) return;
+  // Zoomed far out, as a phone opens a board, the name is too small to write: the frame comes close first.
+  if (camera.z < 0.75) showFrame(id);
+  drawFrames();
+  const el = frameEls.get(id), f = frameById(id);
+  const label = el?.querySelector(':scope > .framename');
+  if (!label || !f) return;
+  const input = document.createElement('input');
+  input.className = 'frameinput';
+  input.value = frameName(f);
+  input.maxLength = 80;
+  input.setAttribute('aria-label', 'Frame name');
+  label.replaceWith(input);
+  let done = false;
+  const finish = keep => {
+    if (done) return;
+    done = true;
+    const now = frameById(id);
+    const name = input.value.replace(/\s+/g, ' ').trim();
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'framename';
+    input.replaceWith(back);
+    if (keep && now && name && name !== frameName(now)) {
+      Atlas.apply({ type: 'setFrame', frameId: id, frame: { ...now, name } }, { label: 'Rename frame' });
+    } else drawFrames();
+  };
+  input.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => finish(true));
+  input.focus();
+  input.select();
+}
+
+/** Put the selected cards in a frame, or take them out of it. */
+function setFrameMembers(id, cards, inside) {
+  const f = frameById(id), top = new Set(Atlas.board.cards);
+  cards = cards.filter(c => top.has(c));
+  if (!f || !cards.length) return;
+  const ids = memberIds(f).filter(x => !cards.some(c => c.id === x));
+  if (inside) ids.push(...cards.map(c => c.id));
+  Atlas.apply({ type: 'setFrame', frameId: id, frame: { ...f, members: ids.map(cardId => ({ cardId })) } },
+    { label: inside ? 'Add to frame' : 'Take out of frame' });
+}
+
+function removeFrame(id) {
+  if (frameById(id)) Atlas.apply({ type: 'setFrame', frameId: id }, { label: 'Remove frame' });
+}
+
+/** Bring a frame into view, all of it. */
+function showFrame(id) {
+  const box = frameById(id) && frameBox(frameById(id));
+  if (box) camera.fitTo([{ x: box.x, y: box.y, _w: box.w, _h: box.h }], 1);
+}
+
+// A press on a frame's name selects its cards; two rename it.
+document.addEventListener('click', e => {
+  const label = e.target.closest?.('#frames .framename');
+  if (!label) return;
+  const id = label.closest('[data-frame]')?.dataset.frame;
+  const f = id && frameById(id);
+  if (!f) return;
+  if (e.detail === 2 && !window.READONLY) { renameFrame(id); return; }
+  Atlas.pick(frameCards(f).map(c => c.id));
+});
+
 // ---------------------------------------------------------------- arrows
 //
 // Anchors are chosen from the facing sides at draw time, so moving or resizing a
@@ -2601,6 +2781,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 function renderArrows(preview) {
   const svg = document.getElementById('wires');
   if (!svg) return;
+  // Frames are drawn from the same places, so they follow a drag as the arrows do.
+  drawFrames();
   const arrows = Atlas.board.arrows || [];
   // Two groups, each faded as a whole. Which group an arrow is in is the only
   // thing that decides how strongly it draws.
@@ -2893,6 +3075,13 @@ function exportScene(which) {
   // The whole board takes its arrows too, labels and all, which can run outside every card.
   const wires = only ? null : document.getElementById('wires')?.getBBox?.();
   if (wires && wires.width + wires.height > 0) take(wires.x, wires.y, wires.width, wires.height);
+  // And its frames (KOB-105). The selection takes a frame only when every card in it is selected.
+  drawFrames();
+  for (const f of framesOf()) {
+    const box = frameBox(f), inside = !only || frameCards(f).every(c => only.has(c.id));
+    frameEls.get(f.id)?.classList.toggle('out', !inside);
+    if (box && inside) take(box.x, box.y, box.w, box.h);
+  }
   const scene = {
     x: Math.floor(x0 - EXPORT_PAD), y: Math.floor(y0 - EXPORT_PAD),
     width: Math.ceil(x1 - x0 + 2 * EXPORT_PAD), height: Math.ceil(y1 - y0 + 2 * EXPORT_PAD),
@@ -2912,6 +3101,7 @@ function exportScene(which) {
 function exportDone() {
   if (!exportWas) return;
   document.body.classList.remove('exporting');
+  for (const el of frameEls.values()) el.classList.remove('out');
   const layer = document.getElementById('wires');
   if (layer) {
     for (const k of ['left', 'top', 'width', 'height']) layer.style.removeProperty(k);
@@ -3019,7 +3209,9 @@ const camera = {
     this._fitTries = 0;
 
     measure();
-    this.fitTo(cs, 1, { availW, availH, rail });
+    // Frames reach past their cards, their names above them (KOB-105): the whole of each is fitted.
+    const frames = framesOf().map(f => frameBox(f)).filter(Boolean).map(b => ({ x: b.x, y: b.y, _w: b.w, _h: b.h }));
+    this.fitTo([...cs, ...frames], 1, { availW, availH, rail });
     this._fitted = { x: this.x, y: this.y, z: this.z };
   },
   /** Fit these cards in the canvas, zooming in no further than `most`. Zoom to
@@ -3125,8 +3317,52 @@ function boardPanel() {
       : 'A drag moves only the cards you picked. Cards may overlap while you arrange them.'}</div>
   </div>
 
+  ${boardFramesHTML()}
+
   <div class="sec">
     <div class="muted">${count} card${count === 1 ? '' : 's'}, ${parts} part${parts === 1 ? '' : 's'}</div>
+  </div>`;
+}
+
+const ICON_SHOW = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>';
+const ICON_REMOVE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+
+/** The board's frames (KOB-105), each renamed, shown or removed here. */
+function boardFramesHTML() {
+  const frames = framesOf();
+  const ro = !!window.READONLY;
+  return `<div class="sec">
+    <h3>Frames</h3>
+    ${frames.length ? `<ul class="framelist" aria-label="Frames">${frames.map(f => {
+      const name = frameName(f), n = frameCards(f).length;
+      return `<li>
+        <input class="url" data-framename="${attrEsc(f.id)}" value="${attrEsc(name)}" maxlength="80"
+          aria-label="Name of frame ${attrEsc(name)}"${ro ? ' readonly' : ''}>
+        <span class="readout">${n} card${n === 1 ? '' : 's'}</span>
+        <button class="b ico" data-frameshow="${attrEsc(f.id)}" aria-label="Show ${attrEsc(name)}" title="Show"${n ? '' : ' disabled'}>${ICON_SHOW}</button>
+        ${ro ? '' : `<button class="b ico" data-frameremove="${attrEsc(f.id)}" aria-label="Remove frame ${attrEsc(name)}" title="Remove the frame. Its cards stay.">${ICON_REMOVE}</button>`}
+      </li>`;
+    }).join('')}</ul>
+    <div class="muted">Present shows each frame as one stop, under its name.</div>`
+    : `<div class="muted">Select cards, then Frame in the bar over them: Present shows a frame as one stop, under its name.</div>`}
+  </div>`;
+}
+
+/** Which frames the selected cards are in, to put them in or take them out, and a new frame for them. */
+function cardFramesHTML(cards) {
+  const top = new Set(Atlas.board.cards);
+  cards = cards.filter(c => top.has(c));
+  if (!cards.length || window.READONLY) return '';
+  const frames = framesOf();
+  return `<div class="sec">
+    <h3>Frames</h3>
+    ${frames.map(f => {
+      const ids = new Set(memberIds(f));
+      const on = cards.every(c => ids.has(c.id));
+      return `<div class="field"><label for="in-${attrEsc(f.id)}" class="wide">In ${esc(frameName(f))}</label>
+        ${switchHTML(on, `id="in-${attrEsc(f.id)}" data-framein="${attrEsc(f.id)}"`, `In ${frameName(f)}`)}</div>`;
+    }).join('')}
+    <button class="b wide" data-act="frame">${cards.length === 1 ? 'Frame this card' : `Frame these ${cards.length} cards`}</button>
   </div>`;
 }
 
@@ -3218,6 +3454,7 @@ function selectionPanel() {
       ${shapeHTML(cards)}
       ${borderHTML(cards)}
       ${textSizeHTML()}
+      ${cardFramesHTML(cards)}
       <div class="sec row">
         <button class="b" data-act="duplicate">Duplicate</button>
         <button class="b danger" data-act="deleteCard">Delete</button>
@@ -3267,6 +3504,8 @@ function selectionPanel() {
     ${sizing('width')}
     ${sizing('height')}
   </div>
+
+  ${cardFramesHTML([c])}
 
   <div class="sec">
     <h3>Parts</h3>
@@ -3439,6 +3678,23 @@ function wireSidebar() {
   const widgetH = body.querySelector('[data-widgeth]');
   if (widgetH) widgetH.onchange = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
     patch: { height: Math.max(80, parseInt(widgetH.value, 10) || 260) } });
+
+  body.querySelectorAll('[data-framename]').forEach(inp => {
+    const id = inp.dataset.framename;
+    inp.onchange = () => {
+      const f = frameById(id), name = inp.value.replace(/\s+/g, ' ').trim();
+      if (f && name && name !== frameName(f)) Atlas.apply({ type: 'setFrame', frameId: id, frame: { ...f, name } }, { label: 'Rename frame' });
+      else inp.value = frameName(f);
+    };
+    inp.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); inp.blur(); }
+      else if (e.key === 'Escape') { inp.value = frameName(frameById(id)); inp.blur(); }
+    };
+  });
+  body.querySelectorAll('[data-frameshow]').forEach(b => b.onclick = () => showFrame(b.dataset.frameshow));
+  body.querySelectorAll('[data-frameremove]').forEach(b => b.onclick = () => removeFrame(b.dataset.frameremove));
+  body.querySelectorAll('[data-framein]').forEach(b => b.onclick = () =>
+    setFrameMembers(b.dataset.framein, actedOn(), b.getAttribute('aria-checked') !== 'true'));
 
   body.querySelectorAll('[data-revert]').forEach(r => r.onclick = () => Atlas.revertTo(+r.dataset.revert));
   body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
@@ -3660,6 +3916,7 @@ const MENU = {
     Atlas.pick(ops.filter(o => o.type === 'createCard').map(o => o.card.id));
   },
   deleteCard: () => deleteCards(actedOn()),
+  frame: () => frameSelection(),
   /** Turn the selected arrow round, as one undo step, and keep it selected. */
   // Name what an arrow means (KOB-103): the label field in the inspector's Arrow panel.
   labelArrow: () => {
@@ -4356,6 +4613,8 @@ function wire() {
 
   stage.addEventListener('pointerdown', e => {
     if (!onBoard()) return;
+    // A frame's name is a button of its own, and the field that renames it is for typing in.
+    if (e.target.closest('#frames .framename, #frames .frameinput')) { commitEdit(); return; }
     const presses = e.pointerType === 'touch' ? 1 : pressCount(e);
     if (e.pointerType === 'touch' && matchMedia('(pointer: coarse)').matches) {
       e.preventDefault();

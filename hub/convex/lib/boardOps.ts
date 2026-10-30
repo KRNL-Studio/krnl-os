@@ -296,6 +296,23 @@ const APPLY: Record<string, (board: BoardNode, op: BoardNode) => BoardOp | null>
     drop(board, unsetOf(op));
     return unsetting({ type: 'setBoard', patch: before });
   },
+  // The canvas's setFrame: one frame round some cards (KOB-105), whole, by its id.
+  setFrame(board, op) {
+    if (typeof op.frameId !== 'string' || (op.frame != null && !isObject(op.frame))) return null;
+    const frames = Array.isArray(board.frames) ? (board.frames as unknown[]) : [];
+    const i = frames.findIndex((f) => isObject(f) && f.id === op.frameId);
+    const before = i < 0 ? null : frames[i];
+    if (i >= 0) frames.splice(i, 1);
+    if (op.frame)
+      frames.splice(op.index == null ? (i < 0 ? frames.length : i) : clampAt(op.index, frames.length), 0, {
+        ...op.frame,
+        id: op.frameId,
+      });
+    board.frames = frames;
+    return before
+      ? { type: 'setFrame', frameId: op.frameId, frame: before, index: i }
+      : { type: 'setFrame', frameId: op.frameId };
+  },
   noop: () => noop(),
 };
 

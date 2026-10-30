@@ -299,7 +299,9 @@ test('cards are checked field by field: nothing is cut short, dropped or turned 
   await expect(make([{ parts: [{ kind: 'toggle', text: 't', parts: [{ kind: 'text' }] }] }])).rejects.toThrow(
     /cards\[0\]\.parts\[0\]\.parts\[0\]\.text: is required/,
   );
-  await expect(make(Array.from({ length: 201 }, () => ({ title: 'x' })))).rejects.toThrow(/cards has 201 items; the limit is 200\. Add the rest with board_add/);
+  await expect(make(Array.from({ length: 201 }, () => ({ title: 'x' })))).rejects.toThrow(
+    /cards has 201 items; the limit is 200\. Add the rest with board_add/,
+  );
   // Checklist items given as objects keep their text and ticks.
   const ok = await make([{ checklist: ['a', { text: 'b', done: true }] }]);
   expect(ok.cards).toHaveLength(1);
@@ -487,7 +489,34 @@ test('an agent draws a decision diagram with shapes, changes one and reads them 
   await expect(agent('board_add', { id: made.id, cards: [{ text: 'x', shape: 'star' }] })).rejects.toThrow(
     /cards\[0\]\.shape: must be one of rectangle, ellipse, diamond, not/,
   );
-  await expect(agent('board_add', { id: made.id, cards: [{ text: 'x', shape: 'ellipse', bare: true }] })).rejects.toThrow(
-    /no outline to draw a shape with/,
-  );
+  await expect(
+    agent('board_add', { id: made.id, cards: [{ text: 'x', shape: 'ellipse', bare: true }] }),
+  ).rejects.toThrow(/no outline to draw a shape with/);
+});
+
+test('a frame a person draws is read back by an agent with its name and cards (KOB-105)', async () => {
+  const { owner, agent, read } = await world();
+  const made = await agent('board_create', {
+    name: 'Talk',
+    cards: [
+      { key: 'intro', text: 'Hello' },
+      { key: 'why', text: 'Why it matters' },
+      { key: 'how', text: 'How it works' },
+    ],
+  });
+  expect((await read('board_read', { id: made.id })).frames).toBeUndefined();
+  const frame = { name: 'Opening', members: [{ cardId: made.keys.intro }, { cardId: made.keys.why }] };
+  await owner.mutation(api.boards.appendOps, {
+    boardId: made.id,
+    ops: [
+      {
+        hid: 'h-frame',
+        label: 'Frame cards',
+        op: JSON.stringify({ type: 'setFrame', frameId: 'f1', frame }),
+        inv: JSON.stringify({ type: 'setFrame', frameId: 'f1' }),
+      },
+    ],
+  });
+  const board = await read('board_read', { id: made.id });
+  expect(board.frames).toEqual([{ id: 'f1', name: 'Opening', cards: [made.keys.intro, made.keys.why] }]);
 });

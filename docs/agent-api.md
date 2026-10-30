@@ -1191,7 +1191,7 @@ List boards (infinite canvases) in a project, optionally in one folder.
 
 ## board_read
 
-Read a board to understand it or edit it. Each card has its words as `text`, and its `parts` (id, kind and content: text, items and ticks, links, images, board links, toggles with their own parts), its fill, border, width, height, x and y, and `parent` when it sits inside another card. Each arrow has its id, from and to. Includes changes not yet saved.
+Read a board to understand it or edit it. Each card has its words as `text`, and its `parts` (id, kind and content: text, items and ticks, links, images, board links, toggles with their own parts), its fill, border, width, height, x and y, and `parent` when it sits inside another card. Each arrow has its id, from and to. Each frame, if any, has its id, name and the ids of its cards: Present shows a frame as one stop. Includes changes not yet saved.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |

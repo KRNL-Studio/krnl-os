@@ -299,6 +299,41 @@ body.dragging .card { transition: none; }
   box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--ring) 55%, transparent);
 }
 
+/* ---------------------------------------------------------------- frames */
+
+/* A frame round some cards (KOB-105), drawn behind them and their arrows. Only its name takes a press:
+   the rest of it is board, for panning and selecting across. */
+#frames { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.frame {
+  position: absolute; border-radius: 14px; border: 1px solid var(--input);
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease),
+              width var(--t-base) var(--ease), height var(--t-base) var(--ease), opacity var(--t-base) linear;
+}
+body.dragging .frame, body.exporting .frame { transition: none; }
+.framename, .frameinput {
+  position: absolute; left: 10px; top: 5px; height: 24px; max-width: calc(100% - 20px);
+  font: 600 13px/22px var(--font-sans); color: var(--muted-foreground); pointer-events: auto;
+}
+.framename {
+  padding: 0 6px; border: 0; border-radius: 6px; background: none; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;
+}
+.framename:hover { background: var(--border); color: var(--foreground); }
+.framename:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.frameinput {
+  width: 260px; padding: 0 6px; border: 1px solid var(--ring); border-radius: 6px;
+  background: var(--card); color: var(--foreground); outline: none;
+}
+body.readonly .framename { cursor: default; }
+body.readonly .framename:hover { background: none; color: var(--muted-foreground); }
+/* Presenting, a frame comes and goes with its cards, and its name is a title, not a button. */
+body.presenting .frame.unseen { opacity: 0; }
+body.presenting .frame.dim { opacity: .25; }
+body.presenting .framename { pointer-events: none; }
+/* Downloading the selection leaves out a frame that holds other cards too. */
+body.exporting .frame.out { display: none; }
+
 /* ---------------------------------------------------------------- arrows */
 
 #wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }

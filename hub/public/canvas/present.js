@@ -137,7 +137,36 @@ function deriveStops(board) {
     run(next, false);
   }
 
-  return stops;
+  return framed(board, stops);
+}
+
+/**
+ * A frame is one stop (KOB-105): where the talk first reaches one of its cards, the whole frame is
+ * shown under its name, and the stops for its other cards are left out. A stop is the frame's when
+ * every card in it is in that frame; a fork that reaches outside the frame stays a fork.
+ */
+function framed(board, stops) {
+  const top = new Set(board.cards.map(c => c.id));
+  const frames = framesOf(board)
+    .map(f => ({ id: f.id, name: frameName(f), cardIds: [...new Set(memberIds(f))].filter(id => top.has(id)) }))
+    .filter(f => f.cardIds.length);
+  if (!frames.length) return stops;
+  const sets = frames.map(f => ({ f, ids: new Set(f.cardIds) }));
+  const frameOf = s => sets.find(({ ids }) => s.cardIds.every(id => ids.has(id)))?.f;
+  const out = [], at = [], shown = new Set();
+  for (const s of stops) {
+    at.push(out.length);
+    const f = frameOf(s);
+    if (!f) { out.push(s); continue; }
+    if (shown.has(f.id)) continue;
+    shown.add(f.id);
+    // A frame of one card keeps that card's points, one at a time.
+    const one = f.cardIds.length === 1 ? board.cards.find(c => c.id === f.cardIds[0]) : null;
+    out.push({ cardIds: f.cardIds, reveals: one ? revealUnits(one).length : 0, fork: false, frame: f.id, name: f.name });
+  }
+  // A fork's branches start where their first stop now is (the next one kept, if theirs was left out).
+  for (const s of out) if (s.branchStarts) s.branchStarts = s.branchStarts.map(i => at[i] ?? out.length - 1);
+  return out;
 }
 
 // ---------------------------------------------------------------- camera glide
@@ -167,14 +196,15 @@ const glide = {
   },
 };
 
-/** Camera that frames these cards, filling the frame without cropping them. */
-function frameFor(cardIds) {
+/** Camera that frames these cards, filling the frame without cropping them. A frame's stop frames
+ *  the frame, name and all. */
+function frameFor(cardIds, box = null) {
   const cards = cardIds.map(id => Atlas.card(id)).filter(Boolean);
-  if (!cards.length) return null;
-  const x0 = Math.min(...cards.map(c => c.x));
-  const y0 = Math.min(...cards.map(c => c.y));
-  const x1 = Math.max(...cards.map(c => c.x + (c._w || 0)));
-  const y1 = Math.max(...cards.map(c => c.y + (c._h || 0)));
+  if (!cards.length && !box) return null;
+  const x0 = box ? box.x : Math.min(...cards.map(c => c.x));
+  const y0 = box ? box.y : Math.min(...cards.map(c => c.y));
+  const x1 = box ? box.x + box.w : Math.max(...cards.map(c => c.x + (c._w || 0)));
+  const y1 = box ? box.y + box.h : Math.max(...cards.map(c => c.y + (c._h || 0)));
   const w = Math.max(x1 - x0, 1), h = Math.max(y1 - y0, 1);
 
   // The sidebar covers part of the window while editing and is hidden while
@@ -259,7 +289,7 @@ const Present = {
     document.body.classList.remove('presenting');
     if (window.Bridge) Bridge.tell('presenting', false);
     document.getElementById('presentbar').classList.remove('on');
-    for (const el of document.querySelectorAll('.card')) {
+    for (const el of document.querySelectorAll('.card, #frames .frame')) {
       el.classList.remove('dim', 'lift', 'unseen', 'arriving');
     }
     for (const el of document.querySelectorAll('.hidden-unit')) el.classList.remove('hidden-unit');
@@ -328,6 +358,14 @@ const Present = {
       el.classList.toggle('dim', this.seen.has(c.id) && !isFocus);
       el.classList.toggle('lift', isFocus);
     }
+    // A frame arrives with its first card, and steps back with them.
+    for (const f of framesOf()) {
+      const el = frameEls.get(f.id);
+      if (!el) continue;
+      const ids = memberIds(f);
+      el.classList.toggle('unseen', !ids.some(id => this.seen.has(id)));
+      el.classList.toggle('dim', s.frame !== f.id && !ids.some(id => focus.has(id)));
+    }
 
     // Reveal units inside the focused card.
     for (const el of document.querySelectorAll('.hidden-unit')) el.classList.remove('hidden-unit');
@@ -345,7 +383,7 @@ const Present = {
       }
     }
 
-    const f = frameFor(s.cardIds);
+    const f = frameFor(s.cardIds, s.frame && frameById(s.frame) ? frameBox(frameById(s.frame)) : null);
     if (f) animate ? glide.to(f) : (Object.assign(camera, f), camera.apply());
     // Moving on is worth showing the bar for; it says where in the talk you are.
     idle.wake();
@@ -361,6 +399,7 @@ const Present = {
       <button class="b ico" data-p="prev" aria-label="Previous card" title="Back (←)">‹</button>
       <span class="pcount">${this.i + 1} / ${total}</span>
       <button class="b ico" data-p="next" aria-label="Next card" title="Forward (→)">›</button>
+      ${s?.frame ? `<span class="pdot pframe">${esc(s.name)}</span>` : ''}
       ${s?.reveals ? `<span class="pdot">${this.revealed}/${s.reveals} revealed</span>` : ''}
       ${branches ? `<span class="sep"></span><span class="pdot">${s.back ? 'Back at the fork' : 'A fork'}: press ${
         Array.from({ length: branches }, (_, n) => n + 1).join(' or ')} to choose</span>` : ''}

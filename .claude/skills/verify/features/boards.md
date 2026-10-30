@@ -11,6 +11,7 @@ A board is an infinite canvas of cards, arrows and images that can be presented 
 - `board-actions` holds the rest ("Board actions"): downloads, and Archive board for editors.
 - `board-export` saves the board, or the selected cards, as a PNG or a PDF.
 - `board-templates` starts a board from a template, or puts one on a board already open.
+- `board-frames` names a group of cards with a frame, which Present shows as one stop.
 
 ## How to get to it (user POV)
 
@@ -127,6 +128,29 @@ phone width, where boards are made on a computer, but Insert template is.
 (and `--phone`) checks the picker, makes a project plan (six cards, six arrows), edits it and reloads, then
 inserts a retrospective beside it, undoes it in one step, and inserts a decision flow whose Yes and No
 labels are drawn after a reload.
+
+## Frames
+
+A frame names a group of cards (KOB-105). Pick cards (click, shift-click) and press "Frame 2 cards" in the
+bar over them ("Frame this card" for one): the cards are let go and the frame's name, "Frame 1", is a
+focused field (textbox "Frame name") drawn where the frame is, zoomed close first when the board is far
+out. Enter or leaving the field keeps it, Escape keeps the old name. The frame is drawn round its cards
+(`#frames .frame` in `#viewport`, before `#wires`, padded, with room for the name above) wherever they go,
+because it holds card ids, not a place: `board.frames = [{ id, name, members: [{ cardId }] }]`, changed
+whole by the `setFrame` op (in the canvas's OPS and `convex/lib/boardOps.ts`, checked by
+`tests/boardOpsParity.test.ts`). A press on its name picks its cards; a double press renames it. The
+inspector's Board tab lists the frames ("Frames": a name field "Name of frame X", how many cards, "Show X",
+"Remove frame X"), and the Selection tab has a switch "In X" per frame and "Frame these cards". Present
+(`framed()` in `present.js`) makes the stops of a frame's cards one stop where the talk first reaches it,
+framing the whole frame, with the frame's name in the bar (`.pframe`, hidden at phone width like the bar's
+other notes; the name is on the canvas). Downloads take frames in, the selection only frames whose cards are
+all selected. Fit takes the whole of each frame. Agents read frames in `board_read` (`frames: [{ id, name,
+cards }]`) but cannot make them yet. Find and the overview map do not show frames.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-frames.mjs`
+(and `--phone`) frames two cards (one at phone width), names the frame, checks the server's board and the
+frame drawn round them, reloads, presents (the frame is one stop, under its name), then renames it in the
+inspector and undoes that, puts a third card in with the switch, and removes it.
 
 ## The bar over the selection
 

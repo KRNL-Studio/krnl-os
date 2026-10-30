@@ -193,6 +193,8 @@ body.readonly #find { top: 44px; }
   transition: background var(--t-fast) linear, color var(--t-fast) linear;
 }
 #body .b:hover { background: var(--outline-hover); }
+/* Icons are drawn in lines, as on the bars: the shapes (KOB-104) and the frames' buttons. */
+#body .b.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 #body .b:disabled { opacity: .5; pointer-events: none; }
 #body .b.wide { width: 100%; }
 #body .b.primary { background: var(--primary-fill); border-color: transparent; color: var(--primary-foreground); box-shadow: none; }
@@ -244,6 +246,14 @@ body.readonly #find { top: 44px; }
 #body select.b:hover { background: var(--field-bg); }
 /* Same box as input.num, so a measured size sits where a typed one would. */
 .readout { flex: none; width: 64px; padding: 0 11px; font-size: 13px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+
+/* The board's frames (KOB-105): a name to change in place, how many cards, then show and remove. */
+.framelist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.framelist li { display: flex; align-items: center; gap: 4px; }
+#body .framelist input.url { flex: 1; min-width: 0; }
+.framelist .readout { width: auto; padding: 0 4px; white-space: nowrap; }
+#body .framelist .b.ico { flex: none; width: 32px; padding: 0; }
+.framelist + .muted { margin-top: 8px; }
 
 /* Rows: the parts of a card, and the history. */
 .clist { display: flex; flex-direction: column; gap: 2px; }
@@ -351,6 +361,8 @@ kbd {
 #presentbar.on { display: flex; }
 #presentbar .pcount { min-width: 56px; text-align: center; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
 #presentbar .pdot { padding: 0 6px; font-size: 12px; color: var(--muted-foreground); white-space: nowrap; }
+/* The frame being shown (KOB-105), by name: the slide's title. */
+#presentbar .pframe { max-width: 28ch; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--foreground); }
 body.presenting.idle #presentbar { opacity: 0; pointer-events: none; }
 body.presenting #side, body.presenting #status, body.presenting #toggleSide, body.presenting #readonly,
 body.presenting #keys, body.presenting #hint, body.presenting #find { display: none !important; }

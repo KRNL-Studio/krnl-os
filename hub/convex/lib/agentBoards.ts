@@ -103,8 +103,10 @@ const isObject = (x: unknown): x is Obj => !!x && typeof x === 'object' && !Arra
 const bad = (where: string, message: string): never => fail('bad_request', `${where}: ${message}`);
 /** Over a limit, in the words every agent tool uses (KOB-63): `cards[1].title is 301 characters; the limit is 300`. */
 const count = (n: number) => n.toLocaleString('en-GB');
-const tooLong = (where: string, length: number, max: number): never => fail('bad_request', `${where} is ${count(length)} characters; the limit is ${count(max)}`);
-const tooMany = (where: string, length: number, max: number, hint = ''): never => fail('bad_request', `${where} has ${count(length)} items; the limit is ${count(max)}${hint}`);
+const tooLong = (where: string, length: number, max: number): never =>
+  fail('bad_request', `${where} is ${count(length)} characters; the limit is ${count(max)}`);
+const tooMany = (where: string, length: number, max: number, hint = ''): never =>
+  fail('bad_request', `${where} has ${count(length)} items; the limit is ${count(max)}${hint}`);
 /** A value from the board or the agent, as text for a message. */
 const plain = (x: unknown): string =>
   typeof x === 'string' ? x : typeof x === 'number' || typeof x === 'boolean' ? String(x) : (JSON.stringify(x) ?? '');
@@ -165,7 +167,10 @@ function shapeAt(o: Obj, k: string, where: string, none = false): string | undef
   if (!has(o, k)) return undefined;
   const word = typeof o[k] === 'string' ? o[k].trim().toLowerCase() : '';
   if (!Object.prototype.hasOwnProperty.call(SHAPES, word) && !(none && word === 'none'))
-    bad(`${where}.${k}`, `must be one of ${Object.keys(SHAPES).join(', ')}${none ? ' or none' : ''}, not ${shown(o[k])}`);
+    bad(
+      `${where}.${k}`,
+      `must be one of ${Object.keys(SHAPES).join(', ')}${none ? ' or none' : ''}, not ${shown(o[k])}`,
+    );
   return word;
 }
 /** A width or height: pixels, or "hug" to fit the content. */
@@ -387,13 +392,17 @@ export function cardFrom(spec: Obj, where: string, lookups: PartLookups): NewCar
   if (bare && border) bad(`${where}.border`, 'a bare card has no border; leave border out');
   const shape = shapeAt(spec, 'shape', where);
   if (shape && bare) bad(`${where}.shape`, 'a bare card has no outline to draw a shape with; leave bare out');
-  const width =
-    extentAt(spec, 'width', where, MIN_WIDTH, MAX_WIDTH) ?? { mode: 'fixed', value: shape ? SHAPES[shape][0] : DEFAULT_WIDTH };
+  const width = extentAt(spec, 'width', where, MIN_WIDTH, MAX_WIDTH) ?? {
+    mode: 'fixed',
+    value: shape ? SHAPES[shape][0] : DEFAULT_WIDTH,
+  };
   // A shape keeps its proportions: a wider one is taller too.
   const height = shape
     ? {
         mode: 'fixed',
-        value: Math.round(((width.mode === 'fixed' ? width.value : SHAPES[shape][0]) * SHAPES[shape][1]) / SHAPES[shape][0]),
+        value: Math.round(
+          ((width.mode === 'fixed' ? width.value : SHAPES[shape][0]) * SHAPES[shape][1]) / SHAPES[shape][0],
+        ),
       }
     : { mode: 'hug' };
   const x = numberAt(spec, 'x', where, -MAX_COORD, MAX_COORD);
@@ -437,8 +446,7 @@ export function cardsFrom(raw: unknown, lookups: PartLookups, required: boolean)
   }
   if (!Array.isArray(raw)) bad('cards', `must be a list, not ${shown(raw)}`);
   const list = raw as unknown[];
-  if (list.length > LIMITS.cards)
-    tooMany('cards', list.length, LIMITS.cards, '. Add the rest with board_add');
+  if (list.length > LIMITS.cards) tooMany('cards', list.length, LIMITS.cards, '. Add the rest with board_add');
   if (required && !list.length) bad('cards', 'needs at least one card');
   const out = list.map((spec, i) => cardFrom(objectAt(spec, `cards[${i}]`), `cards[${i}]`, lookups));
   const seen = new Set<string>();
@@ -1021,12 +1029,31 @@ export function readBoard(board: BoardNode) {
         fill,
         border: chrome.border !== false,
         ...(chrome.background === false ? { bare: true } : {}),
-        ...(typeof chrome.shape === 'string' && Object.prototype.hasOwnProperty.call(SHAPES, chrome.shape) ? { shape: chrome.shape } : {}),
+        ...(typeof chrome.shape === 'string' && Object.prototype.hasOwnProperty.call(SHAPES, chrome.shape)
+          ? { shape: chrome.shape }
+          : {}),
         parts,
       });
       walk(c.children, String(c.id), depth + 1);
     }
   };
   walk(board.cards, null, 0);
-  return { cards, arrows: arrowsOf(board) };
+  const frames = framesOf(board);
+  return { cards, arrows: arrowsOf(board), ...(frames.length ? { frames } : {}) };
+}
+
+/** The board's frames (KOB-105): each names some cards, and Present shows it as one stop. */
+function framesOf(board: BoardNode) {
+  const out: { id: string; name: string; cards: string[] }[] = [];
+  for (const f of Array.isArray(board.frames) ? board.frames : []) {
+    if (!isObject(f) || typeof f.id !== 'string') continue;
+    const name = typeof f.name === 'string' && f.name.trim() ? f.name.trim() : 'Frame';
+    const members = Array.isArray(f.members) ? f.members : [];
+    out.push({
+      id: f.id,
+      name,
+      cards: members.flatMap((m) => (isObject(m) && typeof m.cardId === 'string' ? [m.cardId] : [])),
+    });
+  }
+  return out;
 }

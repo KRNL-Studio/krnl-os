@@ -23,6 +23,7 @@ const Selbar = (() => {
     zoom: '<svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>',
     label: '<svg viewBox="0 0 24 24"><path d="M5 7h14M12 7v11M9 18h6"/></svg>',
     inspect: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>',
+    frame: '<svg viewBox="0 0 24 24"><path d="M7 3v18M17 3v18M3 7h18M3 17h18"/></svg>',
   };
 
   /** What the bar is for right now: some cards, an arrow, or nothing. */
@@ -61,6 +62,7 @@ const Selbar = (() => {
       ${many && unconnected(cards).length ? button('class="ico" data-connect', 'Connect in order', ICON.connect) : ''}
       ${many ? '' : button('class="ico" data-connectto', `Connect to another card (${shortcutFor('connect')})`, ICON.connect)}
       ${button('class="ico" data-zoomsel', `Zoom to selection (${shortcutFor('zoomSelection')})`, ICON.zoom)}
+      ${cards.some(c => Atlas.board.cards.includes(c)) ? button('class="ico" data-frame', many ? `Frame ${cards.length} cards` : 'Frame this card', ICON.frame) : ''}
       ${button('class="ico" data-duplicate', many ? `Duplicate ${cards.length} cards` : 'Duplicate card', ICON.duplicate)}
       ${button('class="ico danger" data-remove', many ? `Delete ${cards.length} cards` : 'Delete card', ICON.remove)}
       <span class="sep"></span>
@@ -106,6 +108,7 @@ const Selbar = (() => {
     else if (b.hasAttribute('data-inspect')) MENU.inspect();
     else if (b.hasAttribute('data-connectto')) MENU.connect();
     else if (b.hasAttribute('data-zoomsel')) MENU.zoomSelection();
+    else if (b.hasAttribute('data-frame')) MENU.frame();
     else if (b.hasAttribute('data-remove')) {
       if (s.arrow) Atlas.apply({ type: 'deleteArrow', arrowId: s.arrow.id });
       else deleteCards(s.cards);
