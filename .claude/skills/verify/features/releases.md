@@ -27,6 +27,8 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
   (each row's button reads **Capture LAU-n to <name>**), and a release page's trail reads **<name> releases**.
   **Manage products** opens **Add a product**; its footer unlinks only the product on screen
   (**Unlink <name>**), revoking only that product's token. One product shows none of this.
+- **The GitHub dialog** (KOB-21): `journeys/github-dialog.mjs` (also `--phone`) gives a project nine
+  repositories, in the browser only, and checks the dialog stays on screen, scrolls and Connect can be pressed.
 - **From GitHub** (KOB-44), on the Log tab: `region "From GitHub"` with a summary ("2 of 2 repositories send to
   the log") and **Choose** (**Show** for someone who is not an owner or admin, with the choices disabled). Each of
   the project's GitHub repositories has `combobox "What <owner/repo> sends"`: Nothing, Merged pull requests, or
