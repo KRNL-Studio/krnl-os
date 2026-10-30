@@ -1,7 +1,7 @@
 name: Uptime
 
-# Checks that KRNL OS and the what changed? service answer, and keeps one open issue labelled
-# `outage` while either does not.
+# Checks that KRNL OS, the what changed? service and the what's true? service answer, and keeps one
+# open issue labelled `outage` while any of them does not.
 #
 # It is manual-only: start it from the Actions tab (Run workflow), or `gh workflow run uptime.yml`. Rohit
 # chose that on 28 Oct (KOB-39): on a private repository every run bills a whole minute, and every 15
@@ -10,8 +10,13 @@ name: Uptime
 # To prove it works, run it twice with also_check set to an address that never answers (an outage issue
 # opens on the second), then once without (the issue closes).
 #
-# It needs no secrets, no checkout and only public addresses, so the file can move to a public status
-# repository (where Actions minutes are free) unchanged. It uses only the token GitHub gives each run.
+# It needs no checkout, and besides the token GitHub gives each run, one secret: WHATS_TRUE_HEALTH_SECRET,
+# the same value as what's true?'s HEALTH_SECRET. what's true?'s deep check (/api/health?deep=1) needs it,
+# because it also asks the database and reports jobs that failed and server errors in the last hour, and
+# answers 503 when there are any. That is how what's true?'s errors are alerted. The secret goes to curl on
+# standard input, never on a command line, and only to that one address, with no redirects. Without it the
+# check counts as down. The other addresses are public, so moving the file to a public status repository
+# means adding that one secret there.
 #
 # How it decides:
 #   - An address that does not answer is asked once more 20 seconds later, so a blip is not a failure.
@@ -48,24 +53,48 @@ jobs:
       TARGETS: |
         https://os.krnl.studio/api/health
         https://changes.krnl.studio
+        https://true.krnl.studio/api/health?deep=1
         ${{ inputs.also_check }}
+      # The one address that is sent WHATS_TRUE_HEALTH_SECRET, exactly as written here.
+      WHATS_TRUE_DEEP: https://true.krnl.studio/api/health?deep=1
     steps:
       - name: Check the addresses
         id: probe
+        env:
+          WHATS_TRUE_HEALTH_SECRET: ${{ secrets.WHATS_TRUE_HEALTH_SECRET }}
         run: |
           set -f
           down=''
           while read -r url; do
             [ -n "$url" ] || continue
+            deep=''
+            [ "$url" = "$WHATS_TRUE_DEEP" ] && deep=1
+            if [ -n "$deep" ] && [ -z "$WHATS_TRUE_HEALTH_SECRET" ]; then
+              echo "DOWN: $url (the Actions secret WHATS_TRUE_HEALTH_SECRET is not set)"
+              down="${down:+$down,}$url"
+              continue
+            fi
             up=''
             for attempt in 1 2; do
-              if curl --fail --silent --show-error --location --max-time 20 --output /dev/null "$url"; then
+              if [ -n "$deep" ]; then
+                # The secret reaches curl as config on standard input. The answer is kept: it says what is wrong.
+                if printf 'header = "Authorization: Bearer %s"\n' "$WHATS_TRUE_HEALTH_SECRET" \
+                  | curl --config - --fail-with-body --silent --show-error --max-time 20 --output "$RUNNER_TEMP/deep.json" "$url"; then
+                  up=1
+                  break
+                fi
+              elif curl --fail --silent --show-error --location --max-time 20 --output /dev/null "$url"; then
                 up=1
                 break
               fi
               [ "$attempt" = 1 ] && sleep 20
             done
-            if [ -n "$up" ]; then echo "up: $url"; else echo "DOWN: $url"; down="${down:+$down,}$url"; fi
+            if [ -n "$up" ]; then echo "up: $url"; else
+              echo "DOWN: $url"
+              # Counts and error codes only: what's true? puts no secret or user data in it.
+              if [ -n "$deep" ] && [ -s "$RUNNER_TEMP/deep.json" ]; then head -c 2000 "$RUNNER_TEMP/deep.json"; echo; fi
+              down="${down:+$down,}$url"
+            fi
           done <<< "$TARGETS"
           echo "down=$down" >> "$GITHUB_OUTPUT"
 
@@ -98,7 +127,7 @@ jobs:
           list=$(printf '%s\n' "$DOWN" | tr ',' '\n' | sed 's/^/- /')
           key=$(printf '%s\n' "$DOWN" | tr ',' '\n' | sort | paste -sd, -)
           marker="<!-- down: $key -->"
-          body=$(printf 'Not answering for two checks in a row:\n\n%s\n\nRun: %s\n\n%s' "$list" "$RUN_URL" "$marker")
+          body=$(printf 'Not answering, or reporting a problem, for two checks in a row:\n\n%s\n\nRun: %s\n\n%s' "$list" "$RUN_URL" "$marker")
 
           if [ -z "$open" ]; then
             gh issue create --label outage --title "Outage from $(date -u +'%Y-%m-%d %H:%M') UTC" --body "$body"
