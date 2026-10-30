@@ -97,7 +97,9 @@ export function serverEnvironment(parent, { database, schema, user, port, key })
     ATLAS_DATABASE_URL: database,
     ATLAS_SCHEMA: schema,
     ATLAS_TOPIC_SECRET: `verify-${key}`,
-    ATLAS_REALTIME: 'off',
+    // Live updates through the stand-in in hub/verify/realtimeStandin.ts, with passes signed by a key of its own.
+    ATLAS_REALTIME: 'local',
+    ATLAS_REALTIME_JWT_SECRET: createHash('sha256').update(`atlas-verify synthetic realtime secret\n${key}`).digest('hex'),
     ATLAS_DEV_AS: user,
     ATLAS_PUBLIC_URL: `http://127.0.0.1:${port}`,
     WORKOS_CLIENT_ID: 'client_verify',

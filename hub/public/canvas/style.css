@@ -351,6 +351,33 @@ body.exporting .frame.out { display: none; }
 .talk:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 body.dragging .talk { transition: none; }
 body.exporting #talk, body.presenting #talk { display: none; }
+/* ---------------------------------------------------------------- people */
+
+/* Everyone else on the board (KOB-109), in their colour: a pointer with their name, the same size on screen
+   at any zoom, and a ring round the card they have selected. Neither is the board's, so a download and
+   Present leave them out. */
+#people { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; z-index: 30; }
+.person {
+  position: absolute; display: flex; align-items: flex-start; gap: 2px;
+  transform: scale(var(--unzoom, 1)); transform-origin: 0 0;
+  transition: left 90ms linear, top 90ms linear;
+}
+.person svg { width: 16px; height: 16px; fill: var(--who); stroke: #fff; stroke-width: 1.2; stroke-linejoin: round; flex: none; }
+.person span, .personring span {
+  padding: 1px 6px; border-radius: 6px; background: var(--who); color: #fff;
+  font: 600 11px/16px var(--font-sans); white-space: nowrap;
+}
+.person span { margin-top: 12px; }
+.personring {
+  position: absolute; border: 2px solid var(--who); border-radius: 10px; margin: -5px 0 0 -5px; box-sizing: content-box;
+  padding: 3px;
+  transition: left var(--t-base) var(--ease), top var(--t-base) var(--ease), width var(--t-base) var(--ease), height var(--t-base) var(--ease);
+}
+.personring span { position: absolute; right: -2px; bottom: 100%; margin-bottom: 2px; transform: scale(var(--unzoom, 1)); transform-origin: 100% 100%; }
+.person[hidden], .personring[hidden] { display: none; }
+body.dragging .personring { transition: none; }
+body.exporting #people, body.presenting #people { display: none; }
+
 @media (pointer: coarse) {
   .talk { min-width: 32px; height: 32px; border-radius: 16px 16px 16px 4px; line-height: 28px; font-size: 13px; }
 }

@@ -171,8 +171,27 @@ and `board_comment_delete`. There are no notifications for comments yet.
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-comments.mjs`
 (and `--phone`) comments on a card, checks the server holds it on that card and the board is unchanged,
 drags the card and reloads (the badge follows), then lets Bea in (`person('bea')`, a room code and `boards:
-'comment'`): she replies, resolves, cannot move a card, and starts a thread of her own from the bar. Without
-Realtime here, the owner sees Bea's changes after a reload.
+'comment'`): she replies, resolves, cannot move a card, and starts a thread of her own from the bar. The
+owner's page also checks her changes after a reload, so they are shown to last, not only as they arrive.
+
+## Who is here
+
+People on the same board see each other (KOB-109). The header lists them once someone else is there (list
+"On this board", you first as "Name (you)", each with their name for a screen reader and on hover, up to four
+on a computer and two on a phone, then "+n"). On the canvas, each other person has a colour of their own: a
+pointer with their name where their mouse is (`#people .person`, the same size at any zoom), and a ring round
+the card they have selected (`#people .personring`), so a phone, which has no pointer, still shows where its
+person is. A view-only board selects a card with a press or a tap too. All of it lives in the board's
+presence room (`boardRoom` in `hub/convex/presence.ts`, `hub/src/boards/useBoardPresence.ts`): "here" on
+arrival, every 15 seconds and to newcomers, "at" with the pointer and card, "bye" on leaving (also posted to
+Realtime's broadcast endpoint as the page closes, so a closed tab goes at once). Each message carries a pass
+the server signed for the sender's member id and name together, so nobody can pose as someone else. Nothing is
+stored, and a page that goes silent is dropped after 40 seconds.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-presence.mjs`
+(and `--phone`) opens one board as the owner and as Bea, checks both lists name both, the owner's pointer
+on Bea's board (desktop), each one's selected card ringed on the other's, and that Bea is gone, ring and all,
+once she leaves.
 
 ## The bar over the selection
 
@@ -288,7 +307,8 @@ by the canvas when it draws them. `hub/convex/agentBoards.test.ts` covers the to
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-agent.mjs`
 runs the device kit's MCP server (`hub/public/agent/atlas-mcp.mjs`) as Claude Code does, builds a
 plan board, opens it, edits it while it is open, and checks the canvas, a reload and `board_read`
-agree. The verify app has no Realtime: dispatch `online` on the page to make it refetch the ops.
+agree. The agent's changes reach the open board through the verify server's Realtime stand-in; dispatching
+`online` on the page still makes it refetch at once.
 
 ## Gotchas
 

@@ -32,6 +32,7 @@ import { composing } from '@/lib/keys';
 import type { ExportCanvas, ExportFormat, ExportWhich } from '@/boards/boardExport';
 import { BOARD_TEMPLATES } from '@/boards/templates';
 import { BoardComments } from '@/boards/BoardComments';
+import { useBoardPresence, type BoardActivity, type BoardPerson } from '@/boards/useBoardPresence';
 
 type Msg = {
   atlas: 1;
@@ -140,6 +141,17 @@ function BoardPage() {
     frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'push', name, value }, location.origin);
   }, []);
 
+  // Who else is here, and where their pointer and selection are (KOB-109): the canvas draws them.
+  const others = useRef<BoardActivity[]>([]);
+  const showOthers = useCallback(
+    (list: BoardActivity[]) => {
+      others.current = list;
+      push('people', list);
+    },
+    [push],
+  );
+  const { people: present, send: sendPresence } = useBoardPresence(id, showOthers);
+
   // Media URLs expire even when the board has no new edits. Reauthorize them
   // while this board is open, and discard replies from an old subscription.
   useEffect(() => {
@@ -204,6 +216,10 @@ function BoardPage() {
   useEffect(() => {
     if (ready) push('dark', dark);
   }, [ready, dark, push]);
+  // A canvas that has just opened (or reopened) has drawn nobody yet.
+  useEffect(() => {
+    if (ready) push('people', others.current);
+  }, [ready, push]);
 
   // Waiting-to-save count, said only once it is stuck, and retry when the connection returns.
   useEffect(() => {
@@ -293,6 +309,12 @@ function BoardPage() {
         if (m.name === 'toast') toast(String(m.value));
         else if (m.name === 'ready') setReady(true);
         else if (m.name === 'presenting') setPresenting(!!m.value);
+        else if (m.name === 'pointer') {
+          const at = m.value as { x?: unknown; y?: unknown } | null;
+          sendPresence(
+            at && typeof at.x === 'number' && typeof at.y === 'number' ? { x: at.x, y: at.y } : { x: null, y: null },
+          );
+        } else if (m.name === 'picked') sendPresence({ card: typeof m.value === 'string' ? m.value : null });
         else if (m.name === 'comments' && m.value && typeof m.value === 'object') {
           const cardId = (m.value as { cardId?: unknown }).cardId;
           setTalk(typeof cardId === 'string' ? cardId : '');
@@ -476,6 +498,7 @@ function BoardPage() {
     mobile,
     dark,
     people,
+    sendPresence,
   ]);
 
   /* Leaving: the canvas is still mounted while this cleanup runs, so take what it has
@@ -574,6 +597,7 @@ function BoardPage() {
             },
           ]}
         >
+          <BoardPeople people={present} max={mobile ? 2 : 4} />
           <Button size="sm" onClick={() => command('present')} disabled={!ready}>
             <Play /> Present
           </Button>
@@ -709,5 +733,55 @@ function BoardPage() {
         />
       )}
     </div>
+  );
+}
+
+/** Who is on the board now, you first, each named for a screen reader and on hover. Shown once someone else is. */
+function BoardPeople({ people, max }: { people: BoardPerson[]; max: number }) {
+  if (people.length < 2) return null;
+  const shown = people.slice(0, max);
+  const more = people.length - shown.length;
+  const initials = (name: string) =>
+    name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((w) => w[0].toUpperCase())
+      .join('') || '?';
+  return (
+    <ul aria-label="On this board" className="mr-1 flex items-center -space-x-1.5">
+      {shown.map((p) => {
+        const label = p.me ? `${p.name} (you)` : p.name;
+        return (
+          <li
+            key={p.memberId}
+            title={label}
+            className="grid size-7 place-items-center rounded-full border-2 border-background text-[11px] font-semibold text-white"
+            style={{ background: p.colour }}
+          >
+            <span aria-hidden>{initials(p.name)}</span>
+            <span className="sr-only">{label}</span>
+          </li>
+        );
+      })}
+      {more > 0 && (
+        <li
+          title={people
+            .slice(max)
+            .map((p) => p.name)
+            .join(', ')}
+          className="grid size-7 place-items-center rounded-full border-2 border-background bg-muted text-[11px] font-semibold text-muted-foreground"
+        >
+          <span aria-hidden>+{more}</span>
+          <span className="sr-only">
+            and{' '}
+            {people
+              .slice(max)
+              .map((p) => p.name)
+              .join(', ')}
+          </span>
+        </li>
+      )}
+    </ul>
   );
 }

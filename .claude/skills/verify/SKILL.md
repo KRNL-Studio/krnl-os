@@ -68,6 +68,15 @@ a derived synthetic 32-byte encryption key. Ordinary `WHAT_CHANGED_*`, `NODE_EXT
 TLS bypass settings remain stripped. Preview ignores these fixture knobs. Never use service
 credentials or a production CA bundle; the release driver creates and cleans up this fixture.
 
+## Live updates
+
+The verify server has a stand-in for Supabase Realtime (`hub/verify/realtimeStandin.ts`) on its own port. It
+carries the server's change notices and the presence rooms between browsers, and admits a client only where
+Realtime's policies would (`atlas_listen` and `atlas_presence` in `hub/supabase/atlas-provision.sql`), with
+passes from `/api/realtime-token` signed with a synthetic key. So two pages, or two people (`person('bea')`),
+see each other's changes and presence as they would on os.krnl.studio; `journeys/board-presence.mjs` relies
+on it. It proves the app's side only: production's Realtime settings and delays are not exercised.
+
 ## Content-Security-Policy
 
 The dev server sends the headers production sends (`hub/shared/securityHeaders.ts`, applied by

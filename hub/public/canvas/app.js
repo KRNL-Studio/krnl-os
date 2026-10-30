@@ -2459,6 +2459,95 @@ document.addEventListener('click', e => {
   if (badge) showComments(badge.dataset.talk);
 });
 
+// ---------------------------------------------------------------- people
+//
+// Who else is on the board (KOB-109). The page keeps the board's presence room; it tells the canvas where
+// everyone else's pointer is and which card they have selected, and the canvas tells it the same of this
+// page. Each person is drawn in their colour: a pointer with their name, and a ring round the card they are
+// on, so someone on a phone, with no pointer, still shows where they are. Gone when they leave.
+
+let people = [];
+const personEls = new Map();
+
+/** Where a card is on the board, read off the page for one inside another. */
+function cardBox(id) {
+  const found = Atlas.find(id);
+  if (!found) return null;
+  if (!found.parent) {
+    const c = found.card;
+    return c._w ? { x: c.x, y: c.y, w: c._w, h: c._h || 0 } : null;
+  }
+  const el = document.querySelector(`#viewport [data-c="${CSS.escape(id)}"]`);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const a = camera.toBoard(r.left, r.top), b = camera.toBoard(r.right, r.bottom);
+  return { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+}
+
+function drawPeople() {
+  const vp = document.getElementById('viewport');
+  if (!vp || !Atlas.board) return;
+  let layer = document.getElementById('people');
+  if (!layer) {
+    layer = document.createElement('div');
+    layer.id = 'people';
+    layer.setAttribute('aria-hidden', 'true');
+    vp.appendChild(layer);
+  }
+  const live = new Set();
+  for (const p of people) {
+    live.add(p.tab);
+    let els = personEls.get(p.tab);
+    if (!els || !els.pointer.isConnected) {
+      const pointer = document.createElement('div');
+      pointer.className = 'person';
+      pointer.innerHTML = '<svg viewBox="0 0 16 16"><path d="M2 1.5l11.5 6.2-5.2 1.3-2.5 5z"/></svg><span></span>';
+      const ring = document.createElement('div');
+      ring.className = 'personring';
+      ring.innerHTML = '<span></span>';
+      layer.append(ring, pointer);
+      els = { pointer, ring };
+      personEls.set(p.tab, els);
+    }
+    for (const el of [els.pointer, els.ring]) {
+      el.style.setProperty('--who', p.colour);
+      const label = el.querySelector('span');
+      if (label.textContent !== p.name) label.textContent = p.name;
+    }
+    const at = typeof p.x === 'number' && typeof p.y === 'number';
+    els.pointer.hidden = !at;
+    if (at) { els.pointer.style.left = p.x + 'px'; els.pointer.style.top = p.y + 'px'; }
+    const box = p.card ? cardBox(p.card) : null;
+    els.ring.hidden = !box;
+    if (box) Object.assign(els.ring.style, { left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' });
+  }
+  for (const [tab, els] of personEls) {
+    if (live.has(tab)) continue;
+    els.pointer.remove(); els.ring.remove();
+    personEls.delete(tab);
+  }
+}
+
+/* This page's own pointer and selected card, for the others: the pointer at most every 50ms, and only
+   a mouse's or pen's (a finger on the board is a gesture, not something to point with). */
+const sharePointer = (() => {
+  let last = 0, timer = 0, at = null;
+  const flush = () => { timer = 0; last = performance.now(); if (window.Bridge) Bridge.tell('pointer', at); };
+  return (point) => {
+    at = point;
+    if (timer) return;
+    const wait = 50 - (performance.now() - last);
+    if (wait <= 0) flush(); else timer = setTimeout(flush, wait);
+  };
+})();
+let sharedCard;
+function sharePicked() {
+  const card = Atlas.board && onBoard() ? actedOn()[0]?.id ?? null : null;
+  if (card === sharedCard) return;
+  sharedCard = card;
+  if (window.Bridge) Bridge.tell('picked', card);
+}
+
 // ---------------------------------------------------------------- arrows
 //
 // Anchors are chosen from the facing sides at draw time, so moving or resizing a
@@ -2847,6 +2936,7 @@ function renderArrows(preview) {
   // Frames and comment badges are drawn from the same places, so they follow a drag as the arrows do.
   drawFrames();
   drawTalk();
+  drawPeople();
   const arrows = Atlas.board.arrows || [];
   // Two groups, each faded as a whole. Which group an arrow is in is the only
   // thing that decides how strongly it draws.
@@ -4506,8 +4596,10 @@ function openTapped(el) {
    tap on the selected card's text starts writing there with the phone's keyboard.
    A tap on empty canvas stops writing and clears the selection. */
 function tapped(el, x, y) {
-  if (openTapped(el) || window.READONLY) return;
+  if (openTapped(el)) return;
   const cardEl = el?.closest?.('[data-c]');
+  // On a board you can only view, a tap selects a card (to comment on it, and so others see where you are).
+  if (window.READONLY) { Atlas.select(cardEl ? rootCardId(cardEl.dataset.c) : null, null); return; }
   const writing = document.activeElement?.isContentEditable ? document.activeElement : null;
   if (!cardEl) { writing?.blur(); Atlas.select(null, null); return; }
   const top = rootCardId(cardEl.dataset.c);
@@ -5989,6 +6081,18 @@ async function boot() {
   Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
   Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
+  Bridge.on('people', (list) => {
+    people = Array.isArray(list) ? list : [];
+    drawPeople();
+  });
+  Atlas.on(() => sharePicked());
+  const stage = document.getElementById('stage');
+  stage.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+    const p = camera.toBoard(e.clientX, e.clientY);
+    sharePointer({ x: Math.round(p.x), y: Math.round(p.y) });
+  }, { passive: true });
+  stage.addEventListener('pointerleave', () => sharePointer(null));
   Bridge.on('comments', (v) => {
     Talk.counts = new Map(Object.entries(v?.counts || {}));
     Talk.canComment = !!v?.canComment;
