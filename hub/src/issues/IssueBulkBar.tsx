@@ -19,7 +19,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { useFolders } from '@/folders/model';
 import { skippedText } from '@/lib/selection';
 import { errorText } from '@/lib/errors';
-import { BULK_MAX, MOVE_MAX } from '../../shared/bulk';
+import { BULK_JOB_MAX, BULK_MAX, MOVE_MAX } from '../../shared/bulk';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon } from './meta';
 import { AssigneePicker } from './pickers';
 
@@ -35,25 +35,35 @@ const skippedIssues = (skipped: Skipped, keys: Map<string, string>) => skippedTe
 
 /** Acts on the checked issues of a list or board at once (KOB-52): status, priority, assignee, due date, labels, or a
  *  move to another project. Each change says what it did and what it skipped, and can be undone, except a move.
- *  One change is one call, so its notices and agent runs are grouped once; more than BULK_MAX issues are refused. */
+ *  One change is one call, so its notices and agent runs are grouped once. More than BULK_MAX issues go through a
+ *  background job (useBulkJob), which groups them once too. */
 export function IssueBulkBar({
   projectId,
   checked,
   labels,
+  matching,
+  onSelectAll,
+  onJob,
   onClear,
 }: {
   projectId: Id<'projects'>;
   checked: Checked[];
   /** The labels issues in this project use, to offer as you type. */
   labels: string[];
+  /** How many issues the list shows, and how to select them all. */
+  matching: number;
+  onSelectAll: () => void;
+  /** A change too big for one call has started in the background. */
+  onJob: (jobId: Id<'issueBulkJobs'>) => void;
   onClear: () => void;
 }) {
   const w = useWorkspace();
   const update = useMutation(api.issueBulk.update);
+  const start = useMutation(api.issueBulk.start);
   const undo = useMutation(api.issueBulk.undo);
   const move = useMutation(api.issueBulk.move);
   const [working, setWorking] = useState(false);
-  const tooMany = checked.length > BULK_MAX;
+  const tooMany = checked.length > BULK_JOB_MAX;
   const busy = working || tooMany;
   const keys = new Map<string, string>(checked.map((c) => [c.id, c.key]));
   const issueIds = checked.map((c) => c.id);
@@ -71,6 +81,7 @@ export function IssueBulkBar({
   const run = async (change: Change) => {
     setWorking(true);
     try {
+      if (issueIds.length > BULK_MAX) return onJob(await start({ workspaceId: w.workspace._id, issueIds, ...change }));
       const { updated, skipped, undo: items } = await update({ workspaceId: w.workspace._id, issueIds, ...change });
       if (!updated && !skipped.length) return;
       const title = skipped.length
@@ -121,7 +132,12 @@ export function IssueBulkBar({
   return (
     <SelectionBar count={checked.length} label="Selected issues" onClear={onClear}>
       {tooMany && (
-        <span className="text-xs text-muted-foreground">Select at most {BULK_MAX} to change them at once</span>
+        <span className="text-xs text-muted-foreground">Select at most {BULK_JOB_MAX.toLocaleString('en-IN')} to change them at once</span>
+      )}
+      {matching > checked.length && (
+        <Button size="sm" variant="ghost" onClick={onSelectAll}>
+          Select all matching ({matching.toLocaleString('en-IN')})
+        </Button>
       )}
       <DropdownMenu>
         <DropdownMenuTrigger disabled={busy} render={<Button size="sm" variant="ghost" />}>

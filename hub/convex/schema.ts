@@ -315,6 +315,42 @@ export default defineSchema({
     .index('by_rowId', ['rowId'])
     .index('by_databaseId_and_batchId', ['databaseId', 'batchId'])
     .index('by_undoDatabaseId_and_batchId', ['undoDatabaseId', 'batchId']),
+  // A bulk change too big for one call (KOB-153, convex/issueBulk.ts), which goes on in pieces of BULK_MAX issues:
+  // `change` once for each piece, then `tell` once for the whole, then `seen` for each piece, then `done`.
+  issueBulkJobs: defineTable({
+    workspaceId: v.id('workspaces'),
+    by: v.id('members'),
+    kind: v.union(v.literal('update'), v.literal('undo')),
+    change: v.optional(
+      v.object({
+        status: v.optional(issueStatus),
+        priority: v.optional(v.number()),
+        assigneeId: v.optional(v.union(v.id('members'), v.null())),
+        dueDate: v.optional(v.union(v.string(), v.null())),
+        addLabels: v.optional(v.array(v.string())),
+        removeLabels: v.optional(v.array(v.string())),
+      }),
+    ),
+    total: v.number(),
+    pieces: v.number(),
+    phase: v.union(v.literal('change'), v.literal('tell'), v.literal('seen'), v.literal('done')),
+    next: v.number(), // the piece the current phase has reached
+    processed: v.number(),
+    updated: v.number(),
+    kept: v.number(),
+    skipped: v.number(),
+    undone: v.optional(v.boolean()),
+    updatedAt: v.number(),
+  }).index('by_workspaceId', ['workspaceId']),
+  // One piece of a job: the issues it covers, and as JSON what Undo needs and who is told at the end.
+  issueBulkPieces: defineTable({
+    jobId: v.id('issueBulkJobs'),
+    index: v.number(),
+    issueIds: v.array(v.id('issues')),
+    undo: v.optional(v.string()),
+    told: v.optional(v.string()),
+  }).index('by_jobId_and_index', ['jobId', 'index']),
+
   // A CSV or Sheets import that runs on the server (convex/databaseImports.ts). The chunks hold the
   // uploaded rows until the import ends.
   databaseImports: defineTable({

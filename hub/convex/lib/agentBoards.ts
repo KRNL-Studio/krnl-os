@@ -665,7 +665,7 @@ function frameCardsAt(board: BoardNode, e: Obj, where: string): { cardId: string
   const ids = [...new Set(e.cards as unknown[])];
   return ids.map((ref, i) => {
     const card = cardAt(board, { card: ref }, `${where}.cards[${i}]`);
-    if (!top.has(card.id as string)) bad(`${where}.cards[${i}]`, `card "${plain(ref)}" is inside another card, and only cards on the board itself can be framed`);
+    if (!top.has(card.id)) bad(`${where}.cards[${i}]`, `card "${plain(ref)}" is inside another card, and only cards on the board itself can be framed`);
     return { cardId: card.id as string };
   });
 }
