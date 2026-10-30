@@ -105,6 +105,8 @@ test('it needs no checkout and one secret, for one address, which never reaches 
   expect([...text.matchAll(/https?:\/\/[^\s'"$)]+/g)].map((m) => m[0]).filter((u) => !u.includes('github'))).toEqual([
     HEALTH,
     CHANGES,
+    TRUE_DEEP,
+    TRUE_DEEP, // The list of addresses, then the one that is sent the secret.
   ]);
 });
 
