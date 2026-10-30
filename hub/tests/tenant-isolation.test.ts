@@ -354,6 +354,7 @@ async function seed() {
     columns: ['title'],
     newProperties: [],
   });
+  const bulkJobId = await alice.mutation(api.issueBulk.start, { workspaceId, issueIds: [issue.id], priority: 2 });
   const key = await alice.mutation(api.keys.create, { workspaceId, label: `Device ${CANARY}` });
   const pairing = await alice.mutation(api.keys.startPairing, { workspaceId, label: `Pairing ${CANARY}` });
   const room = await alice.mutation(api.rooms.createCode, { workspaceId, projectId });
@@ -656,6 +657,7 @@ async function seed() {
     databaseRows: rowId,
     databaseForms: formId,
     databaseImports: importId,
+    issueBulkJobs: bulkJobId,
     apiKeys: key.id,
     pairings: pairing.pairingId,
     roomCodes: room.id,

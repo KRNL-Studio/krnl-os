@@ -9,7 +9,7 @@ import { useConvex, useQuery } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { boardPresenceId, verifyPresence } from '../../shared/presence';
-import { postBye } from '@/backend/farewell';
+import { postBye } from '../backend/farewell';
 
 const BEAT_MS = 15_000;
 const GONE_MS = 40_000;
