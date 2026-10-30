@@ -50,3 +50,28 @@ export function SelectionDock(props: Parameters<typeof SelectionBar>[0]) {
     </div>
   );
 }
+
+/** A row's tick box (KOB-52): shown on hover or once any row is ticked; Shift ticks a range. */
+export function SelectCheck({
+  name,
+  checked,
+  onCheck,
+  className,
+}: {
+  /** The row's name, for "Select Launch plan". */
+  name: string;
+  checked: boolean;
+  onCheck: (range: boolean) => void;
+  className?: string;
+}) {
+  return (
+    <input
+      type="checkbox"
+      className={className ? `select-check ${className}` : 'select-check'}
+      aria-label={`Select ${name}`}
+      checked={checked}
+      onChange={() => undefined}
+      onClick={(e) => onCheck(e.shiftKey)}
+    />
+  );
+}

@@ -14,7 +14,7 @@ const progress = v.object({
 });
 
 /**
- * Start removing a root: a doc, database, board, channel, message, issue, project, workspace or account.
+ * Start removing a root: a doc, database, database row, board, channel, message, issue, project, workspace or account.
  * Refused with a ConvexError, and nothing written, while a message still has replies (they are other
  * people's, so step 2 leaves a "deleted" line instead) or a run is queued or running beneath the root.
  */
@@ -23,6 +23,7 @@ export const start = internalMutation({
     root: v.union(
       v.object({ kind: v.literal('doc'), id: v.id('docs') }),
       v.object({ kind: v.literal('database'), id: v.id('databases') }),
+      v.object({ kind: v.literal('row'), id: v.id('databaseRows') }),
       v.object({ kind: v.literal('board'), id: v.id('boards') }),
       v.object({ kind: v.literal('channel'), id: v.id('channels') }),
       v.object({ kind: v.literal('message'), id: v.id('messages') }),

@@ -10,6 +10,9 @@ import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { ProjectMark } from '@/shell/ProjectMark';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { useChecked, useEscapeClears } from '@/lib/selection';
+import { SelectCheck } from '@/components/SelectionBar';
+import { ItemsBar, type Picked } from '@/components/ItemsBar';
 
 type Project = Omit<Doc<'projects'>, 'whatChanged' | 'whatChangedLease'>;
 type Deleting = { kind: 'project'; id: Id<'projects'> } | { kind: 'channel'; id: Id<'channels'> };
@@ -29,6 +32,18 @@ export function SettingsArchive() {
   const live =
     deleting?.kind === 'project' ? w.projects.find((p) => p.project._id === deleting.id)?.project : undefined;
   const workspaceChannels = (channels ?? []).filter((c) => !c.projectId);
+  // Ticking several projects and channels to restore or delete them together (KOB-146).
+  const all: Picked[] = [
+    ...archived.map((p) => ({ kind: 'project' as const, id: p._id, name: p.name })),
+    ...workspaceChannels.map((c) => ({ kind: 'channel' as const, id: c._id, name: `#${c.name}` })),
+  ];
+  const ids = all.map((p) => p.id);
+  const { checked, toggle, clear, all: tickAll } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const picked = all.filter((p) => checked.has(p.id));
+  const tick = (p: Picked) => (
+    <SelectCheck name={p.name} checked={checked.has(p.id)} onCheck={(range) => toggle(ids, ids.indexOf(p.id), range)} />
+  );
   const act = async (id: string, run: () => Promise<unknown>, done: string) => {
     setBusy(id);
     try {
@@ -47,7 +62,7 @@ export function SettingsArchive() {
       `${project.name} is back in the sidebar`,
     );
   return (
-    <section aria-labelledby="archived-projects">
+    <section aria-labelledby="archived-projects" data-selecting={checked.size ? '' : undefined}>
       <h2 id="archived-projects" className="text-lg font-semibold">
         Archived projects
       </h2>
@@ -59,7 +74,8 @@ export function SettingsArchive() {
       {archived.length ? (
         <ul className="mt-4 divide-y rounded-xl border">
           {archived.map((project) => (
-            <li key={project._id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+            <li key={project._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+              {tick({ kind: 'project', id: project._id, name: project.name })}
               <div className="min-w-0 flex-1">
                 <ProjectMark name={project.name} color={project.color} />
                 {project.deletingAt ? (
@@ -103,7 +119,8 @@ export function SettingsArchive() {
           <h2 className="mt-8 text-lg font-semibold">Archived workspace channels</h2>
           <ul className="mt-4 divide-y rounded-xl border">
             {workspaceChannels.map((c) => (
-              <li key={c._id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+              <li key={c._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+                {tick({ kind: 'channel', id: c._id, name: `#${c.name}` })}
                 <p className="flex min-w-0 flex-1 items-center gap-1 font-medium">
                   <Hash className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="truncate">{c.name}</span>
@@ -139,6 +156,18 @@ export function SettingsArchive() {
             ))}
           </ul>
         </>
+      )}
+      {picked.length > 0 && (
+        <ItemsBar
+          workspaceId={w.workspace._id}
+          label="Selected archived projects and channels"
+          picked={picked}
+          shown={ids.length}
+          onSelectAll={() => tickAll(ids)}
+          restore
+          remove
+          onClear={clear}
+        />
       )}
       {deleting && (
         <DeleteForeverDialog

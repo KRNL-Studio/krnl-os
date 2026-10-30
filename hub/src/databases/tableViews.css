@@ -194,6 +194,27 @@
 .db-card:active {
   background: var(--muted);
 }
+/* A card with a tick box beside it (KOB-146). */
+.db-card-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.db-card-row > .db-card {
+  flex: 1;
+  min-width: 0;
+}
+/* The rows bar on a phone sits above the fixed bottom bar (Filter, Sort, New row). */
+.db-phone-select {
+  position: fixed;
+  inset: auto 0 calc(68px + env(safe-area-inset-bottom, 0px)) 0;
+  z-index: 21;
+  height: 64px;
+  pointer-events: none;
+}
+.db-phone-select > * {
+  pointer-events: auto;
+}
 .db-card-title {
   font-weight: 600;
   font-size: 0.9375rem;

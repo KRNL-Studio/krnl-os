@@ -174,7 +174,7 @@ test('an agent deletes a channel, an issue and an archived project for good, eac
   }
   await settle();
   expect(await gone('projects', vale)).toBe(true);
-  await expect(rohits('codex@mac', 'delete_forever', { kind: 'shelf', id: 'x', confirm: 'x' })).rejects.toThrow(/kind is doc, database, board, channel, issue or project/);
+  await expect(rohits('codex@mac', 'delete_forever', { kind: 'shelf', id: 'x', confirm: 'x' })).rejects.toThrow(/kind is doc, database, row, board, channel, issue or project/);
 }, 60_000);
 
 test('an agent changes several database properties in one step, so two can swap names (KOB-136)', async () => {
