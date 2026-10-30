@@ -418,7 +418,7 @@ async function deleteRow(ctx: MutationCtx, me: Doc<'members'>, row: Doc<'databas
   return { done };
 }
 
-/** Deletes a doc, database, board, channel, issue or archived project for good, with everything in it. */
+/** Deletes a doc, database, database row, board, channel, issue or archived project for good, with everything in it. */
 export const remove = mutation({
   args: { target, confirm: v.string() },
   returns: v.object({ done: v.boolean() }),
