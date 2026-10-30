@@ -1281,6 +1281,7 @@ add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card'
 remove_part {card, part}. move_part {card, part, index, inside?}.
 connect {from, to}: an arrow between two cards. disconnect {arrow} or {from, to}.
 board {wrap?, overlap?}: the board's Wrapping and Overlap mode.
+frame {name, cards}: a named frame round cards on the board itself; Present shows it as one stop. edit_frame {frame, name?, cards?}: rename it, or replace its cards. remove_frame {frame}: the cards stay. frame is an id from board_read, or a name only one frame has.
 part may be left out when the card has only one part it could mean. Ids come from board_read. People with the board open see each change and can undo it.
 
 | Argument | Type | Required | What it is |

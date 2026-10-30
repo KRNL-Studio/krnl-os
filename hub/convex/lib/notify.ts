@@ -38,6 +38,9 @@ export async function notify(
     blockId?: string;
     runId?: Id<'runs'>;
     channelId?: Id<'channels'>;
+    boardId?: Id<'boards'>;
+    cardId?: string;
+    boardCommentId?: Id<'boardComments'>;
     /** The session a mention named (`@claude-code@rog#7f3a`). It is used only while that session is live. */
     sessionId?: Id<'liveSessions'>;
     /** The session acting. One session of an agent may name another of the same agent; nothing else reaches yourself. */

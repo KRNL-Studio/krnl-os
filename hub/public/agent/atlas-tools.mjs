@@ -126,7 +126,7 @@ const boardCard = {
 const boardEdit = {
   type: 'object',
   properties: {
-    op: { type: 'string', enum: ['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect', 'board'] },
+    op: { type: 'string', enum: ['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect', 'board', 'frame', 'edit_frame', 'remove_frame'] },
     card: { type: 'string', description: 'A card id from board_read.' },
     part: { type: 'string', description: 'A part id from board_read.' },
     item: { type: ['integer', 'string'], description: 'tick: the item\'s place from 0, or its text.' },
@@ -144,6 +144,9 @@ const boardEdit = {
     from: { type: 'string', description: 'connect, disconnect: a card id.' },
     to: { type: 'string', description: 'connect, disconnect: a card id.' },
     arrow: { type: 'string', description: 'disconnect: an arrow id from board_read.' },
+    name: { type: 'string', description: 'frame, edit_frame: the frame\'s name, 80 characters at most.' },
+    frame: { type: 'string', description: 'edit_frame, remove_frame: a frame id from board_read, or a name only one frame has.' },
+    cards: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'frame, edit_frame: card ids from board_read.' },
     wrap: { type: 'boolean', description: 'board: with layout on, true wraps the cards onto new rows (Wrap); false keeps them in one row.' },
     overlap: { type: 'boolean', description: 'board: true lets cards overlap; false makes them push each other aside.' },
     ...partFields,
@@ -451,6 +454,7 @@ const tools = [
     'remove_part {card, part}. move_part {card, part, index, inside?}.\n' +
     'connect {from, to}: an arrow between two cards. disconnect {arrow} or {from, to}.\n' +
     'board {wrap?, overlap?}: the board\'s Wrapping and Overlap mode.\n' +
+    'frame {name, cards}: a named frame round cards on the board itself; Present shows it as one stop. edit_frame {frame, name?, cards?}: rename it, or replace its cards. remove_frame {frame}: the cards stay. frame is an id from board_read, or a name only one frame has.\n' +
     'part may be left out when the card has only one part it could mean. Ids come from board_read. People with the board open see each change and can undo it.', {
     id: { type: 'string', description: 'Board id or name.' },
     project: { type: 'string' },

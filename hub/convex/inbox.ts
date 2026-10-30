@@ -12,7 +12,7 @@ import { BULK_LIMIT, formOf, isOlder, isSnoozed, OPEN_LIMIT, SNOOZE_LIMIT_MS } f
 /** Where an item came from. Items with the same key are one row in the inbox, and one dot in the badge. */
 const source = v.object({
   key: v.string(),
-  kind: v.union(v.literal('form'), v.literal('issue'), v.literal('agent'), v.literal('thread'), v.literal('channel'), v.literal('doc'), v.literal('item')),
+  kind: v.union(v.literal('form'), v.literal('issue'), v.literal('agent'), v.literal('thread'), v.literal('channel'), v.literal('doc'), v.literal('board'), v.literal('item')),
   name: v.string(),
 });
 
@@ -64,6 +64,7 @@ function lookups(ctx: QueryCtx) {
     issue: (id: Id<'issues'>) => once(id, () => ctx.db.get('issues', id)),
     channel: (id: Id<'channels'>) => once(id, () => ctx.db.get('channels', id)),
     doc: (id: Id<'docs'>) => once(id, () => ctx.db.get('docs', id)),
+    board: (id: Id<'boards'>) => once(id, () => ctx.db.get('boards', id)),
     message: (id: Id<'messages'>) => once(id, () => ctx.db.get('messages', id)),
   };
 }
@@ -83,12 +84,14 @@ async function describe(look: ReturnType<typeof lookups>, n: Doc<'notifications'
   const channel = n.channelId ? await look.channel(n.channelId) : null;
   const message = n.messageId ? await look.message(n.messageId) : null;
   const doc = n.docId ? await look.doc(n.docId) : null;
+  const board = n.boardId ? await look.board(n.boardId) : null;
   const via = !channel && message ? await look.channel(message.channelId) : channel;
 
   const form = formOf(n);
   let from: Infer<typeof source>;
   if (form !== null) from = { key: `form:${form}`, kind: 'form', name: form };
   else if (n.issueId) from = { key: `issue:${n.issueId}`, kind: 'issue', name: issue?.title ?? n.title };
+  else if (n.boardId) from = { key: `board:${n.boardId}:${n.cardId}`, kind: 'board', name: n.title };
   else if (actor?.kind === 'agent') from = { key: `agent:${actor._id}`, kind: 'agent', name: actor.name };
   else if (message?.parentId) from = { key: `thread:${message.parentId}`, kind: 'thread', name: `Thread in #${via?.name ?? 'chat'}` };
   else if (via) from = { key: `channel:${via._id}`, kind: 'channel', name: `#${via.name}` };
@@ -100,6 +103,7 @@ async function describe(look: ReturnType<typeof lookups>, n: Doc<'notifications'
   if (issue) projectId = issue.projectId;
   else if (channel) projectId = channel.projectId;
   else if (doc) projectId = doc.projectId;
+  else if (board) projectId = board.projectId;
   // A notice for several issues (KOB-52) opens where the first is; its reader can see each (seesNotice).
   else if (n.issueIds?.length) projectId = (await look.issue(n.issueIds[0]))?.projectId;
   return {

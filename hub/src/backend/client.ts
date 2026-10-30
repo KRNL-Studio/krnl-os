@@ -311,6 +311,12 @@ export class ConvexReactClient {
     }
   }
 
+  /** Fetch a query again now, for a change that sends no notice. Nothing happens if nobody is showing it. */
+  refresh(ref: any, args: any) {
+    const e = this.entry(nameOf(ref), args ?? {});
+    if (e.watchers > 0 && !e.inflight) void this.fetchEntry(e);
+  }
+
   /** Fetch a query once into the cache, so a component that subscribes soon after renders at
    *  once. It does not subscribe: nothing refetches it until someone does. */
   prefetch(ref: any, args: any) {

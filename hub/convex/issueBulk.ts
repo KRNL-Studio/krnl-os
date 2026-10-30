@@ -1,5 +1,6 @@
 import { ConvexError, v } from 'convex/values';
-import { mutation } from './_generated/server';
+import { internal } from './_generated/api';
+import { internalMutation, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { issueStatus } from './schema';
@@ -13,6 +14,7 @@ import {
   isAdmin,
   lastingPerms,
   lets,
+  memberOf,
   requireMember,
   type Perms,
 } from './lib/access';
@@ -21,7 +23,7 @@ import { addActivity } from './lib/issueActivity';
 import { queueHolds } from './lib/workQueueState';
 import { leaveFamily } from './lib/subIssues';
 import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
-import { BULK_MAX, MOVE_MAX } from '../shared/bulk';
+import { BULK_JOB_MAX, BULK_MAX, MOVE_MAX } from '../shared/bulk';
 
 // Changing many issues at once (KOB-52). Each issue is changed as it would be alone, with its own checks and its own
 // lines on its activity; one that cannot be changed is skipped and said why, and never fails the rest.
@@ -99,15 +101,30 @@ export type BulkUpdate = Pick<UpdateIssueArgs, 'status' | 'priority' | 'assignee
 
 /* The bulk bar's changes, for the browser and for agents over the API (KOB-148), each issue as `me` would change it
    alone. */
-export async function updateManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueIds, addLabels, removeLabels, runs, ...set }: BulkUpdate) {
-  if (Object.values(set).every((x) => x === undefined) && !addLabels?.length && !removeLabels?.length)
-    fail('bad_request', 'Choose what to change');
-  const off = new Set((removeLabels ?? []).map((l) => l.trim().toLowerCase()));
+export async function updateManyFor(ctx: MutationCtx, me: Doc<'members'>, { runs, issueIds, ...change }: BulkUpdate) {
   const told: Told = { assigned: [], done: [] };
+  const { updated, skipped, undo } = await changeIssues(ctx, me, change, idsOf(issueIds), told);
+  if (runs !== undefined && runsToStart(me, told) > runs)
+    fail('conflict', 'Some of these issues are in other folders now, so this would start more runs. Look again.');
+  await tellAll(ctx, me, told);
+  // Read once everything this change does is done: an assignment's run can write on an issue's activity too.
+  await noteSeen(ctx, undo);
+  return { updated, skipped, undo };
+}
+
+/** Each issue as `me` would change it alone, saying who to tell in `told`. */
+async function changeIssues(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  { addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>,
+  ids: Id<'issues'>[],
+  told: Told,
+) {
+  nothingToChange({ ...set, addLabels, removeLabels });
+  const off = new Set((removeLabels ?? []).map((l) => l.trim().toLowerCase()));
   const skipped: Skip[] = [];
   const undo: UndoItem[] = [];
   // Parents go last, so closing a parent together with its sub-issues is not refused for them (KOB-127).
-  const ids = idsOf(issueIds);
   const parents = new Set<Id<'issues'>>();
   for (const id of ids) if ((await ctx.db.get('issues', id))?.children) parents.add(id);
   for (const issueId of [...ids.filter((id) => !parents.has(id)), ...parents]) {
@@ -126,12 +143,16 @@ export async function updateManyFor(ctx: MutationCtx, me: Doc<'members'>, { issu
     const after = fieldsOf(now);
     if (FIELDS.some((f) => !same(before[f], after[f]))) undo.push({ issueId, before, after, seen: 0 });
   }
-  if (runs !== undefined && runsToStart(me, told) > runs)
-    fail('conflict', 'Some of these issues are in other folders now, so this would start more runs. Look again.');
-  await tellAll(ctx, me, told);
-  // Read once everything this change does is done: an assignment's run can write on an issue's activity too.
-  for (const item of undo) item.seen = (await ctx.db.get('issues', item.issueId))!.revision ?? 0;
   return { updated: undo.length, skipped, undo };
+}
+
+function nothingToChange({ addLabels, removeLabels, ...set }: Omit<BulkUpdate, 'runs' | 'issueIds'>) {
+  if (Object.values(set).every((x) => x === undefined) && !addLabels?.length && !removeLabels?.length)
+    fail('bad_request', 'Choose what to change');
+}
+
+async function noteSeen(ctx: MutationCtx, undo: UndoItem[]) {
+  for (const item of undo) item.seen = (await ctx.db.get('issues', item.issueId))?.revision ?? 0;
 }
 
 /** Puts back what a bulk change set, issue by issue, through the same updateIssue, so it can do no more than changing
@@ -148,6 +169,13 @@ export const undo = mutation({
 export async function undoManyFor(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[]) {
   if (items.length > BULK_MAX) fail('bad_request', `Undo at most ${BULK_MAX} issues at once, not ${items.length}`);
   const told: Told = { assigned: [], done: [] };
+  const result = await restoreIssues(ctx, me, items, told);
+  // Undo starts no run: nobody was asked about one (an agent given its issues back hears in its inbox).
+  await tellAll(ctx, me, told, false);
+  return result;
+}
+
+async function restoreIssues(ctx: MutationCtx, me: Doc<'members'>, items: UndoItem[], told: Told) {
   const skipped: Skip[] = [];
   let restored = 0;
   let kept = 0;
@@ -175,10 +203,216 @@ export async function undoManyFor(ctx: MutationCtx, me: Doc<'members'>, items: U
       skipped.push({ issueId, reason: reason(e) });
     }
   }
-  // Undo starts no run: nobody was asked about one (an agent given its issues back hears in its inbox).
-  await tellAll(ctx, me, told, false);
   return { restored, kept, skipped };
 }
+
+// ------------------------------------------------------------ past BULK_MAX (KOB-153)
+
+/** How long a finished job is kept, for its Undo. */
+const JOB_KEPT_MS = 24 * 60 * 60_000;
+
+/** Who a piece said to tell, as ids: the whole job is told once, at the end. */
+type ToldIds = { assigned: { assigneeId: Id<'members'>; issueId: Id<'issues'>; key: string }[]; done: { issueId: Id<'issues'>; key: string }[] };
+const toldIds = (t: Told): ToldIds => ({
+  assigned: t.assigned.map((x) => ({ assigneeId: x.assignee._id, issueId: x.issue._id, key: x.key })),
+  done: t.done.map((x) => ({ issueId: x.issue._id, key: x.key })),
+});
+
+async function piecesOf(ctx: QueryCtx, jobId: Id<'issueBulkJobs'>, pieces: number) {
+  return await ctx.db
+    .query('issueBulkPieces')
+    .withIndex('by_jobId_and_index', (q) => q.eq('jobId', jobId))
+    .take(pieces);
+}
+
+async function makeJob(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  job: Pick<Doc<'issueBulkJobs'>, 'kind' | 'change' | 'total'>,
+  pieces: { issueIds: Id<'issues'>[]; undo?: string }[],
+) {
+  const jobId = await ctx.db.insert('issueBulkJobs', {
+    workspaceId: me.workspaceId,
+    by: me._id,
+    ...job,
+    pieces: pieces.length,
+    phase: 'change',
+    next: 0,
+    processed: 0,
+    updated: 0,
+    kept: 0,
+    skipped: 0,
+    updatedAt: Date.now(),
+  });
+  for (const [index, piece] of pieces.entries()) await ctx.db.insert('issueBulkPieces', { jobId, index, ...piece });
+  await ctx.scheduler.runAfter(0, internal.issueBulk.work, { jobId });
+  return jobId;
+}
+
+/** The same change as `update`, for more issues than one call takes: it goes on in the background. */
+export const start = mutation({
+  args: {
+    workspaceId: v.id('workspaces'),
+    issueIds: v.array(v.id('issues')),
+    status: v.optional(issueStatus),
+    priority: v.optional(v.number()),
+    assigneeId: v.optional(v.union(v.id('members'), v.null())),
+    dueDate: v.optional(v.union(v.string(), v.null())),
+    addLabels: v.optional(v.array(v.string())),
+    removeLabels: v.optional(v.array(v.string())),
+    runs: v.optional(v.number()),
+  },
+  returns: v.id('issueBulkJobs'),
+  handler: async (ctx, { workspaceId, issueIds, runs, ...change }) => {
+    const me = await requireMember(ctx, workspaceId);
+    nothingToChange(change);
+    const unique = [...new Set(issueIds)];
+    if (unique.length > BULK_JOB_MAX) fail('bad_request', `Change at most ${BULK_JOB_MAX} issues at once, not ${unique.length}`);
+    // Parents go last across the whole job, as they do in one call. The runs it would start are checked now,
+    // while nothing has changed: a job that went on could not take back what it had done.
+    const parents: Id<'issues'>[] = [];
+    const others: Id<'issues'>[] = [];
+    const given: Told = { assigned: [], done: [] };
+    const assignee = change.assigneeId ? await ctx.db.get('members', change.assigneeId) : null;
+    for (const id of unique) {
+      const issue = await ctx.db.get('issues', id);
+      (issue?.children ? parents : others).push(id);
+      if (assignee && issue?.workspaceId === workspaceId && issue.assigneeId !== assignee._id)
+        given.assigned.push({ assignee, issue, key: '' });
+    }
+    if (runs !== undefined && runsToStart(me, given) > runs)
+      fail('conflict', 'Some of these issues are in other folders now, so this would start more runs. Look again.');
+    const ordered = [...others, ...parents];
+    const pieces = [];
+    for (let i = 0; i < ordered.length; i += BULK_MAX) pieces.push({ issueIds: ordered.slice(i, i + BULK_MAX) });
+    return await makeJob(ctx, me, { kind: 'update', change, total: ordered.length }, pieces);
+  },
+});
+
+/** The next step of a job, each in its own transaction. Everything is done as the person who started it. */
+export const work = internalMutation({
+  args: { jobId: v.id('issueBulkJobs') },
+  returns: v.null(),
+  handler: async (ctx, { jobId }) => {
+    const job = await ctx.db.get('issueBulkJobs', jobId);
+    if (!job || job.phase === 'done') return null;
+    const me = await ctx.db.get('members', job.by);
+    const go = async (patch: Partial<Doc<'issueBulkJobs'>>) => {
+      const phase = patch.phase ?? job.phase;
+      await ctx.db.patch('issueBulkJobs', jobId, { ...patch, updatedAt: Date.now() });
+      if (phase === 'done') await ctx.scheduler.runAfter(JOB_KEPT_MS, internal.issueBulk.forget, { jobId });
+      else await ctx.scheduler.runAfter(0, internal.issueBulk.work, { jobId });
+      return null;
+    };
+    if (!me || me.removed) return await go({ phase: 'done' });
+
+    if (job.phase === 'tell') {
+      const told: Told = { assigned: [], done: [] };
+      for (const piece of await piecesOf(ctx, jobId, job.pieces)) {
+        const ids = JSON.parse(piece.told ?? '{"assigned":[],"done":[]}') as ToldIds;
+        for (const { assigneeId, issueId, key } of ids.assigned) {
+          const assignee = await ctx.db.get('members', assigneeId);
+          const issue = await ctx.db.get('issues', issueId);
+          if (assignee && issue) told.assigned.push({ assignee, issue, key });
+        }
+        for (const { issueId, key } of ids.done) {
+          const issue = await ctx.db.get('issues', issueId);
+          if (issue) told.done.push({ issue, key });
+        }
+      }
+      await tellAll(ctx, me, told, job.kind === 'update');
+      return await go(job.kind === 'update' ? { phase: 'seen', next: 0 } : { phase: 'done' });
+    }
+
+    const piece = await ctx.db
+      .query('issueBulkPieces')
+      .withIndex('by_jobId_and_index', (q) => q.eq('jobId', jobId).eq('index', job.next))
+      .unique();
+    if (!piece) return await go({ phase: 'done' });
+    const last = job.next + 1 >= job.pieces;
+
+    // Read once everything the change does is done, as in one call: a run it started can write on an issue too.
+    if (job.phase === 'seen') {
+      const undo = JSON.parse(piece.undo ?? '[]') as UndoItem[];
+      await noteSeen(ctx, undo);
+      await ctx.db.patch('issueBulkPieces', piece._id, { undo: JSON.stringify(undo) });
+      return await go(last ? { phase: 'done' } : { next: job.next + 1 });
+    }
+
+    const told: Told = { assigned: [], done: [] };
+    const more = { next: last ? 0 : job.next + 1, ...(last ? { phase: 'tell' as const } : {}) };
+    if (job.kind === 'update') {
+      const done = await changeIssues(ctx, me, job.change ?? {}, piece.issueIds, told);
+      await ctx.db.patch('issueBulkPieces', piece._id, { undo: JSON.stringify(done.undo), told: JSON.stringify(toldIds(told)) });
+      return await go({ ...more, processed: job.processed + piece.issueIds.length, updated: job.updated + done.updated, skipped: job.skipped + done.skipped.length });
+    }
+    const items = JSON.parse(piece.undo ?? '[]') as UndoItem[];
+    const done = await restoreIssues(ctx, me, items, told);
+    await ctx.db.patch('issueBulkPieces', piece._id, { told: JSON.stringify(toldIds(told)) });
+    return await go({ ...more, processed: job.processed + items.length, updated: job.updated + done.restored, kept: job.kept + done.kept, skipped: job.skipped + done.skipped.length });
+  },
+});
+
+/** Undo a whole job, as a job of its own: every piece back, keeping what has changed since. */
+export const undoJob = mutation({
+  args: { workspaceId: v.id('workspaces'), jobId: v.id('issueBulkJobs') },
+  returns: v.id('issueBulkJobs'),
+  handler: async (ctx, { workspaceId, jobId }) => {
+    const me = await requireMember(ctx, workspaceId);
+    const job = await ctx.db.get('issueBulkJobs', jobId);
+    if (!job || job.by !== me._id || job.kind !== 'update') fail('not_found', 'That change is too old to undo');
+    if (job.phase !== 'done' || job.undone) fail('conflict', 'That change cannot be undone now');
+    await ctx.db.patch('issueBulkJobs', jobId, { undone: true });
+    const pieces = (await piecesOf(ctx, jobId, job.pieces)).map((p) => {
+      const items = JSON.parse(p.undo ?? '[]') as UndoItem[];
+      return { issueIds: items.map((i) => i.issueId), undo: p.undo, items: items.length };
+    });
+    const filled = pieces.filter((p) => p.items);
+    return await makeJob(
+      ctx,
+      me,
+      { kind: 'undo', total: filled.reduce((n, p) => n + p.items, 0) },
+      filled.map(({ issueIds, undo }) => ({ issueIds, undo })),
+    );
+  },
+});
+
+/** How far a job has got, for the person who started it. */
+export const job = query({
+  args: { workspaceId: v.id('workspaces'), jobId: v.id('issueBulkJobs') },
+  returns: v.union(
+    v.null(),
+    v.object({
+      kind: v.union(v.literal('update'), v.literal('undo')),
+      total: v.number(),
+      processed: v.number(),
+      updated: v.number(),
+      kept: v.number(),
+      skipped: v.number(),
+      finished: v.boolean(),
+      updatedAt: v.number(),
+    }),
+  ),
+  handler: async (ctx, { workspaceId, jobId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    const j = await ctx.db.get('issueBulkJobs', jobId);
+    if (!me || !j || j.by !== me._id) return null;
+    const { kind, total, processed, updated, kept, skipped, updatedAt } = j;
+    return { kind, total, processed, updated, kept, skipped, updatedAt, finished: j.phase === 'done' };
+  },
+});
+
+export const forget = internalMutation({
+  args: { jobId: v.id('issueBulkJobs') },
+  returns: v.null(),
+  handler: async (ctx, { jobId }) => {
+    const job = await ctx.db.get('issueBulkJobs', jobId);
+    if (!job) return null;
+    for (const piece of await piecesOf(ctx, jobId, job.pieces)) await ctx.db.delete('issueBulkPieces', piece._id);
+    await ctx.db.delete('issueBulkJobs', jobId);
+    return null;
+  },
+});
 
 /** The most members, people and agents together, whose access a move compares. A workspace bigger than this moves
  *  issues across projects only through an owner or admin. Each one's access is worked out for both places, which is

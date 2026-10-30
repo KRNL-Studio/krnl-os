@@ -142,6 +142,13 @@ export default async ({ page, url, state, rpc, shot }) => {
     // Each call arrives on its own, or both together if the page was slow to read them: either way the
     // notice counts calls, never the eight ops in them.
     expect(/^(1 change|2 changes) from claude-/.test(notice), 'the notice counts the calls, not their ops', notice);
+    // The agent frames two cards: the open page draws the frame with no reload (KOB-154).
+    const framed = await mcp.call('board_edit', { id: made.id, edits: [{ op: 'frame', name: 'Launch week', cards: [made.keys.test, added.keys.ship] }] });
+    await f.locator('#frames .framename').filter({ hasText: 'Launch week' }).waitFor({ timeout: 10_000 });
+    const frameRead = await mcp.call('board_read', { id: made.id });
+    expect(frameRead.frames?.[0]?.id === framed.edits[0].frame && frameRead.frames[0].cards.length === 2, 'board_read shows the frame', frameRead.frames);
+    await mcp.call('board_edit', { id: made.id, edits: [{ op: 'remove_frame', frame: 'Launch week' }] });
+    await f.locator('#frames .framename').waitFor({ state: 'detached', timeout: 10_000 });
     await f.evaluate(() => window.camera?.fit?.());
     await page.waitForTimeout(300);
     await shot('board-agent-2-edited-live');

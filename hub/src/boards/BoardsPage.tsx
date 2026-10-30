@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useEffect, useMemo, useState } from 'react';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import { prefetchBoards } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -26,7 +26,19 @@ export function BoardsPage() {
   const { projectId } = useParams();
   const w = useWorkspace();
   const mobile = useIsMobile();
-  const data = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
+  const backend = useConvex();
+  const listArgs = useMemo(
+    () => ({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> }),
+    [w.workspace._id, projectId],
+  );
+  const data = useQuery(api.boards.list, listArgs);
+  // Edits made in the minute after a board's last notice send none of their own (KOB-158).
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) backend.refresh(api.boards.list, listArgs);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [backend, listArgs]);
   const create = useMutation(api.boards.create);
   useEffect(prefetchBoards, []);
   const navigate = useNavigate();

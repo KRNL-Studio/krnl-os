@@ -139,6 +139,8 @@ const AGENT: Record<string, string> = {
 
 /** Kept to people on purpose. Each reason says why an agent should not, or need not, do it. */
 const PEOPLE: Record<string, string> = {
+  'issueBulk.start': 'A page watching a change past 500 issues. An agent changes issues with issue_update, which takes 500 a call.',
+  'issueBulk.undoJob': 'The Undo on that page, for the person who started the change. An agent undoes with issue_undo.',
   'agents.archiveAgent':
     "Who may act in a workspace is a person's choice. An agent that could archive, restore or make agents could change who it works alongside, or make itself another name.",
   'agents.createAgent':

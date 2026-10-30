@@ -89,6 +89,6 @@ test('board tools describe their cards and edits, list neither theme nor ink, an
   expect(card.additionalProperties).toBe(false);
   expect(Object.keys(card.properties)).toEqual(expect.arrayContaining(['key', 'checklist', 'parts', 'fill', 'bare', 'textSize', 'x', 'y']));
   const edit = (tools.board_edit.inputSchema.properties as Record<string, { items: { properties: { op: { enum: string[] } } } }>).edits.items;
-  expect(edit.properties.op.enum).toEqual(['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect', 'board']);
+  expect(edit.properties.op.enum).toEqual(['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect', 'board', 'frame', 'edit_frame', 'remove_frame']);
   expect(tools.board_add.inputSchema.required).toEqual(['id']);
 });

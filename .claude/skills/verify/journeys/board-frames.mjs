@@ -100,6 +100,42 @@ export default async ({ page, url, state, rpc, shot }) => {
   f = await canvas();
   assert.deepEqual(await drawn(), { name: 'The middle', inside: [...members].sort() }, 'the frame is not the same after a reload');
 
+  /* ---- Find lists the frame by its name, and choosing it shows the whole frame (KOB-155) */
+  await f.evaluate(() => { camera.fitTo([{ x: 90000, y: 90000, _w: 10, _h: 10 }], 1); openFind(); });
+  await f.locator('#findInput').fill('middle');
+  const found = f.locator('#findList [role="option"]').filter({ hasText: 'The middle' });
+  await found.waitFor();
+  assert.match(await f.locator('#findCount').textContent(), /^1 frame/, 'the count does not name the frame');
+  assert.match(await found.textContent(), /Frame$/, 'the result does not say it is a frame');
+  await tap(found);
+  await page.waitForTimeout(500);
+  const framed = await f.evaluate(() => {
+    const r = document.querySelector('#frames .frame').getBoundingClientRect();
+    return r.width > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+  });
+  assert.ok(framed, 'choosing the frame in Find does not show the whole frame');
+  await shot(`board-frames-found${tag}`);
+  await f.evaluate(() => closeFind());
+
+  /* ---- the overview map draws the frame round its cards (KOB-155) */
+  const inked = () => f.evaluate(async () => {
+    Overview.toggle(); Overview.toggle();
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const map = document.getElementById('overviewMap');
+    const dots = map.getContext('2d').getImageData(0, 0, map.width, map.height).data;
+    let n = 0;
+    for (let i = 3; i < dots.length; i += 4) n += dots[i];
+    return n;
+  });
+  await f.evaluate(() => Overview.toggle());
+  const withFrame = await inked();
+  await shot(`board-frames-overview${tag}`);
+  const kept = await f.evaluate(() => { const list = Atlas.board.frames; Atlas.board.frames = []; return JSON.stringify(list); });
+  const without = await inked();
+  await f.evaluate((list) => { Atlas.board.frames = JSON.parse(list); Overview.toggle(); camera.fit(); }, kept);
+  await page.waitForTimeout(400);
+  assert.ok(withFrame > without, `the overview map draws no frame: ink ${withFrame} with it, ${without} without`);
+
   /* ---- Present: the frame is one stop, under its name */
   const want = phone ? 4 : 3;
   assert.equal(await stops(), want, 'Present does not take the frame as one stop');

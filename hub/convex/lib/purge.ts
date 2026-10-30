@@ -182,6 +182,8 @@ export const cascade: Record<TableNames, Entry> = {
       under('docs', 'by_docId', 'docId'),
       under('runs', 'by_runId', 'runId'),
       under('channels', 'by_channelId', 'channelId'),
+      under('boards', 'by_boardId', 'boardId'),
+      under('boardComments', 'by_boardCommentId', 'boardCommentId'),
     ],
     references: {
       issueIds:
@@ -392,6 +394,15 @@ export const cascade: Record<TableNames, Entry> = {
     export: leftOut('a bulk edit waiting to be confirmed; it lapses on its own'),
     parents: [under('databases', 'by_databaseId', 'databaseId')],
     references: { targets: 'rows a preview named; one gone since makes the confirm ask for a fresh preview' },
+  },
+  issueBulkJobs: {
+    export: leftOut('a bulk change in flight, forgotten a day after it ends; what it changed is on the issues'),
+    parents: [inWorkspace('by_workspaceId')],
+  },
+  issueBulkPieces: {
+    export: leftOut('the issue ids of a bulk change in flight, forgotten with it'),
+    parents: [under('issueBulkJobs', 'by_jobId_and_index', 'jobId')],
+    references: { issueIds: 'an issue gone since is skipped, as it is in any bulk change' },
   },
   databaseImports: {
     export: leftOut('an import in flight; the rows it added are in the database'),

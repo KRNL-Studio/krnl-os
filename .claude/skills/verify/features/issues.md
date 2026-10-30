@@ -79,6 +79,11 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
   folders, and `Move them`, which toasts `Moved 1 issue to Ops`; the issue gets a key there and its
   old key still finds it. Read back with `issues:get`. `features/issues/bulk.mjs` (with and without
   `--phone`) drives it.
+  Past 500 issues (KOB-153), `Select all matching (620)` in the toolbar ticks every row shown, and a
+  change goes on in the background: the bar becomes a status reading `Updating 500 of 620…`, the
+  toast says `Updated 620 issues` (`, skipped 2 you can't edit`), and its `Undo` shows `Putting back …`
+  and toasts `Undone. 1 later change kept.` `journeys/issues-background-bulk.mjs` drives it, with and
+  without `--phone`. An open status lists 1,000 issues at most (`OPEN_MAX`).
 - **Copy branch name.** On an issue's page, the header button `Copy branch name` (icon only, same
   name, on a phone) puts `<key>-<few words of the title>` on the clipboard, for example
   `lau-1-write-launch-checklist`, and toasts "Branch name copied". Grant the page

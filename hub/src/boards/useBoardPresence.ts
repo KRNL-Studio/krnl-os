@@ -9,6 +9,7 @@ import { useConvex, useQuery } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { boardPresenceId, verifyPresence } from '../../shared/presence';
+import { postBye } from '../backend/farewell';
 
 const BEAT_MS = 15_000;
 const GONE_MS = 40_000;
@@ -192,31 +193,9 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
     };
 
     const bye = () => say('bye');
-    /* A page that closes can take its socket with it before the "bye" leaves, and then the others would see this
-       page for another 40 seconds. So it is also posted to Realtime's broadcast endpoint, in a request that
-       outlives the page. */
     const leaving = () => {
       bye();
-      if (!pass.current || !rt.accessTokenValue) return;
-      void fetch(channel.broadcastEndpointURL, {
-        method: 'POST',
-        keepalive: true,
-        headers: {
-          'apikey': rt.apiKey ?? '',
-          'content-type': 'application/json',
-          'authorization': `Bearer ${rt.accessTokenValue}`,
-        },
-        body: JSON.stringify({
-          messages: [
-            {
-              topic: channel.subTopic,
-              event: 'bye',
-              payload: { memberId, name, tab: TAB, pass: pass.current },
-              private: true,
-            },
-          ],
-        }),
-      }).catch(() => {});
+      if (pass.current) postBye(rt, channel, { memberId, name, tab: TAB, pass: pass.current });
     };
     window.addEventListener('pagehide', leaving);
     return () => {

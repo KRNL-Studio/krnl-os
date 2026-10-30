@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import { REALTIME_SUBSCRIBE_STATES } from '@supabase/realtime-js';
 import { api } from '../../convex/_generated/api';
 import { verifyPresence, type PresenceKey } from '../../shared/presence';
+import { postBye } from './farewell';
 import { useConvex, useQuery } from './react';
 
 const BEAT_MS = 15_000;
@@ -84,12 +85,17 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
     const beat = setInterval(() => !document.hidden && here(), BEAT_MS);
     const repaint = setInterval(() => setNow(Date.now()), 10_000);
     const bye = () => say('bye');
-    window.addEventListener('pagehide', bye);
+    const leaving = () => {
+      bye();
+      const p = pass.current?.pass;
+      if (p) postBye(rt, channel, { userId: memberId, tab: TAB, pass: p });
+    };
+    window.addEventListener('pagehide', leaving);
     return () => {
       bye();
       clearInterval(beat);
       clearInterval(repaint);
-      window.removeEventListener('pagehide', bye);
+      window.removeEventListener('pagehide', leaving);
       void rt.removeChannel(channel);
     };
   }, [client, room?.topic, memberId]);

@@ -1,7 +1,7 @@
 /* Comments on a board's cards (KOB-107), beside the board. Opened for one card from its badge or the Comment
    button over it, it shows that card's threads and a box to start another; opened from Board actions, it shows
    every thread on the board, each under the card it is on. Writing here never changes the board. */
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { format } from 'date-fns';
 import { toast } from 'sonner';
@@ -12,7 +12,8 @@ import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
-import { composing } from '@/lib/keys';
+import { Composer, useMentionables } from '@/chat/Composer';
+import { Markdown } from '@/chat/Markdown';
 
 type BoardCommentsData = NonNullable<FunctionReturnType<typeof api.boardComments.list>>;
 type Thread = BoardCommentsData['threads'][number];
@@ -72,7 +73,7 @@ export function BoardComments({
         </SheetHeader>
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
           {data === undefined && <p className="text-sm text-muted-foreground">Loading…</p>}
-          {cardId && canComment && name && <Composer key={cardId} boardId={boardId} cardId={cardId} />}
+          {cardId && canComment && name && <NewThread key={cardId} boardId={boardId} cardId={cardId} />}
           {data && !ordered.length && (
             <p className="text-sm text-muted-foreground">
               {cardId
@@ -100,86 +101,27 @@ export function BoardComments({
   );
 }
 
-/** A box to write in, sent with the button or ⌘Enter. Text typed while it sends is kept. */
-function Write({
-  label,
-  placeholder,
-  action,
-  send,
-  autoFocus,
-  onCancel,
-}: {
-  label: string;
-  placeholder: string;
-  action: string;
-  send: (body: string) => Promise<unknown>;
-  autoFocus?: boolean;
-  onCancel?: () => void;
-}) {
-  const [body, setBody] = useState('');
-  const [busy, setBusy] = useState(false);
-  const submit = async () => {
-    const sent = body;
-    if (!sent.trim() || busy) return;
-    setBusy(true);
-    try {
-      await send(sent);
-      setBody((now) => (now === sent ? '' : now));
-    } catch (e) {
-      toast.error(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <form
-      className="grid gap-2 rounded-lg border bg-card px-3 pt-2.5 pb-2 focus-within:border-ring"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void submit();
-      }}
-    >
-      <textarea
-        aria-label={label}
-        placeholder={placeholder}
-        rows={2}
-        maxLength={10000}
-        autoFocus={autoFocus}
-        value={body}
-        onChange={(e) => setBody(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !composing(e)) {
-            e.preventDefault();
-            void submit();
-          } else if (e.key === 'Escape' && onCancel) {
-            e.stopPropagation();
-            onCancel();
-          }
-        }}
-        className="min-h-6 w-full resize-y border-0 bg-transparent text-sm leading-[22px] outline-none"
-      />
-      <div className="flex justify-end gap-2">
-        {onCancel && (
-          <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
-            Cancel
-          </Button>
-        )}
-        <Button type="submit" size="sm" disabled={busy || !body.trim()}>
-          {action}
-        </Button>
-      </div>
-    </form>
-  );
-}
+/** Says what went wrong, and keeps the words in the box for another try. */
+const orSay = async (send: Promise<unknown>) => {
+  try {
+    await send;
+  } catch (e) {
+    toast.error(errorText(e));
+    throw e;
+  }
+};
 
-function Composer({ boardId, cardId }: { boardId: Id<'boards'>; cardId: string }) {
+function NewThread({ boardId, cardId }: { boardId: Id<'boards'>; cardId: string }) {
   const add = useMutation(api.boardComments.add);
   return (
-    <Write
+    <Composer
+      compact
+      noRuns
+      allowQuestion={false}
       label="Comment on this card"
-      placeholder="Write a comment"
+      placeholder="Write a comment. @mention someone to tell them"
       action="Comment"
-      send={(body) => add({ boardId, cardId, body })}
+      onSend={(body) => orSay(add({ boardId, cardId, body }))}
     />
   );
 }
@@ -195,6 +137,8 @@ function ThreadView({
   cardName: string | null;
   onCard: (() => void) | null;
 }) {
+  const people = useMentionables();
+  const names = useMemo(() => Object.fromEntries(people.map((p) => [p.id, p.name])), [people]);
   const reply = useMutation(api.boardComments.reply);
   const resolve = useMutation(api.boardComments.resolve);
   const remove = useMutation(api.boardComments.remove);
@@ -234,7 +178,7 @@ function ThreadView({
                 {format(new Date(c.at), 'd MMM, HH:mm')}
               </span>
             </p>
-            <p className="text-sm leading-6 break-words whitespace-pre-wrap">{c.body}</p>
+            <Markdown body={c.body} names={names} className="text-sm leading-6 break-words" />
             {c.canRemove && (
               <button
                 type="button"
@@ -249,13 +193,15 @@ function ThreadView({
       ))}
       {canComment &&
         (replying ? (
-          <Write
+          <Composer
+            compact
+            noRuns
+            allowQuestion={false}
             label="Reply"
             placeholder="Write a reply"
             action="Reply"
-            autoFocus
-            send={async (body) => {
-              await reply({ threadId: thread._id, body });
+            onSend={async (body) => {
+              await orSay(reply({ threadId: thread._id, body }));
               setReplying(false);
             }}
             onCancel={() => setReplying(false)}

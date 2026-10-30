@@ -315,6 +315,42 @@ export default defineSchema({
     .index('by_rowId', ['rowId'])
     .index('by_databaseId_and_batchId', ['databaseId', 'batchId'])
     .index('by_undoDatabaseId_and_batchId', ['undoDatabaseId', 'batchId']),
+  // A bulk change too big for one call (KOB-153, convex/issueBulk.ts), which goes on in pieces of BULK_MAX issues:
+  // `change` once for each piece, then `tell` once for the whole, then `seen` for each piece, then `done`.
+  issueBulkJobs: defineTable({
+    workspaceId: v.id('workspaces'),
+    by: v.id('members'),
+    kind: v.union(v.literal('update'), v.literal('undo')),
+    change: v.optional(
+      v.object({
+        status: v.optional(issueStatus),
+        priority: v.optional(v.number()),
+        assigneeId: v.optional(v.union(v.id('members'), v.null())),
+        dueDate: v.optional(v.union(v.string(), v.null())),
+        addLabels: v.optional(v.array(v.string())),
+        removeLabels: v.optional(v.array(v.string())),
+      }),
+    ),
+    total: v.number(),
+    pieces: v.number(),
+    phase: v.union(v.literal('change'), v.literal('tell'), v.literal('seen'), v.literal('done')),
+    next: v.number(), // the piece the current phase has reached
+    processed: v.number(),
+    updated: v.number(),
+    kept: v.number(),
+    skipped: v.number(),
+    undone: v.optional(v.boolean()),
+    updatedAt: v.number(),
+  }).index('by_workspaceId', ['workspaceId']),
+  // One piece of a job: the issues it covers, and as JSON what Undo needs and who is told at the end.
+  issueBulkPieces: defineTable({
+    jobId: v.id('issueBulkJobs'),
+    index: v.number(),
+    issueIds: v.array(v.id('issues')),
+    undo: v.optional(v.string()),
+    told: v.optional(v.string()),
+  }).index('by_jobId_and_index', ['jobId', 'index']),
+
   // A CSV or Sheets import that runs on the server (convex/databaseImports.ts). The chunks hold the
   // uploaded rows until the import ends.
   databaseImports: defineTable({
@@ -1539,6 +1575,10 @@ export default defineSchema({
     // For an agent: the one session it is for (lib/sessionRoute.ts). Without one, every session of the agent sees it.
     sessionId: v.optional(v.id('liveSessions')),
     channelId: v.optional(v.id('channels')),
+    // A comment on a board's card (KOB-156): the item opens the board at that card's comments.
+    boardId: v.optional(v.id('boards')),
+    cardId: v.optional(v.string()),
+    boardCommentId: v.optional(v.id('boardComments')),
     readAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),
     // Snoozed: hidden from the list and the badge until this time (convex/inbox.ts). The row belongs to
@@ -1553,7 +1593,9 @@ export default defineSchema({
     .index('by_issueId', ['issueId'])
     .index('by_docId', ['docId'])
     .index('by_runId', ['runId'])
-    .index('by_channelId', ['channelId']),
+    .index('by_channelId', ['channelId'])
+    .index('by_boardId', ['boardId'])
+    .index('by_boardCommentId', ['boardCommentId']),
   /* History: a user's own chat transcripts from Claude Code, Codex and the like,
      imported by the local CLI. Private to `userId`: no member of any workspace
      ever reads these, and nothing here is shared. */

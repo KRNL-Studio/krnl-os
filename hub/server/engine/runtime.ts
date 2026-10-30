@@ -197,6 +197,24 @@ const VIA: Record<string, [string, string]> = {
 };
 const silent = (t: TableInfo) => t.component === 'rateLimiter' || t.key.startsWith('_');
 
+/** The fields of a board's row that move with every batch of edits. Everyone with the board open gets
+ *  those edits as `boardOps`, so a notice on the row would only make every query that read the row
+ *  (the whole board among them) run again in every tab (KOB-158). */
+const BOARD_LIVE_FIELDS = new Set(['board', 'snapshotAt', 'theme', 'updatedAt', 'updatedBy']);
+const MINUTE = 60_000;
+
+/** A write to a board's row that needs no notice: only live fields changed, in the same minute as the
+ *  last change. The row is always current; a boards list open elsewhere hears at most once a minute. */
+function quietBoardWrite(before: Record<string, any> | null | undefined, after: Record<string, any> | null | undefined) {
+  if (!before || !after) return false;
+  if (Math.floor(before.updatedAt / MINUTE) !== Math.floor(after.updatedAt / MINUTE)) return false;
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (key.startsWith('_') || BOARD_LIVE_FIELDS.has(key)) continue;
+    if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) return false;
+  }
+  return true;
+}
+
 /** The scope of the document `id` names: its workspace, else its user. */
 async function viaScope(e: Exec, id: unknown): Promise<string | null> {
   if (typeof id !== 'string') return null;
@@ -263,6 +281,7 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
  *  as global only when it found nothing and named no workspace, user or document in one.) */
 async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
   if (silent(t)) return;
+  if (t.key === 'boards' && quietBoardWrite(docs[0], docs[1])) return;
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;

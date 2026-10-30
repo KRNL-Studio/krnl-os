@@ -27,6 +27,7 @@ import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from
 import { modalOpen, onControl, pageKey } from '@/lib/keys';
 import { WorkQueue } from './WorkQueue';
 import { IssueBulkBar } from './IssueBulkBar';
+import { BulkJobBar, useBulkJob } from './useBulkJob';
 import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { useChecked } from '@/lib/selection';
@@ -79,7 +80,8 @@ export function IssuesPage() {
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const search = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
-  const { checked, toggle, clear: clearChecked } = useChecked();
+  const { checked, toggle, all: checkAll, clear: clearChecked } = useChecked();
+  const bulk = useBulkJob();
   // A phone row opens its issue when tapped, so ticking rows there is a mode of its own.
   const [selecting, setSelecting] = useState(false);
   const base = `/w/${w.workspace._id}/p/${projectId}/issues`;
@@ -224,11 +226,16 @@ export function IssuesPage() {
       ) : (
         <BoardView rows={rows} canEdit={data.canEdit} reviewRounds={data.reviewRounds} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
       )}
-      {data?.canEdit && view !== 'queue' && checkedRows.length > 0 && (
+      {(bulk.job || bulk.starting) ? (
+        <BulkJobBar job={bulk.job} />
+      ) : data?.canEdit && view !== 'queue' && checkedRows.length > 0 && (
         <IssueBulkBar
           projectId={projectId as Id<'projects'>}
           checked={checkedRows.map((r) => ({ id: r.issue._id, key: r.key, folderId: r.issue.folderId, assigneeId: r.issue.assigneeId }))}
           labels={data.labels.map((l) => l.label)}
+          matching={view === 'list' ? shownIds.length : boardIds.length}
+          onSelectAll={() => checkAll(view === 'list' ? shownIds : boardIds)}
+          onJob={bulk.follow}
           onClear={stopSelecting}
         />
       )}

@@ -3,7 +3,7 @@
 // scheduler. The rest of the suite (convex/**/*.test.ts) runs the app's functions on it.
 import { readdirSync } from 'node:fs';
 import postgres from 'postgres';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { api, internal } from '../convex/_generated/api';
 import { setup, signIn } from '../tests/setup';
 import { newId, tableNumberOf } from './engine/ids';
@@ -169,4 +169,39 @@ test('concurrent writers to the same document are retried until each commits onc
   const rows = await owner.query(api.issues.list, { projectId: project });
   const numbers = rows!.rows.map((r: { issue: { number: number } }) => r.issue.number).sort((a: number, b: number) => a - b);
   expect(numbers).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+});
+
+test('a board edit wakes the ops, and tells the row only when the minute turns or something else changes', async () => {
+  const { t, ws } = await world();
+  const owner = t.withIdentity(OWNER);
+  const boardId = await owner.mutation(api.boards.create, { workspaceId: ws, name: 'Quiet' });
+  const row = (notices: typeof t.notices) => notices.filter((n) => n.tables.includes('boards'));
+  const op = (hid: string) => ({ hid, label: 'Edit', op: '{"type":"moveCard"}', inv: '{"type":"moveCard"}' });
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    const minute = Math.floor(Date.now() / 60_000) * 60_000 + 60_000;
+    clock.mockReturnValue(minute + 1_000);
+    await owner.mutation(api.boards.appendOps, { boardId, ops: [op('first')] });
+
+    t.notices.length = 0;
+    clock.mockReturnValue(minute + 2_000);
+    await owner.mutation(api.boards.appendOps, { boardId, ops: [op('second')] });
+    await owner.mutation(api.boards.saveSnapshot, { boardId, board: '{"cards":[]}', at: 1 });
+    expect(row(t.notices)).toEqual([]);
+    expect(t.notices.some((n) => n.tables.includes('boardOps'))).toBe(true);
+    // Quiet, not lost: anything reading the row sees the latest.
+    const stored = await owner.query(api.boards.load, { boardId });
+    expect(stored?.board).toBe('{"cards":[]}');
+
+    t.notices.length = 0;
+    await owner.mutation(api.boards.update, { boardId, name: 'Renamed' });
+    expect(row(t.notices)).not.toEqual([]);
+
+    t.notices.length = 0;
+    clock.mockReturnValue(minute + 61_000);
+    await owner.mutation(api.boards.appendOps, { boardId, ops: [op('third')] });
+    expect(row(t.notices)).not.toEqual([]);
+  } finally {
+    clock.mockRestore();
+  }
 });

@@ -45,6 +45,15 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await open(pageB);
   const other = (p) => (p === pageA ? pageB : pageA);
 
+  // Every call both pages make from here until the typing is done, by name (KOB-158).
+  const calls = {};
+  const count = (request) => {
+    if (!request.url().endsWith('/api/rpc')) return;
+    for (const c of JSON.parse(request.postData() ?? '{}').calls ?? []) calls[c.path] = (calls[c.path] ?? 0) + 1;
+  };
+  pageA.on('request', count);
+  pageB.on('request', count);
+
   /** What a page shows and holds: the card's text, what it still owes the server, and every card's place. */
   const look = async (p) =>
     frameOf(p).evaluate(() => ({
@@ -134,6 +143,17 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const undoneB = await agree('undo in B');
   check(undoneB === added.text, `Undo in B should take out only " finish": ${JSON.stringify(undoneB)}`);
   await evidence('board-converge-1-undo');
+
+  // A change reaches the other page as ops. It must not make either page read the board again.
+  pageA.off('request', count);
+  pageB.off('request', count);
+  const writes = (calls['boards:appendOps'] ?? 0) + (calls['boards:saveSnapshot'] ?? 0);
+  console.log(JSON.stringify({ step: 'calls', writes, calls }));
+  check(writes >= 10, `only ${writes} writes: the count proves nothing`);
+  for (const name of ['boards:load', 'boards:media', 'boards:list', 'boardComments:list', 'presence:boardRoom']) {
+    const reads = calls[name] ?? 0;
+    check(reads <= Math.ceil(writes / 10), `${reads} reads of ${name} for ${writes} writes`);
+  }
 
   // 2. Both press Note at once: each makes a card where the other does.
   await Promise.all([pageA, pageB].map((p) => frameOf(p).locator('#tools [data-tool="text"]').click()));
