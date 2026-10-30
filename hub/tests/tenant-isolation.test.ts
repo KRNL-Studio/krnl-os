@@ -40,11 +40,27 @@ async function publicFunctions(modules: Record<string, () => Promise<Record<stri
   const out: PublicFunction[] = [];
   for (const [name, load] of Object.entries(modules)) {
     for (const [fn, f] of Object.entries(await load())) {
-      const exported = f as { isPublic?: boolean; isQuery?: boolean; isMutation?: boolean; isAction?: boolean; exportArgs?: () => string };
+      const exported = f as {
+        isPublic?: boolean;
+        isQuery?: boolean;
+        isMutation?: boolean;
+        isAction?: boolean;
+        exportArgs?: () => string;
+      };
       if (!exported?.isPublic) continue;
-      const kind: Kind | null = exported.isQuery ? 'query' : exported.isMutation ? 'mutation' : exported.isAction ? 'action' : null;
+      const kind: Kind | null = exported.isQuery
+        ? 'query'
+        : exported.isMutation
+          ? 'mutation'
+          : exported.isAction
+            ? 'action'
+            : null;
       if (!kind) continue;
-      out.push({ path: `${name}:${fn}`, kind, args: exported.exportArgs ? (JSON.parse(exported.exportArgs()) as Validator) : { type: 'any' } });
+      out.push({
+        path: `${name}:${fn}`,
+        kind,
+        args: exported.exportArgs ? (JSON.parse(exported.exportArgs()) as Validator) : { type: 'any' },
+      });
     }
   }
   return out.sort((a, b) => a.path.localeCompare(b.path));
@@ -102,21 +118,48 @@ export function sample(v: Validator, pool: Pool, field = ''): unknown {
  * access check; the rest are made from the shape as usual.
  */
 const ARGS: Record<string, { why: string; args: (pool: Pool) => Record<string, unknown> }> = {
-  'boards:history': { why: 'wants a time after the board\'s changes', args: (p) => ({ boardId: p.boards, at: Number.MAX_SAFE_INTEGER }) },
-  'databases:optionUsage': { why: 'wants a choice property', args: (p) => ({ databaseId: p.databases, propertyId: 'status' }) },
-  'devmode:connect': { why: 'wants an origin the site lists', args: (p) => ({ siteId: p.sites, origin: 'https://a.example.com' }) },
-  'docs:write': { why: 'wants the revision it replaces', args: (p) => ({ docId: p.docs, markdown: 'x', expectedRevision: 1 }) },
-  'exports:page': { why: 'wants a table an export carries', args: (p) => ({ workspaceId: p.workspaces, table: 'messages' }) },
+  'boards:history': {
+    why: "wants a time after the board's changes",
+    args: (p) => ({ boardId: p.boards, at: Number.MAX_SAFE_INTEGER }),
+  },
+  'databases:optionUsage': {
+    why: 'wants a choice property',
+    args: (p) => ({ databaseId: p.databases, propertyId: 'status' }),
+  },
+  'devmode:connect': {
+    why: 'wants an origin the site lists',
+    args: (p) => ({ siteId: p.sites, origin: 'https://a.example.com' }),
+  },
+  'docs:write': {
+    why: 'wants the revision it replaces',
+    args: (p) => ({ docId: p.docs, markdown: 'x', expectedRevision: 1 }),
+  },
+  'exports:page': {
+    why: 'wants a table an export carries',
+    args: (p) => ({ workspaceId: p.workspaces, table: 'messages' }),
+  },
   'exports:personalPage': { why: 'wants a table a personal export carries', args: () => ({ table: 'messages' }) },
-  'folders:file': { why: 'wants a kind that matches the id', args: (p) => ({ kind: 'doc', id: p.docs, folderId: p.folders }) },
+  'folders:file': {
+    why: 'wants a kind that matches the id',
+    args: (p) => ({ kind: 'doc', id: p.docs, folderId: p.folders }),
+  },
   'history:facets': { why: 'filters by a project name', args: () => ({ project: CANARY }) },
   'history:mapItems': { why: 'takes a project name that exists', args: () => ({ project: CANARY }) },
   'historyWeb:importedCounts': { why: 'takes the tool a session came from', args: () => ({ source: 'claude' }) },
   'knowledge:importDocument': { why: 'wants exactly one of markdown or blocks', args: () => ({ markdown: FIND }) },
   'presence:room': { why: 'takes a workspace id as the room name', args: (p) => ({ roomId: p.workspaces }) },
-  'releaseFeeds:list': { why: 'wants a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT }) },
-  'releaseFeeds:set': { why: 'wants a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos, mode: 'pushes' }) },
-  'releaseFeeds:retry': { why: 'wants a repository that sends to a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos }) },
+  'releaseFeeds:list': {
+    why: 'wants a product the project links',
+    args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT }),
+  },
+  'releaseFeeds:set': {
+    why: 'wants a product the project links',
+    args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos, mode: 'pushes' }),
+  },
+  'releaseFeeds:retry': {
+    why: 'wants a repository that sends to a product the project links',
+    args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos }),
+  },
 };
 
 /** What a call left behind or brought back, for `judge`. */
@@ -142,17 +185,25 @@ const ACCESS = new Set(['forbidden', 'unauthorized', 'unauthenticated']);
  * it only stands in for the proof in rule 2.
  */
 const EXPECTED: Record<string, { why: string; refused?: RegExp }> = {
-  'devmode:signing': { why: 'says whether this server can sign dev mode passes; takes no id, and the key set it reflects is public anyway (/.well-known/devmode-jwks.json)' },
+  'devmode:signing': {
+    why: 'says whether this server can sign dev mode passes; takes no id, and the key set it reflects is public anyway (/.well-known/devmode-jwks.json)',
+  },
   'devmode:connectInfo': { why: "describes the caller's own dev mode connection and takes no id" },
   'history:clear': { why: "clears the caller's own history only; the sweep checks that A's rows are untouched" },
-  'history:watcher': { why: "says whether the caller's own history watcher is on; takes no id and reads only the caller's user row" },
+  'history:watcher': {
+    why: "says whether the caller's own history watcher is on; takes no id and reads only the caller's user row",
+  },
   'historyWeb:ingestMine': { why: "writes the caller's own history; the sweep checks that nothing lands in A's" },
   'linkPreview:fetchPreview': {
-    why: 'checks the board first and throws a plain error when it is not the caller\'s; the sweep checks that the network is never reached',
+    why: "checks the board first and throws a plain error when it is not the caller's; the sweep checks that the network is never reached",
     refused: /Board not available/,
   },
-  'mcpOAuth:inspect': { why: "takes the client id an app was given when it registered; shows that app's own request, no workspace data" },
-  'mcpOAuth:revokeMany': { why: "revokes the caller's own MCP connections only; one that is not theirs is skipped as gone, and the sweep checks that A's are untouched" },
+  'mcpOAuth:inspect': {
+    why: "takes the client id an app was given when it registered; shows that app's own request, no workspace data",
+  },
+  'mcpOAuth:revokeMany': {
+    why: "revokes the caller's own MCP connections only; one that is not theirs is skipped as gone, and the sweep checks that A's are untouched",
+  },
   'rooms:enter': { why: 'a room code is the secret; a made-up one opens nothing' },
   'accountDeletion:cancel': { why: "cancels the caller's own account deletion; takes no id" },
   'accountDeletion:schedule': { why: "deletes the caller's own account only, once they type its email; takes no id" },
@@ -194,7 +245,8 @@ export function carries(text: string, ids: Iterable<string>, handedIn: string): 
   return null;
 }
 
-const json = (value: unknown) => JSON.stringify(value, (_, x: unknown) => (typeof x === 'bigint' ? String(x) : x)) ?? 'null';
+const json = (value: unknown) =>
+  JSON.stringify(value, (_, x: unknown) => (typeof x === 'bigint' ? String(x) : x)) ?? 'null';
 
 async function seed() {
   const t = setup();
@@ -202,11 +254,23 @@ async function seed() {
   const alice = await signIn(t, `Alice ${CANARY}`);
   const workspaceId = await alice.mutation(api.workspaces.create, { name: `Workspace ${CANARY}` });
   const projectId = await alice.mutation(api.projects.create, { workspaceId, name: `Project ${CANARY} ${FIND}` });
-  const hostId = (await alice.query(api.members.list, { workspaceId })).find((m: { member: { kind: string } }) => m.member.kind === 'human')!.member._id;
+  const hostId = (await alice.query(api.members.list, { workspaceId })).find(
+    (m: { member: { kind: string } }) => m.member.kind === 'human',
+  )!.member._id;
   const folderId = await alice.mutation(api.folders.create, { projectId, name: `Folder ${CANARY}` });
-  const channelId = await alice.mutation(api.channels.create, { workspaceId, projectId, name: `chan-${CANARY.toLowerCase()}`, topic: CANARY });
+  const channelId = await alice.mutation(api.channels.create, {
+    workspaceId,
+    projectId,
+    name: `chan-${CANARY.toLowerCase()}`,
+    topic: CANARY,
+  });
   const messageId = await alice.mutation(api.messages.send, { channelId, body: `Message ${CANARY} ${FIND}` });
-  const issue = await alice.mutation(api.issues.create, { projectId, title: `Issue ${CANARY} ${FIND}`, description: `Details ${CANARY}`, assigneeId: hostId });
+  const issue = await alice.mutation(api.issues.create, {
+    projectId,
+    title: `Issue ${CANARY} ${FIND}`,
+    description: `Details ${CANARY}`,
+    assigneeId: hostId,
+  });
   await alice.mutation(api.issues.update, { issueId: issue.id, description: `Revised ${CANARY}` });
   await alice.mutation(api.issues.comment, { issueId: issue.id, body: `Comment ${CANARY}` });
   // A sub-issue and an issue it could sit under instead (KOB-127), so issues:children and issues:parentChoices have rows.
@@ -226,14 +290,27 @@ async function seed() {
   await alice.mutation(api.issueViews.save, {
     projectId,
     name: `View ${CANARY}`,
-    view: { q: CANARY, who: 'all', folder: 'all', pins: false, labels: [CANARY.toLowerCase()], priorities: [2], statuses: ['todo'], sort: { by: 'title', dir: 'asc' } },
+    view: {
+      q: CANARY,
+      who: 'all',
+      folder: 'all',
+      pins: false,
+      labels: [CANARY.toLowerCase()],
+      priorities: [2],
+      statuses: ['todo'],
+      sort: { by: 'title', dir: 'asc' },
+    },
   });
   const issueViewId = (await alice.query(api.issueViews.list, { projectId }))[0]._id;
   const docId = await alice.mutation(api.docs.create, { workspaceId, projectId, title: `Doc ${CANARY} ${FIND}` });
   await alice.mutation(api.folders.file, { kind: 'doc', id: docId, folderId });
   const boardId = await alice.mutation(api.boards.create, { workspaceId, projectId, name: `Board ${CANARY}` });
   // Archived, so a project's Archive page has a board of A's to keep from others (KOB-35).
-  const archivedBoard = await alice.mutation(api.boards.create, { workspaceId, projectId, name: `Archived board ${CANARY}` });
+  const archivedBoard = await alice.mutation(api.boards.create, {
+    workspaceId,
+    projectId,
+    name: `Archived board ${CANARY}`,
+  });
   await alice.mutation(api.boards.update, { boardId: archivedBoard, archived: true });
   const databaseId = await alice.mutation(api.databases.create, {
     workspaceId,
@@ -242,14 +319,26 @@ async function seed() {
     properties: [
       { id: 'title', name: `Name ${CANARY}`, type: 'title' },
       { id: 'email', name: 'Email', type: 'email' },
-      { id: 'status', name: 'Status', type: 'select', settings: { options: [{ id: 'new', name: CANARY, color: 'blue' }] } },
+      {
+        id: 'status',
+        name: 'Status',
+        type: 'select',
+        settings: { options: [{ id: 'new', name: CANARY, color: 'blue' }] },
+      },
     ],
   });
-  await alice.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: `Row ${CANARY}`, email: 'a@example.com', status: 'new' }] });
+  await alice.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: `Row ${CANARY}`, email: 'a@example.com', status: 'new' }],
+  });
   const rowId = (await alice.query(api.databases.view, { databaseId, request: {} })).rows[0]._id;
   await alice.mutation(api.databasePages.comment, { databaseId, rowId, body: `Comment ${CANARY}` });
   await alice.mutation(api.databases.saveView, { databaseId, name: `View ${CANARY}`, type: 'table', config: {} });
-  await alice.mutation(api.databaseTemplates.save, { databaseId, name: `Template ${CANARY}`, values: { title: CANARY } });
+  await alice.mutation(api.databaseTemplates.save, {
+    databaseId,
+    name: `Template ${CANARY}`,
+    values: { title: CANARY },
+  });
   const formId = await alice.mutation(api.databaseForms.save, {
     databaseId,
     name: `Form ${CANARY}`,
@@ -258,11 +347,21 @@ async function seed() {
     thankYou: CANARY,
   });
   await alice.mutation(api.databaseForms.publish, { databaseId, formId, enabled: true });
-  const importId = await alice.mutation(api.databaseImports.start, { databaseId, batchId: `import-${CANARY}`, total: 1, columns: ['title'], newProperties: [] });
+  const importId = await alice.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId: `import-${CANARY}`,
+    total: 1,
+    columns: ['title'],
+    newProperties: [],
+  });
   const key = await alice.mutation(api.keys.create, { workspaceId, label: `Device ${CANARY}` });
   const pairing = await alice.mutation(api.keys.startPairing, { workspaceId, label: `Pairing ${CANARY}` });
   const room = await alice.mutation(api.rooms.createCode, { workspaceId, projectId });
-  const siteId = await alice.mutation(api.devmode.saveSite, { projectId, name: `Site ${CANARY}`, origins: ['https://a.example.com'] });
+  const siteId = await alice.mutation(api.devmode.saveSite, {
+    projectId,
+    name: `Site ${CANARY}`,
+    origins: ['https://a.example.com'],
+  });
   // What the public functions cannot make: rows that other parts of the app write.
   const extra = await t.run(async (ctx) => {
     const me = (await ctx.db.get('members', hostId))!;
@@ -305,11 +404,29 @@ async function seed() {
       archivedBy: hostId,
     });
     const stored = async (name: string) =>
-      (await recordUpload({ path: name, store: 'postgres', key: name, workspaceId, owner: hostId, size: 3, sha256: 'test', contentType: 'image/png' })) as Id<'_storage'>;
+      (await recordUpload({
+        path: name,
+        store: 'postgres',
+        key: name,
+        workspaceId,
+        owner: hostId,
+        size: 3,
+        sha256: 'test',
+        contentType: 'image/png',
+      })) as Id<'_storage'>;
     const storageId = await stored(`file-${CANARY}`);
-    await ctx.db.insert('docMedia', { workspaceId, docId, storageId, createdBy: hostId, name: `Attachment ${CANARY}.png`, contentType: 'image/png', size: 3 });
+    await ctx.db.insert('docMedia', {
+      workspaceId,
+      docId,
+      storageId,
+      createdBy: hostId,
+      name: `Attachment ${CANARY}.png`,
+      contentType: 'image/png',
+      size: 3,
+    });
     await ctx.db.insert('boardMedia', { boardId, name: `${CANARY}.png`, storageId: await stored(`board-${CANARY}`) });
     await ctx.db.insert('boardOps', { boardId, hid: 'h1', by: hostId, label: `Op ${CANARY}`, op: '{}', inv: '{}' });
+    await ctx.db.insert('boardComments', { workspaceId, boardId, cardId: 'c1', body: `Comment ${CANARY}`, by: hostId });
     await ctx.db.insert('pins', {
       workspaceId,
       projectId,
@@ -385,12 +502,37 @@ async function seed() {
     });
     // The rules people write for a workspace and for one project (KOB-124).
     for (const where of [{}, { projectId }])
-      await ctx.db.insert('workingRules', { workspaceId, ...where, text: `Rules ${CANARY}`, revision: 1, updatedBy: hostId, updatedAt: 1 });
+      await ctx.db.insert('workingRules', {
+        workspaceId,
+        ...where,
+        text: `Rules ${CANARY}`,
+        revision: 1,
+        updatedBy: hostId,
+        updatedAt: 1,
+      });
     // A linked what changed? product and what the repository sends it (KOB-44). The credential is not a real seal.
     await ctx.db.patch('projects', projectId, {
-      whatChanged: [{ origin: 'https://changes.example', productId: FEED_PRODUCT, credential: 'not-sealed', tokenId: 'token', workspaceId: 'workspace', name: `Product ${CANARY}`, slug: 'product' }],
+      whatChanged: [
+        {
+          origin: 'https://changes.example',
+          productId: FEED_PRODUCT,
+          credential: 'not-sealed',
+          tokenId: 'token',
+          workspaceId: 'workspace',
+          name: `Product ${CANARY}`,
+          slug: 'product',
+        },
+      ],
     });
-    await ctx.db.insert('releaseFeeds', { workspaceId, projectId, productId: FEED_PRODUCT, githubRepoId, repoId: 1, mode: 'pulls', addedBy: hostId });
+    await ctx.db.insert('releaseFeeds', {
+      workspaceId,
+      projectId,
+      productId: FEED_PRODUCT,
+      githubRepoId,
+      repoId: 1,
+      mode: 'pulls',
+      addedBy: hostId,
+    });
     const mcpGrantId = await ctx.db.insert('mcpGrants', {
       clientId: `client-${CANARY}`,
       userId,
@@ -411,9 +553,37 @@ async function seed() {
       messageCount: 1,
       searchText: `Session ${CANARY} ${FIND}`,
     });
-    await ctx.db.insert('historyNodes', { userId, sessionId: historySessionId, title: `Session ${CANARY}`, project: CANARY, source: 'claude', topic: CANARY, kind: CANARY, outcome: CANARY, endedAt: 2, messages: 1 });
-    await ctx.db.insert('historyItems', { userId, sessionId: historySessionId, type: 'decision', seq: 0, text: `Decision ${CANARY}`, project: CANARY, at: 1 });
-    await ctx.db.insert('historyMessages', { userId, sessionId: historySessionId, seq: 0, role: 'user', at: 1, text: `Hello ${CANARY} ${FIND}`, project: CANARY, source: 'claude' });
+    await ctx.db.insert('historyNodes', {
+      userId,
+      sessionId: historySessionId,
+      title: `Session ${CANARY}`,
+      project: CANARY,
+      source: 'claude',
+      topic: CANARY,
+      kind: CANARY,
+      outcome: CANARY,
+      endedAt: 2,
+      messages: 1,
+    });
+    await ctx.db.insert('historyItems', {
+      userId,
+      sessionId: historySessionId,
+      type: 'decision',
+      seq: 0,
+      text: `Decision ${CANARY}`,
+      project: CANARY,
+      at: 1,
+    });
+    await ctx.db.insert('historyMessages', {
+      userId,
+      sessionId: historySessionId,
+      seq: 0,
+      role: 'user',
+      at: 1,
+      text: `Hello ${CANARY} ${FIND}`,
+      project: CANARY,
+      source: 'claude',
+    });
     const runId = await ctx.db.insert('runs', {
       workspaceId,
       agentId: namedId,
@@ -424,12 +594,52 @@ async function seed() {
       issueId: issue.id,
       expiresAt: Date.now() + 3_600_000,
     });
-    await ctx.db.patch('issues', issue.id, { workQueue: { dependsOn: [], reviewerId: hostId, budgetMinutes: 30, maxAttempts: 2, attempts: 0, revision: 1, state: 'queued' } });
-    const notificationId = await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'mention', title: `Notice ${CANARY}`, issueId: issue.id });
+    await ctx.db.patch('issues', issue.id, {
+      workQueue: {
+        dependsOn: [],
+        reviewerId: hostId,
+        budgetMinutes: 30,
+        maxAttempts: 2,
+        attempts: 0,
+        revision: 1,
+        state: 'queued',
+      },
+    });
+    const notificationId = await ctx.db.insert('notifications', {
+      workspaceId,
+      recipientId: hostId,
+      kind: 'mention',
+      title: `Notice ${CANARY}`,
+      issueId: issue.id,
+    });
     // The inbox's own state: a response to a form, and one item put away. A snooze is the owner's alone.
-    await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'form_response', title: `New response to Form ${CANARY}`, docId });
-    await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'mention', title: `Asleep ${CANARY}`, issueId: issue.id, snoozedUntil: Date.now() + 86_400_000 });
-    return { deviceId, namedId, storageId, githubRepoId, githubStrayId, githubProposalId, mcpGrantId, historySessionId, runId, notificationId };
+    await ctx.db.insert('notifications', {
+      workspaceId,
+      recipientId: hostId,
+      kind: 'form_response',
+      title: `New response to Form ${CANARY}`,
+      docId,
+    });
+    await ctx.db.insert('notifications', {
+      workspaceId,
+      recipientId: hostId,
+      kind: 'mention',
+      title: `Asleep ${CANARY}`,
+      issueId: issue.id,
+      snoozedUntil: Date.now() + 86_400_000,
+    });
+    return {
+      deviceId,
+      namedId,
+      storageId,
+      githubRepoId,
+      githubStrayId,
+      githubProposalId,
+      mcpGrantId,
+      historySessionId,
+      runId,
+      notificationId,
+    };
   });
   const pool: Pool = {
     workspaces: workspaceId,
@@ -460,10 +670,15 @@ async function seed() {
     runs: extra.runId,
     notifications: extra.notificationId,
   };
-  const first = async <T extends { _id: string }>(rows: Promise<T[]>, keep: (r: T) => boolean = () => true) => (await rows).find(keep)!._id;
-  pool.databaseViews = await first(t.run((ctx) => ctx.db.query('databaseViews').collect()), (v) => v.name.includes(CANARY));
+  const first = async <T extends { _id: string }>(rows: Promise<T[]>, keep: (r: T) => boolean = () => true) =>
+    (await rows).find(keep)!._id;
+  pool.databaseViews = await first(
+    t.run((ctx) => ctx.db.query('databaseViews').collect()),
+    (v) => v.name.includes(CANARY),
+  );
   pool.databaseTemplates = await first(t.run((ctx) => ctx.db.query('databaseTemplates').collect()));
   pool.databaseComments = await first(t.run((ctx) => ctx.db.query('databaseComments').collect()));
+  pool.boardComments = await first(t.run((ctx) => ctx.db.query('boardComments').collect()));
   return { t, api, alice, pool };
 }
 
@@ -483,7 +698,9 @@ afterEach(() => {
 test("the sampler gives each validator a value of its shape, with A's ids", () => {
   const pool = { docs: 'doc-a', projects: 'project-a' };
   const field = (fieldType: Validator, optional = false) => ({ fieldType, optional });
-  expect(sample({ type: 'object', value: { id: field({ type: 'id', tableName: 'docs' }) } }, pool)).toEqual({ id: 'doc-a' });
+  expect(sample({ type: 'object', value: { id: field({ type: 'id', tableName: 'docs' }) } }, pool)).toEqual({
+    id: 'doc-a',
+  });
   expect(
     sample(
       {
@@ -493,7 +710,13 @@ test("the sampler gives each validator a value of its shape, with A's ids", () =
           note: field({ type: 'string' }, true),
           projectId: field({ type: 'id', tableName: 'projects' }, true),
           ids: field({ type: 'array', value: { type: 'id', tableName: 'docs' } }),
-          mode: field({ type: 'union', value: [{ type: 'literal', value: 'a' }, { type: 'literal', value: 'b' }] }),
+          mode: field({
+            type: 'union',
+            value: [
+              { type: 'literal', value: 'a' },
+              { type: 'literal', value: 'b' },
+            ],
+          }),
           cursor: field({ type: 'union', value: [{ type: 'string' }, { type: 'null' }] }),
         },
       },
@@ -511,16 +734,33 @@ test("an answer is flagged when it carries A's word, or one of A's ids the calle
 });
 
 test('the judge fails a leak, a write into A, a miss and a silent success, and passes a real refusal', () => {
-  const base: Outcome = { path: 'x:y', kind: 'query', refused: null, message: '', leak: null, real: false, changed: [], wrote: [], network: 0 };
+  const base: Outcome = {
+    path: 'x:y',
+    kind: 'query',
+    refused: null,
+    message: '',
+    leak: null,
+    real: false,
+    changed: [],
+    wrote: [],
+    network: 0,
+  };
   const owner: Outcome = { ...base, leak: `the word ${CANARY}`, real: true };
   // A query that hands A's data to an outsider.
-  expect(judge({ ...base, leak: `the word ${CANARY}`, real: true }, owner)).toEqual([`answered with the word ${CANARY}`]);
+  expect(judge({ ...base, leak: `the word ${CANARY}`, real: true }, owner)).toEqual([
+    `answered with the word ${CANARY}`,
+  ]);
   // A mutation that changes or adds to A, however it answers.
-  expect(judge({ ...base, kind: 'mutation', changed: ["a row of A's (docs)"] }, undefined)).toEqual(["changed a row of A's (docs)"]);
-  expect(judge({ ...base, kind: 'mutation', wrote: ['a row (messages) holding the id abc'] }, undefined)).toHaveLength(1);
+  expect(judge({ ...base, kind: 'mutation', changed: ["a row of A's (docs)"] }, undefined)).toEqual([
+    "changed a row of A's (docs)",
+  ]);
+  expect(judge({ ...base, kind: 'mutation', wrote: ['a row (messages) holding the id abc'] }, undefined)).toHaveLength(
+    1,
+  );
   expect(judge({ ...base, network: 1 }, owner)).toEqual(['went to the network']);
   // Turned away by an access check: fine.
-  for (const refused of ['forbidden', 'unauthorized', 'unauthenticated']) expect(judge({ ...base, refused }, undefined)).toEqual([]);
+  for (const refused of ['forbidden', 'unauthorized', 'unauthenticated'])
+    expect(judge({ ...base, refused }, undefined)).toEqual([]);
   // Turned away for another reason, so the check was never reached.
   expect(judge({ ...base, refused: 'bad_request', message: 'Invalid cursor' }, owner)[0]).toContain('another reason');
   expect(judge({ ...base, refused: 'not_found' }, owner)).toHaveLength(1);
@@ -537,7 +777,9 @@ test('the judge fails a leak, a write into A, a miss and a silent success, and p
   expect(judge({ ...base, kind: 'mutation', path: 'users:ensure' }, undefined, excused)).toEqual([]);
   expect([...excused]).toEqual(['users:ensure']);
   // An excuse never covers a leak.
-  expect(judge({ ...base, kind: 'mutation', path: 'users:ensure', changed: ['a row'] }, undefined)).toEqual(['changed a row']);
+  expect(judge({ ...base, kind: 'mutation', path: 'users:ensure', changed: ['a row'] }, undefined)).toEqual([
+    'changed a row',
+  ]);
 });
 
 /** A word in the name of an agent a guest must never be told about, and in its device. */
@@ -561,9 +803,23 @@ test('no public query tells a guest about an agent that only reaches another pro
   const hiddenKey = await key(`Device ${HIDDEN}`);
   const shownKey = await key('Device shown');
   const made = await t.run(async (ctx) => {
-    const createdBy = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'human')).first())!._id;
-    const agent = async (name: string, keyId: Id<'apiKeys'>, grants: (Id<'projects'> | undefined)[], instructions?: string) => {
-      const id = await ctx.db.insert('members', { workspaceId, name, kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy, keyId, instructions } });
+    const createdBy = (await ctx.db
+      .query('members')
+      .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'human'))
+      .first())!._id;
+    const agent = async (
+      name: string,
+      keyId: Id<'apiKeys'>,
+      grants: (Id<'projects'> | undefined)[],
+      instructions?: string,
+    ) => {
+      const id = await ctx.db.insert('members', {
+        workspaceId,
+        name,
+        kind: 'agent',
+        role: 'member',
+        agent: { runtime: 'local', createdBy, keyId, instructions },
+      });
       for (const projectId of grants) await ctx.db.insert('grants', { workspaceId, memberId: id, projectId, perms });
       return id;
     };
@@ -582,12 +838,16 @@ test('no public query tells a guest about an agent that only reaches another pro
   const channel = (await guest.query(api.workspaces.get, { workspaceId }))!.channels[0];
   pool.channels = channel._id;
   pool.folders = await owner.mutation(api.folders.create, { projectId: vale, name: 'Briefs' });
-  pool.issues = (await owner.mutation(api.issues.create, { projectId: vale, title: 'Plan', assigneeId: made.shown })).id;
+  pool.issues = (
+    await owner.mutation(api.issues.create, { projectId: vale, title: 'Plan', assigneeId: made.shown })
+  ).id;
   pool.docs = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Plan' });
   pool.boards = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Plan' });
 
   const hidden = [HIDDEN, made.wide, made.elsewhere, hiddenKey, BRIEF];
-  const functions = (await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>)).filter((f) => f.kind === 'query');
+  const functions = (
+    await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>)
+  ).filter((f) => f.kind === 'query');
   expect(functions.length).toBeGreaterThan(50);
   const leaks: string[] = [];
   const answered: string[] = [];
@@ -602,16 +862,28 @@ test('no public query tells a guest about an agent that only reaches another pro
     } catch {
       continue;
     }
-    for (const word of hidden) if (text.includes(word) && !handedIn.includes(word)) leaks.push(`${fn.path} answered with ${word}`);
+    for (const word of hidden)
+      if (text.includes(word) && !handedIn.includes(word)) leaks.push(`${fn.path} answered with ${word}`);
   }
   // The control: the sweep reached the queries that list agents, and the owner is told of the same agents.
-  for (const path of ['members:list', 'members:mentionable', 'members:ofProject', 'runLimits:availability', 'runLimits:devices', 'issues:assignable']) expect(answered, path).toContain(path);
+  for (const path of [
+    'members:list',
+    'members:mentionable',
+    'members:ofProject',
+    'runLimits:availability',
+    'runLimits:devices',
+    'issues:assignable',
+  ])
+    expect(answered, path).toContain(path);
   expect(json(await owner.query(api.members.list, { workspaceId }))).toContain(HIDDEN);
   expect(json(await owner.query(api.runLimits.devices, { workspaceId }))).toContain(HIDDEN);
   expect(json(await owner.query(api.members.list, { workspaceId }))).toContain(BRIEF);
   // The guest is told of the agent let into Vale, and of nothing else.
   expect(json(await guest.query(api.members.list, { workspaceId }))).toContain('vale-bot');
-  expect(leaks, `queries that tell a guest about agents outside their project, or how an agent is set up:\n${leaks.join('\n')}\n`).toEqual([]);
+  expect(
+    leaks,
+    `queries that tell a guest about agents outside their project, or how an agent is set up:\n${leaks.join('\n')}\n`,
+  ).toEqual([]);
 }, 120_000);
 
 /** A word in every secret part of a project's what changed? link: the sealed token, its id and its workspace. */
@@ -627,7 +899,15 @@ test('no public query hands anyone the sealed what changed? link of a project', 
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Studio' });
   const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
   // Two products, as a project can link several (KOB-43).
-  const link = (productId: string) => ({ origin: 'https://changes.example', productId, credential: `${SEALED}-credential`, tokenId: `${SEALED}-token`, workspaceId: `${SEALED}-workspace`, name: 'Vale', slug: 'vale' });
+  const link = (productId: string) => ({
+    origin: 'https://changes.example',
+    productId,
+    credential: `${SEALED}-credential`,
+    tokenId: `${SEALED}-token`,
+    workspaceId: `${SEALED}-workspace`,
+    name: 'Vale',
+    slug: 'vale',
+  });
   await t.run((ctx) => ctx.db.patch('projects', vale, { whatChanged: [link('product-vale'), link('product-dale')] }));
 
   const pool: Pool = { workspaces: workspaceId, projects: vale };
@@ -636,7 +916,9 @@ test('no public query hands anyone the sealed what changed? link of a project', 
   pool.docs = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Plan' });
   pool.boards = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Plan' });
 
-  const functions = (await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>)).filter((f) => f.kind === 'query');
+  const functions = (
+    await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>)
+  ).filter((f) => f.kind === 'query');
   const leaks: string[] = [];
   const answered: string[] = [];
   for (const fn of functions) {
@@ -652,16 +934,27 @@ test('no public query hands anyone the sealed what changed? link of a project', 
     if (text.includes(SEALED)) leaks.push(fn.path);
   }
   // The control: the sweep reached the queries that hand out projects, and the owner is still told of the link.
-  for (const path of ['workspaces:get', 'projects:list', 'whatChanged:status']) if (functions.some((f) => f.path === path)) expect(answered, path).toContain(path);
-  expect(await owner.query(api.whatChanged.status, { projectId: vale })).toMatchObject({ linked: true, products: [{ productId: 'product-vale' }, { productId: 'product-dale' }] });
-  expect(leaks, `public queries that hand out a project's sealed what changed? link:\n${leaks.join('\n')}\n`).toEqual([]);
+  for (const path of ['workspaces:get', 'projects:list', 'whatChanged:status'])
+    if (functions.some((f) => f.path === path)) expect(answered, path).toContain(path);
+  expect(await owner.query(api.whatChanged.status, { projectId: vale })).toMatchObject({
+    linked: true,
+    products: [{ productId: 'product-vale' }, { productId: 'product-dale' }],
+  });
+  expect(leaks, `public queries that hand out a project's sealed what changed? link:\n${leaks.join('\n')}\n`).toEqual(
+    [],
+  );
 }, 120_000);
 
 test('every public function refuses or comes back empty for someone outside workspace A, and changes nothing of its', async () => {
   const { t, api, alice, pool } = await seed();
-  const db = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 1, prepare: false, onnotice: () => {} });
+  const db = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', {
+    max: 1,
+    prepare: false,
+    onnotice: () => {},
+  });
   // GitHub looks configured, so its functions get as far as asking who is calling. The network is closed.
-  for (const name of ['APP_ID', 'APP_SLUG', 'APP_PRIVATE_KEY', 'APP_CLIENT_ID', 'APP_CLIENT_SECRET']) vi.stubEnv(`GITHUB_${name}`, 'x');
+  for (const name of ['APP_ID', 'APP_SLUG', 'APP_PRIVATE_KEY', 'APP_CLIENT_ID', 'APP_CLIENT_SECRET'])
+    vi.stubEnv(`GITHUB_${name}`, 'x');
   vi.stubEnv('GITHUB_WEBHOOK_SECRET', 'x');
   let network = 0;
   vi.stubGlobal('fetch', () => {
@@ -671,7 +964,11 @@ test('every public function refuses or comes back empty for someone outside work
   try {
     const functions = await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>);
     expect(functions.length).toBeGreaterThan(150);
-    for (const path of [...Object.keys(ARGS), ...Object.keys(EXPECTED)]) expect(functions.map((f) => f.path), `${path} is not a public function`).toContain(path);
+    for (const path of [...Object.keys(ARGS), ...Object.keys(EXPECTED)])
+      expect(
+        functions.map((f) => f.path),
+        `${path} is not a public function`,
+      ).toContain(path);
 
     // Everything that exists in A now is A's: ids to look for in answers, and rows to watch.
     const watched = await snapshot(db, t.schema);
@@ -685,7 +982,17 @@ test('every public function refuses or comes back empty for someone outside work
         const args = { ...(sample(fn.args, pool) as Record<string, unknown>), ...ARGS[fn.path]?.args(pool) };
         const handedIn = json(args);
         const ref = fn.path.split(':').reduce((node: any, part) => node[part], anyApi) as never; // eslint-disable-line @typescript-eslint/no-explicit-any
-        const outcome: Outcome = { path: fn.path, kind: fn.kind, refused: null, message: '', leak: null, real: false, changed: [], wrote: [], network: 0 };
+        const outcome: Outcome = {
+          path: fn.path,
+          kind: fn.kind,
+          refused: null,
+          message: '',
+          leak: null,
+          real: false,
+          changed: [],
+          wrote: [],
+          network: 0,
+        };
         const calls = network;
         try {
           const answer = await (who as any)[fn.kind](ref, args); // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -693,8 +1000,12 @@ test('every public function refuses or comes back empty for someone outside work
           outcome.real = typeof answer === 'number' ? answer > 0 : carries(json(answer), aIds, '') !== null;
         } catch (e) {
           const err = e as { message?: string; data?: { code?: string } };
-          outcome.message = String(err?.data ? json(err.data) : err?.message).replace(/\s+/g, ' ').slice(0, 160);
-          outcome.refused = err?.data?.code ?? (/ArgumentValidation|Validator error/i.test(String(err?.message)) ? 'invalid_arguments' : 'error');
+          outcome.message = String(err?.data ? json(err.data) : err?.message)
+            .replace(/\s+/g, ' ')
+            .slice(0, 160);
+          outcome.refused =
+            err?.data?.code ??
+            (/ArgumentValidation|Validator error/i.test(String(err?.message)) ? 'invalid_arguments' : 'error');
         }
         outcome.network = network - calls;
         const after = await snapshot(db, t.schema);
@@ -721,7 +1032,19 @@ test('every public function refuses or comes back empty for someone outside work
     // The control: A's own owner makes the same calls and sees A's data, so an empty answer to an outsider means something.
     const control = await sweep(alice, 'query');
     const rich = [...control.values()].filter((o) => o.real).map((o) => o.path);
-    for (const path of ['docs:get', 'issues:get', 'boards:list', 'databases:get', 'members:list', 'keys:list', 'workspaces:mine', 'inbox:list', 'inbox:snoozed', 'inbox:unreadCount']) expect(rich, path).toContain(path);
+    for (const path of [
+      'docs:get',
+      'issues:get',
+      'boards:list',
+      'databases:get',
+      'members:list',
+      'keys:list',
+      'workspaces:mine',
+      'inbox:list',
+      'inbox:snoozed',
+      'inbox:unreadCount',
+    ])
+      expect(rich, path).toContain(path);
 
     const bob = await signIn(t, 'Bob');
     await bob.mutation(api.workspaces.create, { name: 'Workspace B' });
@@ -738,10 +1061,17 @@ test('every public function refuses or comes back empty for someone outside work
       }
       tally.push(`${caller}: ${[...counts].map(([k, n]) => `${k} ${n}`).join(', ')}`);
     }
-    if (process.env.TENANT_SUMMARY) (await import('node:fs')).writeFileSync(process.env.TENANT_SUMMARY, tally.join('\n') + '\n' + report.join('\n'));
-    expect(report, `public functions that leak, or that this test cannot show are safe:\n${report.join('\n')}\n`).toEqual([]);
+    if (process.env.TENANT_SUMMARY)
+      (await import('node:fs')).writeFileSync(process.env.TENANT_SUMMARY, tally.join('\n') + '\n' + report.join('\n'));
+    expect(
+      report,
+      `public functions that leak, or that this test cannot show are safe:\n${report.join('\n')}\n`,
+    ).toEqual([]);
     // An excuse that is no longer needed is removed, so the list stays a list of real exceptions.
-    expect(Object.keys(EXPECTED).filter((p) => !excused.has(p)), 'EXPECTED entries nothing needs any more').toEqual([]);
+    expect(
+      Object.keys(EXPECTED).filter((p) => !excused.has(p)),
+      'EXPECTED entries nothing needs any more',
+    ).toEqual([]);
   } finally {
     await db.end();
   }

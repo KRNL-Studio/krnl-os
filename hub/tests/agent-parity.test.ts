@@ -33,6 +33,10 @@ const AGENT: Record<string, string> = {
   'boards.create': 'board_create',
   'boards.update': 'board_update',
   'boards.uploadUrl': 'board_image',
+  'boardComments.add': 'board_comment',
+  'boardComments.reply': 'board_comment',
+  'boardComments.resolve': 'board_comment',
+  'boardComments.remove': 'board_comment_delete',
   'channels.create': 'channel_add',
   'channels.setArchived': 'channel_update',
   'channels.update': 'channel_update',
@@ -170,7 +174,7 @@ const PEOPLE: Record<string, string> = {
   'issueViews.rename': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
   'issueViews.save': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
   'keys.createWorkspaceKey':
-    'An owner makes a workspace API key for an agent (KOB-144). Making keys is a person\'s act: an agent that could mint them could widen its own reach.',
+    "An owner makes a workspace API key for an agent (KOB-144). Making keys is a person's act: an agent that could mint them could widen its own reach.",
   'keys.revokeMany':
     'Revoking several keys at once cuts several devices off. As with one key, a person does that where they can see which devices they are.',
   'keys.revoke':
@@ -194,7 +198,7 @@ const PEOPLE: Record<string, string> = {
   'issues.triage':
     'People decide which issues agents file are worth taking on (KOB-126). An agent that could accept its own findings would fill the board again.',
   'reviews.allowRound':
-    'Past the project\'s limit, a person decides whether an issue gets one more review round. An agent that could would never stop reviewing.',
+    "Past the project's limit, a person decides whether an issue gets one more review round. An agent that could would never stop reviewing.",
   'reviews.promote':
     'A person decides which review finding becomes an issue of its own; agents file issues with issue_add.',
   'rooms.enter': 'A person joins a workspace with a room code. An agent already belongs to its workspace.',
@@ -238,8 +242,7 @@ const PEOPLE: Record<string, string> = {
 };
 
 /** What KOB-9 has still to give agents. Each entry says what is missing. */
-const TO_BUILD: Record<string, string> = {
-};
+const TO_BUILD: Record<string, string> = {};
 
 const lists = { AGENT, PEOPLE, TO_BUILD };
 

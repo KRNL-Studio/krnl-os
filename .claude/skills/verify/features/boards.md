@@ -12,6 +12,7 @@ A board is an infinite canvas of cards, arrows and images that can be presented 
 - `board-export` saves the board, or the selected cards, as a PNG or a PDF.
 - `board-templates` starts a board from a template, or puts one on a board already open.
 - `board-frames` names a group of cards with a frame, which Present shows as one stop.
+- `board-comments` talks about a card in threads beside the board, without changing the card.
 
 ## How to get to it (user POV)
 
@@ -151,6 +152,27 @@ cards }]`) but cannot make them yet. Find and the overview map do not show frame
 (and `--phone`) frames two cards (one at phone width), names the frame, checks the server's board and the
 frame drawn round them, reloads, presents (the frame is one stop, under its name), then renames it in the
 inspector and undoes that, puts a third card in with the switch, and removes it.
+
+## Comments
+
+Comments on cards (KOB-107) live in their own table, `boardComments` (`hub/convex/boardComments.ts`), never in
+the board: a thread starts with a comment naming its card by id, so it stays on the card wherever it goes.
+Select one card and press "Comment on this card" in the bar over it: the sheet (dialog "Comments on Scope",
+right on a computer, from the bottom on a phone) has a box "Comment on this card" and the card's threads,
+each an article named "Thread by <author>[ on <card>][, resolved]" with Reply (a box named "Reply"), Resolve
+or Reopen, and "Remove comment" ("Remove thread" on a first comment with replies). A reply reopens a resolved
+thread. A card with open threads wears a badge (`#talk .talk`, a button "1 open comment on Scope") over its top
+right corner, the same size on screen at any zoom; pressing it opens that card's threads. Board actions >
+Comments lists every thread, each with "On <card>". Who may comment is the `boards` permission at `comment`:
+for someone who may comment but not edit, the board is view only, a press on a card selects it and a drag pans,
+and the bar over one selected card holds just Comment and Zoom. Agents use `board_comments`, `board_comment`
+and `board_comment_delete`. There are no notifications for comments yet.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-comments.mjs`
+(and `--phone`) comments on a card, checks the server holds it on that card and the board is unchanged,
+drags the card and reloads (the badge follows), then lets Bea in (`person('bea')`, a room code and `boards:
+'comment'`): she replies, resolves, cannot move a card, and starts a thread of her own from the bar. Without
+Realtime here, the owner sees Bea's changes after a reload.
 
 ## The bar over the selection
 

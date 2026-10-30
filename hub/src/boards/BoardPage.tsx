@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { Link, useNavigate, useParams } from 'react-router';
-import { Archive, FileDown, ImageDown, LayoutTemplate, MoreHorizontal, Play } from 'lucide-react';
+import { Archive, FileDown, ImageDown, LayoutTemplate, MessageSquare, MoreHorizontal, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -31,6 +31,7 @@ import { useTheme } from '@/lib/theme';
 import { composing } from '@/lib/keys';
 import type { ExportCanvas, ExportFormat, ExportWhich } from '@/boards/boardExport';
 import { BOARD_TEMPLATES } from '@/boards/templates';
+import { BoardComments } from '@/boards/BoardComments';
 
 type Msg = {
   atlas: 1;
@@ -44,7 +45,7 @@ type Msg = {
 
 type Snapshot = { board: string; at: number; pending: number };
 type CanvasWindow = Window & {
-  Atlas?: { settleRun?: () => void } & Partial<ExportCanvas>;
+  Atlas?: { settleRun?: () => void; cardName?: (id: string) => string | null } & Partial<ExportCanvas>;
   Store?: { takeUnsent?: () => unknown[] };
 };
 
@@ -103,6 +104,9 @@ function BoardPage() {
   const floor = useRef(0);
   const [opened, setOpened] = useState(0);
   const ops = useQuery(api.boards.ops, after === null ? 'skip' : { boardId: id, after });
+  const comments = useQuery(api.boardComments.list, { boardId: id });
+  // The comments beside the board: one card's (its id), every card's (''), or closed (null).
+  const [talk, setTalk] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [presenting, setPresenting] = useState(false);
   const [name, setName] = useState('');
@@ -186,6 +190,16 @@ function BoardPage() {
     // A phone edits too (KOB-89): gestures only move the camera, and a tap selects and writes.
     if (ready && load) push('readonly', !load.canEdit);
   }, [ready, load?.canEdit]); // eslint-disable-line react-hooks/exhaustive-deps
+  // How many open threads each card has, for its badge, and whether this person may comment (KOB-107).
+  const counts = useMemo(() => {
+    const open: Record<string, number> = {};
+    for (const t of comments?.threads ?? []) if (!t.resolved) open[t.cardId] = (open[t.cardId] ?? 0) + 1;
+    return JSON.stringify(open);
+  }, [comments]);
+  useEffect(() => {
+    if (ready)
+      push('comments', { counts: JSON.parse(counts) as Record<string, number>, canComment: !!comments?.canComment });
+  }, [ready, counts, comments?.canComment, push]);
   // The board follows the app's light or dark mode, also when it changes while open.
   useEffect(() => {
     if (ready) push('dark', dark);
@@ -279,7 +293,10 @@ function BoardPage() {
         if (m.name === 'toast') toast(String(m.value));
         else if (m.name === 'ready') setReady(true);
         else if (m.name === 'presenting') setPresenting(!!m.value);
-        else if (m.name === 'open') navigate(`${base}/${String(m.value)}`);
+        else if (m.name === 'comments' && m.value && typeof m.value === 'object') {
+          const cardId = (m.value as { cardId?: unknown }).cardId;
+          setTalk(typeof cardId === 'string' ? cardId : '');
+        } else if (m.name === 'open') navigate(`${base}/${String(m.value)}`);
         else if (m.name === 'navigate' && m.value === 'boards') navigate(base);
         else if (m.name === 'shortcut' && m.value && typeof m.value === 'object') {
           const key = m.value as {
@@ -570,6 +587,15 @@ function BoardPage() {
               <MoreHorizontal />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-60">
+              <DropdownMenuItem disabled={!ready || !comments} onClick={() => setTalk('')}>
+                <MessageSquare /> Comments
+                {comments && comments.threads.some((t) => !t.resolved) && (
+                  <span className="ml-auto text-xs text-muted-foreground">
+                    {comments.threads.filter((t) => !t.resolved).length} open
+                  </span>
+                )}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
               <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('png', 'board')}>
                 <ImageDown /> Download as PNG
               </DropdownMenuItem>
@@ -660,6 +686,27 @@ function BoardPage() {
           />
           {!ready && <BoardPreview boardId={id} board={load.board} readonly={!load.canEdit} />}
         </div>
+      )}
+      {talk !== null && !presenting && (
+        <BoardComments
+          boardId={id}
+          data={comments}
+          cardId={talk || null}
+          onClose={() => {
+            setTalk(null);
+            setTimeout(() => frame.current?.focus(), 0);
+          }}
+          onCard={(cardId) => setTalk(cardId ?? '')}
+          cardName={(cardId) =>
+            (frame.current?.contentWindow as CanvasWindow | null)?.Atlas?.cardName?.(cardId) ?? null
+          }
+          showCard={(cardId) => {
+            push('showCard', cardId);
+            // On a phone the sheet covers the board: put it away so the card can be seen.
+            if (mobile) setTalk(null);
+          }}
+          mobile={mobile}
+        />
       )}
     </div>
   );

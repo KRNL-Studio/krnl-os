@@ -9,6 +9,7 @@ export const appModules: Record<string, Loader> = {
   agentLimits: () => import('../convex/agentLimits'),
   agentLive: () => import('../convex/agentLive'),
   agents: () => import('../convex/agents'),
+  boardComments: () => import('../convex/boardComments'),
   boards: () => import('../convex/boards'),
   channels: () => import('../convex/channels'),
   clientErrors: () => import('../convex/clientErrors'),

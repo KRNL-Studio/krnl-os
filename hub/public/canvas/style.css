@@ -334,6 +334,27 @@ body.presenting .framename { pointer-events: none; }
 /* Downloading the selection leaves out a frame that holds other cards too. */
 body.exporting .frame.out { display: none; }
 
+/* ---------------------------------------------------------------- comments */
+
+/* A card's open comments (KOB-107): a count over its top right corner, above every card. It is the page's,
+   not the board's, so a download and Present leave it out. */
+#talk { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; z-index: 20; }
+.talk {
+  position: absolute; min-width: 26px; height: 26px; padding: 0 7px;
+  transform: translate(-60%, -40%) scale(var(--unzoom, 1)); transform-origin: 60% 40%;
+  border: 2px solid var(--background); border-radius: 13px 13px 13px 4px;
+  background: var(--primary-fill); color: var(--primary-foreground);
+  font: 600 12px/22px var(--font-sans); text-align: center; cursor: pointer; pointer-events: auto;
+  transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease);
+}
+.talk:hover { filter: brightness(1.1); }
+.talk:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+body.dragging .talk { transition: none; }
+body.exporting #talk, body.presenting #talk { display: none; }
+@media (pointer: coarse) {
+  .talk { min-width: 32px; height: 32px; border-radius: 16px 16px 16px 4px; line-height: 28px; font-size: 13px; }
+}
+
 /* ---------------------------------------------------------------- arrows */
 
 #wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }

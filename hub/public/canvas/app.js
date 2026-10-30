@@ -2396,6 +2396,69 @@ document.addEventListener('click', e => {
   Atlas.pick(frameCards(f).map(c => c.id));
 });
 
+// ---------------------------------------------------------------- comments
+//
+// Comments on cards (KOB-107) are kept by the page around the board, beside it, so writing one never
+// changes the board. The page says how many open threads each card has and whether this person may
+// comment. A card with open threads wears a badge with their count, over its corner, that moves with
+// it; the badge, or Comment in the bar over one selected card, asks the page to show that card's threads.
+
+const Talk = { counts: new Map(), canComment: false };
+const talkEls = new Map();
+
+/** A short name for a card: the first words it shows. */
+function cardName(id) {
+  const c = Atlas.card(id);
+  if (!c) return null;
+  return cardWords(c).split('\n').map(s => s.trim()).find(Boolean)?.slice(0, 60) || 'Untitled card';
+}
+
+function showComments(cardId) {
+  if (window.Bridge) Bridge.tell('comments', cardId ? { cardId } : {});
+}
+
+function drawTalk() {
+  const vp = document.getElementById('viewport');
+  if (!vp || !Atlas.board) return;
+  let layer = document.getElementById('talk');
+  if (!layer) { layer = document.createElement('div'); layer.id = 'talk'; vp.appendChild(layer); }
+  const drawn = new Set();
+  for (const [cardId, n] of Talk.counts) {
+    const found = Atlas.find(cardId);
+    if (!found || !n) continue;
+    let x, y;
+    if (!found.parent) { x = found.card.x + (found.card._w || 0); y = found.card.y; }
+    else {
+      // A card inside another is placed by its parent's layout: read where it ended up.
+      const el = document.querySelector(`#viewport [data-c="${CSS.escape(cardId)}"]`);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      ({ x, y } = camera.toBoard(r.right, r.top));
+    }
+    drawn.add(cardId);
+    let el = talkEls.get(cardId);
+    if (!el || !el.isConnected) {
+      el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'talk';
+      el.dataset.talk = cardId;
+      layer.appendChild(el);
+      talkEls.set(cardId, el);
+    }
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    const label = `${n} open ${n === 1 ? 'comment' : 'comments'} on ${cardName(cardId)}`;
+    if (el.textContent !== String(n)) el.textContent = String(n);
+    if (el.getAttribute('aria-label') !== label) { el.setAttribute('aria-label', label); el.title = label; }
+  }
+  for (const [id, el] of talkEls) if (!drawn.has(id)) { el.remove(); talkEls.delete(id); }
+}
+
+document.addEventListener('click', e => {
+  const badge = e.target.closest?.('#talk .talk');
+  if (badge) showComments(badge.dataset.talk);
+});
+
 // ---------------------------------------------------------------- arrows
 //
 // Anchors are chosen from the facing sides at draw time, so moving or resizing a
@@ -2781,8 +2844,9 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 function renderArrows(preview) {
   const svg = document.getElementById('wires');
   if (!svg) return;
-  // Frames are drawn from the same places, so they follow a drag as the arrows do.
+  // Frames and comment badges are drawn from the same places, so they follow a drag as the arrows do.
   drawFrames();
+  drawTalk();
   const arrows = Atlas.board.arrows || [];
   // Two groups, each faded as a whole. Which group an arrow is in is the only
   // thing that decides how strongly it draws.
@@ -3117,6 +3181,7 @@ function exportDone() {
 Atlas.exportPicked = exportPicked;
 Atlas.exportScene = exportScene;
 Atlas.exportDone = exportDone;
+Atlas.cardName = cardName;
 
 const camera = {
   x: 40, y: 30, z: 1, far: false, zooming: false,
@@ -3135,6 +3200,8 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
+    // Comment badges stay one size on screen, so they can be read and pressed at any zoom.
+    document.getElementById('viewport').style.setProperty('--unzoom', String(1 / this.z));
     // A little way past the line before turning back, so a pinch held at 20% does not flicker.
     // Mid-zoom the cards stay as they are, and turn once it rests (zoomGesture).
     const far = this.z < FAR_ZOOM * (this.far ? 1.1 : 1);
@@ -3917,6 +3984,12 @@ const MENU = {
   },
   deleteCard: () => deleteCards(actedOn()),
   frame: () => frameSelection(),
+  /** The threads on the one selected card, beside the board. */
+  comment: () => {
+    const cards = actedOn();
+    if (cards.length !== 1) { flash('Select one card to comment on it'); return; }
+    showComments(cards[0].id);
+  },
   /** Turn the selected arrow round, as one undo step, and keep it selected. */
   // Name what an arrow means (KOB-103): the label field in the inspector's Arrow panel.
   labelArrow: () => {
@@ -4614,7 +4687,8 @@ function wire() {
   stage.addEventListener('pointerdown', e => {
     if (!onBoard()) return;
     // A frame's name is a button of its own, and the field that renames it is for typing in.
-    if (e.target.closest('#frames .framename, #frames .frameinput')) { commitEdit(); return; }
+    // So is a card's comment badge.
+    if (e.target.closest('#frames .framename, #frames .frameinput, #talk .talk')) { commitEdit(); return; }
     const presses = e.pointerType === 'touch' ? 1 : pressCount(e);
     if (e.pointerType === 'touch' && matchMedia('(pointer: coarse)').matches) {
       e.preventDefault();
@@ -4730,6 +4804,13 @@ function wire() {
       const seq = renderSeq;
       Atlas.select(cardId, already && cmpEl ? cmpEl.dataset.k : null);
       if (already && cmpEl && renderSeq !== seq) caretFromPoint(e.clientX, e.clientY);
+
+      // On a board you can only view, the press selects the card (to comment on it) and a drag pans.
+      if (window.READONLY) {
+        mode = 'pan'; start = { x: camera.x, y: camera.y };
+        stage.setPointerCapture(e.pointerId);
+        return;
+      }
 
       // Text and fields on a card take the press themselves; anywhere else on it picks it up.
       if (!e.target.closest('[contenteditable], input, textarea, select') && !Atlas.find(cardId).parent) {
@@ -5908,6 +5989,18 @@ async function boot() {
   Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
   Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
+  Bridge.on('comments', (v) => {
+    Talk.counts = new Map(Object.entries(v?.counts || {}));
+    Talk.canComment = !!v?.canComment;
+    drawTalk();
+    Selbar.update();
+  });
+  // The page shows a card a comment is on.
+  Bridge.on('showCard', (id) => {
+    if (!Atlas.card(id)) { flash('That card is no longer on the board'); return; }
+    Atlas.select(id, null);
+    MENU.zoomSelection();
+  });
   Bridge.on('boards', (list) => { UI.lib.index = list; });
   Bridge.on('flush', () => Atlas.flush());
   Bridge.on('dark', setDark);

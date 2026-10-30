@@ -406,6 +406,7 @@ export const cascade: Record<TableNames, Entry> = {
     parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId'), inFolder],
   },
   boardOps: { export: workspaceRows(), parents: [under('boards', 'by_boardId', 'boardId')] },
+  boardComments: { export: sharedRows(), parents: [under('boards', 'by_boardId', 'boardId')] },
   boardMedia: {
     export: workspaceRows(),
     files: ['storageId'],

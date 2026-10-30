@@ -189,6 +189,7 @@ export const readers: { [T in TableNames]?: Reader<T> } = {
   databaseChanges: { sees: (c, x) => x.rowOk(c.rowId) },
   boards: { sees: async (b, x) => !b.archived && x.projectOk(b.projectId) && (await x.ac.can(b, 'boards', 'view')) },
   boardMedia: { file: (m) => ({ storageId: m.storageId, name: m.name }) },
+  boardComments: { mine: (c, x) => c.by === x.me._id },
   runs: { sees: (r, x) => x.ac.runVisible(r) },
 };
 

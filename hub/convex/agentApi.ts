@@ -2702,6 +2702,57 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { id: b._id, name: b.name, ...readBoard((await liveBoard(ctx, b)).board) };
   },
 
+  /** The comment threads on a board's cards (KOB-107), or on one card, as the app shows them. */
+  async board_comments(ctx, me, a) {
+    const { boardThreads } = await import('./boardComments');
+    const b = await boardFor(ctx, me, a, 'view');
+    const card = str(a, 'card', 64);
+    const { threads, truncated } = await boardThreads(ctx, me, b);
+    return {
+      id: b._id,
+      threads: threads
+        .filter((t) => !card || t.cardId === card)
+        .map((t) => ({
+          id: t._id,
+          card: t.cardId,
+          resolved: t.resolved,
+          ...(t.resolvedBy ? { resolvedBy: t.resolvedBy } : {}),
+          comments: t.comments.map((c) => ({ id: c._id, author: c.author, text: c.body, at: c.at, canRemove: c.canRemove })),
+        })),
+      ...(truncated ? { truncated: true } : {}),
+    };
+  },
+
+  /** Comment on a card, which starts a thread; or reply in a thread, resolve it or open it again. */
+  async board_comment(ctx, me, a) {
+    const { commentOnCard, replyInThread, resolveThread } = await import('./boardComments');
+    const resolved = bool(a, 'resolved');
+    const threadRef = str(a, 'thread');
+    if (threadRef) {
+      const threadId = ctx.db.normalizeId('boardComments', threadRef) ?? fail('not_found', 'No such comment thread');
+      const text = str(a, 'text', 10_000);
+      if (!text && resolved === undefined) fail('bad_request', 'Give text to reply, or resolved: true or false');
+      const id = text ? await replyInThread(ctx, me, threadId, text) : null;
+      if (resolved !== undefined) await resolveThread(ctx, me, threadId, resolved);
+      return { thread: threadId, ...(id ? { id } : {}), ...(resolved !== undefined ? { resolved } : {}) };
+    }
+    if (resolved !== undefined) fail('bad_request', 'resolved needs the thread it is for');
+    const b = await boardFor(ctx, me, a, 'view');
+    const card = need(a, 'card', 64);
+    // An agent names a card from board_read; one that is not on the board is a mistake worth saying.
+    if (!readBoard((await liveBoard(ctx, b)).board).cards.some((c) => c.id === card))
+      fail('not_found', `No card "${card}" on that board. board_read lists the cards with their ids.`);
+    const id = await commentOnCard(ctx, me, b, card, need(a, 'text', 10_000));
+    return { id, thread: id };
+  },
+
+  async board_comment_delete(ctx, me, a) {
+    const { removeBoardComment } = await import('./boardComments');
+    const id = ctx.db.normalizeId('boardComments', need(a, 'comment')) ?? fail('not_found', 'No such comment');
+    await removeBoardComment(ctx, me, id);
+    return { ok: true };
+  },
+
   // ---------------------------------------------------------- the runner
 
   /** A device's runner: "these agents are here and can be started", and the
@@ -3030,7 +3081,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'invites', 'devmode_sites', 'github_status', 'github_proposals', 'release_status', 'release_feeds', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
+export const READ_ACTIONS = new Set(['heartbeat', 'work_queue', 'invites', 'devmode_sites', 'github_status', 'github_proposals', 'release_status', 'release_feeds', 'messages', 'thread', 'issues', 'issue', 'review_list', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments', 'board_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.

@@ -119,6 +119,9 @@ no one's history, and stops on the day it expires, a year at most.
 | [`doc_write`](#doc_write) | writes | write | yes |
 | [`boards`](#boards) | reads | read | yes |
 | [`board_read`](#board_read) | reads | read | yes |
+| [`board_comments`](#board_comments) | reads | no | yes |
+| [`board_comment`](#board_comment) | writes | no | yes |
+| [`board_comment_delete`](#board_comment_delete) | writes | no | yes |
 | [`board_create`](#board_create) | writes | write | yes |
 | [`board_add`](#board_add) | writes | write | yes |
 | [`board_edit`](#board_edit) | writes | write | yes |
@@ -1197,6 +1200,37 @@ Read a board to understand it or edit it. Each card has its words as `text`, and
 | --- | --- | --- | --- |
 | `id` | string | yes | Board id or name. |
 | `project` | string | no |  |
+
+## board_comments
+
+Read the comment threads on a board's cards, oldest first: each thread has its id, its card's id, whether it is resolved, and its comments (id, author, text, at). Give card to read one card's.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | yes | Board id or name. |
+| `project` | string | no |  |
+| `card` | string | no | A card id from board_read. |
+
+## board_comment
+
+Comment on a card of a board without changing the card: give the board (id), the card and text, and a thread starts. Or reply in a thread (thread and text), and resolve it or open it again (resolved: true or false). A reply opens a resolved thread again. Needs comment access to boards where the board is.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | no | Board id or name, to start a thread. |
+| `project` | string | no |  |
+| `card` | string | no | A card id from board_read, to start a thread. |
+| `thread` | string | no | A thread id from board_comments, to reply or resolve. |
+| `text` | string | no |  |
+| `resolved` | boolean | no |  |
+
+## board_comment_delete
+
+Delete a comment on a board: your own, or anyone's with edit access to the board. Deleting the first comment of a thread deletes the thread.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `comment` | string | yes | A comment id from board_comments. |
 
 ## board_create
 

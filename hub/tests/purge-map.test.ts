@@ -241,7 +241,7 @@ describe('what each root takes with it', () => {
         'databaseTemplates',
         'docs',
       ],
-      boards: ['boardOps', 'boardMedia'],
+      boards: ['boardOps', 'boardMedia', 'boardComments'],
       channels: ['messages', 'notifications', 'runs'],
       messages: ['messages', 'notifications', 'runs'],
     };
@@ -321,6 +321,7 @@ describe('the cascade map says what an export carries', () => {
         'messages',
         'issueActivity',
         'databaseComments',
+        'boardComments',
         'historySessions',
         'historyMessages',
         'historyItems',
@@ -331,7 +332,7 @@ describe('the cascade map says what an export carries', () => {
   });
 
   test('what a person wrote is picked out by a check that says which rows are theirs', () => {
-    const wrote = ['messages', 'issueActivity', 'databaseComments'];
+    const wrote = ['messages', 'issueActivity', 'databaseComments', 'boardComments'];
     for (const t of wrote) {
       expect((readers as Record<string, { mine?: unknown }>)[t]?.mine, t).toBeTypeOf('function');
       expect(hopsFrom('workspaces', t as never, exportable), t).not.toBeNull();

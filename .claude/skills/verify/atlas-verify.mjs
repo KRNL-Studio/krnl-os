@@ -67,10 +67,10 @@ function serverEnv(port, schema) {
   return serverEnvironment(process.env, { database: DB, schema, user: USER, port, key });
 }
 
-async function rpc(base, kind, fn, fnArgs = {}) {
+async function rpc(base, kind, fn, fnArgs = {}, token = 'dev') {
   const res = await fetch(`${base}/api/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer dev' },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
     body: JSON.stringify({ calls: [{ kind, path: fn, args: fnArgs }] }),
   });
   if (!res.ok) throw new Error(`${fn}: HTTP ${res.status}`);
@@ -222,20 +222,28 @@ function gpuLaunch() {
 async function browser(s, opts) {
   const { chromium } = need('playwright');
   const b = await chromium.launch(opts.gpu ? gpuLaunch() : {});
-  const context = await b.newContext({
-    viewport: opts.phone ? { width: 390, height: 844 } : { width: 1365, height: 900 },
-    deviceScaleFactor: opts.phone ? 2 : 1,
-    hasTouch: !!opts.phone,
-    isMobile: !!opts.phone,
-    colorScheme: opts.dark ? 'dark' : 'light',
-  });
-  // Atlas starts light whatever the system says (src/lib/theme.tsx): pick dark the way a person does.
-  if (opts.dark) await context.addInitScript(() => localStorage.setItem('atlas.theme', 'dark'));
-  const page = await context.newPage();
   const errors = [];
-  page.on('pageerror', (e) => errors.push(String(e)));
-  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
-  return { b, page, errors };
+  /* A signed-in page in a context of its own. `as` names a second person (Bea for "bea"), signed in with the
+     token "dev:bea" (hub/verify/authkit.tsx), for checks that need two people at once. */
+  const open = async (as) => {
+    const context = await b.newContext({
+      viewport: opts.phone ? { width: 390, height: 844 } : { width: 1365, height: 900 },
+      deviceScaleFactor: opts.phone ? 2 : 1,
+      hasTouch: !!opts.phone,
+      isMobile: !!opts.phone,
+      colorScheme: opts.dark ? 'dark' : 'light',
+    });
+    // Atlas starts light whatever the system says (src/lib/theme.tsx): pick dark the way a person does.
+    if (opts.dark) await context.addInitScript(() => localStorage.setItem('atlas.theme', 'dark'));
+    if (as) await context.addInitScript((name) => sessionStorage.setItem('atlas.verify.as', name), as);
+    const page = await context.newPage();
+    const who = as ? `${as}: ` : '';
+    page.on('pageerror', (e) => errors.push(who + String(e)));
+    page.on('console', (m) => m.type() === 'error' && errors.push(who + m.text()));
+    return page;
+  };
+  const page = await open(null);
+  return { b, page, errors, open };
 }
 
 /** Waits for the app to settle: no loading skeletons and no network for a moment. */
@@ -272,7 +280,7 @@ async function run(script, { strict = false } = {}) {
   const s = read();
   if (!s || !alive(s.pid)) fail('no running instance (run up)');
   const mod = await import(path.resolve(script));
-  const { b, page, errors } = await browser(s, { phone: flags.has('--phone'), dark: flags.has('--dark'), gpu: flags.has('--gpu') });
+  const { b, page, errors, open } = await browser(s, { phone: flags.has('--phone'), dark: flags.has('--dark'), gpu: flags.has('--gpu') });
   const shots = [];
   try {
     await mod.default({
@@ -287,6 +295,23 @@ async function run(script, { strict = false } = {}) {
         return file;
       },
       rpc: (kind, fn, a) => rpc(s.url, kind, fn, a),
+      /** A second person, `name` (lower case letters): their own page and API calls, signed in already. They
+       *  are not in the workspace until a journey lets them in (rooms.createCode, then rooms.enter as them). */
+      person: async (name) => {
+        if (!/^[a-z]{1,20}$/.test(name)) throw new Error('person(name): lower case letters only');
+        await rpc(s.url, 'mutation', 'users:ensure', {}, `dev:${name}`);
+        const other = await open(name);
+        return {
+          page: other,
+          rpc: (kind, fn, a) => rpc(s.url, kind, fn, a, `dev:${name}`),
+          shot: async (label) => {
+            const file = evidencePath(label);
+            await other.screenshot({ path: file });
+            shots.push(file);
+            return file;
+          },
+        };
+      },
     });
     if (strict && errors.length) throw new Error(`browser reported ${errors.length} console or page errors`);
     console.log(JSON.stringify({ ok: true, screenshots: shots, consoleErrors: errors }, null, 2));

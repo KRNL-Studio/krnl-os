@@ -127,7 +127,10 @@ there, the handles to use, and the traps. Then either:
 
   `page` is Playwright's. `settle()` waits for the network and for "Loading…" and
   "Opening …" to go. `shot(name)` saves a screenshot. `rpc(kind, fn, args)` calls `/api` as
-  Verify Owner. A throw fails the run and saves a failure screenshot.
+  Verify Owner. `person('bea')` gives a second person, Bea, signed in with a browser of her own:
+  `{ page, rpc, shot }`. She is in no workspace until the journey lets her in (`rooms:createCode` as the
+  owner, `rooms:enter` as her, then `members:setAccess`); `journeys/board-comments.mjs` shows how. A throw
+  fails the run and saves a failure screenshot.
 - **The API alone:** `rpc query issues:list '{"projectId":"…"}'` for setup or a read-back.
 
 Drive it like a person: use roles and accessible names (`getByRole('button', { name: 'New issue' })`),

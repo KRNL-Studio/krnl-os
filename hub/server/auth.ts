@@ -43,10 +43,19 @@ export async function identify(req: Request): Promise<Identity | null> {
   // Local development only: `ATLAS_DEV_AS=<tokenIdentifier>` signs the token "dev" in as that
   // user, so the app can be tried without WorkOS. Never honoured on Vercel.
   const devAs = process.env.ATLAS_DEV_AS;
-  if (devAs && token === 'dev' && !process.env.VERCEL) {
-    const [issuer, subject] = devAs.split('|');
+  const other = /^dev:([a-z]{1,20})$/.exec(token)?.[1];
+  if (devAs && (token === 'dev' || other) && !process.env.VERCEL) {
+    // "dev:bea" is a second person, Bea, for checks that need two people on one board (KOB-107, KOB-109).
+    const tokenIdentifier = other ? `${devAs}-${other}` : devAs;
+    const [issuer, subject] = tokenIdentifier.split('|');
     // One session for as long as the server runs, so a check can note when it began (deleting asks for a recent one).
-    return { tokenIdentifier: devAs, issuer, subject: subject ?? devAs, sessionId: 'dev' };
+    return {
+      tokenIdentifier,
+      issuer,
+      subject: subject ?? tokenIdentifier,
+      sessionId: 'dev',
+      ...(other ? { name: other[0].toUpperCase() + other.slice(1) } : {}),
+    };
   }
   let lastError: unknown = null;
   for (const clientId of clientIds()) {
