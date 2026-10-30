@@ -41,6 +41,7 @@ no one's history, and stops on the day it expires, a year at most.
 | [`db_forms`](#db_forms) | reads | read | yes |
 | [`db_schema`](#db_schema) | reads | read | yes |
 | [`db_query`](#db_query) | writes | read | yes |
+| [`db_rows_duplicate`](#db_rows_duplicate) | writes | no | yes |
 | [`db_rows_add`](#db_rows_add) | writes | write | yes |
 | [`db_import_sheet`](#db_import_sheet) | writes | write | yes |
 | [`db_rows_update`](#db_rows_update) | writes | write | yes |
@@ -144,6 +145,7 @@ no one's history, and stops on the day it expires, a year at most.
 | [`doc_move`](#doc_move) | writes | write | yes |
 | [`doc_update`](#doc_update) | writes | no | yes |
 | [`delete_forever`](#delete_forever) | writes | no | no |
+| [`archive`](#archive) | writes | no | yes |
 | [`doc_revisions`](#doc_revisions) | reads | read | yes |
 | [`doc_restore`](#doc_restore) | writes | write | yes |
 | [`knowledge_import`](#knowledge_import) | writes | write | yes |
@@ -379,6 +381,15 @@ Query compact rows with property names and option labels. Up to 500 rows per pag
 | `cursor` | string | no |  |
 | `limit` | integer | no |  |
 | `prepare` | boolean | no | Store the formula and rollup values this query uses first. Needs only view access. |
+
+## db_rows_duplicate
+
+Copy up to 100 rows: each one's values, its page and the files on it, as a new row at the end, a sub-item under the same parent. Created time and by, IDs, formulas and rollups are the copy's own. All copies share one undo batch. An archived or missing row is skipped, saying why.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `rows` | list of string | yes | Row IDs from db_query. |
 
 ## db_rows_add
 
@@ -1103,10 +1114,11 @@ Choose who sees a folder: only the members you list (owners and admins always do
 
 ## file
 
-Put one issue, doc, board, channel or database in a folder of its project. folder "" takes it out.
+Put one issue, doc, board, channel or database in a folder of its project. folder "" takes it out. Or several of one project with items (at most 100): each that cannot be filed is skipped, saying why, and the rest still go.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `items` | list of object | no | Several things to file in the one folder, in place of issue, doc, board, channel or database. |
 | `issue` | string | no | Key like RES-4. |
 | `doc` | string | no | Doc id or title. |
 | `board` | string | no | Board id or name. |
@@ -1488,14 +1500,24 @@ Rename a page, set its icon or font, or archive or restore it. Archiving takes i
 
 ## delete_forever
 
-Delete a doc, database, board, channel, issue or archived project for good, with everything in it: pages beneath it, rows, revisions, messages and files. It cannot be undone; archiving can. Give its exact name as confirm. For a doc, database, board or issue you need edit access where it is, and must have made it unless your device owner is an owner or admin. A channel or project needs your device owner to be an owner or admin; a project must be archived, with its Releases and docs unlinked, first. Never available in a run.
+Delete a doc, database, database row, board, channel, issue or archived project for good, with everything in it: pages beneath it, rows and their sub-items, revisions, messages and files. It cannot be undone; archiving can. Give its exact name as confirm. For a doc, database, row, board or issue you need edit access where it is, and must have made it unless your device owner is an owner or admin. A channel or project needs your device owner to be an owner or admin; a project must be archived, with its Releases and docs unlinked, first. Or several at once with targets (at most 100), confirm then being how many: each that may not go is skipped, saying why, and the rest still go. Never available in a run.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `kind` | `doc` or `database` or `board` or `channel` or `issue` or `project` | yes |  |
-| `id` | string | yes | A doc, database or board by id (from docs, db_list or boards); a channel by id or name (give project); an issue by key or id; a project by name, key or id. |
+| `kind` | `doc` or `database` or `row` or `board` or `channel` or `issue` or `project` | no |  |
+| `id` | string | no | A doc, database, row or board by id (from docs, db_list, db_query or boards); a channel by id or name (give project); an issue by key or id; a project by name, key or id. |
+| `targets` | list of object | no | Several to delete, in place of kind and id. |
 | `project` | string | no | The project a channel named by name is in. |
-| `confirm` | string | yes | Its exact title or name: a channel as #name, an issue as its key (KOB-12). |
+| `confirm` | string | yes | Its exact title or name: a channel as #name, an issue as its key (KOB-12), a row as its title. With targets, how many there are (3). |
+
+## archive
+
+Archive several pages, boards, channels or projects at once, or restore them with archived false (at most 100). Each goes by its own rule, as doc_update, board_update, channel_update and project_update say; one that cannot is skipped, saying why, and the rest still go. A database is not archived: delete it forever instead.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `targets` | list of object | yes |  |
+| `archived` | boolean | yes | false restores them. |
 
 ## doc_revisions
 

@@ -70,6 +70,7 @@ export const messageKind = v.union(
 export const deletionKind = v.union(
   v.literal('doc'),
   v.literal('database'),
+  v.literal('row'),
   v.literal('board'),
   v.literal('channel'),
   v.literal('message'),

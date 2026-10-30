@@ -42,6 +42,7 @@ import { deviceFor } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
 import { queueHolds } from './lib/workQueueState';
 import { touchIssue } from './lib/issueActivity';
+import { eachOnce, manyV } from './lib/many';
 
 export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'), v.literal('database'));
 export type ItemKind = 'channel' | 'issue' | 'doc' | 'board' | 'database';
@@ -355,6 +356,31 @@ export const file = mutation({
     await fileItem(ctx, await requireMember(ctx, item.workspaceId), kind, id, folderId ?? undefined);
     return null;
   },
+});
+
+/** File several things in one folder at once, or take them all out (KOB-146). Each is filed as one is, and one that
+ *  cannot be is skipped, saying why. */
+export async function fileManyFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  items: { kind: ItemKind; id: string }[],
+  folderId: Id<'folders'> | undefined,
+) {
+  const kindOf = new Map(items.map((i) => [i.id, i.kind]));
+  return await eachOnce([...kindOf.keys()], 'things', async (id) => {
+    await fileItem(ctx, me, kindOf.get(id)!, id, folderId);
+  });
+}
+
+export const fileMany = mutation({
+  args: {
+    workspaceId: v.id('workspaces'),
+    items: v.array(v.object({ kind: itemKind, id: v.string() })),
+    folderId: v.union(v.id('folders'), v.null()),
+  },
+  returns: manyV,
+  handler: async (ctx, { workspaceId, items, folderId }) =>
+    await fileManyFor(ctx, await requireMember(ctx, workspaceId), items, folderId ?? undefined),
 });
 
 const filed = v.object({

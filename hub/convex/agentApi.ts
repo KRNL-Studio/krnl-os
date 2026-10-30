@@ -17,7 +17,9 @@ import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { archivedText, assertCanWrite, editMessage, postMessage, removeManyFor, removeMessage, shareMentionFor } from './messages';
-import { deciderFor, deleteForeverFor } from './deleteForever';
+import { deciderFor, deleteForeverFor, removeManyFor as deleteManyForever } from './deleteForever';
+import { archiveManyFor, type Archivable } from './archive';
+import { MANY_MAX } from './lib/many';
 import { removeMemberFor, setAccessFor, setRoleFor } from './members';
 import { createCodeFor, listCodesFor, revokeCodeFor } from './rooms';
 import { normaliseRoomCode } from '../shared/roomCode';
@@ -35,7 +37,7 @@ import { replayBoard, type BoardNode } from './lib/boardOps';
 import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX_BOARD, newLookups, readBoard, rid, type PartLookups, type NewCard } from './lib/agentBoards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { archiveChannel, createChannel, updateChannel } from './channels';
-import { channelWithin, createFolder, fileItem, moveFolder, removeFolder, renameFolder, setFolderAccess, visibleFolder, type ItemKind } from './folders';
+import { channelWithin, createFolder, fileItem, fileManyFor, moveFolder, removeFolder, renameFolder, setFolderAccess, visibleFolder, type ItemKind } from './folders';
 import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
@@ -464,6 +466,32 @@ export async function issueFor(ctx: Ctx, me: Doc<'members'>, ref: string) {
   const i = await findIssue(ctx, me, ref);
   if (!i || !(await access(ctx, me).can(i, 'issues', 'view'))) fail('not_found', `No issue "${ref}". Use a key like VAL-12.`);
   return i;
+}
+
+/** A list of {kind, id} for a tool that acts on several at once (KOB-146). */
+function manyRefs(list: unknown, name: string): { kind: string; id: string }[] {
+  if (!Array.isArray(list) || !list.length) fail('bad_request', `${name} must be a list of {kind, id}`);
+  if (list.length > MANY_MAX) fail('bad_request', `${name}: at most ${MANY_MAX} at once, not ${list.length}`);
+  return list.map((x: unknown) => {
+    const { kind, id } = (x ?? {}) as { kind?: unknown; id?: unknown };
+    if (typeof kind !== 'string' || typeof id !== 'string' || !id) fail('bad_request', `Each of ${name} is {kind, id}`);
+    return { kind, id };
+  });
+}
+
+/** What delete_forever names: a doc, database, row or board by id, a channel by id or name (in `project`), an issue by
+ *  key or id, a project by name, key or id, as everywhere else. */
+async function deleteTarget(ctx: MutationCtx, me: Doc<'members'>, kind: string, ref: string, project: unknown): Promise<Target> {
+  const missing = () => fail('not_found', `No such ${kind}`);
+  if (project !== undefined && kind !== 'channel') fail('bad_request', 'project names where a channel is; leave it out for any other kind');
+  if (kind === 'doc' || kind === 'database' || kind === 'board' || kind === 'row') {
+    const id = ctx.db.normalizeId(({ doc: 'docs', database: 'databases', board: 'boards', row: 'databaseRows' } as const)[kind], ref);
+    return { kind, id: id ?? missing() } as Target;
+  }
+  if (kind === 'channel') return { kind, id: (await channelFor(ctx, me, { channel: ref, ...(typeof project === 'string' ? { project } : {}) }))._id };
+  if (kind === 'issue') return { kind, id: ((await findIssue(ctx, me, ref)) ?? missing())._id };
+  if (kind === 'project') return { kind, id: (await projectFor(ctx, me, ref))!._id };
+  return fail('bad_request', 'kind is doc, database, row, board, channel, issue or project');
 }
 
 async function findIssue(ctx: Ctx, me: Doc<'members'>, ref: string) {
@@ -1190,7 +1218,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     return databaseAction(ctx, me, 'db_create', { ...a, projectId: project?._id, folderId: folder?._id });
   },
-  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_row_page', 'db_property_add', 'db_property_update', 'db_properties_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_form_save', 'db_form_delete', 'db_view_save', 'db_view_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
+  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_duplicate', 'db_rows_update', 'db_row_move', 'db_row_page', 'db_property_add', 'db_property_update', 'db_properties_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_form_save', 'db_form_delete', 'db_view_save', 'db_view_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
     const { databaseAction } = await import('./databaseAgent');
     return databaseAction(ctx, me, action, a);
   }])),
@@ -1568,21 +1596,31 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   /** Delete something for good, as Delete forever does in the app (KOB-35, KOB-137). Never from a run. */
   async delete_forever(ctx, me, a) {
-    const kind = need(a, 'kind');
     const confirm = need(a, 'confirm');
-    const ref = need(a, 'id');
-    const missing = () => fail('not_found', `No such ${kind}`);
-    if (a.project !== undefined && kind !== 'channel') fail('bad_request', 'project names where a channel is; leave it out for any other kind');
-    let t: Target;
-    if (kind === 'doc' || kind === 'database' || kind === 'board') {
-      const id = ctx.db.normalizeId(({ doc: 'docs', database: 'databases', board: 'boards' } as const)[kind], ref);
-      t = { kind, id: id ?? missing() } as Target;
-    } else if (kind === 'channel') t = { kind, id: (await channelFor(ctx, me, { channel: ref, ...(a.project === undefined ? {} : { project: a.project }) }))._id };
-    // An issue by its key or id, a project by its name, key or id, as everywhere else.
-    else if (kind === 'issue') t = { kind, id: ((await findIssue(ctx, me, ref)) ?? missing())._id };
-    else if (kind === 'project') t = { kind, id: (await projectFor(ctx, me, ref))!._id };
-    else return fail('bad_request', 'kind is doc, database, board, channel, issue or project');
-    return { ok: true, ...(await deleteForeverFor(ctx, me, t, confirm)) };
+    // Several at once (KOB-146): confirm is how many, and each that may not go is skipped, saying why.
+    if (a.targets !== undefined) {
+      if (a.kind !== undefined || a.id !== undefined) fail('bad_request', 'Give kind and id for one, or targets for several, not both');
+      const targets: Target[] = [];
+      for (const x of manyRefs(a.targets, 'targets')) targets.push(await deleteTarget(ctx, me, x.kind, x.id, a.project));
+      const r = await deleteManyForever(ctx, me, targets, confirm);
+      return { deleted: r.done, still_going: r.going, skipped: r.skipped };
+    }
+    return { ok: true, ...(await deleteForeverFor(ctx, me, await deleteTarget(ctx, me, need(a, 'kind'), need(a, 'id'), a.project), confirm)) };
+  },
+
+  /** Archive or restore several pages, boards, channels or projects (KOB-146), each by its own rule. */
+  async archive(ctx, me, a) {
+    if (typeof a.archived !== 'boolean') fail('bad_request', 'Give archived: true to archive, false to restore');
+    const targets: Archivable[] = [];
+    for (const x of manyRefs(a.targets, 'targets')) {
+      if (x.kind === 'project') targets.push({ kind: 'project', id: (await projectFor(ctx, me, x.id))!._id });
+      else if (x.kind === 'doc' || x.kind === 'database' || x.kind === 'board' || x.kind === 'channel') {
+        const table = ({ doc: 'docs', database: 'databases', board: 'boards', channel: 'channels' } as const)[x.kind];
+        targets.push({ kind: x.kind, id: ctx.db.normalizeId(table, x.id) ?? fail('not_found', `No such ${x.kind} ${x.id}`) } as Archivable);
+      } else fail('bad_request', 'kind is doc, database, board, channel or project');
+    }
+    const r = await archiveManyFor(ctx, me, targets, a.archived);
+    return { [a.archived ? 'archived' : 'restored']: r.done, skipped: r.skipped };
   },
 
   async resolve(ctx, me, a) {
@@ -2207,6 +2245,24 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // Left out, a folder once took the item out of its folder. Taking it out is said with "".
     if (typeof a.folder !== 'string') fail('bad_request', 'Give folder: a folder of its project, or "" to take it out');
     const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel', 'database'];
+    // Several of one project at once (KOB-146), by id, an issue by key too. Each is checked as one is.
+    if (a.items !== undefined) {
+      if (kinds.some((k) => a[k] !== undefined)) fail('bad_request', 'Give items, or one of issue, doc, board, channel or database, not both');
+      const items: { kind: ItemKind; id: string }[] = [];
+      for (const x of manyRefs(a.items, 'items')) {
+        if (!kinds.includes(x.kind as ItemKind)) fail('bad_request', 'kind is issue, doc, board, channel or database');
+        items.push({ kind: x.kind as ItemKind, id: x.kind === 'issue' ? ((await findIssue(ctx, me, x.id))?._id ?? x.id) : x.id });
+      }
+      // The folder is one of the project given, or of the first item's.
+      const table = ({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels', database: 'databases' } as const)[items[0].kind];
+      const firstId = ctx.db.normalizeId(table, items[0].id);
+      const first = firstId ? ((await ctx.db.get(table, firstId as never)) as { projectId?: Id<'projects'> } | null) : null;
+      const home = (await projectFor(ctx, me, projectArg(a))) ?? (first?.projectId ? ((await ctx.db.get('projects', first.projectId)) ?? undefined) : undefined);
+      const ac = access(ctx, me);
+      const folder = await folderFor(ac, home, str(a, 'folder', 200));
+      const r = await fileManyFor(ctx, me, items, folder?._id);
+      return { filed: r.done, skipped: r.skipped, folder: folder ? folderPath(await ac.folders(), folder._id) : null };
+    }
     // A selector given as null or "" is refused, not skipped: the call once filed the other one and said nothing.
     const given = kinds.filter((k) => a[k] !== undefined);
     // One thing a call: a second would be left where it is, unsaid.

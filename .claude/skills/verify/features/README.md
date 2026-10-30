@@ -20,6 +20,7 @@ taken from the running app; when one stops matching, fix the file.
 | Leave a workspace | [leave.md](leave.md) | `settings` | Sole owner stopped; co-owner added; leave through the dialog; key revoked and message kept, read back as both people; phone |
 | Workspace API keys | [workspace-keys.md](workspace-keys.md) | `settings` + `/agents` | Make a read-only key, shown once; its agent reads Launch only and its write is refused; Members & access; revoke; phone |
 | Changing several members, keys, connections and runs | [bulk-people.md](bulk-people.md) | `settings`, `agents` | Role and remove (a person and agents, one skipped); stop runs; revoke MCP connections and keys; desktop and phone |
+| Changing several pages, databases, boards and archived things | [bulk-knowledge.md](bulk-knowledge.md) | `project` docs and archive, `boards` | Move to a folder, archive, restore, delete forever with a typed count, Select all; desktop and phone |
 
 `atlas-verify.mjs dogfood [--phone]` runs the checked-in issue, named agent/run, chat and
 disconnected changelog journey on a fresh schema, with API read-backs and cleanup. The script

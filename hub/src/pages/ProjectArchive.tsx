@@ -13,6 +13,9 @@ import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { useChecked, useEscapeClears } from '@/lib/selection';
+import { SelectCheck } from '@/components/SelectionBar';
+import { ItemsBar, type Picked } from '@/components/ItemsBar';
 
 type Item = {
   target: DeleteTarget;
@@ -78,6 +81,15 @@ export function ProjectArchive() {
   const loading =
     (entry.perms.docs !== 'none' && docs === undefined) || (entry.perms.boards !== 'none' && boards === undefined);
   const nothing = !loading && !pages.length && !boardItems.length && !channelItems.length;
+  // Ticking several, across the sections, to restore or delete them together (KOB-146).
+  const all = [...pages, ...boardItems, ...channelItems].filter((i) => i.restore || i.mayDelete);
+  const ids = all.map((i) => i.target.id as string);
+  const { checked, toggle, clear, all: tickAll } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const picked: Picked[] = all
+    .filter((i) => checked.has(i.target.id))
+    .map((i) => ({ kind: i.target.kind as Picked['kind'], id: i.target.id, name: i.name }));
+  const ticks = { checked, onCheck: (id: string, range: boolean) => toggle(ids, ids.indexOf(id), range) };
 
   return (
     <>
@@ -91,9 +103,23 @@ export function ProjectArchive() {
         {nothing && (
           <p className="mt-8 text-base text-muted-foreground">Nothing in {entry.project.name} is archived.</p>
         )}
-        <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} />
-        <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} />
-        <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} />
+        <div data-selecting={checked.size ? '' : undefined}>
+          <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} ticks={ticks} />
+          <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} ticks={ticks} />
+          <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} ticks={ticks} />
+        </div>
+        {picked.length > 0 && (
+          <ItemsBar
+            workspaceId={ws}
+            label="Selected archived things"
+            picked={picked}
+            shown={ids.length}
+            onSelectAll={() => tickAll(ids)}
+            restore={all.some((i) => checked.has(i.target.id) && i.restore)}
+            remove={all.some((i) => checked.has(i.target.id) && i.mayDelete)}
+            onClear={clear}
+          />
+        )}
       </div>
       {deleting && (
         <DeleteForeverDialog
@@ -113,11 +139,13 @@ function Section({
   icon: Icon,
   items,
   onDelete,
+  ticks,
 }: {
   title: string;
   icon: LucideIcon;
   items: Item[];
   onDelete: (item: Item) => void;
+  ticks: { checked: ReadonlySet<string>; onCheck: (id: string, range: boolean) => void };
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   if (!items.length) return null;
@@ -139,7 +167,14 @@ function Section({
       </h2>
       <ul className="mt-2 divide-y rounded-xl border">
         {items.map((item) => (
-          <li key={item.target.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+          <li key={item.target.id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+            {(item.restore || item.mayDelete) && (
+              <SelectCheck
+                name={item.name}
+                checked={ticks.checked.has(item.target.id)}
+                onCheck={(range) => ticks.onCheck(item.target.id, range)}
+              />
+            )}
             <div className="min-w-0 flex-1">
               {item.to ? (
                 <Link to={item.to} className="block truncate font-medium hover:underline">

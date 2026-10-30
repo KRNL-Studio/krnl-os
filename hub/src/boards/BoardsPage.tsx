@@ -18,6 +18,9 @@ import { dragProps, matchesFolder, useFileItem, useFolders } from '@/folders/mod
 import { BoardThumbnail } from './BoardThumbnail';
 import { NewBoardDialog } from './NewBoard';
 import type { BoardTemplate } from './templates';
+import { useChecked, useEscapeClears } from '@/lib/selection';
+import { SelectCheck } from '@/components/SelectionBar';
+import { ItemsBar } from '@/components/ItemsBar';
 
 export function BoardsPage() {
   const { projectId } = useParams();
@@ -32,6 +35,11 @@ export function BoardsPage() {
   const fileItem = useFileItem();
   const [folder, setFolder] = useState('all');
   const boards = (data?.boards ?? []).filter((b) => matchesFolder(tree, folder, b.folderId));
+  // Ticking several boards to move, archive or delete them together (KOB-146).
+  const ids = boards.map((b) => b._id as string);
+  const { checked, toggle, clear, all } = useChecked();
+  useEscapeClears(checked.size > 0, clear);
+  const picked = boards.filter((b) => checked.has(b._id)).map((b) => ({ kind: 'board' as const, id: b._id, name: b.name }));
 
   const [choosing, setChoosing] = useState(false);
   const make = () => setChoosing(true);
@@ -88,9 +96,9 @@ export function BoardsPage() {
               : 'A board is an infinite canvas to lay a subject out on with cards, arrows and images, and then present it, one step at a time.'}
           </Empty>
         ) : (
-          <ul className="board-library grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <ul className="board-library grid gap-3 sm:grid-cols-2 lg:grid-cols-3" data-selecting={checked.size ? '' : undefined}>
             {boards.map((b) => (
-              <li key={b._id} className="relative">
+              <li key={b._id} className="relative" data-select-row>
                 <Link
                   to={`${base}/${b._id}`}
                   {...dragProps({ kind: 'board', id: b._id, projectId: projectId! }, data.canEdit && !!projectId)}
@@ -116,9 +124,31 @@ export function BoardsPage() {
                     className="board-folder-picker absolute top-4 right-4 bg-card/90"
                   />
                 )}
+                {data.canEdit && (
+                  <SelectCheck
+                    name={b.name}
+                    checked={checked.has(b._id)}
+                    onCheck={(range) => toggle(ids, ids.indexOf(b._id), range)}
+                    className="board-select absolute top-5 left-5"
+                  />
+                )}
               </li>
             ))}
           </ul>
+        )}
+        {picked.length > 0 && (
+          <ItemsBar
+            workspaceId={w.workspace._id}
+            label="Selected boards"
+            picked={picked}
+            shown={ids.length}
+            onSelectAll={() => all(ids)}
+            projectId={projectId}
+            move
+            archive
+            remove
+            onClear={clear}
+          />
         )}
       </div>
       <NewBoardDialog open={choosing} onOpenChange={setChoosing} onPick={start} />

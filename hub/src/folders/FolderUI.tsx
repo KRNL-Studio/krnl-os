@@ -76,7 +76,7 @@ export function FolderFilter({ tree, value, onChange }: { tree: FolderTree; valu
 }
 
 /** The folders of a project as menu items, indented as a tree; "No folder" first. */
-function FolderItems({ tree, value, onPick, exclude }: { tree: FolderTree; value?: string; onPick: (id: Id<'folders'> | null) => void; exclude?: Set<string> }) {
+export function FolderItems({ tree, value, onPick, exclude }: { tree: FolderTree; value?: string; onPick: (id: Id<'folders'> | null) => void; exclude?: Set<string> }) {
   return (
     <>
       <DropdownMenuItem onClick={() => onPick(null)}>

@@ -23,6 +23,7 @@ import { isDeleted } from './threads';
 export const ROOTS = {
   doc: 'docs',
   database: 'databases',
+  row: 'databaseRows',
   board: 'boards',
   channel: 'channels',
   message: 'messages',
@@ -338,6 +339,7 @@ export const cascade: Record<TableNames, Entry> = {
       { parent: 'databaseTemplates', held: 'pageId' },
     ],
     references: {
+      databaseRowId: 'the row holds its page by pageId, and the page goes with it',
       archivedWith: 'it names the page it was archived with; a page that is gone is not restored with',
       supersededBy: 'it names the page that replaced this one; the pointer is left as it was',
     },
@@ -363,7 +365,15 @@ export const cascade: Record<TableNames, Entry> = {
     root: 'database',
     parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId'), inFolder],
   },
-  databaseRows: { export: workspaceRows(), parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseRows: {
+    export: workspaceRows(),
+    root: 'row',
+    parents: [under('databases', 'by_databaseId', 'databaseId')],
+    references: {
+      parentId: 'a sub-item is deleted with its row by deleteForever.ts (deleteRow), deepest first, each a purge of its own',
+      ancestors: 'the rows above a sub-item, which deleteRow deletes from the bottom up',
+    },
+  },
   databaseComments: { export: sharedRows(), parents: [under('databaseRows', 'by_rowId', 'rowId')] },
   databaseRelationEdges: {
     export: workspaceRows(),
@@ -381,6 +391,7 @@ export const cascade: Record<TableNames, Entry> = {
   databaseConfirmations: {
     export: leftOut('a bulk edit waiting to be confirmed; it lapses on its own'),
     parents: [under('databases', 'by_databaseId', 'databaseId')],
+    references: { targets: 'rows a preview named; one gone since makes the confirm ask for a fresh preview' },
   },
   databaseImports: {
     export: leftOut('an import in flight; the rows it added are in the database'),
@@ -392,7 +403,8 @@ export const cascade: Record<TableNames, Entry> = {
   },
   databaseChanges: {
     export: workspaceRows(),
-    parents: [under('databases', 'by_databaseId_and_batchId', 'databaseId')],
+    // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
+    parents: [under('databases', 'by_databaseId_and_batchId', 'databaseId'), under('databaseRows', 'by_rowId', 'rowId')],
     references: {
       undoDatabaseId:
         'it can name another database, for a change made here to a row there; that row keeps its own history, as the rest of that database does',
@@ -623,9 +635,9 @@ async function dropUnclaimedFiles(ctx: MutationCtx, workspaceId: string, counts:
  * by a pass that found every link beneath it empty, and a row written under it meanwhile is caught
  * by the pass that comes after. True when the root has been removed.
  */
-async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts): Promise<boolean> {
+async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts, batch: number): Promise<boolean> {
   const db = loose(ctx);
-  const room = () => PURGE_BATCH - counts.rows - counts.files;
+  const room = () => batch - counts.rows - counts.files;
   const rootTable = ROOTS[root.kind];
   const stack: Frame[] = [{ table: rootTable, id: root.id, row: await db.get(rootTable, root.id), edge: 0 }];
   // The rows on the stack, so a row that is its own ancestor is walked once rather than for ever.
@@ -708,9 +720,9 @@ export type Census = {
 
 /**
  * What a purge from `root` would remove, found through the links the walk takes, with nothing
- * removed. The confirm dialog reads it, so it stops after CENSUS_ROWS rows and says so.
+ * removed. The confirm dialog reads it, so it stops after `limit` rows (CENSUS_ROWS) and says so.
  */
-export async function census(ctx: QueryCtx, root: PurgeRoot): Promise<Census> {
+export async function census(ctx: QueryCtx, root: PurgeRoot, limit = CENSUS_ROWS): Promise<Census> {
   const db = ctx.db as unknown as Loose;
   const out: Census = { rows: {}, files: 0, more: false, pages: [] };
   const rootTable = ROOTS[root.kind];
@@ -728,10 +740,10 @@ export async function census(ctx: QueryCtx, root: PurgeRoot): Promise<Census> {
         const id = frame.row?.[link.held];
         const held = typeof id === 'string' ? await db.get(child, id) : null;
         found = held ? [held] : [];
-      } else found = await children(db, child, link, frame, CENSUS_ROWS - read + 1);
+      } else found = await children(db, child, link, frame, limit - read + 1);
       for (const row of found) {
         if (seen.has(keyOf(child, row._id))) continue;
-        if (read++ >= CENSUS_ROWS) return { ...out, more: true, files: files.size };
+        if (read++ >= limit) return { ...out, more: true, files: files.size };
         seen.add(keyOf(child, row._id));
         out.rows[child] = (out.rows[child] ?? 0) + 1;
         for (const field of cascade[child].files ?? []) if (row[field]) files.add(row[field] as string);
@@ -841,7 +853,13 @@ export type PurgeProgress = {
 export async function purge(
   ctx: MutationCtx,
   root: PurgeRoot,
-  options: { by?: Id<'members'> | Id<'users'>; deletionId?: Id<'deletions'> } = {},
+  options: {
+    by?: Id<'members'> | Id<'users'>;
+    deletionId?: Id<'deletions'>;
+    /** What is left of PURGE_BATCH when one call deletes several things (KOB-146): they share it, and what does
+     *  not fit carries on in the background as a big one does. */
+    budget?: { left: number };
+  } = {},
 ): Promise<PurgeProgress> {
   let log = options.deletionId ? await ctx.db.get('deletions', options.deletionId) : null;
   // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
@@ -871,7 +889,8 @@ export async function purge(
   // A reply's row goes last, in whichever call finishes it; its thread is seen to then (replyGone).
   const parentId = root.kind === 'message' ? (await ctx.db.get('messages', root.id))?.parentId : undefined;
   const removed: Counts = { rows: 0, files: 0, bytes: 0 };
-  const done = await pass(ctx, root, removed);
+  const done = await pass(ctx, root, removed, options.budget?.left ?? PURGE_BATCH);
+  if (options.budget) options.budget.left -= removed.rows + removed.files;
   // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
   const next = done ? undefined : await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
   await ctx.db.patch('deletions', log._id, {
