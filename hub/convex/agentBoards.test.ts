@@ -243,6 +243,35 @@ test('board_edit changes words, ticks, colours, sizes, places, parts and arrows,
   expect(withoutNulls(undone)).toEqual(JSON.parse(start) as BoardNode);
 });
 
+test('an agent frames cards, renames the frame, changes its cards and removes it, each undoing as one step', async () => {
+  const { agent, read, ops } = await world();
+  const made = await agent('board_create', plan);
+  const cards = (await read('board_read', { id: made.id })).cards.map((c: any) => c.id);
+
+  const added = await agent('board_edit', { id: made.id, edits: [{ op: 'frame', name: ' Launch ', cards: [cards[0], cards[1], cards[0]] }] });
+  const frameId = added.edits[0].frame;
+  expect((await read('board_read', { id: made.id })).frames).toEqual([{ id: frameId, name: 'Launch', cards: [cards[0], cards[1]] }]);
+
+  await agent('board_edit', { id: made.id, edits: [{ op: 'edit_frame', frame: 'Launch', name: 'Talk' }] });
+  await agent('board_edit', { id: made.id, edits: [{ op: 'edit_frame', frame: frameId, cards: [cards[1]] }] });
+  expect((await read('board_read', { id: made.id })).frames).toEqual([{ id: frameId, name: 'Talk', cards: [cards[1]] }]);
+
+  await expect(agent('board_edit', { id: made.id, edits: [{ op: 'frame', name: 'x', cards: ['nope'] }] })).rejects.toThrow(/cards\[0\].*no card .*nope/);
+  await expect(agent('board_edit', { id: made.id, edits: [{ op: 'frame', cards: [cards[0]] }] })).rejects.toThrow(/edits\[0\]\.name/);
+  await expect(agent('board_edit', { id: made.id, edits: [{ op: 'edit_frame', frame: frameId }] })).rejects.toThrow(/give name, cards or both/);
+  await expect(agent('board_edit', { id: made.id, edits: [{ op: 'remove_frame', frame: 'Nothing' }] })).rejects.toThrow(/no frame .*Nothing/);
+
+  await agent('board_edit', { id: made.id, edits: [{ op: 'remove_frame', frame: 'Talk' }] });
+  expect((await read('board_read', { id: made.id })).frames).toBeUndefined();
+
+  // Four calls, four changes, and each one's inverse puts back what was there.
+  const stored = await ops(made.id);
+  const frames = stored.filter((o: any) => JSON.parse(o.op).type === 'setFrame');
+  expect(frames.map((o: any) => o.label)).toEqual(['Frame cards', 'Rename frame', 'Change frame', 'Remove frame']);
+  expect(JSON.parse(frames[0].inv)).toEqual({ type: 'setFrame', frameId });
+  expect(JSON.parse(frames[3].inv).frame).toMatchObject({ id: frameId, name: 'Talk', members: [{ cardId: cards[1] }] });
+});
+
 test('board_edit is all or nothing, and names the edit and field it refuses', async () => {
   const { agent, read, ops } = await world();
   const made = await agent('board_create', plan);

@@ -80,6 +80,7 @@ const PART_KINDS = [
 /** Board media is named by its content hash, like images pasted in the canvas. */
 export const MEDIA_NAME = /^[a-f0-9]{16,64}\.(png|jpe?g|gif|webp)$/;
 
+const MAX_FRAME_NAME = 80;
 const LABELS: Record<string, string> = {
   setChrome: 'Card style',
   moveCard: 'Move card',
@@ -604,6 +605,9 @@ export const EDIT_OPS = [
   'connect',
   'disconnect',
   'board',
+  'frame',
+  'edit_frame',
+  'remove_frame',
 ] as const;
 const EDIT_FIELDS: Record<string, string[]> = {
   text: ['card', 'part', 'text'],
@@ -619,6 +623,9 @@ const EDIT_FIELDS: Record<string, string[]> = {
   connect: ['from', 'to'],
   disconnect: ['arrow', 'from', 'to'],
   board: ['wrap', 'overlap'],
+  frame: ['name', 'cards'],
+  edit_frame: ['frame', 'name', 'cards'],
+  remove_frame: ['frame'],
 };
 
 type PartHit = { cmp: Obj; list: Obj[]; index: number };
@@ -629,6 +636,38 @@ function cardAt(board: BoardNode, e: Obj, where: string, field = 'card'): Obj {
   const hit = findCard(board, ref);
   if (!hit) bad(`${where}.${field}`, `no card "${plain(ref)}" on this board. board_read lists them`);
   return hit!.card;
+}
+
+/** A frame on the board, by its id from board_read or by its name when only one has it. */
+function frameAt(board: BoardNode, e: Obj, where: string): Obj {
+  const ref = e.frame;
+  if (typeof ref !== 'string' || !ref) bad(`${where}.frame`, `must be a frame id from board_read, not ${shown(ref)}`);
+  const frames = (Array.isArray(board.frames) ? board.frames : []).filter(isObject);
+  const byId = frames.find((f) => f.id === ref);
+  if (byId) return byId;
+  const named = frames.filter((f) => f.name === ref);
+  if (named.length > 1) bad(`${where}.frame`, `${named.length} frames are called "${plain(ref)}". Use its id from board_read`);
+  if (!named.length) bad(`${where}.frame`, `no frame "${plain(ref)}" on this board. board_read lists them`);
+  return named[0];
+}
+
+function frameNameAt(e: Obj, where: string): string {
+  const name = typeof e.name === 'string' ? e.name.trim() : '';
+  if (!name) bad(`${where}.name`, `must be the frame's name, not ${shown(e.name)}`);
+  if (name.length > MAX_FRAME_NAME) bad(`${where}.name`, `is ${name.length} characters, and a frame's name has at most ${MAX_FRAME_NAME}`);
+  return name;
+}
+
+/** A frame's members. As in the canvas, a frame goes round cards on the board itself, not cards inside others. */
+function frameCardsAt(board: BoardNode, e: Obj, where: string): { cardId: string }[] {
+  if (!Array.isArray(e.cards) || !e.cards.length) bad(`${where}.cards`, `must list at least one card id from board_read`);
+  const top = new Set(board.cards.map((c) => c.id));
+  const ids = [...new Set(e.cards as unknown[])];
+  return ids.map((ref, i) => {
+    const card = cardAt(board, { card: ref }, `${where}.cards[${i}]`);
+    if (!top.has(card.id as string)) bad(`${where}.cards[${i}]`, `card "${plain(ref)}" is inside another card, and only cards on the board itself can be framed`);
+    return { cardId: card.id as string };
+  });
 }
 
 /** Every part on a card, inside toggles too. */
@@ -727,6 +766,7 @@ export type EditResult = {
   part?: string;
   arrow?: string;
   arrows?: string[];
+  frame?: string;
   existed?: true;
   unchanged?: true;
 };
@@ -952,6 +992,26 @@ export async function applyEdit(
       if (overlap !== undefined) patch.push = !overlap;
       w.apply({ type: 'setBoard', patch }, wrap !== undefined && overlap === undefined ? 'Wrapping' : 'Overlap mode');
       return { op };
+    }
+    case 'frame': {
+      const id = rid('f');
+      const frame = { name: frameNameAt(e, where), members: frameCardsAt(board, e, where) };
+      w.apply({ type: 'setFrame', frameId: id, frame }, 'Frame cards');
+      return { op, frame: id };
+    }
+    case 'edit_frame': {
+      const frame = frameAt(board, e, where);
+      if (!has(e, 'name') && !has(e, 'cards')) bad(where, 'give name, cards or both');
+      const next = { ...frame };
+      if (has(e, 'name')) next.name = frameNameAt(e, where);
+      if (has(e, 'cards')) next.members = frameCardsAt(board, e, where);
+      w.apply({ type: 'setFrame', frameId: frame.id, frame: next }, has(e, 'cards') ? 'Change frame' : 'Rename frame');
+      return { op, frame: frame.id as string };
+    }
+    case 'remove_frame': {
+      const frame = frameAt(board, e, where);
+      w.apply({ type: 'setFrame', frameId: frame.id }, 'Remove frame');
+      return { op, frame: frame.id as string };
     }
   }
   return null as never;
