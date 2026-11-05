@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { errorText } from '@/lib/errors';
 import { readableError } from './document';
 import { uploadDocumentAttachment, useDocumentAttachments } from './attachments';
-import { ConfirmDialog } from '@/databases/Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 
 export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; canEdit: boolean }) {
   const files = useQuery(api.filesAccess.list, { docId });

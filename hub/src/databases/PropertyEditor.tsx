@@ -29,7 +29,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
-import { ConfirmDialog } from './Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { nextOptionColour, OPTION_COLOURS, optionSwatch } from './presentation';
 import { typeLabel, typeMeta } from './propertyTypes';

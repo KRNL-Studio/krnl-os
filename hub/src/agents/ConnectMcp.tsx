@@ -16,7 +16,7 @@ import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
 import { rowAction } from '@/lib/labels';
 import { SelectionDock } from '@/components/SelectionBar';
-import { ConfirmDialog } from '@/databases/Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 
 function McpFrame({ children, className }: { children: ReactNode; className?: string }) {

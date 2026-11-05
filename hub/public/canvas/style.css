@@ -6,29 +6,29 @@
    The page around the frame says when the app is dark (look.js, then the `dark` push). */
 
 :root {
-  --background: #fffefc;
-  --foreground: #17141f;
+  --background: #ffffff;
+  --foreground: #1c1c1b;
   --card: #ffffff;
   --popover: #ffffff;
-  --muted: #f4f1eb;
-  --muted-foreground: #6e6878;
-  --accent: #efebff;
-  --accent-foreground: #2b2270;
-  --primary: #5343f2;
-  --primary-fill: #5b4bff;
+  --muted: #f3f3f1;
+  --muted-foreground: #5e5e59;
+  --accent: #f0f0ee;
+  --accent-foreground: #1c1c1b;
+  --primary: #b5370c;
+  --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
-  --destructive: #c81e3a;
-  --border: rgb(23 20 31 / 0.09);
-  --input: rgb(23 20 31 / 0.13);
-  --ring: #5b4bff;
-  --elev-1: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.05), 0 6px 16px -8px rgb(23 20 31 / 0.12);
+  --destructive: #c4302a;
+  --border: rgb(28 28 27 / 0.08);
+  --input: rgb(28 28 27 / 0.14);
+  --ring: #c93d0e;
+  --elev-1: 0 0 0 1px rgb(28 28 27 / 0.08);
 
   /* Note colours: the app's tinted fills, so a note reads like the rest of the app. */
-  --ink-100: #efebe3;
-  --warning-bg: #fff1c7;
-  --success-bg: #dff5ec;
-  --info-bg: #e2edff;
-  --hue-pink-bg: #fde4ef;
+  --ink-100: #eeeeeb;
+  --warning-bg: #fbf0d6;
+  --success-bg: #e6f3eb;
+  --info-bg: #e8eef8;
+  --hue-pink-bg: #fae6ee;
   --note-white: var(--card);
   --note-yellow: var(--warning-bg);
   --note-green: var(--success-bg);
@@ -47,28 +47,28 @@
 }
 
 :root.dark {
-  --background: #1a1720;
-  --foreground: #f2eff7;
-  --card: #1f1c26;
-  --popover: #231f2b;
-  --muted: #26222e;
-  --muted-foreground: #a39db0;
-  --accent: #2c2745;
-  --accent-foreground: #e4e0ff;
-  --primary: #9488ff;
-  --primary-fill: #6655f0;
+  --background: #161615;
+  --foreground: #ededeb;
+  --card: #1a1a19;
+  --popover: #1e1e1d;
+  --muted: #232322;
+  --muted-foreground: #a4a49f;
+  --accent: #252524;
+  --accent-foreground: #ededeb;
+  --primary: #ff7d4a;
+  --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
-  --destructive: #ff7a8f;
-  --border: rgb(255 255 255 / 0.08);
-  --input: rgb(255 255 255 / 0.12);
-  --ring: #a79eff;
-  --elev-1: 0 1px 0 0 rgb(255 255 255 / 0.05) inset, 0 0 0 1px rgb(255 255 255 / 0.08), 0 8px 24px -8px rgb(0 0 0 / 0.6);
+  --destructive: #f2675f;
+  --border: rgb(237 237 235 / 0.075);
+  --input: rgb(237 237 235 / 0.13);
+  --ring: #ff7d4a;
+  --elev-1: 0 0 0 1px rgb(237 237 235 / 0.075);
 
-  --ink-100: #26222e;
-  --warning-bg: #3d300f;
-  --success-bg: #12392c;
-  --info-bg: #142a4d;
-  --hue-pink-bg: #3d1729;
+  --ink-100: #232322;
+  --warning-bg: #33280f;
+  --success-bg: #15291d;
+  --info-bg: #17253a;
+  --hue-pink-bg: #351825;
   color-scheme: dark;
 }
 

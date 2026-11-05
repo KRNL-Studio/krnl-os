@@ -771,7 +771,7 @@ function BoardPeople({ people, max }: { people: BoardPerson[]; max: number }) {
           <li
             key={p.memberId}
             title={label}
-            className="grid size-7 place-items-center rounded-full border-2 border-background text-[11px] font-semibold text-white"
+            className="grid size-7 place-items-center rounded-full border-2 border-background text-2xs font-semibold text-white"
             style={{ background: p.colour }}
           >
             <span aria-hidden>{initials(p.name)}</span>
@@ -785,7 +785,7 @@ function BoardPeople({ people, max }: { people: BoardPerson[]; max: number }) {
             .slice(max)
             .map((p) => p.name)
             .join(', ')}
-          className="grid size-7 place-items-center rounded-full border-2 border-background bg-muted text-[11px] font-semibold text-muted-foreground"
+          className="grid size-7 place-items-center rounded-full border-2 border-background bg-muted text-2xs font-semibold text-muted-foreground"
         >
           <span aria-hidden>+{more}</span>
           <span className="sr-only">

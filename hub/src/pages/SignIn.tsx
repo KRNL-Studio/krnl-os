@@ -113,7 +113,7 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
       <Logo className="mx-auto size-11 drop-shadow-[0_8px_24px_var(--glow)]" />
       {sentTo === null ? (
         <>
-          <h1 className="mt-6 font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+          <h1 className="mt-6 font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
             {again ? 'Sign in again to confirm' : joining ? 'Sign in to enter the room' : 'Sign in to KRNL OS'}
           </h1>
           <p className="mt-2 text-base text-balance text-muted-foreground">
@@ -186,7 +186,7 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
         </>
       ) : (
         <>
-          <h1 className="mt-6 font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+          <h1 className="mt-6 font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
             Check your email
           </h1>
           <p className="mt-2 text-base text-balance text-muted-foreground">

@@ -221,7 +221,7 @@ test('editing keeps Save and Cancel visible in a short viewport',async({page})=>
 
 test('deleting a message asks first, and Cancel keeps it',async({page})=>{
  await openScreen(page,screens.find(s=>s[0]==='chat-delete'));
- const dialog=page.getByRole('dialog',{name:'Delete this message?'});
+ const dialog=page.getByRole('alertdialog',{name:'Delete this message?'});
  await expect(dialog.getByRole('button',{name:'Delete',exact:true})).toBeVisible();
  const before=await page.locator('article').count();
  await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await expect(dialog).toHaveCount(0);

@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Switch } from '@/components/ui/switch';
 import { errorText } from '@/lib/errors';
+import { confirmAction } from '@/lib/confirm';
 
 type Available = {
   installationId: number;
@@ -164,9 +165,14 @@ function ConnectedRepo({
             className="ml-auto"
             aria-label={`Disconnect ${repo.fullName}`}
             title="Disconnect"
-            onClick={() => {
-              if (confirm(`Disconnect ${repo.fullName}? What it already linked stays.`))
-                void run(unlink({ id: repo._id }));
+            onClick={async () => {
+              const yes = await confirmAction({
+                title: `Disconnect ${repo.fullName}?`,
+                description: 'What it already linked stays.',
+                confirmLabel: 'Disconnect',
+                destructive: true,
+              });
+              if (yes) void run(unlink({ id: repo._id }));
             }}
           >
             <Trash2 />

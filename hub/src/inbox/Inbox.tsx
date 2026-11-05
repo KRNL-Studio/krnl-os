@@ -24,6 +24,7 @@ import { OPEN_LIMIT } from '../../shared/inbox';
 import { groupBySource, useMarkDone, useMarkRead, useReopen, useSnooze, useUnsnooze, type Item } from './actions';
 import { Group, Row, type Mode, type Tick } from './Rows';
 import { SnoozeItems } from './SnoozeItems';
+import { cardVariants } from '@/components/ui/card';
 
 type Tab = 'open' | 'snoozed' | 'done';
 
@@ -93,8 +94,7 @@ export function Inbox() {
       <div className="mx-auto w-full max-w-3xl px-3 py-4">
         <div className="animate-rise px-1 pt-3 pb-5 sm:pt-5">
           <p className="text-md font-medium">
-            {greeting()},{' '}
-            <span className="font-serif font-normal tracking-normal italic">{w.me.name.split(' ')[0]}</span>
+            {greeting()}, {w.me.name.split(' ')[0]}
           </p>
           <p className="mt-1 text-base text-muted-foreground">
             {badge === undefined
@@ -127,7 +127,7 @@ export function Inbox() {
         </div>
         {tab === 'open' && groups.length > 0 && (
           <ul
-            className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised"
+            className={cardVariants({ variant: 'list', className: 'animate-rise mt-3' })}
             aria-label="Open inbox items"
             data-selecting={checked.size ? '' : undefined}
           >
@@ -142,7 +142,7 @@ export function Inbox() {
         )}
         {tab !== 'open' && flat.length > 0 && (
           <ul
-            className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised"
+            className={cardVariants({ variant: 'list', className: 'animate-rise mt-3' })}
             aria-label={tab === 'snoozed' ? 'Snoozed inbox items' : 'Done inbox items'}
             data-selecting={checked.size ? '' : undefined}
           >
@@ -231,7 +231,7 @@ function Older({
       {shown && (
         <ul
           id="inbox-older"
-          className="divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised"
+          className={cardVariants({ variant: 'list' })}
           aria-label="Older inbox items"
         >
           {groups.map((g) =>

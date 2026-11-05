@@ -29,10 +29,11 @@ import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
 import { SelectionDock } from '@/components/SelectionBar';
-import { ConfirmDialog } from '@/databases/Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
 import { askAgainFor, useSkippedAgents } from '@/chat/runConfirm';
+import { cardVariants } from '@/components/ui/card';
 
 const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default: m.McpConnections })));
 
@@ -192,7 +193,7 @@ export function AgentsPage() {
         <section className="min-w-0" aria-label="Agents">
           <h2 className="mb-2 text-base font-semibold">Agents</h2>
           {members && !agents.length ? (
-            <div className="rounded-xl bg-card p-4 text-base shadow-raised">
+            <div className={cardVariants({ variant: 'padded', className: 'text-base' })}>
               <p className="font-medium">No agents yet</p>
               <p className="mt-1 text-muted-foreground">
                 Connect a device and its Claude Code and Codex join here, running on your own subscription. Then make
@@ -203,7 +204,7 @@ export function AgentsPage() {
             <>
               {active.length > 0 && <ul className={LIST}>{active.map(row)}</ul>}
               {members && !active.length && (
-                <p className="rounded-xl bg-card p-4 text-base text-muted-foreground shadow-raised">
+                <p className={cardVariants({ variant: 'padded', className: 'text-base text-muted-foreground' })}>
                   No agent has been about in the last {IDLE_DAYS} days.
                 </p>
               )}
@@ -231,7 +232,7 @@ export function AgentsPage() {
           {(devices.length > 0 || !!policies?.length) && (
             <>
               <h2 className="mt-6 mb-2 text-base font-semibold">Devices</h2>
-              <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+              <ul className={cardVariants({ variant: 'list', className: 'animate-rise' })}>
                 {devices.map((d) => {
                   const policy = policies?.find((p) => p.keyId === d.keyId);
                   return (
@@ -332,7 +333,7 @@ function AgentRow({
         <span
           className={cn(
             'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background',
-            st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40',
+            st.online ? 'bg-success-fg' : 'bg-muted-foreground/40',
           )}
           role="img"
           aria-label={st.online ? 'online' : 'offline'}

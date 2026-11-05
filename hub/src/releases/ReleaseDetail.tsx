@@ -134,7 +134,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
         {dirty && <span className="inline-flex items-center gap-1.5 text-xs font-medium text-status-progress-fg"><span className="size-1.5 rounded-full bg-current" />Unsaved</span>}
         <span className="ml-auto flex gap-2">
           {!published && <Button size="sm" variant={dirty || !release ? 'default' : 'outline'} disabled={busy || !canEdit || !title.trim() || (!dirty && !!release)} onClick={() => void save()}>{release ? 'Save' : 'Save draft'}</Button>}
-          {release && !published && <Button size="sm" variant="outline" className="border-orange-500/40 text-orange-600 hover:bg-orange-50 dark:hover:bg-orange-500/10" disabled={busy || !canPublish || dirty || approved} title={dirty ? 'Save first, then approve that revision.' : !canPublish ? 'Approving needs admin access to this project.' : undefined} onClick={() => void approve()}><ShieldCheck /> {approved ? 'Approved' : `Approve revision ${release.revision}`}</Button>}
+          {release && !published && <Button size="sm" variant="outline" className="border-accent-500/40 text-accent-500 hover:bg-accent-50" disabled={busy || !canPublish || dirty || approved} title={dirty ? 'Save first, then approve that revision.' : !canPublish ? 'Approving needs admin access to this project.' : undefined} onClick={() => void approve()}><ShieldCheck /> {approved ? 'Approved' : `Approve revision ${release.revision}`}</Button>}
         </span>
       </div>
       {!published && stale && <p className="mb-4 rounded-lg bg-status-progress-bg px-3 py-2 text-sm text-status-progress-fg">This changed after revision {release?.approvedRevision} was approved. {dirty ? 'Save, then approve the new revision.' : `Approve revision ${release?.revision} before sending.`}</p>}
@@ -142,8 +142,8 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="relative min-w-0 rounded-2xl border border-border bg-card p-6 shadow-raised sm:p-8">
           {(approved || published) && (
-            <span key={stamp} aria-hidden className={cn('animate-rise pointer-events-none float-right mb-2 ml-3 grid rotate-[-9deg] sm:absolute sm:top-5 sm:right-5 sm:float-none sm:m-0 justify-items-center rounded-md border-4 border-double px-3 py-1 text-lg font-extrabold tracking-[0.08em] uppercase', published ? 'border-status-done-fg text-status-done-fg' : 'border-orange-500 text-orange-500')}>
-              {published ? 'Sent' : 'Approved'}<small className="text-[9px] tracking-[0.14em]">Revision {release?.approvedRevision}</small>
+            <span key={stamp} aria-hidden className={cn('animate-rise pointer-events-none float-right mb-2 ml-3 grid rotate-[-9deg] sm:absolute sm:top-5 sm:right-5 sm:float-none sm:m-0 justify-items-center rounded-md border-4 border-double px-3 py-1 text-lg font-extrabold tracking-[0.08em] uppercase', published ? 'border-status-done-fg text-status-done-fg' : 'border-accent-500 text-accent-500')}>
+              {published ? 'Sent' : 'Approved'}<small className="text-2xs tracking-[0.14em]">Revision {release?.approvedRevision}</small>
             </span>
           )}
           <label className="sr-only" htmlFor="release-title">Title</label>
@@ -167,11 +167,11 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
             )}
           </div>
           {reading ? (
-            <div className="min-h-80 pt-4 text-[15px] leading-7">{body.trim() ? <Markdown body={body} /> : <p className="text-muted-foreground italic">Nothing written yet.</p>}</div>
+            <div className="min-h-80 pt-4 text-md leading-7">{body.trim() ? <Markdown body={body} /> : <p className="text-muted-foreground italic">Nothing written yet.</p>}</div>
           ) : (
             <>
               <label className="sr-only" htmlFor="release-body">Release notes</label>
-              <Textarea id="release-body" value={body} onChange={(e) => edit(setBody)(e.target.value)} placeholder={'What changed for your users?\n\n## Headings, lists and **bold** work here'} className="mt-2 min-h-80 border-0 bg-transparent px-0 text-[15px] leading-7 shadow-none focus-visible:ring-0 dark:bg-transparent" />
+              <Textarea id="release-body" value={body} onChange={(e) => edit(setBody)(e.target.value)} placeholder={'What changed for your users?\n\n## Headings, lists and **bold** work here'} className="mt-2 min-h-80 border-0 bg-transparent px-0 text-md leading-7 shadow-none focus-visible:ring-0 dark:bg-transparent" />
             </>
           )}
         </div>
@@ -181,7 +181,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
             <ol className="space-y-2">
               {steps.map((s, i) => (
                 <li key={i} className={cn('flex items-center gap-2.5 text-sm', s.done ? 'text-foreground' : i === next ? 'font-medium text-foreground' : 'text-muted-foreground')}>
-                  <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border text-[10px] font-bold', s.done ? 'border-foreground bg-foreground text-background' : i === next ? 'border-orange-500 text-orange-500' : 'border-border')}>{s.done ? <Check className="size-3" strokeWidth={3} /> : i + 1}</span>
+                  <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border text-3xs font-bold', s.done ? 'border-foreground bg-foreground text-background' : i === next ? 'border-accent-500 text-accent-500' : 'border-border')}>{s.done ? <Check className="size-3" strokeWidth={3} /> : i + 1}</span>
                   {s.label}
                 </li>
               ))}
@@ -222,7 +222,7 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
                     const sent = sentTo.get(d.id);
                     return (
                       <li key={d.id}>
-                        <label className={cn('flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-sm', targets.includes(d.id) ? 'border-orange-500/50 bg-orange-50 dark:bg-orange-500/10' : 'border-border', (!ready || !canPublish) && !sent && 'opacity-60')}>
+                        <label className={cn('flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-sm', targets.includes(d.id) ? 'border-accent-500/50 bg-accent-50' : 'border-border', (!ready || !canPublish) && !sent && 'opacity-60')}>
                           <Checkbox checked={!!sent || targets.includes(d.id)} disabled={!!sent || !ready || !canPublish} onCheckedChange={(on) => setTargets(on ? [...targets, d.id] : targets.filter((x) => x !== d.id))} />
                           <DestinationLogo kind={d.kind} size={24} />
                           <span className="min-w-0 flex-1"><span className="block truncate font-medium">{d.name}</span>{sent ? <span className="text-xs text-muted-foreground">{RECEIPT[sent.state].label}, revision {sent.revision}</span> : !ready && <span className="text-xs text-muted-foreground">{d.configured ? 'Paused' : 'Needs setup in what changed?'}</span>}</span>

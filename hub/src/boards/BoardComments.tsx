@@ -167,7 +167,7 @@ function ThreadView({
         <div key={c._id} className="flex items-start gap-2.5">
           <span
             aria-hidden
-            className="grid size-[26px] flex-none place-items-center rounded-full bg-muted text-[10px] font-semibold text-muted-foreground"
+            className="grid size-[26px] flex-none place-items-center rounded-full bg-muted text-3xs font-semibold text-muted-foreground"
           >
             {c.author.slice(0, 2).toUpperCase()}
           </span>

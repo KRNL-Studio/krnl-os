@@ -3,8 +3,6 @@
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
-@import "@fontsource-variable/bricolage-grotesque";
-@import "@fontsource/instrument-serif/latin-400-italic.css";
 /* Downloaded only when a page set in Serif is shown (font-face loads on use). */
 @import "@fontsource-variable/source-serif-4";
 @source "../node_modules/@blocknote/shadcn";
@@ -15,24 +13,27 @@
 @custom-variant keyboard-focus-within (&:focus-within:where(:root:not([data-input-modality='pointer']) *));
 
 @theme inline {
+  /* Two faces: Geist for everything, Geist Mono for machine facts (keys, ids, costs, times, logs).
+     Display is Geist set bold and tight, not another face. */
   --font-heading: var(--font-sans);
-  --font-display: 'Bricolage Grotesque Variable', 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
-  --font-serif: 'Instrument Serif', Georgia, 'Times New Roman', serif;
+  --font-display: var(--font-sans);
   --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
 
-  /* Type scale: eight steps, each with its line height. Use these names, never text-[Npx]. */
+  /* Type scale: 11, 12, 13, 15, 17, 20, 28. Use these names, never text-[Npx] (atlas/type-scale, eslint/atlas.js).
+     sm and base are both 13: sm is a dense row, base is body text with more leading. */
+  --text-3xs: 0.625rem; --text-3xs--line-height: 0.75rem;    /* 10: initials inside 16 to 26 px avatars, never words */
   --text-2xs: 0.6875rem; --text-2xs--line-height: 1rem;      /* 11: kbd, counts, metadata */
-  --text-xs: 0.75rem; --text-xs--line-height: 1rem;          /* 12: captions, timestamps, badges */
-  --text-sm: 0.8125rem; --text-sm--line-height: 1.125rem;    /* 13: dense rows, page titles, toolbars */
-  --text-base: 0.875rem; --text-base--line-height: 1.25rem;  /* 14: sidebar, forms, body UI */
-  --text-md: 0.9375rem; --text-md--line-height: 1.375rem;    /* 15: phone body, chat prose */
+  --text-xs: 0.75rem; --text-xs--line-height: 1rem;          /* 12: captions, timestamps, badges, mono facts */
+  --text-sm: 0.8125rem; --text-sm--line-height: 1.125rem;    /* 13: dense rows, toolbars */
+  --text-base: 0.8125rem; --text-base--line-height: 1.25rem; /* 13: sidebar, forms, body UI */
+  --text-md: 0.9375rem; --text-md--line-height: 1.375rem;    /* 15: section titles, phone body, chat prose */
   --text-lg: 1.0625rem; --text-lg--line-height: 1.625rem;    /* 17: doc prose, phone titles */
-  --text-xl: 1.375rem; --text-xl--line-height: 1.75rem;      /* 22: section heads */
-  --text-2xl: 2rem; --text-2xl--line-height: 2.375rem;       /* 32: project and doc display */
+  --text-xl: 1.25rem; --text-xl--line-height: 1.75rem;       /* 20: page titles */
+  --text-2xl: 1.75rem; --text-2xl--line-height: 2.125rem;    /* 28: project and doc display */
   --tracking-display: -0.03em;
 
-  /* Neutrals: a warm ink ramp. Dark mode inverts it in .dark. */
+  /* Neutrals: a graphite ramp, 900 the darkest text. Dark mode inverts it in .dark. */
   --color-paper: var(--paper);
   --color-ink-900: var(--ink-900);
   --color-ink-800: var(--ink-800);
@@ -45,7 +46,8 @@
   --color-ink-100: var(--ink-100);
   --color-ink-50: var(--ink-50);
 
-  /* One accent. */
+  /* One accent: orange means it is your move. --brand is the mark's orange, for dots and rings, never text. */
+  --color-brand: var(--brand);
   --color-accent-50: var(--accent-50);
   --color-accent-100: var(--accent-100);
   --color-accent-500: var(--accent-500);
@@ -134,49 +136,60 @@
   --color-foreground: var(--foreground);
   --color-background: var(--background);
 
-  /* Radii: four steps on a 10 px base (xs, sm, md, lg), plus xl for large panels. */
+  /* Surfaces beyond shadcn's: the raised fill inside a panel, and the log and terminal grounds. */
+  --color-raised: var(--raised);
+  --color-log: var(--log);
+  --color-term: var(--term);
+  --color-term-foreground: var(--term-foreground);
+
+  /* Radii: 5 for chips, 7 for controls and rows, 10 for the panel and cards, 12 for dialogs. */
   --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 10px;
-  --radius-xl: 14px;
-  --radius-2xl: 14px;
-  --radius-3xl: 14px;
-  --radius-4xl: 14px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+  --radius-2xl: 12px;
+  --radius-3xl: 12px;
+  --radius-4xl: 12px;
 
   --shadow-panel: var(--elev-2);
   --shadow-raised: var(--elev-1);
+  --shadow-float: var(--elev-float);
 }
 
 :root {
-  /* Atlas light: warm paper, warm ink, one iris accent. The sidebar is the paper; content sits on a lifted panel. */
-  --ink-900: #17141f;
-  --ink-800: #2a2634;
-  --ink-700: #433d4f;
-  --ink-600: #6e6878;
-  --ink-500: #8a8496;
-  --ink-400: #aaa5b5;
-  --ink-300: #cdc9d6;
-  --ink-200: #e4e0ea;
-  --ink-100: #efebe3;
-  --ink-50: #f7f4ee;
-  --paper: #fffefc;
+  /* KRNL light: graphite on white. The sidebar is the chrome; work sits on one white panel with a hairline.
+     No shadows: surfaces are told apart by fill and a 1px line. */
+  --ink-900: #1c1c1b;
+  --ink-800: #2e2e2c;
+  --ink-700: #474744;
+  --ink-600: #5e5e59;
+  --ink-500: #8f8f89;
+  --ink-400: #b0b0aa;
+  --ink-300: #d4d4cf;
+  --ink-200: #e5e5e1;
+  --ink-100: #eeeeeb;
+  --ink-50: #f3f3f1;
+  --paper: #ffffff;
   --white: #ffffff;
+  --raised: #f8f8f6;
 
-  --accent-50: #efebff;
-  --accent-100: #e0d9ff;
-  --accent-500: #5b4bff;
-  --accent-600: #4c3de8;
-  --accent-ink: #2b2270;
+  --brand: #ea4711;
+  --accent-50: #fdf2ed;
+  --accent-100: #fbe2d7;
+  /* Accent text: reaches 4.5:1 on the chrome and white. */
+  --accent-500: #c93d0e;
+  --accent-600: #b5370c;
+  --accent-ink: #7a2706;
 
-  --success-fg: #0f7a57;
-  --success-bg: #dff5ec;
+  --success-fg: #23794a;
+  --success-bg: #e6f3eb;
   --warning-fg: #8a5a00;
-  --warning-bg: #fff1c7;
-  --danger-fg: #c81e3a;
-  --danger-bg: #ffe4e9;
-  --info-fg: #1f5fbf;
-  --info-bg: #e2edff;
+  --warning-bg: #fbf0d6;
+  --danger-fg: #c4302a;
+  --danger-bg: #fcebe9;
+  --info-fg: #2a5fa8;
+  --info-bg: #e8eef8;
 
   --status-backlog-fg: var(--ink-600);
   --status-backlog-bg: var(--ink-100);
@@ -184,8 +197,8 @@
   --status-todo-bg: var(--ink-200);
   --status-progress-fg: var(--warning-fg);
   --status-progress-bg: var(--warning-bg);
-  --status-review-fg: #5b3fd6;
-  --status-review-bg: #ece7ff;
+  --status-review-fg: #5f45c4;
+  --status-review-bg: #efebfa;
   --status-done-fg: var(--success-fg);
   --status-done-bg: var(--success-bg);
   --status-blocked-fg: var(--danger-fg);
@@ -193,25 +206,38 @@
   --status-info-fg: var(--info-fg);
   --status-info-bg: var(--info-bg);
 
-  --hue-teal-fg: #0b7285;
-  --hue-teal-bg: #d9f3f6;
-  --hue-orange-fg: #aa4a0b;
-  --hue-orange-bg: #ffe8d6;
-  --hue-pink-fg: #b02a63;
-  --hue-pink-bg: #fde4ef;
+  --hue-teal-fg: #0b6f7f;
+  --hue-teal-bg: #e0f1f3;
+  --hue-orange-fg: #9c4a0b;
+  --hue-orange-bg: #fbeadb;
+  --hue-pink-fg: #a52a5e;
+  --hue-pink-bg: #fae6ee;
 
-  --area-chat: #2e8bff;
-  --area-issues: #e0557a;
-  --area-knowledge: #1aa37f;
-  --area-boards: #d89a00;
-  --area-agents: #0f9d8f;
-  --area-inbox: #ff8a4c;
+  /* Area tints, muted: project pages and empty states only. Navigation icons stay grey. */
+  --area-chat: #4f7fc0;
+  --area-issues: #b8596f;
+  --area-knowledge: #3f8f72;
+  --area-boards: #b0862a;
+  --area-agents: #3f8c86;
+  --area-inbox: #c4693a;
   --room-chat: var(--area-chat);
   --room-issues: var(--area-issues);
   --room-docs: var(--area-knowledge);
   --room-boards: var(--area-boards);
   --room-agents: var(--area-agents);
   --room-inbox: var(--area-inbox);
+
+  /* Identity: every person and agent keeps one hue (--h), drawn as oklch(L C h). Avatars, live dots and
+     work pills only. */
+  --id-l: 0.6;
+  --id-c: 0.15;
+  --idt-l: 0.5;
+  --tint-l: 0.955;
+  --tint-c: 0.035;
+
+  --log: #f7f7f5;
+  --term: #131312;
+  --term-foreground: #e4e4e1;
 
   --background: var(--paper);
   --foreground: var(--ink-900);
@@ -220,84 +246,88 @@
   --popover: var(--white);
   --popover-foreground: var(--ink-900);
   /* Accent as ink: links, tags, mention chips (text on its own 10% tint, and on a chat message's 6% tint).
-     A shade deeper than the brand accent so those reach 4.5:1. */
-  --primary: #5343f2;
-  /* Filled buttons and badges keep the brand accent. White text on it must stay readable (4.5:1). */
-  --primary-fill: var(--accent-500);
+     A shade deeper than accent text so those reach 4.5:1. */
+  --primary: #b5370c;
+  /* Filled buttons and badges: the brand orange as deep as white text on it allows (4.5:1). */
+  --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
-  --secondary: #f3f0ea;
-  --secondary-foreground: #241f2e;
-  --muted: #f4f1eb;
+  --secondary: var(--ink-50);
+  --secondary-foreground: var(--ink-900);
+  --muted: var(--ink-50);
   --muted-foreground: var(--ink-600);
-  --accent: var(--accent-50);
-  --accent-foreground: var(--accent-ink);
+  /* Hover and selection in lists and menus: neutral. Orange is kept for what waits on you. */
+  --accent: #f0f0ee;
+  --accent-foreground: var(--ink-900);
   --destructive: var(--danger-fg);
-  --border: rgb(23 20 31 / 0.09);
-  --input: rgb(23 20 31 / 0.13);
+  --border: rgb(28 28 27 / 0.08);
+  --input: rgb(28 28 27 / 0.14);
   --ring: var(--accent-500);
-  --chart-1: #5b4bff;
-  --chart-2: #2e8bff;
-  --chart-3: #12b886;
-  --chart-4: #ffc02e;
-  --chart-5: #ff4f7b;
+  --chart-1: #d4420e;
+  --chart-2: #4f7fc0;
+  --chart-3: #3f8f72;
+  --chart-4: #c9a03a;
+  --chart-5: #b8596f;
   --radius: 0.625rem;
   --sidebar: var(--ink-50);
-  --sidebar-foreground: #4a4453;
-  --sidebar-primary: var(--accent-500);
+  --sidebar-foreground: var(--ink-600);
+  --sidebar-primary: var(--primary-fill);
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: var(--white);
+  --sidebar-accent: rgb(28 28 27 / 0.06);
   --sidebar-accent-foreground: var(--ink-900);
-  --sidebar-border: rgb(23 20 31 / 0.08);
+  --sidebar-border: rgb(28 28 27 / 0.08);
   --sidebar-ring: var(--accent-500);
 
-  /* Two elevations: raised (lists, cards, menus) and panel (the content card). */
-  --elev-1: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.05), 0 6px 16px -8px rgb(23 20 31 / 0.12);
-  --elev-2: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.04), 0 8px 24px -12px rgb(23 20 31 / 0.12);
+  /* Raised things (cards, lists) and the work panel: a hairline, never a drop shadow. */
+  --elev-1: 0 0 0 1px rgb(28 28 27 / 0.08);
+  --elev-2: 0 0 0 1px rgb(28 28 27 / 0.08);
   --elev-raised: var(--elev-1);
   --elev-panel: var(--elev-2);
-  --glow: rgb(91 75 255 / 0.16);
+  /* Menus, popovers and dialogs float over the work, so they keep one soft shadow to read as on top. */
+  --elev-float: 0 0 0 1px rgb(28 28 27 / 0.1), 0 12px 32px -12px rgb(28 28 27 / 0.22);
+  --glow: rgb(234 71 17 / 0.16);
 }
 
 .dark {
-  /* Atlas dark: warm ink rather than grey, with the same hues a little lifted. */
-  --ink-900: #f2eff7;
-  --ink-800: #ece8f4;
-  --ink-700: #d3cee0;
-  --ink-600: #a39db0;
-  --ink-500: #8a8496;
-  --ink-400: #6e6878;
-  --ink-300: #433d4f;
-  --ink-200: #2c2739;
-  --ink-100: #26222e;
-  --ink-50: #1f1c26;
-  --paper: #1a1720;
-  --white: #1f1c26;
+  /* KRNL dark: near-black chrome, a lifted panel, the same orange a little lighter for text. */
+  --ink-900: #ededeb;
+  --ink-800: #dcdcd8;
+  --ink-700: #c4c4bf;
+  --ink-600: #a4a49f;
+  --ink-500: #85857f;
+  --ink-400: #6f6f6a;
+  --ink-300: #3d3d3a;
+  --ink-200: #2c2c2a;
+  --ink-100: #232322;
+  --ink-50: #1c1c1b;
+  --paper: #161615;
+  --white: #1a1a19;
+  --raised: #1c1c1b;
 
-  --accent-50: #2c2745;
-  --accent-100: #3a3360;
+  --accent-50: #2b1b14;
+  --accent-100: #3d2318;
   /* Accent text sits on dark grounds and on its own 10% tint (mention chips), so it is light enough for 4.5:1
      there. Filled controls use --primary-fill, which is darker, so white on them is readable too. */
-  --accent-500: #9488ff;
-  --accent-600: #a79eff;
-  --accent-ink: #e4e0ff;
+  --accent-500: #ff7d4a;
+  --accent-600: #ff9466;
+  --accent-ink: #ffc8ae;
 
-  --success-fg: #5fd4a8;
-  --success-bg: #12392c;
-  --warning-fg: #f3c25a;
-  --warning-bg: #3d300f;
-  --danger-fg: #ff7a8f;
-  --danger-bg: #3f1620;
-  --info-fg: #7fb2ff;
-  --info-bg: #142a4d;
+  --success-fg: #86c99f;
+  --success-bg: #15291d;
+  --warning-fg: #e8bd5f;
+  --warning-bg: #33280f;
+  --danger-fg: #f2675f;
+  --danger-bg: #3a1715;
+  --info-fg: #8db4ec;
+  --info-bg: #17253a;
 
-  --status-backlog-fg: #a39db0;
-  --status-backlog-bg: #26222e;
-  --status-todo-fg: #d3cee0;
-  --status-todo-bg: #2c2739;
+  --status-backlog-fg: var(--ink-600);
+  --status-backlog-bg: var(--ink-100);
+  --status-todo-fg: var(--ink-700);
+  --status-todo-bg: var(--ink-200);
   --status-progress-fg: var(--warning-fg);
   --status-progress-bg: var(--warning-bg);
-  --status-review-fg: #b4a8ff;
-  --status-review-bg: #2a2350;
+  --status-review-fg: #b7a8f0;
+  --status-review-bg: #262040;
   --status-done-fg: var(--success-fg);
   --status-done-bg: var(--success-bg);
   --status-blocked-fg: var(--danger-fg);
@@ -305,59 +335,68 @@
   --status-info-fg: var(--info-fg);
   --status-info-bg: var(--info-bg);
 
-  --hue-teal-fg: #6fd3e0;
-  --hue-teal-bg: #0f3138;
-  --hue-orange-fg: #ffb27a;
-  --hue-orange-bg: #3d2412;
-  --hue-pink-fg: #ff8fbf;
-  --hue-pink-bg: #3d1729;
+  --hue-teal-fg: #7fcbd6;
+  --hue-teal-bg: #12292d;
+  --hue-orange-fg: #f2ae7c;
+  --hue-orange-bg: #352015;
+  --hue-pink-fg: #f095bb;
+  --hue-pink-bg: #351825;
 
-  --area-chat: #5aa6ff;
-  --area-issues: #ff7a9a;
-  --area-knowledge: #3fd2a0;
-  --area-boards: #ffcf5a;
-  --area-agents: #4fd1c0;
-  --area-inbox: #ffa574;
+  --area-chat: #7ea6dc;
+  --area-issues: #d98a9c;
+  --area-knowledge: #74bea0;
+  --area-boards: #d6b264;
+  --area-agents: #72bab3;
+  --area-inbox: #e59a70;
+
+  --id-l: 0.74;
+  --id-c: 0.13;
+  --idt-l: 0.82;
+  --tint-l: 0.29;
+  --tint-c: 0.045;
+
+  --log: #0f0f0e;
 
   --background: var(--paper);
   --foreground: var(--ink-900);
   --card: var(--white);
   --card-foreground: var(--ink-900);
-  --popover: #231f2b;
+  --popover: #1e1e1d;
   --popover-foreground: var(--ink-900);
   --primary: var(--accent-500);
   /* The dark accent is light enough for text on dark grounds, too light under white text: fills use this. */
-  --primary-fill: #6655f0;
+  --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
-  --secondary: #2a2633;
-  --secondary-foreground: #ece8f4;
-  --muted: #26222e;
+  --secondary: var(--ink-100);
+  --secondary-foreground: var(--ink-900);
+  --muted: var(--ink-100);
   --muted-foreground: var(--ink-600);
-  --accent: var(--accent-50);
-  --accent-foreground: var(--accent-ink);
+  --accent: #252524;
+  --accent-foreground: var(--ink-900);
   --destructive: var(--danger-fg);
-  --border: rgb(255 255 255 / 0.08);
-  --input: rgb(255 255 255 / 0.12);
-  --ring: var(--accent-600);
-  --chart-1: #8f84ff;
-  --chart-2: #5aa6ff;
-  --chart-3: #3fd2a0;
-  --chart-4: #ffcf5a;
-  --chart-5: #ff7a9a;
-  --sidebar: #121016;
-  --sidebar-foreground: #bfb9ca;
+  --border: rgb(237 237 235 / 0.075);
+  --input: rgb(237 237 235 / 0.13);
+  --ring: var(--accent-500);
+  --chart-1: #ff7d4a;
+  --chart-2: #7ea6dc;
+  --chart-3: #74bea0;
+  --chart-4: #d6b264;
+  --chart-5: #d98a9c;
+  --sidebar: #0d0d0c;
+  --sidebar-foreground: var(--ink-600);
   --sidebar-primary: var(--primary-fill);
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: rgb(255 255 255 / 0.07);
-  --sidebar-accent-foreground: #f7f5fb;
-  --sidebar-border: rgb(255 255 255 / 0.07);
-  --sidebar-ring: var(--accent-600);
+  --sidebar-accent: rgb(237 237 235 / 0.07);
+  --sidebar-accent-foreground: var(--ink-900);
+  --sidebar-border: rgb(237 237 235 / 0.075);
+  --sidebar-ring: var(--accent-500);
 
-  --elev-1: 0 1px 0 0 rgb(255 255 255 / 0.05) inset, 0 0 0 1px rgb(255 255 255 / 0.08), 0 8px 24px -8px rgb(0 0 0 / 0.6);
-  --elev-2: 0 0 0 1px rgb(255 255 255 / 0.07), 0 1px 0 0 rgb(255 255 255 / 0.04) inset, 0 8px 24px -8px rgb(0 0 0 / 0.5);
+  --elev-1: 0 0 0 1px rgb(237 237 235 / 0.075);
+  --elev-2: 0 0 0 1px rgb(237 237 235 / 0.075);
   --elev-raised: var(--elev-1);
   --elev-panel: var(--elev-2);
-  --glow: rgb(123 109 255 / 0.22);
+  --elev-float: 0 0 0 1px rgb(237 237 235 / 0.1), 0 12px 32px -12px rgb(0 0 0 / 0.6);
+  --glow: rgb(255 125 74 / 0.2);
 }
 
 @layer base {
@@ -430,7 +469,7 @@
 /* BlockNote leaves 54px for its drag handle; on a phone there is none, so give the room to the text. */
 @media (max-width: 639px) { .bn-container .bn-editor { padding-inline: 12px; } }
 
-/* The content panel: full screen on a phone, a raised card beside the sidebar
+/* The work panel: full screen on a phone, one inset panel with a hairline beside the sidebar
    from md up. Pages size themselves to it with --shell-h. */
 [data-slot='sidebar-inset'] { --shell-h: 100dvh; }
 @media (min-width: 768px) {
@@ -441,6 +480,15 @@
     box-shadow: var(--elev-panel);
   }
 }
+
+/* Identity: a person's or agent's hue (--h, from src/lib/identity.ts), drawn at the theme's lightness and chroma.
+   A tint for avatars and work pills, a dot for who is live. */
+.id-tint {
+  color: oklch(var(--idt-l) var(--id-c) var(--h, 250));
+  background: oklch(var(--tint-l) var(--tint-c) var(--h, 250));
+  box-shadow: inset 0 0 0 1px oklch(var(--id-l) var(--id-c) var(--h, 250) / 0.3);
+}
+.id-dot { background: oklch(var(--id-l) var(--id-c) var(--h, 250)); }
 
 /* Thin, quiet scrollbars. */
 @layer base {

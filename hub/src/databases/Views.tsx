@@ -143,7 +143,7 @@ function GalleryCard({ row, props }: { row: DatabaseRow; props: ViewProps }) {
         <footer className="flex items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
           <span
             aria-hidden
-            className="grid size-5 place-items-center rounded-full bg-muted text-[10px] font-medium text-foreground"
+            className="grid size-5 place-items-center rounded-full bg-muted text-3xs font-medium text-foreground"
           >
             {ownerName ? ownerName.slice(0, 1).toUpperCase() : '–'}
           </span>

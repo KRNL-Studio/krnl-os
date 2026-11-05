@@ -37,7 +37,7 @@ export function Welcome() {
   return (
     <AuthFrame className="max-w-md">
       <div>
-        <h1 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+        <h1 className="font-display text-2xl leading-tight font-bold tracking-[-0.03em]">
           Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}
         </h1>
         <p className="mt-2 text-base leading-relaxed text-muted-foreground">

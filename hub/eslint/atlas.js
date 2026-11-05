@@ -146,6 +146,87 @@ const noSmoothScroll = {
   },
 };
 
+/**
+ * Every string in the app that could be a class list: literals and the fixed parts of template literals.
+ * A class is a class wherever it is written (className, cn(), cva(), a lookup table), so the rules below
+ * look at all of them rather than at className alone.
+ */
+function eachString(context, check) {
+  return {
+    Literal(node) {
+      if (typeof node.value === 'string') check(node, node.value);
+    },
+    TemplateElement(node) {
+      check(node, node.value.cooked ?? node.value.raw);
+    },
+  };
+}
+
+/** `text-[13px]`, `md:text-[1.75rem]!`: a font size off the scale. em sizes follow their parent and are allowed. */
+const OFF_SCALE = /(?<![\w-])(?:[\w-]+:)*text-\[(\d+(?:\.\d+)?(?:px|rem))\]/g;
+
+/**
+ * Text sizes come from the type scale in src/index.css. Pages had drifted to 26 sizes written as
+ * text-[11.5px], text-[12.5px], text-[1.75rem] and so on (KOB-166), so no two screens set the same
+ * line the same way.
+ */
+const typeScale = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Font sizes come from the type scale (text-2xs to text-2xl), never text-[Npx].' },
+    messages: {
+      found:
+        'text-[{{size}}] is off the type scale. Use text-2xs (11), text-xs (12), text-sm or text-base (13), text-md (15), text-lg (17), ' +
+        'text-xl (20) or text-2xl (28) from src/index.css; text-3xs (10) is for initials inside small avatars only.',
+    },
+    schema: [],
+  },
+  create(context) {
+    return eachString(context, (node, text) => {
+      for (const m of text.matchAll(OFF_SCALE)) context.report({ node, messageId: 'found', data: { size: m[1] } });
+    });
+  },
+};
+
+const PALETTE = 'red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|slate|gray|zinc|neutral|stone';
+const COLOUR_UTILITY = 'text|bg|border(?:-[xytrblse])?|ring|ring-offset|fill|stroke|from|via|to|outline|decoration|divide|caret|placeholder|accent';
+/** `bg-orange-500`, `dark:text-red-400/80`: a Tailwind palette colour. */
+const PALETTE_CLASS = new RegExp(`(?<![\\w-])(?:[\\w-]+:)*(?:${COLOUR_UTILITY})-(?:${PALETTE})-(?:50|[1-9]00|950)(?:/\\d+)?(?![\\w-])`, 'g');
+/** `bg-[#ea4711]`, `text-[rgb(0_0_0/0.5)]`: a colour written into the class. Token mixes such as bg-[color-mix(…var(--x)…)] are fine. */
+const LITERAL_COLOUR = new RegExp(`(?<![\\w-])(?:[\\w-]+:)*(?:${COLOUR_UTILITY})-\\[(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab)\\()`, 'g');
+
+/**
+ * Colours come from the tokens in src/index.css, which have a light and a dark value and are checked for
+ * contrast (tests/contrast-tokens.test.ts). A palette class such as text-orange-500 has one value for both
+ * themes and is checked by nothing: the releases pages used six of them for one orange (KOB-166).
+ */
+const tokenColours = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Colours in classes come from the design tokens, not the Tailwind palette or a literal.' },
+    messages: {
+      palette:
+        '{{name}} is a fixed palette colour with no dark value and no contrast check. Use a token from src/index.css: ' +
+        'text-danger-fg, bg-success-bg, text-warning-fg, text-accent-500, bg-brand, text-muted-foreground and so on.',
+      literal:
+        '{{name}}…] writes a colour into the class. Add a token to src/index.css (light and dark) and use its name.',
+    },
+    schema: [],
+  },
+  create(context) {
+    return eachString(context, (node, text) => {
+      for (const m of text.matchAll(PALETTE_CLASS)) context.report({ node, messageId: 'palette', data: { name: m[0] } });
+      for (const m of text.matchAll(LITERAL_COLOUR)) context.report({ node, messageId: 'literal', data: { name: m[0] } });
+    });
+  },
+};
+
 export default {
-  rules: { 'filter-after-limit': filterAfterLimit, 'enter-while-composing': enterWhileComposing, 'no-smooth-scroll': noSmoothScroll },
+  rules: {
+    'filter-after-limit': filterAfterLimit,
+    'enter-while-composing': enterWhileComposing,
+    'no-smooth-scroll': noSmoothScroll,
+    'type-scale': typeScale,
+    'token-colours': tokenColours,
+  },
 };

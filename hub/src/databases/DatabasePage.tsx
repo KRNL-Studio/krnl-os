@@ -40,7 +40,7 @@ import { TemplateMenu } from './Templates';
 import { Forms, WatchDatabase } from './Forms';
 import { TableGrid, type HiddenRows } from './TableGrid';
 import { OtherViews } from './Views';
-import { ConfirmDialog } from './Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { bulkBatches, type BulkEdit } from './bulk';
 import { requestForView } from '../../shared/databaseViewRequest';
 import { useRows, type RowSource } from './useRows';

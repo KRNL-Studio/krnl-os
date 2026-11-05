@@ -197,7 +197,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
             e.currentTarget.focus({ preventScroll: true });
             openPalette();
           }}
-          className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-sm text-muted-foreground shadow-raised transition-colors hover:text-foreground max-md:mt-0 max-md:h-11 max-md:gap-3 max-md:rounded-xl max-md:px-2.5 max-md:text-md dark:bg-white/[0.04]"
+          className="mt-1 mb-1 flex h-7.5 w-full items-center gap-2 rounded-md border border-border bg-background px-2 text-sm text-muted-foreground transition-colors hover:border-input hover:text-foreground max-md:mt-0 max-md:h-11 max-md:gap-3 max-md:rounded-lg max-md:px-2.5 max-md:text-md"
         >
           <Search className="size-3.5 max-md:size-[18px]" aria-hidden />
           <span className="flex-1 text-left">Search or jump to…</span>
@@ -209,25 +209,17 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>
-              <NavItem
-                to={`${base}/inbox`}
-                icon={InboxIcon}
-                tone="text-room-inbox!"
-                label="Inbox"
-                badge={inboxCount || undefined}
-              />
-              <NavItem to={`${base}/my-issues`} icon={CircleDot} tone="text-room-issues!" label="My issues" />
-              {general && (
-                <NavItem to={`${base}/chat/${general._id}`} icon={Hash} tone="text-room-chat!" label="general" />
-              )}
+              <NavItem to={`${base}/inbox`} icon={InboxIcon} label="Inbox" badge={inboxCount || undefined} />
+              <NavItem to={`${base}/my-issues`} icon={CircleDot} label="My issues" />
+              {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="general" />}
               {(atLeast(data.perms.docs, 'view') ||
                 data.projects.some((project) => atLeast(project.perms.docs, 'view'))) && (
-                <NavItem to={`${base}/docs`} icon={FileText} tone="text-room-docs!" label="Knowledge" />
+                <NavItem to={`${base}/docs`} icon={FileText} label="Knowledge" />
               )}
               {atLeast(data.perms.agents, 'view') && (
-                <NavItem to={`${base}/agents`} icon={Bot} tone="text-room-agents!" label="Agents" />
+                <NavItem to={`${base}/agents`} icon={Bot} label="Agents" />
               )}
-              <NavItem to={`${base}/history`} icon={History} tone="text-room-docs!" label="History" />
+              <NavItem to={`${base}/history`} icon={History} label="History" />
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
@@ -281,19 +273,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
   );
 }
 
-function NavItem({
-  to,
-  icon: Icon,
-  tone,
-  label,
-  badge,
-}: {
-  to: string;
-  icon: typeof InboxIcon;
-  tone: string;
-  label: string;
-  badge?: number;
-}) {
+function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof InboxIcon; label: string; badge?: number }) {
   const { pathname } = useLocation();
   const active = pathname === to || pathname.startsWith(to + '/');
   return (
@@ -302,7 +282,7 @@ function NavItem({
         isActive={active}
         render={<NavLink to={to} onPointerEnter={() => prefetchRoute(to)} onFocus={() => prefetchRoute(to)} />}
       >
-        <Icon className={tone} aria-hidden />
+        <Icon aria-hidden />
         <span>{label}</span>
       </SidebarMenuButton>
       {badge ? <SidebarMenuBadge aria-label={`${badge} unread`}>{badge}</SidebarMenuBadge> : null}
@@ -369,7 +349,7 @@ function ProjectItem({
                     />
                   }
                 >
-                  <t.icon className={t.tone} aria-hidden />
+                  <t.icon aria-hidden />
                   <span>{t.label}</span>
                 </SidebarMenuSubButton>
               </SidebarMenuSubItem>
@@ -390,21 +370,19 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
         render={
           <button
             type="button"
-            className="flex h-10 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 text-left transition-colors hover:bg-sidebar-accent max-md:h-11 max-md:w-auto max-md:max-w-full max-md:gap-2.5 max-md:px-1.5"
+            className="flex h-9 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left transition-colors hover:bg-sidebar-accent max-md:h-11 max-md:w-auto max-md:max-w-full max-md:gap-2.5"
             aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}
           />
         }
       >
         <span
-          className="flex size-6 shrink-0 items-center justify-center rounded-md max-md:size-7 text-xs font-semibold text-white shadow-[inset_0_1px_0_0_rgb(255_255_255/0.25),0_1px_2px_rgb(0_0_0/0.2)]"
-          style={{
-            background: `linear-gradient(160deg, color-mix(in oklch, ${data.workspace.color}, white 18%), ${data.workspace.color})`,
-          }}
+          className="flex size-5.5 shrink-0 items-center justify-center rounded-sm text-2xs font-semibold text-white max-md:size-7 max-md:text-xs"
+          style={{ background: data.workspace.color }}
           aria-hidden
         >
           {data.workspace.name.slice(0, 1).toUpperCase()}
         </span>
-        <span className="flex-1 truncate text-base font-semibold tracking-tight text-sidebar-accent-foreground max-md:flex-none max-md:text-md">
+        <span className="flex-1 truncate text-sm font-semibold tracking-[-0.01em] text-sidebar-accent-foreground max-md:flex-none max-md:text-md">
           {data.workspace.name}
         </span>
         <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />

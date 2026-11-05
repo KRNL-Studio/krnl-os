@@ -511,7 +511,7 @@ function DocumentPage() {
                   document.querySelector<HTMLElement>('.bn-editor')?.focus();
                 }
               }}
-              className="w-full bg-transparent px-3 font-(family-name:--doc-heading-font) max-sm:text-[2.25rem]! leading-[1.08] font-bold tracking-[-0.03em] placeholder:text-muted-foreground sm:px-[54px] sm:text-[2.375rem] [[data-doc-font=serif]_&]:tracking-[-0.015em]"
+              className="w-full bg-transparent px-3 font-(family-name:--doc-heading-font) max-sm:text-2xl! leading-[1.08] font-bold tracking-[-0.03em] placeholder:text-muted-foreground sm:px-[54px] sm:text-2xl [[data-doc-font=serif]_&]:tracking-[-0.015em]"
             />
             {remoteTitle !== null && (
               <div

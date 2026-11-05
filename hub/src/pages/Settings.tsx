@@ -22,7 +22,7 @@ import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { PermsEditor } from '@/shell/PermsEditor';
-import { ConfirmDialog } from '@/databases/Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportCard } from '@/export/ExportCard';
@@ -36,6 +36,7 @@ import { rowAction } from '@/lib/labels';
 import { reveal } from '@/lib/reveal';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
+import { cardVariants } from '@/components/ui/card';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -362,7 +363,7 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
 function MemberList({ rows, onEdit, ticks }: { rows: Row[]; onEdit?: (r: Row) => void; ticks?: Ticks }) {
   const w = useWorkspace();
   return (
-    <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" data-selecting={(ticks && ticks.checked.size > 0) || undefined}>
+    <ul className={cardVariants({ variant: 'list', className: 'animate-rise' })} data-selecting={(ticks && ticks.checked.size > 0) || undefined}>
       {rows.map((r) => (
         <li key={r.member._id} data-select-row className={cn('member-list-row flex items-center gap-3 px-3 py-2.5', ticks?.checked.has(r.member._id) && 'bg-accent')}>
           {ticks && (r.member._id === w.me._id ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={r.member._id} name={r.member.name} />)}
@@ -482,7 +483,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           {row.workspaceKey ? null : elevated ? (
             <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">Owners and admins can do everything, in every room.</p>
           ) : (
-            <div className="space-y-4 rounded-xl bg-card p-4 shadow-raised">
+            <div className={cardVariants({ variant: 'padded', className: 'space-y-4' })}>
               <div className="flex items-center justify-between gap-3">
                 <Label htmlFor="member-room">Room</Label>
                 <NativeSelect
@@ -571,7 +572,7 @@ function Codes() {
       <Button size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
         <Plus /> New code
       </Button>
-      <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+      <ul className={cardVariants({ variant: 'list', className: 'animate-rise mt-4' })}>
         {codes?.map((c) => {
           const dead = c.revoked || (c.expiresAt !== undefined && c.expiresAt < now) || (c.maxUses !== undefined && c.uses >= c.maxUses);
           return (
@@ -699,7 +700,7 @@ function AgentKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.l
   return (
     <>
       <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
-        <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" data-selecting={ticks.checked.size > 0 || undefined}>
+        <ul className={cardVariants({ variant: 'list', className: 'animate-rise' })} data-selecting={ticks.checked.size > 0 || undefined}>
           {keys?.map((k) => (
             <li key={k._id} data-select-row className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60', ticks.checked.has(k._id) && 'bg-accent')}>
               {k.revoked ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={k._id} name={k.label} />}
@@ -737,7 +738,7 @@ function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.ke
       <Button size="sm" aria-haspopup="dialog" onClick={() => setMaking(true)}>
         <Plus /> New key
       </Button>
-      <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" data-selecting={ticks.checked.size > 0 || undefined}>
+      <ul className={cardVariants({ variant: 'list', className: 'animate-rise mt-4' })} data-selecting={ticks.checked.size > 0 || undefined}>
         {keys?.map((k) => {
           const expired = k.expiresAt <= now;
           return (

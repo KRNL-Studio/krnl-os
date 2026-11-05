@@ -4,6 +4,7 @@ import { api } from '../../convex/_generated/api';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useWorkspace } from '@/shell/workspace';
 import { DueLabel, PriorityIcon, StatusIcon, STATUSES } from './meta';
+import { cardVariants } from '@/components/ui/card';
 
 export function MyIssues() {
   const w = useWorkspace();
@@ -21,7 +22,7 @@ export function MyIssues() {
         {rows && !rows.length ? (
           <Empty title="Nothing assigned to you">Issues you own, in every project, show up here.</Empty>
         ) : (
-          <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+          <ul className={cardVariants({ variant: 'list', className: 'animate-rise' })}>
             {sorted.map((r) => (
               <li key={r.issue._id}>
                 <Link to={`/w/${w.workspace._id}/p/${r.project._id}/issues/${r.issue._id}`} className="my-issue-row flex h-11 items-center gap-2 px-3 text-base hover:bg-muted/50">
