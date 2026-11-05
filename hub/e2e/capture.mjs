@@ -7,7 +7,8 @@ const heights = {390:844,375:667,430:932,360:780,844:390,667:375,932:430,780:360
 const widths = (process.env.WIDTHS || '390,1024,1440').split(',').map(Number);
 const themes = (process.env.THEMES || 'light,dark').split(',');
 const selected = process.env.SCREENS?.split(',');
-const dir = `/mnt/rog-data/Media/atlas-mobile/${phase}`;
+const dir = process.env.OUT || `/mnt/rog-data/Media/atlas-mobile/${phase}`;
+const baseURL = process.env.BASE_URL || 'http://localhost:3058';
 await mkdir(dir,{recursive:true});
 const browser = await ({webkit,chromium}[engine]).launch();
 const results=[];
@@ -15,7 +16,7 @@ const measurements = `${dir}/measurements-${engine}-${widths.join('-')}${selecte
 const saveMeasurements = () => writeFile(measurements, JSON.stringify(results, null, 2));
 try {
  for (const width of widths) for (const theme of themes) {
-  const context=await browser.newContext({viewport:{width,height:heights[width]||900},isMobile:width<768||heights[width]<500,hasTouch:width<768||heights[width]<500,colorScheme:theme,baseURL:'http://localhost:3058',reducedMotion:'reduce'});
+  const context=await browser.newContext({viewport:{width,height:heights[width]||900},isMobile:width<768||heights[width]<500,hasTouch:width<768||heights[width]<500,colorScheme:theme,baseURL,reducedMotion:'reduce'});
   await context.addInitScript(theme=>{localStorage.setItem('atlas.theme',theme);localStorage.setItem('atlas.issues.view','list')},theme);
   const page=await context.newPage(); page.setDefaultTimeout(15000);
   for (const screen of screens.filter(s=>!selected||selected.includes(s[0]))) {
