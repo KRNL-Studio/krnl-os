@@ -221,3 +221,41 @@ async fn a_machine_without_krnld_is_told_apart_from_one_whose_krnld_is_not_runni
         "{refused:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_the_config_names_is_offered_before_the_agents_other_keys() {
+    let Some(m) = Machine::start().await else { return };
+    let d = m.dir.display();
+    // The machine lets the stranger's key in only to run something else, as a forced command does.
+    let user = std::fs::read_to_string(m.dir.join("user.pub")).unwrap();
+    let stranger = std::fs::read_to_string(m.dir.join("stranger.pub")).unwrap();
+    let keys = format!("{}command=\"echo wrong-key; exit 9\" {}", user, stranger);
+    std::fs::write(m.dir.join("authorized_keys"), keys).unwrap();
+    // The config names the user's key by its public half alone, and the agent holds both, the
+    // stranger's first.
+    std::fs::copy(m.dir.join("user.pub"), m.dir.join("selector")).unwrap();
+    let socket = m.dir.join("agent.sock");
+    let _agent =
+        Running(Command::new("ssh-agent").arg("-D").arg("-a").arg(&socket).stdout(Stdio::null()).spawn().unwrap());
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("ssh-agent came up");
+    for key in ["stranger", "user"] {
+        let added = Command::new("ssh-add").arg("-q").arg(m.dir.join(key)).env("SSH_AUTH_SOCK", &socket).status();
+        assert!(added.unwrap().success(), "ssh-add {key}");
+    }
+    let me = std::env::var("USER").unwrap_or_else(|_| "nobody".into());
+    let config = format!(
+        "Host box\n  HostName 127.0.0.1\n  Port {}\n  User {me}\n  IdentityFile {d}/selector\n  IdentitiesOnly no\n\
+         \x20 IdentityAgent {d}/agent.sock\n  UserKnownHostsFile {d}/known_hosts\n  GlobalKnownHostsFile /dev/null\n",
+        m.port
+    );
+    std::fs::write(m.dir.join("ssh_config_agent"), config).unwrap();
+    let o = Options { config: Some(m.dir.join("ssh_config_agent")), ..m.options(Some(&m.fingerprint())) };
+    let c = reach(&o).await;
+    assert!(c.is_ok(), "signed in with the key the config names, not the stranger's: {:?}", c.err());
+}

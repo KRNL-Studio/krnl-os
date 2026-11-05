@@ -90,6 +90,34 @@ fn refuse(path: &Path, why: &str) -> io::Result<()> {
 /// folder others may write to must be sticky (like /tmp), so they cannot rename what is not
 /// theirs. A folder only this user's own group may write to is allowed, as systems that give each
 /// user a group of their own make them.
+/// Refuses a file whose contents another user could choose: it, or a link on the way to it,
+/// belongs to someone other than this user or root, it can be written by other users, or a
+/// folder on its path could be redirected (see `trusted_path`). A missing file is `NotFound`.
+#[cfg(unix)]
+pub(crate) fn trusted_file(file: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getgid(2) cannot fail and touches no memory.
+    let my_group = unsafe { libc::getgid() };
+    let mut at = std::path::absolute(file)?;
+    for _ in 0..40 {
+        let folder = at.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
+        trusted_path(&folder)?;
+        let meta = fs::symlink_metadata(&at)?;
+        if meta.uid() != uid() && meta.uid() != 0 {
+            return refuse(&at, "belongs to another user");
+        }
+        if meta.file_type().is_symlink() {
+            at = folder.join(fs::read_link(&at)?);
+            continue;
+        }
+        if meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != my_group) {
+            return refuse(&at, "can be changed by other users");
+        }
+        return Ok(());
+    }
+    refuse(file, "goes through too many links")
+}
+
 #[cfg(unix)]
 fn trusted_path(path: &Path) -> io::Result<()> {
     use std::ffi::OsString;
