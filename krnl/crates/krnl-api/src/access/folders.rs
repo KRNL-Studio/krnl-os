@@ -6,11 +6,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use krnl_core::{AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read};
 use serde_json::Value;
 
-use super::{device_for, id, is_admin, kind, once, own_perms, removed, take, text, Feature, Level};
+use super::{device_for, id, is_admin, kind, once, own_perms, removed, take, text, Access, Feature, Level, Perms};
 use crate::rpc::Ctx;
 
 pub const MAX_DEPTH: usize = 32;
@@ -176,4 +176,22 @@ pub fn folder_path(folders: &Folders, folder_id: Option<&str>) -> Option<String>
         f = text(folder, "parentId").and_then(|p| folders.get(p));
     }
     Some(names.join(" / ")).filter(|p| !p.is_empty())
+}
+
+/// Whether perms show a project at all: anything but agents. TS: folders.ts:59 `seesProject`
+pub fn sees_project(p: &Perms) -> bool {
+    [Feature::Chat, Feature::Issues, Feature::Docs, Feature::Boards].iter().any(|f| p.get(*f) != Level::None)
+}
+
+/// A folder the member can see, in `project_id` when one is named, or `not_found`. Until the
+/// folders module is ported it lives here, beside the access it checks. TS: folders.ts:68
+pub fn visible_folder(ac: &Access, folder_id: &str, project_id: Option<&str>) -> AppResult<Doc> {
+    let folders = ac.folders()?;
+    if let Some(f) = folders.get(folder_id) {
+        let in_project = project_id.is_none_or(|p| text(f, "projectId") == Some(p));
+        if in_project && ac.open(Some(id(f)))? && sees_project(&ac.perms(text(f, "projectId"))?) {
+            return Ok(f.clone());
+        }
+    }
+    Err(AppError::app("not_found", "No such folder"))
 }

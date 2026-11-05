@@ -2,8 +2,8 @@
 //! Ports of hub/convex/messages.ts, with the thread bookkeeping of lib/threads.ts, the mention parsing
 //! of lib/mentions.ts and what lib/purge.ts does to one message.
 //!
-//! This slice has one person, who owns the workspace. What posting and editing do for other people
-//! (their inbox, agents starting work) is left for the module's full port, and marked where it would go.
+//! What posting and editing do for other people (their inbox, agents starting work) is left for the
+//! module's full port, and marked where it would go.
 
 use std::collections::HashSet;
 
@@ -13,12 +13,15 @@ use krnl_store::{Doc, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::access::{in_workspace, member_of, perms_for, require_member, Level};
 use super::args::{args, id_arg, optional};
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::{fields, now_ms, str_of, Functions, Run};
+use crate::access::{
+    access, assert_can_at, device_for, folders_of, in_workspace, is_admin, lets, perms_at, require_member, seen_member,
+    sees_own, viewer_for, Feature, Folders, Level, Place,
+};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -52,20 +55,9 @@ const DELETE_MANY_MAX: usize = 100;
 /// How many live runs a refused purge counts before it says "or more" (lib/purge.ts `LIVE_RUNS_SHOWN`).
 const LIVE_RUNS_SHOWN: usize = 100;
 
-/// A member's chat level in a channel (`permsAt`): nothing in a project that is gone or being deleted
-/// (`liveProject`), otherwise their own level. Folders and per-project grants narrow it in today's
-/// backend; that comes with the access port, as with one owner they never narrow anything.
-fn chat_level(r: &Read, member: &Doc, channel: &Doc) -> AppResult<Level> {
-    if truthy(member.get("removed")) {
-        return Ok(Level::None);
-    }
-    if let Some(project) = channel.get("projectId").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-        let live = r.get(Table::Projects, project)?.is_some_and(|p| !truthy(p.get("deletingAt")));
-        if !live {
-            return Ok(Level::None);
-        }
-    }
-    Ok(perms_for(member).chat)
+/// A member's chat level in a channel, where it is filed (`permsAt`).
+fn chat_level(ctx: &Ctx, r: &Read, member: &Doc, channel: &Doc) -> AppResult<Level> {
+    Ok(perms_at(ctx, r, member, &Place::of(channel))?.chat)
 }
 
 /// What a channel's reader holds: the channel, the caller's membership and their chat level there.
@@ -78,8 +70,8 @@ struct Readable {
 /// Read access to a channel for the caller (`readable`), or None.
 fn readable(ctx: &Ctx, r: &Read, channel_id: &str) -> AppResult<Option<Readable>> {
     let Some(channel) = r.get(Table::Channels, channel_id)? else { return Ok(None) };
-    let Some((viewer, me)) = member_of(ctx, r, str_of(&channel, "workspaceId"))? else { return Ok(None) };
-    let chat = chat_level(r, me.get(), &channel)?;
+    let Some((viewer, me)) = seen_member(ctx, r, str_of(&channel, "workspaceId"))? else { return Ok(None) };
+    let chat = chat_level(ctx, r, me.get(), &channel)?;
     let may_read = |v: &Viewer, c: &Doc| in_workspace(v, c) && chat >= Level::View;
     let Some(channel) = check(&viewer, channel, &may_read) else { return Ok(None) };
     Ok(Some(Readable { channel, viewer, chat }))
@@ -209,10 +201,13 @@ struct Posted {
     nobody_told: bool,
 }
 
-/// Whether a member can see a channel on their own, so a mention there reaches them (`hears`). Their
-/// folders, and for an agent its device owner's folders, come with the access port.
-fn hears(r: &Read, member: &Doc, channel: &Doc) -> AppResult<bool> {
-    Ok(chat_level(r, member, channel)? >= Level::View)
+/// Whether a member can see a channel on their own, with no runs counted, so a mention there reaches
+/// them (`hears`). An agent's device owner must be let into its folders too, as when it is handed work.
+fn hears(ctx: &Ctx, r: &Read, folders: &Folders, member: &Doc, channel: &Doc) -> AppResult<bool> {
+    if !sees_own(r, folders, member, &Place::of(channel), Some(Feature::Chat))? {
+        return Ok(false);
+    }
+    Ok(str_of(member, "kind") != "agent" || lets(ctx, r, folders, Place::of(channel).folder_id.as_deref(), member)?)
 }
 
 /// Only an owner or admin chooses who sees what, and only a person can be let into a project's
@@ -230,7 +225,8 @@ struct Found {
     not_told: Vec<Value>,
 }
 
-fn mentions_in(w: &Write, me: &Doc, channel: &Doc, body: &str) -> AppResult<Found> {
+fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> AppResult<Found> {
+    let folders = folders_of(ctx, w, str_of(me, "workspaceId"))?;
     let mut out = Found::default();
     for raw in mention_ids(body) {
         let Some(m) = w.get(Table::Members, &raw)? else { continue };
@@ -243,7 +239,7 @@ fn mentions_in(w: &Write, me: &Doc, channel: &Doc, body: &str) -> AppResult<Foun
         if truthy(m.get("archivedAt")) {
             continue;
         }
-        if hears(w, &m, channel)? {
+        if hears(ctx, w, &folders, &m, channel)? {
             out.hear.push(m);
         } else {
             out.not_told.push(json!({ "canShare": can_share(me, &m, channel), "id": m["_id"], "name": m["name"] }));
@@ -289,32 +285,32 @@ fn note_reply(w: &Write, viewer: &Viewer, root: &Doc, author_id: &str, at: i64) 
 }
 
 /// Who hears a question that mentions nobody who can see it (`askees`): everyone else in the thread
-/// it was asked in. A person asking the room is told that nobody heard.
-fn askees(w: &Write, me: &Doc, channel: &Doc, voices: &[String]) -> AppResult<Vec<Doc>> {
+/// it was asked in. An agent asking outside a thread asks the person it works for: whoever started
+/// its run, or else its device's owner. A person asking the room is told that nobody heard.
+fn askees(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, voices: &[String]) -> AppResult<Vec<Doc>> {
+    let folders = folders_of(ctx, w, str_of(me, "workspaceId"))?;
     let mut out = Vec::new();
     for id in voices.iter().filter(|id| id.as_str() != str_of(me, "_id")) {
         let Some(x) = w.get(Table::Members, id)? else { continue };
-        if !truthy(x.get("removed")) && !truthy(x.get("archivedAt")) && hears(w, &x, channel)? {
+        if !truthy(x.get("removed")) && !truthy(x.get("archivedAt")) && hears(ctx, w, &folders, &x, channel)? {
             out.push(x);
         }
     }
-    // An agent asking outside a thread asks whoever started its run or its device's owner: left for the agents port.
+    if !out.is_empty() || str_of(me, "kind") != "agent" {
+        return Ok(out);
+    }
+    // `send` names no run, so the person is the device's owner.
+    let Some(device) = device_for(ctx, w, me)? else { return Ok(out) };
+    if !truthy(device.owner.get("removed")) && hears(ctx, w, &folders, &device.owner, channel)? {
+        out.push(device.owner.clone());
+    }
     Ok(out)
 }
 
-fn is_admin(member: &Doc) -> bool {
-    matches!(str_of(member, "role"), "owner" | "admin")
-}
-
-/// Comment access to chat in a channel (`assertCanAt(..., 'chat', 'comment')`), which posting,
-/// editing, resolving and deleting all need.
-fn need_comment(w: &Write, me: &Doc, channel: &Doc) -> AppResult<()> {
-    // The channel's folder must be open to the member: folders come with the access port.
-    if chat_level(w, me, channel)? < Level::Comment {
-        // A workspace waiting to be deleted says so instead (`assertOpen`): that comes with the deletion port.
-        return Err(AppError::app("forbidden", "You need comment access to chat here"));
-    }
-    Ok(())
+/// Comment access to chat where a channel is filed (`assertCanAt(..., 'chat', 'comment', noun)`),
+/// which posting, editing, resolving and deleting all need.
+fn need_comment(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, noun: &str) -> AppResult<()> {
+    assert_can_at(ctx, w, me, &Place::of(channel), Feature::Chat, Level::Comment, noun)
 }
 
 /// Nothing changes in an archived channel (`archivedText`). Its messages can still be deleted.
@@ -329,8 +325,8 @@ fn not_archived(channel: &Doc) -> AppResult<()> {
 }
 
 /// Post as a member (`postMessage`), and say what the post did not reach. Permission is checked here.
-fn post_message(w: &Write, viewer: &Viewer, me: &Doc, channel: &Doc, a: SendArgs) -> AppResult<Posted> {
-    need_comment(w, me, channel)?;
+fn post_message(ctx: &Ctx, w: &Write, viewer: &Viewer, me: &Doc, channel: &Doc, a: SendArgs) -> AppResult<Posted> {
+    need_comment(ctx, w, me, channel, "channel")?;
     not_archived(channel)?;
     let body = js_trim(&a.body);
     if body.is_empty() {
@@ -352,7 +348,7 @@ fn post_message(w: &Write, viewer: &Viewer, me: &Doc, channel: &Doc, a: SendArgs
         };
     }
 
-    let found = mentions_in(w, me, channel, body)?;
+    let found = mentions_in(ctx, w, me, channel, body)?;
     let now = now_ms() as i64;
     let me_id = str_of(me, "_id");
     let kind = match a.kind {
@@ -393,7 +389,7 @@ fn post_message(w: &Write, viewer: &Viewer, me: &Doc, channel: &Doc, a: SendArgs
     }
     let mut nobody_told = false;
     if a.needs_reply == Some(true) && told.len() == 1 {
-        let asked = askees(w, me, channel, &voices)?;
+        let asked = askees(ctx, w, me, channel, &voices)?;
         for x in &asked {
             // Their "asked a question" entry is left for the inbox port.
             push_once(&mut told, str_of(x, "_id"));
@@ -418,8 +414,8 @@ fn send_as(ctx: &Ctx, w: &Write, a: SendArgs) -> AppResult<Posted> {
     }
     let channel =
         w.get(Table::Channels, &a.channel_id)?.ok_or_else(|| AppError::app("not_found", "No such channel"))?;
-    let (viewer, me) = require_member(ctx, w, str_of(&channel, "workspaceId"))?;
-    post_message(w, &viewer, me.get(), &channel, a)
+    let me = require_member(ctx, w, str_of(&channel, "workspaceId"))?;
+    post_message(ctx, w, &viewer_for(&me), &me, &channel, a)
 }
 
 /// Send a message: its id. The app uses `deliver`; the seed script and tests use this.
@@ -445,13 +441,12 @@ struct Own {
 fn own(ctx: &Ctx, w: &Write, id: &str) -> AppResult<Own> {
     let gone = || AppError::app("not_found", "That message is gone");
     let m = w.get(Table::Messages, id)?.ok_or_else(gone)?;
-    let (viewer, me) = require_member(ctx, w, str_of(&m, "workspaceId"))?;
-    let me = me.into_inner();
+    let me = require_member(ctx, w, str_of(&m, "workspaceId"))?;
     let channel = match w.get(Table::Channels, str_of(&m, "channelId"))? {
-        Some(c) if chat_level(w, &me, &c)? >= Level::View => c,
+        Some(c) if chat_level(ctx, w, &me, &c)? >= Level::View => c,
         _ => return Err(gone()),
     };
-    Ok(Own { m, viewer, me, channel })
+    Ok(Own { m, viewer: viewer_for(&me), me, channel })
 }
 
 /// Whether a message was deleted (`isDeleted`). A root deleted before `deletedAt` existed is known by its words.
@@ -482,7 +477,7 @@ pub fn edit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if is_deleted(&m) {
         return Err(AppError::app("bad_request", "That message was deleted, so it cannot be edited"));
     }
-    need_comment(w, &me, &channel)?;
+    need_comment(ctx, w, &me, &channel, "message")?;
     not_archived(&channel)?;
     let clean = js_trim(&body);
     if clean.is_empty() {
@@ -491,7 +486,7 @@ pub fn edit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if js_len(clean) > MAX_BODY {
         return Err(AppError::app("bad_request", "That message is too long"));
     }
-    let found = mentions_in(w, &me, &channel, clean)?;
+    let found = mentions_in(ctx, w, &me, &channel, clean)?;
     w.patch(
         Table::Messages,
         &id,
@@ -520,7 +515,7 @@ pub fn resolve(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let ResolveArgs { id, resolved } = args(a)?;
     id_arg(&id, Table::Messages, "id")?;
     let Own { me, channel, .. } = own(ctx, w, &id)?;
-    need_comment(w, &me, &channel)?;
+    need_comment(ctx, w, &me, &channel, "message")?;
     not_archived(&channel)?;
     w.patch(Table::Messages, &id, fields(json!({ "resolved": resolved })))?;
     Ok(Value::Null)
@@ -540,7 +535,7 @@ pub fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if str_of(&m, "authorId") != str_of(&me, "_id") && !is_admin(&me) {
         return Err(AppError::app("forbidden", "You can only delete your own messages"));
     }
-    need_comment(w, &me, &channel)?;
+    need_comment(ctx, w, &me, &channel, "message")?;
     remove_message(w, &viewer, &m)?;
     Ok(Value::Null)
 }
@@ -560,12 +555,13 @@ pub fn remove_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     for id in &ids {
         id_arg(id, Table::Messages, "ids")?;
     }
-    let (viewer, me) = require_member(ctx, w, &workspace_id)?;
-    let me = me.into_inner();
+    let me = require_member(ctx, w, &workspace_id)?;
+    let viewer = viewer_for(&me);
     if ids.len() > DELETE_MANY_MAX {
         return Err(AppError::app("bad_request", format!("ids: delete at most {DELETE_MANY_MAX} messages at once")));
     }
     let anyones = is_admin(&me);
+    let can = access(ctx, w, &me);
     let mut deleted = 0;
     let mut skipped = Vec::new();
     let mut seen = HashSet::new();
@@ -576,7 +572,7 @@ pub fn remove_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             None => None,
         };
         let chat = match &channel {
-            Some(c) => chat_level(w, &me, c)?,
+            Some(c) => can.at(&Place::of(c))?.chat,
             None => Level::None,
         };
         let skip = match &m {

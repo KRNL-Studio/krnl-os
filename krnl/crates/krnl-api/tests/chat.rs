@@ -1040,16 +1040,20 @@ async fn who_may_change_or_delete_a_message() {
     mutation(&app, "messages:remove", json!({ "id": first })).await;
     assert!(!exists(&app, Table::Messages, &first));
 
-    // A member deletes only their own.
+    // A member deletes only their own. A member sees and writes in chat only by a grant.
     patch(&app, Table::Members, &me, json!({ "role": "member" }));
+    let level =
+        |chat: &str| json!({ "agents": "none", "boards": "none", "chat": chat, "docs": "none", "issues": "none" });
+    let grant = insert(&app, Table::Grants, json!({ "workspaceId": ws, "memberId": me, "perms": level("comment") }));
     let second = theirs("second");
     let remove = refused(&app, "messages:remove", json!({ "id": second })).await;
     assert_eq!(remove, json!({ "code": "forbidden", "message": "You can only delete your own messages" }));
     let many = mutation(&app, "messages:removeMany", json!({ "ids": [second], "workspaceId": ws })).await;
     assert_eq!(many, json!({ "deleted": 0, "skipped": [{ "id": second, "reason": "not yours" }] }));
 
-    // A guest reads but cannot write, their own messages included.
+    // A guest who may read but not write cannot change their own messages either.
     patch(&app, Table::Members, &me, json!({ "role": "guest" }));
+    patch(&app, Table::Grants, &grant, json!({ "perms": level("view") }));
     let need = json!({ "code": "forbidden", "message": "You need comment access to chat here" });
     assert_eq!(refused(&app, "messages:edit", json!({ "body": "x", "id": mine })).await, need);
     assert_eq!(refused(&app, "messages:resolve", json!({ "id": mine, "resolved": true })).await, need);

@@ -8,7 +8,6 @@
 //! modules share lives in the helper modules: `args` (validators), `js` (JavaScript's values),
 //! `access` (membership and levels), `people` (authors and mentions) and `paging`.
 
-pub mod access;
 pub mod args;
 pub mod js;
 pub mod paging;

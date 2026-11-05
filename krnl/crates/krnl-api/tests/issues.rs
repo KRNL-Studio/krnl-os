@@ -710,38 +710,69 @@ async fn family_choices_and_assignees() {
     assert_eq!(l.query("issues:parentChoices", json!({ "issueId": six })).await[0]["status"], json!("todo"));
 
     assert_eq!(l.query("issues:assignable", json!({ "projectId": project })).await, json!([me]));
-    // People before agents, and nobody removed or archived.
+    // People before agents, and nobody removed or archived. Each may view issues across the workspace, as a member
+    // with no grant may not.
     let (agent, second) = l
         .app
         .store
         .write(|w| {
-            let agent = w.insert(
-                Table::Members,
-                obj(json!({ "workspaceId": ws, "kind": "agent", "name": "Scout", "role": "member" })),
+            let member = |w: &krnl_store::Write, m: Value, grant: bool| -> anyhow::Result<String> {
+                let id = w.insert(Table::Members, obj(m))?;
+                if grant {
+                    let perms =
+                        json!({ "agents": "view", "boards": "view", "chat": "view", "docs": "view", "issues": "view" });
+                    w.insert(Table::Grants, obj(json!({ "workspaceId": ws, "memberId": id, "perms": perms })))?;
+                }
+                Ok(id)
+            };
+            // An agent reaches no further than the owner of the device it runs on.
+            let key = w.insert(
+                Table::ApiKeys,
+                obj(json!({ "workspaceId": ws, "label": "mac", "tokenHash": "h", "hint": "x", "createdBy": me,
+                            "revoked": false, "perms": { "agents": "edit", "boards": "edit", "chat": "edit",
+                            "docs": "edit", "issues": "edit" } })),
             )?;
-            w.insert(
-                Table::Members,
-                obj(
-                    json!({ "workspaceId": ws, "kind": "agent", "name": "Retired", "role": "member", "archivedAt": 1 }),
-                ),
+            let on_device = json!({ "runtime": "local", "createdBy": me, "keyId": key });
+            let agent = member(
+                w,
+                json!({ "workspaceId": ws, "kind": "agent", "name": "Scout", "role": "member", "agent": on_device }),
+                true,
             )?;
-            w.insert(
-                Table::Members,
-                obj(json!({ "workspaceId": ws, "kind": "human", "name": "Gone", "role": "member", "removed": true })),
+            member(
+                w,
+                json!({ "workspaceId": ws, "kind": "agent", "name": "Retired", "role": "member", "archivedAt": 1,
+                        "agent": on_device }),
+                true,
             )?;
-            let second = w.insert(
-                Table::Members,
-                obj(json!({ "workspaceId": ws, "kind": "human", "name": "Second", "role": "member" })),
+            member(
+                w,
+                json!({ "workspaceId": ws, "kind": "human", "name": "Gone", "role": "member", "removed": true }),
+                true,
             )?;
+            member(w, json!({ "workspaceId": ws, "kind": "human", "name": "Unseeing", "role": "member" }), false)?;
+            let second =
+                member(w, json!({ "workspaceId": ws, "kind": "human", "name": "Second", "role": "member" }), true)?;
             Ok((agent, second))
         })
         .unwrap();
     assert_eq!(l.query("issues:assignable", json!({ "projectId": project })).await, json!([me, second, agent]));
-    let folder = krnl_core::new_id(Table::Folders);
+    // A folder open to the project lets everyone in; one that cannot be found lets in only owners and admins.
+    let open = l
+        .app
+        .store
+        .write(|w| {
+            w.insert(
+                Table::Folders,
+                obj(json!({ "workspaceId": ws, "projectId": project, "name": "Open", "order": 1 })),
+            )
+        })
+        .unwrap();
     assert_eq!(
-        l.query("issues:assignable", json!({ "projectId": project, "folderId": folder })).await,
+        l.query("issues:assignable", json!({ "projectId": project, "folderId": open })).await,
         json!([me, second, agent])
     );
+    let missing = krnl_core::new_id(Table::Folders);
+    assert_eq!(l.query("issues:assignable", json!({ "projectId": project, "folderId": missing })).await, json!([me]));
 }
 
 /// The steps a person took on today's backend's board, and the ranks and revisions it gave each card after each.

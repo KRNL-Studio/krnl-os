@@ -2,15 +2,22 @@
 //! my inbox badge and the presence room. Ports of hub/convex/users.ts, workspaces.ts, projects.ts,
 //! channels.ts, members.ts, inbox.ts and presence.ts.
 
+use std::collections::HashMap;
+
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Order, Read, Write};
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::access::{in_workspace, member_of, perms_for, require_member, viewer_of, write_member};
 use super::args::{args, id_arg, no_args, optional};
+use super::js::truthy;
 use super::{fields, str_of, Functions, Run};
+use crate::access::{
+    access, ask_page, assert_can_at, assert_open, current_members, directory_of, in_workspace, perms_for,
+    require_member, seen_member, viewer_for, viewer_of, visible_folder, visible_project_ids, Feature, Level, Perms,
+    Place, FOLDER_LIMIT,
+};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -175,37 +182,67 @@ fn shown_project(mut p: Doc) -> Doc {
     p
 }
 
+fn by_order(a: &Visible<Doc>, b: &Visible<Doc>) -> std::cmp::Ordering {
+    a.get()["order"].as_f64().unwrap_or(0.0).total_cmp(&b.get()["order"].as_f64().unwrap_or(0.0))
+}
+
+/// A string field that is set: TS reads a missing or empty one as falsy.
+fn set<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
+    d.get(field).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
 pub fn workspaces_get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let workspace_id = workspace_args(a)?;
-    let Some((viewer, me)) = member_of(ctx, r, &workspace_id)? else { return Ok(Visible::empty()) };
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return Ok(Visible::empty()) };
     let Some(workspace) = r
         .get(Table::Workspaces, &workspace_id)?
         .and_then(|w| check(&viewer, w, &|v: &Viewer, w: &Doc| v.membership(str_of(w, "_id")).is_some()))
     else {
         return Ok(Visible::empty());
     };
-    let perms = perms_for(me.get());
+    let visible = visible_project_ids(ctx, r, me.get())?;
+    // Today's walk is by_workspaceId_and_order; this store reads them in creation order and sorts.
     let (mut projects, _) = r
         .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
-        .visible_page(&viewer, &in_workspace, 500);
-    projects
-        .sort_by(|a, b| a.get()["order"].as_f64().unwrap_or(0.0).total_cmp(&b.get()["order"].as_f64().unwrap_or(0.0)));
-    let project_ids: Vec<String> = projects.iter().map(|p| str_of(p.get(), "_id").to_owned()).collect();
-    let projects: Vec<Visible<Value>> =
-        projects.into_iter().map(|p| p.map(|p| json!({ "perms": perms, "project": shown_project(p) }))).collect();
+        .visible_page(&viewer, &|v: &Viewer, p: &Doc| in_workspace(v, p) && visible.has(str_of(p, "_id")), 500);
+    projects.sort_by(by_order);
+    let mut perms_of: HashMap<String, Perms> = HashMap::new();
+    for p in &projects {
+        let id = str_of(p.get(), "_id");
+        perms_of.insert(id.to_owned(), perms_for(ctx, r, me.get(), Some(id))?);
+    }
+    let wide = perms_for(ctx, r, me.get(), None)?;
+    let opens = access(ctx, r, me.get()).opens()?;
     let open_channel = |v: &Viewer, c: &Doc| {
+        let p = match set(c, "projectId") {
+            Some(pid) => perms_of.get(pid),
+            None => Some(&wide),
+        };
         in_workspace(v, c)
-            && !c.contains_key("archivedAt")
-            && c.get("projectId").and_then(Value::as_str).is_none_or(|p| project_ids.iter().any(|x| x == p))
+            && !truthy(c.get("archivedAt"))
+            && p.is_some_and(|p| p.chat != Level::None)
+            && opens.open(set(c, "folderId"))
     };
-    let (channels, _) = r
-        .scan(Table::Channels, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
-        .visible_page(&viewer, &open_channel, 1000);
-    let (folders, _) = r.scan(Table::Folders, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?.visible_page(
-        &viewer,
-        &in_workspace,
-        1000,
-    );
+    let channel_range =
+        Index::get(Table::Channels, "by_workspaceId_and_projectId")?.eq("workspaceId", workspace_id.as_str());
+    let (channels, _) = r.walk(&channel_range, Order::Asc, None)?.visible_page(&viewer, &open_channel, 1000);
+    // The folders under each project in the sidebar: those in projects I can see, that let me in.
+    let in_sidebar = |v: &Viewer, f: &Doc| {
+        in_workspace(v, f)
+            && set(f, "projectId").is_some_and(|p| perms_of.contains_key(p))
+            && opens.open(Some(str_of(f, "_id")))
+    };
+    let folder_range =
+        Index::get(Table::Folders, "by_workspaceId_and_projectId_and_order")?.eq("workspaceId", workspace_id.as_str());
+    let (mut folders, _) = r.walk(&folder_range, Order::Asc, None)?.visible_page(&viewer, &in_sidebar, FOLDER_LIMIT);
+    folders.sort_by(by_order);
+    let projects: Vec<Visible<Value>> = projects
+        .into_iter()
+        .map(|p| {
+            let perms = perms_of[str_of(p.get(), "_id")];
+            p.map(|p| json!({ "perms": perms, "project": shown_project(p) }))
+        })
+        .collect();
     let projects = Visible::from_rows(projects).flatten();
     let channels = Visible::from_rows(channels).flatten();
     let folders = Visible::from_rows(folders).flatten();
@@ -215,7 +252,7 @@ pub fn workspaces_get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 "channels": channels,
                 "folders": folders,
                 "me": me,
-                "perms": perms,
+                "perms": wide,
                 "projects": projects,
                 "workspace": workspace,
             })
@@ -225,7 +262,7 @@ pub fn workspaces_get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 pub fn workspaces_visit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let workspace_id = workspace_args(a)?;
-    let me = write_member(ctx, w, &workspace_id)?;
+    let me = require_member(ctx, w, &workspace_id)?;
     if let Some(user_id) = me.get("userId").and_then(Value::as_str) {
         if let Some(user) = w.get(Table::Users, user_id)? {
             if str_of(&user, "lastWorkspaceId") != workspace_id {
@@ -280,7 +317,7 @@ struct CreateProjectArgs {
 pub fn projects_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let CreateProjectArgs { workspace_id, name, color } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
-    let me = write_member(ctx, w, &workspace_id)?;
+    let me = require_member(ctx, w, &workspace_id)?;
     if str_of(&me, "role") == "guest" {
         return Err(AppError::app("forbidden", "Guests cannot create projects"));
     }
@@ -288,7 +325,8 @@ pub fn projects_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if clean.is_empty() {
         return Err(AppError::app("bad_request", "Give the project a name"));
     }
-    let viewer = Viewer { user_id: str_of(&me, "userId").to_owned(), memberships: Default::default() };
+    assert_open(w, &workspace_id)?;
+    let viewer = viewer_for(&me);
     let (existing, _) = w
         .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
         .visible_page(&viewer, &|_: &Viewer, _: &Doc| true, 10_000);
@@ -331,17 +369,25 @@ pub fn channels_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if let Some(p) = &project_id {
         id_arg(p, Table::Projects, "projectId")?;
     }
-    // Putting the channel in its folder comes with the folders port.
     if let Some(f) = &folder_id {
         id_arg(f, Table::Folders, "folderId")?;
     }
-    let me = write_member(ctx, w, &workspace_id)?;
+    let me = require_member(ctx, w, &workspace_id)?;
     if let Some(p) = &project_id {
         match w.get(Table::Projects, p)? {
             Some(p) if str_of(&p, "workspaceId") == workspace_id => {}
             _ => return Err(AppError::app("not_found", "No such project")),
         }
-    } else if str_of(&me, "role") == "guest" {
+    }
+    if let Some(f) = &folder_id {
+        let Some(p) = &project_id else {
+            return Err(AppError::app("bad_request", "Only things in a project go in its folders"));
+        };
+        visible_folder(&access(ctx, w, &me), f, Some(p))?;
+    }
+    let place = Place { project_id: project_id.clone(), folder_id: folder_id.clone() };
+    assert_can_at(ctx, w, &me, &place, Feature::Chat, Level::Edit, "folder")?;
+    if project_id.is_none() && str_of(&me, "role") == "guest" {
         return Err(AppError::app("forbidden", "Guests cannot add workspace channels"));
     }
     let lowered = name.trim().to_lowercase();
@@ -354,21 +400,28 @@ pub fn channels_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if n.is_empty() {
         return Err(AppError::app("bad_request", "Give the channel a name"));
     }
-    let viewer = Viewer { user_id: str_of(&me, "userId").to_owned(), memberships: Default::default() };
-    let pid = project_id.clone().map(Value::String).unwrap_or(Value::Null);
-    let (siblings, _) = w
-        .scan(Table::Channels, &[("workspaceId", json!(workspace_id)), ("projectId", pid)], Order::Asc, None)?
-        .visible_page(&viewer, &|_: &Viewer, c: &Doc| !c.contains_key("archivedAt"), 200);
-    // #general is in every room; any other clash can be renamed away.
+    // A room's channel names are its own (`assertNameFree`). Only names you can see clash: one in a
+    // folder you are not in, or an archived one, may share it. #general always clashes.
     if n == "general" {
         return Err(AppError::app("conflict", format!("#{n} already exists here")));
     }
-    if siblings.iter().any(|c| str_of(c.get(), "name") == n) {
-        return Err(AppError::app("conflict", format!("#{n} already exists here. Rename one of them first.")));
+    let pid = project_id.clone().map(Value::String).unwrap_or(Value::Null);
+    let (siblings, _) = w
+        .scan(Table::Channels, &[("workspaceId", json!(workspace_id)), ("projectId", pid)], Order::Asc, None)?
+        .visible_page(&viewer_for(&me), &in_workspace, 200);
+    let ac = access(ctx, w, &me);
+    for c in &siblings {
+        let c = c.get();
+        if str_of(c, "name") == n && !truthy(c.get("archivedAt")) && ac.open(set(c, "folderId"))? {
+            return Err(AppError::app("conflict", format!("#{n} already exists here. Rename one of them first.")));
+        }
     }
     let mut doc = fields(json!({ "workspaceId": workspace_id, "name": n }));
     if let Some(p) = project_id {
         doc.insert("projectId".into(), json!(p));
+    }
+    if let Some(f) = folder_id {
+        doc.insert("folderId".into(), json!(f));
     }
     if let Some(t) = topic {
         doc.insert("topic".into(), json!(t.chars().take(200).collect::<String>()));
@@ -378,18 +431,16 @@ pub fn channels_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 
 pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let workspace_id = workspace_args(a)?;
-    let Some((viewer, _)) = member_of(ctx, r, &workspace_id)? else { return Ok(Visible::empty()) };
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!([])));
+    };
+    // A guest sees only the people and agents of their projects (lib/directory.ts).
+    let sees = directory_of(ctx, r, me.get())?;
     let mut out = Vec::new();
     for kind in ["human", "agent"] {
-        let current = |v: &Viewer, m: &Doc| {
-            in_workspace(v, m)
-                && str_of(m, "kind") == kind
-                && m.get("removed") != Some(&Value::Bool(true))
-                && !m.contains_key("archivedAt")
-        };
-        let (rows, _) = r
-            .scan(Table::Members, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
-            .visible_page(&viewer, &current, 500);
+        // Members this caller may not see are passed over without using up the 500.
+        let seen = |m: &Doc| sees.as_ref().map_or(Ok(true), |d| d.sees(ctx, r, m));
+        let (rows, _) = ask_page(current_members(r, &workspace_id, kind, false)?, &viewer, seen, 500)?;
         for m in rows {
             let avatar = match m.get().get("userId").and_then(Value::as_str) {
                 Some(u) => r.get(Table::Users, u)?.and_then(|u| u.get("avatarUrl").cloned()),
@@ -411,11 +462,14 @@ pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// own messages, so in this slice it is always empty; the read is still made, so the badge would
 /// update when sync brings someone else's mention.
 fn my_notifications(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Option<(Viewer, Vec<Visible<Doc>>)>> {
-    let Some((viewer, me)) = member_of(ctx, r, workspace_id)? else { return Ok(None) };
-    let mine = |v: &Viewer, n: &Doc| in_workspace(v, n) && !n.contains_key("doneAt") && !n.contains_key("readAt");
-    let (rows, _) = r
-        .scan(Table::Notifications, &[("recipientId", me.get()["_id"].clone())], Order::Desc, None)?
-        .visible_page(&viewer, &mine, 200);
+    let Some((viewer, me)) = seen_member(ctx, r, workspace_id)? else { return Ok(None) };
+    // Nothing about what is now in a folder I cannot see (`seesNotice`), skipped as the walk goes.
+    let ac = access(ctx, r, me.get());
+    let mine = |n: &Doc| -> AppResult<bool> {
+        Ok(!n.contains_key("doneAt") && !n.contains_key("readAt") && ac.sees_notice(n)?)
+    };
+    let walk = r.scan(Table::Notifications, &[("recipientId", me.get()["_id"].clone())], Order::Desc, None)?;
+    let (rows, _) = ask_page(walk, &viewer, mine, 200)?;
     Ok(Some((viewer, rows)))
 }
 
@@ -468,7 +522,9 @@ pub fn presence_room(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     if !krnl_core::id::is_id_of(&room_id, Table::Workspaces) {
         return Err(AppError::app("bad_request", "Unknown room"));
     }
-    let (_, me) = require_member(ctx, r, &room_id)?;
+    let Some((_, me)) = seen_member(ctx, r, &room_id)? else {
+        return Err(AppError::app("forbidden", "You are not in this workspace"));
+    };
     let topic = ctx.app.topics.topic(&format!("presence:{room_id}"), &format!("p{room_id}"));
     let pass = ctx.app.presence.pass(&topic, str_of(me.get(), "_id"));
     let key = ctx.app.presence.public_jwk();
@@ -478,7 +534,9 @@ pub fn presence_room(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// A list that is empty in a local workspace, after the caller's membership is checked so a
 /// stranger learns nothing.
 fn nothing_listed(ctx: &Ctx, r: &Read, workspace_id: &str) -> Reply {
-    let Some((_, me)) = member_of(ctx, r, workspace_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
+    let Some((_, me)) = seen_member(ctx, r, workspace_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!([])));
+    };
     Ok(me.map(|_| json!([])))
 }
 

@@ -23,6 +23,19 @@ pub struct Closed {
     pub ids: HashSet<String>,
 }
 
+/// Which folders a member may open (`Access::open`), with everything it needs already read.
+pub struct Opens {
+    closed: Arc<Closed>,
+    folders: Arc<Folders>,
+}
+
+impl Opens {
+    pub fn open(&self, folder_id: Option<&str>) -> bool {
+        let Some(fid) = folder_id.filter(|f| !f.is_empty()) else { return true };
+        self.closed.all || (self.folders.get(fid).is_some() && !self.closed.ids.contains(fid))
+    }
+}
+
 pub struct Access<'a> {
     ctx: &'a Ctx<'a>,
     r: &'a Read<'a>,
@@ -101,6 +114,11 @@ impl Access<'_> {
             return Ok(true);
         }
         Ok(self.folders()?.get(fid).is_some() && !c.ids.contains(fid))
+    }
+
+    /// `open`, read once, for a check that cannot fail: a walk's policy.
+    pub fn opens(&self) -> AppResult<Opens> {
+        Ok(Opens { closed: self.closed()?, folders: self.folders()? })
     }
 
     /// The perms for one thing where it is filed: none at all inside a folder that shuts them out.
