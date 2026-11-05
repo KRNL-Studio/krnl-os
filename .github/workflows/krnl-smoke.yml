@@ -5,7 +5,8 @@ name: Desktop smoke
 # to either runs it.
 on:
   pull_request:
-    # labeled: adding the "mac smoke" label runs the Mac job on that pull request.
+    # labeled: adding the "mac smoke" label runs the Mac job on any pull request. A label event runs
+    # nothing else, and no other label runs anything.
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
@@ -23,9 +24,10 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request replaces its run still in progress. Runs on main all finish.
+# A new push to a pull request replaces its run still in progress. Runs on main all finish. A label's
+# run is in a group of its own, so labelling a pull request never cancels the run for its code.
 concurrency:
-  group: krnl-smoke-${{ github.event.pull_request.number || github.sha }}
+  group: krnl-smoke-${{ github.event.pull_request.number || github.sha }}-${{ github.event.label.name || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -33,8 +35,32 @@ env:
 
 # Third-party actions are pinned to a commit, as in krnl-ci.yml.
 jobs:
+  # Whether a pull request changes the shell or the keychain code, where a Mac breaks first.
+  changes:
+    name: changes
+    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mac: ${{ steps.files.outputs.mac }}
+    steps:
+      - name: Does it change krnl-desktop or krnl-keys
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENDPOINT: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
+        run: |
+          files=$(gh api --paginate "$ENDPOINT" --jq '.[].filename')
+          if grep -qE '^krnl/crates/(krnl-desktop|krnl-keys)/' <<< "$files"; then mac=true; else mac=false; fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+          echo "Mac smoke: $mac"
+
   linux:
     name: desktop smoke (linux)
+    # Labelling a pull request leaves its code as it was, already tested here.
+    if: github.event.action != 'labeled'
     runs-on: blacksmith-2vcpu-ubuntu-2604
     defaults:
       run:
@@ -50,12 +76,13 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
-      # The app's libraries, and for --own-keyring: a private D-Bus session, a GNOME keyring and Xvfb.
+      # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
+      # dbus-send), a GNOME keyring and Xvfb.
       - name: Install WebKitGTK, a keyring and a virtual display
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config \
-            dbus-daemon gnome-keyring xvfb xauth
+            dbus-daemon dbus-bin gnome-keyring xvfb xauth
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
@@ -70,14 +97,22 @@ jobs:
       - name: Build the app, with the smoke feature
         run: cargo build -p krnl-desktop --features smoke --locked
       - name: Smoke test
-        run: node tools/smoke.mjs --bin target/debug/krnl-desktop --own-keyring
+        run: node tools/smoke.mjs --bin target/debug/krnl-desktop
 
-  # Mac minutes cost ten Linux minutes, so this runs on main, on demand, and on a pull request labelled
-  # "mac smoke", not on every pull request. The runner's login keychain is unlocked, and the app opens
-  # its window on the runner's screen.
+  # Mac minutes cost ten Linux minutes, so this runs on main, on demand, on every pull request that
+  # changes krnl-desktop or krnl-keys, and on one labelled "mac smoke" (when the label is added, and on
+  # each push while it is on). Not on every pull request. The runner's login keychain is unlocked, and
+  # the app opens its window on the runner's screen.
   mac:
     name: desktop smoke (mac)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac smoke')
+    needs: changes
+    # !cancelled(): run although `changes` was skipped, as it is on main and on demand.
+    if: >-
+      !cancelled() && (
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && needs.changes.outputs.mac == 'true') ||
+      (contains(github.event.pull_request.labels.*.name, 'mac smoke') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'mac smoke')))
     runs-on: macos-15
     defaults:
       run:

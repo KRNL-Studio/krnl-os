@@ -4,27 +4,29 @@
    again on the same database, and reads them back. That covers the shell, the keychain, the
    encrypted database, the core and the UI together, and shows that a write survives a restart.
 
-     node krnl/tools/smoke.mjs --bin PATH [--own-keyring] [--timeout 120] [--keep] [--out FILE]
+     node krnl/tools/smoke.mjs --bin PATH [--timeout 120] [--keep] [--out FILE]
 
-   PATH is the app built with the `smoke` feature, which prints the core's address and launch token:
-     cargo build -p krnl-desktop --features smoke
+   PATH is the app built with the `smoke` feature (cargo build -p krnl-desktop --features smoke). The
+   test launches it with `--smoke PROFILE --db PATH`: a new database, and a keychain profile of its own
+   for each run, so it never touches your database or your key. Only then does the app print the
+   core's address and launch token, which the test calls the core with.
 
-   The app needs a display and the OS keychain. It keeps the database key under the keychain's
-   "default" profile: it uses the key already there, or makes one.
+   On Linux the app gets a private D-Bus session that starts nothing, a throwaway GNOME keyring,
+   a virtual display (Xvfb) and its own data folders, so a run touches neither your keyring nor your
+   screen. The keyring survives between the two launches, as it would across a reboot. On a Mac the
+   app uses the login keychain and opens its window on the screen, and the test deletes the run's
+   keychain entry afterwards.
 
-   --own-keyring (Linux) gives the app a private D-Bus session, a throwaway GNOME keyring, a virtual
-   display (Xvfb) and its own data folders, so the run touches neither your keyring nor your screen.
-   CI runs it this way. The keyring survives between the two launches, as it would across a reboot.
+   --keep leaves the temporary folder (the database, and on Linux the keyring) for a look. */
 
-   --keep leaves the temporary folder (the database, and with --own-keyring the keyring) for a look. */
-
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 function usage(why) {
-  console.error(`${why}\nusage: smoke.mjs --bin PATH [--own-keyring] [--timeout SECONDS] [--keep] [--out FILE]`);
+  console.error(`${why}\nusage: smoke.mjs --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
   process.exit(2);
 }
 
@@ -35,20 +37,25 @@ const opt = (name) => {
   if (argv[i + 1] === undefined || argv[i + 1].startsWith('--')) usage(`${name} needs a value`);
   return argv[i + 1];
 };
-const KNOWN = new Set(['--bin', '--own-keyring', '--timeout', '--keep', '--out']);
+const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a)) usage(`unknown option ${a}`);
 const BIN = opt('--bin');
-const OWN_KEYRING = argv.includes('--own-keyring');
 const TIMEOUT = Number(opt('--timeout') ?? 120) * 1000;
 const KEEP = argv.includes('--keep');
 const OUT = opt('--out');
 if (!BIN) usage('--bin is required');
 if (!fs.existsSync(BIN)) usage(`no app at ${BIN}`);
 if (!(TIMEOUT > 0)) usage('--timeout must be a number of seconds');
-if (OWN_KEYRING && process.platform !== 'linux') usage('--own-keyring is for Linux; on a Mac the app uses the login keychain');
+if (!['linux', 'darwin'].includes(process.platform)) usage('the smoke test runs on Linux and macOS');
+const ISOLATED = process.platform === 'linux';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-'));
 const DB = path.join(dir, 'krnl.db');
+// The keychain profile the app keeps this run's database key under: new each run, never the person's.
+const PROFILE = `smoke-${randomBytes(6).toString('hex')}`;
+// Where the Linux wrapper writes the throwaway keyring daemon's process id. The daemon leaves its
+// process group, so quitting waits for it by this id.
+const KEYRING_PID = path.join(dir, 'keyring.pid');
 
 // The marks the app logs while it starts (krnl::timing), in the order they come.
 const MARKS = [
@@ -60,11 +67,13 @@ const MARKS = [
   ['firstAnswer', /first answer at (\d+) ms/],
 ];
 
-/** The app's environment. With --own-keyring, everything it keeps lives under the temporary folder. */
+/** The app's environment. On Linux, everything it and its helpers keep lives under the temporary folder. */
 function environment() {
   const env = { ...process.env, RUST_LOG: 'info', NO_COLOR: '1', KRNL_NAME: 'Smoke Test' };
-  if (!OWN_KEYRING) return env;
-  for (const [name, sub] of [['HOME', 'home'], ['XDG_DATA_HOME', 'data'], ['XDG_CONFIG_HOME', 'config'], ['XDG_CACHE_HOME', 'cache'], ['XDG_RUNTIME_DIR', 'run']]) {
+  if (!ISOLATED) return env;
+  env.SMOKE_KEYRING_PID = KEYRING_PID;
+  // TMPDIR too: xvfb-run keeps its Xauthority file in a folder of its own there.
+  for (const [name, sub] of [['HOME', 'home'], ['XDG_DATA_HOME', 'data'], ['XDG_CONFIG_HOME', 'config'], ['XDG_CACHE_HOME', 'cache'], ['XDG_RUNTIME_DIR', 'run'], ['TMPDIR', 'tmp']]) {
     env[name] = path.join(dir, sub);
     fs.mkdirSync(env[name], { recursive: true, mode: 0o700 });
   }
@@ -101,13 +110,20 @@ function busConfig() {
   return file;
 }
 
-/** The command that runs the app: as it is, or inside a private bus with a throwaway keyring and a virtual display. */
+/** The command that runs the app: on a Mac as it is, on Linux inside a private bus with a throwaway keyring and a virtual display. */
 function command() {
-  const app = [BIN, '--db', DB];
-  if (!OWN_KEYRING) return app;
+  const app = [BIN, '--db', DB, '--smoke', PROFILE];
+  if (!ISOLATED) return app;
   // gnome-keyring-daemon --unlock makes the login keyring on the first launch, with this password,
-  // and unlocks it on the second. It leaves with the bus when the app quits.
-  const inside = 'echo -n smoke | gnome-keyring-daemon --components=secrets --daemonize --unlock >/dev/null && exec xvfb-run -a "$@"';
+  // and unlocks it on the second. It can return before it has taken its name on the bus, and this
+  // bus starts nothing on demand, so the app waits for the name. The daemon leaves with the bus.
+  const inside = `echo -n smoke | gnome-keyring-daemon --components=secrets --daemonize --unlock >/dev/null || exit 1
+i=0
+until dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true'; do
+  i=$((i + 1)); if [ $i -ge 100 ]; then echo 'the keyring did not come up on the bus' >&2; exit 1; fi; sleep 0.1
+done
+dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets | awk '/uint32/ { print $2 }' > "$SMOKE_KEYRING_PID"
+exec xvfb-run -a "$@"`;
   return ['dbus-run-session', `--config-file=${busConfig()}`, '--', 'sh', '-c', inside, 'sh', ...app];
 }
 
@@ -175,41 +191,55 @@ function launch(label) {
   });
 }
 
-/** Quit the app and everything it started, and wait until it has gone. */
-function quit(run) {
-  return new Promise((resolve) => {
-    if (run.exited) return resolve();
-    const group = -run.child.pid;
-    const force = setTimeout(() => {
-      try {
-        process.kill(group, 'SIGKILL');
-      } catch {
-        // Gone already.
-      }
-    }, 15_000);
-    run.child.once('exit', () => {
-      clearTimeout(force);
-      running = null;
-      resolve();
-    });
-    try {
-      process.kill(group, 'SIGTERM');
-    } catch {
-      clearTimeout(force);
-      resolve();
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+};
+const kill = (pid, signal) => {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Gone already.
+  }
+};
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Quit the app and everything it started, and wait until every one of those processes has gone,
+    so the next launch never meets the last one's database lock, display or keyring. */
+async function quit(run) {
+  const group = -run.child.pid;
+  const keyring = ISOLATED ? Number(fs.readFileSync(KEYRING_PID, { encoding: 'utf8', flag: 'a+' }).trim()) || null : null;
+  const left = () => alive(group) || (keyring !== null && alive(keyring));
+  kill(group, 'SIGTERM');
+  for (let waited = 0; left(); waited += 100) {
+    if (waited === 15_000) {
+      kill(group, 'SIGKILL');
+      if (keyring !== null) kill(keyring, 'SIGKILL');
     }
-  });
+    if (waited === 20_000) throw new Error(`the ${run.label} launch's processes would not quit`);
+    await pause(100);
+  }
+  running = null;
+}
+
+/** On a Mac, delete this run's database key from the login keychain. Linux's keyring goes with the folder. */
+function forgetKey() {
+  if (ISOLATED) return;
+  try {
+    execFileSync('security', ['delete-generic-password', '-s', 'KRNL OS', '-a', `database-key:${PROFILE}`], { stdio: 'ignore' });
+  } catch {
+    // No key was made.
+  }
 }
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
-    if (running) {
-      try {
-        process.kill(-running.pid, 'SIGKILL');
-      } catch {
-        // Gone already.
-      }
-    }
+    if (running) kill(-running.pid, 'SIGKILL');
+    forgetKey();
     process.exit(130);
   });
 }
@@ -219,6 +249,7 @@ async function call(run, kind, fn, args) {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${run.token}` },
     body: JSON.stringify({ calls: [{ kind, path: fn, args }] }),
+    signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw new Error(`${fn}: HTTP ${res.status}`);
   const answer = (await res.json()).results?.[0];
@@ -247,7 +278,7 @@ async function readBack(run, wrote) {
 }
 
 const marksOf = (run) => MARKS.map(([name]) => `${name} ${run.marks[name] ?? '?'} ms`).join(', ');
-const report = { bin: BIN, ownKeyring: OWN_KEYRING, launches: [], wrote: null, before: null, after: null, passed: false };
+const report = { bin: BIN, platform: process.platform, isolated: ISOLATED, launches: [], wrote: null, before: null, after: null, passed: false };
 let failure = null;
 
 try {
@@ -293,14 +324,9 @@ try {
   console.error(`smoke test failed: ${e.message}`);
   const lines = e.run?.lines ?? [];
   if (lines.length) console.error(`the app's last lines:\n${lines.slice(-40).map((l) => `  ${l.replace(/"token":"[0-9a-f]+"/, '"token":"…"')}`).join('\n')}`);
-  if (running) {
-    try {
-      process.kill(-running.pid, 'SIGKILL');
-    } catch {
-      // Gone already.
-    }
-  }
+  if (running) kill(-running.pid, 'SIGKILL');
 }
+forgetKey();
 
 if (OUT) fs.writeFileSync(OUT, JSON.stringify(report, null, 1));
 if (KEEP) console.log(`kept ${dir}`);
