@@ -103,7 +103,9 @@ async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
 fn main() -> Result<()> {
     let started = Instant::now();
     krnl_api::limit_heaps();
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
     tauri::Builder::default()

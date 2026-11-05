@@ -26,10 +26,17 @@ pub fn viewer_of(r: &Read, user: &Doc) -> AppResult<Viewer> {
     let mut memberships = HashMap::new();
     let all = r.scan(Table::Members, &[("userId", json!(user_id))], krnl_store::Order::Asc, None)?;
     // Every membership of one person: the walk is bounded by how many workspaces they are in.
-    let (rows, _) = all.visible_page(&Viewer { user_id: user_id.clone(), memberships: HashMap::new() }, &|_: &Viewer, m: &Doc| m.get("removed") != Some(&Value::Bool(true)), 1000);
+    let (rows, _) = all.visible_page(
+        &Viewer { user_id: user_id.clone(), memberships: HashMap::new() },
+        &|_: &Viewer, m: &Doc| m.get("removed") != Some(&Value::Bool(true)),
+        1000,
+    );
     for m in rows {
         let m = m.into_inner();
-        memberships.insert(str_of(&m, "workspaceId").to_owned(), Membership { member_id: str_of(&m, "_id").to_owned(), role: role_of(str_of(&m, "role")) });
+        memberships.insert(
+            str_of(&m, "workspaceId").to_owned(),
+            Membership { member_id: str_of(&m, "_id").to_owned(), role: role_of(str_of(&m, "role")) },
+        );
     }
     Ok(Viewer { user_id, memberships })
 }
@@ -110,7 +117,10 @@ mod tests {
         assert!(Level::Edit >= Level::Comment && Level::Comment >= Level::View && Level::View >= Level::None);
         assert!(Level::View < Level::Comment);
         let guest = json!({ "role": "guest" }).as_object().unwrap().clone();
-        assert_eq!(serde_json::to_value(perms_for(&guest)).unwrap(), json!({ "agents": "view", "boards": "view", "chat": "view", "docs": "view", "issues": "view" }));
+        assert_eq!(
+            serde_json::to_value(perms_for(&guest)).unwrap(),
+            json!({ "agents": "view", "boards": "view", "chat": "view", "docs": "view", "issues": "view" })
+        );
         let owner = json!({ "role": "owner" }).as_object().unwrap().clone();
         assert_eq!(perms_for(&owner).chat.name(), "edit");
     }

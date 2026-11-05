@@ -52,14 +52,23 @@ impl<'c> Write<'c> {
             self.store.clock.lock().unwrap().observe(hlc);
             let Some(table) = Table::from_number(op.table) else { continue };
             // Already here (sent twice, or came back by another path).
-            let seen: Option<i64> = self.conn.prepare_cached("select 1 from ops where hlc = ?1")?.query_row([&op.hlc], |r| r.get(0)).optional()?;
+            let seen: Option<i64> = self
+                .conn
+                .prepare_cached("select 1 from ops where hlc = ?1")?
+                .query_row([&op.hlc], |r| r.get(0))
+                .optional()?;
             if seen.is_some() {
                 continue;
             }
-            let gone: Option<i64> =
-                self.conn.prepare_cached("select 1 from ops where id = ?1 and field = ?2 limit 1")?.query_row([&op.id, TOMBSTONE], |r| r.get(0)).optional()?;
-            let newest: Option<String> =
-                self.conn.prepare_cached("select max(hlc) from ops where id = ?1 and field = ?2")?.query_row([&op.id, &op.field], |r| r.get(0))?;
+            let gone: Option<i64> = self
+                .conn
+                .prepare_cached("select 1 from ops where id = ?1 and field = ?2 limit 1")?
+                .query_row([&op.id, TOMBSTONE], |r| r.get(0))
+                .optional()?;
+            let newest: Option<String> = self
+                .conn
+                .prepare_cached("select max(hlc) from ops where id = ?1 and field = ?2")?
+                .query_row([&op.id, &op.field], |r| r.get(0))?;
             // Kept even when it changes nothing here, so it is not applied twice and sync passes it on.
             self.log(&hlc, table, &op.id, &op.field, op.value.as_ref())?;
             if gone.is_some() {
@@ -112,17 +121,30 @@ impl Store {
     /// This device's changes after `seq` in its log, oldest first, and the last seq returned.
     pub fn ops_since(&self, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)> {
         self.read(|r| {
-            let mut stmt = r.conn().prepare_cached("select seq, hlc, tbl, id, field, value from ops where seq > ?1 order by seq limit ?2")?;
+            let mut stmt = r.conn().prepare_cached(
+                "select seq, hlc, tbl, id, field, value from ops where seq > ?1 order by seq limit ?2",
+            )?;
             let mut last = seq;
             let ops = stmt
                 .query_map(rusqlite::params![seq, limit as i64], |row| {
                     let value: Option<String> = row.get(5)?;
-                    Ok((row.get::<_, i64>(0)?, Op { hlc: row.get(1)?, table: row.get(2)?, id: row.get(3)?, field: row.get(4)?, value: value.and_then(|v| serde_json::from_str(&v).ok()) }))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        Op {
+                            hlc: row.get(1)?,
+                            table: row.get(2)?,
+                            id: row.get(3)?,
+                            field: row.get(4)?,
+                            value: value.and_then(|v| serde_json::from_str(&v).ok()),
+                        },
+                    ))
                 })?
-                .map(|r| r.map(|(s, op)| {
-                    last = s;
-                    op
-                }))
+                .map(|r| {
+                    r.map(|(s, op)| {
+                        last = s;
+                        op
+                    })
+                })
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((ops, last))
         })
@@ -150,7 +172,9 @@ mod tests {
     fn two_devices_offline_converge() {
         let a = Store::open(&temp_db("sync-a"), &[5u8; 32]).unwrap();
         let b = Store::open(&temp_db("sync-b"), &[6u8; 32]).unwrap();
-        let id = a.write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo", "priority": 3})))).unwrap();
+        let id = a
+            .write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo", "priority": 3}))))
+            .unwrap();
         sync(&a, &b);
         assert_eq!(b.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["title"], "Ship it");
 
@@ -181,10 +205,16 @@ mod tests {
             for a_sends_first in [false, true] {
                 let a = Store::open(&temp_db("delete-a"), &[5u8; 32]).unwrap();
                 let b = Store::open(&temp_db("delete-b"), &[6u8; 32]).unwrap();
-                let id = a.write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo"})))).unwrap();
+                let id =
+                    a.write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo"})))).unwrap();
                 sync(&a, &b);
                 let delete = || assert!(a.write(|w| w.delete(Table::Issues, &id)).unwrap().is_some());
-                let edit = || drop(b.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "Ship it now", "priority": 1})))).unwrap());
+                let edit = || {
+                    drop(
+                        b.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "Ship it now", "priority": 1}))))
+                            .unwrap(),
+                    )
+                };
                 if edit_after_delete {
                     delete();
                     std::thread::sleep(std::time::Duration::from_millis(3));
@@ -203,7 +233,11 @@ mod tests {
                 }
                 sync(&a, &b);
                 for device in [&a, &b] {
-                    assert_eq!(device.read(|r| r.get(Table::Issues, &id)).unwrap(), None, "edit after delete: {edit_after_delete}, A first: {a_sends_first}");
+                    assert_eq!(
+                        device.read(|r| r.get(Table::Issues, &id)).unwrap(),
+                        None,
+                        "edit after delete: {edit_after_delete}, A first: {a_sends_first}"
+                    );
                 }
             }
         }

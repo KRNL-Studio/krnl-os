@@ -45,7 +45,11 @@ pub fn pick_color(seed: &str) -> &'static str {
 
 /// "Vale by ResumeGuru" -> "VAL" (lib/colors.ts projectKey).
 pub fn project_key(name: &str) -> String {
-    let upper: String = name.to_uppercase().chars().map(|c| if c.is_ascii_uppercase() || c.is_ascii_digit() { c } else { ' ' }).collect();
+    let upper: String = name
+        .to_uppercase()
+        .chars()
+        .map(|c| if c.is_ascii_uppercase() || c.is_ascii_digit() { c } else { ' ' })
+        .collect();
     let words: Vec<&str> = upper.split_whitespace().collect();
     match words.len() {
         0 => "PRJ".into(),
@@ -77,7 +81,9 @@ pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let name = Some(id.name.as_str())
         .filter(|n| !n.is_empty())
         .map(str::to_owned)
-        .or_else(|| hint.name.as_deref().map(|n| n.trim().chars().take(60).collect::<String>()).filter(|n| !n.is_empty()))
+        .or_else(|| {
+            hint.name.as_deref().map(|n| n.trim().chars().take(60).collect::<String>()).filter(|n| !n.is_empty())
+        })
         .or_else(|| id.email.split('@').next().filter(|s| !s.is_empty()).map(str::to_owned))
         .unwrap_or_else(|| "Someone".into());
     let email = Some(id.email.clone()).filter(|e| !e.is_empty()).or(hint.email);
@@ -129,13 +135,19 @@ pub fn workspaces_mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some(user) = ctx.user(r)? else { return Ok(Visible::empty()) };
     let viewer = viewer_of(r, &user)?;
     let walk = r.scan(Table::Members, &[("userId", json!(viewer.user_id))], Order::Asc, None)?;
-    let (rows, _) = walk.visible_page(&viewer, &|v: &Viewer, m: &Doc| str_of(m, "userId") == v.user_id && m.get("removed") != Some(&Value::Bool(true)), 100);
+    let (rows, _) = walk.visible_page(
+        &viewer,
+        &|v: &Viewer, m: &Doc| str_of(m, "userId") == v.user_id && m.get("removed") != Some(&Value::Bool(true)),
+        100,
+    );
     let mut out = Vec::new();
     for m in rows {
         let m = m.into_inner();
         if let Some(ws) = r.get(Table::Workspaces, str_of(&m, "workspaceId"))? {
             if let Some(ws) = check(&viewer, ws, &|v: &Viewer, w: &Doc| v.membership(str_of(w, "_id")).is_some()) {
-                out.push(ws.map(|w| json!({ "_id": w["_id"], "color": w["color"], "name": w["name"], "role": m["role"] })));
+                out.push(
+                    ws.map(|w| json!({ "_id": w["_id"], "color": w["color"], "name": w["name"], "role": m["role"] })),
+                );
             }
         }
     }
@@ -166,32 +178,49 @@ fn shown_project(mut p: Doc) -> Doc {
 pub fn workspaces_get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let workspace_id = workspace_args(a)?;
     let Some((viewer, me)) = member_of(ctx, r, &workspace_id)? else { return Ok(Visible::empty()) };
-    let Some(workspace) = r.get(Table::Workspaces, &workspace_id)?.and_then(|w| check(&viewer, w, &|v: &Viewer, w: &Doc| v.membership(str_of(w, "_id")).is_some())) else {
+    let Some(workspace) = r
+        .get(Table::Workspaces, &workspace_id)?
+        .and_then(|w| check(&viewer, w, &|v: &Viewer, w: &Doc| v.membership(str_of(w, "_id")).is_some()))
+    else {
         return Ok(Visible::empty());
     };
     let perms = perms_for(me.get());
-    let (mut projects, _) = r.scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?.visible_page(&viewer, &in_workspace, 500);
-    projects.sort_by(|a, b| a.get()["order"].as_f64().unwrap_or(0.0).total_cmp(&b.get()["order"].as_f64().unwrap_or(0.0)));
+    let (mut projects, _) = r
+        .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
+        .visible_page(&viewer, &in_workspace, 500);
+    projects
+        .sort_by(|a, b| a.get()["order"].as_f64().unwrap_or(0.0).total_cmp(&b.get()["order"].as_f64().unwrap_or(0.0)));
     let project_ids: Vec<String> = projects.iter().map(|p| str_of(p.get(), "_id").to_owned()).collect();
-    let projects: Vec<Visible<Value>> = projects.into_iter().map(|p| p.map(|p| json!({ "perms": perms, "project": shown_project(p) }))).collect();
+    let projects: Vec<Visible<Value>> =
+        projects.into_iter().map(|p| p.map(|p| json!({ "perms": perms, "project": shown_project(p) }))).collect();
     let open_channel = |v: &Viewer, c: &Doc| {
-        in_workspace(v, c) && !c.contains_key("archivedAt") && c.get("projectId").and_then(Value::as_str).is_none_or(|p| project_ids.iter().any(|x| x == p))
+        in_workspace(v, c)
+            && !c.contains_key("archivedAt")
+            && c.get("projectId").and_then(Value::as_str).is_none_or(|p| project_ids.iter().any(|x| x == p))
     };
-    let (channels, _) = r.scan(Table::Channels, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?.visible_page(&viewer, &open_channel, 1000);
-    let (folders, _) = r.scan(Table::Folders, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?.visible_page(&viewer, &in_workspace, 1000);
+    let (channels, _) = r
+        .scan(Table::Channels, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
+        .visible_page(&viewer, &open_channel, 1000);
+    let (folders, _) = r.scan(Table::Folders, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?.visible_page(
+        &viewer,
+        &in_workspace,
+        1000,
+    );
     let projects = Visible::from_rows(projects).flatten();
     let channels = Visible::from_rows(channels).flatten();
     let folders = Visible::from_rows(folders).flatten();
-    Ok(workspace.zip(me).zip(projects).zip(channels).zip(folders).map(|((((workspace, me), projects), channels), folders)| {
-        json!({
-            "channels": channels,
-            "folders": folders,
-            "me": me,
-            "perms": perms,
-            "projects": projects,
-            "workspace": workspace,
-        })
-    }))
+    Ok(workspace.zip(me).zip(projects).zip(channels).zip(folders).map(
+        |((((workspace, me), projects), channels), folders)| {
+            json!({
+                "channels": channels,
+                "folders": folders,
+                "me": me,
+                "perms": perms,
+                "projects": projects,
+                "workspace": workspace,
+            })
+        },
+    ))
 }
 
 pub fn workspaces_visit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
@@ -221,9 +250,18 @@ pub fn workspaces_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(AppError::app("bad_request", "Give the workspace a name"));
     }
     let user_id = str_of(&user, "_id").to_owned();
-    let ws = w.insert(Table::Workspaces, fields(json!({ "name": clean, "color": pick_color(&clean), "createdBy": user_id })))?;
-    w.insert(Table::Members, fields(json!({ "workspaceId": ws, "kind": "human", "userId": user_id, "name": user["name"], "role": "owner" })))?;
-    w.insert(Table::Channels, fields(json!({ "workspaceId": ws, "name": "general", "topic": "Everyone in the workspace" })))?;
+    let ws = w.insert(
+        Table::Workspaces,
+        fields(json!({ "name": clean, "color": pick_color(&clean), "createdBy": user_id })),
+    )?;
+    w.insert(
+        Table::Members,
+        fields(json!({ "workspaceId": ws, "kind": "human", "userId": user_id, "name": user["name"], "role": "owner" })),
+    )?;
+    w.insert(
+        Table::Channels,
+        fields(json!({ "workspaceId": ws, "name": "general", "topic": "Everyone in the workspace" })),
+    )?;
     w.patch(Table::Users, &user_id, fields(json!({ "lastWorkspaceId": ws })))?;
     Ok(json!(ws))
 }
@@ -251,14 +289,17 @@ pub fn projects_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(AppError::app("bad_request", "Give the project a name"));
     }
     let viewer = Viewer { user_id: str_of(&me, "userId").to_owned(), memberships: Default::default() };
-    let (existing, _) = w.scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?.visible_page(&viewer, &|_: &Viewer, _: &Doc| true, 10_000);
+    let (existing, _) = w
+        .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
+        .visible_page(&viewer, &|_: &Viewer, _: &Doc| true, 10_000);
     let taken: Vec<String> = existing.iter().map(|p| str_of(p.get(), "key").to_uppercase()).collect();
     let base = project_key(&clean);
     let mut key = base.clone();
     let mut n = 2;
     while taken.contains(&key) {
         let suffix = n.to_string();
-        key = format!("{}{}", base.chars().take(5usize.saturating_sub(suffix.len()).max(1)).collect::<String>(), suffix);
+        key =
+            format!("{}{}", base.chars().take(5usize.saturating_sub(suffix.len()).max(1)).collect::<String>(), suffix);
         n += 1;
     }
     let order = existing.iter().map(|p| p.get()["order"].as_f64().unwrap_or(0.0)).fold(0.0, f64::max) + 1.0;
@@ -305,14 +346,19 @@ pub fn channels_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let lowered = name.trim().to_lowercase();
     let lowered = lowered.strip_prefix('#').unwrap_or(&lowered);
-    let kept: String = lowered.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | ' ')).collect();
+    let kept: String = lowered
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | ' '))
+        .collect();
     let n: String = kept.split_whitespace().collect::<Vec<_>>().join("-").chars().take(40).collect();
     if n.is_empty() {
         return Err(AppError::app("bad_request", "Give the channel a name"));
     }
     let viewer = Viewer { user_id: str_of(&me, "userId").to_owned(), memberships: Default::default() };
     let pid = project_id.clone().map(Value::String).unwrap_or(Value::Null);
-    let (siblings, _) = w.scan(Table::Channels, &[("workspaceId", json!(workspace_id)), ("projectId", pid)], Order::Asc, None)?.visible_page(&viewer, &|_: &Viewer, c: &Doc| !c.contains_key("archivedAt"), 200);
+    let (siblings, _) = w
+        .scan(Table::Channels, &[("workspaceId", json!(workspace_id)), ("projectId", pid)], Order::Asc, None)?
+        .visible_page(&viewer, &|_: &Viewer, c: &Doc| !c.contains_key("archivedAt"), 200);
     // #general is in every room; any other clash can be renamed away.
     if n == "general" {
         return Err(AppError::app("conflict", format!("#{n} already exists here")));
@@ -335,8 +381,15 @@ pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some((viewer, _)) = member_of(ctx, r, &workspace_id)? else { return Ok(Visible::empty()) };
     let mut out = Vec::new();
     for kind in ["human", "agent"] {
-        let current = |v: &Viewer, m: &Doc| in_workspace(v, m) && str_of(m, "kind") == kind && m.get("removed") != Some(&Value::Bool(true)) && !m.contains_key("archivedAt");
-        let (rows, _) = r.scan(Table::Members, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?.visible_page(&viewer, &current, 500);
+        let current = |v: &Viewer, m: &Doc| {
+            in_workspace(v, m)
+                && str_of(m, "kind") == kind
+                && m.get("removed") != Some(&Value::Bool(true))
+                && !m.contains_key("archivedAt")
+        };
+        let (rows, _) = r
+            .scan(Table::Members, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
+            .visible_page(&viewer, &current, 500);
         for m in rows {
             let avatar = match m.get().get("userId").and_then(Value::as_str) {
                 Some(u) => r.get(Table::Users, u)?.and_then(|u| u.get("avatarUrl").cloned()),
@@ -360,14 +413,19 @@ pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 fn my_notifications(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Option<(Viewer, Vec<Visible<Doc>>)>> {
     let Some((viewer, me)) = member_of(ctx, r, workspace_id)? else { return Ok(None) };
     let mine = |v: &Viewer, n: &Doc| in_workspace(v, n) && !n.contains_key("doneAt") && !n.contains_key("readAt");
-    let (rows, _) = r.scan(Table::Notifications, &[("recipientId", me.get()["_id"].clone())], Order::Desc, None)?.visible_page(&viewer, &mine, 200);
+    let (rows, _) = r
+        .scan(Table::Notifications, &[("recipientId", me.get()["_id"].clone())], Order::Desc, None)?
+        .visible_page(&viewer, &mine, 200);
     Ok(Some((viewer, rows)))
 }
 
 pub fn inbox_unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let workspace_id = workspace_args(a)?;
-    let Some((_, rows)) = my_notifications(ctx, r, &workspace_id)? else { return Ok(Visible::empty().map(|_: Value| json!(0))) };
-    let sources: std::collections::BTreeSet<String> = rows.iter().map(|n| n.get().get("sourceKey").and_then(Value::as_str).unwrap_or_default().to_owned()).collect();
+    let Some((_, rows)) = my_notifications(ctx, r, &workspace_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!(0)));
+    };
+    let sources: std::collections::BTreeSet<String> =
+        rows.iter().map(|n| n.get().get("sourceKey").and_then(Value::as_str).unwrap_or_default().to_owned()).collect();
     Ok(Visible::from_rows(rows).map(|_| json!(sources.len())))
 }
 
@@ -382,7 +440,9 @@ struct InboxArgs {
 
 /// An inbox listing. Describing a notification (its source, its preview) comes with the inbox's port.
 fn inbox_listing(ctx: &Ctx, r: &Read, workspace_id: &str) -> Reply {
-    let Some((_, rows)) = my_notifications(ctx, r, workspace_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
+    let Some((_, rows)) = my_notifications(ctx, r, workspace_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!([])));
+    };
     Ok(Visible::from_rows(rows).map(|_| json!([])))
 }
 
@@ -448,7 +508,9 @@ struct ProjectArgs {
 pub fn issue_views_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let ProjectArgs { project_id } = args(a)?;
     id_arg(&project_id, Table::Projects, "projectId")?;
-    let Some(project) = r.get(Table::Projects, &project_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
+    let Some(project) = r.get(Table::Projects, &project_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!([])));
+    };
     nothing_listed(ctx, r, str_of(&project, "workspaceId"))
 }
 

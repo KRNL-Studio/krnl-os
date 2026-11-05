@@ -76,7 +76,8 @@ const DESCRIPTIONS_KEPT: usize = 50;
 const COLUMN_MAX: usize = 5000;
 /// What a project allows until someone sets its own (reviews.ts REVIEW_DEFAULTS).
 const REVIEW_MAX_ROUNDS: i64 = 2;
-const REVIEW_BLOCKING: [&str; 3] = ["data loss", "access leaked to someone who should not have it", "one issue's work running twice"];
+const REVIEW_BLOCKING: [&str; 3] =
+    ["data loss", "access leaked to someone who should not have it", "one issue's work running twice"];
 
 fn status_label(s: &str) -> &'static str {
     match s {
@@ -140,12 +141,20 @@ fn locale_cmp(a: &str, b: &str) -> Ordering {
 }
 
 fn labels_of(issue: &Doc) -> Vec<&str> {
-    issue.get("labels").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
+    issue
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
 }
 
 /// An issue's key in a project: `LAU-12`.
 fn key_of(project: &Doc, issue: &Doc) -> String {
-    format!("{}-{}", str_of(project, "key"), f64_of(issue, "number").map(js_number_text).unwrap_or_else(|| "undefined".into()))
+    format!(
+        "{}-{}",
+        str_of(project, "key"),
+        f64_of(issue, "number").map(js_number_text).unwrap_or_else(|| "undefined".into())
+    )
 }
 
 /// An issue's key, its project read for it (lib/subIssues.ts keyOf).
@@ -220,7 +229,13 @@ fn column(project_id: &str, status: &str) -> AppResult<IndexRange> {
 
 /// Rows a change reads along an index for its own bookkeeping (a column's ranks, a parent's sub-issues): up to `n`
 /// that `keep` takes. They go into no reply, so no viewer's access applies.
-fn walk_for_change(r: &Read, range: &IndexRange, order: Order, n: usize, keep: impl Fn(&Doc) -> bool) -> AppResult<Vec<Doc>> {
+fn walk_for_change(
+    r: &Read,
+    range: &IndexRange,
+    order: Order,
+    n: usize,
+    keep: impl Fn(&Doc) -> bool,
+) -> AppResult<Vec<Doc>> {
     let anyone = Viewer { user_id: String::new(), memberships: HashMap::new() };
     let (rows, _) = r.walk(range, order, None)?.visible_page(&anyone, &|_: &Viewer, d: &Doc| keep(d), n);
     Ok(rows.into_iter().map(Visible::into_inner).collect())
@@ -241,7 +256,14 @@ struct Collected {
 /// of the rows `keep` takes. With `count_to` it reads on past the limit to count them, up to that many. At most
 /// `budget` rows are read, so a filter few rows pass cannot walk a whole column. `keep` sees exactly the rows today's
 /// backend reaches, as it counts labels as it goes.
-fn collect_visible<I: Iterator<Item = Doc>>(walk: Walk<I>, viewer: &Viewer, limit: usize, keep: &dyn Fn(&Viewer, &Doc) -> bool, count_to: Option<usize>, budget: usize) -> Collected {
+fn collect_visible<I: Iterator<Item = Doc>>(
+    walk: Walk<I>,
+    viewer: &Viewer,
+    limit: usize,
+    keep: &dyn Fn(&Viewer, &Doc) -> bool,
+    count_to: Option<usize>,
+    budget: usize,
+) -> Collected {
     // Today's `countTo` is read as a truth: counting to 0 is not counting.
     let count_to = count_to.filter(|c| *c > 0);
     let read = Cell::new(0);
@@ -327,7 +349,13 @@ fn clean_filter(f: Option<FilterArgs>) -> AppResult<Filter> {
     }
     labels.sort();
     labels.truncate(20);
-    let mut priorities: Vec<i64> = f.priorities.unwrap_or_default().into_iter().filter(|p| p.fract() == 0.0 && (0.0..5.0).contains(p)).map(|p| p as i64).collect();
+    let mut priorities: Vec<i64> = f
+        .priorities
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.fract() == 0.0 && (0.0..5.0).contains(p))
+        .map(|p| p as i64)
+        .collect();
     priorities.sort_unstable();
     priorities.dedup();
     let asked = f.statuses.unwrap_or_default();
@@ -426,7 +454,9 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let range = column(&project_id, status)?;
         if status == "triage" && !filter.statuses.contains(&"triage") {
             let waiting = |v: &Viewer, issue: &Doc| here(v, issue) && !parents.in_triage(issue);
-            triage = collect_visible(r.walk(&range, Order::Asc, None)?, &p.viewer, 0, &waiting, Some(OPEN_MAX), READ_MAX).total;
+            triage =
+                collect_visible(r.walk(&range, Order::Asc, None)?, &p.viewer, 0, &waiting, Some(OPEN_MAX), READ_MAX)
+                    .total;
             continue;
         }
         if !filter.statuses.is_empty() && !filter.statuses.contains(&status) {
@@ -453,7 +483,14 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         };
         // A card moved into a column goes to its end, so the highest ranks in a closed column are the latest closed.
         let walk = r.walk(&range, if closed { Order::Desc } else { Order::Asc }, None)?;
-        let found = collect_visible(walk, &p.viewer, if closed { closed_shown } else { OPEN_MAX }, &keep, closed.then_some(CLOSED_COUNT_MAX), READ_MAX);
+        let found = collect_visible(
+            walk,
+            &p.viewer,
+            if closed { closed_shown } else { OPEN_MAX },
+            &keep,
+            closed.then_some(CLOSED_COUNT_MAX),
+            READ_MAX,
+        );
         if closed {
             let mut column = json!({ "shown": found.rows.len(), "total": found.total });
             if found.capped {
@@ -481,7 +518,8 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let mut labels: Vec<(String, usize)> = in_use.into_inner().into_iter().collect();
     labels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| locale_cmp(&a.0, &b.0)));
     labels.truncate(LABEL_CHOICES);
-    let labels: Vec<Value> = labels.into_iter().map(|(label, count)| json!({ "count": count, "label": label })).collect();
+    let labels: Vec<Value> =
+        labels.into_iter().map(|(label, count)| json!({ "count": count, "label": label })).collect();
     let level = p.level;
     Ok(Visible::from_rows(rows).flatten().zip(p.project).map(|(rows, _)| {
         json!({
@@ -512,7 +550,9 @@ pub fn mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let MineArgs { workspace_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     let Some((viewer, me)) = member_of(ctx, r, &workspace_id)? else { return Ok(no_rows()) };
-    let range = index(Table::Issues, "by_workspaceId_and_assigneeId")?.eq("workspaceId", workspace_id.as_str()).eq("assigneeId", str_of(me.get(), "_id"));
+    let range = index(Table::Issues, "by_workspaceId_and_assigneeId")?
+        .eq("workspaceId", workspace_id.as_str())
+        .eq("assigneeId", str_of(me.get(), "_id"));
     // Each project is read once. A failed read stops the walk and is answered as an error after it.
     let projects: RefCell<HashMap<String, Option<Doc>>> = RefCell::default();
     let failed: RefCell<Option<AppError>> = RefCell::default();
@@ -544,7 +584,10 @@ pub fn mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let out = rows
         .into_iter()
         .map(|issue| {
-            let p = projects.get(str_of(issue.get(), "projectId")).and_then(Option::as_ref).expect("kept issues have their project");
+            let p = projects
+                .get(str_of(issue.get(), "projectId"))
+                .and_then(Option::as_ref)
+                .expect("kept issues have their project");
             let key = key_of(p, issue.get());
             let project = json!({ "_id": p["_id"], "name": p["name"], "color": p["color"] });
             issue.map(|issue| json!({ "issue": issue, "key": key, "project": project }))
@@ -573,13 +616,15 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(Visible::empty()) };
     let project = p.project.get();
     let parent: Visible<Option<Value>> = match opt_str(issue.get(), "parentId") {
-        Some(id) => match r.get(Table::Issues, id)?.and_then(|d| check(&p.viewer, d, &in_workspace)) {
-            Some(parent) => {
-                let key = key_of(project, parent.get());
-                parent.map(|d| Some(json!({ "_id": d.get("_id"), "key": key, "status": d.get("status"), "title": d.get("title") })))
+        Some(id) => {
+            match r.get(Table::Issues, id)?.and_then(|d| check(&p.viewer, d, &in_workspace)) {
+                Some(parent) => {
+                    let key = key_of(project, parent.get());
+                    parent.map(|d| Some(json!({ "_id": d.get("_id"), "key": key, "status": d.get("status"), "title": d.get("title") })))
+                }
+                None => Visible::empty(),
             }
-            None => Visible::empty(),
-        },
+        }
         None => Visible::empty(),
     };
     // Who ticked each "Done when" item, by member id.
@@ -645,7 +690,12 @@ pub fn parent_choices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
     let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(no_rows()) };
     let range = index(Table::Issues, "by_projectId_and_number")?.eq("projectId", str_of(issue.get(), "projectId"));
-    let choice = |v: &Viewer, c: &Doc| in_workspace(v, c) && str_of(c, "_id") != issue_id && !truthy(c.get("parentId")) && !is_closed(str_of(c, "status"));
+    let choice = |v: &Viewer, c: &Doc| {
+        in_workspace(v, c)
+            && str_of(c, "_id") != issue_id
+            && !truthy(c.get("parentId"))
+            && !is_closed(str_of(c, "status"))
+    };
     let found = collect_visible(r.walk(&range, Order::Desc, None)?, &p.viewer, PARENT_CHOICES, &choice, None, READ_MAX);
     let rows = found.rows.into_iter().map(|c| {
         let key = key_of(p.project.get(), c.get());
@@ -674,11 +724,19 @@ pub fn assignable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     // the members the directory shows them (lib/directory.ts). Until then every folder is open to every member.
     let project = p.project.get();
     let can_see = |v: &Viewer, m: &Doc| {
-        in_workspace(v, m) && !removed(m) && !m.contains_key("archivedAt") && issues_level(m, Some(project)) >= Level::View
+        in_workspace(v, m)
+            && !removed(m)
+            && !m.contains_key("archivedAt")
+            && issues_level(m, Some(project)) >= Level::View
     };
     let mut ids = Vec::new();
     for kind in ["human", "agent"] {
-        let current = r.scan(Table::Members, &[("workspaceId", json!(str_of(project, "workspaceId"))), ("kind", json!(kind))], Order::Asc, None)?;
+        let current = r.scan(
+            Table::Members,
+            &[("workspaceId", json!(str_of(project, "workspaceId"))), ("kind", json!(kind))],
+            Order::Asc,
+            None,
+        )?;
         let (rows, _) = current.visible_page(&p.viewer, &can_see, ASSIGNABLE_READ);
         ids.extend(rows.into_iter().map(|m| m.map(|m| m.get("_id").cloned().unwrap_or_default())));
     }
@@ -700,7 +758,8 @@ pub fn activity(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Ok(Visible::empty().map(|_: Value| json!({ "continueCursor": "", "isDone": true, "page": [] })));
     };
     let on_issue = |_: &Viewer, e: &Doc| str_of(e, "issueId") == issue_id;
-    let (entries, done, cursor) = page_desc(r, &p.viewer, Table::IssueActivity, &[("issueId", json!(issue_id))], &pagination_opts, &on_issue)?;
+    let (entries, done, cursor) =
+        page_desc(r, &p.viewer, Table::IssueActivity, &[("issueId", json!(issue_id))], &pagination_opts, &on_issue)?;
     let mut people = People::new(r);
     let mut page = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -728,7 +787,8 @@ pub fn description_history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
     let Some((p, _)) = readable_issue(ctx, r, &issue_id)? else { return Ok(no_rows()) };
     let of_issue = |_: &Viewer, d: &Doc| str_of(d, "issueId") == issue_id;
-    let (rows, _) = r.walk(&descriptions_of(&issue_id)?, Order::Desc, None)?.visible_page(&p.viewer, &of_issue, DESCRIPTIONS_KEPT);
+    let (rows, _) =
+        r.walk(&descriptions_of(&issue_id)?, Order::Desc, None)?.visible_page(&p.viewer, &of_issue, DESCRIPTIONS_KEPT);
     let mut people = People::new(r);
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -754,9 +814,16 @@ pub fn description_history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// The one way to write on an issue's activity (lib/issueActivity.ts addActivity). It also stamps the issue as
 /// updated now and raises its revision, which a time cannot do for two lines in the same millisecond.
 fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &str, body: &str) -> AppResult<()> {
-    w.insert(Table::IssueActivity, fields(json!({ "authorId": author_id, "body": body, "issueId": issue_id, "kind": kind })))?;
+    w.insert(
+        Table::IssueActivity,
+        fields(json!({ "authorId": author_id, "body": body, "issueId": issue_id, "kind": kind })),
+    )?;
     let revision = w.get(Table::Issues, issue_id)?.and_then(|i| f64_of(&i, "revision")).unwrap_or(0.0);
-    w.patch(Table::Issues, issue_id, fields(json!({ "revision": js_number(revision + 1.0), "updatedAt": js_number(now_ms()) })))?;
+    w.patch(
+        Table::Issues,
+        issue_id,
+        fields(json!({ "revision": js_number(revision + 1.0), "updatedAt": js_number(now_ms()) })),
+    )?;
     Ok(())
 }
 
@@ -782,7 +849,13 @@ fn next_rank(r: &Read, project_id: &str, status: &str) -> AppResult<f64> {
 
 /// An issue's sub-issues, at most CHILDREN_MAX of them, in the order they were made.
 fn children_of(r: &Read, parent_id: &str) -> AppResult<Vec<Doc>> {
-    walk_for_change(r, &index(Table::Issues, "by_parentId")?.eq("parentId", parent_id), Order::Asc, CHILDREN_MAX, |_| true)
+    walk_for_change(
+        r,
+        &index(Table::Issues, "by_parentId")?.eq("parentId", parent_id),
+        Order::Asc,
+        CHILDREN_MAX,
+        |_| true,
+    )
 }
 
 /// Keeps the description an edit replaces, and only the latest DESCRIPTIONS_KEPT of those per issue.
@@ -791,7 +864,10 @@ fn keep_description(w: &Write, issue: &Doc) -> AppResult<()> {
     let issue_id = str_of(issue, "_id");
     let author = opt_str(issue, "descriptionBy").unwrap_or_else(|| str_of(issue, "creatorId"));
     let revision = issue.get("descriptionRevision").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0));
-    w.insert(Table::IssueDescriptions, fields(json!({ "authorId": author, "description": description, "issueId": issue_id, "revision": revision })))?;
+    w.insert(
+        Table::IssueDescriptions,
+        fields(json!({ "authorId": author, "description": description, "issueId": issue_id, "revision": revision })),
+    )?;
     let kept = walk_for_change(w, &descriptions_of(issue_id)?, Order::Desc, DESCRIPTIONS_KEPT + 5, |_| true)?;
     for old in kept.iter().skip(DESCRIPTIONS_KEPT) {
         w.delete(Table::IssueDescriptions, str_of(old, "_id"))?;
@@ -805,7 +881,11 @@ fn recount_children(w: &Write, parent_id: Option<&str>) -> AppResult<()> {
     let Some(parent) = w.get(Table::Issues, id)? else { return Ok(()) };
     let all = children_of(w, id)?;
     let kids: Vec<&Doc> = all.iter().filter(|c| str_of(c, "status") != "canceled").collect();
-    let children = if all.is_empty() { Value::Null } else { json!({ "done": kids.iter().filter(|c| str_of(c, "status") == "done").count(), "total": kids.len() }) };
+    let children = if all.is_empty() {
+        Value::Null
+    } else {
+        json!({ "done": kids.iter().filter(|c| str_of(c, "status") == "done").count(), "total": kids.len() })
+    };
     let had = parent.get("children").cloned().unwrap_or(Value::Null);
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64);
     if n(&children, "done") != n(&had, "done") || n(&children, "total") != n(&had, "total") {
@@ -829,7 +909,10 @@ fn assert_parent(r: &Read, parent: &Doc, child: Option<&Doc>, project_id: &str) 
     }
     if let Some(c) = child {
         if !children_of(r, str_of(c, "_id"))?.is_empty() {
-            return Err(bad(format!("{} has sub-issues of its own. Sub-issues go one level deep", key_of_issue(r, c)?)));
+            return Err(bad(format!(
+                "{} has sub-issues of its own. Sub-issues go one level deep",
+                key_of_issue(r, c)?
+            )));
         }
     }
     if children_of(r, str_of(parent, "_id"))?.len() >= CHILDREN_MAX {
@@ -850,7 +933,8 @@ fn parent_for(r: &Read, me: &Doc, parent_id: &str, child: Option<&Doc>, project_
 
 /// Refuses closing a parent whose sub-issues are still open, unless the caller said to close it anyway.
 fn assert_may_close(r: &Read, issue: &Doc, key: &str) -> AppResult<()> {
-    let open: Vec<Doc> = children_of(r, str_of(issue, "_id"))?.into_iter().filter(|c| !is_closed(str_of(c, "status"))).collect();
+    let open: Vec<Doc> =
+        children_of(r, str_of(issue, "_id"))?.into_iter().filter(|c| !is_closed(str_of(c, "status"))).collect();
     if open.is_empty() {
         return Ok(());
     }
@@ -860,13 +944,18 @@ fn assert_may_close(r: &Read, issue: &Doc, key: &str) -> AppResult<()> {
     }
     let count = if open.len() == 1 { "1 open sub-issue".to_owned() } else { format!("{} open sub-issues", open.len()) };
     let more = if open.len() > 5 { ", …" } else { "" };
-    Err(conflict(format!("{key} has {count} ({}{more}). Close them first, or confirm closing it with them open.", keys.join(", "))))
+    Err(conflict(format!(
+        "{key} has {count} ({}{more}). Close them first, or confirm closing it with them open.",
+        keys.join(", ")
+    )))
 }
 
 /// Someone an issue can be given to: in the workspace, and able to see the issue where it is filed.
 fn valid_assignee(r: &Read, project: &Doc, folder: Option<&str>, id: Option<&str>) -> AppResult<Option<Doc>> {
     let Some(id) = id.filter(|id| !id.is_empty()) else { return Ok(None) };
-    let found = r.get(Table::Members, id)?.filter(|m| str_of(m, "workspaceId") == str_of(project, "workspaceId") && !removed(m));
+    let found = r
+        .get(Table::Members, id)?
+        .filter(|m| str_of(m, "workspaceId") == str_of(project, "workspaceId") && !removed(m));
     let m = found.ok_or_else(|| bad("That person is not in this workspace"))?;
     let name = str_of(&m, "name");
     if is_set(&m, "archivedAt") {
@@ -875,7 +964,10 @@ fn valid_assignee(r: &Read, project: &Doc, folder: Option<&str>, id: Option<&str
     // Whether their folders let them in comes with the access module's port, with per-project grants.
     if issues_level(&m, Some(project)) < Level::View {
         let place = if folder.is_some() { " in that folder" } else { "" };
-        return Err(bad(format!("{name} cannot see issues in {}{place}. Give them access first.", str_of(project, "name"))));
+        return Err(bad(format!(
+            "{name} cannot see issues in {}{place}. Give them access first.",
+            str_of(project, "name")
+        )));
     }
     Ok(Some(m))
 }
@@ -883,7 +975,12 @@ fn valid_assignee(r: &Read, project: &Doc, folder: Option<&str>, id: Option<&str
 /// A folder in this project (folders.ts visibleFolder). Restricted folders come with the access module's port.
 fn visible_folder(r: &Read, folder_id: &str, project: &Doc) -> AppResult<()> {
     match r.get(Table::Folders, folder_id)? {
-        Some(f) if str_of(&f, "workspaceId") == str_of(project, "workspaceId") && str_of(&f, "projectId") == str_of(project, "_id") => Ok(()),
+        Some(f)
+            if str_of(&f, "workspaceId") == str_of(project, "workspaceId")
+                && str_of(&f, "projectId") == str_of(project, "_id") =>
+        {
+            Ok(())
+        }
         _ => Err(AppError::app("not_found", "No such folder")),
     }
 }
@@ -914,7 +1011,10 @@ fn lands_in(me: &Doc, asked: &'static str, assigned: bool, parent: Option<&Doc>,
 fn valid_priority(p: f64) -> AppResult<i64> {
     if p.fract() != 0.0 || !(0.0..=4.0).contains(&p) {
         let shown = js_number_text(p);
-        return Err(bad(format!("priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got {}", js_slice(&shown, 40))));
+        return Err(bad(format!(
+            "priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got {}",
+            js_slice(&shown, 40)
+        )));
     }
     Ok(p as i64)
 }
@@ -922,7 +1022,8 @@ fn valid_priority(p: f64) -> AppResult<i64> {
 fn valid_date(d: Option<&str>) -> AppResult<Option<&str>> {
     let Some(d) = d.filter(|d| !d.is_empty()) else { return Ok(None) };
     let b = d.as_bytes();
-    let ok = b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+    let ok = b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
     if !ok {
         return Err(bad("Dates are YYYY-MM-DD"));
     }
@@ -984,13 +1085,18 @@ struct CreateArgs {
 pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: CreateArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
-    for (id, table, field) in [(&a.folder_id, Table::Folders, "folderId"), (&a.assignee_id, Table::Members, "assigneeId"), (&a.parent_id, Table::Issues, "parentId")] {
+    for (id, table, field) in [
+        (&a.folder_id, Table::Folders, "folderId"),
+        (&a.assignee_id, Table::Members, "assigneeId"),
+        (&a.parent_id, Table::Issues, "parentId"),
+    ] {
         if let Some(id) = id {
             id_arg(id, table, field)?;
         }
     }
     let asked = a.status.as_deref().map(status_arg).transpose()?;
-    let project = w.get(Table::Projects, &a.project_id)?.ok_or_else(|| AppError::app("not_found", "No such project"))?;
+    let project =
+        w.get(Table::Projects, &a.project_id)?.ok_or_else(|| AppError::app("not_found", "No such project"))?;
     let workspace_id = str_of(&project, "workspaceId").to_owned();
     let project_id = str_of(&project, "_id").to_owned();
     let me = write_member(ctx, w, &workspace_id)?;
@@ -1007,7 +1113,8 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         Some(id) => Some(parent_for(w, &me, id, None, &project_id)?),
         None => None,
     };
-    let status = lands_in(&me, asked.unwrap_or("todo"), assignee.is_some(), parent.as_ref(), triage_is_on(w, &workspace_id)?);
+    let status =
+        lands_in(&me, asked.unwrap_or("todo"), assignee.is_some(), parent.as_ref(), triage_is_on(w, &workspace_id)?);
     let priority = valid_priority(a.priority.unwrap_or(0.0))?;
     let due = valid_date(a.due_date.as_deref())?;
     let labels = clean_labels(&a.labels.unwrap_or_default())?;
@@ -1085,7 +1192,9 @@ struct UpdateArgs {
 pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: UpdateArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
-    for (id, table, field) in [(&a.assignee_id, Table::Members, "assigneeId"), (&a.parent_id, Table::Issues, "parentId")] {
+    for (id, table, field) in
+        [(&a.assignee_id, Table::Members, "assigneeId"), (&a.parent_id, Table::Issues, "parentId")]
+    {
         if let Some(Some(id)) = id {
             id_arg(id, table, field)?;
         }
@@ -1101,7 +1210,12 @@ pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 
 /// A change of status alone, as a drag on the board and a triage decision make it.
 fn status_change(issue_id: &str, status: &str, close_with_open_children: bool) -> UpdateArgs {
-    UpdateArgs { issue_id: issue_id.to_owned(), status: Some(status.to_owned()), close_with_open_children: close_with_open_children.then_some(true), ..UpdateArgs::default() }
+    UpdateArgs {
+        issue_id: issue_id.to_owned(),
+        status: Some(status.to_owned()),
+        close_with_open_children: close_with_open_children.then_some(true),
+        ..UpdateArgs::default()
+    }
 }
 
 /// Changes an issue (issues.ts updateIssue). Each visible change is a line on its activity; `status_note` says what
@@ -1125,7 +1239,8 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
         return Err(conflict("Use Work queue to claim, review or cancel this issue"));
     }
     // A live claim lets only its holder or a person move the issue (assertMayMoveClaimed); the caller here is a person.
-    let rescopes = a.title.as_ref().is_some_and(|t| t != str_of(&issue, "title")) || a.description.as_ref().is_some_and(|d| d != str_of(&issue, "description"));
+    let rescopes = a.title.as_ref().is_some_and(|t| t != str_of(&issue, "title"))
+        || a.description.as_ref().is_some_and(|d| d != str_of(&issue, "description"));
     if (open_queue_job(&issue) || queue_state(&issue) == Some("accepted")) && rescopes {
         return Err(conflict(if open_queue_job(&issue) {
             "Queued scope is fixed. Cancel this job and create a new issue to change it"
@@ -1167,7 +1282,8 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
             // A tick stays with its item's words, so it goes when the edit takes the item away.
             let items = checklist_of(Some(d));
             let ticks = ticks_of(&issue);
-            let kept: Vec<Value> = ticks.iter().filter(|t| tick_text(t).is_some_and(|t| items.iter().any(|i| i == t))).cloned().collect();
+            let kept: Vec<Value> =
+                ticks.iter().filter(|t| tick_text(t).is_some_and(|t| items.iter().any(|i| i == t))).cloned().collect();
             if kept.len() != ticks.len() {
                 patch.insert("ticks".into(), if kept.is_empty() { Value::Null } else { Value::Array(kept) });
             }
@@ -1217,7 +1333,11 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
         let next = clean_labels(labels)?;
         let now = labels_of(&issue);
         if next.len() != now.len() || next.iter().zip(&now).any(|(a, b)| a != b) {
-            changes.push(if next.is_empty() { "removed the labels".into() } else { format!("set labels to {}", next.join(", ")) });
+            changes.push(if next.is_empty() {
+                "removed the labels".into()
+            } else {
+                format!("set labels to {}", next.join(", "))
+            });
             patch.insert("labels".into(), json!(next));
         }
     }
@@ -1291,7 +1411,9 @@ fn beside(r: &Read, issue: &Doc, id: &str, status: &str) -> AppResult<Doc> {
         return Err(bad("A card cannot be placed beside itself"));
     }
     match r.get(Table::Issues, id)? {
-        Some(card) if str_of(&card, "projectId") == str_of(issue, "projectId") && str_of(&card, "status") == status => Ok(card),
+        Some(card) if str_of(&card, "projectId") == str_of(issue, "projectId") && str_of(&card, "status") == status => {
+            Ok(card)
+        }
         _ => Err(conflict("That card has moved. Refresh the board and try again")),
     }
 }
@@ -1300,7 +1422,8 @@ fn beside(r: &Read, issue: &Doc, id: &str, status: &str) -> AppResult<Doc> {
 fn neighbour(r: &Read, issue: &Doc, card: &Doc, down: bool) -> AppResult<Option<Doc>> {
     let column = column(str_of(card, "projectId"), str_of(card, "status"))?;
     let rank = card.get("rank").cloned().unwrap_or_default();
-    let (range, order) = if down { (column.gt("rank", rank), Order::Asc) } else { (column.lt("rank", rank), Order::Desc) };
+    let (range, order) =
+        if down { (column.gt("rank", rank), Order::Asc) } else { (column.lt("rank", rank), Order::Desc) };
     let id = str_of(issue, "_id");
     Ok(walk_for_change(r, &range, order, 1, |c| str_of(c, "_id") != id)?.pop())
 }
@@ -1309,7 +1432,9 @@ fn neighbour(r: &Read, issue: &Doc, card: &Doc, down: bool) -> AppResult<Option<
 /// again between cards.
 fn reorder(w: &Write, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResult<()> {
     let id = str_of(issue, "_id");
-    let mut order = walk_for_change(w, &column(str_of(issue, "projectId"), status)?, Order::Asc, COLUMN_MAX, |c| str_of(c, "_id") != id)?;
+    let mut order = walk_for_change(w, &column(str_of(issue, "projectId"), status)?, Order::Asc, COLUMN_MAX, |c| {
+        str_of(c, "_id") != id
+    })?;
     let at = above.and_then(|a| order.iter().position(|c| str_of(c, "_id") == str_of(a, "_id"))).map_or(0, |i| i + 1);
     order.insert(at, issue.clone());
     for (i, c) in order.iter().enumerate() {
@@ -1353,7 +1478,9 @@ pub fn move_issue(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         (None, None) => return Ok(Value::Null),
     };
     let at = rank_of(&issue);
-    let fits = |rank: f64| upper.as_ref().is_none_or(|u| rank_of(u) < rank) && lower.as_ref().is_none_or(|l| rank < rank_of(l));
+    let fits = |rank: f64| {
+        upper.as_ref().is_none_or(|u| rank_of(u) < rank) && lower.as_ref().is_none_or(|l| rank < rank_of(l))
+    };
     // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
     if stays && fits(at) {
         return Ok(Value::Null);
@@ -1450,7 +1577,11 @@ fn bullet_text(line: &str) -> Option<&str> {
     if text.len() == s.len() {
         return None;
     }
-    let boxed = ["[ ]", "[x]", "[X]"].iter().find_map(|b| text.strip_prefix(b)).map(|rest| (rest, skip_space(rest))).filter(|(rest, after)| after.len() < rest.len());
+    let boxed = ["[ ]", "[x]", "[X]"]
+        .iter()
+        .find_map(|b| text.strip_prefix(b))
+        .map(|rest| (rest, skip_space(rest)))
+        .filter(|(rest, after)| after.len() < rest.len());
     let text = boxed.map_or(text, |(_, after)| after);
     (!text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])).then_some(text)
 }
@@ -1529,7 +1660,12 @@ pub fn check_item(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(bad("This issue has no \"Done when\" list to tick"));
     }
     let at = (a.index >= 0.0 && a.index.fract() == 0.0).then_some(a.index as usize);
-    let changed = || conflict(format!("The \"Done when\" list changed since you read it. It has {} items now; read the issue again.", items.len()));
+    let changed = || {
+        conflict(format!(
+            "The \"Done when\" list changed since you read it. It has {} items now; read the issue again.",
+            items.len()
+        ))
+    };
     let item = at.and_then(|i| items.get(i)).filter(|i| **i == item_key(&a.text)).ok_or_else(changed)?.as_str();
     let ticks = ticks_of(&issue);
     let tick = ticks.iter().find(|t| tick_text(t) == Some(item));
@@ -1552,9 +1688,14 @@ pub fn check_item(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         }
         next.push(t);
     }
-    w.patch(Table::Issues, &a.issue_id, fields(json!({ "ticks": if next.is_empty() { Value::Null } else { Value::Array(next) } })))?;
+    w.patch(
+        Table::Issues,
+        &a.issue_id,
+        fields(json!({ "ticks": if next.is_empty() { Value::Null } else { Value::Array(next) } })),
+    )?;
     let words = plain_item(item);
-    let quoted = if js_len(&words) > 120 { format!("“{}…”", js_slice(&words, 119)) } else { format!("“{words}”") };
+    let quoted =
+        if js_len(&words) > 120 { format!("“{}…”", js_slice(&words, 119)) } else { format!("“{words}”") };
     let body = match (a.done, shown) {
         (true, Some(r)) => format!("ticked {quoted} ({r})"),
         (true, None) => format!("ticked {quoted}"),
@@ -1604,7 +1745,10 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     need(&me, w.get(Table::Projects, str_of(&issue, "projectId"))?.as_ref(), Level::Edit)?;
     let key = key_of_issue(w, &issue)?;
     if str_of(&me, "kind") == "agent" {
-        return Err(AppError::app("forbidden", format!("A person triages {key}: agents file issues, and people decide which to take on.")));
+        return Err(AppError::app(
+            "forbidden",
+            format!("A person triages {key}: agents file issues, and people decide which to take on."),
+        ));
     }
     let status = str_of(&issue, "status");
     if status != "triage" {
@@ -1626,13 +1770,21 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                 return Err(bad("Say why it is declined, so whoever filed it knows"));
             }
             for c in &waiting {
-                update_issue(w, &me, &status_change(str_of(c, "_id"), "canceled", false), Some(format!("declined it with {key}: {reason}")))?;
+                update_issue(
+                    w,
+                    &me,
+                    &status_change(str_of(c, "_id"), "canceled", false),
+                    Some(format!("declined it with {key}: {reason}")),
+                )?;
             }
             update_issue(w, &me, &status_change(issue_id, "canceled", true), Some(format!("declined it: {reason}")))?;
         }
         (_, duplicate_of) => {
-            let found = w.get(Table::Issues, duplicate_of.unwrap_or_default())?.filter(|o| str_of(o, "workspaceId") == str_of(&me, "workspaceId"));
-            let original = found.ok_or_else(|| AppError::app("not_found", "No such issue to close it as a duplicate of"))?;
+            let found = w
+                .get(Table::Issues, duplicate_of.unwrap_or_default())?
+                .filter(|o| str_of(o, "workspaceId") == str_of(&me, "workspaceId"));
+            let original =
+                found.ok_or_else(|| AppError::app("not_found", "No such issue to close it as a duplicate of"))?;
             need(&me, w.get(Table::Projects, str_of(&original, "projectId"))?.as_ref(), Level::View)?;
             let original_id = str_of(&original, "_id");
             if original_id == issue_id {
@@ -1640,11 +1792,24 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             }
             let original_key = key_of_issue(w, &original)?;
             if !waiting.is_empty() {
-                return Err(conflict(format!("{key} has findings of its own waiting for triage. Decline it, or triage them first.")));
+                return Err(conflict(format!(
+                    "{key} has findings of its own waiting for triage. Decline it, or triage them first."
+                )));
             }
-            update_issue(w, &me, &status_change(issue_id, "canceled", true), Some(format!("closed it as a duplicate of {original_key}")))?;
+            update_issue(
+                w,
+                &me,
+                &status_change(issue_id, "canceled", true),
+                Some(format!("closed it as a duplicate of {original_key}")),
+            )?;
             w.patch(Table::Issues, issue_id, fields(json!({ "duplicateOf": original_id })))?;
-            add_activity(w, original_id, str_of(&me, "_id"), "change", &format!("closed {key} as a duplicate of this"))?;
+            add_activity(
+                w,
+                original_id,
+                str_of(&me, "_id"),
+                "change",
+                &format!("closed {key} as a duplicate of this"),
+            )?;
         }
     }
     Ok(Value::Null)
@@ -1721,7 +1886,9 @@ pub fn github_proposals(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// github:issueLinks: an issue's pull requests, which only a connected repository makes.
 pub fn empty_for_issue(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
-    let Some((_, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
+    let Some((_, issue)) = readable_issue(ctx, r, &issue_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!([])));
+    };
     Ok(issue.map(|_| json!([])))
 }
 
@@ -1772,13 +1939,18 @@ mod tests {
         assert_eq!(items("Intro\n\n## Done when:\n- **First** thing\n  carried on\n- [x] Second `code`\n\n  1. Nested one\nAfter"), vec!["**First** thing carried on", "Second `code`", "Nested one"]);
         // `.` stops at a carriage return, so a list written with Windows line ends has no items.
         assert!(items("Done when\r\n- one\r\n- two\r\n").is_empty());
-        assert_eq!(items("**Done when**\n\n\t- tabbed [ ] x\n1) numbered\n- \n-   [X]   boxed   item  \nplain stops\n- after"), vec!["tabbed [ ] x", "numbered", "boxed item"]);
+        assert_eq!(
+            items("**Done when**\n\n\t- tabbed [ ] x\n1) numbered\n- \n-   [X]   boxed   item  \nplain stops\n- after"),
+            vec!["tabbed [ ] x", "numbered", "boxed item"]
+        );
         assert_eq!(items("Done when:\n\nnot a list\n- one"), vec!["one"]);
         assert_eq!(items(&format!("# DONE WHEN :\n* {long}")), vec![long.clone()]);
         for heading in ["_Done when_:", "  ###### done when", "**Done when:**", "Done when::", "done when *:"] {
             assert_eq!(items(&format!("{heading}\n- x")), vec!["x"], "{heading}");
         }
-        for not_heading in ["####### Done when", "***Done when", "Done whenever", "Done  when", "Done when, then", "- Done when"] {
+        for not_heading in
+            ["####### Done when", "***Done when", "Done whenever", "Done  when", "Done when, then", "- Done when"]
+        {
             assert!(items(&format!("{not_heading}\n- x")).is_empty(), "{not_heading}");
         }
         assert_eq!(items("Done when\n-x\n- [x]y\n+ ok"), Vec::<String>::new());
@@ -1787,7 +1959,10 @@ mod tests {
         assert_eq!(items("Done when\n- [ ]\n- [x] \n- [ ]x"), vec!["[ ]", "[ ]x"]);
         assert!(items("Done when\n- a\u{2028}b\n- c").is_empty());
         assert_eq!(items("Done when\u{a0}\n-\u{a0}x\n\u{3000}- y"), vec!["x", "y"]);
-        assert_eq!(items(&format!("Done when\n{}", (0..60).map(|i| format!("- {i}\n")).collect::<String>())).len(), CHECKLIST_MAX);
+        assert_eq!(
+            items(&format!("Done when\n{}", (0..60).map(|i| format!("- {i}\n")).collect::<String>())).len(),
+            CHECKLIST_MAX
+        );
         assert_eq!(js_len(&items(&format!("Done when\n- {}", "y ".repeat(200)))[0]), ITEM_MAX);
         assert!(items("").is_empty() && checklist_of(None).is_empty());
     }
@@ -1800,7 +1975,13 @@ mod tests {
     }
 
     /// issues.ts collectVisible, as written there, over a list. `count_to` is JavaScript's `countTo`, where 0 is false.
-    fn todays_loop(rows: &[usize], limit: usize, keep: &dyn Fn(usize) -> bool, count_to: Option<usize>, budget: usize) -> (Vec<usize>, bool, usize, bool) {
+    fn todays_loop(
+        rows: &[usize],
+        limit: usize,
+        keep: &dyn Fn(usize) -> bool,
+        count_to: Option<usize>,
+        budget: usize,
+    ) -> (Vec<usize>, bool, usize, bool) {
         let counting = count_to.is_some_and(|c| c != 0);
         let mut out = Vec::new();
         let (mut total, mut read) = (0, 0);
@@ -1837,15 +2018,32 @@ mod tests {
                     for budget in [0, 1, 3, 5, 8, usize::MAX] {
                         for pass in patterns {
                             let asked_today = RefCell::new(Vec::new());
-                            let want = todays_loop(&rows, limit, &|n| { asked_today.borrow_mut().push(n); pass(n) }, count_to, budget);
+                            let want = todays_loop(
+                                &rows,
+                                limit,
+                                &|n| {
+                                    asked_today.borrow_mut().push(n);
+                                    pass(n)
+                                },
+                                count_to,
+                                budget,
+                            );
                             let asked = RefCell::new(Vec::new());
                             let keep = |_: &Viewer, d: &Doc| {
                                 let n = d["n"].as_u64().unwrap() as usize;
                                 asked.borrow_mut().push(n);
                                 pass(n)
                             };
-                            let got = collect_visible(Walk::new(rows.iter().map(|n| doc(*n))), &me, limit, &keep, count_to, budget);
-                            let got_rows: Vec<usize> = got.rows.iter().map(|d| d.get()["n"].as_u64().unwrap() as usize).collect();
+                            let got = collect_visible(
+                                Walk::new(rows.iter().map(|n| doc(*n))),
+                                &me,
+                                limit,
+                                &keep,
+                                count_to,
+                                budget,
+                            );
+                            let got_rows: Vec<usize> =
+                                got.rows.iter().map(|d| d.get()["n"].as_u64().unwrap() as usize).collect();
                             let case = format!("size {size} limit {limit} count_to {count_to:?} budget {budget}");
                             assert_eq!((got_rows, got.truncated, got.total, got.capped), want, "{case}");
                             assert_eq!(asked.into_inner(), asked_today.into_inner(), "{case}");

@@ -16,10 +16,22 @@
 macro_rules! key {
     ($table:literal, $field:literal) => {
         concat!(
-            "alter table ", $table, " add column ix_", $field, "_t as (case json_type(doc, '$.", $field, "')",
+            "alter table ",
+            $table,
+            " add column ix_",
+            $field,
+            "_t as (case json_type(doc, '$.",
+            $field,
+            "')",
             " when 'null' then 1 when 'integer' then 2 when 'real' then 2 when 'false' then 3 when 'true' then 3",
             " when 'text' then 4 when 'array' then 5 when 'object' then 6 else 0 end) virtual;\n",
-            "alter table ", $table, " add column ix_", $field, "_v as (ifnull(doc ->> '$.", $field, "', 0)) virtual;\n"
+            "alter table ",
+            $table,
+            " add column ix_",
+            $field,
+            "_v as (ifnull(doc ->> '$.",
+            $field,
+            "', 0)) virtual;\n"
         )
     };
 }

@@ -90,7 +90,10 @@ mod tests {
         assert_eq!((s.name.as_str(), s.limit, s.cursor, s.due_date), ("a", None, None, None));
         let s = shape(json!({ "name": "a", "limit": 2, "cursor": "c", "dueDate": null })).unwrap();
         assert_eq!((s.limit, s.cursor.as_deref(), s.due_date), (Some(2.0), Some("c"), Some(None)));
-        assert_eq!(shape(json!({ "name": "a", "cursor": null, "dueDate": "2026-11-05" })).unwrap().due_date, Some(Some("2026-11-05".into())));
+        assert_eq!(
+            shape(json!({ "name": "a", "cursor": null, "dueDate": "2026-11-05" })).unwrap().due_date,
+            Some(Some("2026-11-05".into()))
+        );
     }
 
     #[test]
@@ -110,6 +113,9 @@ mod tests {
         assert!(no_args(json!({ "x": 1 })).is_err());
         assert!(no_args(json!([])).is_err());
         assert!(id_arg(&krnl_core::new_id(Table::Channels), Table::Channels, "channelId").is_ok());
-        assert!(matches!(id_arg(&krnl_core::new_id(Table::Projects), Table::Channels, "channelId"), Err(AppError::BadArgs(_))));
+        assert!(matches!(
+            id_arg(&krnl_core::new_id(Table::Projects), Table::Channels, "channelId"),
+            Err(AppError::BadArgs(_))
+        ));
     }
 }

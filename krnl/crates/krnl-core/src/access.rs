@@ -127,7 +127,13 @@ impl<T, I: Iterator<Item = T>> Walk<I> {
 
     /// As `visible_page`, but the walk also ends before the first row `stop` says is past the
     /// page's end (a page bounded by a cursor rather than a size).
-    pub fn visible_until(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize, stop: impl Fn(&T) -> bool) -> (Vec<Visible<T>>, bool) {
+    pub fn visible_until(
+        self,
+        viewer: &Viewer,
+        policy: &impl Policy<T>,
+        n: usize,
+        stop: impl Fn(&T) -> bool,
+    ) -> (Vec<Visible<T>>, bool) {
         let mut page = Vec::new();
         for row in self.rows {
             if stop(&row) {

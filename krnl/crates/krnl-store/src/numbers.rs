@@ -36,12 +36,17 @@ impl<'c> Write<'c> {
                 // Numbers of the block below the floor are skipped; a block wholly below it is used up.
                 Some((first, last, used)) if first + used < floor => {
                     let skip_to = (floor - first).min(last - first + 1);
-                    self.conn.prepare_cached("update number_blocks set used = ?3 where project = ?1 and first = ?2")?.execute(rusqlite::params![project, first, skip_to])?;
+                    self.conn
+                        .prepare_cached("update number_blocks set used = ?3 where project = ?1 and first = ?2")?
+                        .execute(rusqlite::params![project, first, skip_to])?;
                     continue;
                 }
                 Some((first, _, used)) => (first, used),
                 None => {
-                    let top: Option<i64> = self.conn.prepare_cached("select max(last) from number_blocks where project = ?1")?.query_row([project], |r| r.get(0))?;
+                    let top: Option<i64> = self
+                        .conn
+                        .prepare_cached("select max(last) from number_blocks where project = ?1")?
+                        .query_row([project], |r| r.get(0))?;
                     let first = (top.unwrap_or(0) + 1).max(floor);
                     let hlc = self.tick().encode();
                     self.conn
@@ -50,14 +55,19 @@ impl<'c> Write<'c> {
                     (first, 0)
                 }
             };
-            self.conn.prepare_cached("update number_blocks set used = used + 1 where project = ?1 and first = ?2")?.execute(rusqlite::params![project, first])?;
+            self.conn
+                .prepare_cached("update number_blocks set used = used + 1 where project = ?1 and first = ?2")?
+                .execute(rusqlite::params![project, first])?;
             return Ok(first + used);
         }
     }
 
     /// The lowest number `project` may still give: past its `nextIssueNumber` and its issues' numbers.
     fn number_floor(&self, project: &str) -> Result<i64> {
-        let next = self.read_untracked(Table::Projects, project)?.and_then(|p| p.get("nextIssueNumber").and_then(Value::as_f64)).unwrap_or(1.0);
+        let next = self
+            .read_untracked(Table::Projects, project)?
+            .and_then(|p| p.get("nextIssueNumber").and_then(Value::as_f64))
+            .unwrap_or(1.0);
         let highest: Option<f64> = self
             .conn
             .prepare_cached("select max(doc ->> '$.number') from issues where doc ->> '$.projectId' = ?1")?
@@ -99,7 +109,14 @@ mod tests {
         assert_eq!(got, vec![100, 101]);
 
         // An issue numbered past the project's counter (its patch has not arrived yet) is a floor too.
-        store.write(|w| w.insert(Table::Issues, obj(json!({"projectId": project, "number": 140, "title": "From another device"})))).unwrap();
+        store
+            .write(|w| {
+                w.insert(
+                    Table::Issues,
+                    obj(json!({"projectId": project, "number": 140, "title": "From another device"})),
+                )
+            })
+            .unwrap();
         assert_eq!(store.write(|w| w.next_issue_number(&project)).unwrap(), 141);
     }
 

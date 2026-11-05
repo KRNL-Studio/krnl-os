@@ -37,7 +37,10 @@ pub struct PageOpts {
 fn place(cursor: Option<&str>) -> AppResult<Option<Page>> {
     match cursor {
         None | Some("" | "_end_cursor") => Ok(None),
-        Some(c) => Page::decode(c).filter(|p| p.created.is_finite()).map(Some).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}"))),
+        Some(c) => Page::decode(c)
+            .filter(|p| p.created.is_finite())
+            .map(Some)
+            .ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}"))),
     }
 }
 
@@ -67,7 +70,11 @@ pub fn page_desc(
         None => walk.visible_page(viewer, &keep, (opts.num_items.ceil() as usize).clamp(1, PAGE_MAX)),
     };
     let cursor = match rows.last() {
-        Some(last) if more || end.is_some() => Page { created: last.get()["_creationTime"].as_f64().unwrap_or(0.0), id: str_of(last.get(), "_id").to_owned() }.encode(),
+        Some(last) if more || end.is_some() => Page {
+            created: last.get()["_creationTime"].as_f64().unwrap_or(0.0),
+            id: str_of(last.get(), "_id").to_owned(),
+        }
+        .encode(),
         _ => "_end_cursor".into(),
     };
     let done = !more && end.is_none();

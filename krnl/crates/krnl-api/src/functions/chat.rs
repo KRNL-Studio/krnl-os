@@ -89,7 +89,8 @@ fn readable(ctx: &Ctx, r: &Read, channel_id: &str) -> AppResult<Option<Readable>
 /// each member it mentions who is still there.
 fn enrich(message: Visible<Doc>, people: &mut People) -> AppResult<Visible<Value>> {
     let author = people.author(str_of(message.get(), "authorId"))?;
-    let mentions = message.get().get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let mentions =
+        message.get().get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let names = people.names(mentions)?;
     Ok(message.map(|message| json!({ "author": author, "message": message, "names": names })))
 }
@@ -152,12 +153,16 @@ pub fn thread(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some(root) = check(&viewer, root, &in_channel) else { return Ok(Visible::empty()) };
     let size = (limit.unwrap_or(THREAD_PAGE).floor().clamp(1.0, 2000.0) as usize).max(1);
     // The newest `size` replies, and whether one older than them exists.
-    let (mut rows, has_earlier) = r.scan(Table::Messages, &[("parentId", json!(root_id))], Order::Desc, None)?.visible_page(&viewer, &in_channel, size);
+    let (mut rows, has_earlier) = r
+        .scan(Table::Messages, &[("parentId", json!(root_id))], Order::Desc, None)?
+        .visible_page(&viewer, &in_channel, size);
     rows.reverse();
     let mut people = People::new(r);
     let replies = rows.into_iter().map(|m| enrich(m, &mut people)).collect::<AppResult<Vec<_>>>()?;
     let root = enrich(root, &mut people)?;
-    Ok(root.zip(Visible::from_rows(replies).flatten()).map(|(root, replies)| json!({ "hasEarlier": has_earlier, "replies": replies, "root": root })))
+    Ok(root
+        .zip(Visible::from_rows(replies).flatten())
+        .map(|(root, replies)| json!({ "hasEarlier": has_earlier, "replies": replies, "root": root })))
 }
 
 /// A message's kind (schema.ts messageKind).
@@ -265,7 +270,9 @@ fn note_reply(w: &Write, viewer: &Viewer, root: &Doc, author_id: &str, at: i64) 
             push_once(&mut voices, str_of(root, "authorId"));
             let channel_id = str_of(root, "channelId");
             let in_thread = |v: &Viewer, m: &Doc| in_workspace(v, m) && str_of(m, "channelId") == channel_id;
-            let (earlier, _) = w.scan(Table::Messages, &[("parentId", json!(root_id))], Order::Asc, None)?.visible_page(viewer, &in_thread, 200);
+            let (earlier, _) = w
+                .scan(Table::Messages, &[("parentId", json!(root_id))], Order::Asc, None)?
+                .visible_page(viewer, &in_thread, 200);
             for m in &earlier {
                 push_once(&mut voices, str_of(m.get(), "authorId"));
             }
@@ -273,7 +280,11 @@ fn note_reply(w: &Write, viewer: &Viewer, root: &Doc, author_id: &str, at: i64) 
     }
     push_once(&mut voices, author_id);
     let count = root.get("replyCount").and_then(Value::as_f64).unwrap_or(0.0) + 1.0;
-    w.patch(Table::Messages, root_id, fields(json!({ "replyCount": js_number(count), "lastReplyAt": at, "voices": voices })))?;
+    w.patch(
+        Table::Messages,
+        root_id,
+        fields(json!({ "replyCount": js_number(count), "lastReplyAt": at, "voices": voices })),
+    )?;
     Ok(voices)
 }
 
@@ -309,7 +320,10 @@ fn need_comment(w: &Write, me: &Doc, channel: &Doc) -> AppResult<()> {
 /// Nothing changes in an archived channel (`archivedText`). Its messages can still be deleted.
 fn not_archived(channel: &Doc) -> AppResult<()> {
     if truthy(channel.get("archivedAt")) {
-        return Err(AppError::app("bad_request", format!("#{} is archived. An owner or admin can restore it.", str_of(channel, "name"))));
+        return Err(AppError::app(
+            "bad_request",
+            format!("#{} is archived. An owner or admin can restore it.", str_of(channel, "name")),
+        ));
     }
     Ok(())
 }
@@ -361,7 +375,8 @@ fn post_message(w: &Write, viewer: &Viewer, me: &Doc, channel: &Doc, a: SendArgs
     }
     let id = w.insert(Table::Messages, doc)?;
     let last = channel.get("lastMessageAt").and_then(Value::as_f64);
-    if !truthy(channel.get("lastMessageAt")) || last.is_some_and(|t| now as f64 - t > LAST_MESSAGE_PRECISION_MS as f64) {
+    if !truthy(channel.get("lastMessageAt")) || last.is_some_and(|t| now as f64 - t > LAST_MESSAGE_PRECISION_MS as f64)
+    {
         w.patch(Table::Channels, channel_id, fields(json!({ "lastMessageAt": now })))?;
     }
     // A reply tells the thread's author and whoever else has spoken in it.
@@ -401,7 +416,8 @@ fn send_as(ctx: &Ctx, w: &Write, a: SendArgs) -> AppResult<Posted> {
     if let Some(p) = &a.parent_id {
         id_arg(p, Table::Messages, "parentId")?;
     }
-    let channel = w.get(Table::Channels, &a.channel_id)?.ok_or_else(|| AppError::app("not_found", "No such channel"))?;
+    let channel =
+        w.get(Table::Channels, &a.channel_id)?.ok_or_else(|| AppError::app("not_found", "No such channel"))?;
     let (viewer, me) = require_member(ctx, w, str_of(&channel, "workspaceId"))?;
     post_message(w, &viewer, me.get(), &channel, a)
 }
@@ -476,14 +492,19 @@ pub fn edit(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(AppError::app("bad_request", "That message is too long"));
     }
     let found = mentions_in(w, &me, &channel, clean)?;
-    w.patch(Table::Messages, &id, fields(json!({ "body": clean, "mentions": found.mentions, "editedAt": now_ms() as i64 })))?;
+    w.patch(
+        Table::Messages,
+        &id,
+        fields(json!({ "body": clean, "mentions": found.mentions, "editedAt": now_ms() as i64 })),
+    )?;
     let before = mentions_of(&m);
     // Telling the newly mentioned (`tellMentioned`) and starting agents among them (`addressAgents`) are left for the inbox and agents ports.
     let fresh = found.hear.iter().filter(|x| !before.contains(&str_of(x, "_id"))).count();
     if truthy(m.get("noOneAsked")) && fresh > 0 {
         w.patch(Table::Messages, &id, fields(json!({ "noOneAsked": null })))?;
     }
-    let not_told: Vec<Value> = found.not_told.into_iter().filter(|x| !before.contains(&x["id"].as_str().unwrap_or_default())).collect();
+    let not_told: Vec<Value> =
+        found.not_told.into_iter().filter(|x| !before.contains(&x["id"].as_str().unwrap_or_default())).collect();
     Ok(json!({ "nobodyTold": false, "notTold": not_told }))
 }
 
@@ -598,13 +619,15 @@ fn remove_message(w: &Write, viewer: &Viewer, m: &Doc) -> AppResult<()> {
 }
 
 fn has_replies(w: &Write, viewer: &Viewer, id: &str) -> AppResult<bool> {
-    let (first, _) = w.scan(Table::Messages, &[("parentId", json!(id))], Order::Asc, None)?.visible_page(viewer, &in_workspace, 1);
+    let (first, _) =
+        w.scan(Table::Messages, &[("parentId", json!(id))], Order::Asc, None)?.visible_page(viewer, &in_workspace, 1);
     Ok(!first.is_empty())
 }
 
 /// The ids of the rows in `table` whose `field` names `id`, for a purge to remove.
 fn rows_naming(w: &Write, viewer: &Viewer, table: Table, field: &str, id: &str) -> AppResult<Vec<String>> {
-    let (rows, _) = w.scan(table, &[(field, json!(id))], Order::Asc, None)?.visible_page(viewer, &in_workspace, usize::MAX);
+    let (rows, _) =
+        w.scan(table, &[(field, json!(id))], Order::Asc, None)?.visible_page(viewer, &in_workspace, usize::MAX);
     Ok(rows.iter().map(|r| str_of(r.get(), "_id").to_owned()).collect())
 }
 
@@ -615,7 +638,11 @@ fn refusal_for(w: &Write, viewer: &Viewer, id: &str) -> AppResult<Option<String>
         return Ok(Some("This message has replies; step 2 replaces it with a deleted line instead".into()));
     }
     let live = |v: &Viewer, run: &Doc| in_workspace(v, run) && matches!(str_of(run, "status"), "queued" | "running");
-    let (runs, _) = w.scan(Table::Runs, &[("threadId", json!(id))], Order::Asc, None)?.visible_page(viewer, &live, LIVE_RUNS_SHOWN + 1);
+    let (runs, _) = w.scan(Table::Runs, &[("threadId", json!(id))], Order::Asc, None)?.visible_page(
+        viewer,
+        &live,
+        LIVE_RUNS_SHOWN + 1,
+    );
     if runs.is_empty() {
         return Ok(None);
     }

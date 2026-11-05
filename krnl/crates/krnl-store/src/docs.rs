@@ -112,7 +112,9 @@ impl<'r, 'c> Scan<'r, 'c> {
         sql += &format!(" order by created {dir}, id {dir} limit {BATCH}");
         let mut stmt = self.read.conn.prepare_cached(&sql)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(params), |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?)))?
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         self.done = rows.len() < BATCH;
         if let Some((id, created, _)) = rows.last() {
@@ -161,7 +163,13 @@ impl<'c> Read<'c> {
 
     /// Rows whose fields equal `eq` (a null means the field is absent), walked in creation order
     /// from `after`. It is a `Walk`: the only way to a page of it is through an access check.
-    pub fn scan<'r>(&'r self, table: Table, eq: &[(&str, Value)], order: Order, after: Option<Page>) -> Result<Walk<Tracked<'r, 'c>>> {
+    pub fn scan<'r>(
+        &'r self,
+        table: Table,
+        eq: &[(&str, Value)],
+        order: Order,
+        after: Option<Page>,
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
         let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
         let pinned = track::note_range_read(self, table, &eq)?;
         let scan = Scan { read: self, table, eq, order, after, batch: Vec::new().into_iter(), done: false };
@@ -172,7 +180,8 @@ impl<'c> Read<'c> {
     pub fn first(&self, table: Table, eq: &[(&str, Value)]) -> Result<Option<Doc>> {
         let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
         let pinned = track::note_range_read(self, table, &eq)?;
-        let mut scan = Scan { read: self, table, eq, order: Order::Asc, after: None, batch: Vec::new().into_iter(), done: false };
+        let mut scan =
+            Scan { read: self, table, eq, order: Order::Asc, after: None, batch: Vec::new().into_iter(), done: false };
         let found = scan.next().transpose()?;
         if !pinned {
             match &found {
@@ -197,7 +206,8 @@ impl<'c> Read<'c> {
                 sql += &format!(" and {} = ?{}", field(f), params.len());
             }
         }
-        Ok(self.conn.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))? as u64)
+        Ok(self.conn.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))?
+            as u64)
     }
 }
 
@@ -344,7 +354,16 @@ mod tests {
         let store = Store::open(&temp_db("docs"), &[2u8; 32]).unwrap();
         let ws = store.write(|w| w.insert(Table::Workspaces, obj(json!({"name": "Studio"})))).unwrap();
         let ids: Vec<String> = store
-            .write(|w| (0..150).map(|i| w.insert(Table::Messages, obj(json!({"workspaceId": ws, "channelId": "c", "body": format!("m{i}")})))).collect())
+            .write(|w| {
+                (0..150)
+                    .map(|i| {
+                        w.insert(
+                            Table::Messages,
+                            obj(json!({"workspaceId": ws, "channelId": "c", "body": format!("m{i}")})),
+                        )
+                    })
+                    .collect()
+            })
             .unwrap();
         store.write(|w| w.patch(Table::Messages, &ids[3], obj(json!({"body": "edited", "kind": null})))).unwrap();
         let got = store.read(|r| r.get(Table::Messages, &ids[3])).unwrap().unwrap();
@@ -354,7 +373,12 @@ mod tests {
         // Newest first, every row once, across batches; refused rows never use up the page.
         let (page, more) = store
             .read(|r| {
-                let walk = r.scan(Table::Messages, &[("channelId", json!("c")), ("parentId", Value::Null)], Order::Desc, None)?;
+                let walk = r.scan(
+                    Table::Messages,
+                    &[("channelId", json!("c")), ("parentId", Value::Null)],
+                    Order::Desc,
+                    None,
+                )?;
                 Ok(walk.visible_page(&me(), &|_: &Viewer, d: &Doc| d["body"] != "m149", 100))
             })
             .unwrap();

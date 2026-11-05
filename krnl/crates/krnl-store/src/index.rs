@@ -35,7 +35,11 @@ pub static INDEXES: &[Index] = &[
     Index { table: Table::Issues, name: "by_workspaceId_and_assigneeId", fields: &["workspaceId", "assigneeId"] },
     Index { table: Table::Channels, name: "by_workspaceId_and_projectId", fields: &["workspaceId", "projectId"] },
     Index { table: Table::IssueDescriptions, name: "by_issueId_and_revision", fields: &["issueId", "revision"] },
-    Index { table: Table::Folders, name: "by_workspaceId_and_projectId_and_order", fields: &["workspaceId", "projectId", "order"] },
+    Index {
+        table: Table::Folders,
+        name: "by_workspaceId_and_projectId_and_order",
+        fields: &["workspaceId", "projectId", "order"],
+    },
     Index { table: Table::Grants, name: "by_memberId_and_projectId", fields: &["memberId", "projectId"] },
 ];
 
@@ -232,7 +236,9 @@ fn sort_key(v: Option<&Value>) -> (i64, Sql) {
     match v {
         None => (0, Sql::Integer(0)),
         Some(Value::Null) => (1, Sql::Integer(0)),
-        Some(Value::Number(n)) => (2, n.as_i64().map(Sql::Integer).unwrap_or_else(|| Sql::Real(n.as_f64().unwrap_or(0.0)))),
+        Some(Value::Number(n)) => {
+            (2, n.as_i64().map(Sql::Integer).unwrap_or_else(|| Sql::Real(n.as_f64().unwrap_or(0.0))))
+        }
         Some(Value::Bool(b)) => (3, Sql::Integer(*b as i64)),
         Some(Value::String(s)) => (4, Sql::Text(s.clone())),
         Some(a @ Value::Array(_)) => (5, Sql::Text(a.to_string())),
@@ -286,7 +292,10 @@ impl IndexScan<'_, '_> {
     fn query(&self) -> (String, Vec<Sql>) {
         let (cmp, dir) = if self.order == Order::Asc { (">", "asc") } else { ("<", "desc") };
         let marks = |n: usize| vec!["?"; n].join(", ");
-        let after = self.after.as_ref().map(|keys| (format!("({}) {cmp} ({})", self.sort.join(", "), marks(keys.len())), keys.clone()));
+        let after = self
+            .after
+            .as_ref()
+            .map(|keys| (format!("({}) {cmp} ({})", self.sort.join(", "), marks(keys.len())), keys.clone()));
         let terms: Vec<&(String, Vec<Sql>)> = self.eq.iter().chain(after.as_ref()).chain(&self.bounds).collect();
         let mut sql = format!("select id, created, doc, {} from {} where 1", self.sort.join(", "), self.table.name());
         for (term, _) in &terms {
@@ -339,18 +348,30 @@ impl Iterator for IndexScan<'_, '_> {
 impl<'c> Read<'c> {
     /// Rows in `range`, in the index's order (or its reverse), from just after `after`. Like
     /// `scan`, it is a `Walk` and notes a range read pinned on its equal fields.
-    pub fn walk<'r>(&'r self, range: &IndexRange, order: Order, after: Option<&Cursor>) -> Result<Walk<Tracked<'r, 'c>>> {
+    pub fn walk<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        after: Option<&Cursor>,
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = range.index;
         if let Some(m) = &range.mistake {
             bail!("{}.{}: {m}", index.table.name(), index.name);
         }
-        let eq: Vec<(String, Value)> = index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+        let eq: Vec<(String, Value)> =
+            index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
         let pinned = track::note_range_read(self, index.table, &eq)?;
         let scan = self.index_scan(range, &eq, order, after)?;
         Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Index(scan))))
     }
 
-    fn index_scan<'r>(&'r self, range: &IndexRange, eq: &[(String, Value)], order: Order, after: Option<&Cursor>) -> Result<IndexScan<'r, 'c>> {
+    fn index_scan<'r>(
+        &'r self,
+        range: &IndexRange,
+        eq: &[(String, Value)],
+        order: Order,
+        after: Option<&Cursor>,
+    ) -> Result<IndexScan<'r, 'c>> {
         let index = range.index;
         let rest = &index.fields[eq.len()..];
         let mut sort: Vec<String> = rest.iter().flat_map(|f| columns(f)).collect();
@@ -375,7 +396,17 @@ impl<'c> Read<'c> {
             }
         }
         let after = after.map(|c| c.resume(index, eq.len())).transpose()?;
-        Ok(IndexScan { read: self, table: index.table, eq: eq_terms, bounds, sort, order, after, batch: Vec::new().into_iter(), done: false })
+        Ok(IndexScan {
+            read: self,
+            table: index.table,
+            eq: eq_terms,
+            bounds,
+            sort,
+            order,
+            after,
+            batch: Vec::new().into_iter(),
+            done: false,
+        })
     }
 }
 
@@ -412,14 +443,21 @@ mod tests {
     fn every_declared_index_is_built_and_walked_by_it() {
         let store = Store::open(&temp_db("index-plan"), &[10u8; 32]).unwrap();
         for index in INDEXES {
-            assert!(MIGRATIONS.iter().any(|m| m.contains(&format!("create index {} on", index.sql_name()))), "{} has no migration", index.sql_name());
+            assert!(
+                MIGRATIONS.iter().any(|m| m.contains(&format!("create index {} on", index.sql_name()))),
+                "{} has no migration",
+                index.sql_name()
+            );
             let mut want: Vec<String> = index.fields.iter().flat_map(|f| columns(f)).collect();
             want.extend(["created".into(), "id".into()]);
             let (plans, built) = store
                 .read(|r| {
                     let built: Vec<String> = r
                         .conn()
-                        .prepare(&format!("select name from pragma_index_xinfo('{}') where key = 1 order by seqno", index.sql_name()))?
+                        .prepare(&format!(
+                            "select name from pragma_index_xinfo('{}') where key = 1 order by seqno",
+                            index.sql_name()
+                        ))?
                         .query_map([], |row| row.get(0))?
                         .collect::<rusqlite::Result<_>>()?;
                     let mut plans = Vec::new();
@@ -432,7 +470,8 @@ mod tests {
                             if let Some(f) = index.fields.get(eq) {
                                 range = range.gt(f, 1).lte(f, 9);
                             }
-                            let pairs: Vec<(String, Value)> = index.fields[..eq].iter().map(|f| ((*f).to_owned(), json!("x"))).collect();
+                            let pairs: Vec<(String, Value)> =
+                                index.fields[..eq].iter().map(|f| ((*f).to_owned(), json!("x"))).collect();
                             let mut doc = obj(json!({"_creationTime": 1, "_id": "i"}));
                             for f in index.fields {
                                 doc.insert((*f).to_owned(), json!(3));
@@ -451,7 +490,10 @@ mod tests {
                 .unwrap();
             assert_eq!(built, want, "{}", index.sql_name());
             for plan in plans {
-                assert!(plan.starts_with(&format!("SEARCH {} USING INDEX {} (", index.table.name(), index.sql_name())), "{plan}");
+                assert!(
+                    plan.starts_with(&format!("SEARCH {} USING INDEX {} (", index.table.name(), index.sql_name())),
+                    "{plan}"
+                );
                 // The seek starts at the cursor, not at the start of the range.
                 assert!(plan.contains("created,id)"), "{plan}");
                 assert!(!plan.contains("TEMP B-TREE"), "{plan}");
@@ -463,27 +505,55 @@ mod tests {
     #[test]
     fn walks_in_convex_order() {
         let store = Store::open(&temp_db("index-order"), &[11u8; 32]).unwrap();
-        let ranks = [json!(2048), json!("b"), json!(true), json!(-5), json!(1024.5), json!(null), json!(false), json!("a"), json!(1024.5), json!(3)];
+        let ranks = [
+            json!(2048),
+            json!("b"),
+            json!(true),
+            json!(-5),
+            json!(1024.5),
+            json!(null),
+            json!(false),
+            json!("a"),
+            json!(1024.5),
+            json!(3),
+        ];
         store
             .write(|w| {
                 w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "todo", "title": "no rank"})))?;
                 for (i, rank) in ranks.iter().enumerate() {
-                    w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "todo", "rank": rank, "title": format!("t{i}")})))?;
+                    w.insert(
+                        Table::Issues,
+                        obj(json!({"projectId": "p", "status": "todo", "rank": rank, "title": format!("t{i}")})),
+                    )?;
                 }
-                w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "done", "rank": 1, "title": "other column"})))?;
-                w.insert(Table::Issues, obj(json!({"projectId": "q", "status": "todo", "rank": 1, "title": "other project"})))
+                w.insert(
+                    Table::Issues,
+                    obj(json!({"projectId": "p", "status": "done", "rank": 1, "title": "other column"})),
+                )?;
+                w.insert(
+                    Table::Issues,
+                    obj(json!({"projectId": "q", "status": "todo", "rank": 1, "title": "other project"})),
+                )
             })
             .unwrap();
         let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
         let column = index.eq("projectId", "p").eq("status", "todo");
         let asc = walk_all(&store, &column, Order::Asc, "title");
-        assert_eq!(asc, json!(["no rank", "t5", "t3", "t9", "t4", "t8", "t0", "t6", "t2", "t7", "t1"]).as_array().unwrap().clone());
+        assert_eq!(
+            asc,
+            json!(["no rank", "t5", "t3", "t9", "t4", "t8", "t0", "t6", "t2", "t7", "t1"]).as_array().unwrap().clone()
+        );
         let mut desc = walk_all(&store, &column, Order::Desc, "title");
         desc.reverse();
         assert_eq!(desc, asc);
 
         // A whole index, and a range of its first field only, order by the fields after it.
-        let statuses = walk_all(&store, &index.eq("projectId", "p").gte("status", "done").lt("status", "todo"), Order::Asc, "title");
+        let statuses = walk_all(
+            &store,
+            &index.eq("projectId", "p").gte("status", "done").lt("status", "todo"),
+            Order::Asc,
+            "title",
+        );
         assert_eq!(statuses, vec![json!("other column")]);
         assert_eq!(walk_all(&store, &index.all(), Order::Asc, "projectId").last(), Some(&json!("q")));
     }
@@ -496,12 +566,18 @@ mod tests {
             .write(|w| {
                 w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "todo", "title": "none"})))?;
                 for rank in [1024, 2048, 3072] {
-                    w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "todo", "rank": rank, "title": rank})))?;
+                    w.insert(
+                        Table::Issues,
+                        obj(json!({"projectId": "p", "status": "todo", "rank": rank, "title": rank})),
+                    )?;
                 }
                 Ok(())
             })
             .unwrap();
-        let col = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap().eq("projectId", "p").eq("status", "todo");
+        let col = Index::get(Table::Issues, "by_projectId_and_status_and_rank")
+            .unwrap()
+            .eq("projectId", "p")
+            .eq("status", "todo");
         let titles = |range: IndexRange, order| walk_all(&store, &range, order, "title");
         assert_eq!(titles(col.clone().gt("rank", 1024), Order::Asc), vec![json!(2048), json!(3072)]);
         assert_eq!(titles(col.clone().gte("rank", 1024).lt("rank", 3072), Order::Asc), vec![json!(1024), json!(2048)]);
@@ -516,7 +592,9 @@ mod tests {
         let store = Store::open(&temp_db("index-absent"), &[13u8; 32]).unwrap();
         store
             .write(|w| {
-                for (name, project) in [("b1", Some("pb")), ("general", None), ("a1", Some("pa")), ("b2", Some("pb")), ("random", None)] {
+                for (name, project) in
+                    [("b1", Some("pb")), ("general", None), ("a1", Some("pa")), ("b2", Some("pb")), ("random", None)]
+                {
                     let mut doc = obj(json!({"workspaceId": "w", "name": name}));
                     if let Some(p) = project {
                         doc.insert("projectId".into(), json!(p));
@@ -527,10 +605,19 @@ mod tests {
             })
             .unwrap();
         let index = Index::get(Table::Channels, "by_workspaceId_and_projectId").unwrap();
-        assert_eq!(walk_all(&store, &index.eq("workspaceId", "w"), Order::Asc, "name"), vec![json!("general"), json!("random"), json!("a1"), json!("b1"), json!("b2")]);
+        assert_eq!(
+            walk_all(&store, &index.eq("workspaceId", "w"), Order::Asc, "name"),
+            vec![json!("general"), json!("random"), json!("a1"), json!("b1"), json!("b2")]
+        );
         let none: Option<&str> = None;
-        assert_eq!(walk_all(&store, &index.eq("workspaceId", "w").eq("projectId", none), Order::Asc, "name"), vec![json!("general"), json!("random")]);
-        assert_eq!(walk_all(&store, &index.eq("workspaceId", "w").eq("projectId", "pb"), Order::Desc, "name"), vec![json!("b2"), json!("b1")]);
+        assert_eq!(
+            walk_all(&store, &index.eq("workspaceId", "w").eq("projectId", none), Order::Asc, "name"),
+            vec![json!("general"), json!("random")]
+        );
+        assert_eq!(
+            walk_all(&store, &index.eq("workspaceId", "w").eq("projectId", "pb"), Order::Desc, "name"),
+            vec![json!("b2"), json!("b1")]
+        );
     }
 
     /// A page resumes from its cursor's values. Whatever arrives, goes or moves between pages, a row
@@ -539,7 +626,16 @@ mod tests {
     fn pages_resume_by_key_while_rows_change() {
         let store = Store::open(&temp_db("index-pages"), &[14u8; 32]).unwrap();
         let ids: Vec<String> = store
-            .write(|w| (1..=10).map(|rank| w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "todo", "rank": rank, "title": rank})))).collect())
+            .write(|w| {
+                (1..=10)
+                    .map(|rank| {
+                        w.insert(
+                            Table::Issues,
+                            obj(json!({"projectId": "p", "status": "todo", "rank": rank, "title": rank})),
+                        )
+                    })
+                    .collect()
+            })
             .unwrap();
         let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
         let col = index.eq("projectId", "p").eq("status", "todo");
@@ -581,7 +677,16 @@ mod tests {
     fn ties_page_in_creation_order_across_batches() {
         let store = Store::open(&temp_db("index-ties"), &[15u8; 32]).unwrap();
         let ids: Vec<String> = store
-            .write(|w| (0..300).map(|i| w.insert(Table::Issues, obj(json!({"projectId": "p", "status": "todo", "rank": 1024, "title": i})))).collect())
+            .write(|w| {
+                (0..300)
+                    .map(|i| {
+                        w.insert(
+                            Table::Issues,
+                            obj(json!({"projectId": "p", "status": "todo", "rank": 1024, "title": i})),
+                        )
+                    })
+                    .collect()
+            })
             .unwrap();
         let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
         let col = index.eq("projectId", "p").eq("status", "todo");
@@ -591,7 +696,11 @@ mod tests {
             loop {
                 let (rows, more) = store
                     .read(|r| {
-                        let (rows, more) = r.walk(&col, order, after.as_ref())?.visible_page(&anyone(), &|_: &Viewer, d: &Doc| d["title"].as_i64().unwrap() % 7 != 0, 40);
+                        let (rows, more) = r.walk(&col, order, after.as_ref())?.visible_page(
+                            &anyone(),
+                            &|_: &Viewer, d: &Doc| d["title"].as_i64().unwrap() % 7 != 0,
+                            40,
+                        );
                         Ok((rows.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), more))
                     })
                     .unwrap();
@@ -601,7 +710,8 @@ mod tests {
                     break;
                 }
             }
-            let mut want: Vec<String> = ids.iter().enumerate().filter(|(i, _)| i % 7 != 0).map(|(_, id)| id.clone()).collect();
+            let mut want: Vec<String> =
+                ids.iter().enumerate().filter(|(i, _)| i % 7 != 0).map(|(_, id)| id.clone()).collect();
             if order == Order::Desc {
                 want.reverse();
             }
@@ -616,7 +726,10 @@ mod tests {
         store
             .write(|w| {
                 for (i, rev) in [3, 1, 2, 5, 4].into_iter().enumerate() {
-                    w.insert(Table::IssueDescriptions, obj(json!({"issueId": "i", "revision": rev, "description": format!("d{i}"), "authorId": "m"})))?;
+                    w.insert(
+                        Table::IssueDescriptions,
+                        obj(json!({"issueId": "i", "revision": rev, "description": format!("d{i}"), "authorId": "m"})),
+                    )?;
                 }
                 Ok(())
             })
@@ -627,7 +740,9 @@ mod tests {
             .read(|r| {
                 let (rows, _) = r.walk(&range, Order::Desc, None)?.visible_page(&anyone(), &all, 2);
                 let end = index.cursor(rows[1].get());
-                let (rows, more) = r.walk(&range, Order::Desc, None)?.visible_until(&anyone(), &all, usize::MAX, |d| index.is_past(d, &end, Order::Desc));
+                let (rows, more) = r
+                    .walk(&range, Order::Desc, None)?
+                    .visible_until(&anyone(), &all, usize::MAX, |d| index.is_past(d, &end, Order::Desc));
                 assert!(more);
                 Ok(rows.iter().map(|d| d.get()["revision"].clone()).collect::<Vec<_>>())
             })
@@ -639,7 +754,8 @@ mod tests {
     #[test]
     fn cursors_read_as_todays_backend_writes_them() {
         let index = Index::get(Table::Channels, "by_workspaceId_and_projectId").unwrap();
-        let doc = obj(json!({"_creationTime": 1793892337704.001, "_id": "c1", "workspaceId": "w\"1", "name": "general"}));
+        let doc =
+            obj(json!({"_creationTime": 1793892337704.001, "_id": "c1", "workspaceId": "w\"1", "name": "general"}));
         let text = index.cursor(&doc).encode();
         assert_eq!(text, r#"["\"w\\\"1\"",null,"1793892337704.001","\"c1\""]"#);
         assert_eq!(Cursor::decode(&text), Some(index.cursor(&doc)));
@@ -662,10 +778,19 @@ mod tests {
             })
             .unwrap();
         let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
-        let pinned = store.read_tracked(|r| Ok(r.walk(&index.eq("projectId", project.as_str()), Order::Asc, None)?.visible_page(&anyone(), &all, 10).0.len())).unwrap();
+        let pinned = store
+            .read_tracked(|r| {
+                Ok(r.walk(&index.eq("projectId", project.as_str()), Order::Asc, None)?
+                    .visible_page(&anyone(), &all, 10)
+                    .0
+                    .len())
+            })
+            .unwrap();
         assert_eq!(pinned.0, 1);
         assert_eq!(pinned.1 .0.keys().collect::<Vec<_>>(), vec![&format!("id:{project}")]);
-        let unpinned = store.read_tracked(|r| Ok(r.walk(&index.all(), Order::Asc, None)?.visible_page(&anyone(), &all, 10).0.len())).unwrap();
+        let unpinned = store
+            .read_tracked(|r| Ok(r.walk(&index.all(), Order::Asc, None)?.visible_page(&anyone(), &all, 10).0.len()))
+            .unwrap();
         assert_eq!(unpinned.1 .0.keys().collect::<Vec<_>>(), vec![&format!("ws:{ws}")]);
     }
 
@@ -673,7 +798,11 @@ mod tests {
     fn mistakes_in_a_range_are_reported() {
         let store = Store::open(&temp_db("index-mistakes"), &[18u8; 32]).unwrap();
         let index = Index::get(Table::Issues, "by_projectId_and_status_and_rank").unwrap();
-        for range in [index.eq("status", "todo"), index.eq("projectId", "p").gt("status", "a").eq("status", "b"), index.eq("projectId", "p").gt("status", "a").gte("status", "b")] {
+        for range in [
+            index.eq("status", "todo"),
+            index.eq("projectId", "p").gt("status", "a").eq("status", "b"),
+            index.eq("projectId", "p").gt("status", "a").gte("status", "b"),
+        ] {
             let err = store.read(|r| r.walk(&range, Order::Asc, None).map(|_| ())).unwrap_err();
             assert!(err.to_string().starts_with("issues.by_projectId_and_status_and_rank: "), "{err}");
         }

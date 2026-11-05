@@ -54,7 +54,10 @@ pub fn pass(secret: &[u8], user: &str, workspaces: &[String]) -> Value {
     let exp = iat + PASS_SECONDS;
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
     let ws: serde_json::Map<String, Value> = workspaces.iter().map(|w| (w.clone(), Value::Bool(true))).collect();
-    let payload = URL_SAFE_NO_PAD.encode(json!({ "role": "anon", "atlas": "1", "atlas_user": user, "atlas_workspaces": ws, "iat": iat, "exp": exp }).to_string());
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({ "role": "anon", "atlas": "1", "atlas_user": user, "atlas_workspaces": ws, "iat": iat, "exp": exp })
+            .to_string(),
+    );
     let body = format!("{header}.{payload}");
     let sig = sign(secret, &body);
     json!({ "pass": { "token": format!("{body}.{sig}"), "expiresAt": exp * 1000 } })
@@ -166,7 +169,13 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket) {
     }
 }
 
-fn on_text(app: &App, me: u64, text: &str, claims: &mut Option<Claims>, joined: &mut HashMap<String, Option<String>>) -> Vec<Message> {
+fn on_text(
+    app: &App,
+    me: u64,
+    text: &str,
+    claims: &mut Option<Claims>,
+    joined: &mut HashMap<String, Option<String>>,
+) -> Vec<Message> {
     let Ok(Value::Array(m)) = serde_json::from_str::<Value>(text) else { return Vec::new() };
     if m.len() != 5 {
         return Vec::new();
@@ -192,7 +201,13 @@ fn on_text(app: &App, me: u64, text: &str, claims: &mut Option<Claims>, joined: 
                 joined.insert(topic, join_ref.map(str::to_owned));
                 vec![reply(join_ref, r, full, "ok", json!({ "postgres_changes": [] }))]
             } else {
-                vec![reply(join_ref, r, full, "error", json!({ "reason": "Unauthorized: you do not have permissions to read from this Channel topic" }))]
+                vec![reply(
+                    join_ref,
+                    r,
+                    full,
+                    "error",
+                    json!({ "reason": "Unauthorized: you do not have permissions to read from this Channel topic" }),
+                )]
             }
         }
         "access_token" => {
@@ -206,7 +221,15 @@ fn on_text(app: &App, me: u64, text: &str, claims: &mut Option<Claims>, joined: 
             vec![reply(join_ref, r, full, "ok", json!({}))]
         }
         "broadcast" => {
-            let sent = relay(app, me, &topic, payload["event"].as_str().unwrap_or_default(), payload["payload"].clone(), claims.as_ref(), joined);
+            let sent = relay(
+                app,
+                me,
+                &topic,
+                payload["event"].as_str().unwrap_or_default(),
+                payload["payload"].clone(),
+                claims.as_ref(),
+                joined,
+            );
             if r.is_some() && sent {
                 vec![reply(join_ref, r, full, "ok", json!({}))]
             } else {
@@ -217,7 +240,13 @@ fn on_text(app: &App, me: u64, text: &str, claims: &mut Option<Claims>, joined: 
     }
 }
 
-fn on_binary(app: &App, me: u64, b: &[u8], claims: &Option<Claims>, joined: &HashMap<String, Option<String>>) -> Vec<Message> {
+fn on_binary(
+    app: &App,
+    me: u64,
+    b: &[u8],
+    claims: &Option<Claims>,
+    joined: &HashMap<String, Option<String>>,
+) -> Vec<Message> {
     let Some((jr, r, full, event, payload)) = parse_binary(b) else { return Vec::new() };
     let topic = full.strip_prefix("realtime:").unwrap_or(&full).to_owned();
     let sent = relay(app, me, &topic, &event, payload, claims.as_ref(), joined);
@@ -228,7 +257,15 @@ fn on_binary(app: &App, me: u64, b: &[u8], claims: &Option<Claims>, joined: &Has
     }
 }
 
-fn relay(app: &App, me: u64, topic: &str, event: &str, payload: Value, claims: Option<&Claims>, joined: &HashMap<String, Option<String>>) -> bool {
+fn relay(
+    app: &App,
+    me: u64,
+    topic: &str,
+    event: &str,
+    payload: Value,
+    claims: Option<&Claims>,
+    joined: &HashMap<String, Option<String>>,
+) -> bool {
     if !joined.contains_key(topic) || !claims.is_some_and(|c| c.may_send(topic)) || event.is_empty() {
         return false;
     }
@@ -245,7 +282,12 @@ pub fn rest_broadcast(app: &App, bearer: Option<&str>, body: &Value) -> axum::ht
     for m in messages {
         let (Some(topic), Some(event)) = (m["topic"].as_str(), m["event"].as_str()) else { continue };
         if m["private"] == true && claims.may_send(topic) {
-            app.hub.send(Notice { topic: topic.to_owned(), event: event.to_owned(), payload: m["payload"].clone(), from: None });
+            app.hub.send(Notice {
+                topic: topic.to_owned(),
+                event: event.to_owned(),
+                payload: m["payload"].clone(),
+                from: None,
+            });
         }
     }
     StatusCode::ACCEPTED
@@ -282,7 +324,10 @@ mod tests {
         b.extend_from_slice(b"here");
         b.extend_from_slice(br#"{"userId":"m1","tab":"t1","pass":"sig"}"#);
         let (jr, r, topic, event, payload) = parse_binary(&b).unwrap();
-        assert_eq!((jr.as_str(), r.as_str(), topic.as_str(), event.as_str()), ("9", "10", "realtime:atlas-pABC-pres", "here"));
+        assert_eq!(
+            (jr.as_str(), r.as_str(), topic.as_str(), event.as_str()),
+            ("9", "10", "realtime:atlas-pABC-pres", "here")
+        );
         assert_eq!(payload["tab"], "t1");
     }
 }

@@ -41,10 +41,14 @@ impl AppError {
                 let data = json!({ "code": code, "message": message });
                 json!({ "status": "error", "errorMessage": data.to_string(), "errorData": data })
             }
-            AppError::Unauthenticated => json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" }),
+            AppError::Unauthenticated => {
+                json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" })
+            }
             AppError::UnknownFunction(_) => json!({ "status": "error", "errorMessage": self.to_string() }),
             // Arguments a validator refuses get no detail over HTTP today, only this.
-            AppError::BadArgs(_) | AppError::Internal(_) => json!({ "status": "error", "errorMessage": "Server Error" }),
+            AppError::BadArgs(_) | AppError::Internal(_) => {
+                json!({ "status": "error", "errorMessage": "Server Error" })
+            }
         }
     }
 }

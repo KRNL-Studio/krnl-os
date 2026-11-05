@@ -20,7 +20,8 @@ const GET_OPEN: &str = r#"{"canComment":true,"canEdit":true,"creator":{"_id":"k5
 const GET_STATUS: &str = r#"{"canComment":true,"canEdit":true,"creator":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"issue":{"_creationTime":1793892384874,"_id":"k1746zerxxp42ry0atypxk53j3nz99ms","creatorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","labels":[],"number":2,"priority":0,"projectId":"kh71ghr15d8y1v8f626pp8hqsdzetr1b","rank":1024,"revision":1,"status":"in_progress","statusAt":1793892392211,"title":"Capture issue","updatedAt":1793892392251,"workspaceId":"m57ap789pmya6wv3f3h92ha8bvk5agxf"},"key":"LAU-2","tickers":{}}"#;
 const GET_COMMENT: &str = r#"{"canComment":true,"canEdit":true,"creator":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"issue":{"_creationTime":1793892384874,"_id":"k1746zerxxp42ry0atypxk53j3nz99ms","creatorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","labels":[],"number":2,"priority":0,"projectId":"kh71ghr15d8y1v8f626pp8hqsdzetr1b","rank":1024,"revision":2,"status":"in_progress","statusAt":1793892392211,"title":"Capture issue","updatedAt":1793892394186,"workspaceId":"m57ap789pmya6wv3f3h92ha8bvk5agxf"},"key":"LAU-2","tickers":{}}"#;
 const GET_PRIORITY: &str = r#"{"canComment":true,"canEdit":true,"creator":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"issue":{"_creationTime":1793892384874,"_id":"k1746zerxxp42ry0atypxk53j3nz99ms","creatorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","labels":[],"number":2,"priority":1,"projectId":"kh71ghr15d8y1v8f626pp8hqsdzetr1b","rank":1024,"revision":3,"status":"in_progress","statusAt":1793892392211,"title":"Capture issue","updatedAt":1793892420303,"workspaceId":"m57ap789pmya6wv3f3h92ha8bvk5agxf"},"key":"LAU-2","tickers":{}}"#;
-const ACTIVITY_OPEN: &str = r#"{"continueCursor":"_end_cursor","isDone":true,"page":[],"pageStatus":null,"splitCursor":null}"#;
+const ACTIVITY_OPEN: &str =
+    r#"{"continueCursor":"_end_cursor","isDone":true,"page":[],"pageStatus":null,"splitCursor":null}"#;
 const ACTIVITY_STATUS: &str = r#"{"continueCursor":"_end_cursor","isDone":true,"page":[{"author":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"entry":{"_creationTime":1793892392238,"_id":"jx738172aexafrksq07qpz8qe5vqymxw","authorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","body":"moved it from Todo to In progress","issueId":"k1746zerxxp42ry0atypxk53j3nz99ms","kind":"change"},"names":{}}],"pageStatus":null,"splitCursor":null}"#;
 const ACTIVITY_COMMENT: &str = r#"{"continueCursor":"_end_cursor","isDone":true,"page":[{"author":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"entry":{"_creationTime":1793892394175,"_id":"jx7cer0cb0esm0j10pkxr9tb8nkh4a0h","authorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","body":"comment from capture","issueId":"k1746zerxxp42ry0atypxk53j3nz99ms","kind":"comment"},"names":{}},{"author":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"entry":{"_creationTime":1793892392238,"_id":"jx738172aexafrksq07qpz8qe5vqymxw","authorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","body":"moved it from Todo to In progress","issueId":"k1746zerxxp42ry0atypxk53j3nz99ms","kind":"change"},"names":{}}],"pageStatus":null,"splitCursor":null}"#;
 const ACTIVITY_PRIORITY: &str = r#"{"continueCursor":"_end_cursor","isDone":true,"page":[{"author":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"entry":{"_creationTime":1793892420290,"_id":"jx74prx60at9tm46wgs9cgacb08h273r","authorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","body":"set priority to Urgent","issueId":"k1746zerxxp42ry0atypxk53j3nz99ms","kind":"change"},"names":{}},{"author":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"entry":{"_creationTime":1793892394175,"_id":"jx7cer0cb0esm0j10pkxr9tb8nkh4a0h","authorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","body":"comment from capture","issueId":"k1746zerxxp42ry0atypxk53j3nz99ms","kind":"comment"},"names":{}},{"author":{"_id":"k57eddnr09tpvfyds66h4qrb65xaqprx","kind":"human","name":"Verify Owner"},"entry":{"_creationTime":1793892392238,"_id":"jx738172aexafrksq07qpz8qe5vqymxw","authorId":"k57eddnr09tpvfyds66h4qrb65xaqprx","body":"moved it from Todo to In progress","issueId":"k1746zerxxp42ry0atypxk53j3nz99ms","kind":"change"},"names":{}}],"pageStatus":null,"splitCursor":null}"#;
@@ -83,13 +84,18 @@ fn local() -> Local {
     let dir = std::env::temp_dir().join(format!("krnl-api-issues-{}-{:x}", std::process::id(), rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
-    let me = Identity { token_identifier: "local|verify-owner".into(), name: "Verify Owner".into(), email: "owner@example.com".into() };
+    let me = Identity {
+        token_identifier: "local|verify-owner".into(),
+        name: "Verify Owner".into(),
+        email: "owner@example.com".into(),
+    };
     Local { app: Arc::new(App::new(store, me, None)), dir }
 }
 
 impl Local {
     async fn call(&self, kind: &str, path: &str, args: Value) -> Value {
-        let out = rpc::handle(self.app.clone(), json!({ "calls": [{ "kind": kind, "path": path, "args": args }] })).await;
+        let out =
+            rpc::handle(self.app.clone(), json!({ "calls": [{ "kind": kind, "path": path, "args": args }] })).await;
         out["results"][0].clone()
     }
 
@@ -133,7 +139,8 @@ impl Local {
     }
 
     async fn activity(&self, id: &str) -> Value {
-        self.query("issues:activity", json!({ "issueId": id, "paginationOpts": { "cursor": null, "numItems": 50 } })).await
+        self.query("issues:activity", json!({ "issueId": id, "paginationOpts": { "cursor": null, "numItems": 50 } }))
+            .await
     }
 
     /// An issue's activity lines, newest first.
@@ -158,7 +165,15 @@ impl Local {
     async fn column(&self, project: &str, status: &str) -> Vec<String> {
         let list = self.list(project, json!({})).await;
         let rows = list["rows"].as_array().unwrap().iter().filter(|r| r["issue"]["status"] == status);
-        rows.map(|r| format!("{}@{}/r{}", text(&r["key"]), r["issue"]["rank"], r["issue"].get("revision").cloned().unwrap_or(json!(0)))).collect()
+        rows.map(|r| {
+            format!(
+                "{}@{}/r{}",
+                text(&r["key"]),
+                r["issue"]["rank"],
+                r["issue"].get("revision").cloned().unwrap_or(json!(0))
+            )
+        })
+        .collect()
     }
 }
 
@@ -177,7 +192,12 @@ async fn answers_match_todays_backend() {
     let l = local();
     let (_, project, me) = l.launch().await;
     l.file(&project, "Write the launch checklist", json!({ "priority": 2, "status": "todo" })).await;
-    let made = l.mutation("issues:create", json!({ "priority": 0, "projectId": project, "status": "todo", "title": "Capture issue" })).await;
+    let made = l
+        .mutation(
+            "issues:create",
+            json!({ "priority": 0, "projectId": project, "status": "todo", "title": "Capture issue" }),
+        )
+        .await;
     assert_eq!(shape(&made), captured(CREATE));
     let id = text(&made["id"]);
     assert_eq!(shape(&l.list(&project, json!({})).await), captured(LIST_AFTER_CREATE));
@@ -188,7 +208,10 @@ async fn answers_match_todays_backend() {
     assert_eq!(opened["creator"]["_id"], json!(me));
     assert_eq!(opened["issue"]["projectId"], json!(project));
     assert_eq!(shape(&l.activity(&id).await), captured(ACTIVITY_OPEN));
-    assert_eq!(shape(&l.query("github:forProject", json!({ "projectId": project })).await), captured(GITHUB_FOR_PROJECT));
+    assert_eq!(
+        shape(&l.query("github:forProject", json!({ "projectId": project })).await),
+        captured(GITHUB_FOR_PROJECT)
+    );
     assert_eq!(shape(&l.query("github:proposals", json!({ "projectId": project })).await), captured(GITHUB_PROPOSALS));
     assert_eq!(shape(&l.query("github:issueLinks", json!({ "issueId": id })).await), captured(GITHUB_ISSUE_LINKS));
     assert_eq!(shape(&l.query("reviews:list", json!({ "issueId": id })).await), captured(REVIEWS));
@@ -200,7 +223,10 @@ async fn answers_match_todays_backend() {
     assert_eq!(shape(&l.activity(&id).await), captured(ACTIVITY_STATUS));
     assert!(moved["issue"]["updatedAt"].as_f64() >= moved["issue"]["statusAt"].as_f64());
 
-    assert_eq!(l.mutation("issues:comment", json!({ "body": "comment from capture", "issueId": id })).await, Value::Null);
+    assert_eq!(
+        l.mutation("issues:comment", json!({ "body": "comment from capture", "issueId": id })).await,
+        Value::Null
+    );
     let commented = l.issue(&id).await;
     assert_eq!(shape(&commented), captured(GET_COMMENT));
     assert_eq!(shape(&l.activity(&id).await), captured(ACTIVITY_COMMENT));
@@ -242,7 +268,11 @@ async fn changes_write_their_activity_lines() {
     l.mutation("issues:update", update(json!({ "status": "backlog", "priority": 3 }))).await;
     let before = l.issue(&id).await["issue"].clone();
     // The same values again: nothing to say, nothing changed.
-    l.mutation("issues:update", update(json!({ "status": "backlog", "priority": 3, "title": "Ship the beta", "labels": [] }))).await;
+    l.mutation(
+        "issues:update",
+        update(json!({ "status": "backlog", "priority": 3, "title": "Ship the beta", "labels": [] })),
+    )
+    .await;
     assert_eq!(l.issue(&id).await["issue"], before);
 
     let mut lines = l.lines(&id).await;
@@ -269,12 +299,18 @@ async fn changes_write_their_activity_lines() {
 
     // The description changed since an editor opened it at revision 0.
     let stale = l.refusal("issues:update", update(json!({ "description": "Mine", "descriptionRevision": 0 }))).await;
-    assert_eq!(stale, json!({ "code": "conflict", "message": "The description changed since you opened it. Copy your text, reload, and add it to the new version." }));
+    assert_eq!(
+        stale,
+        json!({ "code": "conflict", "message": "The description changed since you opened it. Copy your text, reload, and add it to the new version." })
+    );
 
     // Refusals, with today's codes and messages.
     let refused = |m: &str| json!({ "code": "bad_request", "message": m });
     assert_eq!(l.refusal("issues:update", update(json!({ "title": "   " }))).await, refused("An issue needs a title"));
-    assert_eq!(l.refusal("issues:update", update(json!({ "dueDate": "1/12/2026" }))).await, refused("Dates are YYYY-MM-DD"));
+    assert_eq!(
+        l.refusal("issues:update", update(json!({ "dueDate": "1/12/2026" }))).await,
+        refused("Dates are YYYY-MM-DD")
+    );
     assert_eq!(
         l.refusal("issues:update", update(json!({ "priority": 9 }))).await,
         refused("priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got 9")
@@ -283,23 +319,44 @@ async fn changes_write_their_activity_lines() {
         l.refusal("issues:create", json!({ "projectId": project, "title": "x", "priority": 2.5 })).await,
         refused("priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got 2.5")
     );
-    assert_eq!(l.refusal("issues:create", json!({ "projectId": project, "title": " " })).await, refused("Give the issue a title"));
+    assert_eq!(
+        l.refusal("issues:create", json!({ "projectId": project, "title": " " })).await,
+        refused("Give the issue a title")
+    );
     let many: Vec<String> = (0..11).map(|i| format!("l{i}")).collect();
-    assert_eq!(l.refusal("issues:update", update(json!({ "labels": many }))).await, refused("An issue can have at most 10 labels, not 11"));
+    assert_eq!(
+        l.refusal("issues:update", update(json!({ "labels": many }))).await,
+        refused("An issue can have at most 10 labels, not 11")
+    );
     let long = "x".repeat(31);
-    assert_eq!(l.refusal("issues:update", update(json!({ "labels": [long] }))).await, refused(&format!("Labels can be at most 30 characters: \"{long}\" has 31")));
-    assert_eq!(l.refusal("issues:comment", json!({ "issueId": id, "body": " \n " })).await, refused("Write something first"));
+    assert_eq!(
+        l.refusal("issues:update", update(json!({ "labels": [long] }))).await,
+        refused(&format!("Labels can be at most 30 characters: \"{long}\" has 31"))
+    );
+    assert_eq!(
+        l.refusal("issues:comment", json!({ "issueId": id, "body": " \n " })).await,
+        refused("Write something first")
+    );
     // A member, but of another workspace.
     let stranger = l
         .app
         .store
         .write(|w| {
             let other = w.insert(Table::Workspaces, obj(json!({ "name": "Elsewhere" })))?;
-            w.insert(Table::Members, obj(json!({ "workspaceId": other, "kind": "human", "name": "Stranger", "role": "owner" })))
+            w.insert(
+                Table::Members,
+                obj(json!({ "workspaceId": other, "kind": "human", "name": "Stranger", "role": "owner" })),
+            )
         })
         .unwrap();
-    assert_eq!(l.refusal("issues:update", update(json!({ "assigneeId": stranger }))).await, refused("That person is not in this workspace"));
-    assert_eq!(l.refusal("issues:create", json!({ "projectId": project, "title": "x", "assigneeId": stranger })).await, refused("That person is not in this workspace"));
+    assert_eq!(
+        l.refusal("issues:update", update(json!({ "assigneeId": stranger }))).await,
+        refused("That person is not in this workspace")
+    );
+    assert_eq!(
+        l.refusal("issues:create", json!({ "projectId": project, "title": "x", "assigneeId": stranger })).await,
+        refused("That person is not in this workspace")
+    );
 }
 
 /// A call its validator refuses never reaches the function: an id of another table, null for an optional argument, a
@@ -325,7 +382,8 @@ async fn arguments_are_checked_as_the_validators_check_them() {
     bad("mutation", "issues:create", json!({ "projectId": project, "title": "x", "folderId": project })).await;
     bad("mutation", "issues:comment", json!({ "issueId": me, "body": "x" })).await;
     bad("query", "issues:get", json!({ "issueId": project })).await;
-    bad("query", "issues:activity", json!({ "issueId": project, "paginationOpts": { "cursor": null, "numItems": 5 } })).await;
+    bad("query", "issues:activity", json!({ "issueId": project, "paginationOpts": { "cursor": null, "numItems": 5 } }))
+        .await;
     bad("query", "issues:list", json!({ "projectId": id })).await;
     bad("query", "github:forProject", json!({ "projectId": id })).await;
     bad("query", "reviews:list", json!({ "issueId": project })).await;
@@ -335,7 +393,11 @@ async fn arguments_are_checked_as_the_validators_check_them() {
     bad("mutation", "issues:create", json!({ "projectId": project, "title": "x", "description": null })).await;
     bad("query", "issues:list", json!({ "projectId": project, "closedLimit": null })).await;
     bad("query", "issues:list", json!({ "projectId": project, "filter": { "labels": null } })).await;
-    assert_eq!(l.mutation("issues:update", json!({ "issueId": id, "dueDate": null, "assigneeId": null, "parentId": null })).await, Value::Null);
+    assert_eq!(
+        l.mutation("issues:update", json!({ "issueId": id, "dueDate": null, "assigneeId": null, "parentId": null }))
+            .await,
+        Value::Null
+    );
     // Fields the validator does not name, and statuses that are not one.
     bad("mutation", "issues:update", json!({ "issueId": id, "sessionId": "s" })).await;
     bad("mutation", "issues:comment", json!({ "issueId": id, "body": "x", "kind": "comment" })).await;
@@ -442,7 +504,10 @@ async fn sub_issues_are_counted_and_guard_their_parent() {
     assert_eq!(got["issue"]["children"], json!({ "done": 0, "total": 1 }));
     assert_eq!(got["issue"]["revision"], json!(1));
     assert_eq!(l.lines(&parent).await, vec!["added sub-issue LAU-2"]);
-    assert_eq!(l.issue(&child).await["parent"], json!({ "_id": parent, "key": "LAU-1", "status": "todo", "title": "Parent" }));
+    assert_eq!(
+        l.issue(&child).await["parent"],
+        json!({ "_id": parent, "key": "LAU-1", "status": "todo", "title": "Parent" })
+    );
 
     assert_eq!(
         l.refusal("issues:update", json!({ "issueId": parent, "status": "done" })).await,
@@ -488,7 +553,8 @@ async fn activity_pages_hold_together() {
         }
         json!({ "issueId": id, "paginationOpts": opts })
     };
-    let bodies = |v: &Value| v["page"].as_array().unwrap().iter().map(|i| text(&i["entry"]["body"])).collect::<Vec<_>>();
+    let bodies =
+        |v: &Value| v["page"].as_array().unwrap().iter().map(|i| text(&i["entry"]["body"])).collect::<Vec<_>>();
     let first = l.query("issues:activity", page(Value::Null, None)).await;
     assert_eq!(bodies(&first), vec!["c5", "c4"]);
     assert_eq!(first["isDone"], json!(false));
@@ -560,7 +626,10 @@ async fn a_stranger_sees_and_changes_nothing() {
     assert_eq!(l.refusal("issues:comment", json!({ "issueId": issue, "body": "hello" })).await, outside);
     assert_eq!(l.refusal("issues:create", json!({ "projectId": project, "title": "Mine" })).await, outside);
     assert_eq!(l.refusal("issues:move", json!({ "issueId": issue, "status": "done" })).await, outside);
-    assert_eq!(l.refusal("issues:check", json!({ "issueId": issue, "index": 0, "text": "x", "done": true })).await, outside);
+    assert_eq!(
+        l.refusal("issues:check", json!({ "issueId": issue, "index": 0, "text": "x", "done": true })).await,
+        outside
+    );
     assert_eq!(l.refusal("issues:triage", json!({ "issueId": issue, "decision": "accept" })).await, outside);
     let unchanged = l.app.store.read(|r| r.get(Table::Issues, &issue)).unwrap().unwrap();
     assert_eq!(unchanged["title"], "Secret");
@@ -573,12 +642,17 @@ async fn one_change_of_many_fields() {
     let l = local();
     let (_, project, _) = l.launch().await;
     let (id, _) = l.file(&project, "Many", json!({})).await;
-    l.mutation("issues:update", json!({ "issueId": id, "status": "done", "priority": 1, "labels": ["Launch", "launch", " web "] })).await;
+    l.mutation(
+        "issues:update",
+        json!({ "issueId": id, "status": "done", "priority": 1, "labels": ["Launch", "launch", " web "] }),
+    )
+    .await;
     let got = l.issue(&id).await["issue"].clone();
     assert_eq!(got["labels"], json!(["launch", "web"]));
     assert_eq!(got["revision"], json!(3));
     assert!(got["completedAt"].is_number());
-    let page = l.query("issues:activity", json!({ "issueId": id, "paginationOpts": { "cursor": null, "numItems": 3 } })).await;
+    let page =
+        l.query("issues:activity", json!({ "issueId": id, "paginationOpts": { "cursor": null, "numItems": 3 } })).await;
     let bodies: Vec<String> = page["page"].as_array().unwrap().iter().map(|i| text(&i["entry"]["body"])).collect();
     assert_eq!(bodies, vec!["set labels to launch, web", "set priority to Urgent", "moved it from Todo to Done"]);
     assert_eq!((page["isDone"].clone(), page["continueCursor"].clone()), (json!(true), json!("_end_cursor")));
@@ -639,16 +713,33 @@ async fn family_choices_and_assignees() {
         .app
         .store
         .write(|w| {
-            let agent = w.insert(Table::Members, obj(json!({ "workspaceId": ws, "kind": "agent", "name": "Scout", "role": "member" })))?;
-            w.insert(Table::Members, obj(json!({ "workspaceId": ws, "kind": "agent", "name": "Retired", "role": "member", "archivedAt": 1 })))?;
-            w.insert(Table::Members, obj(json!({ "workspaceId": ws, "kind": "human", "name": "Gone", "role": "member", "removed": true })))?;
-            let second = w.insert(Table::Members, obj(json!({ "workspaceId": ws, "kind": "human", "name": "Second", "role": "member" })))?;
+            let agent = w.insert(
+                Table::Members,
+                obj(json!({ "workspaceId": ws, "kind": "agent", "name": "Scout", "role": "member" })),
+            )?;
+            w.insert(
+                Table::Members,
+                obj(
+                    json!({ "workspaceId": ws, "kind": "agent", "name": "Retired", "role": "member", "archivedAt": 1 }),
+                ),
+            )?;
+            w.insert(
+                Table::Members,
+                obj(json!({ "workspaceId": ws, "kind": "human", "name": "Gone", "role": "member", "removed": true })),
+            )?;
+            let second = w.insert(
+                Table::Members,
+                obj(json!({ "workspaceId": ws, "kind": "human", "name": "Second", "role": "member" })),
+            )?;
             Ok((agent, second))
         })
         .unwrap();
     assert_eq!(l.query("issues:assignable", json!({ "projectId": project })).await, json!([me, second, agent]));
     let folder = krnl_core::new_id(Table::Folders);
-    assert_eq!(l.query("issues:assignable", json!({ "projectId": project, "folderId": folder })).await, json!([me, second, agent]));
+    assert_eq!(
+        l.query("issues:assignable", json!({ "projectId": project, "folderId": folder })).await,
+        json!([me, second, agent])
+    );
 }
 
 /// The steps a person took on today's backend's board, and the ranks and revisions it gave each card after each.
@@ -664,7 +755,10 @@ async fn the_board_moves_cards_as_todays_backend_does() {
     let [a, b, c, d] = [&ids[0], &ids[1], &ids[2], &ids[3]];
     let start = vec!["BOA-1@1024/r0", "BOA-2@2048/r0", "BOA-3@3072/r0", "BOA-4@4096/r0"];
     assert_eq!(l.column(&project, "todo").await, start);
-    assert_eq!(l.drag(a, "todo", json!({ "before": a })).await["errorData"], json!({ "code": "bad_request", "message": "A card cannot be placed beside itself" }));
+    assert_eq!(
+        l.drag(a, "todo", json!({ "before": a })).await["errorData"],
+        json!({ "code": "bad_request", "message": "A card cannot be placed beside itself" })
+    );
     let moved = json!({ "code": "conflict", "message": "That card has moved. Refresh the board and try again" });
     assert_eq!(l.drag(a, "backlog", json!({ "before": b })).await["errorData"], moved);
     // Nowhere in particular, or back where it was: nothing changes.
@@ -673,27 +767,45 @@ async fn the_board_moves_cards_as_todays_backend_does() {
     assert_eq!(l.column(&project, "todo").await, start);
 
     done(&l.drag(d, "todo", json!({ "before": a })).await);
-    assert_eq!(l.column(&project, "todo").await, vec!["BOA-1@1024/r0", "BOA-4@1536/r1", "BOA-2@2048/r0", "BOA-3@3072/r0"]);
+    assert_eq!(
+        l.column(&project, "todo").await,
+        vec!["BOA-1@1024/r0", "BOA-4@1536/r1", "BOA-2@2048/r0", "BOA-3@3072/r0"]
+    );
     done(&l.drag(a, "todo", json!({ "after": b })).await);
-    assert_eq!(l.column(&project, "todo").await, vec!["BOA-4@1536/r1", "BOA-1@1792/r1", "BOA-2@2048/r0", "BOA-3@3072/r0"]);
+    assert_eq!(
+        l.column(&project, "todo").await,
+        vec!["BOA-4@1536/r1", "BOA-1@1792/r1", "BOA-2@2048/r0", "BOA-3@3072/r0"]
+    );
     done(&l.drag(c, "todo", json!({ "after": a })).await);
-    assert_eq!(l.column(&project, "todo").await, vec!["BOA-4@1536/r1", "BOA-3@1664/r1", "BOA-1@1792/r1", "BOA-2@2048/r0"]);
+    assert_eq!(
+        l.column(&project, "todo").await,
+        vec!["BOA-4@1536/r1", "BOA-3@1664/r1", "BOA-1@1792/r1", "BOA-2@2048/r0"]
+    );
     done(&l.drag(b, "todo", json!({ "before": d })).await);
-    assert_eq!(l.column(&project, "todo").await, vec!["BOA-4@1536/r1", "BOA-2@1600/r1", "BOA-3@1664/r1", "BOA-1@1792/r1"]);
+    assert_eq!(
+        l.column(&project, "todo").await,
+        vec!["BOA-4@1536/r1", "BOA-2@1600/r1", "BOA-3@1664/r1", "BOA-1@1792/r1"]
+    );
     // Into another column: a status change, to its end.
     done(&l.drag(d, "backlog", json!({})).await);
     assert_eq!(l.column(&project, "todo").await, vec!["BOA-2@1600/r1", "BOA-3@1664/r1", "BOA-1@1792/r1"]);
     assert_eq!(l.column(&project, "backlog").await, vec!["BOA-4@1024/r2"]);
     let (e, _) = l.file(&project, "E", json!({ "status": "backlog" })).await;
     done(&l.drag(&e, "todo", json!({ "before": c })).await);
-    assert_eq!(l.column(&project, "todo").await, vec!["BOA-2@1600/r1", "BOA-3@1664/r1", "BOA-5@1728/r2", "BOA-1@1792/r1"]);
+    assert_eq!(
+        l.column(&project, "todo").await,
+        vec!["BOA-2@1600/r1", "BOA-3@1664/r1", "BOA-5@1728/r2", "BOA-1@1792/r1"]
+    );
     assert_eq!(l.lines(&e).await, vec!["moved it from Backlog to Todo"]);
     assert!(l.lines(b).await.is_empty());
     // Sixty drops into one gap run out of room between ranks, and the column is renumbered.
     for i in 0..60 {
         done(&l.drag(if i % 2 == 1 { a } else { &e }, "todo", json!({ "before": c })).await);
     }
-    assert_eq!(l.column(&project, "todo").await, vec!["BOA-2@1024/r1", "BOA-3@2048/r1", "BOA-1@2049/r31", "BOA-5@2050/r31"]);
+    assert_eq!(
+        l.column(&project, "todo").await,
+        vec!["BOA-2@1024/r1", "BOA-3@2048/r1", "BOA-1@2049/r31", "BOA-5@2050/r31"]
+    );
 }
 
 /// Ticking a "Done when" list, as today's backend took the same calls, and what an edit of the description keeps.
@@ -725,18 +837,34 @@ async fn ticking_done_when_items_and_earlier_descriptions() {
     l.mutation("issues:check", tick(json!(1), "Second `code`", false)).await;
     l.mutation("issues:check", tick(json!(1), "Second `code`", false)).await;
     let none = json!({ "code": "bad_request", "message": "This issue has no \"Done when\" list to tick" });
-    assert_eq!(l.refusal("issues:check", json!({ "issueId": plain, "index": 0, "text": "x", "done": true })).await, none);
+    assert_eq!(
+        l.refusal("issues:check", json!({ "issueId": plain, "index": 0, "text": "x", "done": true })).await,
+        none
+    );
     assert_eq!(
         l.lines(&p).await,
-        vec!["unticked “Second code”", "ticked “Nested one”", "ticked “Second code”", "ticked “First thing carried on” (#12)", "ticked “First thing carried on”"]
+        vec![
+            "unticked “Second code”",
+            "ticked “Nested one”",
+            "ticked “Second code”",
+            "ticked “First thing carried on” (#12)",
+            "ticked “First thing carried on”"
+        ]
     );
     let got = l.issue(&p).await;
     assert_eq!(got["tickers"], json!({ me.clone(): "Verify Owner" }));
     assert_eq!(got["issue"]["revision"], json!(5));
     let ticks = got["issue"]["ticks"].as_array().unwrap();
     assert!(ticks.iter().all(|t| t["at"].is_u64()));
-    let without_times: Vec<Value> = ticks.iter().map(|t| json!({ "by": t["by"], "ref": t.get("ref"), "text": t["text"] })).collect();
-    assert_eq!(without_times, vec![json!({ "by": me, "ref": "#12", "text": "**First** thing carried on" }), json!({ "by": me, "ref": null, "text": "Nested one" })]);
+    let without_times: Vec<Value> =
+        ticks.iter().map(|t| json!({ "by": t["by"], "ref": t.get("ref"), "text": t["text"] })).collect();
+    assert_eq!(
+        without_times,
+        vec![
+            json!({ "by": me, "ref": "#12", "text": "**First** thing carried on" }),
+            json!({ "by": me, "ref": null, "text": "Nested one" })
+        ]
+    );
 
     // A tick stays with its item's words, and goes when an edit takes the item away.
     let no_second = desc.replace("- [x] Second `code`\n", "");
@@ -756,7 +884,10 @@ async fn ticking_done_when_items_and_earlier_descriptions() {
     let author = json!({ "_id": me, "kind": "human", "name": "Verify Owner" });
     let rows = history.as_array().unwrap();
     assert!(rows.iter().all(|h| h["savedAt"].is_number()));
-    let without_times: Vec<Value> = rows.iter().map(|h| json!({ "author": h["author"], "description": h["description"], "revision": h["revision"] })).collect();
+    let without_times: Vec<Value> = rows
+        .iter()
+        .map(|h| json!({ "author": h["author"], "description": h["description"], "revision": h["revision"] }))
+        .collect();
     assert_eq!(
         without_times,
         vec![
@@ -810,8 +941,14 @@ async fn triage_decisions_as_todays_backend_makes_them() {
         a
     };
     let refused = |code: &str, m: &str| json!({ "code": code, "message": m });
-    assert_eq!(l.refusal("issues:triage", decide(&t, json!({ "decision": "duplicate" }))).await, refused("bad_request", "Name the issue it duplicates"));
-    assert_eq!(l.refusal("issues:triage", decide(&t, json!({ "decision": "duplicate", "duplicateOf": t }))).await, refused("bad_request", "An issue cannot be a duplicate of itself"));
+    assert_eq!(
+        l.refusal("issues:triage", decide(&t, json!({ "decision": "duplicate" }))).await,
+        refused("bad_request", "Name the issue it duplicates")
+    );
+    assert_eq!(
+        l.refusal("issues:triage", decide(&t, json!({ "decision": "duplicate", "duplicateOf": t }))).await,
+        refused("bad_request", "An issue cannot be a duplicate of itself")
+    );
     assert_eq!(
         l.refusal("issues:triage", decide(&t, json!({ "decision": "duplicate", "duplicateOf": u2 }))).await,
         refused("conflict", "LAU-1 has findings of its own waiting for triage. Decline it, or triage them first.")
@@ -819,8 +956,14 @@ async fn triage_decisions_as_todays_backend_makes_them() {
     let why = refused("bad_request", "Say why it is declined, so whoever filed it knows");
     assert_eq!(l.refusal("issues:triage", decide(&t, json!({ "decision": "decline", "reason": "   " }))).await, why);
     assert_eq!(l.refusal("issues:triage", decide(&t, json!({ "decision": "decline" }))).await, why);
-    assert_eq!(l.call("mutation", "issues:triage", decide(&t, json!({ "decision": "accept", "status": "done" }))).await, json!({ "status": "error", "errorMessage": "Server Error" }));
-    assert_eq!(l.refusal("issues:triage", decide(&u2, json!({ "decision": "accept" }))).await, refused("conflict", "LAU-3 is not waiting for triage. It is In progress."));
+    assert_eq!(
+        l.call("mutation", "issues:triage", decide(&t, json!({ "decision": "accept", "status": "done" }))).await,
+        json!({ "status": "error", "errorMessage": "Server Error" })
+    );
+    assert_eq!(
+        l.refusal("issues:triage", decide(&u2, json!({ "decision": "accept" }))).await,
+        refused("conflict", "LAU-3 is not waiting for triage. It is In progress.")
+    );
 
     // Accepted, with the finding still waiting under it.
     l.mutation("issues:triage", decide(&t, json!({ "decision": "accept", "status": "backlog" }))).await;
@@ -828,7 +971,10 @@ async fn triage_decisions_as_todays_backend_makes_them() {
     assert_eq!(l.lines(&u1).await, vec!["accepted it into Backlog with LAU-1"]);
     assert!(l.lines(&u2).await.is_empty());
     let accepted = l.issue(&t).await["issue"].clone();
-    assert_eq!((&accepted["status"], &accepted["rank"], &accepted["revision"], &accepted["children"]), (&json!("backlog"), &json!(2048), &json!(3), &json!({ "done": 0, "total": 2 })));
+    assert_eq!(
+        (&accepted["status"], &accepted["rank"], &accepted["revision"], &accepted["children"]),
+        (&json!("backlog"), &json!(2048), &json!(3), &json!({ "done": 0, "total": 2 }))
+    );
     let child = l.issue(&u1).await["issue"].clone();
     assert_eq!((&child["status"], &child["rank"], &child["revision"]), (&json!("backlog"), &json!(1024), &json!(1)));
 
@@ -839,7 +985,10 @@ async fn triage_decisions_as_todays_backend_makes_them() {
     assert_eq!(l.lines(&d).await, vec!["declined it: Not now", "added sub-issue LAU-5"]);
     assert_eq!(l.lines(&d1).await, vec!["declined it with LAU-4: Not now"]);
     let declined = l.issue(&d).await["issue"].clone();
-    assert_eq!((&declined["status"], &declined["revision"], &declined["children"]), (&json!("canceled"), &json!(2), &json!({ "done": 0, "total": 0 })));
+    assert_eq!(
+        (&declined["status"], &declined["revision"], &declined["children"]),
+        (&json!("canceled"), &json!(2), &json!({ "done": 0, "total": 0 }))
+    );
 
     // Closed as a duplicate: both sides say so.
     let (x, _) = l.file(&project, "Dup me", json!({ "status": "triage" })).await;
@@ -848,7 +997,10 @@ async fn triage_decisions_as_todays_backend_makes_them() {
     assert_eq!(l.lines(&t).await[0], "closed LAU-6 as a duplicate of this");
     let dup = l.issue(&x).await["issue"].clone();
     assert_eq!((&dup["status"], &dup["duplicateOf"], &dup["revision"]), (&json!("canceled"), &json!(t), &json!(1)));
-    assert_eq!(l.refusal("issues:triage", decide(&x, json!({ "decision": "accept" }))).await, refused("conflict", "LAU-6 is not waiting for triage. It is Canceled."));
+    assert_eq!(
+        l.refusal("issues:triage", decide(&x, json!({ "decision": "accept" }))).await,
+        refused("conflict", "LAU-6 is not waiting for triage. It is Canceled.")
+    );
 
     // An issue in another workspace is no issue to be a duplicate of.
     let far = l
@@ -914,12 +1066,23 @@ async fn the_list_reads_as_far_as_todays_backend_reads() {
             Ok(())
         })
         .unwrap();
-    let ranks = |list: &Value, status: &str| list["rows"].as_array().unwrap().iter().filter(|r| r["issue"]["status"] == status).map(|r| r["issue"]["rank"].as_u64().unwrap()).collect::<Vec<u64>>();
+    let ranks = |list: &Value, status: &str| {
+        list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["issue"]["status"] == status)
+            .map(|r| r["issue"]["rank"].as_u64().unwrap())
+            .collect::<Vec<u64>>()
+    };
     let all = l.list(&project, json!({})).await;
     assert_eq!(ranks(&all, "todo"), (1..=1000).collect::<Vec<u64>>());
     assert_eq!(ranks(&all, "done"), (4802..=5001).rev().collect::<Vec<u64>>());
     assert_eq!(all["truncated"], json!(true));
-    assert_eq!(all["columns"], json!({ "canceled": { "shown": 0, "total": 0 }, "done": { "capped": true, "shown": 200, "total": 5000 } }));
+    assert_eq!(
+        all["columns"],
+        json!({ "canceled": { "shown": 0, "total": 0 }, "done": { "capped": true, "shown": 200, "total": 5000 } })
+    );
     let labels = json!([{ "count": 5000, "label": "shipped" }, { "count": 1000, "label": "common" }, { "count": 1, "label": "last" }]);
     assert_eq!(all["labels"], labels);
     assert_eq!(all["triage"], json!(1000));
@@ -935,7 +1098,10 @@ async fn the_list_reads_as_far_as_todays_backend_reads() {
     assert_eq!(ranks(&waiting, "triage"), (1..=1000).collect::<Vec<u64>>());
     assert_eq!((&waiting["truncated"], &waiting["triage"]), (&json!(true), &json!(0)));
     assert_eq!(waiting["labels"], json!([{ "count": 1001, "label": "waiting" }]));
-    assert_eq!(l.list(&project, json!({ "closedLimit": 1 })).await["columns"]["done"], json!({ "capped": true, "shown": 1, "total": 5000 }));
+    assert_eq!(
+        l.list(&project, json!({ "closedLimit": 1 })).await["columns"]["done"],
+        json!({ "capped": true, "shown": 1, "total": 5000 })
+    );
 }
 
 /// My issues: the open issues given to me, oldest first, in every project I may read, and nothing for a stranger.

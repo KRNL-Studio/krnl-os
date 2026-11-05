@@ -14,8 +14,21 @@ const PAGE: &[&str] = &["continueCursor", "isDone", "page", "pageStatus", "split
 const ITEM: &[&str] = &["author", "message", "names"];
 const AUTHOR: &[&str] = &["_id", "kind", "name"];
 const MESSAGE: &[&str] = &["_creationTime", "_id", "authorId", "body", "channelId", "kind", "mentions", "workspaceId"];
-const ROOT_WITH_REPLY: &[&str] = &["_creationTime", "_id", "authorId", "body", "channelId", "kind", "lastReplyAt", "mentions", "replyCount", "voices", "workspaceId"];
-const REPLY: &[&str] = &["_creationTime", "_id", "authorId", "body", "channelId", "kind", "mentions", "parentId", "workspaceId"];
+const ROOT_WITH_REPLY: &[&str] = &[
+    "_creationTime",
+    "_id",
+    "authorId",
+    "body",
+    "channelId",
+    "kind",
+    "lastReplyAt",
+    "mentions",
+    "replyCount",
+    "voices",
+    "workspaceId",
+];
+const REPLY: &[&str] =
+    &["_creationTime", "_id", "authorId", "body", "channelId", "kind", "mentions", "parentId", "workspaceId"];
 const THREAD: &[&str] = &["hasEarlier", "replies", "root"];
 const DELIVERED: &[&str] = &["id", "nobodyTold", "notTold"];
 
@@ -24,12 +37,17 @@ fn open(name: &str) -> Arc<App> {
     let dir = std::env::temp_dir().join(format!("krnl-chat-test-{}-{name}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
-    let me = Identity { token_identifier: "local|owner".into(), name: "Verify Owner".into(), email: "owner@example.com".into() };
+    let me = Identity {
+        token_identifier: "local|owner".into(),
+        name: "Verify Owner".into(),
+        email: "owner@example.com".into(),
+    };
     Arc::new(App::new(store, me, None))
 }
 
 async fn call(app: &Arc<App>, kind: &str, path: &str, args: Value) -> Value {
-    let out = krnl_api::rpc::handle(app.clone(), json!({ "calls": [{ "kind": kind, "path": path, "args": args }] })).await;
+    let out =
+        krnl_api::rpc::handle(app.clone(), json!({ "calls": [{ "kind": kind, "path": path, "args": args }] })).await;
     out["results"][0].clone()
 }
 
@@ -68,7 +86,8 @@ fn names_table(deps: &Value, table: &str) -> bool {
 }
 
 fn keys(v: &Value) -> Vec<&str> {
-    let mut k: Vec<&str> = v.as_object().unwrap_or_else(|| panic!("not an object: {v}")).keys().map(String::as_str).collect();
+    let mut k: Vec<&str> =
+        v.as_object().unwrap_or_else(|| panic!("not an object: {v}")).keys().map(String::as_str).collect();
     k.sort();
     k
 }
@@ -91,8 +110,14 @@ async fn world(name: &str) -> World {
     let ws = mutation(&app, "workspaces:create", json!({ "name": "Verify" })).await;
     let project = mutation(&app, "projects:create", json!({ "workspaceId": ws, "name": "Launch" })).await;
     let got = query(&app, "workspaces:get", json!({ "workspaceId": ws })).await;
-    let channel = got["channels"].as_array().unwrap().iter().find(|c| c["projectId"] == project).unwrap()["_id"].clone();
-    World { ws: ws.as_str().unwrap().into(), me: got["me"]["_id"].as_str().unwrap().into(), channel: channel.as_str().unwrap().into(), app }
+    let channel =
+        got["channels"].as_array().unwrap().iter().find(|c| c["projectId"] == project).unwrap()["_id"].clone();
+    World {
+        ws: ws.as_str().unwrap().into(),
+        me: got["me"]["_id"].as_str().unwrap().into(),
+        channel: channel.as_str().unwrap().into(),
+        app,
+    }
 }
 
 fn list_args(channel: &str, opts: Value) -> Value {
@@ -109,10 +134,18 @@ async fn posting_and_reading_match_todays_shapes() {
     assert_eq!(keys(&before["channel"]), ["_creationTime", "_id", "name", "projectId", "topic", "workspaceId"]);
 
     let empty = query(&app, "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
-    assert_eq!(empty, json!({ "continueCursor": "_end_cursor", "isDone": true, "page": [], "pageStatus": null, "splitCursor": null }));
+    assert_eq!(
+        empty,
+        json!({ "continueCursor": "_end_cursor", "isDone": true, "page": [], "pageStatus": null, "splitCursor": null })
+    );
 
     // c-send
-    let sent = mutation(&app, "messages:deliver", json!({ "body": "hello from capture", "channelId": channel, "needsReply": false })).await;
+    let sent = mutation(
+        &app,
+        "messages:deliver",
+        json!({ "body": "hello from capture", "channelId": channel, "needsReply": false }),
+    )
+    .await;
     assert_eq!(keys(&sent), DELIVERED);
     assert_eq!(sent["nobodyTold"], false);
     assert_eq!(sent["notTold"], json!([]));
@@ -148,7 +181,12 @@ async fn posting_and_reading_match_todays_shapes() {
     assert_eq!(&thread["root"], item);
 
     // c-thread-reply
-    let reply = mutation(&app, "messages:deliver", json!({ "body": "thread reply from capture", "channelId": channel, "parentId": root })).await;
+    let reply = mutation(
+        &app,
+        "messages:deliver",
+        json!({ "body": "thread reply from capture", "channelId": channel, "parentId": root }),
+    )
+    .await;
     assert_eq!(keys(&reply), DELIVERED);
     assert_eq!(reply["nobodyTold"], false);
     let thread = query(&app, "messages:thread", json!({ "limit": 200, "rootId": root })).await;
@@ -202,7 +240,9 @@ async fn pages_run_newest_first_and_threads_show_the_newest_replies() {
     // After loadMore the first page is bounded by its end cursor: a new message joins it, and the
     // second page neither overlaps nor leaves a gap.
     mutation(&app, "messages:send", json!({ "body": "m5", "channelId": channel })).await;
-    let held = query(&app, "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 2, "endCursor": c1 }))).await;
+    let held =
+        query(&app, "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 2, "endCursor": c1 })))
+            .await;
     assert_eq!(bodies(&held["page"]), ["m5", "m4", "m3"]);
     assert_eq!(held["continueCursor"], c1.as_str());
 
@@ -210,7 +250,10 @@ async fn pages_run_newest_first_and_threads_show_the_newest_replies() {
     let root = ids[0].as_str().unwrap();
     let mut replies = Vec::new();
     for i in 0..3 {
-        replies.push(mutation(&app, "messages:send", json!({ "body": format!("r{i}"), "channelId": channel, "parentId": root })).await);
+        replies.push(
+            mutation(&app, "messages:send", json!({ "body": format!("r{i}"), "channelId": channel, "parentId": root }))
+                .await,
+        );
     }
     let two = query(&app, "messages:thread", json!({ "limit": 2, "rootId": root })).await;
     assert_eq!(two["hasEarlier"], true);
@@ -220,7 +263,8 @@ async fn pages_run_newest_first_and_threads_show_the_newest_replies() {
     assert_eq!(bodies(&all["replies"]), ["r0", "r1", "r2"]);
 
     // Threads are one level deep: a reply to a reply goes to the root.
-    let deep = mutation(&app, "messages:send", json!({ "body": "r3", "channelId": channel, "parentId": replies[0] })).await;
+    let deep =
+        mutation(&app, "messages:send", json!({ "body": "r3", "channelId": channel, "parentId": replies[0] })).await;
     let all = query(&app, "messages:thread", json!({ "rootId": root })).await;
     assert_eq!(all["replies"][3]["message"]["_id"], deep);
     assert_eq!(all["replies"][3]["message"]["parentId"], root);
@@ -234,7 +278,10 @@ async fn mentions_questions_and_refusals() {
 
     // A mention of oneself is kept and named; one from another workspace, or of no one, is ignored.
     let elsewhere = mutation(&app, "workspaces:create", json!({ "name": "Elsewhere" })).await;
-    let there = query(&app, "workspaces:get", json!({ "workspaceId": elsewhere })).await["me"]["_id"].as_str().unwrap().to_owned();
+    let there = query(&app, "workspaces:get", json!({ "workspaceId": elsewhere })).await["me"]["_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let nobody = new_id(Table::Members);
     let body = format!("<@{me}> look, <@{there}> and <@{nobody}>");
     let sent = mutation(&app, "messages:deliver", json!({ "body": body, "channelId": channel })).await;
@@ -244,17 +291,28 @@ async fn mentions_questions_and_refusals() {
     assert_eq!(thread["root"]["names"], json!({ me.clone(): "Verify Owner" }));
 
     // A question nobody else can hear says so, on the answer and on the message.
-    let asked = mutation(&app, "messages:deliver", json!({ "body": "Anyone?", "channelId": channel, "needsReply": true, "kind": "question" })).await;
+    let asked = mutation(
+        &app,
+        "messages:deliver",
+        json!({ "body": "Anyone?", "channelId": channel, "needsReply": true, "kind": "question" }),
+    )
+    .await;
     assert_eq!(asked["nobodyTold"], true);
     let thread = query(&app, "messages:thread", json!({ "rootId": asked["id"] })).await;
     assert_eq!(thread["root"]["message"]["needsReply"], true);
     assert_eq!(thread["root"]["message"]["noOneAsked"], true);
     assert_eq!(thread["root"]["message"]["kind"], "question");
-    let in_thread = mutation(&app, "messages:deliver", json!({ "body": "Still nobody?", "channelId": channel, "needsReply": true, "parentId": asked["id"] })).await;
+    let in_thread = mutation(
+        &app,
+        "messages:deliver",
+        json!({ "body": "Still nobody?", "channelId": channel, "needsReply": true, "parentId": asked["id"] }),
+    )
+    .await;
     assert_eq!(in_thread["nobodyTold"], true);
 
     // A system message from the app is posted as a note, and the body is trimmed.
-    let sys = mutation(&app, "messages:send", json!({ "body": "  hi \n", "channelId": channel, "kind": "system" })).await;
+    let sys =
+        mutation(&app, "messages:send", json!({ "body": "  hi \n", "channelId": channel, "kind": "system" })).await;
     let thread = query(&app, "messages:thread", json!({ "rootId": sys })).await;
     assert_eq!(thread["root"]["message"]["kind"], "note");
     assert_eq!(thread["root"]["message"]["body"], "hi");
@@ -272,7 +330,8 @@ async fn mentions_questions_and_refusals() {
         .unwrap()["_id"]
         .clone();
     let other_root = mutation(&app, "messages:send", json!({ "body": "over here", "channelId": general })).await;
-    let wrong = refused(&app, "messages:deliver", json!({ "body": "hi", "channelId": channel, "parentId": other_root })).await;
+    let wrong =
+        refused(&app, "messages:deliver", json!({ "body": "hi", "channelId": channel, "parentId": other_root })).await;
     assert_eq!(wrong, json!({ "code": "not_found", "message": "No such thread" }));
     let gone = refused(&app, "messages:deliver", json!({ "body": "hi", "channelId": new_id(Table::Channels) })).await;
     assert_eq!(gone, json!({ "code": "not_found", "message": "No such channel" }));
@@ -285,7 +344,10 @@ async fn mentions_questions_and_refusals() {
     let shown = query(&app, "messages:channel", json!({ "channelId": channel })).await;
     assert_eq!(shown["canPost"], false);
     let closed = refused(&app, "messages:deliver", json!({ "body": "hi", "channelId": channel })).await;
-    assert_eq!(closed, json!({ "code": "bad_request", "message": "#general is archived. An owner or admin can restore it." }));
+    assert_eq!(
+        closed,
+        json!({ "code": "bad_request", "message": "#general is archived. An owner or admin can restore it." })
+    );
 
     // A channel the caller cannot read: today's own empty answers.
     let unknown = new_id(Table::Channels);
@@ -303,8 +365,12 @@ async fn pages_follow_the_engines_cursor_rules() {
     }
 
     // The end cursor is an empty, finished page.
-    let end = query(&app, "messages:list", list_args(&channel, json!({ "cursor": "_end_cursor", "numItems": 40 }))).await;
-    assert_eq!(end, json!({ "continueCursor": "_end_cursor", "isDone": true, "page": [], "pageStatus": null, "splitCursor": null }));
+    let end =
+        query(&app, "messages:list", list_args(&channel, json!({ "cursor": "_end_cursor", "numItems": 40 }))).await;
+    assert_eq!(
+        end,
+        json!({ "continueCursor": "_end_cursor", "isDone": true, "page": [], "pageStatus": null, "splitCursor": null })
+    );
 
     // Exactly a page's worth left is done: nothing follows the last row.
     let all = query(&app, "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 4 }))).await;
@@ -319,7 +385,9 @@ async fn pages_follow_the_engines_cursor_rules() {
     assert_eq!(bodies(&p2["page"]), ["m2"]);
     let c2 = p2["continueCursor"].as_str().unwrap().to_owned();
     // A middle page bounded at both ends keeps exactly its rows, whatever numItems says.
-    let pinned = query(&app, "messages:list", list_args(&channel, json!({ "cursor": c1, "endCursor": c2, "numItems": 1 }))).await;
+    let pinned =
+        query(&app, "messages:list", list_args(&channel, json!({ "cursor": c1, "endCursor": c2, "numItems": 1 })))
+            .await;
     assert_eq!(bodies(&pinned["page"]), ["m2"]);
     assert_eq!(pinned["isDone"], false);
     assert_eq!(pinned["continueCursor"], c2.as_str());
@@ -339,7 +407,9 @@ async fn a_channel_whose_project_is_being_deleted_is_closed() {
     let project = seen["value"]["channel"]["projectId"].as_str().unwrap().to_owned();
 
     // liveProject: nothing in a project being deleted is read or added to.
-    app.store.write(|w| w.patch(Table::Projects, &project, doc(json!({ "deletingAt": 1_793_892_400_000i64 })))).unwrap();
+    app.store
+        .write(|w| w.patch(Table::Projects, &project, doc(json!({ "deletingAt": 1_793_892_400_000i64 }))))
+        .unwrap();
     assert_eq!(query(&app, "messages:channel", json!({ "channelId": channel })).await, Value::Null);
     let none = query(&app, "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
     assert_eq!(none, json!({ "continueCursor": "", "isDone": true, "page": [] }));
@@ -366,14 +436,21 @@ async fn authors_and_mentions_as_todays_backend_gives_them() {
     let user = got["me"]["userId"].as_str().unwrap().to_owned();
 
     // authorOf: a person's picture comes with them.
-    app.store.write(|w| w.patch(Table::Users, &user, doc(json!({ "avatarUrl": "https://example.com/me.png" })))).unwrap();
+    app.store
+        .write(|w| w.patch(Table::Users, &user, doc(json!({ "avatarUrl": "https://example.com/me.png" }))))
+        .unwrap();
     mutation(&app, "messages:send", json!({ "body": "with a face", "channelId": channel })).await;
     let page = query(&app, "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
-    assert_eq!(page["page"][0]["author"], json!({ "_id": me, "avatarUrl": "https://example.com/me.png", "kind": "human", "name": "Verify Owner" }));
+    assert_eq!(
+        page["page"][0]["author"],
+        json!({ "_id": me, "avatarUrl": "https://example.com/me.png", "kind": "human", "name": "Verify Owner" })
+    );
 
     // A member gone from the database keeps their id and reads as Someone.
     let gone = new_id(Table::Members);
-    let old = doc(json!({ "workspaceId": ws, "channelId": channel, "authorId": gone, "body": "from long ago", "kind": "note", "mentions": [] }));
+    let old = doc(
+        json!({ "workspaceId": ws, "channelId": channel, "authorId": gone, "body": "from long ago", "kind": "note", "mentions": [] }),
+    );
     app.store.write(|w| w.insert(Table::Messages, old)).unwrap();
     let page = query(&app, "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
     assert_eq!(page["page"][0]["message"]["body"], "from long ago");
@@ -388,7 +465,12 @@ async fn authors_and_mentions_as_todays_backend_gives_them() {
             Ok((agent, left))
         })
         .unwrap();
-    let asked = mutation(&app, "messages:deliver", json!({ "body": format!("<@{agent}> <@{left}> anyone?"), "channelId": channel, "needsReply": true })).await;
+    let asked = mutation(
+        &app,
+        "messages:deliver",
+        json!({ "body": format!("<@{agent}> <@{left}> anyone?"), "channelId": channel, "needsReply": true }),
+    )
+    .await;
     assert_eq!(asked["notTold"], json!([]));
     assert_eq!(asked["nobodyTold"], true);
     let thread = query(&app, "messages:thread", json!({ "rootId": asked["id"] })).await;
@@ -426,17 +508,31 @@ async fn a_thread_from_before_voices_were_kept() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_channel_is_marked_active_again_after_a_minute() {
     let World { app, channel, .. } = world("active").await;
-    let first = call(&app, "mutation", "messages:deliver", json!({ "body": "one", "channelId": channel, "needsReply": false })).await;
+    let first =
+        call(&app, "mutation", "messages:deliver", json!({ "body": "one", "channelId": channel, "needsReply": false }))
+            .await;
     assert!(names_table(&first["writes"], "channels"), "{first}");
-    let quiet = call(&app, "mutation", "messages:deliver", json!({ "body": "two", "channelId": channel, "needsReply": false })).await;
+    let quiet =
+        call(&app, "mutation", "messages:deliver", json!({ "body": "two", "channelId": channel, "needsReply": false }))
+            .await;
     assert!(!names_table(&quiet["writes"], "channels"), "{quiet}");
 
-    let then = query(&app, "messages:channel", json!({ "channelId": channel })).await["channel"]["lastMessageAt"].as_i64().unwrap();
+    let then = query(&app, "messages:channel", json!({ "channelId": channel })).await["channel"]["lastMessageAt"]
+        .as_i64()
+        .unwrap();
     let stale = then - 61_000;
     app.store.write(|w| w.patch(Table::Channels, &channel, doc(json!({ "lastMessageAt": stale })))).unwrap();
-    let later = call(&app, "mutation", "messages:deliver", json!({ "body": "three", "channelId": channel, "needsReply": false })).await;
+    let later = call(
+        &app,
+        "mutation",
+        "messages:deliver",
+        json!({ "body": "three", "channelId": channel, "needsReply": false }),
+    )
+    .await;
     assert!(names_table(&later["writes"], "channels"), "{later}");
-    let now = query(&app, "messages:channel", json!({ "channelId": channel })).await["channel"]["lastMessageAt"].as_i64().unwrap();
+    let now = query(&app, "messages:channel", json!({ "channelId": channel })).await["channel"]["lastMessageAt"]
+        .as_i64()
+        .unwrap();
     assert!(now >= then, "{now} < {then}");
 }
 
@@ -445,19 +541,41 @@ async fn arguments_are_checked_as_the_validators_check_them() {
     let World { app, channel, .. } = world("validators").await;
     let root = mutation(&app, "messages:send", json!({ "body": "root", "channelId": channel })).await;
     for i in 0..3 {
-        mutation(&app, "messages:send", json!({ "body": format!("r{i}"), "channelId": channel, "parentId": root })).await;
+        mutation(&app, "messages:send", json!({ "body": format!("r{i}"), "channelId": channel, "parentId": root }))
+            .await;
     }
 
     // v.optional takes a missing field, not null; v.object takes no field it does not name.
-    server_error(&app, "mutation", "messages:deliver", json!({ "body": "hi", "channelId": channel, "needsReply": null })).await;
-    server_error(&app, "mutation", "messages:deliver", json!({ "body": "hi", "channelId": channel, "parentId": null })).await;
-    server_error(&app, "mutation", "messages:deliver", json!({ "body": "hi", "channelId": channel, "kind": "shout" })).await;
-    server_error(&app, "mutation", "messages:deliver", json!({ "body": "hi", "channelId": channel, "issueId": new_id(Table::Issues) })).await;
-    server_error(&app, "mutation", "messages:send", json!({ "body": "hi", "channelId": channel, "parentId": channel })).await;
+    server_error(
+        &app,
+        "mutation",
+        "messages:deliver",
+        json!({ "body": "hi", "channelId": channel, "needsReply": null }),
+    )
+    .await;
+    server_error(&app, "mutation", "messages:deliver", json!({ "body": "hi", "channelId": channel, "parentId": null }))
+        .await;
+    server_error(&app, "mutation", "messages:deliver", json!({ "body": "hi", "channelId": channel, "kind": "shout" }))
+        .await;
+    server_error(
+        &app,
+        "mutation",
+        "messages:deliver",
+        json!({ "body": "hi", "channelId": channel, "issueId": new_id(Table::Issues) }),
+    )
+    .await;
+    server_error(&app, "mutation", "messages:send", json!({ "body": "hi", "channelId": channel, "parentId": channel }))
+        .await;
     server_error(&app, "query", "messages:thread", json!({ "rootId": root, "limit": null })).await;
     server_error(&app, "query", "messages:thread", json!({ "rootId": channel })).await;
     server_error(&app, "query", "messages:channel", json!({ "channelId": root })).await;
-    server_error(&app, "query", "messages:list", json!({ "channelId": channel, "paginationOpts": { "cursor": null, "numItems": 40 }, "extra": 1 })).await;
+    server_error(
+        &app,
+        "query",
+        "messages:list",
+        json!({ "channelId": channel, "paginationOpts": { "cursor": null, "numItems": 40 }, "extra": 1 }),
+    )
+    .await;
 
     // The limit is floored and kept between 1 and 2000.
     let one = query(&app, "messages:thread", json!({ "rootId": root, "limit": 0 })).await;
@@ -473,16 +591,34 @@ async fn arguments_are_checked_as_the_validators_check_them() {
 // Editing, resolving and deleting (messages:edit, resolve, remove, removeMany), checked against what
 // today's backend answered for the same steps.
 
-const EDITED: &[&str] = &["_creationTime", "_id", "authorId", "body", "channelId", "editedAt", "kind", "mentions", "workspaceId"];
+const EDITED: &[&str] =
+    &["_creationTime", "_id", "authorId", "body", "channelId", "editedAt", "kind", "mentions", "workspaceId"];
 /// A deleted root kept for its replies: its words, mentions and question state go; its thread stays.
-const DELETED_ROOT: &[&str] = &["_creationTime", "_id", "authorId", "body", "channelId", "deletedAt", "kind", "lastReplyAt", "mentions", "replyCount", "voices", "workspaceId"];
+const DELETED_ROOT: &[&str] = &[
+    "_creationTime",
+    "_id",
+    "authorId",
+    "body",
+    "channelId",
+    "deletedAt",
+    "kind",
+    "lastReplyAt",
+    "mentions",
+    "replyCount",
+    "voices",
+    "workspaceId",
+];
 const DELETED_BODY: &str = "_This message was deleted._";
 
 /// Whether a mutation's writes wake a query with these deps: a topic in both, naming `table` in both.
 fn wakes(deps: &Value, writes: &Value, table: &str) -> bool {
     let named = |e: &Value| e["tables"].as_array().unwrap().iter().any(|t| t == table);
     let writes = writes.as_array().unwrap_or_else(|| panic!("no writes: {writes}"));
-    deps.as_array().unwrap().iter().filter(|d| named(d)).any(|d| writes.iter().any(|w| w["topic"] == d["topic"] && named(w)))
+    deps.as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| named(d))
+        .any(|d| writes.iter().any(|w| w["topic"] == d["topic"] && named(w)))
 }
 
 fn insert(app: &Arc<App>, table: Table, v: Value) -> String {
@@ -509,14 +645,18 @@ fn thread_args(root: &Value) -> Value {
 
 async fn general_of(app: &Arc<App>, ws: &str) -> String {
     let got = query(app, "workspaces:get", json!({ "workspaceId": ws })).await;
-    got["channels"].as_array().unwrap().iter().find(|c| c.get("projectId").is_none()).unwrap()["_id"].as_str().unwrap().to_owned()
+    got["channels"].as_array().unwrap().iter().find(|c| c.get("projectId").is_none()).unwrap()["_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn editing_as_todays_backend_answers() {
     let World { app, me, channel, .. } = world("edit").await;
     let id = mutation(&app, "messages:send", json!({ "body": "first", "channelId": channel })).await;
-    let open = call(&app, "query", "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
+    let open =
+        call(&app, "query", "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
 
     let edited = call(&app, "mutation", "messages:edit", json!({ "body": "  first, edited  ", "id": id })).await;
     assert_eq!(edited["value"], json!({ "nobodyTold": false, "notTold": [] }));
@@ -535,7 +675,10 @@ async fn editing_as_todays_backend_answers() {
 
     // A question nobody heard keeps saying so until an edit mentions someone new, the asker included,
     // as today's backend does.
-    let asked = mutation(&app, "messages:deliver", json!({ "body": "anyone?", "channelId": channel, "needsReply": true })).await["id"].clone();
+    let asked =
+        mutation(&app, "messages:deliver", json!({ "body": "anyone?", "channelId": channel, "needsReply": true }))
+            .await["id"]
+            .clone();
     mutation(&app, "messages:edit", json!({ "body": "still nobody?", "id": asked })).await;
     let still = query(&app, "messages:thread", thread_args(&asked)).await;
     assert_eq!(still["root"]["message"]["noOneAsked"], true);
@@ -552,7 +695,10 @@ async fn editing_as_todays_backend_answers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn resolving_closes_and_reopens_a_question() {
     let World { app, channel, .. } = world("resolve").await;
-    let asked = mutation(&app, "messages:deliver", json!({ "body": "done yet?", "channelId": channel, "needsReply": true })).await["id"].clone();
+    let asked =
+        mutation(&app, "messages:deliver", json!({ "body": "done yet?", "channelId": channel, "needsReply": true }))
+            .await["id"]
+            .clone();
     let open = call(&app, "query", "messages:thread", thread_args(&asked)).await;
 
     let closed = call(&app, "mutation", "messages:resolve", json!({ "id": asked, "resolved": true })).await;
@@ -597,7 +743,13 @@ async fn deleting_a_reply_counts_its_thread_down() {
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_root_with_replies_leaves_a_deleted_line() {
     let World { app, me, channel, .. } = world("root").await;
-    let root = mutation(&app, "messages:deliver", json!({ "body": format!("<@{me}> root?"), "channelId": channel, "needsReply": true })).await["id"].clone();
+    let root = mutation(
+        &app,
+        "messages:deliver",
+        json!({ "body": format!("<@{me}> root?"), "channelId": channel, "needsReply": true }),
+    )
+    .await["id"]
+        .clone();
     mutation(&app, "messages:send", json!({ "body": "reply", "channelId": channel, "parentId": root })).await;
     mutation(&app, "messages:resolve", json!({ "id": root, "resolved": true })).await;
     mutation(&app, "messages:edit", json!({ "body": "root, edited", "id": root })).await;
@@ -635,9 +787,21 @@ async fn the_last_reply_of_a_deleted_root_takes_the_root_with_it() {
     let r1 = mutation(&app, "messages:send", json!({ "body": "r1", "channelId": channel, "parentId": root })).await;
     let r2 = mutation(&app, "messages:send", json!({ "body": "r2", "channelId": channel, "parentId": root })).await;
     // What hangs off the root: an inbox item about it, and a finished run in its thread with its own item.
-    let about = insert(&app, Table::Notifications, json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "messageId": root, "channelId": channel }));
-    let run = insert(&app, Table::Runs, json!({ "workspaceId": ws, "channelId": channel, "threadId": root, "status": "done", "agentId": me, "requestedBy": me }));
-    let run_item = insert(&app, Table::Notifications, json!({ "workspaceId": ws, "recipientId": me, "kind": "run", "runId": run }));
+    let about = insert(
+        &app,
+        Table::Notifications,
+        json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "messageId": root, "channelId": channel }),
+    );
+    let run = insert(
+        &app,
+        Table::Runs,
+        json!({ "workspaceId": ws, "channelId": channel, "threadId": root, "status": "done", "agentId": me, "requestedBy": me }),
+    );
+    let run_item = insert(
+        &app,
+        Table::Notifications,
+        json!({ "workspaceId": ws, "recipientId": me, "kind": "run", "runId": run }),
+    );
     let hanging = [(Table::Notifications, &about), (Table::Runs, &run), (Table::Notifications, &run_item)];
     mutation(&app, "messages:remove", json!({ "id": root })).await;
 
@@ -650,7 +814,8 @@ async fn the_last_reply_of_a_deleted_root_takes_the_root_with_it() {
         assert!(exists(&app, table, id), "{} {id}", table.name());
     }
 
-    let open = call(&app, "query", "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
+    let open =
+        call(&app, "query", "messages:list", list_args(&channel, json!({ "cursor": null, "numItems": 40 }))).await;
     let removed = call(&app, "mutation", "messages:remove", json!({ "id": r2 })).await;
     assert_eq!(removed["value"], Value::Null, "{removed}");
     assert!(wakes(&open["deps"], &removed["writes"], "messages"), "{removed}");
@@ -670,8 +835,16 @@ async fn the_last_reply_of_a_deleted_root_takes_the_root_with_it() {
     assert_eq!(gone, json!({ "code": "not_found", "message": "That message is gone" }));
 
     // A root deleted before `deletedAt` existed is known by its words, and goes the same way.
-    let old = insert(&app, Table::Messages, json!({ "workspaceId": ws, "channelId": channel, "authorId": me, "body": DELETED_BODY, "editedAt": 1_793_892_400_000i64, "kind": "note", "mentions": [], "replyCount": 1 }));
-    let reply = insert(&app, Table::Messages, json!({ "workspaceId": ws, "channelId": channel, "parentId": old, "authorId": me, "body": "left", "kind": "note", "mentions": [] }));
+    let old = insert(
+        &app,
+        Table::Messages,
+        json!({ "workspaceId": ws, "channelId": channel, "authorId": me, "body": DELETED_BODY, "editedAt": 1_793_892_400_000i64, "kind": "note", "mentions": [], "replyCount": 1 }),
+    );
+    let reply = insert(
+        &app,
+        Table::Messages,
+        json!({ "workspaceId": ws, "channelId": channel, "parentId": old, "authorId": me, "body": "left", "kind": "note", "mentions": [] }),
+    );
     let skipped = mutation(&app, "messages:removeMany", json!({ "ids": [old], "workspaceId": ws })).await;
     assert_eq!(skipped, json!({ "deleted": 0, "skipped": [{ "id": old, "reason": "already deleted" }] }));
     mutation(&app, "messages:remove", json!({ "id": reply })).await;
@@ -683,27 +856,66 @@ async fn a_purge_takes_what_hangs_off_the_message() {
     let World { app, ws, me, channel } = world("purge").await;
     let lone = mutation(&app, "messages:send", json!({ "body": "lone", "channelId": channel })).await;
     let lone = lone.as_str().unwrap().to_owned();
-    let about = insert(&app, Table::Notifications, json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "messageId": lone, "channelId": channel }));
-    let elsewhere = insert(&app, Table::Notifications, json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "channelId": channel }));
-    let run = insert(&app, Table::Runs, json!({ "workspaceId": ws, "channelId": channel, "threadId": lone, "status": "done", "agentId": me, "requestedBy": me }));
-    let run_item = insert(&app, Table::Notifications, json!({ "workspaceId": ws, "recipientId": me, "kind": "run", "runId": run }));
+    let about = insert(
+        &app,
+        Table::Notifications,
+        json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "messageId": lone, "channelId": channel }),
+    );
+    let elsewhere = insert(
+        &app,
+        Table::Notifications,
+        json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "channelId": channel }),
+    );
+    let run = insert(
+        &app,
+        Table::Runs,
+        json!({ "workspaceId": ws, "channelId": channel, "threadId": lone, "status": "done", "agentId": me, "requestedBy": me }),
+    );
+    let run_item = insert(
+        &app,
+        Table::Notifications,
+        json!({ "workspaceId": ws, "recipientId": me, "kind": "run", "runId": run }),
+    );
     // Another message in the same channel, with its own inbox item and a finished run in its thread.
     let other = mutation(&app, "messages:send", json!({ "body": "other", "channelId": channel })).await;
     let other = other.as_str().unwrap().to_owned();
-    let about_other = insert(&app, Table::Notifications, json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "messageId": other, "channelId": channel }));
-    let other_run = insert(&app, Table::Runs, json!({ "workspaceId": ws, "channelId": channel, "threadId": other, "status": "done", "agentId": me, "requestedBy": me }));
-    let other_run_item = insert(&app, Table::Notifications, json!({ "workspaceId": ws, "recipientId": me, "kind": "run", "runId": other_run }));
+    let about_other = insert(
+        &app,
+        Table::Notifications,
+        json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "messageId": other, "channelId": channel }),
+    );
+    let other_run = insert(
+        &app,
+        Table::Runs,
+        json!({ "workspaceId": ws, "channelId": channel, "threadId": other, "status": "done", "agentId": me, "requestedBy": me }),
+    );
+    let other_run_item = insert(
+        &app,
+        Table::Notifications,
+        json!({ "workspaceId": ws, "recipientId": me, "kind": "run", "runId": other_run }),
+    );
 
     let removed = call(&app, "mutation", "messages:remove", json!({ "id": lone })).await;
     assert_eq!(removed["value"], Value::Null, "{removed}");
     assert!(names_table(&removed["writes"], "notifications") && names_table(&removed["writes"], "runs"), "{removed}");
     assert_eq!(query(&app, "messages:thread", json!({ "rootId": lone })).await, Value::Null);
-    for (table, id) in [(Table::Messages, &lone), (Table::Notifications, &about), (Table::Runs, &run), (Table::Notifications, &run_item)] {
+    for (table, id) in [
+        (Table::Messages, &lone),
+        (Table::Notifications, &about),
+        (Table::Runs, &run),
+        (Table::Notifications, &run_item),
+    ] {
         assert!(!exists(&app, table, id), "{} {id}", table.name());
         assert!(tombstones(&app).contains(id), "{} {id}", table.name());
     }
     // Nothing else goes.
-    for (table, id) in [(Table::Notifications, &elsewhere), (Table::Messages, &other), (Table::Notifications, &about_other), (Table::Runs, &other_run), (Table::Notifications, &other_run_item)] {
+    for (table, id) in [
+        (Table::Notifications, &elsewhere),
+        (Table::Messages, &other),
+        (Table::Notifications, &about_other),
+        (Table::Runs, &other_run),
+        (Table::Notifications, &other_run_item),
+    ] {
         assert!(exists(&app, table, id), "{} {id}", table.name());
     }
 }
@@ -743,7 +955,8 @@ async fn a_run_working_in_a_thread_stops_its_purge() {
 
     // A deleted root whose thread has a live run stays when its last reply goes, and counts down to none.
     let root = mutation(&app, "messages:send", json!({ "body": "root", "channelId": channel })).await;
-    let reply = mutation(&app, "messages:send", json!({ "body": "reply", "channelId": channel, "parentId": root })).await;
+    let reply =
+        mutation(&app, "messages:send", json!({ "body": "reply", "channelId": channel, "parentId": root })).await;
     let mut held = run.clone();
     held["threadId"] = root.clone();
     insert(&app, Table::Runs, held);
@@ -778,14 +991,18 @@ async fn removing_many_skips_what_cannot_go() {
     assert_eq!(first, json!({ "deleted": 3, "skipped": [] }));
     assert_eq!(query(&app, "messages:thread", thread_args(&root)).await["root"]["message"]["body"], DELETED_BODY);
     let missing = new_id(Table::Messages);
-    let second = mutation(&app, "messages:removeMany", json!({ "ids": [root, reply, a, missing], "workspaceId": ws })).await;
+    let second =
+        mutation(&app, "messages:removeMany", json!({ "ids": [root, reply, a, missing], "workspaceId": ws })).await;
     assert_eq!(
         second,
         json!({ "deleted": 1, "skipped": [{ "id": root, "reason": "already deleted" }, { "id": a, "reason": "gone" }, { "id": missing, "reason": "gone" }] })
     );
     // The reply was the deleted root's last, so the root went with it.
     assert_eq!(query(&app, "messages:thread", thread_args(&root)).await, Value::Null);
-    assert_eq!(mutation(&app, "messages:removeMany", json!({ "ids": [], "workspaceId": ws })).await, json!({ "deleted": 0, "skipped": [] }));
+    assert_eq!(
+        mutation(&app, "messages:removeMany", json!({ "ids": [], "workspaceId": ws })).await,
+        json!({ "deleted": 0, "skipped": [] })
+    );
 
     let c = send("c", None).await;
     let too_many: Vec<Value> = (0..101).map(|_| c.clone()).collect();
@@ -804,8 +1021,15 @@ async fn removing_many_skips_what_cannot_go() {
 #[tokio::test(flavor = "multi_thread")]
 async fn who_may_change_or_delete_a_message() {
     let World { app, ws, me, channel } = world("who").await;
-    let other = insert(&app, Table::Members, json!({ "workspaceId": ws, "kind": "human", "name": "Other", "role": "member" }));
-    let theirs = |body: &str| insert(&app, Table::Messages, json!({ "workspaceId": ws, "channelId": channel, "authorId": other, "body": body, "kind": "note", "mentions": [] }));
+    let other =
+        insert(&app, Table::Members, json!({ "workspaceId": ws, "kind": "human", "name": "Other", "role": "member" }));
+    let theirs = |body: &str| {
+        insert(
+            &app,
+            Table::Messages,
+            json!({ "workspaceId": ws, "channelId": channel, "authorId": other, "body": body, "kind": "note", "mentions": [] }),
+        )
+    };
     let mine = mutation(&app, "messages:send", json!({ "body": "mine", "channelId": channel })).await;
 
     // Only the author edits; an owner or admin may delete anyone's.
@@ -837,15 +1061,22 @@ async fn who_may_change_or_delete_a_message() {
     // In an archived channel a message can be deleted and nothing else.
     let kept = mutation(&app, "messages:send", json!({ "body": "kept", "channelId": channel })).await;
     patch(&app, Table::Channels, &channel, json!({ "archivedAt": 1_793_892_400_000i64 }));
-    let archived = json!({ "code": "bad_request", "message": "#general is archived. An owner or admin can restore it." });
+    let archived =
+        json!({ "code": "bad_request", "message": "#general is archived. An owner or admin can restore it." });
     assert_eq!(refused(&app, "messages:edit", json!({ "body": "x", "id": mine })).await, archived);
     assert_eq!(refused(&app, "messages:resolve", json!({ "id": mine, "resolved": true })).await, archived);
     assert_eq!(mutation(&app, "messages:remove", json!({ "id": mine })).await, Value::Null);
-    assert_eq!(mutation(&app, "messages:removeMany", json!({ "ids": [kept], "workspaceId": ws })).await, json!({ "deleted": 1, "skipped": [] }));
+    assert_eq!(
+        mutation(&app, "messages:removeMany", json!({ "ids": [kept], "workspaceId": ws })).await,
+        json!({ "deleted": 1, "skipped": [] })
+    );
 
     // In a project being deleted, a message is gone.
     let left = theirs("left");
-    let project = query(&app, "messages:channel", json!({ "channelId": channel })).await["channel"]["projectId"].as_str().unwrap().to_owned();
+    let project = query(&app, "messages:channel", json!({ "channelId": channel })).await["channel"]["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     patch(&app, Table::Projects, &project, json!({ "deletingAt": 1_793_892_400_000i64 }));
     let gone = json!({ "code": "not_found", "message": "That message is gone" });
     assert_eq!(refused(&app, "messages:remove", json!({ "id": left })).await, gone);

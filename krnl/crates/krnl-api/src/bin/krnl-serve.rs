@@ -22,7 +22,10 @@ fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?)).with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
+        .with_writer(std::io::stderr)
+        .init();
     let args: Vec<String> = std::env::args().collect();
     let db = PathBuf::from(arg(&args, "--db").context("--db PATH is required")?);
     let port: u16 = arg(&args, "--port").map(|p| p.parse()).transpose()?.unwrap_or(0);

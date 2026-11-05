@@ -165,7 +165,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(read_a.0.keys().collect::<Vec<_>>(), vec![&format!("id:{a}")]);
-        let (_, wrote) = store.write_tracked(|w| w.insert(Table::Messages, obj(json!({"workspaceId": ws, "channelId": b, "body": "hi"})))).unwrap();
+        let (_, wrote) = store
+            .write_tracked(|w| w.insert(Table::Messages, obj(json!({"workspaceId": ws, "channelId": b, "body": "hi"}))))
+            .unwrap();
         assert!(wrote.0.contains_key(&format!("id:{b}")));
         assert!(wrote.0.contains_key(&format!("ws:{ws}")));
         assert!(!wrote.0.contains_key(&format!("id:{a}")));
@@ -183,7 +185,8 @@ mod tests {
                 Ok((ws, c, m))
             })
             .unwrap();
-        let (_, patched) = store.write_tracked(|w| w.patch(Table::Messages, &message, obj(json!({"body": "edited"})))).unwrap();
+        let (_, patched) =
+            store.write_tracked(|w| w.patch(Table::Messages, &message, obj(json!({"body": "edited"})))).unwrap();
         let (gone, deleted) = store.write_tracked(|w| w.delete(Table::Messages, &message)).unwrap();
         assert_eq!(gone.unwrap()["body"], "edited");
         assert_eq!(deleted, patched);

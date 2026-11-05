@@ -101,10 +101,17 @@ impl DbLock {
     pub fn take(db: &Path) -> Result<DbLock> {
         let mut name = db.as_os_str().to_owned();
         name.push(".krnl-lock");
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&name).with_context(|| format!("opening {}", Path::new(&name).display()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&name)
+            .with_context(|| format!("opening {}", Path::new(&name).display()))?;
         match file.try_lock() {
             Ok(()) => Ok(DbLock { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => bail!("{} is already open in another KRNL OS window or process", db.display()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("{} is already open in another KRNL OS window or process", db.display())
+            }
             Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", db.display())),
         }
     }
@@ -143,8 +150,14 @@ impl Store {
             clock.observe(h);
         }
         // The newest creation time in any table, so a row made after a restart sorts after every other.
-        let union = Table::ALL.iter().map(|t| format!("select max(created) c from {}", t.name())).collect::<Vec<_>>().join(" union all ");
-        let last_created: f64 = writer.query_row(&format!("select max(c) from ({union})"), [], |r| r.get::<_, Option<f64>>(0))?.unwrap_or(0.0);
+        let union = Table::ALL
+            .iter()
+            .map(|t| format!("select max(created) c from {}", t.name()))
+            .collect::<Vec<_>>()
+            .join(" union all ");
+        let last_created: f64 = writer
+            .query_row(&format!("select max(c) from ({union})"), [], |r| r.get::<_, Option<f64>>(0))?
+            .unwrap_or(0.0);
         Ok(Store {
             _lock: lock,
             path: path.to_owned(),
@@ -205,7 +218,8 @@ impl Store {
             conn.execute_batch("rollback").ok();
         }
         conn.execute_batch("begin immediate")?;
-        let w = Write { read: Read { conn: &conn, reads: RefCell::default() }, store: self, writes: RefCell::default() };
+        let w =
+            Write { read: Read { conn: &conn, reads: RefCell::default() }, store: self, writes: RefCell::default() };
         match f(&w) {
             Ok(v) => {
                 let writes = w.writes.into_inner();
@@ -225,7 +239,8 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     // A raw key (x'..'): no passphrase derivation, the key from the keychain is already random.
     conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
     // Any read fails here when the key is wrong ("file is not a database").
-    conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0)).context("the database key does not open this file")?;
+    conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0))
+        .context("the database key does not open this file")?;
     // `synchronous = full` syncs the log on every commit: a write the UI was told succeeded survives
     // a power cut.
     conn.execute_batch(
@@ -244,14 +259,16 @@ fn migrate(conn: &Connection) -> Result<()> {
         bail!("this database was written by a newer KRNL OS (schema {at}, this build knows {})", MIGRATIONS.len());
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(at) {
-        conn.execute_batch(&format!("begin immediate; {sql}; pragma user_version = {}; commit;", i + 1)).with_context(|| format!("migration {}", i + 1))?;
+        conn.execute_batch(&format!("begin immediate; {sql}; pragma user_version = {}; commit;", i + 1))
+            .with_context(|| format!("migration {}", i + 1))?;
     }
     Ok(())
 }
 
 /// The device's id, made on first open.
 fn device_id(conn: &Connection) -> Result<String> {
-    let found: Option<String> = conn.query_row("select value from meta where key = 'device'", [], |r| r.get(0)).optional()?;
+    let found: Option<String> =
+        conn.query_row("select value from meta where key = 'device'", [], |r| r.get(0)).optional()?;
     if let Some(d) = found {
         return Ok(d);
     }
@@ -262,7 +279,8 @@ fn device_id(conn: &Connection) -> Result<String> {
 
 #[cfg(test)]
 pub(crate) fn temp_db(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("krnl-store-test-{}-{}-{}", std::process::id(), name, rand::random::<u32>()));
+    let dir =
+        std::env::temp_dir().join(format!("krnl-store-test-{}-{}-{}", std::process::id(), name, rand::random::<u32>()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("krnl.db")
 }
@@ -287,7 +305,8 @@ mod tests {
         }
         assert!(Store::open(&path, &[8u8; 32]).is_err(), "a wrong key opened it");
         let again = Store::open(&path, &key).unwrap();
-        let body: String = again.read(|r| Ok(r.conn().query_row("select body from secrets", [], |row| row.get(0))?)).unwrap();
+        let body: String =
+            again.read(|r| Ok(r.conn().query_row("select body from secrets", [], |row| row.get(0))?)).unwrap();
         assert_eq!(body, "the launch is on friday");
     }
 
@@ -319,10 +338,20 @@ mod tests {
             }
         }
         let store = Store::open(&path, &key).unwrap();
-        let range = Index::get(krnl_core::Table::Issues, "by_projectId_and_status_and_rank").unwrap().eq("projectId", "p").eq("status", "todo");
+        let range = Index::get(krnl_core::Table::Issues, "by_projectId_and_status_and_rank")
+            .unwrap()
+            .eq("projectId", "p")
+            .eq("status", "todo");
         let anyone = krnl_core::Viewer { user_id: "u".into(), memberships: Default::default() };
         let ids: Vec<String> = store
-            .read(|r| Ok(r.walk(&range, Order::Asc, None)?.visible_page(&anyone, &|_: &krnl_core::Viewer, _: &Doc| true, 10).0.into_iter().map(|d| d.get()["_id"].as_str().unwrap().to_owned()).collect()))
+            .read(|r| {
+                Ok(r.walk(&range, Order::Asc, None)?
+                    .visible_page(&anyone, &|_: &krnl_core::Viewer, _: &Doc| true, 10)
+                    .0
+                    .into_iter()
+                    .map(|d| d.get()["_id"].as_str().unwrap().to_owned())
+                    .collect())
+            })
             .unwrap();
         assert_eq!(ids, vec!["a", "b"]);
     }

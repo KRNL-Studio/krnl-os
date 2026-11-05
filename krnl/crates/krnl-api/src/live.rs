@@ -74,7 +74,12 @@ pub fn home_of(read: &Read, scope: &str) -> Result<Option<String>> {
     }
     if let Some(id) = scope.strip_prefix("id:") {
         let Some(table) = table_number_of(id).and_then(Table::from_number) else { return Ok(None) };
-        let ws: Option<String> = rusqlite_optional(read.conn().query_row(&format!("select doc ->> '$.workspaceId' from {} where id = ?1", table.name()), [id], |r| r.get(0)))?.flatten();
+        let ws: Option<String> = rusqlite_optional(read.conn().query_row(
+            &format!("select doc ->> '$.workspaceId' from {} where id = ?1", table.name()),
+            [id],
+            |r| r.get(0),
+        ))?
+        .flatten();
         return Ok(ws.map(|w| format!("w{w}")));
     }
     Ok(None)
@@ -137,7 +142,12 @@ impl Hub {
     pub fn changed(&self, writes: &[Value]) {
         for w in writes {
             let (Some(topic), Some(tables)) = (w["topic"].as_str(), w.get("tables")) else { continue };
-            self.send(Notice { topic: topic.to_owned(), event: "changed".into(), payload: json!({ "tables": tables }), from: None });
+            self.send(Notice {
+                topic: topic.to_owned(),
+                event: "changed".into(),
+                payload: json!({ "tables": tables }),
+                from: None,
+            });
         }
     }
 }

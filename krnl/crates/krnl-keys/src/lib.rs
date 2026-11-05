@@ -25,10 +25,13 @@ pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
     match source {
         KeySource::Hex(hex) => decode(hex),
         KeySource::Keychain { profile } => {
-            let entry = keyring::Entry::new(SERVICE, &format!("database-key:{profile}")).context("opening the OS keychain")?;
+            let entry =
+                keyring::Entry::new(SERVICE, &format!("database-key:{profile}")).context("opening the OS keychain")?;
             match entry.get_password() {
                 Ok(hex) => decode(&hex),
-                Err(keyring::Error::NoEntry) if !may_create => Err(anyhow!("the database already exists, but its key is not in the OS keychain")),
+                Err(keyring::Error::NoEntry) if !may_create => {
+                    Err(anyhow!("the database already exists, but its key is not in the OS keychain"))
+                }
                 Err(keyring::Error::NoEntry) => {
                     let mut key = [0u8; 32];
                     rand::rngs::OsRng.fill_bytes(&mut key);

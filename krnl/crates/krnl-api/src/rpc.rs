@@ -81,7 +81,9 @@ fn run_call(app: &App, call: &Value) -> Done {
     };
     let args = call.get("args").cloned().unwrap_or(json!({}));
     let Some(f) = functions::find(path, kind) else {
-        return Done::Failed(json!({ "status": "error", "errorMessage": format!("Could not find public function for '{path}'") }));
+        return Done::Failed(
+            json!({ "status": "error", "errorMessage": format!("Could not find public function for '{path}'") }),
+        );
     };
     let op_id = match call.get("opId") {
         None => None,
@@ -123,7 +125,11 @@ fn run_call(app: &App, call: &Value) -> Done {
 
 /// A change already made under this operation id: its first answer, and what it wrote.
 fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Value, Scopes)>> {
-    let found: Option<(String, String, String)> = match w.conn().query_row("select path, result, writes from receipts where owner = ?1 and op_id = ?2", [owner, op], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+    let found: Option<(String, String, String)> = match w.conn().query_row(
+        "select path, result, writes from receipts where owner = ?1 and op_id = ?2",
+        [owner, op],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ) {
         Ok(v) => Some(v),
         Err(krnl_store::rusqlite::Error::QueryReturnedNoRows) => None,
         Err(e) => return Err(AppError::Internal(e.into())),
@@ -132,7 +138,8 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
     if was != path {
         return Err(AppError::app("bad_request", "This operation id was already used for a different change."));
     }
-    let scopes: BTreeMap<String, Vec<String>> = serde_json::from_str(&writes).map_err(|e| AppError::Internal(e.into()))?;
+    let scopes: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(&writes).map_err(|e| AppError::Internal(e.into()))?;
     let mut out = Scopes::default();
     for (s, tables) in scopes {
         for t in tables {
@@ -166,7 +173,9 @@ pub async fn handle(app: Arc<App>, body: Value) -> Value {
         .collect();
     let mut done = Vec::with_capacity(tasks.len());
     for t in tasks {
-        done.push(t.await.unwrap_or_else(|e| Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))));
+        done.push(t.await.unwrap_or_else(|e| {
+            Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
+        }));
     }
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || answer(&app2, done)).await.unwrap_or_else(|e| {
@@ -183,14 +192,18 @@ fn answer(app: &App, done: Vec<Done>) -> Vec<Value> {
     let out = app.store.read(|r| {
         let viewer = ctx.user(r).ok().flatten().map(|u| functions::access::viewer_of(r, &u));
         let (user, workspaces) = match viewer {
-            Some(Ok(v)) => (Some(v.user_id.clone()), v.memberships.keys().map(|w| (w.clone(), true)).collect::<BTreeMap<_, _>>()),
+            Some(Ok(v)) => {
+                (Some(v.user_id.clone()), v.memberships.keys().map(|w| (w.clone(), true)).collect::<BTreeMap<_, _>>())
+            }
             _ => (None, BTreeMap::new()),
         };
         let hear = |home: &str| user.is_some() && may_hear(home, user.as_deref(), &workspaces);
         let mut results = Vec::with_capacity(done.len());
         for d in &done {
             results.push(match d {
-                Done::Query(v, reads) => json!({ "status": "success", "value": v, "deps": app.topics.deps(r, reads, Some(&hear))? }),
+                Done::Query(v, reads) => {
+                    json!({ "status": "success", "value": v, "deps": app.topics.deps(r, reads, Some(&hear))? })
+                }
                 Done::Mutation(v, writes) => {
                     let topics = app.topics.deps(r, writes, None)?;
                     app.hub.changed(&topics);

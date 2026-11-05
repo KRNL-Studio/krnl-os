@@ -16,7 +16,9 @@ fn avatar_of(r: &Read, member: &Doc) -> AppResult<Option<Value>> {
 /// reads as a human called Someone.
 pub fn author_of(r: &Read, id: &str) -> AppResult<Value> {
     let member = r.get(Table::Members, id)?;
-    let field = |f: &str, or: &str| member.as_ref().and_then(|m| m.get(f)).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!(or));
+    let field = |f: &str, or: &str| {
+        member.as_ref().and_then(|m| m.get(f)).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!(or))
+    };
     let mut out = json!({ "_id": id, "kind": field("kind", "human"), "name": field("name", "Someone") });
     if let Some(a) = match &member {
         Some(m) => avatar_of(r, m)?,
@@ -85,7 +87,10 @@ impl<'r, 'c> People<'r, 'c> {
             let name = match self.names.get(id) {
                 Some(n) => n.clone(),
                 None => {
-                    let n = self.r.get(Table::Members, id)?.and_then(|m| m.get("name").and_then(Value::as_str).map(str::to_owned));
+                    let n = self
+                        .r
+                        .get(Table::Members, id)?
+                        .and_then(|m| m.get("name").and_then(Value::as_str).map(str::to_owned));
                     self.names.insert(id.to_owned(), n.clone());
                     n
                 }

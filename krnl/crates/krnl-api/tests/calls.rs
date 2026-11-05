@@ -34,7 +34,11 @@ fn local() -> Local {
     let dir = std::env::temp_dir().join(format!("krnl-api-calls-{}-{:x}", std::process::id(), rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("krnl.db"), &[9u8; 32]).unwrap();
-    let me = Identity { token_identifier: "local|calls".into(), name: "Verify Owner".into(), email: "owner@example.com".into() };
+    let me = Identity {
+        token_identifier: "local|calls".into(),
+        name: "Verify Owner".into(),
+        email: "owner@example.com".into(),
+    };
     Local { app: Arc::new(App::new(store, me, None)), dir }
 }
 
@@ -65,7 +69,8 @@ impl Local {
         let ws = self.ok("mutation", "workspaces:create", json!({ "name": "Studio" })).await;
         let project = self.ok("mutation", "projects:create", json!({ "workspaceId": ws, "name": "Launch" })).await;
         let got = self.ok("query", "workspaces:get", json!({ "workspaceId": ws })).await;
-        let channel = got["channels"].as_array().unwrap().iter().find(|c| c["projectId"] == project).unwrap()["_id"].clone();
+        let channel =
+            got["channels"].as_array().unwrap().iter().find(|c| c["projectId"] == project).unwrap()["_id"].clone();
         let s = |v: &Value| v.as_str().unwrap().to_owned();
         (s(&ws), s(&project), s(&channel))
     }
@@ -84,7 +89,10 @@ async fn calls_of_the_wrong_shape_are_bad_calls() {
     assert_eq!(l.raw(json!({ "kind": "action", "path": "users:me", "args": {} })).await, missing);
     // `opId` is for mutations only, and must look like one.
     let visit = |op: Value| json!({ "kind": "mutation", "path": "workspaces:visit", "args": { "workspaceId": ws }, "opId": op });
-    assert_eq!(l.raw(json!({ "kind": "query", "path": "users:me", "args": {}, "opId": "0123456789abcdef" })).await, bad_call());
+    assert_eq!(
+        l.raw(json!({ "kind": "query", "path": "users:me", "args": {}, "opId": "0123456789abcdef" })).await,
+        bad_call()
+    );
     for bad in [json!("short"), json!("has a space in it, so no"), json!(null), json!(7), json!("x".repeat(65))] {
         assert_eq!(l.raw(visit(bad.clone())).await, bad_call(), "{bad}");
     }
@@ -136,7 +144,10 @@ async fn the_shells_arguments_are_checked_as_the_validators_check_them() {
     assert_eq!(l.ok("query", "issueViews:list", json!({ "projectId": new_id(Table::Projects) })).await, json!([]));
     // presence:room takes any string and refuses a room itself, as the app talking.
     let room = l.call("query", "presence:room", json!({ "roomId": project })).await;
-    assert_eq!(room, json!({ "status": "error", "errorMessage": r#"{"code":"bad_request","message":"Unknown room"}"#, "errorData": { "code": "bad_request", "message": "Unknown room" } }));
+    assert_eq!(
+        room,
+        json!({ "status": "error", "errorMessage": r#"{"code":"bad_request","message":"Unknown room"}"#, "errorData": { "code": "bad_request", "message": "Unknown room" } })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -146,9 +157,17 @@ async fn pagination_options_are_read_as_the_engine_reads_them() {
     for i in 0..4 {
         l.ok("mutation", "messages:send", json!({ "body": format!("m{i}"), "channelId": channel })).await;
     }
-    let issue = l.ok("mutation", "issues:create", json!({ "projectId": project, "title": "Paged" })).await["id"].clone();
+    let issue =
+        l.ok("mutation", "issues:create", json!({ "projectId": project, "title": "Paged" })).await["id"].clone();
     let list = |opts: Value| json!({ "channelId": channel, "paginationOpts": opts });
-    let bodies = |v: &Value| v["page"].as_array().unwrap().iter().map(|i| i["message"]["body"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let bodies = |v: &Value| {
+        v["page"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["message"]["body"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
 
     // `cursor` must be given, if only as null, and nothing the validator does not name.
     l.server_error("query", "messages:list", list(json!({ "numItems": 2 }))).await;
@@ -159,8 +178,14 @@ async fn pagination_options_are_read_as_the_engine_reads_them() {
     // A cursor the engine cannot read fails the query rather than starting from the top.
     l.server_error("query", "messages:list", list(json!({ "cursor": "garbage", "numItems": 2 }))).await;
     l.server_error("query", "messages:list", list(json!({ "cursor": "123", "numItems": 2 }))).await;
-    l.server_error("query", "messages:list", list(json!({ "cursor": null, "endCursor": "garbage", "numItems": 2 }))).await;
-    l.server_error("query", "issues:activity", json!({ "issueId": issue, "paginationOpts": { "cursor": "garbage", "numItems": 2 } })).await;
+    l.server_error("query", "messages:list", list(json!({ "cursor": null, "endCursor": "garbage", "numItems": 2 })))
+        .await;
+    l.server_error(
+        "query",
+        "issues:activity",
+        json!({ "issueId": issue, "paginationOpts": { "cursor": "garbage", "numItems": 2 } }),
+    )
+    .await;
     // `paginate` refuses a negative size.
     l.server_error("query", "messages:list", list(json!({ "cursor": null, "numItems": -1 }))).await;
 
@@ -175,7 +200,13 @@ async fn pagination_options_are_read_as_the_engine_reads_them() {
     assert_eq!(bodies(&half), ["m3", "m2"]);
     assert_eq!(half["isDone"], false);
     // A real cursor still reads, and "_end_cursor" as the end means no end.
-    let next = l.ok("query", "messages:list", list(json!({ "cursor": half["continueCursor"], "endCursor": "_end_cursor", "numItems": 5 }))).await;
+    let next = l
+        .ok(
+            "query",
+            "messages:list",
+            list(json!({ "cursor": half["continueCursor"], "endCursor": "_end_cursor", "numItems": 5 })),
+        )
+        .await;
     assert_eq!(bodies(&next), ["m1", "m0"]);
     assert_eq!(next["isDone"], true);
 }

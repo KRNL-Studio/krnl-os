@@ -110,7 +110,10 @@ fn json_answer(status: StatusCode, body: Value) -> Response {
 
 async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&app, &headers) {
-        return json_answer(StatusCode::UNAUTHORIZED, json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" }));
+        return json_answer(
+            StatusCode::UNAUTHORIZED,
+            json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" }),
+        );
     }
     let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
     // Its own task, so a window that closes mid-write still has the write announced to the others.
@@ -118,7 +121,10 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::
         Ok(a) => a,
         Err(e) => {
             tracing::error!("rpc: {e}");
-            return json_answer(StatusCode::INTERNAL_SERVER_ERROR, json!({ "status": "error", "errorMessage": "Server Error" }));
+            return json_answer(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": "error", "errorMessage": "Server Error" }),
+            );
         }
     };
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -143,7 +149,9 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     })
     .await;
     match found {
-        Ok(Ok(Some((user, workspaces)))) => json_answer(StatusCode::OK, realtime::pass(&app.secrets.realtime, &user, &workspaces)),
+        Ok(Ok(Some((user, workspaces)))) => {
+            json_answer(StatusCode::OK, realtime::pass(&app.secrets.realtime, &user, &workspaces))
+        }
         Ok(Ok(None)) => json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" })),
         other => {
             tracing::error!("realtime pass: {other:?}");
@@ -220,7 +228,9 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     let rel = path.trim_start_matches('/');
     // Plain names only: no `..`, no dot files, and nothing Windows reads as a drive or a separator.
-    let safe = !rel.contains(['\\', ':']) && rel.split('/').all(|seg| !seg.starts_with('.')) && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let safe = !rel.contains(['\\', ':'])
+        && rel.split('/').all(|seg| !seg.starts_with('.'))
+        && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
     let file = root.join(rel);
     let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
         (file, rel.starts_with("assets/"))
@@ -233,7 +243,10 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut res = Response::new(Body::from(bytes));
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-store" }));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-store" }),
+    );
     for (k, v) in security_headers(app.port.get().copied().unwrap_or(0)) {
         if let Ok(v) = HeaderValue::from_str(&v) {
             h.insert(k, v);
