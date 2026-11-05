@@ -110,6 +110,12 @@ impl<T, I: Iterator<Item = T>> Walk<I> {
         Walk { rows }
     }
 
+    /// Only the rows `keep` says yes to, still a walk, as a query's `.filter` reads: a page's size
+    /// never counts the rows it leaves out.
+    pub fn filter(self, keep: impl FnMut(&T) -> bool) -> Walk<impl Iterator<Item = T>> {
+        Walk { rows: self.rows.filter(keep) }
+    }
+
     /// Up to `n` rows the viewer may see, checking each as it walks, and whether more may follow.
     pub fn visible_page(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize) -> (Vec<Visible<T>>, bool) {
         let mut page = Vec::with_capacity(n.min(256));
@@ -163,6 +169,14 @@ mod tests {
         let even = |_: &Viewer, n: &u32| n.is_multiple_of(2);
         let (page, more) = Walk::new(1..=10u32).visible_page(&viewer(), &even, 3);
         assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![2, 4, 6]);
+        assert!(more);
+    }
+
+    #[test]
+    fn a_filtered_walk_fills_its_page_from_the_rows_it_keeps() {
+        let all = |_: &Viewer, _: &u32| true;
+        let (page, more) = Walk::new(1..=10u32).filter(|n| n % 3 == 0).visible_page(&viewer(), &all, 2);
+        assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![3, 6]);
         assert!(more);
     }
 
