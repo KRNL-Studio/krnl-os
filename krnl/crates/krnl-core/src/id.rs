@@ -1,0 +1,212 @@
+//! Document ids in the format today's backend uses (hub/server/engine/ids.ts), so the React UI,
+//! exports and imports cannot tell a Rust-made id from an old one: the table's number as a varint,
+//! 16 bytes, and a 2-byte footer, written in base32 (32 characters for every table here).
+//!
+//! The 16 bytes are a UUIDv7: a millisecond timestamp and random bits. Two devices offline at the
+//! same time never make the same id, and ids made on one device sort roughly by time.
+
+const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+/// The tables the core stores, with the numbers today's backend gives them (registry.ts). Never
+/// renumber one: the number is part of every id made for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Table {
+    Channels = 10004,
+    Docs = 10005,
+    Grants = 10006,
+    IssueActivity = 10007,
+    Issues = 10008,
+    Members = 10009,
+    Messages = 10010,
+    Notifications = 10011,
+    Projects = 10012,
+    Runs = 10014,
+    Users = 10016,
+    Workspaces = 10017,
+    Folders = 10100,
+    IssueDescriptions = 10171,
+    IssueViews = 10194,
+}
+
+impl Table {
+    pub const ALL: [Table; 15] = [
+        Table::Channels,
+        Table::Docs,
+        Table::Grants,
+        Table::IssueActivity,
+        Table::Issues,
+        Table::Members,
+        Table::Messages,
+        Table::Notifications,
+        Table::Projects,
+        Table::Runs,
+        Table::Users,
+        Table::Workspaces,
+        Table::Folders,
+        Table::IssueDescriptions,
+        Table::IssueViews,
+    ];
+
+    /// The table's name in today's backend, which the UI and the live-update notices use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Table::Channels => "channels",
+            Table::Docs => "docs",
+            Table::Grants => "grants",
+            Table::IssueActivity => "issueActivity",
+            Table::Issues => "issues",
+            Table::Members => "members",
+            Table::Messages => "messages",
+            Table::Notifications => "notifications",
+            Table::Projects => "projects",
+            Table::Runs => "runs",
+            Table::Users => "users",
+            Table::Workspaces => "workspaces",
+            Table::Folders => "folders",
+            Table::IssueDescriptions => "issueDescriptions",
+            Table::IssueViews => "issueViews",
+        }
+    }
+
+    /// Whether its rows name a workspace (`workspaceId`). Rows other rows point at in such a table
+    /// (a channel, an issue) get their own live-update scope.
+    pub fn in_workspace(self) -> bool {
+        !matches!(self, Table::Users | Table::Workspaces | Table::IssueActivity | Table::IssueDescriptions)
+    }
+
+    pub fn number(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_number(n: u32) -> Option<Table> {
+        Table::ALL.into_iter().find(|t| t.number() == n)
+    }
+}
+
+fn varint(mut n: u32, out: &mut Vec<u8>) {
+    while n >= 0x80 {
+        out.push((n as u8 & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn to_base32(bytes: &[u8]) -> String {
+    let total_bits = bytes.len() * 8;
+    let mut bits = (total_bits.div_ceil(5) * 5 - total_bits) as u32;
+    let mut buffer: u32 = 0;
+    let mut out = String::with_capacity(total_bits.div_ceil(5));
+    for &b in bytes {
+        buffer = (buffer << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
+        }
+        buffer &= (1 << bits) - 1;
+    }
+    out
+}
+
+fn with_footer(mut body: Vec<u8>) -> String {
+    let (mut a, mut b) = (0u32, 0u32);
+    for &x in &body {
+        a = (a + x as u32) % 255;
+        b = (b + a) % 255;
+    }
+    body.push(a as u8);
+    body.push(b as u8);
+    to_base32(&body)
+}
+
+/// A new id for a document in `table`.
+pub fn new_id(table: Table) -> String {
+    let mut body = Vec::with_capacity(20);
+    varint(table.number(), &mut body);
+    body.extend_from_slice(uuid::Uuid::now_v7().as_bytes());
+    with_footer(body)
+}
+
+/// The table number an id was made for, or None if it is not an id.
+pub fn table_number_of(id: &str) -> Option<u32> {
+    if !(31..=37).contains(&id.len()) {
+        return None;
+    }
+    let byte_len = id.len() * 5 / 8;
+    let mut bytes = Vec::with_capacity(byte_len);
+    let mut buffer: u32 = 0;
+    let mut bits: i32 = -((id.len() * 5 - byte_len * 8) as i32);
+    for c in id.bytes() {
+        let digit = ALPHABET.iter().position(|&a| a == c)? as u32;
+        buffer = (buffer << 5) | digit;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buffer >> bits) & 255) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    let mut value: u32 = 0;
+    for (i, b) in bytes.iter().take(5).enumerate() {
+        value |= ((b & 0x7f) as u32) << (7 * i);
+        if b & 0x80 == 0 {
+            return (byte_len - (i + 1) == 18).then_some(value);
+        }
+    }
+    None
+}
+
+/// Whether `id` is an id of `table`.
+pub fn is_id_of(id: &str, table: Table) -> bool {
+    table_number_of(id) == Some(table.number())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_round_trip_their_table() {
+        for t in Table::ALL {
+            let id = new_id(t);
+            assert_eq!(id.len(), 32, "{id}");
+            assert_eq!(table_number_of(&id), Some(t.number()));
+        }
+    }
+
+    #[test]
+    fn reads_ids_made_by_todays_backend() {
+        // Made by stableId() in hub/server/engine/ids.ts.
+        assert_eq!(table_number_of("k172tw8p8avjdc2405h7safvngsfa2ya"), Some(10008));
+        assert_eq!(table_number_of("m172tw8p8avjdc2405h7safvngsfa4tv"), Some(10016));
+        assert_eq!(table_number_of("k975kd78avx3g9bshzr19nmngdpqyy9x"), Some(10010));
+        assert_eq!(table_number_of("not an id"), None);
+        assert_eq!(table_number_of(""), None);
+    }
+
+    #[test]
+    fn footer_matches_todays_backend() {
+        // stableId(10010, 'krnl') hashes its seed; rebuild the same body and compare the encoding.
+        let id = "k975kd78avx3g9bshzr19nmngdpqyy9x";
+        let mut bytes = Vec::new();
+        let (mut buffer, mut bits) = (0u32, 0i32);
+        for c in id.bytes() {
+            buffer = (buffer << 5) | ALPHABET.iter().position(|&a| a == c).unwrap() as u32;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push(((buffer >> bits) & 255) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        assert_eq!(with_footer(bytes[..18].to_vec()), id);
+    }
+
+    #[test]
+    fn ids_made_later_sort_later() {
+        let a = new_id(Table::Messages);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = new_id(Table::Messages);
+        assert!(a < b);
+    }
+}

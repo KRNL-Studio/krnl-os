@@ -7,6 +7,7 @@
     "dev": "vite --open",
     "typecheck": "tsc -b",
     "build": "npm run typecheck && vite build && node scripts/build-server.mjs",
+    "build:desktop": "vite build --config vite.desktop.config.ts",
     "lint": "npm run typecheck && NODE_OPTIONS=--max-old-space-size=4096 eslint .  --ext ts,tsx --report-unused-disable-directives",
     "preview": "vite preview",
     "format": "prettier --write .",

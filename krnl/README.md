@@ -1,0 +1,57 @@
+# krnl: KRNL OS's core, in Rust
+
+Rohit decided on 5 November 2026 to rebuild KRNL OS's core in Rust, under the same React UI
+(KOB-165). This workspace is that core. The architecture decision doc is in KRNL OS Build
+knowledge: "KRNL OS desktop and the Rust core: architecture decision (KOB-165)".
+
+The hosted app keeps running on the TypeScript backend in `../hub` until this core replaces it,
+module by module. The core speaks the same `/api/rpc` protocol, so the UI does not change.
+
+## Crates
+
+| Crate | What it is |
+|---|---|
+| `krnl-core` | Ids (today's format, on UUIDv7), the hybrid logical clock, access proofs (`Visible<T>`, `Walk`), errors. No IO. |
+| `krnl-store` | The encrypted database (SQLCipher), rows, indexes, migrations, the change log sync sends, issue number blocks, live-update tracking. |
+| `krnl-keys` | The database key in the OS keychain. |
+| `krnl-api` | The functions the UI calls, `/api/rpc`, the realtime pass and websocket, the UI's files. `krnl-serve` runs it without a window. |
+| `krnl-desktop` | The Tauri app: keychain, core, windows. |
+
+## Run it
+
+Large build output goes to the data disk on the ROG:
+
+```bash
+export CARGO_TARGET_DIR=/mnt/rog-data/Media/krnl-desktop/target
+```
+
+Tests:
+
+```bash
+cargo test --workspace --exclude krnl-desktop
+```
+
+The desktop app, with two windows on one database (build the UI first):
+
+```bash
+(cd ../hub && npm run build:desktop)
+cargo run -p krnl-desktop -- --windows 2
+```
+
+The core alone, for a browser or the tools below. It prints its address and token; open
+`<url>/#krnl=<token>` in a browser:
+
+```bash
+cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(openssl rand -hex 32) --ui ../hub/dist-desktop
+```
+
+## Tools
+
+- `tools/side-by-side.mjs` runs the same calls against today's backend (the verify skill's
+  instance) and this core, and compares the answers after normalising ids and times.
+- `tools/bench.mjs` seeds about 10,000 issues and messages through the normal functions and times
+  the calls the issues and chat pages make, against either backend.
+- `tools/startup.mjs` launches the desktop app a few times and reports its start-up marks and its
+  memory once idle.
+- `tools/memory.mjs` sums the memory of a process and everything it started (the core and its
+  WebKit processes), counting shared pages once.

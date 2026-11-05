@@ -1,0 +1,212 @@
+//! What `/api/rpc` answers for calls and arguments today's backend refuses, and how it reads
+//! `paginationOpts`. Each expectation was checked against today's backend over HTTP on
+//! 5 November 2026.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use krnl_api::rpc::{self, Identity};
+use krnl_api::App;
+use krnl_core::{new_id, Table};
+use krnl_store::Store;
+use serde_json::{json, Value};
+
+fn server_error() -> Value {
+    json!({ "status": "error", "errorMessage": "Server Error" })
+}
+
+fn bad_call() -> Value {
+    json!({ "status": "error", "errorMessage": "Bad call" })
+}
+
+struct Local {
+    app: Arc<App>,
+    dir: PathBuf,
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn local() -> Local {
+    let dir = std::env::temp_dir().join(format!("krnl-api-calls-{}-{:x}", std::process::id(), rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("krnl.db"), &[9u8; 32]).unwrap();
+    let me = Identity {
+        token_identifier: "local|calls".into(),
+        name: "Verify Owner".into(),
+        email: "owner@example.com".into(),
+    };
+    Local { app: Arc::new(App::new(store, me, None)), dir }
+}
+
+impl Local {
+    async fn raw(&self, call: Value) -> Value {
+        rpc::handle(self.app.clone(), json!({ "calls": [call] })).await["results"][0].clone()
+    }
+
+    async fn call(&self, kind: &str, path: &str, args: Value) -> Value {
+        self.raw(json!({ "kind": kind, "path": path, "args": args })).await
+    }
+
+    async fn ok(&self, kind: &str, path: &str, args: Value) -> Value {
+        let r = self.call(kind, path, args).await;
+        assert_eq!(r["status"], "success", "{path}: {r}");
+        r["value"].clone()
+    }
+
+    /// Refused before the function runs: "Server Error", with no `errorData` and no `code`.
+    async fn server_error(&self, kind: &str, path: &str, args: Value) {
+        let r = self.call(kind, path, args.clone()).await;
+        assert_eq!(r, server_error(), "{path} {args}");
+    }
+
+    /// Signed in, with a workspace, its Launch project and the project's channel.
+    async fn launch(&self) -> (String, String, String) {
+        self.ok("mutation", "users:ensure", json!({})).await;
+        let ws = self.ok("mutation", "workspaces:create", json!({ "name": "Studio" })).await;
+        let project = self.ok("mutation", "projects:create", json!({ "workspaceId": ws, "name": "Launch" })).await;
+        let got = self.ok("query", "workspaces:get", json!({ "workspaceId": ws })).await;
+        let channel =
+            got["channels"].as_array().unwrap().iter().find(|c| c["projectId"] == project).unwrap()["_id"].clone();
+        let s = |v: &Value| v.as_str().unwrap().to_owned();
+        (s(&ws), s(&project), s(&channel))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_of_the_wrong_shape_are_bad_calls() {
+    let l = local();
+    let (ws, ..) = l.launch().await;
+    assert_eq!(l.raw(json!({ "kind": "other", "path": "users:me", "args": {} })).await, bad_call());
+    assert_eq!(l.raw(json!({ "kind": "query", "path": 5, "args": {} })).await, bad_call());
+    assert_eq!(l.raw(json!("users:me")).await, bad_call());
+    // A function that does not exist, or not of that kind, is named back.
+    let missing = json!({ "status": "error", "errorMessage": "Could not find public function for 'users:me'" });
+    assert_eq!(l.raw(json!({ "kind": "mutation", "path": "users:me", "args": {} })).await, missing);
+    assert_eq!(l.raw(json!({ "kind": "action", "path": "users:me", "args": {} })).await, missing);
+    // `opId` is for mutations only, and must look like one.
+    let visit = |op: Value| json!({ "kind": "mutation", "path": "workspaces:visit", "args": { "workspaceId": ws }, "opId": op });
+    assert_eq!(
+        l.raw(json!({ "kind": "query", "path": "users:me", "args": {}, "opId": "0123456789abcdef" })).await,
+        bad_call()
+    );
+    for bad in [json!("short"), json!("has a space in it, so no"), json!(null), json!(7), json!("x".repeat(65))] {
+        assert_eq!(l.raw(visit(bad.clone())).await, bad_call(), "{bad}");
+    }
+    assert_eq!(l.raw(visit(json!("3b0f6c3e-0f1a-4d7e-9b2a-6f1c2d3e4f5a"))).await["status"], "success");
+    // Missing arguments are no arguments.
+    assert_eq!(l.raw(json!({ "kind": "query", "path": "users:me" })).await["status"], "success");
+}
+
+/// The four kinds of argument failure, and arguments that are not an object, on the shell's
+/// functions: each a "Server Error" with no `errorData`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shells_arguments_are_checked_as_the_validators_check_them() {
+    let l = local();
+    let (ws, project, channel) = l.launch().await;
+    // An id of another table.
+    l.server_error("query", "workspaces:get", json!({ "workspaceId": project })).await;
+    l.server_error("mutation", "workspaces:visit", json!({ "workspaceId": channel })).await;
+    l.server_error("query", "members:mentionable", json!({ "workspaceId": project })).await;
+    l.server_error("query", "inbox:unreadCount", json!({ "workspaceId": "nope" })).await;
+    l.server_error("query", "issueViews:list", json!({ "projectId": ws })).await;
+    l.server_error("query", "runLimits:availability", json!({ "workspaceId": project })).await;
+    l.server_error("mutation", "projects:create", json!({ "workspaceId": project, "name": "x" })).await;
+    l.server_error("mutation", "channels:create", json!({ "workspaceId": ws, "projectId": ws, "name": "x" })).await;
+    l.server_error("mutation", "channels:create", json!({ "workspaceId": ws, "folderId": project, "name": "x" })).await;
+    // A field the validator does not name.
+    l.server_error("query", "users:me", json!({ "x": 1 })).await;
+    l.server_error("query", "workspaces:mine", json!({ "x": 1 })).await;
+    l.server_error("query", "workspaces:get", json!({ "workspaceId": ws, "x": 1 })).await;
+    l.server_error("query", "inbox:snoozed", json!({ "workspaceId": ws, "done": true })).await;
+    l.server_error("query", "presence:room", json!({ "roomId": ws, "x": 1 })).await;
+    l.server_error("mutation", "workspaces:create", json!({ "name": "x", "color": "#000" })).await;
+    l.server_error("mutation", "users:ensure", json!({ "picture": "https://example.com/a.png" })).await;
+    // Null where the validator takes a value or nothing.
+    l.server_error("mutation", "users:ensure", json!({ "name": null })).await;
+    l.server_error("mutation", "projects:create", json!({ "workspaceId": ws, "name": "x", "color": null })).await;
+    l.server_error("mutation", "channels:create", json!({ "workspaceId": ws, "name": "x", "topic": null })).await;
+    l.server_error("query", "inbox:list", json!({ "workspaceId": ws, "done": null })).await;
+    l.server_error("query", "runLimits:availability", json!({ "workspaceId": ws, "refreshAt": null })).await;
+    // Arguments that are not an object.
+    l.server_error("query", "users:me", json!([])).await;
+    l.server_error("query", "users:me", json!(null)).await;
+    l.server_error("query", "messages:channel", json!([channel])).await;
+    l.server_error("query", "workspaces:get", json!([ws])).await;
+
+    // What the validators do take.
+    assert_eq!(l.ok("query", "inbox:list", json!({ "workspaceId": ws, "done": true })).await, json!([]));
+    assert_eq!(l.ok("query", "runLimits:availability", json!({ "workspaceId": ws, "refreshAt": 5 })).await, json!([]));
+    assert_eq!(l.ok("query", "issueViews:list", json!({ "projectId": project })).await, json!([]));
+    assert_eq!(l.ok("query", "issueViews:list", json!({ "projectId": new_id(Table::Projects) })).await, json!([]));
+    // presence:room takes any string and refuses a room itself, as the app talking.
+    let room = l.call("query", "presence:room", json!({ "roomId": project })).await;
+    assert_eq!(
+        room,
+        json!({ "status": "error", "errorMessage": r#"{"code":"bad_request","message":"Unknown room"}"#, "errorData": { "code": "bad_request", "message": "Unknown room" } })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pagination_options_are_read_as_the_engine_reads_them() {
+    let l = local();
+    let (_, project, channel) = l.launch().await;
+    for i in 0..4 {
+        l.ok("mutation", "messages:send", json!({ "body": format!("m{i}"), "channelId": channel })).await;
+    }
+    let issue =
+        l.ok("mutation", "issues:create", json!({ "projectId": project, "title": "Paged" })).await["id"].clone();
+    let list = |opts: Value| json!({ "channelId": channel, "paginationOpts": opts });
+    let bodies = |v: &Value| {
+        v["page"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["message"]["body"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // `cursor` must be given, if only as null, and nothing the validator does not name.
+    l.server_error("query", "messages:list", list(json!({ "numItems": 2 }))).await;
+    l.server_error("query", "messages:list", list(json!({ "cursor": null }))).await;
+    l.server_error("query", "messages:list", list(json!({ "cursor": null, "numItems": 2, "foo": 1 }))).await;
+    l.server_error("query", "messages:list", json!({ "channelId": channel })).await;
+    l.server_error("query", "issues:activity", json!({ "issueId": issue, "paginationOpts": { "numItems": 2 } })).await;
+    // A cursor the engine cannot read fails the query rather than starting from the top.
+    l.server_error("query", "messages:list", list(json!({ "cursor": "garbage", "numItems": 2 }))).await;
+    l.server_error("query", "messages:list", list(json!({ "cursor": "123", "numItems": 2 }))).await;
+    l.server_error("query", "messages:list", list(json!({ "cursor": null, "endCursor": "garbage", "numItems": 2 })))
+        .await;
+    l.server_error(
+        "query",
+        "issues:activity",
+        json!({ "issueId": issue, "paginationOpts": { "cursor": "garbage", "numItems": 2 } }),
+    )
+    .await;
+    // `paginate` refuses a negative size.
+    l.server_error("query", "messages:list", list(json!({ "cursor": null, "numItems": -1 }))).await;
+
+    // An empty cursor is the top, and the options the validator names are taken.
+    let top = l.ok("query", "messages:list", list(json!({ "cursor": "", "numItems": 2 }))).await;
+    assert_eq!(bodies(&top), ["m3", "m2"]);
+    let named = l.ok("query", "messages:list", list(json!({ "cursor": null, "endCursor": null, "numItems": 2, "id": 3, "maximumRowsRead": 10, "maximumBytesRead": 10 }))).await;
+    assert_eq!(bodies(&named), ["m3", "m2"]);
+    // The page ends once it holds `numItems` rows: 0 takes one row, 1.5 takes two.
+    assert_eq!(bodies(&l.ok("query", "messages:list", list(json!({ "cursor": null, "numItems": 0 }))).await), ["m3"]);
+    let half = l.ok("query", "messages:list", list(json!({ "cursor": null, "numItems": 1.5 }))).await;
+    assert_eq!(bodies(&half), ["m3", "m2"]);
+    assert_eq!(half["isDone"], false);
+    // A real cursor still reads, and "_end_cursor" as the end means no end.
+    let next = l
+        .ok(
+            "query",
+            "messages:list",
+            list(json!({ "cursor": half["continueCursor"], "endCursor": "_end_cursor", "numItems": 5 })),
+        )
+        .await;
+    assert_eq!(bodies(&next), ["m1", "m0"]);
+    assert_eq!(next["isDone"], true);
+}

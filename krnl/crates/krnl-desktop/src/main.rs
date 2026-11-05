@@ -1,0 +1,149 @@
+//! KRNL OS on the desktop. It opens the encrypted database with the key from the OS keychain,
+//! starts the core on 127.0.0.1 at a free port, and opens a window on it. The window is the same
+//! React UI as the hosted app, given the core's launch token before any page script runs.
+//!
+//!   krnl-desktop [--windows N] [--db PATH]
+//!
+//! The UI talks to the core the way it talks to today's backend; it has no Tauri commands, so a
+//! page in the window can do nothing a page in a browser holding the token could not.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use krnl_api::{App, Identity};
+use krnl_keys::KeySource;
+use krnl_store::{DbLock, Store};
+use tauri::webview::PageLoadEvent;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+fn arg(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+/// The person's name, from the account they are signed in to the computer with.
+fn os_name() -> String {
+    if let Ok(n) = std::env::var("KRNL_NAME") {
+        return n;
+    }
+    let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let f: Vec<&str> = line.split(':').collect();
+            if f.first() == Some(&user.as_str()) {
+                if let Some(real) = f.get(4).and_then(|g| g.split(',').next()).filter(|g| !g.is_empty()) {
+                    return real.to_owned();
+                }
+            }
+        }
+    }
+    user
+}
+
+/// The script every page of the window runs first: the launch token, for this origin only.
+fn token_script(origin: &str, token: &str, name: &str) -> String {
+    let local = serde_json::json!({ "token": token, "name": name });
+    format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
+}
+
+fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, started: Instant) -> Result<()> {
+    let url: tauri::Url = format!("{origin}/").parse()?;
+    let allowed = origin.to_owned();
+    WebviewWindowBuilder::new(app, format!("main-{n}"), WebviewUrl::External(url))
+        .title("KRNL OS")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(380.0, 560.0)
+        .initialization_script(script)
+        // The window stays on the core. A link elsewhere is not followed inside it, so no other
+        // site ever runs where the launch token is.
+        .on_navigation(move |url| {
+            let ok = url.as_str().starts_with(&format!("{allowed}/"));
+            if !ok {
+                tracing::info!("not following {url} inside the window");
+            }
+            ok
+        })
+        .on_page_load(move |w, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
+            }
+        })
+        .build()?;
+    Ok(())
+}
+
+/// Listen on the port this database used last time, so the window keeps its origin and with it
+/// everything the UI saved in the browser storage (the theme, view choices, unsent drafts). Only
+/// when that port is taken does it move to a new one, and remember that.
+async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".port");
+    let file = PathBuf::from(name);
+    let last: Option<u16> = std::fs::read_to_string(&file).ok().and_then(|p| p.trim().parse().ok());
+    let served = match last {
+        Some(p) => match krnl_api::serve(app.clone(), p).await {
+            Ok(s) => s,
+            Err(_) => krnl_api::serve(app.clone(), 0).await?,
+        },
+        None => krnl_api::serve(app.clone(), 0).await?,
+    };
+    // The server task runs for the life of the process; its handle is not needed.
+    let (port, _task) = served;
+    if last != Some(port) {
+        std::fs::write(&file, port.to_string())?;
+    }
+    Ok(port)
+}
+
+fn main() -> Result<()> {
+    let started = Instant::now();
+    krnl_api::limit_heaps();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
+
+    tauri::Builder::default()
+        .setup(move |tauri_app| {
+            tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
+            let handle = tauri_app.handle().clone();
+            let data = handle.path().app_data_dir().context("no app data folder")?;
+            std::fs::create_dir_all(&data)?;
+            let db = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+            // The lock comes first: two launches at once must not both make a key.
+            let lock = DbLock::take(&db)?;
+            let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
+            let key = krnl_keys::database_key(&KeySource::Keychain { profile: "default".into() }, !has_data)?;
+            tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
+            let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
+            tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
+            let ui = handle.path().resource_dir().map(|d| d.join("ui")).ok().filter(|d| d.join("index.html").is_file()).or_else(|| {
+                // Run from the source tree: the UI built next door.
+                let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../hub/dist-desktop");
+                dev.join("index.html").is_file().then_some(dev)
+            });
+            let ui = ui.context("the UI is not built: run `npm run build:desktop` in hub/")?;
+            let identity = Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
+            let name = identity.name.clone();
+            let mut app = App::new(store, identity, Some(ui));
+            app.started = started;
+            let app = Arc::new(app);
+            let port = tauri::async_runtime::block_on(listen(&app, &db))?;
+            let origin = format!("http://127.0.0.1:{port}");
+            tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
+            let script = token_script(&origin, &app.token, &name);
+            for n in 0..windows {
+                open_window(&handle, n, &origin, &script, started)?;
+            }
+            tauri_app.manage(app);
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .context("running the window")?;
+    Ok(())
+}

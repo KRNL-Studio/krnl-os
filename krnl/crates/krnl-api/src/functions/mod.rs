@@ -1,0 +1,98 @@
+//! The functions the UI calls, by the names it calls them (`module:function`). Each is a port of
+//! the TypeScript function of the same name in hub/convex, returning the same shapes.
+//!
+//! A query returns `Reply`, which can only be made from rows that passed an access check
+//! (`krnl_core::access`): there is no way to answer with a row nobody checked.
+//!
+//! Each module lists its own functions in `FUNCTIONS`; a new module adds itself to `MODULES`. What
+//! modules share lives in the helper modules: `args` (validators), `js` (JavaScript's values),
+//! `access` (membership and levels), `people` (authors and mentions) and `paging`.
+
+pub mod access;
+pub mod args;
+pub mod js;
+pub mod paging;
+pub mod people;
+
+mod boot;
+mod chat;
+mod issues;
+
+use krnl_core::{AppResult, Table};
+use krnl_store::{Doc, Read, Write};
+use serde_json::Value;
+
+use crate::rpc::{Ctx, Reply};
+
+pub type Query = fn(&Ctx, &Read, Value) -> Reply;
+pub type Mutation = fn(&Ctx, &Write, Value) -> AppResult<Value>;
+
+#[derive(Clone, Copy)]
+pub enum Run {
+    Query(Query),
+    Mutation(Mutation),
+}
+
+/// A module's functions, by path.
+pub type Functions = &'static [(&'static str, Run)];
+
+const MODULES: &[Functions] = &[boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS];
+
+fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
+    MODULES.iter().flat_map(|m| m.iter())
+}
+
+pub fn find(path: &str, kind: &str) -> Option<Run> {
+    let (_, run) = all().find(|(p, _)| *p == path)?;
+    match (run, kind) {
+        (Run::Query(_), "query") | (Run::Mutation(_), "mutation") => Some(*run),
+        _ => None,
+    }
+}
+
+pub fn paths() -> impl Iterator<Item = &'static str> {
+    all().map(|(p, _)| *p)
+}
+
+/// A table name from a stored receipt, as the static name the notices use.
+pub fn table_name(name: &str) -> &'static str {
+    Table::ALL.into_iter().map(Table::name).find(|n| *n == name).unwrap_or("unknown")
+}
+
+/// A JSON object literal as a row's fields.
+pub fn fields(v: Value) -> Doc {
+    match v {
+        Value::Object(m) => m,
+        _ => Doc::new(),
+    }
+}
+
+pub fn str_of<'d>(d: &'d Doc, field: &str) -> &'d str {
+    d.get(field).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `Date.now()`.
+pub fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_path_is_registered_twice() {
+        let mut seen = std::collections::HashSet::new();
+        for path in paths() {
+            assert!(seen.insert(path), "{path} is registered twice");
+        }
+    }
+
+    #[test]
+    fn every_path_is_a_module_and_a_function() {
+        for path in paths() {
+            let parts: Vec<&str> = path.split(':').collect();
+            assert!(parts.len() == 2 && parts.iter().all(|p| !p.is_empty()), "{path}");
+        }
+    }
+}

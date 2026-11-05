@@ -1,0 +1,231 @@
+//! `POST /api/rpc`: up to 64 calls, each run on its own (a query in a snapshot, a mutation in its
+//! own write transaction), answered in call order in today's shapes (wire notes, section 4).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use anyhow::anyhow;
+use krnl_core::access::{Viewer, Visible};
+use krnl_core::{AppError, AppResult};
+use krnl_store::{Read, Scopes, Write};
+use serde_json::{json, Value};
+
+use crate::functions::{self, Run};
+use crate::live::may_hear;
+use crate::App;
+
+/// Who is calling: in the desktop app, the one person whose profile this is.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub token_identifier: String,
+    pub name: String,
+    pub email: String,
+}
+
+/// What a function sees of the call.
+pub struct Ctx<'a> {
+    pub app: &'a App,
+    pub identity: &'a Identity,
+}
+
+impl Ctx<'_> {
+    /// The caller's `users` row, if they have one yet.
+    pub fn user(&self, r: &Read) -> AppResult<Option<krnl_store::Doc>> {
+        Ok(r.first(krnl_core::Table::Users, &[("tokenIdentifier", json!(self.identity.token_identifier))])?)
+    }
+
+    /// The caller with their memberships. Fails for a caller with no `users` row.
+    pub fn viewer(&self, r: &Read) -> AppResult<Viewer> {
+        let user = self.user(r)?.ok_or(AppError::Unauthenticated)?;
+        functions::access::viewer_of(r, &user)
+    }
+}
+
+const BAD_CALL: &str = "Bad call";
+
+/// Only the app's own errors reach the caller. Anything else, arguments a validator refuses
+/// included, is a plain "Server Error" with no `errorData`, as today's backend answers over HTTP.
+fn result_of_error(path: &str, e: &AppError) -> Value {
+    match e {
+        AppError::Internal(err) => tracing::error!("{path}: {err:#}"),
+        AppError::BadArgs(msg) => tracing::warn!("{path}: bad arguments: {msg}"),
+        _ => {}
+    }
+    e.to_result()
+}
+
+/// An `opId` as the handler takes it: `/^[A-Za-z0-9_-]{16,64}$/`.
+fn op_id_ok(op: &str) -> bool {
+    (16..=64).contains(&op.len()) && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// An error a mutation returned, back from the transaction's anyhow wrapper.
+fn app_error(e: anyhow::Error) -> AppError {
+    match e.downcast::<AppError>() {
+        Ok(app) => app,
+        Err(other) => AppError::Internal(other),
+    }
+}
+
+enum Done {
+    Query(Value, Scopes),
+    Mutation(Value, Scopes),
+    Failed(Value),
+}
+
+/// A call is checked in the handler's order: its shape, then the function, then its `opId`.
+fn run_call(app: &App, call: &Value) -> Done {
+    let kind = call["kind"].as_str().unwrap_or_default();
+    let Some(path) = call["path"].as_str().filter(|_| matches!(kind, "query" | "mutation" | "action")) else {
+        return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL }));
+    };
+    let args = call.get("args").cloned().unwrap_or(json!({}));
+    let Some(f) = functions::find(path, kind) else {
+        return Done::Failed(
+            json!({ "status": "error", "errorMessage": format!("Could not find public function for '{path}'") }),
+        );
+    };
+    let op_id = match call.get("opId") {
+        None => None,
+        Some(Value::String(op)) if kind == "mutation" && op_id_ok(op) => Some(op.as_str()),
+        Some(_) => return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL })),
+    };
+    let ctx = Ctx { app, identity: &app.identity };
+    match f {
+        Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
+            Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
+            Ok((Err(e), _)) => Done::Failed(result_of_error(path, &e)),
+            Err(e) => Done::Failed(result_of_error(path, &AppError::Internal(e))),
+        },
+        Run::Mutation(m) => {
+            let owner = &app.identity.token_identifier;
+            let ran = app.store.write_tracked(|w| {
+                if let Some(op) = op_id {
+                    if let Some((v, scopes)) = replay(w, owner, op, path).map_err(anyhow::Error::from)? {
+                        return Ok((v, Some(scopes)));
+                    }
+                }
+                let v = m(&ctx, w, args).map_err(anyhow::Error::from)?;
+                if let Some(op) = op_id {
+                    keep_receipt(w, owner, op, path, &v)?;
+                }
+                Ok((v, None))
+            });
+            match ran {
+                Ok(((v, Some(replayed)), _)) => Done::Mutation(v, replayed),
+                Ok(((v, None), writes)) => {
+                    // The receipt holds the scopes so a replay can tell the writer what changed.
+                    Done::Mutation(v, writes)
+                }
+                Err(e) => Done::Failed(result_of_error(path, &app_error(e))),
+            }
+        }
+    }
+}
+
+/// A change already made under this operation id: its first answer, and what it wrote.
+fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Value, Scopes)>> {
+    let found: Option<(String, String, String)> = match w.conn().query_row(
+        "select path, result, writes from receipts where owner = ?1 and op_id = ?2",
+        [owner, op],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ) {
+        Ok(v) => Some(v),
+        Err(krnl_store::rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(AppError::Internal(e.into())),
+    };
+    let Some((was, result, writes)) = found else { return Ok(None) };
+    if was != path {
+        return Err(AppError::app("bad_request", "This operation id was already used for a different change."));
+    }
+    let scopes: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(&writes).map_err(|e| AppError::Internal(e.into()))?;
+    let mut out = Scopes::default();
+    for (s, tables) in scopes {
+        for t in tables {
+            out.add(s.clone(), crate::functions::table_name(&t));
+        }
+    }
+    Ok(Some((serde_json::from_str(&result).map_err(|e| AppError::Internal(e.into()))?, out)))
+}
+
+fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyhow::Result<()> {
+    let scopes = w.writes();
+    let writes: BTreeMap<&String, Vec<&str>> = scopes.0.iter().map(|(s, t)| (s, t.iter().copied().collect())).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as f64;
+    w.conn().execute(
+        "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, ?4, ?5, ?6)",
+        krnl_store::rusqlite::params![owner, op, path, v.to_string(), serde_json::to_string(&writes)?, now],
+    )?;
+    w.conn().execute("delete from receipts where at < ?1", [now - 24.0 * 3600.0 * 1000.0])?;
+    Ok(())
+}
+
+/// Run a request's calls and answer them, then tell open windows what changed.
+pub async fn handle(app: Arc<App>, body: Value) -> Value {
+    let calls: Vec<Value> = body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default();
+    let tasks: Vec<_> = calls
+        .into_iter()
+        .map(|call| {
+            let app = app.clone();
+            tokio::task::spawn_blocking(move || run_call(&app, &call))
+        })
+        .collect();
+    let mut done = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        done.push(t.await.unwrap_or_else(|e| {
+            Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
+        }));
+    }
+    let app2 = app.clone();
+    let results = tokio::task::spawn_blocking(move || answer(&app2, done)).await.unwrap_or_else(|e| {
+        tracing::error!("answering: {e}");
+        Vec::new()
+    });
+    json!({ "results": results, "receipts": true })
+}
+
+/// Turn scopes into topics: deps filtered by what the caller may hear as of now (so a workspace
+/// made in this request is covered), writes in full. Writes are also announced to every socket.
+fn answer(app: &App, done: Vec<Done>) -> Vec<Value> {
+    let ctx = Ctx { app, identity: &app.identity };
+    let out = app.store.read(|r| {
+        let viewer = ctx.user(r).ok().flatten().map(|u| functions::access::viewer_of(r, &u));
+        let (user, workspaces) = match viewer {
+            Some(Ok(v)) => {
+                (Some(v.user_id.clone()), v.memberships.keys().map(|w| (w.clone(), true)).collect::<BTreeMap<_, _>>())
+            }
+            _ => (None, BTreeMap::new()),
+        };
+        let hear = |home: &str| user.is_some() && may_hear(home, user.as_deref(), &workspaces);
+        let mut results = Vec::with_capacity(done.len());
+        for d in &done {
+            results.push(match d {
+                Done::Query(v, reads) => {
+                    json!({ "status": "success", "value": v, "deps": app.topics.deps(r, reads, Some(&hear))? })
+                }
+                Done::Mutation(v, writes) => {
+                    let topics = app.topics.deps(r, writes, None)?;
+                    app.hub.changed(&topics);
+                    json!({ "status": "success", "value": v, "writes": topics })
+                }
+                Done::Failed(e) => e.clone(),
+            });
+        }
+        Ok(results)
+    });
+    out.unwrap_or_else(|e| {
+        tracing::error!("answering: {e:#}");
+        // A mutation has committed by now, so it still succeeded; only its topics are unknown.
+        done.iter()
+            .map(|d| match d {
+                Done::Mutation(v, _) => json!({ "status": "success", "value": v, "writes": [] }),
+                Done::Failed(e) => e.clone(),
+                Done::Query(..) => json!({ "status": "error", "errorMessage": "Server Error" }),
+            })
+            .collect()
+    })
+}
+
+/// A query's reply: only something that passed an access check can be one.
+pub type Reply = AppResult<Visible<Value>>;
