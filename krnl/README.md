@@ -58,6 +58,23 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   ```
 
   It starts the core itself on a new database, as a new person, and exits 1 if any call differs.
+- `tools/gates.mjs` prints which verification gates (G0 to G3 in the master spec) a pull request
+  has evidence for. It reads GitHub with `gh`:
+
+  ```bash
+  node tools/gates.mjs [PR number | branch] [--body FILE] [--require G0,G1] [--json]
+  ```
+
+  - **G0:** Core CI's Linux, Mac and Windows jobs passed on the head commit, and Hub CI's jobs if
+    `hub/` changed.
+  - **G1:** the description has the side-by-side runner's per-module table and its last line,
+    with every call matching. Paste them as the runner prints them.
+  - **G2:** the description has a line `hub/convex/<name>.test.ts: N of M ported` for each test
+    file ported, where M is that file's number of cases.
+  - **G3:** the description has screenshots.
+
+  `--body` checks a draft description before you paste it in. `--require` exits 1 unless every
+  gate it names has evidence. The script finds evidence; the reader still judges it.
 - `tools/bench.mjs` seeds about 10,000 issues and messages through the normal functions and times
   the calls the issues and chat pages make, against either backend.
 - `tools/startup.mjs` launches the desktop app a few times and reports its start-up marks and its
