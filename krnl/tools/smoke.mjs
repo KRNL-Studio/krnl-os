@@ -17,7 +17,8 @@
    app uses the login keychain and opens its window on the screen, and the test deletes the run's
    keychain entry afterwards.
 
-   --keep leaves the temporary folder (the database, and on Linux the keyring) for a look. */
+   --keep leaves the temporary folder (the database, and on Linux the keyring) for a look, and on a
+   Mac the run's keychain entry, printing how to delete it. */
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -135,8 +136,8 @@ function launch(label) {
     const [cmd, ...args] = command();
     // Its own process group, so quitting takes the bus, the keyring and the display with it.
     const child = spawn(cmd, args, { env: environment(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-    running = child;
     const run = { label, child, lines: [], marks: {}, url: null, token: null };
+    running = run;
     const timer = setTimeout(() => fail(new Error(`no first answer within ${TIMEOUT / 1000} s`)), TIMEOUT);
     let settled = false;
     function fail(e) {
@@ -223,23 +224,49 @@ async function quit(run) {
     if (waited === 20_000) throw new Error(`the ${run.label} launch's processes would not quit`);
     await pause(100);
   }
-  running = null;
+  if (running === run) running = null;
 }
 
-/** On a Mac, delete this run's database key from the login keychain. Linux's keyring goes with the folder. */
-function forgetKey() {
-  if (ISOLATED) return;
+const MAC_KEY = ['-s', 'KRNL OS', '-a', `database-key:${PROFILE}`];
+
+/** What a run leaves, however it ends: the app's processes, waited for; then, unless --keep, the Mac
+    keychain entry and the folder. With --keep both stay, since the database is no use without its
+    key. Linux's keyring lives in the folder. */
+async function cleanUp() {
+  if (running) {
+    try {
+      await quit(running);
+    } catch (e) {
+      console.error(e.message);
+    }
+  }
+  if (KEEP) {
+    console.log(`kept ${dir}`);
+    if (!ISOLATED) console.log(`its database key is in the login keychain; delete it with: security delete-generic-password ${MAC_KEY.map((a) => `'${a}'`).join(' ')}`);
+    return;
+  }
+  if (!ISOLATED) {
+    try {
+      execFileSync('security', ['delete-generic-password', ...MAC_KEY], { stdio: 'ignore' });
+    } catch {
+      // No key was made.
+    }
+  }
   try {
-    execFileSync('security', ['delete-generic-password', '-s', 'KRNL OS', '-a', `database-key:${PROFILE}`], { stdio: 'ignore' });
-  } catch {
-    // No key was made.
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  } catch (e) {
+    console.error(`could not remove ${dir}: ${e.message}`);
   }
 }
 
+// Interrupted: clean up as at the end. A second interrupt leaves at once.
+let interrupted = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, () => {
-    if (running) kill(-running.pid, 'SIGKILL');
-    forgetKey();
+  process.on(signal, async () => {
+    if (interrupted) process.exit(130);
+    interrupted = true;
+    console.error(`stopped by ${signal}; cleaning up`);
+    await cleanUp();
     process.exit(130);
   });
 }
@@ -324,17 +351,8 @@ try {
   console.error(`smoke test failed: ${e.message}`);
   const lines = e.run?.lines ?? [];
   if (lines.length) console.error(`the app's last lines:\n${lines.slice(-40).map((l) => `  ${l.replace(/"token":"[0-9a-f]+"/, '"token":"…"')}`).join('\n')}`);
-  if (running) kill(-running.pid, 'SIGKILL');
 }
-forgetKey();
 
 if (OUT) fs.writeFileSync(OUT, JSON.stringify(report, null, 1));
-if (KEEP) console.log(`kept ${dir}`);
-else {
-  try {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-  } catch (e) {
-    console.error(`could not remove ${dir}: ${e.message}`);
-  }
-}
+await cleanUp();
 process.exit(failure ? 1 : 0);

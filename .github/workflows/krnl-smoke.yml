@@ -5,8 +5,9 @@ name: Desktop smoke
 # to either runs it.
 on:
   pull_request:
-    # labeled: adding the "mac smoke" label runs the Mac job on any pull request. A label event runs
-    # nothing else, and no other label runs anything.
+    # labeled: adding the "mac smoke" label runs the Mac job. A label event runs nothing else, and no
+    # other label runs anything. The paths below hold for label events too, so the label works on a
+    # pull request that changes the app (krnl/ or hub/), the only kind the smoke test is for.
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
@@ -25,9 +26,10 @@ permissions:
   contents: read
 
 # A new push to a pull request replaces its run still in progress. Runs on main all finish. A label's
-# run is in a group of its own, so labelling a pull request never cancels the run for its code.
+# run is in a group of its own ("label-" and the name, never "code"), so labelling a pull request
+# never cancels the run for its code.
 concurrency:
-  group: krnl-smoke-${{ github.event.pull_request.number || github.sha }}-${{ github.event.label.name || 'code' }}
+  group: krnl-smoke-${{ github.event.pull_request.number || github.sha }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -51,9 +53,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ENDPOINT: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
+        # A renamed file counts by its old name too. The API lists at most 3,000 files; a pull request
+        # that big runs the Mac job rather than risk missing one.
         run: |
-          files=$(gh api --paginate "$ENDPOINT" --jq '.[].filename')
-          if grep -qE '^krnl/crates/(krnl-desktop|krnl-keys)/' <<< "$files"; then mac=true; else mac=false; fi
+          files=$(gh api --paginate "$ENDPOINT" --jq '.[] | [.filename, .previous_filename // empty] | join(" ")')
+          listed=$(wc -l <<< "$files")
+          if [ "$listed" -ge 3000 ] || grep -qE '(^| )krnl/crates/(krnl-desktop|krnl-keys)/' <<< "$files"; then mac=true; else mac=false; fi
           echo "mac=$mac" >> "$GITHUB_OUTPUT"
           echo "Mac smoke: $mac"
 
@@ -101,7 +106,8 @@ jobs:
 
   # Mac minutes cost ten Linux minutes, so this runs on main, on demand, on every pull request that
   # changes krnl-desktop or krnl-keys, and on one labelled "mac smoke" (when the label is added, and on
-  # each push while it is on). Not on every pull request. The runner's login keychain is unlocked, and
+  # each push while it is on). Not on every pull request. A labelled pull request that also changes
+  # those crates can have two Mac runs at once, one per group: the cost of a label, nothing worse. The runner's login keychain is unlocked, and
   # the app opens its window on the runner's screen.
   mac:
     name: desktop smoke (mac)

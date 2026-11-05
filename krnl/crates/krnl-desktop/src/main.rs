@@ -39,7 +39,11 @@ mod smoke {
     use anyhow::{ensure, Result};
 
     pub fn profile() -> Result<Option<String>> {
-        let Some(profile) = super::arg("--smoke") else { return Ok(None) };
+        if !std::env::args().any(|a| a == "--smoke") {
+            return Ok(None);
+        }
+        // A `--smoke` with no profile after it is refused below, never taken as an ordinary launch.
+        let profile = super::arg("--smoke").unwrap_or_default();
         let named = profile
             .strip_prefix("smoke-")
             .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric()));
