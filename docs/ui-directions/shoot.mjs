@@ -14,11 +14,13 @@ const desktopOnly = ['web', 'regions'];
 const widths = (process.env.WIDTHS || '1440,390').split(',').map(Number);
 const themes = (process.env.THEMES || 'light,dark').split(',');
 const heights = { 1440: 900, 1024: 768, 390: 844 };
+const nav = process.env.NAV; // NAV=rail shoots D with an icon strip into <direction>-rail/
 
 const browser = await chromium.launch();
 try {
   for (const d of directions) {
-    await mkdir(`${out}/${d}`, { recursive: true });
+    const dir = nav ? `${d}-${nav}` : d;
+    await mkdir(`${out}/${dir}`, { recursive: true });
     for (const width of widths)
       for (const theme of themes) {
         const phone = width < 768;
@@ -27,10 +29,10 @@ try {
         page.on('pageerror', (e) => console.log('PAGE ERROR', d, e.message));
         for (const screen of screens) {
           if (phone && desktopOnly.includes(screen)) continue;
-          await page.goto(`file://${here}/${d}.html?screen=${screen}&theme=${theme}`);
+          await page.goto(`file://${here}/${d}.html?screen=${screen}&theme=${theme}${nav ? `&nav=${nav}` : ''}`);
           await page.evaluate(() => document.fonts.ready);
           await page.waitForTimeout(250);
-          const file = `${out}/${d}/${screen}-${theme}-${width}.png`;
+          const file = `${out}/${dir}/${screen}-${theme}-${width}.png`;
           await page.screenshot({ path: file });
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
           console.log(file, overflow > 0 ? `OVERFLOW ${overflow}px` : '');

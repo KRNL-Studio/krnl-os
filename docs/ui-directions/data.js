@@ -283,13 +283,16 @@ window.KRNLkit = {
      the desktop window's drag regions and traffic-light area drawn over it. */
   params() {
     const q = new URLSearchParams(location.search);
-    const h = /^#(\w+)-(light|dark)$/.exec(location.hash) || [];
+    /* #mission-dark, or #rail-mission-dark for D with an icon strip (nav 'rail'). */
+    const m = /^#(?:(rail)-)?(\w+)-(light|dark)$/.exec(location.hash) || [];
+    const h = [m[0], m[2], m[3]];
+    const nav = m[1] || q.get('nav') || 'sidebar';
     let screen = h[1] || q.get('screen') || 'mission';
     let frame = q.get('frame') || 'app';
     let regions = q.has('regions');
     if (screen === 'web') { screen = 'issues'; frame = 'web'; }
     if (screen === 'regions') { screen = 'mission'; regions = true; }
-    return { screen, frame, regions, theme: h[2] || q.get('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') };
+    return { screen, frame, regions, nav, theme: h[2] || q.get('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') };
   },
 };
 

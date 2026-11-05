@@ -128,6 +128,21 @@ kbd { font: 500 11px/16px var(--mono); color: var(--text-3); background: var(--s
 .h2 { display: flex; align-items: center; gap: 8px; height: 26px; font-weight: 600; white-space: nowrap; flex: none; }
 .h2 .n { font: 12px var(--mono); color: var(--text-3); font-weight: 400; }
 
+/* Variant: an icon strip plus a context column that changes with the section (#rail-mission-light). */
+.app.rail { grid-template-columns: 56px 228px minmax(0, 1fr); grid-template-rows: 44px minmax(0, 1fr); }
+.app.rail > .side-top { grid-column: 1 / 3; margin: 0; }
+.app.rail > .panel { grid-column: 3; grid-row: 1 / 3; }
+.strip { grid-row: 2; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 0 0 10px; min-height: 0; }
+.strip a { position: relative; width: 38px; height: 36px; display: grid; place-items: center; border-radius: 9px; color: var(--text-3); flex: none; }
+.strip a.on { background: var(--sel); color: var(--text); }
+.strip a svg { width: 19px; height: 19px; }
+.strip .badge { position: absolute; top: 2px; right: 0; font: 500 10px/14px var(--mono); color: var(--text); background: var(--chrome); box-shadow: inset 0 0 0 1px var(--line-2); padding: 0 4px; border-radius: 7px; }
+.strip .pip { position: absolute; top: 6px; right: 7px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--chrome); }
+.strip .wsm { margin: 0 0 10px; }
+.ctx { grid-row: 2; display: flex; flex-direction: column; min-height: 0; padding: 0 10px 10px 2px; overflow: hidden; }
+.ctx-h { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 4px 0 8px; font-size: 15px; font-weight: 600; letter-spacing: -0.02em; flex: none; }
+.ctx .sect-h:first-of-type { margin-top: 6px; }
+
 /* Mission control. */
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid var(--line); flex: none; }
 .stat { padding: 14px 20px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -411,7 +426,8 @@ kbd { font: 500 11px/16px var(--mono); color: var(--text-3); background: var(--s
 <div id="root"></div>
 <script>
 const D = window.KRNL, K = window.KRNLkit, P = D.people;
-const { screen, theme, frame } = K.params();
+const { screen, theme, frame, nav } = K.params();
+const RAIL = nav === 'rail';
 const S = D.sync, SEC = D.security, T = D.terminal;
 document.documentElement.dataset.theme = theme;
 const phone = innerWidth < 700;
@@ -543,7 +559,46 @@ function side() {
     <div class="side-foot">${foot}</div>
   </aside>`;
 }
+function strip() {
+  const NAVR = [['inbox', 'inbox', 'Inbox'], ['mission', 'mission', 'Mission control'], ['issues', 'issues', 'Issues'], ['docs', 'docs', 'Docs'], ['chat', 'chat', 'Chat'], ['boards', 'boards', 'Boards'], ['history', 'history', 'History']];
+  const on = { mission: 'mission', issues: 'issues', chat: 'chat', offline: 'chat', doc: 'docs', inbox: 'inbox', terminal: 'mission', pair: 'mission' }[screen];
+  return `<nav class="strip"><span class="wsm" title="KRNL">${mark(28)}</span>${NAVR.map(([k, icon, l]) => `<a class="${k === on ? 'on' : ''}" title="${l}">${ic(icon)}${k === 'inbox' ? '<span class="badge">6</span>' : ''}${k === 'mission' ? '<span class="pip"></span>' : ''}</a>`).join('')}<span class="sp"></span><a title="Settings">${ic('settings')}</a>${av('rohit')}</nav>`;
+}
+function ctx() {
+  const views = (rows) => rows.map(([l, n, on, cls]) => `<div class="item ${on ? 'on' : ''}"><span class="t">${l}</span>${n ? `<span class="n ${cls || ''}">${n}</span>` : ''}</div>`).join('');
+  const agentRow = (a, right) => `<div class="item">${av(a, 'sm')}<span class="t">${P[a].short}</span><span class="n">${right}</span></div>`;
+  const foot = `<div class="side-foot"><span class="sync"><span class="dot ok"></span>Synced</span><span class="sp"></span><span class="mono m3">${screen === 'mission' ? '38 runs · $3.45' : ''}</span></div>`;
+  let body = '';
+  if (screen === 'mission') {
+    const on = { mac: [['mac', '<span class="dot ask"></span><span class="acc">RG-32</span>']], rog: [['opus', `${live('opus')}RG-38`], ['codex', `${live('codex')}RG-34`], ['scout', '<span class="dot idle"></span>idle']], build: [['terra', `${live('terra')}KOS-5`]], gpu: [] };
+    body = `<div class="ctx-h">Mission control<span class="sp"></span><span class="ib">${ic('plus', 's')}</span></div>
+      <div class="sbtn">${ic('search', 's')}<span>Find a run or machine</span><kbd>⌘K</kbd></div>
+      <div class="sect-h"><span>Views</span></div>${views([['All runs', '8', true], ['Needs you', '2', false, 'acc'], ['Running', '4'], ['Queued', '3'], ['Failed today', '1']])}
+      <div class="sect-h"><span>Machines</span><span class="mono">3/4</span></div>
+      ${D.machines.map((m) => `<div class="item" style="${m.online ? 'color:var(--text);font-weight:500' : 'color:var(--text-3)'}">${ic(m.id === 'mac' ? 'laptop' : 'server', 's m2')}<span class="t">${m.label}</span><span class="n">${m.online ? slots(m) : 'offline'}</span></div>
+        ${on[m.id].map(([a, r]) => `<div class="item sub" style="padding-left:30px">${av(a, 'xs')}<span class="t">${P[a].short}</span><span class="n">${r}</span></div>`).join('')}`).join('')}
+      <div class="item" style="color:var(--text-3)">${ic('plus', 's')}Add a machine over SSH</div>`;
+  } else if (screen === 'issues') {
+    body = `<div class="ctx-h">Issues<span class="sp"></span><span class="ib">${ic('compose', 's')}</span></div>
+      <div class="sbtn">${ic('search', 's')}<span>Find an issue</span><kbd>⌘K</kbd></div>
+      <div class="sect-h"><span>Views</span></div>${views([['All issues', '14', true], ['My issues', '3'], ['Active', '7'], ['Agent work', '6'], ['Needs review', '1', false, 'acc'], ['Backlog', '2']])}
+      <div class="sect-h"><span>Projects</span>${ic('plus', 's')}</div>
+      ${D.projects.map((p) => `<div class="item ${p.current ? '' : ''}"><span class="pk">${p.key}</span><span class="t" style="${p.current ? 'color:var(--text);font-weight:500' : ''}">${p.name}</span>${p.current ? '<span class="n">14</span>' : ''}</div>`).join('')}
+      <div class="sect-h"><span>In ResumeGuru</span></div>
+      <div class="item">${ic('docs', 's')}<span class="t">Docs</span></div><div class="item">${ic('hash', 's')}<span class="t">resumeguru</span></div><div class="item">${ic('boards', 's')}<span class="t">Boards</span></div><div class="item">${ic('settings', 's')}<span class="t">Settings</span></div>`;
+  } else {
+    body = `<div class="ctx-h">Chat<span class="sp"></span><span class="ib">${ic('compose', 's')}</span></div>
+      <div class="sbtn">${ic('search', 's')}<span>Find a message</span><kbd>⌘K</kbd></div>
+      <div class="sect-h"><span>Channels</span>${ic('plus', 's')}</div>
+      ${D.channels.map((c) => `<div class="item ${c.name === 'general' ? 'on' : ''}">${ic('hash', 's m3')}<span class="t" style="${c.unread ? 'color:var(--text);font-weight:500' : ''}">${c.name}</span>${c.unread ? `<span class="n">${c.unread}</span>` : ''}</div>`).join('')}
+      <div class="sect-h"><span>Direct</span></div>${agentRow('maya', '')}${agentRow('sam', '')}
+      <div class="sect-h"><span>Agents</span><span class="mono">4 working</span></div>
+      ${agentRow('opus', `${live('opus')}RG-38`)}${agentRow('codex', `${live('codex')}RG-34`)}${agentRow('mac', '<span class="dot ask"></span><span class="acc">asks</span>')}${agentRow('terra', `${live('terra')}KOS-5`)}${agentRow('scout', '<span class="dot idle"></span>idle')}`;
+  }
+  return `<aside class="ctx">${body}${foot}</aside>`;
+}
 function shell(main, extra = '') {
+  if (RAIL) return `<div class="app rail"><div class="side-top" data-drag><div class="lights" data-lights><i></i><i></i><i></i></div><span class="sp"></span><span class="ib">${ic('sidebar', 's')}</span><span class="ib">${ic('left', 's')}</span><span class="ib" style="opacity:.5">${ic('right', 's')}</span></div>${strip()}${ctx()}<main class="panel">${main}</main>${extra}</div>`;
   const app = `<div class="app ${frame === 'web' ? 'web' : ''}">${side()}<main class="panel">${main}</main>${extra}</div>`;
   if (frame !== 'web') return app;
   return `<div class="browser"><div class="tabs-b"><div class="tab-b">${mark(14)}<span>Issues · ResumeGuru · KRNL OS</span><span class="sp"></span>${ic('x', 's')}</div></div>
@@ -585,8 +640,8 @@ function missionMain() {
     <div class="wall">${[r[0], r[2], r[1], r[3]].map(tile).join('')}</div>
   </div>
   <aside class="mc-r">
-    <section class="rsec"><div class="h2">Machines<span class="n">3/4</span><span class="sp"></span><span class="ib">${ic('plus', 's')}</span></div>
-      ${D.machines.map((m) => `<div class="mrow ${m.online ? '' : 'offm'}">${ic(m.id === 'mac' ? 'laptop' : 'server', `s ${m.online ? 'm2' : 'm3'}`)}<span class="a">${m.label}${m.id === 'mac' ? '<span class="tagx">This Mac</span>' : ''}</span>${m.online ? slots(m) : '<span class="mono m3">offline</span>'}<span class="b">${via(m)} · ${m.online ? `load ${m.load}` : `seen ${m.lastSeen} · ${m.note.toLowerCase()}`}</span></div>`).join('')}</section>
+    ${RAIL ? '' : `<section class="rsec"><div class="h2">Machines<span class="n">3/4</span><span class="sp"></span><span class="ib">${ic('plus', 's')}</span></div>
+      ${D.machines.map((m) => `<div class="mrow ${m.online ? '' : 'offm'}">${ic(m.id === 'mac' ? 'laptop' : 'server', `s ${m.online ? 'm2' : 'm3'}`)}<span class="a">${m.label}${m.id === 'mac' ? '<span class="tagx">This Mac</span>' : ''}</span>${m.online ? slots(m) : '<span class="mono m3">offline</span>'}<span class="b">${via(m)} · ${m.online ? `load ${m.load}` : `seen ${m.lastSeen} · ${m.note.toLowerCase()}`}</span></div>`).join('')}</section>`}
     <section class="rsec"><div class="h2">Queue<span class="n">3</span><span class="sp"></span><button class="btn ghost sm">Pause</button></div>
       ${D.queued.map((q) => `<div class="mrow">${av(q.agent, 'sm')}<span class="a"><span class="key">${q.issue}</span><span class="t">${q.title}</span></span><button class="btn sm ghost">Start</button><span class="b" style="font-family:var(--font);font-size:12px">${q.waiting}</span></div>`).join('')}</section>
     <section class="rsec"><div class="h2">Recent<span class="n">4</span><span class="sp"></span><button class="btn ghost sm">History</button></div>
@@ -606,7 +661,7 @@ function issueRow(i, on) {
 }
 function issuesMain() {
   const r = D.runs[0];
-  return `${ph(`<span>ResumeGuru</span>${ic('right', 's')}<b>Issues</b>`, `<div class="tabs" style="margin-left:10px"><a class="on">All<span class="n">14</span></a><a>Active<span class="n">7</span></a><a>Agent work<span class="n">6</span></a><a>Backlog<span class="n">2</span></a></div><span class="sp"></span><button class="btn ghost">${ic('filter', 's')}Filter</button><button class="btn ghost">${ic('display', 's')}Display</button><button class="btn primary">${ic('plus', 's')}New issue<kbd>C</kbd></button>`)}
+  return `${ph(`<span>ResumeGuru</span>${ic('right', 's')}<b>Issues</b>${RAIL ? `${ic('right', 's')}<span>All issues</span>` : ''}`, `${RAIL ? '' : '<div class="tabs" style="margin-left:10px"><a class="on">All<span class="n">14</span></a><a>Active<span class="n">7</span></a><a>Agent work<span class="n">6</span></a><a>Backlog<span class="n">2</span></a></div>'}<span class="sp"></span><button class="btn ghost">${ic('filter', 's')}Filter</button><button class="btn ghost">${ic('display', 's')}Display</button><button class="btn primary">${ic('plus', 's')}New issue<kbd>C</kbd></button>`)}
   <div class="split"><div class="list">
     ${D.statuses.map(([s, label]) => { const list = D.issues.filter((i) => i.status === s); return `<div class="grp">${st(s)}${label}<span class="n">${list.length}</span><span class="sp"></span><span class="ib">${ic('plus', 's')}</span></div>${list.map((i) => issueRow(i, i.key === 'RG-38')).join('')}`; }).join('')}
   </div>
