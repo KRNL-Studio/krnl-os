@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { fitPreview, previewCards, previewDots, previewMarkup } from '@/boards/boardPreview';
+import { fitPreview, previewCards, previewDots, previewMarkup } from '@/boards/previewLayout';
 
-/* The board as boxes over the canvas's frame until the canvas is ready (KOB-83): src/boards/boardPreview.ts. */
+/* The board as boxes over the canvas's frame until the canvas is ready (KOB-83): src/boards/previewLayout.ts. */
 
 function readStored(key: string): string | null {
   try {

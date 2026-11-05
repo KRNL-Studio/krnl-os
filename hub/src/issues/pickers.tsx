@@ -13,7 +13,7 @@ import { Avatar } from '@/shell/Avatar';
 import { useMentionables } from '@/chat/Composer';
 import type { Candidate } from '@/chat/mentionPicker';
 import { RunConfirm } from '@/chat/RunConfirm';
-import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/runConfirm';
+import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/confirmAgents';
 import { useNoRun } from '@/agents/useRunAvailability';
 import { cn } from '@/lib/utils';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
