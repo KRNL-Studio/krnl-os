@@ -34,6 +34,14 @@ pub struct Client {
     incoming: mpsc::Receiver<Frame>,
     pub machine: Machine,
     pub krnld: String,
+    /// What the connection runs over and must outlive it (an SSH session).
+    _keep: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").field("machine", &self.machine).field("krnld", &self.krnld).finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -78,6 +86,7 @@ impl Client {
             incoming,
             machine: Machine { id: String::new(), name: String::new(), os: String::new(), arch: String::new() },
             krnld: String::new(),
+            _keep: Mutex::new(None),
         };
         let hello = c.request(json!({ "t": "hello", "v": VERSION, "client": client, "viewer": viewer })).await?;
         c.machine =
@@ -89,6 +98,12 @@ impl Client {
     #[cfg(unix)]
     pub async fn connect(socket: &std::path::Path, viewer: Viewer, client: &str) -> anyhow::Result<Client> {
         Ok(Client::over(connect_local(socket).await?, viewer, client).await?)
+    }
+
+    /// Keeps `what` for as long as the client lives: what the connection runs over.
+    pub fn keeping(self, what: impl std::any::Any + Send) -> Client {
+        *self._keep.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(what));
+        self
     }
 
     /// Sends a request without waiting for its reply, which is dropped.

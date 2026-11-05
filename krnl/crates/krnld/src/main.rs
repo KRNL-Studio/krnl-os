@@ -10,7 +10,9 @@
 //! krnld version
 //! ```
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
-//! platform's defaults.
+//! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
+//! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
+//! its key's fingerprint, and `--trust FINGERPRINT` trusts it once that has been checked.
 
 use std::path::PathBuf;
 
@@ -117,7 +119,7 @@ mod unix {
                 Ok(())
             }
             "ls" => {
-                let c = connect(&dirs).await?;
+                let c = connect(a, &dirs).await?;
                 let reply = c.request(json!({ "t": "sessions" })).await?;
                 for s in reply["sessions"].as_array().into_iter().flatten() {
                     println!(
@@ -134,7 +136,7 @@ mod unix {
             "new" => {
                 let kind = a.words.get(1).context("new needs a kind: claude, codex or shell")?;
                 let (cols, rows) = terminal_size().unwrap_or((120, 40));
-                let c = connect(&dirs).await?;
+                let c = connect(a, &dirs).await?;
                 let reply = c
                     .request(json!({
                         "t": "spawn", "kind": kind, "cwd": a.flag("--cwd"), "title": a.flag("--title"),
@@ -146,20 +148,35 @@ mod unix {
             }
             "end" => {
                 let id = a.words.get(1).context("end needs a session")?;
-                connect(&dirs).await?.request(json!({ "t": "end", "session": id })).await?;
+                connect(a, &dirs).await?.request(json!({ "t": "end", "session": id })).await?;
                 Ok(())
             }
             "attach" => {
                 let id = a.words.get(1).context("attach needs a session")?;
-                attach(&dirs, id, a.has("--watch"), a.flag("--from").unwrap_or("screen")).await
+                let c = connect(a, &dirs).await?;
+                attach(c, id, a.has("--watch"), a.flag("--from").unwrap_or("screen")).await
             }
             other => bail!("unknown command {other}"),
         }
     }
 
-    async fn connect(dirs: &Dirs) -> anyhow::Result<Client> {
+    async fn connect(a: &Args, dirs: &Dirs) -> anyhow::Result<Client> {
         let viewer = Viewer { name: std::env::var("USER").unwrap_or_else(|_| "someone".into()), device: host() };
-        Client::connect(&dirs.socket, viewer, concat!("krnld-cli/", env!("CARGO_PKG_VERSION"))).await
+        let client = concat!("krnld-cli/", env!("CARGO_PKG_VERSION"));
+        match a.flag("--ssh") {
+            Some(machine) => {
+                let o = krnld::ssh::Options { trust: a.flag("--trust").map(String::from), ..Default::default() };
+                match krnld::ssh::connect(machine, viewer, client, &o).await {
+                    Ok(c) => Ok(c),
+                    Err(e @ krnld::ssh::SshError::UnknownHost { .. }) => {
+                        let krnld::ssh::SshError::UnknownHost { fingerprint, .. } = &e else { unreachable!() };
+                        bail!("{e}. Once it is, add --trust {fingerprint}")
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
+            None => Client::connect(&dirs.socket, viewer, client).await,
+        }
     }
 
     fn host() -> String {
@@ -210,12 +227,11 @@ mod unix {
 
     const DETACH: u8 = 0x1d;
 
-    async fn attach(dirs: &Dirs, id: &str, watch: bool, from: &str) -> anyhow::Result<()> {
+    async fn attach(mut c: Client, id: &str, watch: bool, from: &str) -> anyhow::Result<()> {
         let from: Value = match from {
             "screen" | "start" => json!(from),
             n => json!({ "offset": n.parse::<u64>().context("--from takes screen, start or an offset")? }),
         };
-        let mut c = connect(dirs).await?;
         let mode = if watch { "watch" } else { "control" };
         let reply = c.request(json!({ "t": "attach", "session": id, "mode": mode, "from": from })).await?;
         let stream = reply["stream"].as_u64().context("no stream in the reply")? as u32;
