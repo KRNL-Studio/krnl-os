@@ -49,6 +49,7 @@ fn result_of_error(path: &str, e: &AppError) -> Value {
     match e {
         AppError::Internal(err) => tracing::error!("{path}: {err:#}"),
         AppError::BadArgs(msg) => tracing::warn!("{path}: bad arguments: {msg}"),
+        AppError::Unported(what) => tracing::warn!("{path}: reached {what}, which is not ported yet"),
         _ => {}
     }
     e.to_result()

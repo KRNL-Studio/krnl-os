@@ -7,67 +7,49 @@
 
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
-/// The tables the core stores, with the numbers today's backend gives them (registry.ts). Never
-/// renumber one: the number is part of every id made for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Table {
-    Channels = 10004,
-    Docs = 10005,
-    Grants = 10006,
-    IssueActivity = 10007,
-    Issues = 10008,
-    Members = 10009,
-    Messages = 10010,
-    Notifications = 10011,
-    Projects = 10012,
-    Runs = 10014,
-    Users = 10016,
-    Workspaces = 10017,
-    Folders = 10100,
-    IssueDescriptions = 10171,
-    IssueViews = 10194,
+/// Declares `Table`, `Table::ALL` and `Table::name` from one list, so a table is one line.
+macro_rules! tables {
+    ($($variant:ident = $number:literal => $name:literal,)*) => {
+        /// The tables the core stores, with the numbers today's backend gives them (registry.ts).
+        /// Never renumber one: the number is part of every id made for it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Table {
+            $($variant = $number,)*
+        }
+
+        impl Table {
+            pub const ALL: [Table; [$($number),*].len()] = [$(Table::$variant),*];
+
+            /// The table's name in today's backend, which the UI and the live-update notices use.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Table::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+// In alphabetical order of the name, so tracks adding tables in parallel touch different lines.
+tables! {
+    Channels = 10004 => "channels",
+    Docs = 10005 => "docs",
+    Folders = 10100 => "folders",
+    Grants = 10006 => "grants",
+    IssueActivity = 10007 => "issueActivity",
+    IssueDescriptions = 10171 => "issueDescriptions",
+    IssueViews = 10194 => "issueViews",
+    Issues = 10008 => "issues",
+    Members = 10009 => "members",
+    Messages = 10010 => "messages",
+    Notifications = 10011 => "notifications",
+    Projects = 10012 => "projects",
+    Runs = 10014 => "runs",
+    Users = 10016 => "users",
+    Workspaces = 10017 => "workspaces",
 }
 
 impl Table {
-    pub const ALL: [Table; 15] = [
-        Table::Channels,
-        Table::Docs,
-        Table::Grants,
-        Table::IssueActivity,
-        Table::Issues,
-        Table::Members,
-        Table::Messages,
-        Table::Notifications,
-        Table::Projects,
-        Table::Runs,
-        Table::Users,
-        Table::Workspaces,
-        Table::Folders,
-        Table::IssueDescriptions,
-        Table::IssueViews,
-    ];
-
-    /// The table's name in today's backend, which the UI and the live-update notices use.
-    pub fn name(self) -> &'static str {
-        match self {
-            Table::Channels => "channels",
-            Table::Docs => "docs",
-            Table::Grants => "grants",
-            Table::IssueActivity => "issueActivity",
-            Table::Issues => "issues",
-            Table::Members => "members",
-            Table::Messages => "messages",
-            Table::Notifications => "notifications",
-            Table::Projects => "projects",
-            Table::Runs => "runs",
-            Table::Users => "users",
-            Table::Workspaces => "workspaces",
-            Table::Folders => "folders",
-            Table::IssueDescriptions => "issueDescriptions",
-            Table::IssueViews => "issueViews",
-        }
-    }
-
     /// Whether its rows name a workspace (`workspaceId`). Rows other rows point at in such a table
     /// (a channel, an issue) get their own live-update scope.
     pub fn in_workspace(self) -> bool {
@@ -164,6 +146,16 @@ pub fn is_id_of(id: &str, table: Table) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_are_listed_once_in_alphabetical_order() {
+        let names: Vec<&str> = Table::ALL.iter().map(|t| t.name()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "list tables in alphabetical order of their name");
+        let numbers: std::collections::HashSet<u32> = Table::ALL.iter().map(|t| t.number()).collect();
+        assert_eq!(numbers.len(), Table::ALL.len(), "two tables share a number");
+    }
 
     #[test]
     fn ids_round_trip_their_table() {
