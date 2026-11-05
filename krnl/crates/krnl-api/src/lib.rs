@@ -26,6 +26,35 @@ use serde_json::{json, Value};
 
 pub use rpc::Identity;
 
+/// Whether this build serves people besides the one it was started for, each named by an
+/// `x-krnl-person` header beside the launch token, as today's backend serves `Bearer dev:<letters>`.
+/// Only for the side-by-side check: krnl-serve built with `--features test-identities`. The desktop
+/// app never is: krnl-desktop fails to compile if it is on. Nothing at run time can turn it on.
+pub const SERVES_TEST_PEOPLE: bool = cfg!(feature = "test-identities");
+
+const PERSON: &str = "x-krnl-person";
+
+const ONE_PERSON: &str =
+    "This core serves one person: build krnl-serve with --features test-identities to sign others in";
+
+/// Who a request is from: the person the app was started for, or (in a build that serves test
+/// people) the one its `x-krnl-person` header names, by lower-case letters as today's backend takes
+/// them. None for a header this build cannot honour, so no request is answered as the wrong person.
+fn caller(app: &App, headers: &HeaderMap) -> Option<Identity> {
+    let Some(person) = headers.get(PERSON) else { return Some(app.identity.clone()) };
+    let letters =
+        person.to_str().ok().filter(|p| (1..=20).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()))?;
+    if !SERVES_TEST_PEOPLE {
+        return None;
+    }
+    // TS: hub/server/auth.ts identify(), "dev:<letters>": named by its letters, with no email.
+    Some(Identity {
+        token_identifier: format!("test|{letters}"),
+        name: letters[..1].to_uppercase() + &letters[1..],
+        email: String::new(),
+    })
+}
+
 /// Call first in `main`. glibc gives each thread that meets contention a heap of its own and keeps
 /// what it frees there, so after the blocking pool has built a few large answers the core holds
 /// memory it no longer uses: 366 MB after the 10,000-row bench, against 58 MB with two heaps. Two
@@ -109,6 +138,12 @@ fn json_answer(status: StatusCode, body: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+/// A request naming a person this build cannot answer as.
+fn no_such_person() -> Response {
+    let why = if SERVES_TEST_PEOPLE { "x-krnl-person takes 1 to 20 lower-case letters" } else { ONE_PERSON };
+    json_answer(StatusCode::BAD_REQUEST, json!({ "status": "error", "errorMessage": why }))
+}
+
 async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&app, &headers) {
         return json_answer(
@@ -116,9 +151,10 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::
             json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" }),
         );
     }
+    let Some(caller) = caller(&app, &headers) else { return no_such_person() };
     let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
     // Its own task, so a window that closes mid-write still has the write announced to the others.
-    let answer = match tokio::spawn(rpc::handle(app.clone(), body)).await {
+    let answer = match tokio::spawn(rpc::handle_as(app.clone(), caller, body)).await {
         Ok(a) => a,
         Err(e) => {
             tracing::error!("rpc: {e}");
@@ -139,10 +175,11 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     if !authorized(&app, &headers) {
         return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" }));
     }
+    let Some(caller) = caller(&app, &headers) else { return no_such_person() };
     let a = app.clone();
     let found = tokio::task::spawn_blocking(move || {
         a.store.read(|r| {
-            let ctx = rpc::Ctx::new(&a, &a.identity);
+            let ctx = rpc::Ctx::new(&a, &caller);
             let Some(user) = ctx.user(r).map_err(|e| anyhow::anyhow!("{e}"))? else { return Ok(None) };
             let viewer = functions::access::viewer_of(r, &user).map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(Some((viewer.user_id.clone(), viewer.memberships.keys().cloned().collect::<Vec<_>>())))
@@ -268,6 +305,11 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return (StatusCode::FORBIDDEN, "Wrong host").into_response();
     }
+    // A build that serves one person refuses a request naming anyone, on every route and method, so
+    // none is ever answered as the app's own person by mistake.
+    if !SERVES_TEST_PEOPLE && req.headers().contains_key(PERSON) {
+        return no_such_person();
+    }
     if req.method() == Method::HEAD && req.uri().path().starts_with("/api/") {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -288,7 +330,7 @@ pub fn router(app: Arc<App>) -> Router {
                 StatusCode::NO_CONTENT
             }),
         )
-        .route("/api/health", get(|| async { Json(json!({ "ok": true })) }))
+        .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .fallback(static_ui)
@@ -308,4 +350,151 @@ pub async fn serve(app: Arc<App>, port: u16) -> anyhow::Result<(u16, tokio::task
         }
     });
     Ok((port, task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("krnl-caller-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
+        App::new(store, me, None)
+    }
+
+    fn naming(person: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(PERSON, HeaderValue::from_str(person).unwrap());
+        h
+    }
+
+    #[test]
+    fn a_request_naming_no_one_is_from_the_apps_own_person() {
+        let app = app("own");
+        assert_eq!(caller(&app, &HeaderMap::new()).unwrap().token_identifier, "local|me");
+    }
+
+    #[test]
+    fn a_person_who_is_not_letters_is_answered_as_no_one() {
+        let app = app("letters");
+        for bad in ["", "Bea", "bea1", "b ea", "abcdefghijklmnopqrstu"] {
+            assert!(caller(&app, &naming(bad)).is_none(), "{bad:?}");
+        }
+    }
+
+    #[cfg(not(feature = "test-identities"))]
+    #[test]
+    fn this_build_answers_no_one_else() {
+        assert!(caller(&app("one"), &naming("bea")).is_none());
+    }
+
+    /// An app being served, whose own person has signed in, so it has a realtime pass to give. It
+    /// keeps the port it was first served on as its own, so it is served once.
+    struct Served {
+        app: Arc<App>,
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn served(name: &str) -> Served {
+        let app = Arc::new(app(name));
+        let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
+        app.store.write(|w| w.insert(krnl_core::Table::Users, me)).unwrap();
+        let (port, task) = serve(app.clone(), 0).await.unwrap();
+        Served { app, port, task }
+    }
+
+    /// One request, by hand: the status it was answered with, and the body.
+    async fn send(served: &Served, method: &str, path: &str, person: &[&str]) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = served.port;
+        let named: String = person.iter().map(|p| format!("{PERSON}: {p}\r\n")).collect();
+        let body = if method == "POST" { r#"{"calls":[]}"# } else { "" };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{named}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            served.app.token,
+            body.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+        (out[9..12].parse().unwrap(), body)
+    }
+
+    async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
+        send(served, "POST", path, person).await.0
+    }
+
+    #[cfg(not(feature = "test-identities"))]
+    #[tokio::test]
+    async fn this_build_refuses_a_request_naming_anyone_on_every_route() {
+        let app = served("routes-one").await;
+        assert_eq!(status_of(&app, "/api/realtime-token", &[]).await, 200);
+        for path in ["/api/rpc", "/api/realtime-token", "/api/health", "/realtime/v1/api/broadcast"] {
+            for person in [&["bea"][..], &[""], &["me"], &["bea", "cal"]] {
+                assert_eq!(status_of(&app, path, person).await, 400, "{path} {person:?}");
+            }
+        }
+        for (method, path) in [("GET", "/api/health"), ("HEAD", "/api/health"), ("HEAD", "/api/rpc")] {
+            assert_eq!(send(&app, method, path, &["bea"]).await.0, 400, "{method} {path}");
+        }
+    }
+
+    #[cfg(feature = "test-identities")]
+    #[tokio::test]
+    async fn a_realtime_pass_is_for_the_person_named() {
+        // Bea has not signed in: she gets no pass, and in particular not the app's own person's.
+        let app = served("routes-people").await;
+        assert_eq!(status_of(&app, "/api/realtime-token", &[]).await, 200);
+        assert_eq!(status_of(&app, "/api/realtime-token", &["bea"]).await, 401);
+        assert_eq!(status_of(&app, "/api/realtime-token", &[""]).await, 400);
+        assert_eq!(status_of(&app, "/api/rpc", &["bea"]).await, 200);
+        // Once she has, her pass is hers: her user, and her workspace only.
+        let (bea, ws) = app
+            .app
+            .store
+            .write(|w| {
+                let bea = w.insert(
+                    krnl_core::Table::Users,
+                    functions::fields(json!({ "tokenIdentifier": "test|bea", "name": "Bea" })),
+                )?;
+                let ws = w.insert(
+                    krnl_core::Table::Workspaces,
+                    functions::fields(json!({ "name": "Bea's", "color": "#000", "createdBy": bea })),
+                )?;
+                w.insert(
+                    krnl_core::Table::Members,
+                    functions::fields(
+                        json!({ "workspaceId": ws, "kind": "human", "userId": bea, "name": "Bea", "role": "owner" }),
+                    ),
+                )?;
+                Ok((bea, ws))
+            })
+            .unwrap();
+        let (status, body) = send(&app, "POST", "/api/realtime-token", &["bea"]).await;
+        assert_eq!(status, 200);
+        let pass: Value = serde_json::from_str(&body).unwrap();
+        let claims = realtime::verify(&app.app.secrets.realtime, pass["pass"]["token"].as_str().unwrap()).unwrap();
+        assert_eq!(claims.user.as_deref(), Some(bea.as_str()));
+        assert_eq!(claims.workspaces.into_keys().collect::<Vec<_>>(), vec![ws]);
+    }
+
+    #[cfg(feature = "test-identities")]
+    #[test]
+    fn each_person_named_is_a_person_of_their_own() {
+        let app = app("people");
+        let bea = caller(&app, &naming("bea")).unwrap();
+        assert_eq!((bea.token_identifier.as_str(), bea.name.as_str(), bea.email.as_str()), ("test|bea", "Bea", ""));
+        assert_ne!(caller(&app, &naming("cal")).unwrap().token_identifier, bea.token_identifier);
+    }
 }

@@ -25,6 +25,11 @@ use krnl_store::{DbLock, Store};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+// The window serves exactly one person, the one whose profile this is: a core that signs others in
+// is for the side-by-side check only (krnl-api's `test-identities` feature).
+const _: () =
+    assert!(!krnl_api::SERVES_TEST_PEOPLE, "krnl-desktop must not be built with krnl-api's test-identities feature");
+
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())

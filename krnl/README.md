@@ -68,11 +68,14 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   a file there and nothing else. With the verify skill's instance up:
 
   ```bash
-  cargo build -p krnl-api --bin krnl-serve
+  cargo build -p krnl-api --features test-identities --bin krnl-serve
   node tools/side-by-side/run.mjs --core $CARGO_TARGET_DIR/debug/krnl-serve [--module issues,messages] [--out FILE]
   ```
 
   It starts the core itself on a new database, as a new person, and exits 1 if any call differs.
+  A step can be called by another person (`by('bea', step)`, after `signIn('bea')`), for guests,
+  restricted folders and anything else two people see differently. The core serves several people
+  only when built with `--features test-identities`, which the desktop app refuses to compile with.
 - `tools/gates.mjs` prints which verification gates (G0 to G3 in the master spec) a pull request
   has evidence for. It reads GitHub with `gh`:
 

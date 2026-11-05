@@ -27,5 +27,10 @@ tracing-subscriber.workspace = true
 p256 = { version = "0.13", features = ["ecdsa"] }
 subtle = "2"
 
+[features]
+# Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
+# Off by default; krnl-desktop refuses to compile with it.
+test-identities = []
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

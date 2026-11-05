@@ -57,6 +57,10 @@ jobs:
         run: cargo clippy --workspace --exclude krnl-desktop --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --exclude krnl-desktop --locked
+      - name: The side-by-side build, which serves several people
+        run: |
+          cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
+          cargo test -p krnl-api --features test-identities --lib --locked
 
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job: the core job above
   # does not wait for those packages.
@@ -91,6 +95,15 @@ jobs:
         run: mkdir -p ../hub/dist-desktop
       - name: Clippy
         run: cargo clippy -p krnl-desktop --locked -- -D warnings
+      # krnl-api's test-identities feature answers requests as people other than the app's own. The
+      # desktop app must refuse to build with it, and refuse for that reason.
+      - name: The desktop app refuses the side-by-side build
+        run: |
+          if cargo check -p krnl-desktop --features krnl-api/test-identities --locked 2> forced.log; then
+            echo "krnl-desktop compiled with krnl-api's test-identities feature on"
+            exit 1
+          fi
+          grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
 
   # The Mac app is built from this job's runner until GATE-APPLE gives us signing. Mac minutes cost
   # ten Linux minutes, so it builds and tests once, without clippy.

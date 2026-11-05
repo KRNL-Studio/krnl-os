@@ -14,7 +14,8 @@ use crate::functions::{self, Run};
 use crate::live::may_hear;
 use crate::App;
 
-/// Who is calling: in the desktop app, the one person whose profile this is.
+/// Who is calling: in the desktop app, the one person whose profile this is (`App::identity`). A
+/// build for the side-by-side check also serves other people (`crate::SERVES_TEST_PEOPLE`).
 #[derive(Clone, Debug)]
 pub struct Identity {
     pub token_identifier: String,
@@ -82,7 +83,7 @@ enum Done {
 }
 
 /// A call is checked in the handler's order: its shape, then the function, then its `opId`.
-fn run_call(app: &App, call: &Value) -> Done {
+fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
     let kind = call["kind"].as_str().unwrap_or_default();
     let Some(path) = call["path"].as_str().filter(|_| matches!(kind, "query" | "mutation" | "action")) else {
         return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL }));
@@ -98,7 +99,7 @@ fn run_call(app: &App, call: &Value) -> Done {
         Some(Value::String(op)) if kind == "mutation" && op_id_ok(op) => Some(op.as_str()),
         Some(_) => return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL })),
     };
-    let ctx = Ctx::new(app, &app.identity);
+    let ctx = Ctx::new(app, caller);
     match f {
         Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
             Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
@@ -106,7 +107,7 @@ fn run_call(app: &App, call: &Value) -> Done {
             Err(e) => Done::Failed(result_of_error(path, &AppError::Internal(e))),
         },
         Run::Mutation(m) => {
-            let owner = &app.identity.token_identifier;
+            let owner = &caller.token_identifier;
             let ran = app.store.write_tracked(|w| {
                 if let Some(op) = op_id {
                     if let Some((v, scopes)) = replay(w, owner, op, path).map_err(anyhow::Error::from)? {
@@ -169,14 +170,23 @@ fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyh
     Ok(())
 }
 
-/// Run a request's calls and answer them, then tell open windows what changed.
+/// Run a request's calls as the person the app was started for, and answer them.
 pub async fn handle(app: Arc<App>, body: Value) -> Value {
+    let me = app.identity.clone();
+    handle_as(app, me, body).await
+}
+
+/// Run a request's calls as `caller` and answer them, then tell open windows what changed. Only the
+/// HTTP route names a caller, from `lib.rs`'s `caller`, which only a test-identities build lets be
+/// anyone else.
+pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> Value {
+    let caller = Arc::new(caller);
     let calls: Vec<Value> = body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default();
     let tasks: Vec<_> = calls
         .into_iter()
         .map(|call| {
-            let app = app.clone();
-            tokio::task::spawn_blocking(move || run_call(&app, &call))
+            let (app, caller) = (app.clone(), caller.clone());
+            tokio::task::spawn_blocking(move || run_call(&app, &caller, &call))
         })
         .collect();
     let mut done = Vec::with_capacity(tasks.len());
@@ -186,7 +196,7 @@ pub async fn handle(app: Arc<App>, body: Value) -> Value {
         }));
     }
     let app2 = app.clone();
-    let results = tokio::task::spawn_blocking(move || answer(&app2, done)).await.unwrap_or_else(|e| {
+    let results = tokio::task::spawn_blocking(move || answer(&app2, &caller, done)).await.unwrap_or_else(|e| {
         tracing::error!("answering: {e}");
         Vec::new()
     });
@@ -195,8 +205,8 @@ pub async fn handle(app: Arc<App>, body: Value) -> Value {
 
 /// Turn scopes into topics: deps filtered by what the caller may hear as of now (so a workspace
 /// made in this request is covered), writes in full. Writes are also announced to every socket.
-fn answer(app: &App, done: Vec<Done>) -> Vec<Value> {
-    let ctx = Ctx::new(app, &app.identity);
+fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
+    let ctx = Ctx::new(app, caller);
     let out = app.store.read(|r| {
         let viewer = ctx.user(r).ok().flatten().map(|u| functions::access::viewer_of(r, &u));
         let (user, workspaces) = match viewer {

@@ -5,11 +5,18 @@
      node krnl/tools/side-by-side/run.mjs --core PATH/krnl-serve [--module issues,messages] [--out FILE]
      node krnl/tools/side-by-side/run.mjs --rust URL --rust-token TOKEN --person letters [...]
 
+   A step that `by()` gives to someone else is called as that person: `dev:<letters>` on today's
+   backend, and on the core the launch token with `x-krnl-person: <letters>`, which only a krnl-serve
+   built with `--features test-identities` honours (the desktop app never does).
+
    Today's backend is the verify skill's instance (`atlas-verify.mjs up`); --ts URL names another.
    With --core the runner starts that krnl-serve itself, on a new database in a temporary folder, as
    a new person, and stops it at the end. With --rust it uses a core already running, which must have
    been started as the person given (`--name Letters --email letters@atlas.test`). Each run makes two
    workspaces, and today's backend lets one person make three, so a person is used for one run only.
+   So are the people a run's steps name, whose letters are the run's person's and theirs: a run as
+   alex meets an earlier run's alexout again on today's backend, so give --person letters that no
+   earlier run's person began with. Left out, it is random and new each run.
 
    Each other `.mjs` file in this folder is one module's script, named after the module in hub/convex
    (`issues.mjs` for convex/issues.ts). setup.mjs runs first, then the modules asked for (all of them
@@ -50,9 +57,24 @@ const CORE = arg('--core');
 if (!CORE && !(arg('--rust') && arg('--rust-token') && arg('--person'))) usage('give --core, or --rust, --rust-token and --person');
 // Letters only: today's backend signs "dev:<letters>" in as a new person.
 const PERSON = arg('--person') ?? `sbs${[...crypto.randomBytes(8)].map((b) => String.fromCharCode(97 + (b % 26))).join('')}`;
-if (!/^[a-z]+$/.test(PERSON)) usage('--person takes lower-case letters only');
+if (!/^[a-z]{1,20}$/.test(PERSON)) usage('--person takes 1 to 20 lower-case letters, as many as today\'s backend signs in');
 const NAME = PERSON[0].toUpperCase() + PERSON.slice(1);
 const EMAIL = `${PERSON}@atlas.test`;
+
+/** Who calls a step: the run's person when `who` is empty, else the person a script gave it to with
+ *  `by()`, whose letters follow the run's person's so every run meets new people. Today's backend
+ *  signs in at most 20 letters. */
+const people = new Map();
+function personOf(who) {
+  if (who === undefined) return { letters: PERSON, name: NAME, email: EMAIL };
+  if (!people.has(who)) {
+    if (typeof who !== 'string' || !/^[a-z]+$/.test(who)) usage(`by() takes a person named in lower-case letters, not ${JSON.stringify(who)}`);
+    const letters = PERSON + who;
+    if (letters.length > 20) usage(`${letters} is longer than the 20 letters today's backend signs in: give a shorter --person or person`);
+    people.set(who, { letters, name: letters[0].toUpperCase() + letters.slice(1), email: `${letters}@atlas.test` });
+  }
+  return people.get(who);
+}
 
 /** The verify skill's instance for this checkout, unless --ts names one. */
 function tsUrl() {
@@ -107,10 +129,10 @@ function startCore() {
   });
 }
 
-async function call(side, kind, fn, args) {
+async function call(side, kind, fn, args, who) {
   const res = await fetch(`${side.base}/api/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${side.token}` },
+    headers: { 'content-type': 'application/json', ...side.signIn(who && personOf(who).letters) },
     body: JSON.stringify({ calls: [{ kind, path: fn, args }] }),
   });
   if (!res.ok) throw new Error(`${fn}: HTTP ${res.status}`);
@@ -123,11 +145,27 @@ const ts = tsUrl();
 const scripts = [['setup', (await import('./setup.mjs')).default]];
 for (const w of wanted) scripts.push([w, (await import(`./${w}.mjs`)).default]);
 
+// Every person the scripts name, checked before a core is started for them.
+for (const [, steps] of scripts) for (const s of steps) if (s[5] !== undefined) personOf(s[5]);
+
 const core = CORE ? await startCore() : { url: arg('--rust'), token: arg('--rust-token'), stop: () => {} };
 const sides = {
-  ts: { base: ts, token: `dev:${PERSON}` },
-  rust: { base: core.url, token: core.token },
+  ts: { base: ts, signIn: (letters) => ({ authorization: `Bearer dev:${letters ?? PERSON}` }) },
+  rust: { base: core.url, signIn: (letters) => ({ authorization: `Bearer ${core.token}`, ...(letters ? { 'x-krnl-person': letters } : {}) }) },
 };
+if (people.size) {
+  let servesPeople;
+  try {
+    servesPeople = (await fetch(`${core.url}/api/health`).then((r) => r.json())).people;
+  } catch (e) {
+    core.stop();
+    throw e;
+  }
+  if (!servesPeople) {
+    core.stop();
+    usage('these scripts sign other people in, and this core serves one person: build krnl-serve with --features test-identities');
+  }
+}
 
 const state = { ts: { name: NAME, email: EMAIL }, rust: { name: NAME, email: EMAIL } };
 const names = { ts: namer(), rust: namer() };
@@ -137,16 +175,18 @@ let envelopeOrder = 0;
 const tablesDiffer = new Map();
 try {
   for (const [script, steps] of scripts) {
-    for (const [kind, fn, makeArgs, keep, pick] of steps) {
+    for (const [kind, fn, makeArgs, keep, pick, who] of steps) {
       const answers = {};
       const envelopes = {};
       const tables = {};
       for (const which of ['ts', 'rust']) {
         const s = state[which];
-        const r = await call(sides[which], kind, fn, makeArgs(s));
+        const { name, email } = personOf(who);
+        s.caller = { name, email };
+        const r = await call(sides[which], kind, fn, makeArgs(s), who);
         // A kept answer is something later steps are built on. If it failed, those steps would send
         // the same broken arguments to both sides and match without testing anything, so stop here.
-        if (keep && r.status !== 'success') throw new Error(`${script}: ${fn} failed on the ${which} side, and later steps need it as ${keep}: ${JSON.stringify(r).slice(0, 500)}`);
+        if (keep && r.status !== 'success') throw new Error(`${script}: ${fn}${who ? ` by ${who}` : ''} failed on the ${which} side, and later steps need it as ${keep}: ${JSON.stringify(r).slice(0, 500)}`);
         if (keep) s[keep] = pick ? pick(r.value, s) : r.value;
         answers[which] = answerOf(r, names[which], fn);
         envelopes[which] = Object.keys(r).join();
@@ -164,8 +204,8 @@ try {
       tally.calls++;
       if (!d.length) tally.same++;
       modules.set(module, tally);
-      report.push({ script, module, path: fn, kind, same: !d.length, differences: d, ...(d.length ? { ts: answers.ts, rust: answers.rust } : { answer: answers.ts }), ...(tablesSame ? {} : { tables }) });
-      if (d.length) console.log(`DIFF  ${script}: ${fn}  (${d.length}: ${d.slice(0, 3).map((x) => x.path).join(', ')})`);
+      report.push({ script, module, path: fn, kind, ...(who ? { by: who } : {}), same: !d.length, differences: d, ...(d.length ? { ts: answers.ts, rust: answers.rust } : { answer: answers.ts }), ...(tablesSame ? {} : { tables }) });
+      if (d.length) console.log(`DIFF  ${script}: ${fn}${who ? ` by ${who}` : ''}  (${d.length}: ${d.slice(0, 3).map((x) => x.path).join(', ')})`);
     }
   }
 } finally {
@@ -180,7 +220,7 @@ for (const [module, t] of [...modules].sort(([a], [b]) => a.localeCompare(b))) {
   console.log(`${module.padEnd(width)}  ${String(t.calls).padStart(5)}  ${String(t.same).padStart(5)}${t.same === t.calls ? '' : '  DIFFERS'}`);
 }
 console.log(`${'all'.padEnd(width)}  ${String(total).padStart(5)}  ${String(same).padStart(5)}`);
-console.log(`\n${same} of ${total} calls answered the same, as ${PERSON}.`);
+console.log(`\n${same} of ${total} calls answered the same, as ${[PERSON, ...[...people.values()].map((p) => p.letters)].join(' and ')}.`);
 if (envelopeOrder) console.log(`The envelope's keys came in another order in ${envelopeOrder} calls (rpc.rs writes them sorted).`);
 if (tablesDiffer.size) {
   console.log(`Live-update tables differed in ${[...tablesDiffer.values()].reduce((a, b) => a + b, 0)} calls:`);
