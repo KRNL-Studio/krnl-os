@@ -1,0 +1,15 @@
+[package]
+name = "krnl-core"
+description = "KRNL OS's domain: ids, clocks, access proofs and errors. No IO."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+rand.workspace = true

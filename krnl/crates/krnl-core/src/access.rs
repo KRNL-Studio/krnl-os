@@ -1,0 +1,170 @@
+//! Access, checked by the compiler rather than by review or lint.
+//!
+//! - A reply to a client can only carry `Visible<T>`, and only this module can make one from a row,
+//!   after an access check. `map`, `zip` and `empty` trust their caller: a closure given to `map`
+//!   must build only from what it was handed and from constants, never from a row it read itself.
+//! - A listing comes from the store as a `Walk`, which cannot be cut to a page directly. The only
+//!   way to a page is `Walk::visible_page`, which checks each row as it walks, so rows a check
+//!   refuses never use up the page. Today that rule (`takeVisible`, "filter while walking") needs
+//!   an eslint rule because it shipped wrong five times; here the wrong version does not compile.
+
+use std::collections::HashMap;
+
+/// Who is asking, and what they belong to.
+#[derive(Clone, Debug)]
+pub struct Viewer {
+    pub user_id: String,
+    pub memberships: HashMap<String, Membership>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Membership {
+    pub member_id: String,
+    pub role: Role,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Guest,
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Viewer {
+    pub fn membership(&self, workspace_id: &str) -> Option<&Membership> {
+        self.memberships.get(workspace_id)
+    }
+}
+
+/// A rule for who may see a kind of row.
+pub trait Policy<T> {
+    fn may_view(&self, viewer: &Viewer, row: &T) -> bool;
+}
+
+impl<T, F: Fn(&Viewer, &T) -> bool> Policy<T> for F {
+    fn may_view(&self, viewer: &Viewer, row: &T) -> bool {
+        self(viewer, row)
+    }
+}
+
+/// A row the viewer may see. Made only by `check` and `Walk::visible_page`.
+#[derive(Debug)]
+pub struct Visible<T> {
+    value: T,
+}
+
+impl<T> Visible<T> {
+    pub fn get(&self) -> &T {
+        &self.value
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+
+    /// Something derived from a visible row is visible too (a join, a projection).
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Visible<U> {
+        Visible { value: f(self.value) }
+    }
+
+    /// Two visible things together are visible.
+    pub fn zip<U>(self, other: Visible<U>) -> Visible<(T, U)> {
+        Visible { value: (self.value, other.value) }
+    }
+}
+
+impl<T: Default> Visible<T> {
+    /// Nothing (null, an empty list) reveals nothing, so anyone may see it.
+    pub fn empty() -> Self {
+        Visible { value: T::default() }
+    }
+}
+
+impl<T> Visible<Vec<Visible<T>>> {
+    /// A list of visible rows is a visible list.
+    pub fn from_rows(rows: Vec<Visible<T>>) -> Self {
+        Visible { value: rows }
+    }
+}
+
+impl<T> Visible<Vec<Visible<T>>> {
+    pub fn flatten(self) -> Visible<Vec<T>> {
+        Visible { value: self.value.into_iter().map(|v| v.value).collect() }
+    }
+}
+
+/// The row, if the viewer may see it.
+pub fn check<T>(viewer: &Viewer, row: T, policy: &impl Policy<T>) -> Option<Visible<T>> {
+    policy.may_view(viewer, &row).then_some(Visible { value: row })
+}
+
+/// Rows in index order from the store. Deliberately not an `Iterator`: the only way to take rows
+/// out is through an access check.
+pub struct Walk<I> {
+    rows: I,
+}
+
+impl<T, I: Iterator<Item = T>> Walk<I> {
+    pub fn new(rows: I) -> Self {
+        Walk { rows }
+    }
+
+    /// Up to `n` rows the viewer may see, checking each as it walks, and whether more may follow.
+    pub fn visible_page(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize) -> (Vec<Visible<T>>, bool) {
+        let mut page = Vec::with_capacity(n.min(256));
+        let mut rows = self.rows;
+        for row in rows.by_ref() {
+            if page.len() == n {
+                return (page, true);
+            }
+            if policy.may_view(viewer, &row) {
+                page.push(Visible { value: row });
+            }
+        }
+        (page, false)
+    }
+
+    /// As `visible_page`, but the walk also ends before the first row `stop` says is past the
+    /// page's end (a page bounded by a cursor rather than a size).
+    pub fn visible_until(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize, stop: impl Fn(&T) -> bool) -> (Vec<Visible<T>>, bool) {
+        let mut page = Vec::new();
+        for row in self.rows {
+            if stop(&row) {
+                return (page, true);
+            }
+            if page.len() == n {
+                return (page, true);
+            }
+            if policy.may_view(viewer, &row) {
+                page.push(Visible { value: row });
+            }
+        }
+        (page, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewer() -> Viewer {
+        Viewer { user_id: "u".into(), memberships: HashMap::new() }
+    }
+
+    #[test]
+    fn refused_rows_never_use_up_the_page() {
+        let even = |_: &Viewer, n: &u32| n % 2 == 0;
+        let (page, more) = Walk::new(1..=10u32).visible_page(&viewer(), &even, 3);
+        assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![2, 4, 6]);
+        assert!(more);
+    }
+
+    #[test]
+    fn says_when_nothing_follows() {
+        let all = |_: &Viewer, _: &u32| true;
+        let (page, more) = Walk::new(1..=3u32).visible_page(&viewer(), &all, 3);
+        assert_eq!(page.len(), 3);
+        assert!(!more);
+    }
+}

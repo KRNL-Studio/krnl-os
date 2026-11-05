@@ -1,0 +1,41 @@
+# KRNL OS's core, in Rust. One program that runs as the desktop app's backend, as the helper on each
+# machine, as the sync server and later on phones. The React UI in ../hub/src talks to it over the
+# same /api/rpc protocol it uses with today's TypeScript backend. See README.md.
+[workspace]
+resolver = "2"
+members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-api", "crates/krnl-desktop"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+publish = false
+license = "UNLICENSED"
+
+[workspace.dependencies]
+krnl-core = { path = "crates/krnl-core" }
+krnl-store = { path = "crates/krnl-store" }
+krnl-api = { path = "crates/krnl-api" }
+krnl-keys = { path = "crates/krnl-keys" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
+uuid = { version = "1", features = ["v7"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+hex = "0.4"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

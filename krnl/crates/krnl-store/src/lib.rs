@@ -1,0 +1,342 @@
+//! The device's database: one SQLite file, encrypted page by page with SQLCipher (AES-256), under
+//! a 256-bit key the OS keychain holds (krnl-keys). Without the key the file is noise: no table
+//! names, no text. The write-ahead log is encrypted the same way.
+//!
+//! Reads run in a snapshot on one of a few reader connections, so a long read never blocks a write
+//! and always sees one consistent moment. Writes run one at a time on the single writer, which makes
+//! every write transaction serializable without retries.
+//!
+//! Every read notes what it read and every write what it wrote (`track`), by the same rules as
+//! today's backend, so the API can tell each open window exactly which of its queries to run again.
+//! Every write is also kept as field-level changes in the change log (`ops`), which is what sync
+//! sends between devices.
+//!
+//! Listings walk rows with equal fields in creation order (`Read::scan`), or along a Convex index in
+//! its own order (`Read::walk`, `index`).
+
+mod docs;
+mod index;
+mod numbers;
+mod ops;
+mod schema;
+pub mod track;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{bail, Context, Result};
+use krnl_core::{Clock, Hlc, Table};
+use rusqlite::{Connection, OptionalExtension};
+
+pub use docs::{Doc, Order, Page, Tracked};
+pub use index::{Cursor, Index, IndexRange, INDEXES};
+pub use ops::{Op, TOMBSTONE};
+pub use rusqlite;
+pub use schema::MIGRATIONS;
+pub use track::Scopes;
+
+/// A read-only snapshot of the database.
+pub struct Read<'c> {
+    conn: &'c Connection,
+    reads: RefCell<Scopes>,
+}
+
+impl<'c> Read<'c> {
+    pub fn conn(&self) -> &Connection {
+        self.conn
+    }
+
+    /// What this snapshot has read so far, by scope and table.
+    pub fn reads(&self) -> Scopes {
+        self.reads.borrow().clone()
+    }
+}
+
+/// A write transaction. Reads inside it see its own writes.
+pub struct Write<'c> {
+    read: Read<'c>,
+    store: &'c Store,
+    writes: RefCell<Scopes>,
+}
+
+impl<'c> std::ops::Deref for Write<'c> {
+    type Target = Read<'c>;
+    fn deref(&self) -> &Read<'c> {
+        &self.read
+    }
+}
+
+impl<'c> Write<'c> {
+    /// What this transaction has written so far, by scope and table.
+    pub fn writes(&self) -> Scopes {
+        self.writes.borrow().clone()
+    }
+
+    fn tick(&self) -> Hlc {
+        self.store.clock.lock().unwrap().now()
+    }
+
+    /// A creation time later than every one this device has given, in milliseconds.
+    fn created(&self) -> f64 {
+        let mut last = self.store.last_created.lock().unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+        // Rounded to a microsecond so it survives a trip through JSON and JavaScript unchanged.
+        let next = ((now.max(*last + 0.001)) * 1000.0).round() / 1000.0;
+        *last = next;
+        next
+    }
+}
+
+/// One process's hold on a database file, through `<db>.krnl-lock` (not `<db>.lock`, which
+/// SQLite's own dot-file locking can use). A second process that asks for the same file is
+/// refused, so two launches never make two keys for one database, and never hand out the same
+/// clock stamps from two clocks. Take it before the key: the key is made on first launch.
+pub struct DbLock {
+    // Held only for its lock, which the OS releases when the file closes.
+    _file: std::fs::File,
+}
+
+impl DbLock {
+    pub fn take(db: &Path) -> Result<DbLock> {
+        let mut name = db.as_os_str().to_owned();
+        name.push(".krnl-lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&name).with_context(|| format!("opening {}", Path::new(&name).display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(DbLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => bail!("{} is already open in another KRNL OS window or process", db.display()),
+            Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", db.display())),
+        }
+    }
+}
+
+pub struct Store {
+    _lock: DbLock,
+    path: PathBuf,
+    key: [u8; 32],
+    device: String,
+    clock: Mutex<Clock>,
+    last_created: Mutex<f64>,
+    writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+}
+
+const MAX_IDLE_READERS: usize = 4;
+
+impl Store {
+    /// Open (or create) the database at `path` with `key`. Fails if the file exists and the key is
+    /// wrong, or if another process has it open.
+    pub fn open(path: &Path, key: &[u8; 32]) -> Result<Store> {
+        Store::open_locked(DbLock::take(path)?, path, key)
+    }
+
+    /// Open the database whose lock the caller already holds.
+    pub fn open_locked(lock: DbLock, path: &Path, key: &[u8; 32]) -> Result<Store> {
+        let writer = connect(path, key)?;
+        migrate(&writer)?;
+        let device = device_id(&writer)?;
+        let device_number = u64::from_str_radix(&device, 16)?;
+        let mut clock = Clock::new(device_number);
+        // Never hand out a clock reading below one already in the log (the wall clock may have gone back).
+        let newest: Option<String> = writer.query_row("select max(hlc) from ops", [], |r| r.get(0))?;
+        if let Some(h) = newest.as_deref().and_then(Hlc::decode) {
+            clock.observe(h);
+        }
+        // The newest creation time in any table, so a row made after a restart sorts after every other.
+        let union = Table::ALL.iter().map(|t| format!("select max(created) c from {}", t.name())).collect::<Vec<_>>().join(" union all ");
+        let last_created: f64 = writer.query_row(&format!("select max(c) from ({union})"), [], |r| r.get::<_, Option<f64>>(0))?.unwrap_or(0.0);
+        Ok(Store {
+            _lock: lock,
+            path: path.to_owned(),
+            key: *key,
+            device,
+            clock: Mutex::new(clock),
+            last_created: Mutex::new(last_created),
+            writer: Mutex::new(writer),
+            readers: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// This device's id in the change log (64 random bits, hex).
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// Run `f` in a read-only snapshot.
+    pub fn read<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<T> {
+        self.read_tracked(f).map(|(v, _)| v)
+    }
+
+    /// Run `f` in a read-only snapshot, and say what it read.
+    pub fn read_tracked<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<(T, Scopes)> {
+        let conn = match self.readers.lock().unwrap().pop() {
+            Some(c) => c,
+            None => connect(&self.path, &self.key)?,
+        };
+        conn.execute_batch("begin deferred")?;
+        let read = Read { conn: &conn, reads: RefCell::default() };
+        let out = f(&read);
+        let reads = read.reads.into_inner();
+        // A read transaction has nothing to keep, so it always ends with a rollback.
+        let ended = conn.execute_batch("rollback");
+        if ended.is_ok() {
+            let mut idle = self.readers.lock().unwrap();
+            if idle.len() < MAX_IDLE_READERS {
+                idle.push(conn);
+            }
+        }
+        out.map(|v| (v, reads))
+    }
+
+    /// Run `f` in a write transaction, committed if it returns Ok and rolled back otherwise.
+    pub fn write<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<T> {
+        self.write_tracked(f).map(|(v, _)| v)
+    }
+
+    /// Run `f` in a write transaction, and say what it wrote once it has committed.
+    pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
+        let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // A write that panicked or failed to commit can leave its transaction open: end it first.
+        if !conn.is_autocommit() {
+            conn.execute_batch("rollback").ok();
+        }
+        conn.execute_batch("begin immediate")?;
+        let w = Write { read: Read { conn: &conn, reads: RefCell::default() }, store: self, writes: RefCell::default() };
+        match f(&w) {
+            Ok(v) => {
+                let writes = w.writes.into_inner();
+                conn.execute_batch("commit")?;
+                Ok((v, writes))
+            }
+            Err(e) => {
+                conn.execute_batch("rollback").ok();
+                Err(e)
+            }
+        }
+    }
+}
+
+fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // A raw key (x'..'): no passphrase derivation, the key from the keychain is already random.
+    conn.execute_batch(&format!("pragma key = \"x'{}'\";", hex::encode(key)))?;
+    // Any read fails here when the key is wrong ("file is not a database").
+    conn.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0)).context("the database key does not open this file")?;
+    // `synchronous = full` syncs the log on every commit: a write the UI was told succeeded survives
+    // a power cut.
+    conn.execute_batch(
+        "pragma journal_mode = wal;
+         pragma synchronous = full;
+         pragma foreign_keys = on;
+         pragma busy_timeout = 5000;
+         pragma temp_store = memory;",
+    )?;
+    Ok(conn)
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let at: usize = conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    if at > MIGRATIONS.len() {
+        bail!("this database was written by a newer KRNL OS (schema {at}, this build knows {})", MIGRATIONS.len());
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(at) {
+        conn.execute_batch(&format!("begin immediate; {sql}; pragma user_version = {}; commit;", i + 1)).with_context(|| format!("migration {}", i + 1))?;
+    }
+    Ok(())
+}
+
+/// The device's id, made on first open.
+fn device_id(conn: &Connection) -> Result<String> {
+    let found: Option<String> = conn.query_row("select value from meta where key = 'device'", [], |r| r.get(0)).optional()?;
+    if let Some(d) = found {
+        return Ok(d);
+    }
+    let d = format!("{:016x}", rand::random::<u64>());
+    conn.execute("insert into meta (key, value) values ('device', ?1)", [&d])?;
+    Ok(d)
+}
+
+#[cfg(test)]
+pub(crate) fn temp_db(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("krnl-store-test-{}-{}-{}", std::process::id(), name, rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("krnl.db")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_file_is_unreadable_without_the_key() {
+        let path = temp_db("encrypted");
+        let key = [7u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        store.write(|w| Ok(w.conn().execute("create table secrets (body text)", [])?)).unwrap();
+        store.write(|w| Ok(w.conn().execute("insert into secrets values ('the launch is on friday')", [])?)).unwrap();
+        drop(store);
+        let bytes = std::fs::read(&path).unwrap();
+        let wal = std::fs::read(path.with_extension("db-wal")).unwrap_or_default();
+        for file in [&bytes, &wal] {
+            assert!(!file.windows(6).any(|w| w == b"friday"), "plaintext on disk");
+            assert!(!file.windows(7).any(|w| w == b"secrets"), "table name on disk");
+        }
+        assert!(Store::open(&path, &[8u8; 32]).is_err(), "a wrong key opened it");
+        let again = Store::open(&path, &key).unwrap();
+        let body: String = again.read(|r| Ok(r.conn().query_row("select body from secrets", [], |row| row.get(0))?)).unwrap();
+        assert_eq!(body, "the launch is on friday");
+    }
+
+    #[test]
+    fn a_database_is_open_in_one_process_at_a_time() {
+        let path = temp_db("lock");
+        let key = [3u8; 32];
+        let first = Store::open(&path, &key).unwrap();
+        let second = Store::open(&path, &key).err().expect("a second open while the first holds it");
+        assert!(second.to_string().contains("already open"), "{second}");
+        // Taken before the key, as the apps do, it is refused the same way.
+        assert!(DbLock::take(&path).is_err());
+        drop(first);
+        Store::open(&path, &key).unwrap();
+    }
+
+    /// A database made before the index walks gains their columns and indexes over the rows it holds.
+    #[test]
+    fn an_older_database_gains_the_index_walks() {
+        let path = temp_db("migrate");
+        let key = [5u8; 32];
+        {
+            let conn = connect(&path, &key).unwrap();
+            for (i, sql) in MIGRATIONS[..2].iter().enumerate() {
+                conn.execute_batch(&format!("begin; {sql}; pragma user_version = {}; commit;", i + 1)).unwrap();
+            }
+            for (id, rank) in [("b", 2048), ("a", 1024)] {
+                conn.execute("insert into issues (id, created, doc) values (?1, 1, json_object('projectId', 'p', 'status', 'todo', 'rank', ?2))", rusqlite::params![id, rank]).unwrap();
+            }
+        }
+        let store = Store::open(&path, &key).unwrap();
+        let range = Index::get(krnl_core::Table::Issues, "by_projectId_and_status_and_rank").unwrap().eq("projectId", "p").eq("status", "todo");
+        let anyone = krnl_core::Viewer { user_id: "u".into(), memberships: Default::default() };
+        let ids: Vec<String> = store
+            .read(|r| Ok(r.walk(&range, Order::Asc, None)?.visible_page(&anyone, &|_: &krnl_core::Viewer, _: &Doc| true, 10).0.into_iter().map(|d| d.get()["_id"].as_str().unwrap().to_owned()).collect()))
+            .unwrap();
+        assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing() {
+        let store = Store::open(&temp_db("rollback"), &[1u8; 32]).unwrap();
+        store.write(|w| Ok(w.conn().execute("create table t (x)", [])?)).unwrap();
+        let r: Result<()> = store.write(|w| {
+            w.conn().execute("insert into t values (1)", [])?;
+            bail!("no")
+        });
+        assert!(r.is_err());
+        let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
+        assert_eq!(n, 0);
+    }
+}
