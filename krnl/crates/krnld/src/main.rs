@@ -1,0 +1,273 @@
+//! The `krnld` command: the daemon itself, the bridge SSH runs, and a small terminal client.
+//!
+//! ```text
+//! krnld [serve]                       run the daemon (a service manager starts it)
+//! krnld pipe                          join stdin and stdout to the local daemon (for SSH)
+//! krnld ls                            list sessions
+//! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
+//! krnld attach <session> [--watch] [--from screen|start|N]    Ctrl-] detaches
+//! krnld end <session>
+//! krnld version
+//! ```
+//! Every command takes `--dir D` to use one folder for the socket and state instead of the
+//! platform's defaults.
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Context};
+use krnld::paths::Dirs;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("KRNLD_LOG").unwrap_or_else(|_| "krnld=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
+    if let Err(e) = runtime.block_on(run(args)) {
+        eprintln!("krnld: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+struct Args {
+    words: Vec<String>,
+    dir: Option<PathBuf>,
+    flags: Vec<(String, Option<String>)>,
+    rest: Vec<String>,
+}
+
+impl Args {
+    fn parse(raw: Vec<String>) -> anyhow::Result<Args> {
+        let mut a = Args { words: Vec::new(), dir: None, flags: Vec::new(), rest: Vec::new() };
+        let mut it = raw.into_iter();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--" => {
+                    a.rest = it.collect();
+                    break;
+                }
+                "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
+                "--watch" => a.flags.push((arg, None)),
+                f if f.starts_with("--") => {
+                    let value = it.next().with_context(|| format!("{f} needs a value"))?;
+                    a.flags.push((arg, Some(value)));
+                }
+                _ => a.words.push(arg),
+            }
+        }
+        Ok(a)
+    }
+
+    fn flag(&self, name: &str) -> Option<&str> {
+        self.flags.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.flags.iter().any(|(n, _)| n == name)
+    }
+
+    fn dirs(&self) -> anyhow::Result<Dirs> {
+        match &self.dir {
+            Some(d) => Ok(Dirs::under(d)),
+            None => Dirs::for_user(),
+        }
+    }
+}
+
+async fn run(raw: Vec<String>) -> anyhow::Result<()> {
+    let a = Args::parse(raw)?;
+    let word = a.words.first().map(String::as_str).unwrap_or("serve");
+    match word {
+        "version" => {
+            println!("krnld {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        #[cfg(unix)]
+        _ => unix::run(word, &a).await,
+        #[cfg(not(unix))]
+        _ => bail!("krnld does not run on this platform yet"),
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use krnld::client::Client;
+    use krnld::protocol::{Frame, Viewer};
+    use serde_json::{json, Value};
+    use tokio::io::AsyncWriteExt;
+
+    pub async fn run(word: &str, a: &Args) -> anyhow::Result<()> {
+        let dirs = a.dirs()?;
+        match word {
+            "serve" => {
+                let daemon = krnld::daemon::Daemon::open(&dirs.state)?;
+                tokio::select! {
+                    r = krnld::daemon::listen(daemon, &dirs.socket) => r,
+                    _ = tokio::signal::ctrl_c() => Ok(()),
+                }
+            }
+            "pipe" => {
+                let mut socket = tokio::net::UnixStream::connect(&dirs.socket)
+                    .await
+                    .with_context(|| format!("no krnld is running at {}", dirs.socket.display()))?;
+                let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+                tokio::io::copy_bidirectional(&mut stdio, &mut socket).await?;
+                Ok(())
+            }
+            "ls" => {
+                let c = connect(&dirs).await?;
+                let reply = c.request(json!({ "t": "sessions" })).await?;
+                for s in reply["sessions"].as_array().into_iter().flatten() {
+                    println!(
+                        "{}  {:<7}  {:<6}  {:>3} watching  {}",
+                        s["id"].as_str().unwrap_or("?"),
+                        s["state"].as_str().unwrap_or("?"),
+                        s["kind"].as_str().unwrap_or("?"),
+                        s["viewers"],
+                        s["title"].as_str().unwrap_or(""),
+                    );
+                }
+                Ok(())
+            }
+            "new" => {
+                let kind = a.words.get(1).context("new needs a kind: claude, codex or shell")?;
+                let (cols, rows) = terminal_size().unwrap_or((120, 40));
+                let c = connect(&dirs).await?;
+                let reply = c
+                    .request(json!({
+                        "t": "spawn", "kind": kind, "cwd": a.flag("--cwd"), "title": a.flag("--title"),
+                        "args": a.rest, "cols": cols, "rows": rows,
+                    }))
+                    .await?;
+                println!("{}", reply["session"]["id"].as_str().unwrap_or("?"));
+                Ok(())
+            }
+            "end" => {
+                let id = a.words.get(1).context("end needs a session")?;
+                connect(&dirs).await?.request(json!({ "t": "end", "session": id })).await?;
+                Ok(())
+            }
+            "attach" => {
+                let id = a.words.get(1).context("attach needs a session")?;
+                attach(&dirs, id, a.has("--watch"), a.flag("--from").unwrap_or("screen")).await
+            }
+            other => bail!("unknown command {other}"),
+        }
+    }
+
+    async fn connect(dirs: &Dirs) -> anyhow::Result<Client> {
+        let viewer = Viewer { name: std::env::var("USER").unwrap_or_else(|_| "someone".into()), device: host() };
+        Client::connect(&dirs.socket, viewer, concat!("krnld-cli/", env!("CARGO_PKG_VERSION"))).await
+    }
+
+    fn host() -> String {
+        let mut buf = [0u8; 256];
+        // SAFETY: gethostname(2) writes at most `buf.len()` bytes into `buf`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return String::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    }
+
+    fn terminal_size() -> Option<(u16, u16)> {
+        // SAFETY: TIOCGWINSZ fills a winsize struct we own.
+        unsafe {
+            let mut ws: libc::winsize = std::mem::zeroed();
+            (libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0).then_some((ws.ws_col, ws.ws_row))
+        }
+    }
+
+    /// Puts the local terminal in raw mode until dropped.
+    struct Raw(Option<libc::termios>);
+
+    impl Raw {
+        fn enter() -> Raw {
+            // SAFETY: tcgetattr and tcsetattr read and write a termios struct we own, on stdin.
+            unsafe {
+                let mut t: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(0, &mut t) != 0 {
+                    return Raw(None);
+                }
+                let saved = t;
+                libc::cfmakeraw(&mut t);
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+                Raw(Some(saved))
+            }
+        }
+    }
+
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                // SAFETY: as in `enter`.
+                unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+            }
+        }
+    }
+
+    const DETACH: u8 = 0x1d;
+
+    async fn attach(dirs: &Dirs, id: &str, watch: bool, from: &str) -> anyhow::Result<()> {
+        let from: Value = match from {
+            "screen" | "start" => json!(from),
+            n => json!({ "offset": n.parse::<u64>().context("--from takes screen, start or an offset")? }),
+        };
+        let mut c = connect(dirs).await?;
+        let mode = if watch { "watch" } else { "control" };
+        let reply = c.request(json!({ "t": "attach", "session": id, "mode": mode, "from": from })).await?;
+        let stream = reply["stream"].as_u64().context("no stream in the reply")? as u32;
+        let raw = Raw::enter();
+        if !watch {
+            if let Some((cols, rows)) = terminal_size() {
+                c.send(json!({ "t": "resize", "stream": stream, "cols": cols, "rows": rows })).await?;
+            }
+        }
+        let (keys_tx, mut keys) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            let mut stdin = std::io::stdin();
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 || keys_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+        let mut stdout = tokio::io::stdout();
+        let why = loop {
+            tokio::select! {
+                frame = c.next() => match frame {
+                    Some(Frame::Output { data, .. }) | Some(Frame::Screen { data, .. }) => {
+                        stdout.write_all(&data).await?;
+                        stdout.flush().await?;
+                    }
+                    Some(Frame::Json(v)) if v["t"] == "exited" => break "the session ended",
+                    Some(_) => {}
+                    None => break "krnld closed the connection",
+                },
+                Some(data) = keys.recv() => {
+                    if data.contains(&DETACH) {
+                        break "detached";
+                    }
+                    if !watch {
+                        c.input(stream, data).await?;
+                    }
+                }
+                _ = winch.recv(), if !watch => {
+                    if let Some((cols, rows)) = terminal_size() {
+                        c.send(json!({ "t": "resize", "stream": stream, "cols": cols, "rows": rows })).await?;
+                    }
+                }
+            }
+        };
+        drop(raw);
+        eprintln!("\r\n[krnld: {why}]");
+        std::process::exit(0);
+    }
+}
