@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn refused_rows_never_use_up_the_page() {
-        let even = |_: &Viewer, n: &u32| n % 2 == 0;
+        let even = |_: &Viewer, n: &u32| n.is_multiple_of(2);
         let (page, more) = Walk::new(1..=10u32).visible_page(&viewer(), &even, 3);
         assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![2, 4, 6]);
         assert!(more);

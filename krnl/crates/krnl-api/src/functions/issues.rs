@@ -1349,7 +1349,7 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
     let reparents = a.parent_id.as_ref().is_some_and(|to| to.as_deref() != opt_str(&issue, "parentId"));
     if reparents {
         new_parent = match a.parent_id.as_ref().and_then(|to| to.as_deref()).filter(|id| !id.is_empty()) {
-            Some(id) => Some(parent_for(w, &me, id, Some(&issue), project_id)?),
+            Some(id) => Some(parent_for(w, me, id, Some(&issue), project_id)?),
             None => None,
         };
         patch.insert("parentId".into(), new_parent.as_ref().map(|p| json!(str_of(p, "_id"))).unwrap_or(Value::Null));
