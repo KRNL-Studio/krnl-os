@@ -416,7 +416,7 @@ export default defineSchema({
     deletion: v.optional(
       v.object({ at: v.number(), requestedAt: v.number(), by: v.id('users'), job: v.id('_scheduled_functions') }),
     ),
-    // false once an owner or admin turns Triage off in Settings (KOB-162). Absent means on.
+    // true once an owner or admin turns Triage on in Settings (KOB-162). Absent means off (KOB-174).
     agentTriage: v.optional(v.boolean()),
   }).index('by_createdBy', ['createdBy']), // the per-account cap on creating workspaces
 

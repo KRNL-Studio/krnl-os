@@ -627,7 +627,7 @@ Read one issue with its description, activity, and linked GitHub pull requests a
 
 ## issue_add
 
-File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it. An issue you file with no assignee waits in Triage until a person accepts it, unless Triage is off in Settings; one you assign, or file in progress, does not. More than 5 such issues at once in a project go under one parent, "<source>: findings". An issue whose title looks like an open one is refused, naming it: comment there, or pass not_duplicate: true.
+File an issue, or up to 50 with `issues: [...]` (each inherits the call's fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it. Where a workspace has turned Triage on in Settings, an issue you file with no assignee waits there until a person accepts it; one you assign, or file in progress, does not. More than 5 such issues at once in a project go under one parent, "<source>: findings". An issue whose title looks like an open one is refused, naming it: comment there, or pass not_duplicate: true.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |

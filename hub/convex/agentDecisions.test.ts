@@ -359,7 +359,7 @@ test('an agent changes many issues in one issue_update, skipping what it cannot 
   await owner.mutation(api.issues.update, { issueId: (await read(three)).id, priority: 1 });
   const undone = await rohits('codex@mac', 'issue_undo', { undo: r.undo });
   expect(undone).toEqual({ restored: 2, kept: 2, skipped: [] });
-  expect(await read(one)).toMatchObject({ status: 'triage', labels: ['web'] });
+  expect(await read(one)).toMatchObject({ status: 'todo', labels: ['web'] });
   expect(await read(three)).toMatchObject({ status: 'in_review', labels: ['launch'] });
   await expect(rohits('codex@mac', 'issue_undo', { undo: [{ ...r.undo[0], before: { ...r.undo[0].before, status: 'nope' } }] })).rejects.toThrow(/undo list a bulk issue_update returned/);
 

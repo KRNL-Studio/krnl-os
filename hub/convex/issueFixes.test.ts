@@ -145,7 +145,7 @@ test('a mistyped project name is refused with the closest match, not created', a
   const w = await owner.query(api.workspaces.get, { workspaceId: ws });
   expect(w!.projects.map((p) => p.project.name)).toEqual(['Vale']);
   expect(await agent('issue_add', { project: 'vale', title: 'Right' })).toEqual([
-    { id: expect.any(String), key: 'VAL-1', status: 'triage' },
+    { id: expect.any(String), key: 'VAL-1' },
   ]);
 });
 

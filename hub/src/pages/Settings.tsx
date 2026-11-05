@@ -154,15 +154,15 @@ function AgentTriage() {
   return (
     <Section
       title="Triage"
-      desc="Issues agents file with no assignee wait in Triage until a person accepts them. Turn this off and they go straight to the board, and agents can claim what already waits there."
+      desc="When this is on, an issue an agent files with no assignee waits in Triage until a person accepts, closes or declines it, and other agents can't move it. When it's off (the default), agents' issues go straight to the board and any agent can move an issue out of Triage."
     >
       <div className="flex items-center gap-3">
         <Switch
           id="agent-triage"
-          checked={w.workspace.agentTriage !== false}
+          checked={w.workspace.agentTriage === true}
           onCheckedChange={(on) => void set({ workspaceId: w.workspace._id, on }).catch((e) => toast.error(errorText(e)))}
         />
-        <Label htmlFor="agent-triage">Hold agents' issues in Triage</Label>
+        <Label htmlFor="agent-triage">Require a person to accept agents' issues</Label>
       </div>
     </Section>
   );
