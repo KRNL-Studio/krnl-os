@@ -22,6 +22,7 @@ mod schema;
 pub mod track;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -30,10 +31,9 @@ use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
 pub use docs::{Doc, Order, Page, Tracked};
-pub use index::{Cursor, Index, IndexRange, INDEXES};
+pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
 pub use rusqlite;
-pub use schema::MIGRATIONS;
 pub use track::Scopes;
 
 /// A read-only snapshot of the database.
@@ -253,16 +253,54 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     Ok(conn)
 }
 
+/// `user_version` once migrations are recorded by name. A build from before that counted them in
+/// `user_version` (1 to 3) and refuses a file above its count, so it never misreads this one.
+const NAMED: i64 = 1000;
+
+/// Runs every migration this database has not run yet, each with its record in one transaction.
 fn migrate(conn: &Connection) -> Result<()> {
-    let at: usize = conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? as usize;
-    if at > MIGRATIONS.len() {
-        bail!("this database was written by a newer KRNL OS (schema {at}, this build knows {})", MIGRATIONS.len());
+    conn.execute_batch(
+        "create table if not exists migrations (name text primary key, at real not null) without rowid",
+    )?;
+    let version: i64 = conn.query_row("pragma user_version", [], |r| r.get(0))?;
+    match version {
+        0 | NAMED => {}
+        // Made before migrations had names: it ran the first `version` of the slice's.
+        1..=3 => {
+            conn.execute_batch("begin immediate")?;
+            let counted = schema::counted().iter().take(version as usize);
+            for m in counted {
+                conn.execute("insert or ignore into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
+            }
+            conn.execute_batch(&format!("pragma user_version = {NAMED}; commit"))?;
+        }
+        _ => bail!("this database was written by a newer KRNL OS (schema {version})"),
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(at) {
-        conn.execute_batch(&format!("begin immediate; {sql}; pragma user_version = {}; commit;", i + 1))
-            .with_context(|| format!("migration {}", i + 1))?;
+    let ran: HashSet<String> =
+        conn.prepare("select name from migrations")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let known: HashSet<&str> = schema::migrations().map(|m| m.name).collect();
+    if let Some(name) = ran.iter().find(|n| !known.contains(n.as_str())) {
+        bail!("this database was written by a newer KRNL OS (it has run {name}, which this build does not know)");
+    }
+    for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
+        conn.execute_batch("begin immediate")?;
+        let done = conn
+            .execute_batch(m.sql)
+            .and_then(|_| conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms())));
+        if let Err(e) = done {
+            conn.execute_batch("rollback")?;
+            return Err(e).with_context(|| format!("migration {}", m.name));
+        }
+        conn.execute_batch("commit")?;
+    }
+    if version != NAMED {
+        conn.execute_batch(&format!("pragma user_version = {NAMED}"))?;
     }
     Ok(())
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
 }
 
 /// The device's id, made on first open.
@@ -323,21 +361,46 @@ mod tests {
         Store::open(&path, &key).unwrap();
     }
 
-    /// A database made before the index walks gains their columns and indexes over the rows it holds.
+    /// The names of the migrations a database has run.
+    /// Every migration's name, in the order `ran` lists them.
+    fn every_migration() -> Vec<String> {
+        let mut all: Vec<String> = schema::migrations().map(|m| m.name.to_owned()).collect();
+        all.sort();
+        all
+    }
+
+    fn ran(store: &Store) -> Vec<String> {
+        store
+            .read(|r| {
+                let mut q = r.conn().prepare("select name from migrations order by name")?;
+                let names = q.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+                Ok(names)
+            })
+            .unwrap()
+    }
+
+    fn user_version(store: &Store) -> i64 {
+        store.read(|r| Ok(r.conn().query_row("pragma user_version", [], |row| row.get(0))?)).unwrap()
+    }
+
+    /// A database the slice's runner made, which counted migrations in `user_version`, records what
+    /// it ran by name and gains the rest over the rows it holds.
     #[test]
-    fn an_older_database_gains_the_index_walks() {
+    fn a_database_from_before_names_gains_the_rest() {
         let path = temp_db("migrate");
         let key = [5u8; 32];
         {
             let conn = connect(&path, &key).unwrap();
-            for (i, sql) in MIGRATIONS[..2].iter().enumerate() {
-                conn.execute_batch(&format!("begin; {sql}; pragma user_version = {}; commit;", i + 1)).unwrap();
+            for (i, m) in schema::counted()[..2].iter().enumerate() {
+                conn.execute_batch(&format!("begin; {}; pragma user_version = {}; commit;", m.sql, i + 1)).unwrap();
             }
             for (id, rank) in [("b", 2048), ("a", 1024)] {
                 conn.execute("insert into issues (id, created, doc) values (?1, 1, json_object('projectId', 'p', 'status', 'todo', 'rank', ?2))", rusqlite::params![id, rank]).unwrap();
             }
         }
         let store = Store::open(&path, &key).unwrap();
+        assert_eq!(ran(&store), every_migration());
+        assert_eq!(user_version(&store), NAMED);
         let range = Index::get(krnl_core::Table::Issues, "by_projectId_and_status_and_rank")
             .unwrap()
             .eq("projectId", "p")
@@ -354,6 +417,53 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn a_new_database_runs_every_migration_once() {
+        let path = temp_db("fresh");
+        let key = [6u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(ran(&store), every_migration());
+        assert_eq!(user_version(&store), NAMED);
+        let first: Vec<f64> = store
+            .read(|r| {
+                Ok(r.conn()
+                    .prepare("select at from migrations order by name")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        drop(store);
+        let again = Store::open(&path, &key).unwrap();
+        let second: Vec<f64> = again
+            .read(|r| {
+                Ok(r.conn()
+                    .prepare("select at from migrations order by name")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert_eq!(first, second, "a migration ran twice");
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_is_refused() {
+        let key = [9u8; 32];
+        let unknown = temp_db("newer-name");
+        Store::open(&unknown, &key)
+            .unwrap()
+            .write(|w| {
+                Ok(w.conn().execute("insert into migrations (name, at) values ('later/001-something', 0)", [])?)
+            })
+            .unwrap();
+        let e = Store::open(&unknown, &key).err().expect("opened a database with a migration it does not know");
+        assert!(e.to_string().contains("it has run later/001-something, which this build does not know"), "{e}");
+
+        let counted = temp_db("newer-count");
+        connect(&counted, &key).unwrap().execute_batch("pragma user_version = 4").unwrap();
+        let e = Store::open(&counted, &key).err().expect("opened a database counted past the slice");
+        assert!(e.to_string().contains("newer KRNL OS (schema 4)"), "{e}");
     }
 
     #[test]

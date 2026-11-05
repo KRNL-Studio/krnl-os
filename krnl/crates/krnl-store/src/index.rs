@@ -19,7 +19,7 @@ use crate::docs::{row_to_doc, Rows, Tracked, BATCH};
 use crate::{track, Doc, Order, Read};
 
 /// An index as hub/convex/schema.ts declares it. Its keys are the `ix_<field>_t` and `ix_<field>_v`
-/// columns of its table (schema.rs, `key!`).
+/// columns of its table (schema/mod.rs, `key!`). Each module declares its own in its schema file.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Index {
     table: Table,
@@ -27,27 +27,15 @@ pub struct Index {
     fields: &'static [&'static str],
 }
 
-/// Every index the store can walk. Each one's columns and index are made by a migration (schema.rs).
-pub static INDEXES: &[Index] = &[
-    Index { table: Table::Issues, name: "by_projectId_and_status_and_rank", fields: &["projectId", "status", "rank"] },
-    Index { table: Table::Issues, name: "by_projectId_and_number", fields: &["projectId", "number"] },
-    Index { table: Table::Issues, name: "by_parentId", fields: &["parentId"] },
-    Index { table: Table::Issues, name: "by_workspaceId_and_assigneeId", fields: &["workspaceId", "assigneeId"] },
-    Index { table: Table::Channels, name: "by_workspaceId_and_projectId", fields: &["workspaceId", "projectId"] },
-    Index { table: Table::IssueDescriptions, name: "by_issueId_and_revision", fields: &["issueId", "revision"] },
-    Index {
-        table: Table::Folders,
-        name: "by_workspaceId_and_projectId_and_order",
-        fields: &["workspaceId", "projectId", "order"],
-    },
-    Index { table: Table::Grants, name: "by_memberId_and_projectId", fields: &["memberId", "projectId"] },
-];
-
 impl Index {
+    /// An index as a module's schema declares it (`schema::Schema::indexes`).
+    pub(crate) const fn new(table: Table, name: &'static str, fields: &'static [&'static str]) -> Index {
+        Index { table, name, fields }
+    }
+
     /// The index `name` on `table`, named as in hub/convex/schema.ts.
     pub fn get(table: Table, name: &str) -> Result<&'static Index> {
-        INDEXES
-            .iter()
+        crate::schema::indexes()
             .find(|i| i.table == table && i.name == name)
             .ok_or_else(|| anyhow!("Index \"{name}\" is not declared on table \"{}\"", table.name()))
     }
@@ -93,12 +81,12 @@ impl Index {
     }
 
     #[cfg(test)]
-    fn sql_name(&self) -> String {
+    pub(crate) fn sql_name(&self) -> String {
         format!("{}_{}", self.table.name(), self.name)
     }
 }
 
-/// The two key columns of a field (schema.rs, `key!`): its kind of value, then the value.
+/// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.
 fn columns(field: &str) -> [String; 2] {
     [format!("ix_{field}_t"), format!("ix_{field}_v")]
 }
@@ -413,7 +401,8 @@ impl<'c> Read<'c> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{temp_db, Store, MIGRATIONS};
+    use crate::schema::SCHEMAS;
+    use crate::{temp_db, Store};
     use krnl_core::access::{Viewer, Visible};
     use serde_json::json;
 
@@ -442,11 +431,12 @@ mod tests {
     #[test]
     fn every_declared_index_is_built_and_walked_by_it() {
         let store = Store::open(&temp_db("index-plan"), &[10u8; 32]).unwrap();
-        for index in INDEXES {
+        for (schema, index) in SCHEMAS.iter().flat_map(|s| s.indexes.iter().map(move |i| (s, i))) {
             assert!(
-                MIGRATIONS.iter().any(|m| m.contains(&format!("create index {} on", index.sql_name()))),
-                "{} has no migration",
-                index.sql_name()
+                schema.migrations.iter().any(|m| m.sql.contains(&format!("create index {} on", index.sql_name()))),
+                "{} has no migration in {}'s schema",
+                index.sql_name(),
+                schema.owner()
             );
             let mut want: Vec<String> = index.fields.iter().flat_map(|f| columns(f)).collect();
             want.extend(["created".into(), "id".into()]);

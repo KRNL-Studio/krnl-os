@@ -17,6 +17,21 @@ module by module. The core speaks the same `/api/rpc` protocol, so the UI does n
 | `krnl-api` | The functions the UI calls, `/api/rpc`, the realtime pass and websocket, the UI's files. `krnl-serve` runs it without a window. |
 | `krnl-desktop` | The Tauri app: keychain, core, windows. |
 
+## Adding a table or an index
+
+Several sessions port modules at once, so each module owns its part of the schema:
+
+1. A new table is one line in the `tables!` list in `crates/krnl-core/src/id.rs`, in alphabetical
+   order of its name, with the number today's backend gives it (`hub/server/engine/registry.ts`).
+2. Its rows and indexes come from a migration in your module's own file under
+   `crates/krnl-store/src/schema/`, named `<module>/<nnn>-<what>`, with the Convex indexes it
+   declares in the same file. A new file adds one line to `SCHEMAS` in `schema/mod.rs`.
+3. Never edit or rename a migration that has run anywhere, or one another module owns. A database
+   records each migration by name and runs the ones it has not.
+
+A path the core has not ported yet stops with `unported!("module:function")`, which the UI shows as
+"not in the desktop app yet". `grep -rn 'unported!(' crates` lists what is left.
+
 ## Run it
 
 Large build output goes to the data disk on the ROG:
@@ -58,6 +73,23 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   ```
 
   It starts the core itself on a new database, as a new person, and exits 1 if any call differs.
+- `tools/gates.mjs` prints which verification gates (G0 to G3 in the master spec) a pull request
+  has evidence for. It reads GitHub with `gh`:
+
+  ```bash
+  node tools/gates.mjs [PR number | branch] [--body FILE] [--require G0,G1] [--json]
+  ```
+
+  - **G0:** Core CI's Linux, Mac and Windows jobs passed on the head commit, and Hub CI's jobs if
+    `hub/` changed.
+  - **G1:** the description has the side-by-side runner's per-module table and its last line,
+    with every call matching. Paste them as the runner prints them.
+  - **G2:** the description has a line `hub/convex/<name>.test.ts: N of M ported` for each test
+    file ported, where M is that file's number of cases.
+  - **G3:** the description has screenshots.
+
+  `--body` checks a draft description before you paste it in. `--require` exits 1 unless every
+  gate it names has evidence. The script finds evidence; the reader still judges it.
 - `tools/bench.mjs` seeds about 10,000 issues and messages through the normal functions and times
   the calls the issues and chat pages make, against either backend.
 - `tools/startup.mjs` launches the desktop app a few times and reports its start-up marks and its

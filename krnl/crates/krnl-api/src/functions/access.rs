@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use krnl_core::access::{check, Membership, Role, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Read, Write};
-use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::str_of;
@@ -69,37 +68,7 @@ pub fn write_member(ctx: &Ctx, w: &Write, workspace: &str) -> AppResult<Doc> {
     Ok(require_member(ctx, w, workspace)?.1.into_inner())
 }
 
-/// An access level (schema.ts `level`). Each allows what the ones before it do, so `>=` is
-/// lib/access.ts `atLeast`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Level {
-    None,
-    View,
-    Comment,
-    Edit,
-}
-
-impl Level {
-    pub fn name(self) -> &'static str {
-        match self {
-            Level::None => "none",
-            Level::View => "view",
-            Level::Comment => "comment",
-            Level::Edit => "edit",
-        }
-    }
-}
-
-/// A member's level in each area (schema.ts `perms`), as `workspaces:get` gives it to the UI.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct Perms {
-    pub agents: Level,
-    pub boards: Level,
-    pub chat: Level,
-    pub docs: Level,
-    pub issues: Level,
-}
+pub use crate::access::{Level, Perms};
 
 /// What a member may do: today's per-area permissions. Owners and admins edit everything; in this
 /// slice so does a member, and a guest views.

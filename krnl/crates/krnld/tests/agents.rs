@@ -1,0 +1,109 @@
+//! The agent list, read from this machine's real processes: a stand-in `claude` started inside a
+//! krnld session is found, said to belong to that session, and called a leftover once the session
+//! has ended and it is still running.
+#![cfg(unix)]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use common::{machine, shell};
+use krnld::client::Client;
+use krnld::protocol::Frame;
+use serde_json::{json, Value};
+use tokio::time::{sleep, timeout};
+
+/// Writes a stand-in `claude` that ignores hangups and runs while its `keep` file is there, for a
+/// minute at most. The guard removes the file when the test ends, pass or fail, so the stand-in
+/// stops by itself within a second and no signal is ever sent to a process id that may be reused.
+struct FakeClaude {
+    path: PathBuf,
+    keep: PathBuf,
+}
+
+impl FakeClaude {
+    fn new(dir: &Path) -> FakeClaude {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = bin.join("claude");
+        let keep = dir.join("claude.keep");
+        std::fs::write(&keep, "").unwrap();
+        let script = format!(
+            "#!/bin/sh\ntrap '' HUP\nn=0\nwhile [ -e '{}' ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done\n",
+            keep.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FakeClaude { path, keep }
+    }
+}
+
+impl Drop for FakeClaude {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.keep);
+    }
+}
+
+/// The agents that belong to `session`, asking again until `want` holds.
+async fn agents_until(c: &Client, session: &str, want: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let ask = async {
+        loop {
+            let reply = c.request(json!({ "t": "agents" })).await.unwrap();
+            let mine: Vec<Value> = reply["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|a| a["belongsTo"]["session"] == session)
+                .cloned()
+                .collect();
+            if want(&mine) {
+                return mine;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), ask).await.expect("the agent list showed what was expected in time")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_in_a_session_is_krnlds_and_a_leftover_once_the_session_ends() {
+    let m = machine();
+    let fake = FakeClaude::new(&m.dir);
+    let c = m.viewer("ada").await;
+    let id = shell(&c, &format!("'{}' & sleep 30", fake.path.display())).await;
+
+    let found = agents_until(&c, &id, |a| a.len() == 1).await;
+    let a = &found[0];
+    assert_eq!((a["kind"].clone(), a["origin"].clone()), (json!("claude"), json!("krnld")));
+    assert!(a["processes"].as_u64().unwrap() >= 1 && a["memory"].as_u64().unwrap() > 0, "{a}");
+    assert_eq!(a["belongsTo"]["run"], Value::Null);
+    let pid = a["pid"].clone();
+
+    c.request(json!({ "t": "end", "session": id })).await.unwrap();
+    let found = agents_until(&c, &id, |a| a.len() == 1 && a[0]["origin"] == "leftover").await;
+    assert_eq!(found[0]["pid"], pid, "the same process, still running after its session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_watching_the_list_hears_when_an_agent_starts() {
+    let m = machine();
+    let fake = FakeClaude::new(&m.dir);
+    let mut c = m.viewer("ada").await;
+    c.request(json!({ "t": "agents", "watch": true })).await.unwrap();
+    let id = shell(&c, &format!("'{}' & sleep 30", fake.path.display())).await;
+    let heard = async {
+        loop {
+            if let Frame::Json(v) = c.next().await.expect("the connection stayed open") {
+                let listed = v["t"] == "agents"
+                    && v["agents"].as_array().unwrap().iter().any(|a| a["belongsTo"]["session"] == id.as_str());
+                if listed {
+                    return;
+                }
+            }
+        }
+    };
+    timeout(Duration::from_secs(20), heard).await.expect("an agents event named the new agent");
+    c.request(json!({ "t": "end", "session": id })).await.unwrap();
+}

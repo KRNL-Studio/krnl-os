@@ -1,44 +1,17 @@
-//! The schema, as numbered migrations. A database records how many it has run (`user_version`) and
-//! runs the rest when it opens. Never edit a migration that has shipped: add a new one.
-//!
-//! Each kind of row has its own table: its id, its creation time and the row as JSON. A field a
-//! listing filters on gets an index on that field, so the expression in the index and in the query
-//! must match (`docs::field`). An optional field needs no migration; an index does.
-//!
-//! An index the API walks in Convex's order (`index.rs`) keeps two virtual columns per field, made
-//! by `key!`: computed from the row's JSON when an index needs them, never stored in the row. To
-//! add one, declare it in `index::INDEXES` and add its columns and index in a new migration; a test
-//! fails until the two agree.
+//! The slice's schema (KOB-165): the device's own tables and the rows the issues and chat slice
+//! needed, made before migrations were owned per module. These tables now belong to the modules
+//! that use them (members to people, issues to issues, and so on). A later change to one goes in
+//! its owning module's own schema file, never here: these three have run on development databases
+//! and stay byte for byte as they are.
 
-/// The columns an index keeps for a field of the row: `ix_<field>_t`, the kind of value in Convex's
-/// order (absent, null, number, boolean, string, array, object), and `ix_<field>_v`, the value
-/// (0 when absent or null). Strings compare by their bytes (SQLite's binary collation).
-macro_rules! key {
-    ($table:literal, $field:literal) => {
-        concat!(
-            "alter table ",
-            $table,
-            " add column ix_",
-            $field,
-            "_t as (case json_type(doc, '$.",
-            $field,
-            "')",
-            " when 'null' then 1 when 'integer' then 2 when 'real' then 2 when 'false' then 3 when 'true' then 3",
-            " when 'text' then 4 when 'array' then 5 when 'object' then 6 else 0 end) virtual;\n",
-            "alter table ",
-            $table,
-            " add column ix_",
-            $field,
-            "_v as (ifnull(doc ->> '$.",
-            $field,
-            "', 0)) virtual;\n"
-        )
-    };
-}
+use super::{Migration, Schema};
+use crate::Index;
+use krnl_core::Table;
 
-pub const MIGRATIONS: &[&str] = &[
-    // 1: the device, its change log and its issue number blocks.
-    "create table meta (key text primary key, value text not null) without rowid;
+pub(super) static SCHEMA: Schema = Schema {
+    migrations: &[
+        // 1: the device, its change log and its issue number blocks.
+        Migration { name: "slice/001-device", sql: "create table meta (key text primary key, value text not null) without rowid;
 
      -- Every change this device made or applied, one field at a time, ordered by hybrid logical
      -- clock. Sync sends these (sealed with the scope key), and the newest clock wins per field.
@@ -62,9 +35,9 @@ pub const MIGRATIONS: &[&str] = &[
        used integer not null,
        hlc text not null,
        primary key (project, first)
-     ) without rowid",
-    // 2: the rows the issues and chat slice needs.
-    "create table users (id text primary key, created real not null, doc text not null) without rowid;
+     ) without rowid" },
+        // 2: the rows the issues and chat slice needs.
+        Migration { name: "slice/002-tables", sql: "create table users (id text primary key, created real not null, doc text not null) without rowid;
      create index users_by_email on users (doc ->> '$.email');
      create index users_by_token on users (doc ->> '$.tokenIdentifier');
      create table workspaces (id text primary key, created real not null, doc text not null) without rowid;
@@ -103,10 +76,10 @@ pub const MIGRATIONS: &[&str] = &[
        writes text not null,
        at real not null,
        primary key (owner, op_id)
-     ) without rowid",
-    // 3: the Convex indexes the issues and chat pages walk in their own order (index::INDEXES), and
-    // the descriptions an issue had before.
-    concat!(
+     ) without rowid" },
+        // 3: the Convex indexes the issues and chat pages walk in their own order (index::INDEXES), and
+        // the descriptions an issue had before.
+        Migration { name: "slice/003-index-walks", sql: concat!(
         "create table issueDescriptions (id text primary key, created real not null, doc text not null) without rowid;\n",
         key!("issues", "projectId"),
         key!("issues", "status"),
@@ -137,5 +110,16 @@ pub const MIGRATIONS: &[&str] = &[
         "create index folders_by_workspaceId_and_projectId_and_order on folders",
         " (ix_workspaceId_t, ix_workspaceId_v, ix_projectId_t, ix_projectId_v, ix_order_t, ix_order_v, created, id);\n",
         "create index grants_by_memberId_and_projectId on grants (ix_memberId_t, ix_memberId_v, ix_projectId_t, ix_projectId_v, created, id)",
-    ),
-];
+    ) },
+    ],
+    indexes: &[
+        Index::new(Table::Issues, "by_projectId_and_status_and_rank", &["projectId", "status", "rank"]),
+        Index::new(Table::Issues, "by_projectId_and_number", &["projectId", "number"]),
+        Index::new(Table::Issues, "by_parentId", &["parentId"]),
+        Index::new(Table::Issues, "by_workspaceId_and_assigneeId", &["workspaceId", "assigneeId"]),
+        Index::new(Table::Channels, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
+        Index::new(Table::IssueDescriptions, "by_issueId_and_revision", &["issueId", "revision"]),
+        Index::new(Table::Folders, "by_workspaceId_and_projectId_and_order", &["workspaceId", "projectId", "order"]),
+        Index::new(Table::Grants, "by_memberId_and_projectId", &["memberId", "projectId"]),
+    ],
+};
