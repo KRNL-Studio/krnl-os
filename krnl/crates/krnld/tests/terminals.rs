@@ -3,60 +3,16 @@
 //! is the same code the Unix socket and `krnld pipe` use.
 #![cfg(unix)]
 
-use std::path::PathBuf;
-use std::sync::Arc;
+mod common;
+
 use std::time::Duration;
 
+use common::{attach, machine, shell};
 use krnld::client::{Client, ClientError};
 use krnld::daemon::{serve_connection, Daemon};
 use krnld::protocol::{read_frame, write_frame, Code, Frame, Viewer};
 use serde_json::{json, Value};
 use tokio::time::timeout;
-
-struct Machine {
-    daemon: Arc<Daemon>,
-    dir: PathBuf,
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).ok();
-    }
-}
-
-fn machine() -> Machine {
-    let dir = std::env::temp_dir().join(format!("krnld-test-{}-{:x}", std::process::id(), rand_u64()));
-    Machine { daemon: Daemon::open(&dir).unwrap(), dir }
-}
-
-fn rand_u64() -> u64 {
-    use std::hash::{BuildHasher, RandomState};
-    RandomState::new().hash_one(std::time::Instant::now())
-}
-
-impl Machine {
-    async fn viewer(&self, name: &str) -> Client {
-        let (here, there) = tokio::io::duplex(1 << 16);
-        tokio::spawn(serve_connection(self.daemon.clone(), there));
-        Client::over(here, Viewer { name: name.into(), device: "test".into() }, "krnld-tests").await.unwrap()
-    }
-}
-
-/// Starts `script` in `sh -c` and returns the session id.
-async fn shell(c: &Client, script: &str) -> String {
-    let reply = c
-        .request(json!({
-            "t": "spawn", "kind": "shell", "args": ["-c", script], "cols": 80, "rows": 24,
-        }))
-        .await
-        .unwrap();
-    reply["session"]["id"].as_str().unwrap().to_string()
-}
-
-async fn attach(c: &Client, session: &str, mode: &str, from: Value) -> (u32, Value) {
-    let reply = c.request(json!({ "t": "attach", "session": session, "mode": mode, "from": from })).await.unwrap();
-    (reply["stream"].as_u64().unwrap() as u32, reply)
-}
 
 /// Everything a stream shows until `done` says enough, checking that output frames are
 /// contiguous. Returns the bytes and the offset after them.
@@ -325,15 +281,46 @@ async fn a_slow_viewer_is_shown_a_fresh_screen_and_carries_on() {
     c.request(json!({ "t": "end", "session": id })).await.unwrap();
 }
 
+/// A `krnld serve` in its own process, killed when dropped.
+struct Serving(std::process::Child);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_cut_off_by_a_stopped_krnld_reads_as_ended_with_its_output() {
-    let m = machine();
-    let mut c = m.viewer("ada").await;
+async fn a_session_cut_off_by_a_killed_krnld_reads_as_ended_with_its_output() {
+    let root = common::temp_dir("restart");
+    let dirs = krnld::paths::Dirs::under(&root);
+    let mut serving = Serving(
+        std::process::Command::new(env!("CARGO_BIN_EXE_krnld"))
+            .arg("serve")
+            .arg("--dir")
+            .arg(&root)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let viewer = || Viewer { name: "ada".into(), device: "test".into() };
+    let reach = async {
+        loop {
+            if let Ok(c) = Client::connect(&dirs.socket, viewer(), "krnld-tests").await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let mut c = timeout(Duration::from_secs(20), reach).await.expect("krnld serve started");
     let id = shell(&c, "echo kept-output; sleep 30").await;
     let (stream, _) = attach(&c, &id, "watch", json!("start")).await;
     watch_until(&mut c, stream, |s| has(s, "kept-output")).await;
 
-    let later = Daemon::open(&m.dir).unwrap();
+    serving.0.kill().unwrap();
+    serving.0.wait().unwrap();
+    let later = Daemon::open(&dirs.state).expect("the killed krnld's lock went with it");
     let (here, there) = tokio::io::duplex(1 << 16);
     tokio::spawn(serve_connection(later, there));
     let mut d = Client::over(here, Viewer { name: "bo".into(), device: "test".into() }, "krnld-tests").await.unwrap();
@@ -342,6 +329,56 @@ async fn a_session_cut_off_by_a_stopped_krnld_reads_as_ended_with_its_output() {
     assert_eq!((s["state"].clone(), s["exit"].clone()), (json!("ended"), json!({ "code": null, "signal": null })));
     let (stream, _) = attach(&d, &id, "watch", json!("start")).await;
     watch_until(&mut d, stream, |s| has(s, "kept-output")).await;
+    drop(d);
+    common::remove_soon(&root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_krnld_on_the_same_state_is_refused_and_changes_nothing() {
+    let m = machine();
+    let c = m.viewer("ada").await;
+    let id = shell(&c, "sleep 30").await;
+    let refused = Daemon::open(&m.dir).err().expect("a second krnld is refused");
+    assert!(refused.to_string().contains("another krnld"), "{refused}");
+    let saved = std::fs::read(m.dir.join("sessions").join(&id).join("session.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["state"], "running", "the first krnld's session is still saved as running");
+    c.request(json!({ "t": "end", "session": id })).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_krnld_cannot_read_is_refused_and_the_connection_stays_open() {
+    let m = machine();
+    let (mut here, there) = tokio::io::duplex(1 << 16);
+    tokio::spawn(serve_connection(m.daemon.clone(), there));
+    let hello = json!({ "t": "hello", "id": 1, "v": 1, "client": "raw", "viewer": { "name": "a", "device": "b" } });
+    write_frame(&mut here, &Frame::Json(hello)).await.unwrap();
+    read_frame(&mut here).await.unwrap().unwrap();
+    use tokio::io::AsyncWriteExt;
+    here.write_all(&[0, 0, 0, 2, 0x09, 0x01]).await.unwrap();
+    let Frame::Json(refused) = read_frame(&mut here).await.unwrap().unwrap() else { panic!("a JSON event") };
+    assert_eq!((refused["t"].clone(), refused["error"]["code"].clone()), (json!("error"), json!("bad_request")));
+    write_frame(&mut here, &Frame::Json(json!({ "t": "sessions", "id": 2 }))).await.unwrap();
+    let Frame::Json(listed) = read_frame(&mut here).await.unwrap().unwrap() else { panic!("a JSON reply") };
+    assert_eq!((listed["re"].clone(), listed["ok"].clone()), (json!(2), json!(true)), "{listed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_too_big_to_keep_is_made_the_largest_allowed() {
+    let m = machine();
+    let c = m.viewer("ada").await;
+    let spawned = c
+        .request(json!({ "t": "spawn", "kind": "shell", "args": ["-c", "sleep 30"], "cols": 65535, "rows": 65535 }))
+        .await
+        .unwrap();
+    let s = &spawned["session"];
+    assert_eq!((s["cols"].clone(), s["rows"].clone()), (json!(500), json!(200)));
+    let id = s["id"].as_str().unwrap().to_string();
+    let (stream, _) = attach(&c, &id, "control", json!("screen")).await;
+    c.request(json!({ "t": "resize", "stream": stream, "cols": 60000, "rows": 0 })).await.unwrap();
+    let listed = c.request(json!({ "t": "sessions" })).await.unwrap();
+    let s = listed["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id.as_str()).unwrap().clone();
+    assert_eq!((s["cols"].clone(), s["rows"].clone()), (json!(500), json!(1)));
     c.request(json!({ "t": "end", "session": id })).await.unwrap();
 }
 

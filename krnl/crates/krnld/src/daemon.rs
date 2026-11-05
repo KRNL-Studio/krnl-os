@@ -15,8 +15,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
-    event, read_frame, refusal, reply, write_frame, Begin, Code, Frame, Kind, Machine, Mode, ProtoError, Request,
-    SessionView, Spawn, State, Viewer, VERSION,
+    event, read_frame, refusal, reply, write_frame, Begin, Code, Exit, Frame, Kind, Machine, Mode, ProtoError,
+    ReadError, Request, SessionView, Spawn, State, Viewer, VERSION,
 };
 use crate::session::{now_ms, Attachment, Command, Event, Session};
 
@@ -26,11 +26,15 @@ const KEEP_ENDED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// attachments reading, and they are shown a fresh screen when they catch up. Keep this small:
 /// krnld can collapse a backlog into one screen, and nothing downstream can.
 const OUTBOX: usize = 64;
+/// The longest viewer name or device name krnld keeps.
+const VIEWER_NAME_MAX: usize = 100;
 /// How much output an attachment reads from disk at a time while catching up.
 const CATCH_UP: usize = 256 * 1024;
 
 pub struct Daemon {
     pub machine: Machine,
+    /// The state folder's lock, held for as long as this daemon lives.
+    _lock: fs::File,
     sessions_dir: PathBuf,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     changes: broadcast::Sender<SessionView>,
@@ -38,8 +42,12 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// The daemon for a state folder: its machine id, and the sessions earlier runs left.
+    /// The daemon for a state folder: its machine id, and the sessions earlier runs left. It
+    /// takes the folder's lock before reading anything, so a second krnld started on the same
+    /// state is refused before it can mark the first one's live sessions as ended.
     pub fn open(state: &Path) -> anyhow::Result<Arc<Daemon>> {
+        crate::paths::private_dir(state)?;
+        let lock = lock_state(state)?;
         let sessions_dir = state.join("sessions");
         fs::create_dir_all(&sessions_dir)?;
         let id_file = state.join("machine-id");
@@ -56,6 +64,7 @@ impl Daemon {
         let (changes, _) = broadcast::channel(256);
         let daemon = Arc::new(Daemon {
             machine,
+            _lock: lock,
             sessions_dir,
             sessions: Mutex::new(BTreeMap::new()),
             changes,
@@ -168,7 +177,8 @@ struct Conn {
     viewer: Viewer,
     streams: HashMap<u32, Stream>,
     next_stream: u32,
-    watches: Vec<JoinHandle<()>>,
+    /// At most one watch of each kind: asking again replaces it.
+    watches: HashMap<&'static str, JoinHandle<()>>,
 }
 
 /// Serves one viewer until it hangs up. Its first message must be `hello`.
@@ -193,7 +203,9 @@ where
                 Ok(Request::Hello { v, viewer, .. }) if v == VERSION => {
                     let fields = json!({ "v": VERSION, "krnld": env!("CARGO_PKG_VERSION"), "machine": daemon.machine });
                     let _ = out.send(reply(id.unwrap_or(0), fields)).await;
-                    Some(viewer)
+                    // Other viewers are told these names in every event, so they stay short.
+                    let short = |s: String| s.chars().take(VIEWER_NAME_MAX).collect::<String>();
+                    Some(Viewer { name: short(viewer.name), device: short(viewer.device) })
                 }
                 Ok(Request::Hello { v, .. }) => {
                     let e =
@@ -211,12 +223,16 @@ where
     };
 
     if let Some(viewer) = viewer {
-        let mut conn = Conn { daemon, out, viewer, streams: HashMap::new(), next_stream: 1, watches: Vec::new() };
+        let mut conn = Conn { daemon, out, viewer, streams: HashMap::new(), next_stream: 1, watches: HashMap::new() };
         loop {
             match read_frame(&mut r).await {
                 Ok(Some(frame)) => conn.handle(frame).await,
                 Ok(None) => break,
-                Err(e) => {
+                Err(ReadError::Garbled(e)) => {
+                    let e = ProtoError::new(Code::BadRequest, format!("Could not read that frame: {e}."));
+                    conn.send(refusal(None, &e)).await;
+                }
+                Err(ReadError::Io(e)) => {
                     tracing::debug!("connection ended: {e}");
                     break;
                 }
@@ -290,7 +306,7 @@ impl Conn {
                     let mut changes = self.daemon.changes.subscribe();
                     let out = self.out.clone();
                     let daemon = self.daemon.clone();
-                    self.watches.push(tokio::spawn(async move {
+                    let watch = tokio::spawn(async move {
                         loop {
                             let views = match changes.recv().await {
                                 Ok(view) => vec![view],
@@ -303,7 +319,10 @@ impl Conn {
                                 }
                             }
                         }
-                    }));
+                    });
+                    if let Some(old) = self.watches.insert("sessions", watch) {
+                        old.abort();
+                    }
                 }
                 Ok(Some(json!({ "sessions": self.daemon.list() })))
             }
@@ -364,7 +383,7 @@ impl Conn {
             s.task.abort();
             s.session.detach(s.key);
         }
-        for w in self.watches.drain(..) {
+        for (_, w) in self.watches.drain() {
             w.abort();
         }
     }
@@ -385,7 +404,7 @@ async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mps
         Begin::Bytes(from) => from,
     };
     while sent < a.end {
-        match session.read(sent, CATCH_UP) {
+        match session.read(sent, CATCH_UP.min((a.end - sent) as usize)) {
             Ok(data) if !data.is_empty() => {
                 let n = data.len() as u64;
                 if out.send(Frame::Output { stream, offset: sent, data }).await.is_err() {
@@ -402,8 +421,13 @@ async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mps
             }
         }
     }
+    let exited = |exit: Exit| event("exited", json!({ "stream": stream, "code": exit.code, "signal": exit.signal }));
+    let mut told_exit = false;
     if let Some(exit) = a.exited.take() {
-        let _ = out.send(event("exited", json!({ "stream": stream, "code": exit.code, "signal": exit.signal }))).await;
+        told_exit = true;
+        if out.send(exited(exit)).await.is_err() {
+            return;
+        }
     }
     loop {
         let frame = match a.events.recv().await {
@@ -428,12 +452,26 @@ async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mps
             }
             Ok(Event::Viewers(viewers)) => event("viewers", json!({ "stream": stream, "viewers": viewers })),
             Ok(Event::Exited(exit)) => {
-                event("exited", json!({ "stream": stream, "code": exit.code, "signal": exit.signal }))
+                if told_exit {
+                    continue;
+                }
+                told_exit = true;
+                exited(exit)
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
+                // The events missed may include the exit, so say it again if the session ended.
                 let (at, data) = session.snapshot();
                 sent = at;
-                Frame::Screen { stream, offset: at, data }
+                if out.send(Frame::Screen { stream, offset: at, data }).await.is_err() {
+                    return;
+                }
+                match session.view() {
+                    SessionView { state: State::Ended, exit: Some(exit), .. } if !told_exit => {
+                        told_exit = true;
+                        exited(exit)
+                    }
+                    _ => continue,
+                }
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
@@ -443,6 +481,20 @@ async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mps
     }
 }
 
+/// Takes `state/lock`, which the system lets go of when this process ends however it ends.
+fn lock_state(state: &Path) -> anyhow::Result<fs::File> {
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(state.join("lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock(2) on a descriptor we own; it touches no memory.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            anyhow::bail!("another krnld is using {}", state.display());
+        }
+    }
+    Ok(file)
+}
+
 /// Listens on the local socket. Refuses to start if another krnld already answers there, and
 /// refuses any peer that is not this user.
 #[cfg(unix)]
@@ -450,8 +502,7 @@ pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = socket.parent().ok_or_else(|| anyhow::anyhow!("no folder for {}", socket.display()))?;
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    crate::paths::private_dir(dir)?;
     if socket.exists() {
         if std::os::unix::net::UnixStream::connect(socket).is_ok() {
             anyhow::bail!("krnld is already running at {}", socket.display());

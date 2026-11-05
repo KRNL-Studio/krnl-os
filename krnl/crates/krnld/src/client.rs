@@ -88,10 +88,7 @@ impl Client {
 
     #[cfg(unix)]
     pub async fn connect(socket: &std::path::Path, viewer: Viewer, client: &str) -> anyhow::Result<Client> {
-        let io = tokio::net::UnixStream::connect(socket)
-            .await
-            .map_err(|e| anyhow::anyhow!("could not reach krnld at {}: {e}", socket.display()))?;
-        Ok(Client::over(io, viewer, client).await?)
+        Ok(Client::over(connect_local(socket).await?, viewer, client).await?)
     }
 
     /// Sends a request without waiting for its reply, which is dropped.
@@ -126,4 +123,18 @@ impl Client {
     pub async fn next(&mut self) -> Option<Frame> {
         self.incoming.recv().await
     }
+}
+
+/// Connects to the krnld socket at `socket`, and checks the process listening there is this
+/// user's: a socket someone else put in its place is never sent input.
+#[cfg(unix)]
+pub async fn connect_local(socket: &std::path::Path) -> anyhow::Result<tokio::net::UnixStream> {
+    let io = tokio::net::UnixStream::connect(socket)
+        .await
+        .map_err(|e| anyhow::anyhow!("could not reach krnld at {}: {e}", socket.display()))?;
+    let owner = io.peer_cred().map_err(|e| anyhow::anyhow!("could not tell who runs {}: {e}", socket.display()))?;
+    if owner.uid() != crate::paths::uid() {
+        anyhow::bail!("the socket at {} belongs to another user", socket.display());
+    }
+    Ok(io)
 }

@@ -111,9 +111,7 @@ mod unix {
                 }
             }
             "pipe" => {
-                let mut socket = tokio::net::UnixStream::connect(&dirs.socket)
-                    .await
-                    .with_context(|| format!("no krnld is running at {}", dirs.socket.display()))?;
+                let mut socket = krnld::client::connect_local(&dirs.socket).await?;
                 let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
                 tokio::io::copy_bidirectional(&mut stdio, &mut socket).await?;
                 Ok(())

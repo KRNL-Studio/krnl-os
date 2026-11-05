@@ -30,6 +30,14 @@ const READ_CHUNK: usize = 64 * 1024;
 const INPUT_QUEUE: usize = 256;
 /// How long an exited process's last output has to arrive before the session says it ended.
 const DRAIN: Duration = Duration::from_secs(1);
+/// The largest terminal a viewer may ask for. It bounds the emulator's memory (with its
+/// scrollback, a few tens of MB) and keeps a plain-text screen within one frame.
+pub const MAX_COLS: u16 = 500;
+pub const MAX_ROWS: u16 = 200;
+
+fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS))
+}
 
 /// What an attachment hears, in the order it happened.
 #[derive(Debug, Clone)]
@@ -61,12 +69,17 @@ pub struct Session {
     events: broadcast::Sender<Event>,
     changes: broadcast::Sender<SessionView>,
     pty: Mutex<Option<Pty>>,
+    /// Held while `session.json` is written, so saves never interleave and the last one written
+    /// is the newest.
+    saving: Mutex<()>,
 }
 
 struct Pty {
     master: Box<dyn MasterPty + Send>,
     input: std_mpsc::SyncSender<Vec<u8>>,
-    /// The process group the session's process leads (it starts a new session on the PTY).
+    /// The process group the session's process leads (it starts a new session on the PTY). Set
+    /// to None, under this lock, once the process has exited and before it is reaped, so no
+    /// signal can reach a group id the system has handed to someone else.
     group: Option<i32>,
 }
 
@@ -106,8 +119,42 @@ impl Session {
         cmd: Command,
         changes: broadcast::Sender<SessionView>,
     ) -> anyhow::Result<Arc<Session>> {
-        let size = PtySize { rows: cmd.rows.max(1), cols: cmd.cols.max(1), pixel_width: 0, pixel_height: 0 };
+        let (cols, rows) = clamp_size(cmd.cols, cmd.rows);
+        let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
+        fs::create_dir_all(&dir)?;
+        let log = OutputLog::create(&dir.join("out"), Limits::default())?;
         let pair = native_pty_system().openpty(size)?;
+        let reader = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
+        let view = SessionView {
+            id: id.clone(),
+            title: cmd.title.clone(),
+            kind: cmd.kind,
+            run: cmd.run.clone(),
+            cwd: cmd.cwd.to_string_lossy().into_owned(),
+            pid: None,
+            state: State::Running,
+            exit: None,
+            cols,
+            rows,
+            started_at: now_ms(),
+            ended_at: None,
+            end: 0,
+            viewers: 0,
+        };
+        let (input, input_rx) = std_mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE);
+        let session = Arc::new(Session {
+            id: id.clone(),
+            inner: Mutex::new(Inner { view, log, screen: Some(Screen::new(rows, cols)), viewers: Vec::new() }),
+            dir,
+            events: broadcast::channel(EVENTS).0,
+            changes,
+            pty: Mutex::new(None),
+            saving: Mutex::new(()),
+        });
+        // Nothing has started yet, so a session that cannot be saved is refused cleanly.
+        session.persist()?;
+
         let mut builder = CommandBuilder::new(&cmd.program);
         builder.args(&cmd.args);
         builder.cwd(&cmd.cwd);
@@ -120,67 +167,21 @@ impl Session {
         let mut child =
             pair.slave.spawn_command(builder).map_err(|e| anyhow::anyhow!("could not start {}: {e}", cmd.program))?;
         drop(pair.slave);
-        let reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
         let pid = child.process_id();
+        let mut killer = child.clone_killer();
+        *lock(&session.pty) = Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) });
+        lock(&session.inner).view.pid = pid;
 
-        fs::create_dir_all(&dir)?;
-        let view = SessionView {
-            id: id.clone(),
-            title: cmd.title.clone(),
-            kind: cmd.kind,
-            run: cmd.run.clone(),
-            cwd: cmd.cwd.to_string_lossy().into_owned(),
-            pid,
-            state: State::Running,
-            exit: None,
-            cols: size.cols,
-            rows: size.rows,
-            started_at: now_ms(),
-            ended_at: None,
-            end: 0,
-            viewers: 0,
-        };
-        let (input, input_rx) = std_mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE);
-        let session = Arc::new(Session {
-            id,
-            inner: Mutex::new(Inner {
-                view,
-                log: OutputLog::create(&dir.join("out"), Limits::default())?,
-                screen: Some(Screen::new(size.rows, size.cols)),
-                viewers: Vec::new(),
-            }),
-            dir,
-            events: broadcast::channel(EVENTS).0,
-            changes,
-            pty: Mutex::new(Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) })),
-        });
-        session.persist(&lock(&session.inner).view);
-        let _ = session.changes.send(session.view());
-
+        // From here the process runs, so every failure stops it again: a spawn that reports an
+        // error has nothing left running that could do its work a second time. The wait thread
+        // starts first, so it is there to reap the process whatever happens next.
         let (drained, drained_rx) = std_mpsc::channel::<()>();
         let s = session.clone();
-        std::thread::Builder::new().name(format!("krnld-read-{}", s.id)).spawn(move || {
-            let mut reader = reader;
-            let mut buf = vec![0u8; READ_CHUNK];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => s.on_output(&buf[..n]),
-                }
+        let waiting = std::thread::Builder::new().name(format!("krnld-wait-{id}")).spawn(move || {
+            wait_without_reaping(pid);
+            if let Some(pty) = lock(&s.pty).as_mut() {
+                pty.group = None;
             }
-            let _ = drained.send(());
-        })?;
-        std::thread::Builder::new().name(format!("krnld-input-{}", session.id)).spawn(move || {
-            let mut writer = writer;
-            for data in input_rx {
-                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
-                    break;
-                }
-            }
-        })?;
-        let s = session.clone();
-        std::thread::Builder::new().name(format!("krnld-wait-{}", s.id)).spawn(move || {
             let status = child.wait();
             let _ = drained_rx.recv_timeout(DRAIN);
             let exit = match status {
@@ -191,15 +192,62 @@ impl Session {
                 Err(_) => Exit { code: None, signal: None },
             };
             s.on_exit(exit);
-        })?;
+        });
+        if let Err(e) = waiting {
+            let _ = killer.kill();
+            session.stop_now();
+            return Err(e.into());
+        }
+        let s = session.clone();
+        let reading = std::thread::Builder::new().name(format!("krnld-read-{id}")).spawn(move || {
+            let mut reader = reader;
+            let mut buf = vec![0u8; READ_CHUNK];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => s.on_output(&buf[..n]),
+                }
+            }
+            let _ = drained.send(());
+        });
+        let typing = reading.and_then(|_| {
+            std::thread::Builder::new().name(format!("krnld-input-{id}")).spawn(move || {
+                let mut writer = writer;
+                for data in input_rx {
+                    if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        if let Err(e) = typing {
+            session.stop_now();
+            return Err(e.into());
+        }
+        if let Err(e) = session.persist() {
+            tracing::warn!(session = %id, "could not save the session: {e}");
+        }
+        let _ = session.changes.send(session.view());
         Ok(session)
+    }
+
+    /// Kills the session's process group at once (a spawn that failed part-way).
+    fn stop_now(&self) {
+        #[cfg(unix)]
+        if let Some(group) = lock(&self.pty).as_ref().and_then(|p| p.group) {
+            // SAFETY: kill(2) with a negative pid signals that process group and touches no memory.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
     }
 
     /// A session left on disk by an earlier krnld. One still marked running was cut off when
     /// that krnld stopped (its PTY closed with it), so it is ended with no known exit.
     pub fn load(dir: PathBuf, changes: broadcast::Sender<SessionView>) -> Option<Arc<Session>> {
         let mut view: SessionView = serde_json::from_slice(&fs::read(dir.join("session.json")).ok()?).ok()?;
-        let log = OutputLog::open(&dir.join("out"), Limits::default()).ok()?;
+        let mut log = OutputLog::open(&dir.join("out"), Limits::default()).ok()?;
+        // Bytes the disk refused at the very end are a gap the pieces do not show: the saved end
+        // keeps offsets from going backwards for a viewer that had already seen them.
+        log.extend_to(view.end);
         view.end = log.end();
         view.viewers = 0;
         let cut_off = view.state == State::Running;
@@ -215,9 +263,12 @@ impl Session {
             events: broadcast::channel(EVENTS).0,
             changes,
             pty: Mutex::new(None),
+            saving: Mutex::new(()),
         });
         if cut_off {
-            session.persist(&lock(&session.inner).view);
+            if let Err(e) = session.persist() {
+                tracing::warn!(session = %session.id, "could not save the session: {e}");
+            }
         }
         Some(session)
     }
@@ -230,13 +281,19 @@ impl Session {
         lock(&self.inner).view.clone()
     }
 
-    fn persist(&self, view: &SessionView) {
+    /// Writes the session as it is now to `session.json`, atomically. Saves are serialised and
+    /// each reads the view once it holds the lock, so a slow save never puts back an older state.
+    fn persist(&self) -> io::Result<()> {
+        let _saving = lock(&self.saving);
+        let view = self.view();
         let tmp = self.dir.join("session.json.tmp");
-        let written = serde_json::to_vec_pretty(view)
-            .map_err(io::Error::other)
-            .and_then(|bytes| fs::write(&tmp, bytes))
-            .and_then(|_| fs::rename(&tmp, self.dir.join("session.json")));
-        if let Err(e) = written {
+        let bytes = serde_json::to_vec_pretty(&view).map_err(io::Error::other)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, self.dir.join("session.json"))
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.persist() {
             tracing::warn!(session = %self.id, "could not save the session: {e}");
         }
     }
@@ -252,29 +309,33 @@ impl Session {
     }
 
     fn on_exit(&self, exit: Exit) {
-        let view = {
+        {
             let mut inner = lock(&self.inner);
             inner.view.state = State::Ended;
             inner.view.exit = Some(exit.clone());
             inner.view.ended_at = Some(now_ms());
             let _ = self.events.send(Event::Exited(exit));
-            inner.view.clone()
-        };
-        self.persist(&view);
+        }
+        self.save();
         *lock(&self.pty) = None;
-        let _ = self.changes.send(view);
+        let _ = self.changes.send(self.view());
     }
 
     fn screen_of(inner: &mut Inner) -> &mut Screen {
         if inner.screen.is_none() {
             let mut screen = Screen::new(inner.view.rows, inner.view.cols);
             let mut at = inner.log.start();
-            while let Ok(data) = inner.log.read(at, READ_CHUNK) {
-                if data.is_empty() {
-                    break;
+            while at < inner.log.end() {
+                match inner.log.read(at, READ_CHUNK) {
+                    Ok(data) if !data.is_empty() => {
+                        screen.process(&data);
+                        at += data.len() as u64;
+                    }
+                    _ => match inner.log.next_kept(at) {
+                        Some(next) => at = next,
+                        None => break,
+                    },
                 }
-                screen.process(&data);
-                at += data.len() as u64;
             }
             inner.screen = Some(screen);
         }
@@ -347,27 +408,26 @@ impl Session {
         }
     }
 
+    /// Resizes the PTY and the screen together, holding the session's lock so no output is fed
+    /// to the screen between the two and two resizes cannot cross.
     pub fn resize(&self, cols: u16, rows: u16, by: &str) -> Result<(), ProtoError> {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let (cols, rows) = clamp_size(cols, rows);
         {
+            let mut inner = lock(&self.inner);
             let pty = lock(&self.pty);
             let pty = pty.as_ref().ok_or_else(|| ProtoError::new(Code::Gone, "The session has ended."))?;
             pty.master
                 .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
                 .map_err(|e| ProtoError::new(Code::BadRequest, format!("could not resize: {e}")))?;
-        }
-        let view = {
-            let mut inner = lock(&self.inner);
             if let Some(screen) = inner.screen.as_mut() {
                 screen.resize(rows, cols);
             }
             inner.view.cols = cols;
             inner.view.rows = rows;
             let _ = self.events.send(Event::Resized { cols, rows, by: by.to_string() });
-            inner.view.clone()
-        };
-        self.persist(&view);
-        let _ = self.changes.send(view);
+        }
+        self.save();
+        let _ = self.changes.send(self.view());
         Ok(())
     }
 
@@ -398,23 +458,36 @@ impl Session {
     }
 
     /// Ends the session: hang up, then terminate after 5 s, then kill after 10 s, stopping as
-    /// soon as the process has gone. Safe to call twice.
+    /// soon as the process has gone. Safe to call twice. Each signal is sent under the lock the
+    /// wait thread clears the group under, so none can reach a reused group id.
     pub async fn end(self: &Arc<Self>) {
         #[cfg(unix)]
-        {
-            let group = match lock(&self.pty).as_ref() {
-                Some(pty) => pty.group,
-                None => return,
+        for (wait, sig) in [(0, libc::SIGHUP), (5, libc::SIGTERM), (5, libc::SIGKILL)] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let pty = lock(&self.pty);
+            let Some(group) = pty.as_ref().and_then(|p| p.group) else { return };
+            // SAFETY: as in `signal`.
+            unsafe { libc::kill(-group, sig) };
+        }
+    }
+}
+
+/// Blocks until process `pid` has exited, without reaping it: until it is reaped its id, and so
+/// its process group's id, cannot be given to another process.
+fn wait_without_reaping(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        loop {
+            // SAFETY: waitid(2) writes only into `info`, which we own.
+            let done = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
             };
-            let Some(group) = group else { return };
-            for (wait, sig) in [(0, libc::SIGHUP), (5, libc::SIGTERM), (5, libc::SIGKILL)] {
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                if !self.running() {
-                    return;
-                }
-                // SAFETY: as in `signal`.
-                unsafe { libc::kill(-group, sig) };
+            if done == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return;
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = pid;
 }

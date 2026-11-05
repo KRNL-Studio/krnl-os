@@ -74,6 +74,19 @@ impl OutputLog {
         self.end
     }
 
+    /// Moves the end on to `end` if it is further, leaving a gap: bytes counted but never kept.
+    pub fn extend_to(&mut self, end: u64) {
+        if end > self.end {
+            self.end = end;
+            self.file = None;
+        }
+    }
+
+    /// Where kept output resumes after a gap at `at`: the start of the next piece.
+    pub fn next_kept(&self, at: u64) -> Option<u64> {
+        self.pieces.iter().map(|p| p.start).find(|&start| start > at)
+    }
+
     /// Appends `data` and returns the offset of its first byte. Offsets advance even when the
     /// disk refuses the bytes: what did not reach the disk is a gap, which `read` refuses, so a
     /// viewer is shown a screen there instead of bytes at the wrong offset.
@@ -207,6 +220,21 @@ mod tests {
         assert_eq!((log.start(), log.end()), (8, 14));
         assert_eq!(log.append(b"ee"), 14);
         assert_eq!(log.read(12, 100).unwrap(), b"ddee");
+    }
+
+    #[test]
+    fn a_gap_at_the_end_survives_reopening_when_its_end_was_saved() {
+        let d = dir();
+        let mut log = OutputLog::create(&d.0, Limits { piece: 8, total: 64 }).unwrap();
+        log.append(b"kept");
+        let mut back = OutputLog::open(&d.0, Limits { piece: 8, total: 64 }).unwrap();
+        back.extend_to(10);
+        assert_eq!((back.start(), back.end()), (0, 10));
+        assert_eq!(back.read(0, 100).unwrap(), b"kept");
+        assert!(back.read(4, 100).is_err(), "the refused bytes are a gap");
+        assert_eq!(back.append(b"more"), 10, "offsets go on from the saved end");
+        assert_eq!(back.read(10, 100).unwrap(), b"more");
+        assert_eq!(back.next_kept(4), Some(10));
     }
 
     #[test]

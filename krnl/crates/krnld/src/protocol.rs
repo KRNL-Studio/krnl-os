@@ -113,21 +113,31 @@ fn with_offset(kind: u8, stream: u32, offset: u64, data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// The stream broke, or a length no frame may have arrived: nothing after it can be trusted.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// A whole frame arrived that could not be read. The next one still can.
+    #[error("{0}")]
+    Garbled(FrameError),
+}
+
 /// The next frame on a byte stream, or `None` when the other side closed it cleanly.
-pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Frame>> {
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>, ReadError> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     }
     let len = u32::from_be_bytes(len) as usize;
     if len == 0 || len > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")).into());
     }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload).await?;
-    Frame::decode(&payload).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Frame::decode(&payload).map(Some).map_err(ReadError::Garbled)
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> io::Result<()> {
@@ -396,7 +406,7 @@ mod tests {
     async fn an_oversized_length_is_refused_before_reading_it() {
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_all(&((MAX_FRAME as u32) + 1).to_be_bytes()).await.unwrap();
-        assert_eq!(read_frame(&mut b).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(read_frame(&mut b).await, Err(ReadError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
     }
 
     #[test]
