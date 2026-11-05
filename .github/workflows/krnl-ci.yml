@@ -131,9 +131,16 @@ jobs:
         working-directory: krnl
         shell: pwsh
     steps:
+      # hub/server/engine/nul.test.ts is a reserved name on Windows, and Git refuses to check out a
+      # tree that holds it. Only krnl/ is checked out, so that file is never written, and Git is told
+      # not to refuse the tree. Nothing is lost: the pull request's own build scripts run here anyway.
+      - name: Let Git check out a tree with Windows-reserved names
+        working-directory: .
+        run: git config --global core.protectNTFS false
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          sparse-checkout: krnl
       - name: Read the Rust version
         id: rust
         run: |
@@ -147,7 +154,9 @@ jobs:
       # Git for Windows ships.
       - name: Use Strawberry Perl for OpenSSL
         run: |
-          if (Test-Path C:\Strawberry\perl\bin\perl.exe) { "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" >> $env:GITHUB_ENV }
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path $perl)) { throw "Strawberry Perl is not at $perl on this runner image" }
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: krnl
