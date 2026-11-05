@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use russh::client::{self, Handle};
 use russh::keys::agent::client::AgentClient;
-use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{load_secret_key, Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -70,6 +70,8 @@ pub struct Target {
     pub known_hosts: Vec<PathBuf>,
     pub hash_known_hosts: bool,
     pub host_key_alias: Option<String>,
+    /// OpenSSH's `RevokedHostKeys`: a file of keys no host may use.
+    pub revoked: Option<PathBuf>,
     pub agent: Option<PathBuf>,
     /// A command whose standard input and output carry the connection (ProxyCommand, or
     /// ProxyJump made into one), run without a shell unless the config asked for one.
@@ -101,18 +103,93 @@ pub async fn connect(alias: &str, viewer: Viewer, client: &str, o: &Options) -> 
     let unanswered = |e: russh::Error| SshError::NoAnswer { host: target.host.clone(), why: e.to_string() };
     let channel = session.channel_open_session().await.map_err(unanswered)?;
     channel.exec(true, o.command.as_str()).await.map_err(unanswered)?;
-    match Client::over(channel.into_stream(), viewer, client).await {
+    let (io, ending) = Ending::watch(channel);
+    match Client::over(io, viewer, client).await {
         Ok(c) => Ok(c.keeping(session)),
-        Err(e) => Err(diagnose(&session, &target, &o.command, e).await),
+        Err(e) => Err(ending.why(&target.host, e).await),
     }
+}
+
+/// How the command on the other machine ended, read from its own channel: its exit status and
+/// what it printed to standard error. The command runs once, so a failed hello is explained
+/// without running it again.
+struct Ending {
+    said: Arc<Mutex<(Option<u32>, Vec<u8>)>>,
+    done: tokio::task::JoinHandle<()>,
+}
+
+/// How much of the command's standard error is kept to explain a failure.
+const STDERR_KEPT: usize = 16 * 1024;
+
+impl Ending {
+    /// The channel's standard input and output as one stream, and what will say how it ended.
+    fn watch(channel: russh::Channel<client::Msg>) -> (tokio::io::DuplexStream, Ending) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut read, write) = channel.split();
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (mut from_us, mut to_us) = tokio::io::split(theirs);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 32 * 1024];
+            while let Ok(n @ 1..) = from_us.read(&mut buf).await {
+                if write.data(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = write.eof().await;
+        });
+        let said = Arc::new(Mutex::new((None, Vec::new())));
+        let keep = said.clone();
+        let done = tokio::spawn(async move {
+            while let Some(msg) = read.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if to_us.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        let mut s = lock(&keep);
+                        let room = STDERR_KEPT.saturating_sub(s.1.len());
+                        s.1.extend_from_slice(&data[..data.len().min(room)]);
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => lock(&keep).0 = Some(exit_status),
+                    ChannelMsg::Eof => {
+                        let _ = to_us.shutdown().await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (ours, Ending { said, done })
+    }
+
+    async fn why(self, host: &str, e: ClientError) -> SshError {
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.done).await;
+        let (code, err) = lock(&self.said).clone();
+        let said = String::from_utf8_lossy(&err).trim().to_string();
+        let host = host.to_string();
+        match code {
+            Some(127) => SshError::NoHelper { host },
+            _ if !said.is_empty() => SshError::NoAnswer { host, why: said },
+            _ => SshError::NoAnswer { host, why: e.to_string() },
+        }
+    }
+}
+
+/// Whether `s` can go into a shell command or an ssh destination as it is: letters, digits and
+/// `._-@:`, and not starting with `-`.
+fn plain(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-@:".contains(c))
 }
 
 impl Target {
     /// Asks the system's `ssh -G` how it would reach `alias`, so ~/.ssh/config (with its Host and
     /// Match blocks, includes and defaults) means what it means to `ssh`.
     pub async fn resolve(alias: &str, config: Option<&Path>) -> Result<Target, SshError> {
-        if alias.is_empty() || alias.starts_with('-') || alias.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(SshError::Config(format!("{alias:?} is not a machine name")));
+        if !plain(alias) {
+            return Err(SshError::Config(format!(
+                "{alias:?} is not a machine name krnld takes: use letters, digits and . _ - @ : only"
+            )));
         }
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.arg("-G");
@@ -126,11 +203,13 @@ impl Target {
             let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(SshError::Config(format!("ssh could not read the config for {alias}: {why}")));
         }
-        Target::parse(&String::from_utf8_lossy(&out.stdout), config)
+        Target::parse(alias, &String::from_utf8_lossy(&out.stdout), config)
     }
 
-    /// Reads `ssh -G`'s output: one lower-case option and its value a line.
-    pub fn parse(text: &str, config: Option<&Path>) -> Result<Target, SshError> {
+    /// Reads `ssh -G`'s output for `alias`: one lower-case option and its value a line. Settings
+    /// that change which host keys are trusted and that krnld cannot follow are refused rather
+    /// than ignored.
+    pub fn parse(alias: &str, text: &str, config: Option<&Path>) -> Result<Target, SshError> {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let mut t = Target {
             host: String::new(),
@@ -141,10 +220,11 @@ impl Target {
             known_hosts: Vec::new(),
             hash_known_hosts: false,
             host_key_alias: None,
+            revoked: None,
             agent: std::env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty()).map(PathBuf::from),
             proxy: None,
         };
-        let (mut user_files, mut global_files) = (Vec::new(), Vec::new());
+        let (mut host_files, mut identity_files) = (Vec::new(), Vec::new());
         let (mut proxy_command, mut proxy_jump) = (None, None);
         for line in text.lines() {
             let Some((option, value)) = line.split_once(' ') else { continue };
@@ -153,10 +233,16 @@ impl Target {
                 "hostname" => t.host = value.to_string(),
                 "port" => t.port = value.parse().map_err(|_| SshError::Config(format!("port {value:?}")))?,
                 "user" => t.user = value.to_string(),
-                "identityfile" => t.identities.push(expand(value, &home)),
+                "identityfile" => identity_files.push(value.to_string()),
                 "identitiesonly" => t.identities_only = value == "yes",
-                "userknownhostsfile" => user_files.extend(value.split_whitespace().map(|f| expand(f, &home))),
-                "globalknownhostsfile" => global_files.extend(value.split_whitespace().map(|f| expand(f, &home))),
+                "userknownhostsfile" | "globalknownhostsfile" | "revokedhostkeys" => {
+                    host_files.push((option.to_string(), value.to_string()))
+                }
+                "knownhostscommand" if value != "none" => {
+                    return Err(SshError::Config(format!(
+                        "the ssh config for {alias} gets host keys from a KnownHostsCommand, which krnld does not run yet"
+                    )));
+                }
                 "hashknownhosts" => t.hash_known_hosts = value == "yes",
                 "hostkeyalias" => t.host_key_alias = Some(value.to_string()),
                 "identityagent" => {
@@ -165,7 +251,7 @@ impl Target {
                         "SSH_AUTH_SOCK" => t.agent.take(),
                         v => match v.strip_prefix('$') {
                             Some(var) => std::env::var_os(var).filter(|s| !s.is_empty()).map(PathBuf::from),
-                            None => Some(expand(v, &home)),
+                            None => Some(tilde(v, &home)),
                         },
                     }
                 }
@@ -177,17 +263,20 @@ impl Target {
         if t.host.is_empty() || t.user.is_empty() {
             return Err(SshError::Config("ssh gave no host name or user".into()));
         }
+        let tokens = Tokens { host: &t.host, port: t.port, user: &t.user, alias, home: &home };
+        t.identities = identity_files.iter().map(|f| tokens.path(f)).collect();
+        let (mut user_files, mut global_files, mut revoked) = (Vec::new(), Vec::new(), None);
+        for (option, value) in &host_files {
+            let files = full_paths(option, value, &tokens)?;
+            match option.as_str() {
+                "userknownhostsfile" => user_files = files,
+                "globalknownhostsfile" => global_files = files,
+                _ => revoked = files.into_iter().next(),
+            }
+        }
         t.known_hosts = user_files.into_iter().chain(global_files).collect();
         t.proxy = match (proxy_command, proxy_jump) {
-            (Some(command), _) => {
-                let expanded = command
-                    .replace("%%", "\0")
-                    .replace("%h", &t.host)
-                    .replace("%p", &t.port.to_string())
-                    .replace("%r", &t.user)
-                    .replace('\0', "%");
-                Some(vec!["sh".into(), "-c".into(), format!("exec {expanded}")])
-            }
+            (Some(command), _) => Some(vec!["sh".into(), "-c".into(), format!("exec {}", tokens.command(&command)?)]),
             (None, Some(jumps)) => {
                 let mut hops: Vec<&str> = jumps.split(',').collect();
                 let last = hops.pop().unwrap_or_default();
@@ -198,31 +287,112 @@ impl Target {
                 if !hops.is_empty() {
                     argv.extend(["-J".into(), hops.join(",")]);
                 }
-                argv.extend(["-W".into(), format!("[{}]:{}", t.host, t.port), "--".into(), last.into()]);
+                // A destination with a port has to be a URI: `ssh host:2200` reads the port as
+                // part of the name.
+                let last = match last.rsplit_once(':') {
+                    Some((_, port)) if port.parse::<u16>().is_ok() && !last.contains("://") => format!("ssh://{last}"),
+                    _ => last.to_string(),
+                };
+                argv.extend(["-W".into(), format!("[{}]:{}", t.host, t.port), "--".into(), last]);
                 Some(argv)
             }
             (None, None) => None,
         };
+        t.revoked = revoked;
         Ok(t)
     }
 }
 
-/// `~` and the tokens OpenSSH allows in a key file's name.
-fn expand(path: &str, home: &Path) -> PathBuf {
-    let path = match path.strip_prefix("~/") {
-        Some(rest) => return home.join(rest),
-        None => path,
-    };
-    PathBuf::from(path.replace("%d", &home.to_string_lossy()))
+fn tilde(path: &str, home: &Path) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// The files a known_hosts or revoked keys setting names. `none` names none. `ssh -G` prints
+/// them on one line without quotes, so a name with a space in it cannot be told from two; every
+/// file has to be a full path, which refuses that case and any file named relative to wherever
+/// krnld happens to run.
+fn full_paths(option: &str, value: &str, tokens: &Tokens) -> Result<Vec<PathBuf>, SshError> {
+    if value == "none" {
+        return Ok(Vec::new());
+    }
+    value
+        .split_whitespace()
+        .map(|f| match tokens.path(f) {
+            p if p.is_absolute() => Ok(p),
+            _ => Err(SshError::Config(format!(
+                "krnld cannot tell which files {option} {value:?} names: each has to be a full path with no spaces"
+            ))),
+        })
+        .collect()
+}
+
+/// The values OpenSSH fills in for `%` tokens, each filled in once, in one pass.
+struct Tokens<'a> {
+    host: &'a str,
+    port: u16,
+    user: &'a str,
+    alias: &'a str,
+    home: &'a Path,
+}
+
+impl Tokens<'_> {
+    fn fill(&self, text: &str, value: &dyn Fn(&str) -> Result<String, SshError>) -> Result<String, SshError> {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('%') | None => out.push('%'),
+                Some('h') => out.push_str(&value(self.host)?),
+                Some('p') => out.push_str(&self.port.to_string()),
+                Some('r') => out.push_str(&value(self.user)?),
+                Some('n') => out.push_str(&value(self.alias)?),
+                Some('d') => out.push_str(&self.home.display().to_string()),
+                Some('u') => out.push_str(&std::env::var("USER").unwrap_or_default()),
+                Some('i') => out.push_str(&crate::paths::uid().to_string()),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A proxy command with its tokens filled in. It runs in a shell, so a host, user or name
+    /// that is not plain (they can come from the name krnld was given) is refused rather than
+    /// put in it.
+    fn command(&self, command: &str) -> Result<String, SshError> {
+        self.fill(command, &|v| match plain(v) {
+            true => Ok(v.to_string()),
+            false => Err(SshError::Config(format!("krnld will not put {v:?} into a proxy command"))),
+        })
+    }
+
+    /// A key file's name, with `~` and its tokens filled in.
+    fn path(&self, path: &str) -> PathBuf {
+        let path = tilde(path, self.home).display().to_string();
+        PathBuf::from(self.fill(&path, &|v: &str| Ok(v.to_string())).unwrap_or(path))
+    }
 }
 
 /// The SSH connection, signed in.
 async fn open(t: &Target, o: &Options) -> Result<Handle<Checker>, SshError> {
     let refusal = Arc::new(Mutex::new(None));
+    let name = t.host_key_alias.clone().unwrap_or_else(|| known_hosts::name_for(&t.host, t.port));
+    let preferred =
+        russh::Preferred { key: known_first(&known_hosts::kinds(&t.known_hosts, &name)), ..Default::default() };
     let checker = Checker {
         host: t.host.clone(),
-        name: t.host_key_alias.clone().unwrap_or_else(|| known_hosts::name_for(&t.host, t.port)),
+        name,
         files: t.known_hosts.clone(),
+        revoked: t.revoked.clone(),
         hashed: t.hash_known_hosts,
         trust: o.trust.clone(),
         refusal: refusal.clone(),
@@ -231,6 +401,7 @@ async fn open(t: &Target, o: &Options) -> Result<Handle<Checker>, SshError> {
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        preferred,
         ..Default::default()
     });
     let unreachable = |why: String| SshError::Unreachable { host: t.host.clone(), why };
@@ -257,6 +428,19 @@ async fn open(t: &Target, o: &Options) -> Result<Handle<Checker>, SshError> {
     Ok(handle)
 }
 
+/// russh's host key kinds, with the kinds already filed for the host first, as `ssh` orders them:
+/// a host known by one kind of key is asked for that kind, so a second key it has is not taken for
+/// a changed one.
+fn known_first(kinds: &[Algorithm]) -> std::borrow::Cow<'static, [Algorithm]> {
+    let filed = |a: &Algorithm| {
+        kinds.iter().any(|k| k == a || matches!((k, a), (Algorithm::Rsa { .. }, Algorithm::Rsa { .. })))
+    };
+    let all = russh::Preferred::DEFAULT.key;
+    let (mut first, rest): (Vec<_>, Vec<_>) = all.iter().cloned().partition(|a| filed(a));
+    first.extend(rest);
+    first.into()
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -266,6 +450,7 @@ struct Checker {
     host: String,
     name: String,
     files: Vec<PathBuf>,
+    revoked: Option<PathBuf>,
     hashed: bool,
     trust: Option<String>,
     refusal: Arc<Mutex<Option<SshError>>>,
@@ -282,22 +467,33 @@ impl client::Handler for Checker {
         };
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let host = self.host.clone();
-        let refusal = match known_hosts::check(&self.files, &self.name, key) {
-            Verdict::Known => return Ok(true),
-            // Only a host never seen can be trusted this way; a changed key never can.
-            Verdict::Unknown if self.trust.as_deref() == Some(fingerprint.as_str()) => {
-                if let Some(file) = self.files.first() {
-                    if let Err(e) = known_hosts::add(file, &self.name, key, self.hashed) {
-                        tracing::warn!("could not add {} to {}: {e}", self.name, file.display());
-                    }
+        let mut verdict = match self.revoked.as_deref().map(|file| known_hosts::revoked(file, key)) {
+            Some(v @ (Verdict::Revoked { .. } | Verdict::Unreadable { .. })) => v,
+            _ => known_hosts::check(&self.files, &self.name, key),
+        };
+        // Only a host never seen can be trusted this way; a changed key never can. The files are
+        // checked again under a lock as the key is added.
+        if verdict == Verdict::Unknown && self.trust.as_deref() == Some(fingerprint.as_str()) {
+            verdict = match known_hosts::trust(&self.files, &self.name, key, self.hashed) {
+                Ok(Verdict::Unknown) => Verdict::Known,
+                Ok(v) => v,
+                Err(e) => {
+                    let why = format!("could not add {} to known_hosts: {e}", self.name);
+                    *lock(&self.refusal) = Some(SshError::Refused(why));
+                    return Ok(false);
                 }
-                return Ok(true);
-            }
+            };
+        }
+        let refusal = match verdict {
+            Verdict::Known => return Ok(true),
             Verdict::Unknown => SshError::UnknownHost { host, fingerprint },
             Verdict::Changed { file, line } => {
                 SshError::ChangedHost { host, fingerprint, file: file.display().to_string(), line }
             }
             Verdict::Revoked { file, line } => SshError::RevokedHost { host, file: file.display().to_string(), line },
+            Verdict::Unreadable { file, why } => {
+                SshError::Refused(format!("could not check the host key of {host}: {} {why}", file.display()))
+            }
         };
         *lock(&self.refusal) = Some(refusal);
         Ok(false)
@@ -307,19 +503,30 @@ impl client::Handler for Checker {
 /// Signs in with the ssh agent's keys, then with each key file that has no passphrase.
 async fn sign_in(h: &mut Handle<Checker>, t: &Target) -> Result<(), SshError> {
     let rsa = h.best_supported_rsa_hash().await.ok().flatten().flatten();
-    let wanted: Vec<PublicKey> = t
-        .identities
-        .iter()
-        .filter_map(|p| PublicKey::read_openssh_file(PathBuf::from(format!("{}.pub", p.display()))).ok())
-        .collect();
+    // An IdentityFile may name the private key, whose public half is beside it, or the public
+    // key itself, for a private key held only by the agent.
+    let public_half = |p: &PathBuf| match p.extension().is_some_and(|e| e == "pub") {
+        true => p.clone(),
+        false => PathBuf::from(format!("{}.pub", p.display())),
+    };
+    let wanted: Vec<PublicKey> =
+        t.identities.iter().filter_map(|p| PublicKey::read_openssh_file(public_half(p)).ok()).collect();
     let mut tried = Vec::new();
     if let Some(socket) = &t.agent {
         if let Ok(mut agent) = AgentClient::connect_uds(socket).await {
-            for id in agent.request_identities().await.unwrap_or_default() {
-                let key = id.public_key().into_owned();
-                if t.identities_only && !wanted.iter().any(|w| w.key_data() == key.key_data()) {
-                    continue;
-                }
+            // As `ssh` does: the agent's keys named by the config first, in the config's order,
+            // then (unless IdentitiesOnly) the rest in the agent's order.
+            let mut offered: Vec<(usize, PublicKey)> = agent
+                .request_identities()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| id.public_key().into_owned())
+                .map(|key| (wanted.iter().position(|w| w.key_data() == key.key_data()).unwrap_or(usize::MAX), key))
+                .filter(|(rank, _)| !t.identities_only || *rank != usize::MAX)
+                .collect();
+            offered.sort_by_key(|(rank, _)| *rank);
+            for (_, key) in offered {
                 tried.push(format!("the ssh agent's {}", key.fingerprint(HashAlg::Sha256)));
                 if let Ok(r) = h.authenticate_publickey_with(&t.user, key, rsa, &mut agent).await {
                     if r.success() {
@@ -330,7 +537,7 @@ async fn sign_in(h: &mut Handle<Checker>, t: &Target) -> Result<(), SshError> {
         }
     }
     let mut locked = Vec::new();
-    for path in t.identities.iter().filter(|p| p.is_file()) {
+    for path in t.identities.iter().filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "pub")) {
         let Ok(key) = load_secret_key(path, None) else {
             locked.push(path.display().to_string());
             continue;
@@ -354,31 +561,6 @@ async fn sign_in(h: &mut Handle<Checker>, t: &Target) -> Result<(), SshError> {
         why.push_str(&format!(". {} need a passphrase: add them to your ssh agent", locked.join(", ")));
     }
     Err(SshError::Refused(why))
-}
-
-/// Why the krnld there did not say hello: runs the command once more and reads its exit status
-/// and what it printed to standard error.
-async fn diagnose(h: &Handle<Checker>, t: &Target, command: &str, e: ClientError) -> SshError {
-    let probe = async {
-        let mut channel = h.channel_open_session().await.ok()?;
-        channel.exec(true, command).await.ok()?;
-        channel.eof().await.ok()?;
-        let (mut code, mut err) = (None, Vec::new());
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
-                _ => {}
-            }
-        }
-        Some((code, String::from_utf8_lossy(&err).trim().to_string()))
-    };
-    let host = t.host.clone();
-    match tokio::time::timeout(Duration::from_secs(5), probe).await {
-        Ok(Some((Some(127), _))) => SshError::NoHelper { host },
-        Ok(Some((_, why))) if !why.is_empty() => SshError::NoAnswer { host, why },
-        _ => SshError::NoAnswer { host, why: e.to_string() },
-    }
 }
 
 /// The standard input and output of a proxy command, as one stream. The command is killed when
@@ -431,30 +613,68 @@ mod tests {
 
     #[test]
     fn ssh_g_says_where_the_machine_is_and_how_to_trust_and_sign_in() {
-        let t = Target::parse(G, None).unwrap();
+        let t = Target::parse("box", &format!("{G}identityfile ~/.ssh/%h-%r\n"), None).unwrap();
         let home = PathBuf::from(std::env::var("HOME").unwrap());
         assert_eq!((t.host.as_str(), t.port, t.user.as_str()), ("box.lan", 2222, "ada"));
-        assert_eq!(t.identities, vec![home.join(".ssh/id_ed25519"), home.join(".ssh/work")]);
+        let keys = [home.join(".ssh/id_ed25519"), home.join(".ssh/work"), home.join(".ssh/box.lan-ada")];
+        assert_eq!(t.identities, keys);
         assert!(t.identities_only && t.hash_known_hosts);
         let files: Vec<&str> = t.known_hosts.iter().map(|p| p.to_str().unwrap()).collect();
         assert_eq!(files, ["/home/ada/.ssh/known_hosts", "/home/ada/.ssh/known_hosts2", "/etc/ssh/ssh_known_hosts"]);
-        assert_eq!((t.agent, t.proxy), (None, None));
+        assert_eq!((t.agent, t.proxy, t.revoked), (None, None, None));
     }
 
     #[test]
-    fn a_jump_host_becomes_ssh_dash_w_and_a_proxy_command_has_its_tokens_filled() {
-        let jumped = Target::parse(&format!("{G}proxyjump me@j1,j2:2200\n"), Some(Path::new("/c"))).unwrap();
-        let argv = ["ssh", "-F", "/c", "-J", "me@j1", "-W", "[box.lan]:2222", "--", "j2:2200"];
+    fn known_hosts_settings_krnld_cannot_follow_exactly_are_refused() {
+        let none = Target::parse("box", &format!("{G}userknownhostsfile none\nglobalknownhostsfile none\n"), None);
+        assert_eq!(none.unwrap().known_hosts, Vec::<PathBuf>::new(), "none names no file, not one called none");
+        let revoked = Target::parse("box", &format!("{G}revokedhostkeys /etc/ssh/revoked\n"), None).unwrap();
+        assert_eq!(revoked.revoked, Some(PathBuf::from("/etc/ssh/revoked")));
+        for bad in [
+            "userknownhostsfile /home/ada/SSH Files/known_hosts",
+            "globalknownhostsfile known_hosts",
+            "revokedhostkeys revoked",
+            "knownhostscommand /usr/bin/fetch-keys %H",
+        ] {
+            let refused = Target::parse("box", &format!("{G}{bad}\n"), None);
+            assert!(matches!(refused, Err(SshError::Config(_))), "{bad}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_jump_host_becomes_ssh_dash_w_and_a_proxy_command_has_its_tokens_filled_once() {
+        let jumped = Target::parse("box", &format!("{G}proxyjump me@j1,me@j2:2200\n"), Some(Path::new("/c"))).unwrap();
+        let argv = ["ssh", "-F", "/c", "-J", "me@j1", "-W", "[box.lan]:2222", "--", "ssh://me@j2:2200"];
         assert_eq!(jumped.proxy.unwrap(), argv.map(String::from));
-        let one = Target::parse(&format!("{G}proxyjump j1\n"), None).unwrap();
+        let one = Target::parse("box", &format!("{G}proxyjump j1\n"), None).unwrap();
         assert_eq!(one.proxy.unwrap(), ["ssh", "-W", "[box.lan]:2222", "--", "j1"].map(String::from));
-        let command = Target::parse(&format!("{G}proxycommand nc -X 5 %h %p # 100%%\n"), None).unwrap();
-        assert_eq!(command.proxy.unwrap()[2], "exec nc -X 5 box.lan 2222 # 100%");
+        let command = Target::parse("box", &format!("{G}proxycommand nc -X 5 %h %p %n # 100%%p\n"), None).unwrap();
+        assert_eq!(command.proxy.unwrap()[2], "exec nc -X 5 box.lan 2222 box # 100%p");
+    }
+
+    #[test]
+    fn a_value_that_could_change_a_proxy_command_is_refused() {
+        let hostile =
+            "user a$IFS-oProxyCommand=/usr/bin/id\nhostname box.lan\nproxycommand ssh -l %r -W %h:%p bastion\n";
+        assert!(matches!(Target::parse("box", hostile, None), Err(SshError::Config(_))));
+        let host = "user ada\nhostname box;id\nproxycommand nc %h %p\n";
+        assert!(matches!(Target::parse("box", host, None), Err(SshError::Config(_))));
+    }
+
+    #[test]
+    fn the_kinds_of_key_known_for_a_host_are_asked_for_first() {
+        assert_eq!(known_first(&[]), russh::Preferred::DEFAULT.key);
+        let ecdsa = Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 };
+        assert_eq!(known_first(std::slice::from_ref(&ecdsa))[0], ecdsa);
+        let rsa = known_first(&[Algorithm::Rsa { hash: None }]);
+        assert!(rsa[..3].iter().all(|a| matches!(a, Algorithm::Rsa { .. })), "{rsa:?}");
+        assert_eq!(rsa.len(), russh::Preferred::DEFAULT.key.len());
     }
 
     #[tokio::test]
-    async fn a_name_that_could_be_an_option_is_refused_before_ssh_runs() {
-        for bad in ["-oProxyCommand=evil", "", "two words", "line\nbreak"] {
+    async fn a_name_that_could_be_an_option_or_a_command_is_refused_before_ssh_runs() {
+        for bad in ["-oProxyCommand=evil", "", "two words", "line\nbreak", "a$IFS-oProxyCommand=/usr/bin/id@host", "*"]
+        {
             assert!(matches!(Target::resolve(bad, None).await, Err(SshError::Config(_))), "{bad:?}");
         }
     }

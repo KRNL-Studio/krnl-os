@@ -206,6 +206,12 @@ async fn a_machine_without_krnld_is_told_apart_from_one_whose_krnld_is_not_runni
     let refused = reach(&missing).await;
     assert!(matches!(refused, Err(SshError::NoHelper { .. })), "{refused:?}");
 
+    let ran = m.dir.join("ran");
+    let failing = format!("echo ran >> {}; echo 'no krnld here' >&2; exit 3", ran.display());
+    let refused = reach(&Options { command: failing, ..trusted.clone() }).await;
+    assert!(matches!(&refused, Err(SshError::NoAnswer { why, .. }) if why == "no krnld here"), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n", "a failed hello runs the command once, not twice");
+
     let stopped = m.dir.join("nobody-serves-here");
     let quiet =
         Options { command: format!("{} pipe --dir {}", env!("CARGO_BIN_EXE_krnld"), stopped.display()), ..trusted };

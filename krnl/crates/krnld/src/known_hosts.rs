@@ -2,13 +2,14 @@
 //! way `ssh` does it. So krnld trusts exactly the hosts the person's own `ssh` trusts, and a host
 //! it learns is one `ssh` then trusts too.
 
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use data_encoding::BASE64;
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::ssh_key::PublicKey;
+use russh::keys::ssh_key::{Algorithm, PublicKey};
 use sha1::Sha1;
 
 /// What the files say about the key a host showed.
@@ -16,12 +17,14 @@ use sha1::Sha1;
 pub enum Verdict {
     /// A line for this host has this key.
     Known,
-    /// No line for this host has a key of this kind.
+    /// No line is for this host.
     Unknown,
-    /// A line for this host has another key of the same kind.
+    /// A line for this host has another key, of this kind or another.
     Changed { file: PathBuf, line: usize },
-    /// A line marks this key `@revoked`.
+    /// A line marks this key `@revoked`, or a revoked keys file lists it.
     Revoked { file: PathBuf, line: usize },
+    /// A file that could say something about the host could not be read, so nothing is trusted.
+    Unreadable { file: PathBuf, why: String },
 }
 
 /// The name a host's keys are filed under: the host itself on port 22, `[host]:port` otherwise.
@@ -33,15 +36,20 @@ pub fn name_for(host: &str, port: u16) -> String {
     }
 }
 
-/// Looks `key` up for the host filed as `name` in each of `files` (a file that is missing or
-/// cannot be read says nothing). A revoked key is refused wherever it is listed; a key listed for
-/// the host is known even if another line has an older one.
+/// Looks `key` up for the host filed as `name` in each of `files`. A missing file says nothing; a
+/// file that is there but cannot be read refuses every key, since it may hold the host's line. A
+/// revoked key is refused wherever it is listed; a key listed for the host is known even if
+/// another line has an older one; any other key listed for the host, of any kind, is a change.
 pub fn check(files: &[PathBuf], name: &str, key: &PublicKey) -> Verdict {
     let mut known = false;
     let mut changed = None;
     for file in files {
-        let Ok(text) = fs::read_to_string(file) else { continue };
-        for (i, line) in text.lines().enumerate() {
+        let lines = match read_lines(file) {
+            Ok(Some(lines)) => lines,
+            Ok(None) => continue,
+            Err(e) => return Verdict::Unreadable { file: file.clone(), why: e.to_string() },
+        };
+        for (i, line) in lines.iter().enumerate() {
             let Some(entry) = Entry::parse(line) else { continue };
             let same = entry.key.key_data() == key.key_data();
             match entry.marker {
@@ -49,10 +57,9 @@ pub fn check(files: &[PathBuf], name: &str, key: &PublicKey) -> Verdict {
                 Marker::Revoked | Marker::CertAuthority => {}
                 Marker::None if !entry.matches(name) => {}
                 Marker::None if same => known = true,
-                Marker::None if entry.key.algorithm() == key.algorithm() => {
+                Marker::None => {
                     changed.get_or_insert(Verdict::Changed { file: file.clone(), line: i + 1 });
                 }
-                Marker::None => {}
             }
         }
     }
@@ -63,32 +70,101 @@ pub fn check(files: &[PathBuf], name: &str, key: &PublicKey) -> Verdict {
     }
 }
 
-/// Adds a line trusting `key` for the host filed as `name` to `file`, as `ssh` does when a person
-/// accepts a new host: the file and its folder are made private if they are new, and the name is
-/// hashed when `hashed` (OpenSSH's `HashKnownHosts`).
-pub fn add(file: &Path, name: &str, key: &PublicKey, hashed: bool) -> io::Result<()> {
-    if let Some(dir) = file.parent() {
-        if !dir.exists() {
-            fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+/// The kinds of key filed for the host, so the connection can ask for one of those first, as
+/// `ssh` does: a host known by its ECDSA key is not refused for offering a new Ed25519 one.
+pub fn kinds(files: &[PathBuf], name: &str) -> Vec<Algorithm> {
+    let mut kinds = Vec::new();
+    for lines in files.iter().filter_map(|f| read_lines(f).ok().flatten()) {
+        for entry in lines.iter().filter_map(|l| Entry::parse(l)) {
+            if entry.marker == Marker::None && entry.matches(name) && !kinds.contains(&entry.key.algorithm()) {
+                kinds.push(entry.key.algorithm());
             }
         }
     }
+    kinds
+}
+
+/// What OpenSSH's `RevokedHostKeys` file says of `key`: `Revoked` when it lists the key, `Unknown`
+/// when it does not. A key revocation list (KRL), which krnld cannot read yet, and a file that
+/// cannot be read refuse every key, as they do in `ssh`.
+pub fn revoked(file: &Path, key: &PublicKey) -> Verdict {
+    let unreadable = |why: String| Verdict::Unreadable { file: file.to_path_buf(), why };
+    let bytes = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    if bytes.starts_with(b"SSHKRL\n\0") {
+        return unreadable("it is a key revocation list, which krnld cannot read yet".into());
+    }
+    for (i, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        let line = String::from_utf8_lossy(line);
+        let mut fields = line.split_whitespace();
+        let (Some(kind), Some(data)) = (fields.next(), fields.next()) else { continue };
+        if PublicKey::from_openssh(&format!("{kind} {data}")).is_ok_and(|k| k.key_data() == key.key_data()) {
+            return Verdict::Revoked { file: file.to_path_buf(), line: i + 1 };
+        }
+    }
+    Verdict::Unknown
+}
+
+/// Trusts `key` for the host filed as `name`, as `ssh` does when a person accepts a new host: a
+/// line is added to the first of `files` (made private, with a private folder, if new; the name
+/// hashed when `hashed`, OpenSSH's `HashKnownHosts`). The files are checked again while that file
+/// is locked, and the line is added only if they still know nothing of the host, so two
+/// connections approving two keys at once cannot both be added. Returns what the files said:
+/// `Unknown` means the key was added.
+pub fn trust(files: &[PathBuf], name: &str, key: &PublicKey, hashed: bool) -> io::Result<Verdict> {
+    let file = files.first().ok_or_else(|| io::Error::other("there is no known_hosts file to add the host to"))?;
+    if name.is_empty()
+        || name.starts_with(['|', '@', '#'])
+        || name.contains(|c: char| "*?!,".contains(c) || c.is_whitespace())
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name:?} is not a host's name")));
+    }
+    if let Some(dir) = file.parent() {
+        if !dir.exists() {
+            fs::create_dir_all(dir)?;
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).append(true);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut f = options.open(file)?;
+    // SAFETY: flock(2) on a descriptor we own; the lock goes when `f` is closed.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let verdict = check(files, name, key);
+    if verdict == Verdict::Unknown {
+        append(&mut f, name, key, hashed)?;
+    }
+    Ok(verdict)
+}
+
+fn append(f: &mut File, name: &str, key: &PublicKey, hashed: bool) -> io::Result<()> {
     let host = if hashed { hash_name(name, &rand::random::<[u8; 20]>()) } else { name.to_string() };
     let mut plain = key.clone();
     plain.set_comment("");
     let line = plain.to_openssh().map_err(io::Error::other)?;
-    let ends_cleanly = fs::read(file).map(|b| b.last().is_none_or(|&c| c == b'\n')).unwrap_or(true);
-    let mut options = fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut f = options.open(file)?;
+    let mut last = [0u8; 1];
+    let ends_cleanly = match f.seek(SeekFrom::End(-1)) {
+        Ok(_) => f.read_exact(&mut last).is_err() || last[0] == b'\n',
+        Err(_) => true,
+    };
     let lead = if ends_cleanly { "" } else { "\n" };
     f.write_all(format!("{lead}{host} {}\n", line.trim_end()).as_bytes())
+}
+
+/// The lines of `file`, or None when there is no such file. A byte that is not UTF-8 spoils only
+/// its own line.
+fn read_lines(file: &Path) -> io::Result<Option<Vec<String>>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes.split(|&b| b == b'\n').map(|l| String::from_utf8_lossy(l).into_owned()).collect())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,9 +269,10 @@ fn glob(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
-    // Two throwaway ed25519 public keys, as `ssh-keygen` writes them.
+    // Throwaway public keys, as `ssh-keygen` writes them: two Ed25519, one ECDSA.
     const A: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPIgjSQPM2VleR5UJDc9w2oiiqn4L8vzMmAVIvhbe4fO";
     const B: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJGdLvaZIDg7G2X+3mE0TGCvceK0dRAXYiZ6rGwF1UtX";
+    const E: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBByXpMk0lE1n61osQnVrS+Xt4n5ovlHJcGzAyBod5HomG3OmqF76IBXK/r38C8sG/+eUkRnnItElKpW8itRtZEU=";
 
     fn key(s: &str) -> PublicKey {
         PublicKey::from_openssh(s).unwrap()
@@ -236,6 +313,8 @@ mod tests {
     fn another_key_for_the_host_is_a_change_and_a_revoked_key_is_refused_anywhere() {
         let changed = verdict(&format!("# mine\n\nbox.lan {B}\n"), "box.lan", A);
         assert!(matches!(changed, Verdict::Changed { line: 3, .. }), "{changed:?}");
+        let other_kind = verdict(&format!("box.lan {E}\n"), "box.lan", A);
+        assert!(matches!(other_kind, Verdict::Changed { line: 1, .. }), "a key of another kind: {other_kind:?}");
         assert_eq!(verdict(&format!("box.lan {B}\nbox.lan {A}\n"), "box.lan", A), Verdict::Known, "a newer line");
         let revoked = verdict(&format!("box.lan {A}\n@revoked * {A}\n"), "box.lan", A);
         assert!(matches!(revoked, Verdict::Revoked { line: 2, .. }), "{revoked:?}");
@@ -243,26 +322,57 @@ mod tests {
     }
 
     #[test]
-    fn lines_krnld_cannot_read_say_nothing() {
+    fn lines_krnld_cannot_read_say_nothing_but_a_file_it_cannot_read_refuses_every_key() {
         let text = format!(
             "garbage\n@weird box.lan {A}\nbox.lan ssh-ed25519 not-base64\nbox.lan ssh-unknown AAAA\nbox.lan {A}\n"
         );
         assert_eq!(verdict(&text, "box.lan", A), Verdict::Known);
         let none = check(&[PathBuf::from("/no/such/known_hosts")], "box.lan", &key(A));
         assert_eq!(none, Verdict::Unknown);
+
+        let f = file("");
+        fs::write(&f.0, [b"# caf\xe9\n".as_slice(), format!("box.lan {B}\n").as_bytes()].concat()).unwrap();
+        let after_bad_byte = check(std::slice::from_ref(&f.0), "box.lan", &key(A));
+        assert!(matches!(after_bad_byte, Verdict::Changed { line: 2, .. }), "{after_bad_byte:?}");
+        let folder = std::env::temp_dir();
+        let unreadable = check(&[folder], "box.lan", &key(A));
+        assert!(matches!(unreadable, Verdict::Unreadable { .. }), "{unreadable:?}");
     }
 
     #[test]
-    fn a_host_added_is_known_afterwards_hashed_or_not() {
+    fn a_revoked_keys_file_refuses_the_keys_it_lists_and_a_list_krnld_cannot_read_refuses_all() {
+        let f = file(&format!("# old\n{B} gone\n"));
+        assert!(matches!(revoked(&f.0, &key(B)), Verdict::Revoked { line: 2, .. }));
+        assert_eq!(revoked(&f.0, &key(A)), Verdict::Unknown);
+        fs::write(&f.0, b"SSHKRL\n\0\0\0\0\x01").unwrap();
+        assert!(matches!(revoked(&f.0, &key(A)), Verdict::Unreadable { .. }));
+        assert!(matches!(revoked(Path::new("/no/such/revoked"), &key(A)), Verdict::Unreadable { .. }));
+    }
+
+    #[test]
+    fn kinds_lists_the_keys_filed_for_the_host() {
+        let f = file(&format!("box.lan {E}\nother.lan {A}\n@revoked box.lan {B}\nbox.lan {B}\n"));
+        let kinds = kinds(std::slice::from_ref(&f.0), "box.lan");
+        assert_eq!(kinds, [key(E).algorithm(), key(A).algorithm()]);
+    }
+
+    #[test]
+    fn trusting_a_host_adds_it_only_while_nothing_is_known_of_it_and_never_as_a_pattern() {
         let f = file(&format!("box.lan {B}"));
-        add(&f.0, "[new.lan]:2222", &key(A), true).unwrap();
-        add(&f.0, "plain.lan", &key(A), false).unwrap();
         let files = [f.0.clone()];
+        assert_eq!(trust(&files, "[new.lan]:2222", &key(A), true).unwrap(), Verdict::Unknown);
+        assert_eq!(trust(&files, "plain.lan", &key(A), false).unwrap(), Verdict::Unknown);
+        let second = trust(&files, "plain.lan", &key(B), false).unwrap();
+        assert!(matches!(second, Verdict::Changed { line: 3, .. }), "a second key is not added: {second:?}");
+        for pattern in ["*", "*.lan", "a,b", "!x", "|1|x|y", "two words", ""] {
+            assert!(trust(&files, pattern, &key(A), false).is_err(), "{pattern:?}");
+        }
         assert_eq!(check(&files, "[new.lan]:2222", &key(A)), Verdict::Known);
         assert_eq!(check(&files, "plain.lan", &key(A)), Verdict::Known);
         assert_eq!(check(&files, "box.lan", &key(B)), Verdict::Known, "the line before was kept whole");
         let text = fs::read_to_string(&f.0).unwrap();
         assert!(!text.contains("new.lan") && text.contains("plain.lan"), "{text}");
         assert_eq!(text.lines().count(), 3);
+        assert!(text.ends_with('\n'), "{text}");
     }
 }
