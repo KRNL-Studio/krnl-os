@@ -54,6 +54,14 @@ bright work surfaces, Bricolage Grotesque for titles and big numbers, mid densit
 Colour means who: every agent and person keeps one identity colour (from `hue`) across tiles,
 avatars, chat and issues; state is shape, not colour. KRNL orange for primary actions only.
 
+### D · Kernel (round 3, after Rohit's review)
+Rohit ruled out B and asked for a mix of A and C: professional, clean and modern like the best work
+tools, bold but light and fast, and right on every screen. D keeps A's structure (hairlines, mono for
+machine facts, a real terminal, quiet until something moves) and takes C's pulse (orange main buttons,
+one muted colour per agent, big numbers, a live work pill on issue rows). One sidebar and one inset
+work panel; Geist and Geist Mono only; six sizes (11, 12, 13, 15, 20, 28); no shadows. Orange means it
+is your move: the main button, and anything waiting for you.
+
 ## Round 2: desktop, offline, encryption and the daemon
 
 KRNL OS's core is being rebuilt in Rust; this React UI becomes the UI of a Tauri 2 app (Mac,
