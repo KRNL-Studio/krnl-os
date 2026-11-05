@@ -1,0 +1,193 @@
+//! Devices that share a workspace with no server: they pair by invite link, exchange sealed
+//! batches, edit while apart and end with the same rows.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use krnl_core::Table;
+use krnl_sync::{InviteLink, Net, Node, Profile, Role};
+use serde_json::{json, Map, Value};
+
+fn dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("krnl-sync-it-{}-{name}-{}", std::process::id(), rand::random::<u32>()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+fn issue(p: &Profile, id: &str) -> Option<Map<String, Value>> {
+    p.store.read(|r| r.get(Table::Issues, id)).unwrap()
+}
+
+fn owner(name: &str) -> Arc<Profile> {
+    let p = Profile::open(&dir(name)).unwrap();
+    p.create_workspace("KRNL", "Rohit", name).unwrap();
+    Arc::new(p)
+}
+
+/// Join without a network: the joiner's request handed straight to a member device.
+fn join_direct(member: &Profile, role: Role, name: &str) -> Arc<Profile> {
+    let link = member.invite(role, 600_000, vec![member.endpoint_id()]).unwrap();
+    let joiner = Profile::open(&dir(name)).unwrap();
+    let (join, words) = joiner.join_request(&link, name, name).unwrap();
+    assert!(words.is_some());
+    let welcome = member.admit(&join).unwrap();
+    joiner.accept_welcome(&link, &welcome).unwrap();
+    Arc::new(joiner)
+}
+
+/// `to` takes in everything `from` has that it lacks.
+fn send(from: &Profile, to: &Profile) -> krnl_sync::Report {
+    from.seal_new().unwrap();
+    to.receive(&from.pack_for(&to.hello().unwrap()).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_profiles_pair_by_invite_link_edit_apart_and_converge_over_iroh() {
+    let a = owner("rog");
+    let node_a = Node::start(a.clone(), Net::Loopback).await.unwrap();
+    let link = InviteLink::parse(&a.invite(Role::Member, 600_000, vec![a.endpoint_id()]).unwrap().encode()).unwrap();
+
+    let b = Arc::new(Profile::open(&dir("macbook")).unwrap());
+    let node_b = Node::start(b.clone(), Net::Loopback).await.unwrap();
+    let words = node_b.join(&link, "Alex", "macbook", Some(node_a.addr())).await.unwrap();
+    assert_eq!(words.unwrap().phrase().split(' ').count(), 24);
+    let alex = b.user().unwrap().unwrap().id();
+    assert_eq!(a.state().unwrap().member(&alex).unwrap().role, Role::Member, "the owner's device admitted Alex");
+
+    // The same link a second time, from someone else, is refused.
+    let eve = Arc::new(Profile::open(&dir("eve")).unwrap());
+    let node_e = Node::start(eve.clone(), Net::Loopback).await.unwrap();
+    let refused = node_e.join(&link, "Eve", "eve", Some(node_a.addr())).await.err().expect("a second use of the link");
+    assert!(refused.to_string().contains("already been used"), "{refused:#}");
+
+    let id = a
+        .store
+        .write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it", "status": "todo", "priority": 3}))))
+        .unwrap();
+    node_b.sync_with(node_a.addr()).await.unwrap();
+    assert_eq!(issue(&b, &id).unwrap()["title"], "Ship it");
+
+    // Apart: no sync while both edit the same issue.
+    a.store.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "Ship it on Friday"})))).unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    b.store.write(|w| w.patch(Table::Issues, &id, obj(json!({"status": "in_progress"})))).unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    b.store.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "Ship it on Monday"})))).unwrap();
+    let b_only = b.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "Written on the train"})))).unwrap();
+
+    let (got, sent) = node_b.sync_with(node_a.addr()).await.unwrap();
+    assert!(got.batches >= 1 && sent.batches >= 1, "{got:?} {sent:?}");
+    let (again, _) = node_a.sync_with(node_b.addr()).await.unwrap();
+    assert_eq!(again.rows_changed, 0, "a second round changes nothing");
+
+    let on_a = issue(&a, &id).unwrap();
+    assert_eq!(on_a, issue(&b, &id).unwrap());
+    assert_eq!(on_a["title"], "Ship it on Monday");
+    assert_eq!(on_a["status"], "in_progress");
+    assert_eq!(on_a["priority"], 3);
+    assert_eq!(issue(&a, &b_only).unwrap()["title"], "Written on the train");
+
+    for n in [node_a, node_b, node_e] {
+        n.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_device_catches_up_through_a_member_while_the_author_is_away() {
+    let a = owner("author");
+    let b = join_direct(&a, Role::Member, "always-on");
+    let c = join_direct(&a, Role::Member, "late");
+    // B and C learn of each other through A's log.
+    send(&a, &b);
+    send(&a, &c);
+
+    let node_a = Node::start(a.clone(), Net::Loopback).await.unwrap();
+    let node_b = Node::start(b.clone(), Net::Loopback).await.unwrap();
+    let id = a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "Written before the flight"})))).unwrap();
+    node_a.sync_with(node_b.addr()).await.unwrap();
+    node_a.shutdown().await.unwrap();
+
+    let node_c = Node::start(c.clone(), Net::Loopback).await.unwrap();
+    let (got, _) = node_c.sync_with(node_b.addr()).await.unwrap();
+    assert!(got.batches >= 1, "{got:?}");
+    assert_eq!(issue(&c, &id).unwrap()["title"], "Written before the flight", "C has A's change, passed on by B");
+    node_b.shutdown().await.unwrap();
+    node_c.shutdown().await.unwrap();
+}
+
+#[test]
+fn batches_arriving_out_of_order_twice_or_changed_in_transit() {
+    let a = owner("writer");
+    let b = join_direct(&a, Role::Member, "reader");
+    let id = a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "one"})))).unwrap();
+    a.seal_new().unwrap();
+    a.store.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "two", "priority": 2})))).unwrap();
+    a.seal_new().unwrap();
+    let pack = a.pack_for(&b.hello().unwrap()).unwrap();
+    let issues: Vec<_> =
+        pack.batches.iter().filter(|x| x.peek().unwrap().scope == krnl_sync::Scope::Issues).cloned().collect();
+    assert_eq!(issues.len(), 2);
+
+    // Changed by whoever passed it on: refused, and the rows are untouched.
+    let mut changed = pack.clone();
+    for batch in &mut changed.batches {
+        let last = batch.ct.len() - 1;
+        batch.ct[last] ^= 1;
+    }
+    let r = b.receive(&changed).unwrap();
+    assert_eq!(r.batches, 0);
+    assert!(r.refused.iter().all(|why| why.contains("not signed by its author")), "{:?}", r.refused);
+    assert!(issue(&b, &id).is_none());
+
+    // The second batch first, then the first, then everything again.
+    let mut later_first = pack.clone();
+    later_first.batches = vec![issues[1].clone()];
+    b.receive(&later_first).unwrap();
+    assert_eq!(issue(&b, &id).unwrap()["title"], "two");
+    later_first.batches = vec![issues[0].clone()];
+    b.receive(&later_first).unwrap();
+    assert_eq!(issue(&b, &id).unwrap()["title"], "two", "the older change does not win by arriving last");
+    assert_eq!(b.receive(&pack).unwrap().rows_changed, 0);
+    assert_eq!(issue(&a, &id), issue(&b, &id));
+}
+
+#[test]
+fn every_device_refuses_a_viewers_writes_and_a_removed_members_later_writes() {
+    let a = owner("admin");
+    let viewer = join_direct(&a, Role::Viewer, "viewer");
+    let member = join_direct(&a, Role::Member, "member");
+    send(&a, &viewer);
+    send(&a, &member);
+
+    viewer.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "a viewer's edit"})))).unwrap();
+    let r = send(&viewer, &a);
+    assert!(r.refused.iter().any(|why| why.contains("viewer")), "{r:?}");
+
+    let kept = member.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "before removal"})))).unwrap();
+    assert_eq!(send(&member, &a).batches, 1);
+    a.remove(&member.user().unwrap().unwrap().id()).unwrap();
+
+    // The removed member, not knowing yet, keeps writing.
+    let late = member.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "after removal"})))).unwrap();
+    let r = send(&member, &a);
+    assert!(r.refused.iter().any(|why| why.contains("after its author was removed")), "{r:?}");
+    assert!(issue(&a, &late).is_none());
+    assert_eq!(issue(&a, &kept).unwrap()["title"], "before removal", "what came before the cut stays");
+
+    // New changes use a key the removed member never gets.
+    let secret = a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "after the rotation"})))).unwrap();
+    let r = send(&a, &member);
+    assert!(r.not_yet >= 1, "{r:?}");
+    assert!(issue(&member, &secret).is_none());
+
+    // A third device that hears it all from A ends the same as A.
+    send(&a, &viewer);
+    send(&member, &viewer);
+    for id in [&kept, &late, &secret] {
+        assert_eq!(issue(&viewer, id), issue(&a, id), "{id}");
+    }
+}

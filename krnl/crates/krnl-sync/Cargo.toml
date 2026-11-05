@@ -1,0 +1,28 @@
+[package]
+name = "krnl-sync"
+description = "KRNL OS sync without a KRNL server: device and user keys, the signed membership log, sealed change batches, invites and adding a device, over iroh."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+krnl-core.workspace = true
+krnl-store.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+hex.workspace = true
+rand.workspace = true
+base64.workspace = true
+postcard = { version = "1", features = ["use-std"] }
+iroh = "1.4"
+hpke = { version = "0.15", features = ["aes", "hkdfsha2"] }
+aes-gcm = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+ed25519-dalek = "3"
+bip39 = "3"
+blake3 = "1.8"

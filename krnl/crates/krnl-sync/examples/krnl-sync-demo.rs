@@ -1,0 +1,188 @@
+//! Two profiles, two processes, one workspace, no KRNL server. Each profile is a folder with its own
+//! device root, encrypted app database and sync database.
+//!
+//!   krnl-sync-demo init  <dir> <workspace> <person>
+//!   krnl-sync-demo serve <dir> [--invite <file>] [--for <secs>] [--relay-only]
+//!   krnl-sync-demo join  <dir> <invite file> <person>
+//!   krnl-sync-demo new   <dir> <title>
+//!   krnl-sync-demo set   <dir> <issue id> <field> <json value>
+//!   krnl-sync-demo sync  <dir> [--relay-only]
+//!   krnl-sync-demo show  <dir>
+//!
+//! Invite links carry a secret, so `serve --invite` writes the link to a file (mode 0600) rather
+//! than printing it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use krnl_core::Table;
+use krnl_sync::{InviteLink, Net, Node, Profile, Role};
+use serde_json::{json, Map, Value};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let net = if args.iter().any(|a| a == "--relay-only") { Net::RelayOnly } else { Net::Public };
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    let dir = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("which profile folder?"))?);
+    match cmd {
+        "init" => {
+            let p = Profile::open(&dir)?;
+            let words = p.create_workspace(arg(&args, 2)?, arg(&args, 3)?, &device_name(&dir))?;
+            println!(
+                "made workspace {:?} as {}; recovery words: {} words (shown to the person once, not printed here)",
+                p.state()?.name,
+                arg(&args, 3)?,
+                words.phrase().split(' ').count()
+            );
+            describe(&p)?;
+        }
+        "serve" => {
+            let p = Arc::new(Profile::open(&dir)?);
+            let node = start(p.clone(), net).await?;
+            if let Some(file) = flag("--invite") {
+                let link = p.invite(Role::Member, 10 * 60 * 1000, vec![p.endpoint_id()])?;
+                write_private(Path::new(&file), link.encode().as_bytes())?;
+                println!("invite link for {:?} written to {file} (single use, 10 minutes)", link.name);
+            }
+            let until = flag("--for").map(|s| Instant::now() + Duration::from_secs(s.parse().unwrap_or(60)));
+            println!("serving; catching up with the other devices every 3 seconds");
+            let mut seen = 0usize;
+            loop {
+                for (peer, r) in node.sync_all().await {
+                    match r {
+                        Ok((got, sent)) if got.batches + sent.batches + got.entries + sent.entries > 0 => println!(
+                            "  {peer}: took {} entries, {} batches ({} rows changed); sent {} entries, {} batches",
+                            got.entries, got.batches, got.rows_changed, sent.entries, sent.batches
+                        ),
+                        Ok(_) => {}
+                        Err(e) => println!("  {peer}: unreachable ({e:#})"),
+                    }
+                }
+                let members = p.state()?.members.values().filter(|m| !m.removed).count();
+                if members != seen {
+                    seen = members;
+                    describe(&p)?;
+                }
+                if until.is_some_and(|t| Instant::now() > t) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            node.shutdown().await?;
+        }
+        "join" => {
+            let link = InviteLink::parse(&std::fs::read_to_string(arg(&args, 2)?).context("reading the invite file")?)?;
+            let p = Arc::new(Profile::open(&dir)?);
+            let node = start(p.clone(), net).await?;
+            let started = Instant::now();
+            let words = node.join(&link, arg(&args, 3)?, &device_name(&dir), None).await?;
+            println!(
+                "joined {:?} through {} in {:.1}s; recovery words: {} (not printed here)",
+                link.name,
+                hex::encode(&link.admit_by[0][..4]),
+                started.elapsed().as_secs_f64(),
+                words.map_or("shown earlier".to_owned(), |w| format!("{} words", w.phrase().split(' ').count()))
+            );
+            describe(&p)?;
+            node.shutdown().await?;
+        }
+        "new" => {
+            let p = Profile::open(&dir)?;
+            let id =
+                p.store.write(|w| w.insert(Table::Issues, obj(json!({"title": arg(&args, 2)?, "status": "todo"}))))?;
+            println!("{id}");
+        }
+        "set" => {
+            let p = Profile::open(&dir)?;
+            let value: Value = serde_json::from_str(arg(&args, 4)?).context("the value must be JSON")?;
+            let mut fields = Map::new();
+            fields.insert(arg(&args, 3)?.to_owned(), value);
+            p.store.write(|w| w.patch(Table::Issues, arg(&args, 2)?, fields))?;
+            println!("set {} on {}", arg(&args, 3)?, arg(&args, 2)?);
+        }
+        "sync" => {
+            let p = Arc::new(Profile::open(&dir)?);
+            let node = start(p.clone(), net).await?;
+            for (peer, r) in node.sync_all().await {
+                match r {
+                    Ok((got, sent)) => println!(
+                        "{peer}: took {} entries, {} batches ({} rows changed, {} refused); sent {} entries, {} batches",
+                        got.entries,
+                        got.batches,
+                        got.rows_changed,
+                        got.refused.len(),
+                        sent.entries,
+                        sent.batches
+                    ),
+                    Err(e) => println!("{peer}: unreachable ({e:#})"),
+                }
+            }
+            node.shutdown().await?;
+        }
+        "show" => {
+            let p = Profile::open(&dir)?;
+            let rows: Vec<(String, String)> = p.store.read(|r| {
+                let mut stmt = r.conn().prepare("select id, doc from issues order by id")?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })?;
+            for (id, doc) in rows {
+                println!("{id} {doc}");
+            }
+        }
+        _ => return Err(anyhow!("commands: init, serve, join, new, set, sync, show")),
+    }
+    Ok(())
+}
+
+async fn start(p: Arc<Profile>, net: Net) -> Result<Node> {
+    let node = Node::start(p, net).await?;
+    tokio::time::timeout(Duration::from_secs(20), node.online()).await.map_err(|_| anyhow!("not online after 20s"))?;
+    let addr = node.addr();
+    let relays = addr.relay_urls().count();
+    let direct = addr.ip_addrs().count();
+    println!(
+        "device {} online over {:?} ({relays} relay, {direct} direct addresses)",
+        node.endpoint().id().fmt_short(),
+        net
+    );
+    Ok(node)
+}
+
+fn describe(p: &Profile) -> Result<()> {
+    let s = p.state()?;
+    for m in s.members.values().filter(|m| !m.removed) {
+        let devices: Vec<String> =
+            s.devices.values().filter(|d| d.user == m.card.user).map(|d| d.name.clone()).collect();
+        println!("  member {} ({:?}) on {}", m.card.name, m.role, devices.join(", "));
+    }
+    Ok(())
+}
+
+fn arg(args: &[String], i: usize) -> Result<&str> {
+    args.get(i).map(String::as_str).ok_or_else(|| anyhow!("missing argument {i}"))
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
+}
+
+fn device_name(dir: &Path) -> String {
+    let host =
+        std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_owned()).unwrap_or_else(|_| "device".into());
+    format!("{host}/{}", dir.file_name().and_then(|n| n.to_str()).unwrap_or("profile"))
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)?;
+    Ok(())
+}
