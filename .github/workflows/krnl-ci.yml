@@ -131,16 +131,11 @@ jobs:
         working-directory: krnl
         shell: pwsh
     steps:
-      # hub/server/engine/nul.test.ts is a reserved name on Windows, and Git refuses to check out a
-      # tree that holds it. Only krnl/ is checked out, so that file is never written, and Git is told
-      # not to refuse the tree. Nothing is lost: the pull request's own build scripts run here anyway.
-      - name: Let Git check out a tree with Windows-reserved names
-        working-directory: .
-        run: git config --global core.protectNTFS false
+      # The whole repository, as a Windows developer clones it: Hub CI keeps out names Windows
+      # cannot check out (KOB-194).
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: krnl
       - name: Read the Rust version
         id: rust
         run: |
