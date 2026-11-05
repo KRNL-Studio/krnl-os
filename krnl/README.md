@@ -17,6 +17,21 @@ module by module. The core speaks the same `/api/rpc` protocol, so the UI does n
 | `krnl-api` | The functions the UI calls, `/api/rpc`, the realtime pass and websocket, the UI's files. `krnl-serve` runs it without a window. |
 | `krnl-desktop` | The Tauri app: keychain, core, windows. |
 
+## Adding a table or an index
+
+Several sessions port modules at once, so each module owns its part of the schema:
+
+1. A new table is one line in the `tables!` list in `crates/krnl-core/src/id.rs`, in alphabetical
+   order of its name, with the number today's backend gives it (`hub/server/engine/registry.ts`).
+2. Its rows and indexes come from a migration in your module's own file under
+   `crates/krnl-store/src/schema/`, named `<module>/<nnn>-<what>`, with the Convex indexes it
+   declares in the same file. A new file adds one line to `SCHEMAS` in `schema/mod.rs`.
+3. Never edit or rename a migration that has run anywhere, or one another module owns. A database
+   records each migration by name and runs the ones it has not.
+
+A path the core has not ported yet stops with `unported!("module:function")`, which the UI shows as
+"not in the desktop app yet". `grep -rn 'unported!(' crates` lists what is left.
+
 ## Run it
 
 Large build output goes to the data disk on the ROG:
