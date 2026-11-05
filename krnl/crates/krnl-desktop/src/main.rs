@@ -9,6 +9,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// The launch token opens the whole core to whoever holds it, so the build that can print it is never
+// one that ships.
+#[cfg(all(feature = "smoke", not(debug_assertions)))]
+compile_error!("the `smoke` feature prints the launch token: it is for the smoke test's debug builds, never a release");
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,6 +28,44 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+/// The smoke test's launch (krnl/tools/smoke.mjs), compiled only into a debug build with the `smoke`
+/// feature, and only when asked for: `--smoke PROFILE`. It keeps the database key under that keychain
+/// profile rather than the person's, refuses to start without `--db`, and prints the core's address
+/// and launch token for the test. Launched without `--smoke`, the build behaves as the app ships.
+#[cfg(feature = "smoke")]
+mod smoke {
+    use anyhow::{ensure, Result};
+
+    pub fn profile() -> Result<Option<String>> {
+        if !std::env::args().any(|a| a == "--smoke") {
+            return Ok(None);
+        }
+        // A `--smoke` with no profile after it is refused below, never taken as an ordinary launch.
+        let profile = super::arg("--smoke").unwrap_or_default();
+        let named = profile
+            .strip_prefix("smoke-")
+            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric()));
+        ensure!(named, "--smoke takes a keychain profile named smoke-<letters and digits>");
+        ensure!(super::arg("--db").is_some(), "--smoke needs --db, so a smoke launch never opens your own database");
+        Ok(Some(profile))
+    }
+
+    pub fn announce(origin: &str, token: &str) {
+        if super::arg("--smoke").is_some() {
+            println!("{}", serde_json::json!({ "url": origin, "token": token }));
+        }
+    }
+}
+
+/// The keychain profile the database key is kept under: the person's, or a smoke launch's own.
+fn key_profile() -> Result<String> {
+    #[cfg(feature = "smoke")]
+    if let Some(profile) = smoke::profile()? {
+        return Ok(profile);
+    }
+    Ok("default".into())
 }
 
 /// The person's name, from the account they are signed in to the computer with.
@@ -111,6 +154,7 @@ fn main() -> Result<()> {
     tauri::Builder::default()
         .setup(move |tauri_app| {
             tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
+            let profile = key_profile()?;
             let handle = tauri_app.handle().clone();
             let data = handle.path().app_data_dir().context("no app data folder")?;
             std::fs::create_dir_all(&data)?;
@@ -118,7 +162,7 @@ fn main() -> Result<()> {
             // The lock comes first: two launches at once must not both make a key.
             let lock = DbLock::take(&db)?;
             let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
-            let key = krnl_keys::database_key(&KeySource::Keychain { profile: "default".into() }, !has_data)?;
+            let key = krnl_keys::database_key(&KeySource::Keychain { profile }, !has_data)?;
             tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
             let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
             tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
@@ -136,6 +180,8 @@ fn main() -> Result<()> {
             let port = tauri::async_runtime::block_on(listen(&app, &db))?;
             let origin = format!("http://127.0.0.1:{port}");
             tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
+            #[cfg(feature = "smoke")]
+            smoke::announce(&origin, &app.token);
             let script = token_script(&origin, &app.token, &name);
             for n in 0..windows {
                 open_window(&handle, n, &origin, &script, started)?;
