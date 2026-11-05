@@ -24,8 +24,10 @@ pub enum Domain {
     KeyWrap,
     InviteProof,
     UserKeyTransfer,
-    DeviceCard,
+    JoinStatement,
+    AdmitBy,
     KeyRecord,
+    License,
 }
 
 impl Domain {
@@ -36,11 +38,16 @@ impl Domain {
             Domain::KeyWrap => b"krnl-sync v1 key wrap",
             Domain::InviteProof => b"krnl-sync v1 invite proof",
             Domain::UserKeyTransfer => b"krnl-sync v1 user key transfer",
-            Domain::DeviceCard => b"krnl-sync v1 device card",
+            Domain::JoinStatement => b"krnl-sync v1 join statement",
+            Domain::AdmitBy => b"krnl-sync v1 admitted by device",
             Domain::KeyRecord => b"krnl-sync v1 key record",
+            Domain::License => b"krnl-sync v1 license",
         }
     }
 }
+
+static VERIFIED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub fn random32() -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -94,10 +101,26 @@ impl std::fmt::Debug for Hash32 {
 pub struct SignPub(pub [u8; 32]);
 
 impl SignPub {
+    /// Replaying the log checks the same signatures again and again, so a check that passed is
+    /// remembered by the hash of everything it covered (purpose, key, message, signature).
     pub fn verify(&self, domain: Domain, msg: &[u8], sig: &Sig) -> Result<()> {
+        let seen = {
+            let mut h = blake3::Hasher::new();
+            h.update(domain.label()).update(&self.0).update(&(msg.len() as u64).to_le_bytes()).update(msg);
+            *h.update(&sig.0).finalize().as_bytes()
+        };
+        if VERIFIED.lock().unwrap().contains(&seen) {
+            return Ok(());
+        }
         let key = ed25519_dalek::VerifyingKey::from_bytes(&self.0).map_err(|_| anyhow!("not an Ed25519 public key"))?;
-        let sig = ed25519_dalek::Signature::from_bytes(&sig.0);
-        key.verify_strict(&domained(domain, msg), &sig).map_err(|_| anyhow!("bad signature"))
+        let ed_sig = ed25519_dalek::Signature::from_bytes(&sig.0);
+        key.verify_strict(&domained(domain, msg), &ed_sig).map_err(|_| anyhow!("bad signature"))?;
+        let mut verified = VERIFIED.lock().unwrap();
+        if verified.len() >= 100_000 {
+            verified.clear();
+        }
+        verified.insert(seen);
+        Ok(())
     }
 
     pub fn short(&self) -> String {

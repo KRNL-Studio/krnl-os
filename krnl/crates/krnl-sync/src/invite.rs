@@ -1,7 +1,7 @@
 //! Invite links. The secret sits after the `#`, which no browser or link preview sends to a server,
 //! and the app parses the link itself without fetching anything. The link names the workspace by
 //! the hash of its first entry, so a joiner can tell the log it is handed is the real one, and the
-//! member devices that may admit the joiner, so any of them that is online can do it.
+//! one device that may admit the joiner: the inviter's, where the invite was made.
 
 use anyhow::{anyhow, Result};
 use base64::Engine;
@@ -17,8 +17,8 @@ pub struct InviteLink {
     pub workspace: WorkspaceId,
     pub name: String,
     pub secret: [u8; 32],
-    /// iroh endpoint ids of member devices that can admit the joiner.
-    pub admit_by: Vec<[u8; 32]>,
+    /// The iroh endpoint id of the device that admits the joiner.
+    pub admit_by: [u8; 32],
     pub expires_ms: u64,
 }
 
@@ -41,11 +41,7 @@ impl InviteLink {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(fragment)
             .map_err(|_| anyhow!("this invite link is damaged"))?;
-        let link: InviteLink = postcard::from_bytes(&bytes).map_err(|_| anyhow!("this invite link is damaged"))?;
-        if link.admit_by.is_empty() {
-            return Err(anyhow!("this invite link names no device to join through"));
-        }
-        Ok(link)
+        postcard::from_bytes(&bytes).map_err(|_| anyhow!("this invite link is damaged"))
     }
 }
 
@@ -64,7 +60,7 @@ mod tests {
             workspace: WorkspaceId(Hash32([1; 32])),
             name: "KRNL".into(),
             secret: [2; 32],
-            admit_by: vec![[3; 32]],
+            admit_by: [3; 32],
             expires_ms: 42,
         };
         let text = link.encode();

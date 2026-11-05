@@ -18,16 +18,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{Domain, Hash32, KemPub};
 use crate::invite::{invite_key, InviteLink};
-use crate::keys::{load_or_create_root, DeviceId, DeviceKeys, KeyId, RecoveryWords, ScopeKey, UserKeys, UserSeeds};
-use crate::log::{self, now_ms, Body, Cut, DeviceCard, Entry, Join, Role, SignedEntry, State, UserCard, WorkspaceId};
+use crate::keys::{
+    load_or_create_root, DeviceId, DeviceKeys, KeyId, RecoveryWords, ScopeKey, UserId, UserKeys, UserSeeds,
+};
+use crate::license::License;
+use crate::log::{self, now_ms, Body, Cut, DeviceCard, Entry, Join, Role, SignedEntry, State, WorkspaceId};
 use crate::scope::Scope;
-use crate::seal::{self, Batch, BatchHeader, Refusal, SignedKeyRecord};
+use crate::seal::{self, Batch, BatchHeader, KeyRecord, Made, Refusal, SignedKeyRecord};
 
 pub struct Profile {
     pub dir: PathBuf,
     pub store: Store,
     pub device: DeviceKeys,
     db: Mutex<rusqlite::Connection>,
+    /// Held by every step that reads this device's state and then writes on it (admitting, removing,
+    /// sealing), so two connections served at once cannot both use one invite or one batch number.
+    busy: Mutex<()>,
+    /// The log entries kept, each opened once with its signature checked as it arrived.
+    opened: Mutex<Option<BTreeMap<Hash32, Entry>>>,
+}
+
+/// The key records that count, as this device's log stands.
+struct KeyView {
+    /// Per scope and key: its version, who it is wrapped to, and whether a current owner's or
+    /// admin's device made it.
+    keys: BTreeMap<(Scope, KeyId), KeyFacts>,
+    /// Records that count and are wrapped to this person.
+    mine: Vec<KeyRecord>,
+}
+
+#[derive(Default)]
+struct KeyFacts {
+    version: u32,
+    to: BTreeSet<UserId>,
+    made_by_current_admin: bool,
 }
 
 /// What a device says it has, at the start of a catch-up.
@@ -86,7 +110,14 @@ impl Profile {
              create table if not exists refused (hash blob primary key, why text not null);",
         )
         .context("opening the sync database")?;
-        Ok(Profile { dir: dir.to_owned(), store, device, db: Mutex::new(db) })
+        Ok(Profile {
+            dir: dir.to_owned(),
+            store,
+            device,
+            db: Mutex::new(db),
+            busy: Mutex::new(()),
+            opened: Mutex::new(None),
+        })
     }
 
     fn kv_get(&self, k: &str) -> Result<Option<Vec<u8>>> {
@@ -99,6 +130,33 @@ impl Profile {
             .unwrap()
             .execute("insert into kv (k, v) values (?1, ?2) on conflict (k) do update set v = ?2", params![k, v])?;
         Ok(())
+    }
+
+    fn kv_delete(&self, k: &str) -> Result<()> {
+        self.db.lock().unwrap().execute("delete from kv where k = ?1", [k])?;
+        Ok(())
+    }
+
+    /// Make this device's person, keeping the words until the app says the person has seen them.
+    fn make_person(&self) -> Result<(UserKeys, RecoveryWords)> {
+        let (user, words) = UserKeys::create();
+        self.kv_set("pending_words", words.phrase().as_bytes())?;
+        self.kv_set("user", &postcard::to_stdvec(&user.seeds)?)?;
+        Ok((user, words))
+    }
+
+    /// The recovery words, until the person has seen them. They cannot be made again from the keys,
+    /// so a join or a crash that stops before they are shown must not lose them.
+    pub fn pending_words(&self) -> Result<Option<RecoveryWords>> {
+        match self.kv_get("pending_words")? {
+            Some(b) => Ok(Some(RecoveryWords::parse(std::str::from_utf8(&b)?)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The person has seen and kept their words: forget them on this device.
+    pub fn words_shown(&self) -> Result<()> {
+        self.kv_delete("pending_words")
     }
 
     pub fn user(&self) -> Result<Option<UserKeys>> {
@@ -124,7 +182,16 @@ impl Profile {
     }
 
     pub fn state(&self) -> Result<State> {
-        log::replay(&self.workspace_id()?, &self.entries()?)
+        log::replay_opened(&self.workspace_id()?, &self.opened()?)
+    }
+
+    fn opened(&self) -> Result<BTreeMap<Hash32, Entry>> {
+        let mut cache = self.opened.lock().unwrap();
+        if cache.is_none() {
+            let entries = self.entries()?;
+            *cache = Some(entries.iter().filter_map(|e| Some((e.hash(), e.open().ok()?))).collect());
+        }
+        Ok(cache.clone().unwrap_or_default())
     }
 
     pub fn endpoint_id(&self) -> [u8; 32] {
@@ -155,14 +222,21 @@ impl Profile {
         rows.map(|b| Ok(postcard::from_bytes(&b?)?)).collect()
     }
 
+    /// Keep log entries whose author signed them; a copy with a bad signature is never kept, so it
+    /// cannot stand in for the real one.
     fn add_entries(&self, entries: &[SignedEntry]) -> Result<usize> {
+        let mut cache = self.opened.lock().unwrap();
         let db = self.db.lock().unwrap();
         let mut added = 0;
         for e in entries {
+            let Ok(entry) = e.open() else { continue };
             added += db.execute(
                 "insert into entries (hash, body) values (?1, ?2) on conflict do nothing",
                 params![e.hash().0.to_vec(), postcard::to_stdvec(e)?],
             )?;
+            if let Some(cache) = cache.as_mut() {
+                cache.entry(e.hash()).or_insert(entry);
+            }
         }
         Ok(added)
     }
@@ -196,23 +270,67 @@ impl Profile {
         rows.map(|b| Ok(postcard::from_bytes(&b?)?)).collect()
     }
 
-    /// Store key records and open the ones wrapped to this person.
-    fn add_key_records(&self, records: &[SignedKeyRecord], state: &State) -> Result<usize> {
-        let me = self.user()?;
+    /// Keep key records whose signer signed them, for this workspace. Whether each counts is judged
+    /// afresh against the log every time (`key_view`), so a record that arrived before the entries it
+    /// depends on counts once they arrive.
+    fn add_key_records(&self, records: &[SignedKeyRecord]) -> Result<usize> {
+        let ws = self.workspace_id()?;
         let mut added = 0;
         for r in records {
-            let n = self.db.lock().unwrap().execute(
+            if !r.open().is_ok_and(|k| k.workspace == ws) {
+                continue;
+            }
+            added += self.db.lock().unwrap().execute(
                 "insert into key_records (hash, body) values (?1, ?2) on conflict do nothing",
                 params![r.hash().0.to_vec(), postcard::to_stdvec(r)?],
             )?;
-            added += n;
-            if let Some(me) = &me {
-                if let Ok(Some((scope, key))) = seal::unwrap_key(r, state, me) {
-                    self.keep_scope_key(scope, &key)?;
-                }
-            }
         }
         Ok(added)
+    }
+
+    /// A record counts if its signer was an owner's or admin's device in the log as it stood at the
+    /// record's heads. A key may be used for new changes only if a current owner's or admin's device
+    /// made it, every current member can open it, and no removed person can.
+    fn key_view(&self, state: &State) -> Result<KeyView> {
+        let opened = self.opened()?;
+        let me = self.user()?.map(|u| u.id());
+        let mut at: BTreeMap<Vec<Hash32>, Option<State>> = BTreeMap::new();
+        let mut view = KeyView { keys: BTreeMap::new(), mine: vec![] };
+        for signed in self.key_records()? {
+            let Ok(r) = signed.read_kept() else { continue };
+            if !at.contains_key(&r.log_heads) {
+                at.insert(r.log_heads.clone(), log::replay_at(&state.workspace, &opened, &r.log_heads)?);
+            }
+            let Some(then) = &at[&r.log_heads] else { continue };
+            if !then.live_device(&r.by).is_some_and(|(_, m)| m.role.can_admin()) {
+                continue;
+            }
+            let facts = view.keys.entry((r.scope, r.key)).or_default();
+            facts.version = r.version;
+            facts.to.extend(r.wraps.iter().map(|(u, _)| *u));
+            if r.made == Made::New && state.live_device(&r.by).is_some_and(|(_, m)| m.role.can_admin()) {
+                facts.made_by_current_admin = true;
+            }
+            if me.is_some_and(|me| r.wraps.iter().any(|(u, _)| *u == me)) {
+                view.mine.push(r);
+            }
+        }
+        Ok(view)
+    }
+
+    /// Open every counting record wrapped to this person that this device has not opened yet.
+    fn refresh_keys(&self, view: &KeyView) -> Result<()> {
+        let Some(me) = self.user()? else { return Ok(()) };
+        let held: BTreeSet<KeyId> = self.scope_keys()?.into_iter().map(|(_, k)| k.id).collect();
+        for r in &view.mine {
+            if held.contains(&r.key) {
+                continue;
+            }
+            if let Ok(Some((scope, key))) = seal::unwrap_key(r, &me) {
+                self.keep_scope_key(scope, &key)?;
+            }
+        }
+        Ok(())
     }
 
     fn keep_scope_key(&self, scope: Scope, key: &ScopeKey) -> Result<()> {
@@ -234,61 +352,94 @@ impl Profile {
         .collect()
     }
 
-    /// The key new changes in `scope` are sealed with: the highest version, and of two keys made at
-    /// once for one version, the lower id.
-    fn current_key(&self, scope: Scope) -> Result<ScopeKey> {
-        self.scope_keys()?
+    /// The key new changes in `scope` are sealed with: of the keys that may be used (see `key_view`)
+    /// and this device holds, the highest version, and of two keys made at once for one version, the
+    /// lower id. None if there is no such key yet.
+    fn current_key(&self, scope: Scope, state: &State, view: &KeyView) -> Result<Option<ScopeKey>> {
+        let members: BTreeSet<UserId> = state.members.iter().filter(|(_, m)| !m.removed).map(|(u, _)| *u).collect();
+        let removed: BTreeSet<UserId> = state.members.iter().filter(|(_, m)| m.removed).map(|(u, _)| *u).collect();
+        let usable: BTreeSet<KeyId> = view
+            .keys
+            .iter()
+            .filter(|((s, _), f)| {
+                *s == scope && f.made_by_current_admin && members.is_subset(&f.to) && f.to.is_disjoint(&removed)
+            })
+            .map(|((_, k), _)| *k)
+            .collect();
+        Ok(self
+            .scope_keys()?
             .into_iter()
-            .filter(|(s, _)| *s == scope)
+            .filter(|(s, k)| *s == scope && usable.contains(&k.id))
             .map(|(_, k)| k)
-            .min_by_key(|k| (std::cmp::Reverse(k.version), k.id))
-            .ok_or_else(|| anyhow!("this device holds no key for {scope:?}"))
+            .min_by_key(|k| (std::cmp::Reverse(k.version), k.id)))
     }
 
     fn key_by_id(&self, id: &KeyId) -> Option<ScopeKey> {
         self.scope_keys().ok()?.into_iter().map(|(_, k)| k).find(|k| &k.id == id)
     }
 
-    /// Make a new version of every scope key and wrap it to every current member.
-    fn rotate(&self, state: &State) -> Result<Vec<SignedKeyRecord>> {
-        let members: Vec<(crate::keys::UserId, KemPub)> =
+    /// Whether this device belongs to a current owner or admin, who may make keys.
+    fn may_make_keys(&self, state: &State) -> bool {
+        state.live_device(&self.device.id()).is_some_and(|(_, m)| m.role.can_admin())
+    }
+
+    /// Make a new version of the key for each of `scopes`, wrapped to every current member. The
+    /// record is kept before the key is opened from it, so a crash in between leaves a key every
+    /// member can open, never one only this device holds.
+    fn rotate(&self, state: &State, scopes: &[Scope]) -> Result<()> {
+        let members: Vec<(UserId, KemPub)> =
             state.members.iter().filter(|(_, m)| !m.removed).map(|(u, m)| (*u, m.card.kem.clone())).collect();
+        let view = self.key_view(state)?;
         let mut records = Vec::new();
-        for scope in Scope::ALL {
-            let version = self.current_key(scope).map(|k| k.version + 1).unwrap_or(1);
-            let key = ScopeKey::create(version);
-            records.push(seal::wrap_key(&state.workspace, scope, &key, &members, &self.device)?);
-            self.keep_scope_key(scope, &key)?;
+        for scope in scopes {
+            let top = view.keys.iter().filter(|((s, _), _)| s == scope).map(|(_, f)| f.version).max();
+            let key = ScopeKey::create(top.map_or(1, |v| v + 1));
+            records.push(seal::wrap_key(state, *scope, &key, Made::New, &members, &self.device)?);
         }
-        self.add_key_records(&records, state)?;
-        Ok(records)
+        self.add_key_records(&records)?;
+        self.refresh_keys(&self.key_view(state)?)
     }
 
     // Starting, inviting, joining, removing.
 
     /// Make a workspace with this device's person as its owner. Returns the recovery words, to show
     /// once.
-    pub fn create_workspace(&self, name: &str, person: &str, device_name: &str) -> Result<RecoveryWords> {
+    /// `license`, if any, rides in the first entry; nothing checks it yet.
+    pub fn create_workspace(
+        &self,
+        name: &str,
+        person: &str,
+        device_name: &str,
+        license: Option<License>,
+    ) -> Result<RecoveryWords> {
         if self.workspace()?.is_some() {
             return Err(anyhow!("this device is already in a workspace"));
         }
-        let (user, words) = UserKeys::create();
-        self.kv_set("user", &postcard::to_stdvec(&user.seeds)?)?;
-        let g = log::genesis(name, &user, person);
+        let (user, words) = self.make_person()?;
+        let g = log::genesis(name, &user, person, license);
         self.add_entries(std::slice::from_ref(&g))?;
         self.kv_set("workspace", &postcard::to_stdvec(&WorkspaceId(g.hash()))?)?;
         self.append(&user, Body::EnrolDevice { card: self.device_card(&user, device_name) })?;
-        self.rotate(&self.state()?)?;
+        self.rotate(&self.state()?, &Scope::ALL)?;
         Ok(words)
     }
 
-    /// An invite link for one person, naming the devices that may admit them.
-    pub fn invite(&self, role: Role, valid_for_ms: u64, admit_by: Vec<[u8; 32]>) -> Result<InviteLink> {
+    /// An invite link for one person. Only this device can admit with it, so its single use rests on
+    /// this device's own database.
+    pub fn invite(&self, role: Role, valid_for_ms: u64, license: Option<License>) -> Result<InviteLink> {
+        let _busy = self.busy.lock().unwrap();
         let me = self.me()?;
         let secret = crate::crypto::random32();
         let expires_ms = now_ms() + valid_for_ms;
-        self.append(&me, Body::Invite { key: invite_key(&secret).public(), role, expires_ms })?;
-        Ok(InviteLink { workspace: self.workspace_id()?, name: self.state()?.name, secret, admit_by, expires_ms })
+        let key = invite_key(&secret).public();
+        self.append(&me, Body::Invite { key, role, expires_ms, admitter: self.device.id(), license })?;
+        Ok(InviteLink {
+            workspace: self.workspace_id()?,
+            name: self.state()?.name,
+            secret,
+            admit_by: self.endpoint_id(),
+            expires_ms,
+        })
     }
 
     /// On the joiner's device: make the person and the request to send to a member device.
@@ -301,38 +452,37 @@ impl Profile {
         if self.workspace()?.is_some() {
             return Err(anyhow!("this device is already in a workspace"));
         }
-        // A retry reuses the person made the first time; its words were shown then.
+        // A retry reuses the person made the first time, and their words until they have been shown.
         let (user, words) = match self.user()? {
-            Some(u) => (u, None),
+            Some(u) => (u, self.pending_words()?),
             None => {
-                let (u, w) = UserKeys::create();
-                self.kv_set("user", &postcard::to_stdvec(&u.seeds)?)?;
+                let (u, w) = self.make_person()?;
                 (u, Some(w))
             }
         };
-        let card = UserCard { user: user.id(), kem: user.kem_pub.clone(), name: person.into() };
         let device = self.device_card(&user, device_name);
-        let key = link.key();
-        let join = Join {
-            workspace: link.workspace,
-            invite: key.public(),
-            proof: key.sign(Domain::InviteProof, &Join::proof_bytes(&link.workspace, &card, &device)),
-            device_sig: user.sign.sign(Domain::DeviceCard, &Join::device_bytes(&link.workspace, &device)),
-            user: card,
-            device,
-        };
-        Ok((join, words))
+        Ok((Join::new(link.workspace, &link.key(), &user, person, device), words))
     }
 
-    /// On a member device: admit a joiner who proved they hold an open invite, and wrap every scope
-    /// key this device holds to them. Asking again for the same person and invite gets the same
-    /// welcome, so a joiner whose first answer was lost can retry.
-    pub fn admit(&self, join: &Join) -> Result<Welcome> {
+    /// On the invite's own device: admit a joiner who proved they hold the invite, then wrap every
+    /// scope key this device holds to them. `from` is the endpoint the request came over, which iroh
+    /// has authenticated: it must be the device the request enrols, so only that device can ask, or
+    /// ask again. Asking again gets the same welcome, and finishes any wraps a crash left undone.
+    pub fn admit(&self, join: &Join, from: &[u8; 32]) -> Result<Welcome> {
+        let _busy = self.busy.lock().unwrap();
+        if &join.device.endpoint != from {
+            return Err(anyhow!("a join request must come from the device it enrols"));
+        }
         let me = self.me()?;
         let state = self.state()?;
         let invite =
             state.invites.get(&join.invite).ok_or_else(|| anyhow!("this invite is not one this device knows"))?;
-        let again = invite.used_by == Some(join.user.user);
+        if invite.admitter != self.device.id() {
+            return Err(anyhow!("this invite was made on another device"));
+        }
+        let again = invite.used_by == Some(join.user.user)
+            && state.member(&join.user.user).is_some()
+            && state.devices.get(&join.device.device) == Some(&join.device);
         if !again {
             if invite.used_by.is_some() {
                 return Err(anyhow!("this invite has already been used"));
@@ -340,40 +490,47 @@ impl Profile {
             if now_ms() > invite.expires_ms {
                 return Err(anyhow!("this invite has expired"));
             }
-            self.append(&me, Body::Admit { join: Box::new(join.clone()) })?;
-            let state = self.state()?;
-            let mut records = Vec::new();
-            for (scope, key) in self.scope_keys()? {
-                records.push(seal::wrap_key(
-                    &state.workspace,
-                    scope,
-                    &key,
-                    &[(join.user.user, join.user.kem.clone())],
-                    &self.device,
-                )?);
-            }
-            self.add_key_records(&records, &state)?;
+            let admitter_sig = self.device.sign.sign(Domain::AdmitBy, &join.admit_bytes());
+            self.append(&me, Body::Admit { join: Box::new(join.clone()), admitter_sig })?;
         }
+        let state = self.state()?;
+        let joiner = state.member(&join.user.user).ok_or_else(|| anyhow!("the admit did not take"))?;
+        let to = [(join.user.user, joiner.card.kem.clone())];
+        let view = self.key_view(&state)?;
+        let mut records = Vec::new();
+        for (scope, key) in self.scope_keys()? {
+            let already = view.keys.get(&(scope, key.id)).is_some_and(|f| f.to.contains(&join.user.user));
+            if !already {
+                records.push(seal::wrap_key(&state, scope, &key, Made::PassedOn, &to, &self.device)?);
+            }
+        }
+        self.add_key_records(&records)?;
         Ok(Welcome { entries: self.entries()?, keys: self.key_records()? })
     }
 
     /// On the joiner's device: take the welcome, after checking it is the workspace the link names
-    /// and that it admits this person.
+    /// and that it admits exactly this person and this device.
     pub fn accept_welcome(&self, link: &InviteLink, welcome: &Welcome) -> Result<State> {
         let me = self.me()?;
         let state = log::replay(&link.workspace, &welcome.entries)?;
-        if state.member(&me.id()).is_none() {
-            return Err(anyhow!("the welcome does not admit this person"));
+        let member = state.member(&me.id()).ok_or_else(|| anyhow!("the welcome does not admit this person"))?;
+        if member.card.kem != me.kem_pub
+            || state.devices.get(&self.device.id()).map(|d| d.endpoint) != Some(self.endpoint_id())
+        {
+            return Err(anyhow!("the welcome admits someone else under this person's name"));
         }
         self.add_entries(&welcome.entries)?;
         self.kv_set("workspace", &postcard::to_stdvec(&link.workspace)?)?;
-        self.add_key_records(&welcome.keys, &state)?;
+        self.add_key_records(&welcome.keys)?;
+        self.refresh_keys(&self.key_view(&state)?)?;
         Ok(state)
     }
 
     /// Remove a person: their devices' batches after what this device holds now are refused
-    /// everywhere, and every scope key moves to a new version they never receive.
-    pub fn remove(&self, user: &crate::keys::UserId) -> Result<()> {
+    /// everywhere, and every scope key moves to a new version they never receive. Until that version
+    /// is here, no device seals new changes under a key the removed person can open (`current_key`).
+    pub fn remove(&self, user: &UserId) -> Result<()> {
+        let _busy = self.busy.lock().unwrap();
         let me = self.me()?;
         let state = self.state()?;
         let devices: BTreeSet<DeviceId> =
@@ -385,8 +542,7 @@ impl Profile {
             .map(|(scope, device, seq, head)| Cut { device, scope, seq, head })
             .collect();
         self.append(&me, Body::Remove { user: *user, cuts })?;
-        self.rotate(&self.state()?)?;
-        Ok(())
+        self.rotate(&self.state()?, &Scope::ALL)
     }
 
     // Batches.
@@ -423,9 +579,10 @@ impl Profile {
         rows.map(|b| Ok(postcard::from_bytes(&b?)?)).collect()
     }
 
+    /// Keep a batch. Its number must be free: a clash means two different batches for one number.
     fn keep_batch(&self, header: &BatchHeader, hash: &Hash32, batch: &Batch) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "insert into batches (hash, scope, author, seq, body) values (?1, ?2, ?3, ?4, ?5) on conflict do nothing",
+            "insert into batches (hash, scope, author, seq, body) values (?1, ?2, ?3, ?4, ?5)",
             params![
                 hash.0.to_vec(),
                 postcard::to_stdvec(&header.scope)?,
@@ -451,8 +608,11 @@ impl Profile {
         Ok(h.map(|h| Hash32(h.try_into().expect("32 bytes"))))
     }
 
-    /// Seal this device's changes made since the last call, one batch per scope.
+    /// Seal this device's changes made since the last call, one batch per scope. A scope with no key
+    /// that may be used (see `current_key`) gets a new one if this is a current owner's or admin's
+    /// device; any other device seals nothing this round and keeps its changes for the next.
     pub fn seal_new(&self) -> Result<usize> {
+        let _busy = self.busy.lock().unwrap();
         let Some(ws) = self.workspace()? else { return Ok(0) };
         let from = self.kv_get("sealed_through")?.map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
         let device_hex = self.store.device().to_owned();
@@ -495,10 +655,27 @@ impl Profile {
             by_scope.entry(Scope::of(table)).or_default().push(op);
         }
         let state = self.state()?;
+        let mut view = self.key_view(&state)?;
+        self.refresh_keys(&view)?;
+        let mut missing = Vec::new();
+        for scope in by_scope.keys() {
+            if self.current_key(*scope, &state, &view)?.is_none() {
+                missing.push(*scope);
+            }
+        }
+        if !missing.is_empty() {
+            if !self.may_make_keys(&state) {
+                return Ok(0);
+            }
+            self.rotate(&state, &missing)?;
+            view = self.key_view(&state)?;
+        }
         let me = self.device.id();
         let mut sealed = 0;
         for (scope, ops) in by_scope {
-            let key = self.current_key(scope)?;
+            let key = self
+                .current_key(scope, &state, &view)?
+                .ok_or_else(|| anyhow!("no key for {scope:?} even after making one"))?;
             let (seq, prev) = match self.heads()?.into_iter().find(|(s, d, _, _)| *s == scope && *d == me) {
                 Some((_, _, n, h)) => (n + 1, Some(h)),
                 None => (1, None),
@@ -554,11 +731,14 @@ impl Profile {
         Ok(pack)
     }
 
-    /// Take in what a peer sent: log entries first, then keys, then batches in order per author.
+    /// Take in what a peer sent: log entries first, then keys, then batches in order per author. A
+    /// batch is applied only after the one before it, and a removed person's device's batches only if
+    /// they lie on the chain that ends at the head its removal recorded.
     pub fn receive(&self, pack: &Pack) -> Result<Report> {
         let mut report = Report { entries: self.add_entries(&pack.entries)?, ..Default::default() };
         let state = self.state()?;
-        report.keys = self.add_key_records(&pack.keys, &state)?;
+        report.keys = self.add_key_records(&pack.keys)?;
+        self.refresh_keys(&self.key_view(&state)?)?;
         let mut batches: Vec<(BatchHeader, &Batch)> = Vec::new();
         for b in &pack.batches {
             match b.peek() {
@@ -567,6 +747,7 @@ impl Profile {
             }
         }
         batches.sort_by(|(a, _), (b, _)| (a.scope, a.author, a.seq).cmp(&(b.scope, b.author, b.seq)));
+        let on_cut_chain = self.on_cut_chain(&state, &batches)?;
         for (header, batch) in batches {
             let hash = batch.hash();
             match self.batch_at(header.scope, &header.author, header.seq)? {
@@ -580,18 +761,29 @@ impl Profile {
                 }
                 None => {}
             }
+            let cut = state.cuts.get(&(header.author, header.scope));
+            if cut.is_some_and(|c| header.seq <= c.seq) && !on_cut_chain.contains(&hash) {
+                report.not_yet += 1;
+                continue;
+            }
+            let before = match header.seq {
+                0 | 1 => None,
+                n => match self.batch_at(header.scope, &header.author, n - 1)? {
+                    Some(h) => Some(h),
+                    None => {
+                        report.not_yet += 1;
+                        continue;
+                    }
+                },
+            };
             match seal::open(batch, &state, |id| self.key_by_id(id)) {
                 Ok(opened) => {
-                    if let Some(prev) = opened.header.prev {
-                        if let Some(held) = self.batch_at(header.scope, &header.author, header.seq - 1)? {
-                            if held != prev {
-                                report.refused.push(format!(
-                                    "batch {} from {:?} does not follow the one before it",
-                                    header.seq, header.author
-                                ));
-                                continue;
-                            }
-                        }
+                    if opened.header.prev != before {
+                        report.refused.push(format!(
+                            "batch {} from {:?} does not follow the one before it",
+                            header.seq, header.author
+                        ));
+                        continue;
                     }
                     report.rows_changed += self.store.write(|w| w.apply(&opened.ops))?;
                     self.keep_batch(&opened.header, &opened.hash, batch)?;
@@ -608,6 +800,32 @@ impl Profile {
             }
         }
         Ok(report)
+    }
+
+    /// The batches in `batches` that a removed person's device may still have counted: walking back
+    /// from its cut's head, each named by the one after it, down to what this device already holds.
+    fn on_cut_chain(&self, state: &State, batches: &[(BatchHeader, &Batch)]) -> Result<BTreeSet<Hash32>> {
+        let held: BTreeMap<(Scope, DeviceId), u64> =
+            self.heads()?.into_iter().map(|(s, d, n, _)| ((s, d), n)).collect();
+        let sent: BTreeMap<(Scope, DeviceId, u64), (Hash32, Option<Hash32>)> =
+            batches.iter().map(|(h, b)| ((h.scope, h.author, h.seq), (b.hash(), h.prev))).collect();
+        let mut out = BTreeSet::new();
+        for ((device, scope), cut) in &state.cuts {
+            let floor = held.get(&(*scope, *device)).copied().unwrap_or(0);
+            let (mut seq, mut want) = (cut.seq, Some(cut.head));
+            while seq > floor {
+                let Some(w) = want else { break };
+                match sent.get(&(*scope, *device, seq)) {
+                    Some((hash, prev)) if *hash == w => {
+                        out.insert(*hash);
+                        want = *prev;
+                        seq -= 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The other member devices this device can dial.

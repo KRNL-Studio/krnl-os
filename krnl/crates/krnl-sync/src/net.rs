@@ -113,8 +113,8 @@ impl Node {
         out
     }
 
-    /// Join the workspace `link` names through the first of its member devices that answers, then
-    /// catch up from that device.
+    /// Join the workspace `link` names through the device that made the link, then catch up from it.
+    /// The recovery words come back until the app calls `Profile::words_shown`.
     pub async fn join(
         &self,
         link: &InviteLink,
@@ -123,24 +123,14 @@ impl Node {
         admit_by: Option<EndpointAddr>,
     ) -> Result<Option<RecoveryWords>> {
         let (join, words) = self.profile.join_request(link, person, device_name)?;
-        let candidates: Vec<EndpointAddr> = match admit_by {
-            Some(a) => vec![a],
-            None => {
-                link.admit_by.iter().filter_map(|b| EndpointId::from_bytes(b).ok()).map(EndpointAddr::from).collect()
-            }
+        let addr = match admit_by {
+            Some(a) => a,
+            None => EndpointAddr::from(EndpointId::from_bytes(&link.admit_by).context("a damaged device id")?),
         };
-        let mut last = anyhow!("no device to join through");
-        for addr in candidates {
-            match self.ask_to_join(addr.clone(), &join).await {
-                Ok(welcome) => {
-                    self.profile.accept_welcome(link, &welcome)?;
-                    self.sync_with(addr).await?;
-                    return Ok(words);
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+        let welcome = self.ask_to_join(addr.clone(), &join).await?;
+        self.profile.accept_welcome(link, &welcome)?;
+        self.sync_with(addr).await?;
+        Ok(words)
     }
 
     async fn ask_to_join(&self, addr: EndpointAddr, join: &Join) -> Result<Welcome> {
@@ -202,7 +192,7 @@ impl ProtocolHandler for JoinHandler {
         let run = async {
             let (mut send, mut recv) = conn.accept_bi().await?;
             let join: Join = read(&mut recv).await?;
-            let answer = self.profile.admit(&join).map_err(|e| e.to_string());
+            let answer = self.profile.admit(&join, conn.remote_id().as_bytes()).map_err(|e| e.to_string());
             write(&mut send, &answer).await?;
             send.finish()?;
             conn.closed().await;

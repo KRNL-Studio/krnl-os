@@ -31,20 +31,21 @@ async fn main() -> Result<()> {
     match cmd {
         "init" => {
             let p = Profile::open(&dir)?;
-            let words = p.create_workspace(arg(&args, 2)?, arg(&args, 3)?, &device_name(&dir))?;
+            let words = p.create_workspace(arg(&args, 2)?, arg(&args, 3)?, &device_name(&dir), None)?;
             println!(
                 "made workspace {:?} as {}; recovery words: {} words (shown to the person once, not printed here)",
                 p.state()?.name,
                 arg(&args, 3)?,
                 words.phrase().split(' ').count()
             );
+            p.words_shown()?;
             describe(&p)?;
         }
         "serve" => {
             let p = Arc::new(Profile::open(&dir)?);
             let node = start(p.clone(), net).await?;
             if let Some(file) = flag("--invite") {
-                let link = p.invite(Role::Member, 10 * 60 * 1000, vec![p.endpoint_id()])?;
+                let link = p.invite(Role::Member, 10 * 60 * 1000, None)?;
                 write_private(Path::new(&file), link.encode().as_bytes())?;
                 println!("invite link for {:?} written to {file} (single use, 10 minutes)", link.name);
             }
@@ -83,10 +84,11 @@ async fn main() -> Result<()> {
             println!(
                 "joined {:?} through {} in {:.1}s; recovery words: {} (not printed here)",
                 link.name,
-                hex::encode(&link.admit_by[0][..4]),
+                hex::encode(&link.admit_by[..4]),
                 started.elapsed().as_secs_f64(),
                 words.map_or("shown earlier".to_owned(), |w| format!("{} words", w.phrase().split(' ').count()))
             );
+            p.words_shown()?;
             describe(&p)?;
             node.shutdown().await?;
         }

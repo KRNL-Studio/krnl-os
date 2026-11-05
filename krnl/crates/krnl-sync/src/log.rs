@@ -9,6 +9,15 @@
 //! An entry that is not allowed at its place in that order (an invite by someone who is not an
 //! admin, a second use of an invite, an admit that is concurrent with the same person's removal) is
 //! kept but has no effect, on every device alike.
+//!
+//! An invite names the one device that may admit with it, and the admit carries that device's
+//! signature. Single use then rests on one device's own database, not on devices that may be apart.
+//!
+//! Formats. Every entry carries its format number, and its body is a byte string of its own. A later
+//! format may only add: fields appended to the end of an entry or of a body, which this one skips,
+//! and new kinds of entry, which this one keeps and passes on without effect (`State::unknown`, so
+//! the app can ask the person to update). It never changes what an existing field means. A device
+//! never refuses an entry for holding more than it knows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +26,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{Domain, Hash32, KemPub, Sig, SignPub, SignSecret};
 use crate::keys::{DeviceId, UserId, UserKeys};
+use crate::license::License;
 use crate::scope::Scope;
+
+/// The format this version writes.
+pub const FORMAT: u16 = 1;
 
 /// A workspace is named by the hash of its first entry, which every member pins.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Debug)]
@@ -73,11 +86,35 @@ pub struct Cut {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Body {
-    Genesis { name: String, owner: UserCard },
-    EnrolDevice { card: DeviceCard },
-    Invite { key: SignPub, role: Role, expires_ms: u64 },
-    Admit { join: Box<Join> },
-    Remove { user: UserId, cuts: Vec<Cut> },
+    /// `license`, if any, is a KRNL license for the workspace (see `license`); nothing checks it yet.
+    Genesis {
+        name: String,
+        owner: UserCard,
+        license: Option<License>,
+    },
+    EnrolDevice {
+        card: DeviceCard,
+    },
+    /// `admitter` is the one device, the inviter's own, that may admit with this invite.
+    Invite {
+        key: SignPub,
+        role: Role,
+        expires_ms: u64,
+        admitter: DeviceId,
+        license: Option<License>,
+    },
+    /// `admitter_sig` is the invite's admitting device's signature over the join.
+    Admit {
+        join: Box<Join>,
+        admitter_sig: Sig,
+    },
+    Remove {
+        user: UserId,
+        cuts: Vec<Cut>,
+    },
+    /// An entry of a kind a later format added. Never written by this version: it is what reading
+    /// one becomes, so the entry still counts in the graph but changes nothing.
+    Unknown,
 }
 
 /// What a joiner sends: who they are, their first device, and proof they hold the invite's secret.
@@ -87,31 +124,43 @@ pub struct Join {
     pub invite: SignPub,
     pub user: UserCard,
     pub device: DeviceCard,
-    /// The invite key's signature over the workspace, the user card and the device card.
+    /// The invite key's signature over the join statement: proof the joiner holds the link.
     pub proof: Sig,
-    /// The joiner's user signature over the workspace and the device card.
-    pub device_sig: Sig,
+    /// The joiner's own user signature over the same statement, so no one who carries the request
+    /// can swap the person's encryption key, name or device.
+    pub user_sig: Sig,
 }
 
 impl Join {
-    pub fn proof_bytes(workspace: &WorkspaceId, user: &UserCard, device: &DeviceCard) -> Vec<u8> {
-        postcard::to_stdvec(&(workspace, user, device)).expect("serialises")
+    pub fn new(workspace: WorkspaceId, invite: &SignSecret, person: &UserKeys, name: &str, device: DeviceCard) -> Join {
+        let user = UserCard { user: person.id(), kem: person.kem_pub.clone(), name: name.into() };
+        let statement = Join::statement(&workspace, &invite.public(), &user, &device);
+        Join {
+            workspace,
+            invite: invite.public(),
+            proof: invite.sign(Domain::InviteProof, &statement),
+            user_sig: person.sign.sign(Domain::JoinStatement, &statement),
+            user,
+            device,
+        }
     }
 
-    pub fn device_bytes(workspace: &WorkspaceId, device: &DeviceCard) -> Vec<u8> {
-        postcard::to_stdvec(&(workspace, device)).expect("serialises")
+    pub fn statement(workspace: &WorkspaceId, invite: &SignPub, user: &UserCard, device: &DeviceCard) -> Vec<u8> {
+        postcard::to_stdvec(&(workspace, invite, user, device)).expect("serialises")
+    }
+
+    /// What the admitting device signs.
+    pub fn admit_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serialises")
     }
 
     fn check(&self, workspace: &WorkspaceId) -> Result<()> {
         if &self.workspace != workspace {
             return Err(anyhow!("a join for another workspace"));
         }
-        self.invite.verify(
-            Domain::InviteProof,
-            &Join::proof_bytes(workspace, &self.user, &self.device),
-            &self.proof,
-        )?;
-        self.user.user.0.verify(Domain::DeviceCard, &Join::device_bytes(workspace, &self.device), &self.device_sig)?;
+        let statement = Join::statement(workspace, &self.invite, &self.user, &self.device);
+        self.invite.verify(Domain::InviteProof, &statement, &self.proof)?;
+        self.user.user.0.verify(Domain::JoinStatement, &statement, &self.user_sig)?;
         if self.device.user != self.user.user {
             return Err(anyhow!("the device belongs to someone else"));
         }
@@ -130,6 +179,18 @@ pub struct Entry {
     pub body: Body,
 }
 
+/// An entry as written. Its fields up to `body` stay the same in every format, so any version can
+/// read who wrote an entry and where it sits in the graph.
+#[derive(Serialize, Deserialize)]
+struct Wire {
+    format: u16,
+    workspace: Option<WorkspaceId>,
+    parents: Vec<Hash32>,
+    author: UserId,
+    at_ms: u64,
+    body: Vec<u8>,
+}
+
 /// An entry as signed and sent: the exact bytes, so nothing is re-encoded before checking.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct SignedEntry {
@@ -139,7 +200,15 @@ pub struct SignedEntry {
 
 impl SignedEntry {
     pub fn sign(entry: &Entry, author: &SignSecret) -> SignedEntry {
-        let bytes = postcard::to_stdvec(entry).expect("serialises");
+        let wire = Wire {
+            format: FORMAT,
+            workspace: entry.workspace,
+            parents: entry.parents.clone(),
+            author: entry.author,
+            at_ms: entry.at_ms,
+            body: postcard::to_stdvec(&entry.body).expect("serialises"),
+        };
+        let bytes = postcard::to_stdvec(&wire).expect("serialises");
         SignedEntry { sig: author.sign(Domain::LogEntry, &bytes), bytes }
     }
 
@@ -147,11 +216,18 @@ impl SignedEntry {
         Hash32::of(&self.bytes)
     }
 
-    /// The entry, if its author signed it.
+    /// The entry, if its author signed it. A body of a kind this version does not know reads as
+    /// `Body::Unknown`; fields appended after the ones it knows are skipped.
     pub fn open(&self) -> Result<Entry> {
-        let entry: Entry = postcard::from_bytes(&self.bytes)?;
-        entry.author.0.verify(Domain::LogEntry, &self.bytes, &self.sig)?;
-        Ok(entry)
+        let wire: Wire = postcard::from_bytes(&self.bytes)?;
+        wire.author.0.verify(Domain::LogEntry, &self.bytes, &self.sig)?;
+        Ok(Entry {
+            workspace: wire.workspace,
+            parents: wire.parents,
+            author: wire.author,
+            at_ms: wire.at_ms,
+            body: postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown),
+        })
     }
 }
 
@@ -159,10 +235,11 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-pub fn genesis(name: &str, owner: &UserKeys, owner_name: &str) -> SignedEntry {
+pub fn genesis(name: &str, owner: &UserKeys, owner_name: &str, license: Option<License>) -> SignedEntry {
     let body = Body::Genesis {
         name: name.into(),
         owner: UserCard { user: owner.id(), kem: owner.kem_pub.clone(), name: owner_name.into() },
+        license,
     };
     SignedEntry::sign(
         &Entry { workspace: None, parents: vec![], author: owner.id(), at_ms: now_ms(), body },
@@ -179,9 +256,12 @@ pub struct Member {
 
 #[derive(Clone, Debug)]
 pub struct InviteState {
+    pub by: UserId,
+    pub admitter: DeviceId,
     pub role: Role,
     pub expires_ms: u64,
     pub used_by: Option<UserId>,
+    pub license: Option<License>,
 }
 
 /// The replayed log.
@@ -189,16 +269,23 @@ pub struct InviteState {
 pub struct State {
     pub workspace: WorkspaceId,
     pub name: String,
+    /// The license the first entry carries, if any. Nothing checks it yet.
+    pub license: Option<License>,
     pub members: BTreeMap<UserId, Member>,
     pub devices: BTreeMap<DeviceId, DeviceCard>,
     pub invites: BTreeMap<SignPub, InviteState>,
     pub cuts: BTreeMap<(DeviceId, Scope), Cut>,
+    /// The removals that took effect, per person: a person removed can be admitted again only by an
+    /// admit that follows every one of them.
+    pub removals: BTreeMap<UserId, Vec<Hash32>>,
     /// Entries no other entry names as a parent: what a new entry follows.
     pub heads: Vec<Hash32>,
     /// Entries kept but without effect, and why.
     pub refused: Vec<(Hash32, String)>,
     /// Entries whose parents this device does not have yet.
     pub waiting: Vec<Hash32>,
+    /// Entries of a kind a later format added: kept and passed on, without effect here.
+    pub unknown: Vec<Hash32>,
 }
 
 impl State {
@@ -258,9 +345,17 @@ pub fn replay(workspace: &WorkspaceId, entries: &[SignedEntry]) -> Result<State>
             Err(err) => refused.push((hash, format!("not signed by its author: {err}"))),
         }
     }
+    let mut state = replay_opened(workspace, &opened)?;
+    state.refused.splice(0..0, refused);
+    Ok(state)
+}
+
+/// Replay entries whose signatures have already been checked (a device checks each once, as it
+/// arrives).
+pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) -> Result<State> {
     let genesis =
         opened.get(&workspace.0).ok_or_else(|| anyhow!("this device does not have the workspace's first entry"))?;
-    let Body::Genesis { name, owner } = &genesis.body else {
+    let Body::Genesis { name, owner, license } = &genesis.body else {
         return Err(anyhow!("the pinned entry is not a first entry"));
     };
     if genesis.workspace.is_some() || !genesis.parents.is_empty() || genesis.author != owner.user {
@@ -269,28 +364,23 @@ pub fn replay(workspace: &WorkspaceId, entries: &[SignedEntry]) -> Result<State>
     let mut state = State {
         workspace: *workspace,
         name: name.clone(),
+        license: license.clone(),
         members: BTreeMap::new(),
         devices: BTreeMap::new(),
         invites: BTreeMap::new(),
         cuts: BTreeMap::new(),
+        removals: BTreeMap::new(),
         heads: vec![],
-        refused,
+        refused: vec![],
         waiting: vec![],
+        unknown: vec![],
     };
 
-    let order = replay_order(workspace, &opened, &mut state);
-    let ancestors = ancestors(&order, &opened);
-    let removals: Vec<(Hash32, UserId)> = order
-        .iter()
-        .filter_map(|h| match &opened[h].body {
-            Body::Remove { user, .. } => Some((*h, *user)),
-            _ => None,
-        })
-        .collect();
-
+    let order = replay_order(workspace, opened, &mut state);
+    let ancestors = ancestors(&order, opened);
     for hash in &order {
         let entry = &opened[hash];
-        if let Err(why) = apply(&mut state, hash, entry, &ancestors, &removals) {
+        if let Err(why) = apply(&mut state, hash, entry, &ancestors) {
             state.refused.push((*hash, why.to_string()));
         }
     }
@@ -350,7 +440,6 @@ fn apply(
     hash: &Hash32,
     entry: &Entry,
     ancestors: &BTreeMap<Hash32, BTreeSet<Hash32>>,
-    removals: &[(Hash32, UserId)],
 ) -> Result<()> {
     let author_role = state.member(&entry.author).map(|m| m.role);
     match &entry.body {
@@ -366,7 +455,7 @@ fn apply(
             }
             enrol(state, card)?;
         }
-        Body::Invite { key, role, expires_ms } => {
+        Body::Invite { key, role, expires_ms, admitter, license } => {
             if !author_role.is_some_and(Role::can_admin) {
                 return Err(anyhow!("an invite from someone who is not an owner or admin"));
             }
@@ -376,29 +465,52 @@ fn apply(
             if state.invites.contains_key(key) {
                 return Err(anyhow!("an invite key used twice"));
             }
-            state.invites.insert(*key, InviteState { role: *role, expires_ms: *expires_ms, used_by: None });
+            if state.devices.get(admitter).map(|d| d.user) != Some(entry.author) {
+                return Err(anyhow!("an invite whose admitting device is not the inviter's"));
+            }
+            state.invites.insert(
+                *key,
+                InviteState {
+                    by: entry.author,
+                    admitter: *admitter,
+                    role: *role,
+                    expires_ms: *expires_ms,
+                    used_by: None,
+                    license: license.clone(),
+                },
+            );
         }
-        Body::Admit { join } => {
+        Body::Admit { join, admitter_sig } => {
             if author_role.is_none() {
                 return Err(anyhow!("an admit from someone not in the workspace"));
             }
             join.check(&state.workspace)?;
             let invite = state.invites.get(&join.invite).ok_or_else(|| anyhow!("an admit for an unknown invite"))?;
+            if entry.author != invite.by {
+                return Err(anyhow!("an admit by someone other than the inviter"));
+            }
+            invite
+                .admitter
+                .0
+                .verify(Domain::AdmitBy, &join.admit_bytes(), admitter_sig)
+                .map_err(|_| anyhow!("an admit not made on the invite's admitting device"))?;
             if invite.used_by.is_some() {
                 return Err(anyhow!("an invite used a second time"));
             }
             if entry.at_ms > invite.expires_ms {
                 return Err(anyhow!("an admit after its invite expired"));
             }
-            if state.member(&join.user.user).is_some() {
-                return Err(anyhow!("an admit for someone already in"));
-            }
-            let mine = &ancestors[hash];
-            let concurrent_removal = removals.iter().any(|(r, u)| {
-                u == &join.user.user && !mine.contains(r) && !ancestors.get(r).is_some_and(|a| a.contains(hash))
-            });
-            if concurrent_removal {
-                return Err(anyhow!("an admit concurrent with the same person's removal: removal wins"));
+            match state.members.get(&join.user.user) {
+                Some(m) if !m.removed => return Err(anyhow!("an admit for someone already in")),
+                Some(_) => {
+                    let mine = &ancestors[hash];
+                    let follows_every_removal =
+                        state.removals.get(&join.user.user).is_some_and(|rs| rs.iter().all(|r| mine.contains(r)));
+                    if !follows_every_removal {
+                        return Err(anyhow!("an admit concurrent with the same person's removal: removal wins"));
+                    }
+                }
+                None => {}
             }
             let role = invite.role;
             enrol(state, &join.device)?;
@@ -419,12 +531,33 @@ fn apply(
                 }
             }
             state.members.get_mut(user).unwrap().removed = true;
+            state.removals.entry(*user).or_default().push(*hash);
             for cut in cuts {
                 state.cuts.insert((cut.device, cut.scope), cut.clone());
             }
         }
+        Body::Unknown => state.unknown.push(*hash),
     }
     Ok(())
+}
+
+/// The state as it was at `heads`: the replay of those entries and their ancestors only. None if
+/// this device lacks one of them.
+pub fn replay_at(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>, heads: &[Hash32]) -> Result<Option<State>> {
+    let mut keep: BTreeMap<Hash32, Entry> = BTreeMap::new();
+    let mut todo: Vec<Hash32> = heads.to_vec();
+    while let Some(h) = todo.pop() {
+        if keep.contains_key(&h) {
+            continue;
+        }
+        let Some(e) = opened.get(&h) else { return Ok(None) };
+        todo.extend(e.parents.iter().copied());
+        keep.insert(h, e.clone());
+    }
+    if !keep.contains_key(&workspace.0) {
+        return Ok(None);
+    }
+    Ok(Some(replay_opened(workspace, &keep)?))
 }
 
 fn enrol(state: &mut State, card: &DeviceCard) -> Result<()> {
@@ -464,41 +597,39 @@ mod tests {
     }
 
     fn join(ws: &WorkspaceId, invite: &SignSecret, who: &UserKeys, device: u8) -> Join {
-        let user = UserCard { user: who.id(), kem: who.kem_pub.clone(), name: "joiner".into() };
-        let device = device_card(who, device);
-        Join {
-            workspace: *ws,
-            invite: invite.public(),
-            proof: invite.sign(Domain::InviteProof, &Join::proof_bytes(ws, &user, &device)),
-            device_sig: who.sign.sign(Domain::DeviceCard, &Join::device_bytes(ws, &device)),
-            user,
-            device,
-        }
+        Join::new(*ws, invite, who, "joiner", device_card(who, device))
     }
 
-    /// An owner, an invite, an admit: the log every test below starts from.
+    fn invite(
+        ws: &WorkspaceId,
+        parents: Vec<Hash32>,
+        by: &UserKeys,
+        at: u64,
+        key: &SignSecret,
+        device: u8,
+    ) -> SignedEntry {
+        let admitter = DeviceKeys::from_root([device; 32]).id();
+        let body = Body::Invite { key: key.public(), role: Role::Member, expires_ms: 1000, admitter, license: None };
+        entry(ws, parents, by, at, body)
+    }
+
+    /// An admit by `by`, signed on the device made from seed `device`.
+    fn admit(ws: &WorkspaceId, parents: Vec<Hash32>, by: &UserKeys, at: u64, device: u8, join: Join) -> SignedEntry {
+        let admitter_sig = DeviceKeys::from_root([device; 32]).sign.sign(Domain::AdmitBy, &join.admit_bytes());
+        entry(ws, parents, by, at, Body::Admit { join: Box::new(join), admitter_sig })
+    }
+
+    /// An owner on device 1, an invite only device 1 may admit with, Alex admitted on device 2.
     fn base() -> (WorkspaceId, UserKeys, UserKeys, Vec<SignedEntry>) {
         let owner = person(1);
-        let g = genesis("KRNL", &owner, "Rohit");
+        let g = genesis("KRNL", &owner, "Rohit", None);
         let ws = WorkspaceId(g.hash());
         let enrol = entry(&ws, vec![g.hash()], &owner, 2, Body::EnrolDevice { card: device_card(&owner, 1) });
         let invite_key = SignSecret::from_seed([50; 32]);
-        let invite = entry(
-            &ws,
-            vec![enrol.hash()],
-            &owner,
-            3,
-            Body::Invite { key: invite_key.public(), role: Role::Member, expires_ms: 1000 },
-        );
+        let inv = invite(&ws, vec![enrol.hash()], &owner, 3, &invite_key, 1);
         let alex = person(2);
-        let admit = entry(
-            &ws,
-            vec![invite.hash()],
-            &owner,
-            4,
-            Body::Admit { join: Box::new(join(&ws, &invite_key, &alex, 2)) },
-        );
-        (ws, owner, alex, vec![g, enrol, invite, admit])
+        let adm = admit(&ws, vec![inv.hash()], &owner, 4, 1, join(&ws, &invite_key, &alex, 2));
+        (ws, owner, alex, vec![g, enrol, inv, adm])
     }
 
     #[test]
@@ -522,29 +653,46 @@ mod tests {
         let (ws, owner, _, mut entries) = base();
         let invite_key = SignSecret::from_seed([50; 32]);
         let eve = person(3);
-        let again = entry(
-            &ws,
-            vec![entries[3].hash()],
-            &owner,
-            5,
-            Body::Admit { join: Box::new(join(&ws, &invite_key, &eve, 3)) },
-        );
-        entries.push(again);
+        entries.push(admit(&ws, vec![entries[3].hash()], &owner, 5, 1, join(&ws, &invite_key, &eve, 3)));
         let s = replay(&ws, &entries).unwrap();
         assert!(s.member(&eve.id()).is_none());
         assert!(s.refused.iter().any(|(_, why)| why.contains("second time")), "{:?}", s.refused);
+    }
+
+    /// Alex has the secret of an invite meant for Bob. An admit Alex signs, dated just before Bob's
+    /// real one so it replays first, is refused, as is one the owner signs on a device the invite
+    /// does not name; Bob's use stands.
+    #[test]
+    fn only_the_invites_own_device_can_admit_with_it() {
+        let (ws, owner, alex, entries) = base();
+        let key = SignSecret::from_seed([55; 32]);
+        let inv = invite(&ws, vec![entries[3].hash()], &owner, 5, &key, 1);
+        let (bob, mallory) = (person(6), person(5));
+        let real = admit(&ws, vec![inv.hash()], &owner, 7, 1, join(&ws, &key, &bob, 6));
+        let by_alex = admit(&ws, vec![inv.hash()], &alex, 6, 2, join(&ws, &key, &mallory, 5));
+        let wrong_device = admit(&ws, vec![inv.hash()], &owner, 6, 9, join(&ws, &key, &mallory, 5));
+        for (attempt, expect) in [(by_alex, "other than the inviter"), (wrong_device, "admitting device")] {
+            let mut all = entries.clone();
+            all.extend([inv.clone(), real.clone(), attempt.clone()]);
+            let s = replay(&ws, &all).unwrap();
+            assert!(s.member(&mallory.id()).is_none());
+            assert!(s.member(&bob.id()).is_some(), "the real use stands");
+            let why = &s.refused.iter().find(|(h, _)| h == &attempt.hash()).unwrap().1;
+            assert!(why.contains(expect), "{why}");
+        }
     }
 
     #[test]
     fn a_member_cannot_invite_and_a_forged_entry_is_ignored() {
         let (ws, _, alex, mut entries) = base();
         let key = SignSecret::from_seed([60; 32]);
+        let admitter = DeviceKeys::from_root([2; 32]).id();
         entries.push(entry(
             &ws,
             vec![entries[3].hash()],
             &alex,
             5,
-            Body::Invite { key: key.public(), role: Role::Admin, expires_ms: 9 },
+            Body::Invite { key: key.public(), role: Role::Admin, expires_ms: 9, admitter, license: None },
         ));
         let mut forged =
             entry(&ws, vec![entries[3].hash()], &alex, 6, Body::Remove { user: person(1).id(), cuts: vec![] });
@@ -559,19 +707,25 @@ mod tests {
     fn an_admit_without_the_invite_secret_is_refused() {
         let (ws, owner, _, mut entries) = base();
         let invite_key = SignSecret::from_seed([70; 32]);
-        entries.push(entry(
-            &ws,
-            vec![entries[3].hash()],
-            &owner,
-            5,
-            Body::Invite { key: invite_key.public(), role: Role::Member, expires_ms: 99 },
-        ));
+        entries.push(invite(&ws, vec![entries[3].hash()], &owner, 5, &invite_key, 1));
         let guess = SignSecret::from_seed([71; 32]);
         let mut j = join(&ws, &guess, &person(4), 4);
         j.invite = invite_key.public();
-        entries.push(entry(&ws, vec![entries[4].hash()], &owner, 6, Body::Admit { join: Box::new(j) }));
+        entries.push(admit(&ws, vec![entries[4].hash()], &owner, 6, 1, j));
         let s = replay(&ws, &entries).unwrap();
         assert!(s.member(&person(4).id()).is_none());
+    }
+
+    /// Whoever carries a join request holds the link too, so it can make a fresh invite proof; it
+    /// still cannot swap in its own encryption key, because the joiner signed the whole statement.
+    #[test]
+    fn a_joiners_encryption_key_cannot_be_swapped_in_transit() {
+        let (ws, _, _, _) = base();
+        let invite_key = SignSecret::from_seed([50; 32]);
+        let mut j = join(&ws, &invite_key, &person(4), 4);
+        j.user.kem = person(9).kem_pub.clone();
+        j.proof = invite_key.sign(Domain::InviteProof, &Join::statement(&ws, &j.invite, &j.user, &j.device));
+        assert!(j.check(&ws).is_err());
     }
 
     #[test]
@@ -581,14 +735,35 @@ mod tests {
         // The removal replays first, so without the rule the re-admit would bring Alex back.
         let remove = entry(&ws, vec![tip], &owner, 5, Body::Remove { user: alex.id(), cuts: vec![] });
         let key = SignSecret::from_seed([80; 32]);
-        let invite =
-            entry(&ws, vec![tip], &owner, 6, Body::Invite { key: key.public(), role: Role::Member, expires_ms: 99 });
-        let readmit =
-            entry(&ws, vec![invite.hash()], &owner, 7, Body::Admit { join: Box::new(join(&ws, &key, &alex, 9)) });
-        entries.extend([remove, invite, readmit]);
+        let inv = invite(&ws, vec![tip], &owner, 6, &key, 1);
+        let readmit = admit(&ws, vec![inv.hash()], &owner, 7, 1, join(&ws, &key, &alex, 9));
+        entries.extend([remove.clone(), inv, readmit]);
         let s = replay(&ws, &entries).unwrap();
         assert!(s.member(&alex.id()).is_none(), "{:?}", s.refused);
         assert!(s.refused.iter().any(|(_, why)| why.contains("removal wins")), "{:?}", s.refused);
+
+        // An admit that follows the removal is a deliberate re-invite, and stands.
+        let key2 = SignSecret::from_seed([81; 32]);
+        let inv2 = invite(&ws, vec![remove.hash()], &owner, 8, &key2, 1);
+        entries.push(inv2.clone());
+        entries.push(admit(&ws, vec![inv2.hash()], &owner, 9, 1, join(&ws, &key2, &alex, 10)));
+        assert!(replay(&ws, &entries).unwrap().member(&alex.id()).is_some());
+    }
+
+    /// A removal that does not take effect (here by a member, who may not remove) cannot block an
+    /// admit, whichever replays first.
+    #[test]
+    fn a_removal_that_does_not_count_cannot_block_an_admit() {
+        let (ws, owner, alex, mut entries) = base();
+        let tip = entries[3].hash();
+        let key = SignSecret::from_seed([90; 32]);
+        let inv = invite(&ws, vec![tip], &owner, 5, &key, 1);
+        let bob = person(6);
+        let adm = admit(&ws, vec![inv.hash()], &owner, 7, 1, join(&ws, &key, &bob, 6));
+        let spite = entry(&ws, vec![tip], &alex, 6, Body::Remove { user: bob.id(), cuts: vec![] });
+        entries.extend([inv, spite, adm]);
+        let s = replay(&ws, &entries).unwrap();
+        assert!(s.member(&bob.id()).is_some(), "{:?}", s.refused);
     }
 
     #[test]
@@ -599,5 +774,43 @@ mod tests {
         let s = replay(&ws, &without_invite).unwrap();
         assert!(s.member(&alex.id()).is_none());
         assert_eq!(s.waiting, vec![entries[3].hash()]);
+    }
+
+    #[test]
+    fn the_state_at_earlier_heads_leaves_out_later_entries() {
+        let (ws, _, alex, entries) = base();
+        let opened: BTreeMap<Hash32, Entry> = entries.iter().map(|e| (e.hash(), e.open().unwrap())).collect();
+        let before = replay_at(&ws, &opened, &[entries[2].hash()]).unwrap().unwrap();
+        assert!(before.member(&alex.id()).is_none());
+        assert!(replay_at(&ws, &opened, &[Hash32([7; 32])]).unwrap().is_none());
+    }
+
+    /// Entries from a later format: format 2, a field appended to an invite's body and one to the
+    /// entry itself, and a kind this version lacks. The first is read for what it knows; the second
+    /// is kept without effect; an admit that follows both still counts.
+    #[test]
+    fn a_device_keeps_entries_from_a_later_format() {
+        let (ws, owner, _, mut entries) = base();
+        let later = |parents: Vec<Hash32>, at_ms, body: Vec<u8>| {
+            let wire = Wire { format: 2, workspace: Some(ws), parents, author: owner.id(), at_ms, body };
+            let mut bytes = postcard::to_stdvec(&wire).unwrap();
+            bytes.extend([1, 2, 3]);
+            SignedEntry { sig: owner.sign.sign(Domain::LogEntry, &bytes), bytes }
+        };
+        let key = SignSecret::from_seed([95; 32]);
+        let admitter = DeviceKeys::from_root([1; 32]).id();
+        let invite_body =
+            Body::Invite { key: key.public(), role: Role::Member, expires_ms: 1000, admitter, license: None };
+        let mut body = postcard::to_stdvec(&invite_body).unwrap();
+        body.extend([7, 7]);
+        let extended = later(vec![entries[3].hash()], 5, body);
+        let new_kind = later(vec![extended.hash()], 6, vec![99, 1, 2]);
+        let after = admit(&ws, vec![new_kind.hash()], &owner, 7, 1, join(&ws, &key, &person(7), 7));
+        entries.extend([extended, new_kind.clone(), after]);
+        let s = replay(&ws, &entries).unwrap();
+        assert!(s.invites.contains_key(&key.public()), "the fields it knows are read");
+        assert_eq!(s.unknown, vec![new_kind.hash()]);
+        assert!(s.refused.is_empty(), "{:?}", s.refused);
+        assert!(s.member(&person(7).id()).is_some(), "an entry after one it cannot read still counts");
     }
 }

@@ -6,6 +6,7 @@
 pub mod crypto;
 pub mod invite;
 pub mod keys;
+pub mod license;
 pub mod log;
 pub mod net;
 pub mod profile;
@@ -13,6 +14,7 @@ pub mod scope;
 pub mod seal;
 
 pub use invite::InviteLink;
+pub use license::{License, LicenseTerms};
 pub use log::{Role, State, WorkspaceId};
 pub use net::{Net, Node};
 pub use profile::{Profile, Report};

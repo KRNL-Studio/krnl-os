@@ -24,17 +24,17 @@ fn issue(p: &Profile, id: &str) -> Option<Map<String, Value>> {
 
 fn owner(name: &str) -> Arc<Profile> {
     let p = Profile::open(&dir(name)).unwrap();
-    p.create_workspace("KRNL", "Rohit", name).unwrap();
+    p.create_workspace("KRNL", "Rohit", name, None).unwrap();
     Arc::new(p)
 }
 
 /// Join without a network: the joiner's request handed straight to a member device.
 fn join_direct(member: &Profile, role: Role, name: &str) -> Arc<Profile> {
-    let link = member.invite(role, 600_000, vec![member.endpoint_id()]).unwrap();
+    let link = member.invite(role, 600_000, None).unwrap();
     let joiner = Profile::open(&dir(name)).unwrap();
     let (join, words) = joiner.join_request(&link, name, name).unwrap();
     assert!(words.is_some());
-    let welcome = member.admit(&join).unwrap();
+    let welcome = member.admit(&join, &joiner.endpoint_id()).unwrap();
     joiner.accept_welcome(&link, &welcome).unwrap();
     Arc::new(joiner)
 }
@@ -49,7 +49,7 @@ fn send(from: &Profile, to: &Profile) -> krnl_sync::Report {
 async fn two_profiles_pair_by_invite_link_edit_apart_and_converge_over_iroh() {
     let a = owner("rog");
     let node_a = Node::start(a.clone(), Net::Loopback).await.unwrap();
-    let link = InviteLink::parse(&a.invite(Role::Member, 600_000, vec![a.endpoint_id()]).unwrap().encode()).unwrap();
+    let link = InviteLink::parse(&a.invite(Role::Member, 600_000, None).unwrap().encode()).unwrap();
 
     let b = Arc::new(Profile::open(&dir("macbook")).unwrap());
     let node_b = Node::start(b.clone(), Net::Loopback).await.unwrap();
@@ -143,14 +143,18 @@ fn batches_arriving_out_of_order_twice_or_changed_in_transit() {
     assert!(r.refused.iter().all(|why| why.contains("not signed by its author")), "{:?}", r.refused);
     assert!(issue(&b, &id).is_none());
 
-    // The second batch first, then the first, then everything again.
-    let mut later_first = pack.clone();
-    later_first.batches = vec![issues[1].clone()];
-    b.receive(&later_first).unwrap();
+    // The second batch alone waits for the first, so a chain is never applied with a hole in it.
+    let mut part = pack.clone();
+    part.batches = vec![issues[1].clone()];
+    let r = b.receive(&part).unwrap();
+    assert_eq!((r.batches, r.not_yet), (0, 1), "{r:?}");
+    assert!(issue(&b, &id).is_none());
+    part.batches = vec![issues[0].clone()];
+    b.receive(&part).unwrap();
+    assert_eq!(issue(&b, &id).unwrap()["title"], "one");
+    // Then everything, twice.
+    assert_eq!(b.receive(&pack).unwrap().batches, 1);
     assert_eq!(issue(&b, &id).unwrap()["title"], "two");
-    later_first.batches = vec![issues[0].clone()];
-    b.receive(&later_first).unwrap();
-    assert_eq!(issue(&b, &id).unwrap()["title"], "two", "the older change does not win by arriving last");
     assert_eq!(b.receive(&pack).unwrap().rows_changed, 0);
     assert_eq!(issue(&a, &id), issue(&b, &id));
 }
@@ -190,4 +194,110 @@ fn every_device_refuses_a_viewers_writes_and_a_removed_members_later_writes() {
     for id in [&kept, &late, &secret] {
         assert_eq!(issue(&viewer, id), issue(&a, id), "{id}");
     }
+}
+
+/// The join answer goes only to the device the request enrols; a retry, as long as the person is
+/// in, gets the same answer; and the recovery words survive a join that fails before they are shown.
+#[test]
+fn a_join_answer_goes_only_to_the_joining_device_and_the_words_survive_a_retry() {
+    let a = owner("door");
+    let link = a.invite(Role::Member, 600_000, None).unwrap();
+    let joiner = Profile::open(&dir("sam")).unwrap();
+    let (join, words) = joiner.join_request(&link, "Sam", "sam").unwrap();
+    // The first answer is lost. The retry still has the words, which the keys cannot make again.
+    let (again, words_again) = joiner.join_request(&link, "Sam", "sam").unwrap();
+    assert_eq!(words.unwrap().phrase(), words_again.unwrap().phrase());
+
+    let stranger = Profile::open(&dir("stranger")).unwrap();
+    let err = a.admit(&join, &stranger.endpoint_id()).expect_err("a request from another device");
+    assert!(err.to_string().contains("must come from the device it enrols"), "{err:#}");
+
+    a.admit(&join, &joiner.endpoint_id()).unwrap();
+    let welcome = a.admit(&again, &joiner.endpoint_id()).unwrap();
+    joiner.accept_welcome(&link, &welcome).unwrap();
+    joiner.words_shown().unwrap();
+    assert!(joiner.pending_words().unwrap().is_none());
+
+    a.remove(&joiner.user().unwrap().unwrap().id()).unwrap();
+    let err = a.admit(&join, &joiner.endpoint_id()).expect_err("a retry after removal");
+    assert!(err.to_string().contains("already been used"), "{err:#}");
+}
+
+/// Two admins apart each remove someone. Every key either made was made before it heard of the
+/// other removal, so each is one a removed person can open: no device seals under them. A member
+/// keeps its change until an admin's device makes a key for the people left.
+#[test]
+fn after_two_admins_remove_two_people_at_once_no_one_seals_under_a_key_either_can_open() {
+    let a = owner("owner");
+    let b = join_direct(&a, Role::Admin, "admin");
+    let r = join_direct(&a, Role::Member, "first-to-go");
+    let s = join_direct(&a, Role::Member, "second-to-go");
+    let m = join_direct(&a, Role::Member, "stays");
+    for p in [&b, &r, &s, &m] {
+        send(&a, p);
+    }
+    a.remove(&r.user().unwrap().unwrap().id()).unwrap();
+    b.remove(&s.user().unwrap().unwrap().id()).unwrap();
+    send(&a, &b);
+    send(&b, &a);
+    send(&a, &m);
+
+    let id = m.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "after both removals"})))).unwrap();
+    assert_eq!(m.seal_new().unwrap(), 0, "no key yet that both removed people lack");
+
+    a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "from the owner"})))).unwrap();
+    assert_eq!(a.seal_new().unwrap(), 1);
+    send(&a, &m);
+    assert_eq!(send(&m, &a).batches, 1);
+    assert_eq!(issue(&a, &id).unwrap()["title"], "after both removals");
+    for gone in [&r, &s] {
+        let rep = send(&m, gone);
+        assert!(rep.not_yet >= 1, "{rep:?}");
+        assert!(issue(gone, &id).is_none());
+    }
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    for f in std::fs::read_dir(from).unwrap() {
+        let f = f.unwrap();
+        std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+    }
+}
+
+/// A removed person's device kept a copy of itself from before its first batch and seals a
+/// different first batch from it. A device that has the removal but not the real batches does not
+/// take the other version, because it is not on the chain the removal recorded.
+#[test]
+fn a_removed_device_cannot_slip_in_another_version_of_its_earlier_work() {
+    let a = owner("keeper");
+    let viewer = join_direct(&a, Role::Viewer, "late-viewer");
+    let member = join_direct(&a, Role::Member, "forker");
+    send(&a, &viewer);
+    send(&a, &member);
+    let id = member.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "the real first"})))).unwrap();
+    let member_dir = member.dir.clone();
+    drop(member);
+    let copy_at = dir("forker-copy");
+    copy_dir(&member_dir, &copy_at);
+    let member = Profile::open(&member_dir).unwrap();
+    let copy = Profile::open(&copy_at).unwrap();
+
+    member.seal_new().unwrap();
+    member.store.write(|w| w.patch(Table::Issues, &id, obj(json!({"status": "todo"})))).unwrap();
+    member.seal_new().unwrap();
+    assert_eq!(send(&member, &a).batches, 2);
+    a.remove(&member.user().unwrap().unwrap().id()).unwrap();
+
+    let mut log_only = a.pack_for(&viewer.hello().unwrap()).unwrap();
+    log_only.batches.clear();
+    viewer.receive(&log_only).unwrap();
+
+    copy.store.write(|w| w.patch(Table::Issues, &id, obj(json!({"title": "a rewritten first"})))).unwrap();
+    let r = send(&copy, &viewer);
+    assert_eq!(r.batches, 0, "{r:?}");
+    assert!(issue(&viewer, &id).is_none());
+
+    assert_eq!(send(&a, &viewer).batches, 2);
+    assert_eq!(issue(&viewer, &id), issue(&a, &id));
+    assert_eq!(issue(&viewer, &id).unwrap()["title"], "the real first");
 }

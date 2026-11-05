@@ -66,6 +66,9 @@ impl Batch {
     }
 }
 
+/// `0000000000000-000000-0000000000000000`: 13 digits of milliseconds, 6 of counter, 16 hex of device.
+const CANONICAL_HLC_LEN: usize = 37;
+
 fn batch_key(key: &ScopeKey, header: &[u8]) -> [u8; 32] {
     crypto::derive_for(&key.secret, &Hash32::of(header).0, "krnl batch key v1")
 }
@@ -97,13 +100,17 @@ pub struct Opened {
 /// Check a batch against the replayed log and open it. This is the only way from received bytes to
 /// changes the store applies: the author is an enrolled device that may write in this scope (and,
 /// if removed, only up to its cut), the signature is the author's, the scope key opens it, and every
-/// change in it carries the author's clock number and belongs to the scope.
+/// change in it carries the author's clock number in its one written form, in rising order, on a
+/// row of a table in the batch's scope.
 pub fn open(batch: &Batch, state: &State, key_for: impl Fn(&KeyId) -> Option<ScopeKey>) -> Result<Opened, Refusal> {
     let header = batch.peek().map_err(|e| Refusal::Never(format!("an unreadable header: {e}")))?;
     if header.workspace != state.workspace {
         return Err(Refusal::Never("a batch for another workspace".into()));
     }
     let hash = batch.hash();
+    if header.seq == 0 || header.seq > i64::MAX as u64 {
+        return Err(Refusal::Never("a batch number out of range".into()));
+    }
     if !state.devices.contains_key(&header.author) {
         return Err(Refusal::Later("its author's device is not in the log this device has".into()));
     }
@@ -122,23 +129,36 @@ pub fn open(batch: &Batch, state: &State, key_for: impl Fn(&KeyId) -> Option<Sco
         .map_err(|e| Refusal::Never(e.to_string()))?;
     let ops: Vec<Op> =
         serde_json::from_slice(&plain).map_err(|e| Refusal::Never(format!("unreadable changes: {e}")))?;
+    let mut last: Option<krnl_core::Hlc> = None;
     for op in &ops {
         let hlc = krnl_core::Hlc::decode(&op.hlc)
             .ok_or_else(|| Refusal::Never("a change with a bad clock reading".into()))?;
+        // The store compares stamps as text, so only the one written form of a stamp may arrive.
+        if hlc.encode() != op.hlc || op.hlc.len() != CANONICAL_HLC_LEN {
+            return Err(Refusal::Never("a clock reading not in its one written form".into()));
+        }
         if hlc.device != card.hlc_device {
             return Err(Refusal::Never("a change stamped with another device's clock".into()));
         }
+        if last.is_some_and(|l| l >= hlc) {
+            return Err(Refusal::Never("changes whose clock readings do not rise".into()));
+        }
+        last = Some(hlc);
         let table = krnl_core::Table::from_number(op.table)
             .ok_or_else(|| Refusal::Never("a change to an unknown table".into()))?;
         if Scope::of(table) != header.scope {
             return Err(Refusal::Never("a change outside the batch's scope".into()));
         }
+        if !krnl_core::id::is_id_of(&op.id, table) {
+            return Err(Refusal::Never("a change to a row of another table".into()));
+        }
     }
     Ok(Opened { header, hash, ops })
 }
 
-/// A scope key wrapped to some members' user keys, signed by the device that wrapped it. Each holder
-/// checks the key it unwraps against the key id, which commits to it.
+/// A scope key wrapped to some members' user keys, signed by the device that wrapped it, which must
+/// be an owner's or admin's device in the log as it stood at `log_heads`. Each holder checks the key
+/// it unwraps against the key id, which commits to it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct KeyRecord {
     pub workspace: WorkspaceId,
@@ -146,7 +166,17 @@ pub struct KeyRecord {
     pub key: KeyId,
     pub version: u32,
     pub by: DeviceId,
+    pub made: Made,
+    pub log_heads: Vec<Hash32>,
     pub wraps: Vec<(UserId, Wrapped)>,
+}
+
+/// Whether this record brings in a key its signer made, or passes on a key it already held (to a
+/// person just admitted).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Made {
+    New,
+    PassedOn,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -165,37 +195,50 @@ impl SignedKeyRecord {
         r.by.0.verify(Domain::KeyRecord, &self.bytes, &self.sig)?;
         Ok(r)
     }
+
+    /// The record without checking its signature again: only for records a device checked with
+    /// `open` before it kept them.
+    pub fn read_kept(&self) -> Result<KeyRecord> {
+        Ok(postcard::from_bytes(&self.bytes)?)
+    }
 }
 
 fn wrap_aad(workspace: &WorkspaceId, scope: Scope, key: &KeyId, version: u32, to: &UserId) -> Vec<u8> {
     postcard::to_stdvec(&(workspace, scope, key, version, to)).expect("serialises")
 }
 
-/// Wrap `key` to each of `to` (their user HPKE keys).
+/// Wrap `key` to each of `to` (their user HPKE keys), as the log stands at `state`.
 pub fn wrap_key(
-    workspace: &WorkspaceId,
+    state: &State,
     scope: Scope,
     key: &ScopeKey,
+    made: Made,
     to: &[(UserId, crate::crypto::KemPub)],
     device: &DeviceKeys,
 ) -> Result<SignedKeyRecord> {
+    let workspace = &state.workspace;
     let mut wraps = Vec::new();
     for (user, kem) in to {
         let aad = wrap_aad(workspace, scope, &key.id, key.version, user);
         wraps.push((*user, crypto::wrap(kem, Domain::KeyWrap, &aad, &key.secret)?));
     }
-    let record = KeyRecord { workspace: *workspace, scope, key: key.id, version: key.version, by: device.id(), wraps };
+    let record = KeyRecord {
+        workspace: *workspace,
+        scope,
+        key: key.id,
+        version: key.version,
+        by: device.id(),
+        made,
+        log_heads: state.heads.clone(),
+        wraps,
+    };
     let bytes = postcard::to_stdvec(&record)?;
     Ok(SignedKeyRecord { sig: device.sign.sign(Domain::KeyRecord, &bytes), bytes })
 }
 
-/// The key in `record` wrapped to `me`, if any, checked against its id. A record counts only
-/// if a current member's device made it.
-pub fn unwrap_key(record: &SignedKeyRecord, state: &State, me: &UserKeys) -> Result<Option<(Scope, ScopeKey)>> {
-    let r = record.open()?;
-    if r.workspace != state.workspace || state.live_device(&r.by).is_none() {
-        return Err(anyhow!("a key record from outside the workspace"));
-    }
+/// The key in `r` wrapped to `me`, if any, checked against its id. Whether the record counts is the
+/// caller's question (see `Profile::key_view`).
+pub fn unwrap_key(r: &KeyRecord, me: &UserKeys) -> Result<Option<(Scope, ScopeKey)>> {
     let Some((_, w)) = r.wraps.iter().find(|(u, _)| u == &me.id()) else { return Ok(None) };
     let secret =
         crypto::unwrap(&me.kem, Domain::KeyWrap, &wrap_aad(&r.workspace, r.scope, &r.key, r.version, &me.id()), w)?;
@@ -215,7 +258,7 @@ mod tests {
     use super::*;
     use crate::crypto::SignSecret;
     use crate::keys::UserSeeds;
-    use crate::log::{genesis, replay, Body, DeviceCard, Entry, Join, Role, SignedEntry, UserCard};
+    use crate::log::{genesis, replay, Body, DeviceCard, Entry, Join, Role, SignedEntry};
 
     fn device(user: &UserKeys, seed: u8) -> (DeviceKeys, DeviceCard) {
         let d = DeviceKeys::from_root([seed; 32]);
@@ -236,7 +279,7 @@ mod tests {
     fn a_member_cannot_write_in_another_devices_name() {
         let owner = UserKeys::from_seeds(UserSeeds { sign: [1; 32], kem: [2; 32] });
         let member = UserKeys::from_seeds(UserSeeds { sign: [3; 32], kem: [4; 32] });
-        let g = genesis("KRNL", &owner, "Rohit");
+        let g = genesis("KRNL", &owner, "Rohit", None);
         let ws = WorkspaceId(g.hash());
         let at = |parents, author: &UserKeys, at_ms, body| {
             SignedEntry::sign(&Entry { workspace: Some(ws), parents, author: author.id(), at_ms, body }, &author.sign)
@@ -248,19 +291,18 @@ mod tests {
             vec![enrol.hash()],
             &owner,
             2,
-            Body::Invite { key: invite.public(), role: Role::Member, expires_ms: 99 },
+            Body::Invite {
+                key: invite.public(),
+                role: Role::Member,
+                expires_ms: 99,
+                admitter: owner_device.id(),
+                license: None,
+            },
         );
         let (member_device, member_card) = device(&member, 2);
-        let user = UserCard { user: member.id(), kem: member.kem_pub.clone(), name: String::new() };
-        let join = Join {
-            workspace: ws,
-            invite: invite.public(),
-            proof: invite.sign(Domain::InviteProof, &Join::proof_bytes(&ws, &user, &member_card)),
-            device_sig: member.sign.sign(Domain::DeviceCard, &Join::device_bytes(&ws, &member_card)),
-            user,
-            device: member_card,
-        };
-        let admit = at(vec![inv.hash()], &owner, 3, Body::Admit { join: Box::new(join) });
+        let join = Join::new(ws, &invite, &member, "", member_card);
+        let admitter_sig = owner_device.sign.sign(Domain::AdmitBy, &join.admit_bytes());
+        let admit = at(vec![inv.hash()], &owner, 3, Body::Admit { join: Box::new(join), admitter_sig });
         let state = replay(&ws, &[g, enrol, inv, admit]).unwrap();
         let key = ScopeKey::create(1);
 
@@ -301,6 +343,24 @@ mod tests {
         match open(&stamped_as_owner, &state, |_| Some(key.clone())) {
             Err(Refusal::Never(why)) => assert_eq!(why, "a change stamped with another device's clock"),
             other => panic!("a change in another device's clock got through: {:?}", other.err()),
+        }
+
+        // The same stamp written another way, two changes with one stamp, and a row of another
+        // table: each could make devices merge the same changes differently.
+        let mut odd = op(owner_card.hlc_device);
+        odd.hlc = format!("5-0-{:016x}", owner_card.hlc_device);
+        let mut docs_row = op(owner_card.hlc_device);
+        docs_row.id = krnl_core::new_id(krnl_core::Table::Docs);
+        for (ops, expect) in [
+            (vec![odd], "a clock reading not in its one written form"),
+            (vec![op(owner_card.hlc_device), op(owner_card.hlc_device)], "changes whose clock readings do not rise"),
+            (vec![docs_row], "a change to a row of another table"),
+        ] {
+            let b = Batch::seal(&header(owner_device.id()), &ops, &key, &owner_device).unwrap();
+            match open(&b, &state, |_| Some(key.clone())) {
+                Err(Refusal::Never(why)) => assert_eq!(why, expect),
+                other => panic!("{expect}: got through: {:?}", other.err()),
+            }
         }
     }
 }
