@@ -305,13 +305,13 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return (StatusCode::FORBIDDEN, "Wrong host").into_response();
     }
-    if req.method() == Method::HEAD && req.uri().path().starts_with("/api/") {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    }
-    // A build that serves one person refuses a request naming anyone, on every route, so none is
-    // ever answered as the app's own person by mistake.
+    // A build that serves one person refuses a request naming anyone, on every route and method, so
+    // none is ever answered as the app's own person by mistake.
     if !SERVES_TEST_PEOPLE && req.headers().contains_key(PERSON) {
         return no_such_person();
+    }
+    if req.method() == Method::HEAD && req.uri().path().starts_with("/api/") {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     next.run(req).await
 }
@@ -393,7 +393,7 @@ mod tests {
     /// An app being served, whose own person has signed in, so it has a realtime pass to give. It
     /// keeps the port it was first served on as its own, so it is served once.
     struct Served {
-        token: String,
+        app: Arc<App>,
         port: u16,
         task: tokio::task::JoinHandle<()>,
     }
@@ -405,30 +405,34 @@ mod tests {
     }
 
     async fn served(name: &str) -> Served {
-        let app = app(name);
+        let app = Arc::new(app(name));
         let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
         app.store.write(|w| w.insert(krnl_core::Table::Users, me)).unwrap();
-        let token = app.token.clone();
-        let (port, task) = serve(Arc::new(app), 0).await.unwrap();
-        Served { token, port, task }
+        let (port, task) = serve(app.clone(), 0).await.unwrap();
+        Served { app, port, task }
     }
 
-    /// One request, by hand, and the status it was answered with.
-    async fn status_of(app: &Served, path: &str, person: &[&str]) -> u16 {
+    /// One request, by hand: the status it was answered with, and the body.
+    async fn send(served: &Served, method: &str, path: &str, person: &[&str]) -> (u16, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let port = app.port;
+        let port = served.port;
         let named: String = person.iter().map(|p| format!("{PERSON}: {p}\r\n")).collect();
-        let body = r#"{"calls":[]}"#;
+        let body = if method == "POST" { r#"{"calls":[]}"# } else { "" };
         let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{named}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            app.token,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{named}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            served.app.token,
             body.len()
         );
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
-        out[9..12].parse().unwrap()
+        let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+        (out[9..12].parse().unwrap(), body)
+    }
+
+    async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
+        send(served, "POST", path, person).await.0
     }
 
     #[cfg(not(feature = "test-identities"))]
@@ -441,6 +445,9 @@ mod tests {
                 assert_eq!(status_of(&app, path, person).await, 400, "{path} {person:?}");
             }
         }
+        for (method, path) in [("GET", "/api/health"), ("HEAD", "/api/health"), ("HEAD", "/api/rpc")] {
+            assert_eq!(send(&app, method, path, &["bea"]).await.0, 400, "{method} {path}");
+        }
     }
 
     #[cfg(feature = "test-identities")]
@@ -452,6 +459,34 @@ mod tests {
         assert_eq!(status_of(&app, "/api/realtime-token", &["bea"]).await, 401);
         assert_eq!(status_of(&app, "/api/realtime-token", &[""]).await, 400);
         assert_eq!(status_of(&app, "/api/rpc", &["bea"]).await, 200);
+        // Once she has, her pass is hers: her user, and her workspace only.
+        let (bea, ws) = app
+            .app
+            .store
+            .write(|w| {
+                let bea = w.insert(
+                    krnl_core::Table::Users,
+                    functions::fields(json!({ "tokenIdentifier": "test|bea", "name": "Bea" })),
+                )?;
+                let ws = w.insert(
+                    krnl_core::Table::Workspaces,
+                    functions::fields(json!({ "name": "Bea's", "color": "#000", "createdBy": bea })),
+                )?;
+                w.insert(
+                    krnl_core::Table::Members,
+                    functions::fields(
+                        json!({ "workspaceId": ws, "kind": "human", "userId": bea, "name": "Bea", "role": "owner" }),
+                    ),
+                )?;
+                Ok((bea, ws))
+            })
+            .unwrap();
+        let (status, body) = send(&app, "POST", "/api/realtime-token", &["bea"]).await;
+        assert_eq!(status, 200);
+        let pass: Value = serde_json::from_str(&body).unwrap();
+        let claims = realtime::verify(&app.app.secrets.realtime, pass["pass"]["token"].as_str().unwrap()).unwrap();
+        assert_eq!(claims.user.as_deref(), Some(bea.as_str()));
+        assert_eq!(claims.workspaces.into_keys().collect::<Vec<_>>(), vec![ws]);
     }
 
     #[cfg(feature = "test-identities")]

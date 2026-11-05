@@ -68,7 +68,7 @@ const people = new Map();
 function personOf(who) {
   if (who === undefined) return { letters: PERSON, name: NAME, email: EMAIL };
   if (!people.has(who)) {
-    if (!/^[a-z]+$/.test(who)) usage(`by() takes a person named in lower-case letters, not ${JSON.stringify(who)}`);
+    if (typeof who !== 'string' || !/^[a-z]+$/.test(who)) usage(`by() takes a person named in lower-case letters, not ${JSON.stringify(who)}`);
     const letters = PERSON + who;
     if (letters.length > 20) usage(`${letters} is longer than the 20 letters today's backend signs in: give a shorter --person or person`);
     people.set(who, { letters, name: letters[0].toUpperCase() + letters.slice(1), email: `${letters}@atlas.test` });
@@ -153,16 +153,18 @@ const sides = {
   ts: { base: ts, signIn: (letters) => ({ authorization: `Bearer dev:${letters ?? PERSON}` }) },
   rust: { base: core.url, signIn: (letters) => ({ authorization: `Bearer ${core.token}`, ...(letters ? { 'x-krnl-person': letters } : {}) }) },
 };
-let servesPeople;
-try {
-  servesPeople = (await fetch(`${core.url}/api/health`).then((r) => r.json())).people;
-} catch (e) {
-  core.stop();
-  throw e;
-}
-if (people.size && !servesPeople) {
-  core.stop();
-  usage('these scripts sign other people in, and this core serves one person: build krnl-serve with --features test-identities');
+if (people.size) {
+  let servesPeople;
+  try {
+    servesPeople = (await fetch(`${core.url}/api/health`).then((r) => r.json())).people;
+  } catch (e) {
+    core.stop();
+    throw e;
+  }
+  if (!servesPeople) {
+    core.stop();
+    usage('these scripts sign other people in, and this core serves one person: build krnl-serve with --features test-identities');
+  }
 }
 
 const state = { ts: { name: NAME, email: EMAIL }, rust: { name: NAME, email: EMAIL } };
