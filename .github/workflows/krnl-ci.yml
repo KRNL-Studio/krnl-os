@@ -91,3 +91,67 @@ jobs:
         run: mkdir -p ../hub/dist-desktop
       - name: Clippy
         run: cargo clippy -p krnl-desktop --locked -- -D warnings
+
+  # The Mac app is built from this job's runner until GATE-APPLE gives us signing. Mac minutes cost
+  # ten Linux minutes, so it builds and tests once, without clippy.
+  mac:
+    name: mac (build, test)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+      - name: Stand in for the built UI
+        run: mkdir -p ../hub/dist-desktop
+      - name: Build, the desktop app included
+        run: cargo build --workspace --locked
+      - name: Test
+        run: cargo test --workspace --exclude krnl-desktop --locked
+
+  # We build no Windows-only features, but the workspace keeps compiling here so Windows pull
+  # requests can land.
+  windows:
+    name: windows (check)
+    runs-on: windows-2025
+    defaults:
+      run:
+        working-directory: krnl
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: |
+          $version = (Select-String -Path rust-toolchain.toml -Pattern '^channel *= *"(.*)"').Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # Vendored OpenSSL configures itself with Perl, and needs a Windows Perl rather than the one
+      # Git for Windows ships.
+      - name: Use Strawberry Perl for OpenSSL
+        run: |
+          if (Test-Path C:\Strawberry\perl\bin\perl.exe) { "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" >> $env:GITHUB_ENV }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+      - name: Stand in for the built UI
+        run: New-Item -ItemType Directory -Force ../hub/dist-desktop | Out-Null
+      - name: Check, the desktop app and tests included
+        run: cargo check --workspace --all-targets --locked
