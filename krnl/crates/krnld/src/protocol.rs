@@ -341,6 +341,43 @@ pub struct Seen {
     pub mode: Mode,
 }
 
+/// An agent process on the machine, whoever started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Agent {
+    pub pid: u32,
+    /// `claude`, `codex`, `cursor`, `gemini`, `opencode` or `aider`.
+    pub kind: String,
+    pub label: String,
+    pub cwd: String,
+    pub started_at: i64,
+    /// Resident memory of the agent and every process under it, in bytes.
+    pub memory: u64,
+    pub processes: usize,
+    pub belongs_to: BelongsTo,
+    pub origin: Origin,
+}
+
+/// What an agent belongs to, as far as `krnld` can tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BelongsTo {
+    pub session: Option<String>,
+    pub run: Option<String>,
+    pub app: Option<String>,
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// A session of this `krnld` that is still running.
+    Krnld,
+    /// Started by a `krnld` session that has ended, and still running.
+    Leftover,
+    /// Started some other way: by a person, an app or today's runner.
+    Other,
+}
+
 /// The machine `krnld` runs on, as `hello` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
