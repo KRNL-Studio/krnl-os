@@ -14,8 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::agents::{self, Scanner};
 use crate::protocol::{
-    event, read_frame, refusal, reply, write_frame, Begin, Code, Exit, Frame, Kind, Machine, Mode, ProtoError,
+    event, read_frame, refusal, reply, write_frame, Agent, Begin, Code, Exit, Frame, Kind, Machine, Mode, ProtoError,
     ReadError, Request, SessionView, Spawn, State, Viewer, VERSION,
 };
 use crate::session::{now_ms, Attachment, Command, Event, Session};
@@ -28,6 +29,8 @@ const KEEP_ENDED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const OUTBOX: usize = 64;
 /// The longest viewer name or device name krnld keeps.
 const VIEWER_NAME_MAX: usize = 100;
+/// How often a viewer watching the agent list has the machine's processes read again.
+const AGENTS_EVERY: Duration = Duration::from_secs(3);
 /// How much output an attachment reads from disk at a time while catching up.
 const CATCH_UP: usize = 256 * 1024;
 /// The longest title krnld keeps, and the longest spawn key and folder it accepts. They bound a
@@ -94,6 +97,22 @@ impl Daemon {
 
     pub fn session(&self, id: &str) -> Option<Arc<Session>> {
         self.sessions().get(id).cloned()
+    }
+
+    /// Every agent on the machine. It reads every process, so call it off the async threads.
+    pub fn agents(&self, scanner: &mut Scanner) -> Vec<Agent> {
+        agents::agents(&scanner.scan(), |id| self.session(id).map(|s| s.view()))
+    }
+
+    /// `agents`, on a blocking thread, handing the scanner back for the next read.
+    async fn agents_off_thread(self: &Arc<Self>, mut scanner: Scanner) -> Result<(Scanner, Vec<Agent>), ProtoError> {
+        let daemon = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let list = daemon.agents(&mut scanner);
+            (scanner, list)
+        })
+        .await
+        .map_err(|_| ProtoError::new(Code::Unsupported, "Could not read this machine's processes."))
     }
 
     pub fn list(&self) -> Vec<SessionView> {
@@ -350,7 +369,31 @@ impl Conn {
                 }
                 Ok(Some(json!({ "sessions": self.daemon.list() })))
             }
-            Request::Agents { .. } => Err(ProtoError::new(Code::Unsupported, "This krnld does not list agents yet.")),
+            Request::Agents { watch } => {
+                let (mut scanner, list) = self.daemon.agents_off_thread(Scanner::default()).await?;
+                if watch {
+                    let out = self.out.clone();
+                    let daemon = self.daemon.clone();
+                    let mut last = list.clone();
+                    let watch = tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(AGENTS_EVERY).await;
+                            let Ok((next, now)) = daemon.agents_off_thread(scanner).await else { return };
+                            scanner = next;
+                            if now != last {
+                                if out.send(event("agents", json!({ "agents": now }))).await.is_err() {
+                                    return;
+                                }
+                                last = now;
+                            }
+                        }
+                    });
+                    if let Some(old) = self.watches.insert("agents", watch) {
+                        old.abort();
+                    }
+                }
+                Ok(Some(json!({ "agents": list })))
+            }
             Request::Spawn(spawn) => {
                 let session = self
                     .daemon
