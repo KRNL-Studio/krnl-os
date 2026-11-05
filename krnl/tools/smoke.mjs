@@ -231,8 +231,10 @@ const MAC_KEY = ['-s', 'KRNL OS', '-a', `database-key:${PROFILE}`];
 
 /** What a run leaves, however it ends: the app's processes, waited for; then, unless --keep, the Mac
     keychain entry and the folder. With --keep both stay, since the database is no use without its
-    key. Linux's keyring lives in the folder. */
-async function cleanUp() {
+    key. Linux's keyring lives in the folder. It runs once, however many endings ask for it. */
+let cleaning = null;
+const cleanUp = () => (cleaning ??= cleanUpOnce());
+async function cleanUpOnce() {
   if (running) {
     try {
       await quit(running);
@@ -346,6 +348,8 @@ try {
   report.passed = true;
   console.log('smoke test passed');
 } catch (e) {
+  // Interrupted: the calls in flight fail as the app goes, which is no finding.
+  if (interrupted) await new Promise(() => {});
   failure = e;
   report.error = e.message;
   console.error(`smoke test failed: ${e.message}`);
