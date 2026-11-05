@@ -19,6 +19,21 @@ jobs:
         working-directory: hub
     steps:
       - uses: actions/checkout@v4
+      # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
+      # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name
+      # ending in a dot or space. One such file kept the repository from cloning there (KOB-194).
+      - name: Every path can be checked out on Windows
+        working-directory: .
+        run: |
+          bad=$(git ls-files | awk -F/ '{ for (i = 1; i <= NF; i++) { n = tolower($i); sub(/\..*/, "", n); if (n ~ /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/ || $i ~ /[<>:"|?*\\]/ || $i ~ /[ .]$/) { print; next } } }')
+          if [ -n "$bad" ]; then printf 'Windows cannot check out these paths:\n%s\n' "$bad"; exit 1; fi
+      # Macs and Windows do not tell a name's case apart, so an import of ./BoardPreview finds
+      # boardPreview.ts there before BoardPreview.tsx, and the build fails only there (KOB-200).
+      - name: No two files differ only in case
+        working-directory: .
+        run: |
+          same=$(git ls-files | sed -E 's/\.(tsx|ts|jsx|js|mjs|cjs|mts|cts|json|css)$//' | sort -u | awk '{ k = tolower($0); if ((k in seen) && seen[k] != $0) print seen[k] " and " $0; else seen[k] = $0 }')
+          if [ -n "$same" ]; then printf 'These differ only in case, so on a Mac or Windows one is found for the other:\n%s\n' "$same"; exit 1; fi
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

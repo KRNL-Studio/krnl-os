@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest';
 import { decodeMentions, encodeMentions, firstLine, mentionedIds, shiftMentions, type Mention } from '../src/chat/mentionText';
 import { agentDevice, agentMatches, agentOwnName, matchMentions, PICKER_LIMITS, type Candidate } from '../src/chat/mentionPicker';
-import { agentsToConfirm, askAgainFor, asksBeforeAssigning, SKIP_KEY, skipAgents, skippedAgents } from '../src/chat/runConfirm';
+import { agentsToConfirm, askAgainFor, asksBeforeAssigning, SKIP_KEY, skipAgents, skippedAgents } from '../src/chat/confirmAgents';
 
 const ALEX = 'alexid00000000000001';
 const SAM_A = 'samaaa0000000000001';
