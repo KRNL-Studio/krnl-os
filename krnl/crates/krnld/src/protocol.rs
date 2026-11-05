@@ -208,6 +208,10 @@ pub struct Spawn {
     pub args: Vec<String>,
     #[serde(default)]
     pub title: Option<String>,
+    /// Makes the spawn safe to send again: a spawn whose key a session already has starts
+    /// nothing and answers with that session.
+    #[serde(default)]
+    pub key: Option<String>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -262,6 +266,8 @@ pub enum Code {
     Forbidden,
     Gone,
     Unsupported,
+    /// The session cannot take this now (its terminal is not reading input); try again later.
+    Busy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -305,6 +311,8 @@ pub struct SessionView {
     pub title: String,
     pub kind: Kind,
     pub run: Option<RunRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub cwd: String,
     pub pid: Option<u32>,
     pub state: State,

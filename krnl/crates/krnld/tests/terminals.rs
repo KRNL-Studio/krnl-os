@@ -10,7 +10,8 @@ use std::time::Duration;
 use common::{attach, machine, shell};
 use krnld::client::{Client, ClientError};
 use krnld::daemon::{serve_connection, Daemon};
-use krnld::protocol::{read_frame, write_frame, Code, Frame, Viewer};
+use krnld::protocol::{read_frame, write_frame, Code, Frame, Kind, Viewer};
+use krnld::Command;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
@@ -406,4 +407,96 @@ async fn an_unknown_session_or_stream_is_not_found() {
     assert!(matches!(r, Err(ClientError::Refused(e)) if e.code == Code::NotFound));
     let r = c.request(json!({ "t": "spawn", "kind": "shell" })).await;
     assert!(matches!(r, Err(ClientError::Refused(e)) if e.code == Code::BadRequest));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_cannot_start_leaves_no_session_behind() {
+    let m = machine();
+    let cmd = |program: &str, cwd: &str| Command {
+        kind: Kind::Shell,
+        program: program.into(),
+        args: Vec::new(),
+        cwd: cwd.into(),
+        env: Vec::new(),
+        title: "t".into(),
+        run: None,
+        key: None,
+        cols: 80,
+        rows: 24,
+    };
+    assert!(m.daemon.spawn(cmd("/no/such/program", "/")).is_err());
+    let elsewhere = m.daemon.spawn(cmd("/bin/sh", "/no/such/folder"));
+    assert!(elsewhere.is_err(), "a folder that is not there is refused, not swapped for another");
+    assert!(m.daemon.list().is_empty());
+    let left: Vec<_> = std::fs::read_dir(m.dir.join("sessions")).unwrap().collect();
+    assert!(left.is_empty(), "no folder is left for them: {left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_a_leftover_prints_comes_after_exited() {
+    let m = machine();
+    let mut c = m.viewer("ada").await;
+    // The shell exits at once; the process it leaves keeps the terminal and prints later.
+    let id = shell(&c, "(sleep 2; echo late) & echo early").await;
+    let (stream, _) = attach(&c, &id, "watch", json!("start")).await;
+    let seen = watch_until(&mut c, stream, |s| s.events.iter().any(|e| e["t"] == "exited")).await;
+    assert!(has(&seen, "early"), "{}", text(&seen.bytes));
+    let after = timeout(Duration::from_secs(3), async {
+        loop {
+            match c.next().await {
+                Some(Frame::Output { stream: s, data, .. }) if s == stream => return Some(data),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await;
+    assert!(after.is_err(), "no output after exited: {after:?}");
+    let kept = c.request(json!({ "t": "sessions" })).await.unwrap();
+    let end = kept["sessions"][0]["end"].as_u64().unwrap();
+    assert_eq!(Some(end), seen.next, "the record ends where the viewer stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_a_terminal_is_not_reading_is_refused_out_loud() {
+    let m = machine();
+    let mut c = m.viewer("ada").await;
+    let id = shell(&c, "stty raw -echo; sleep 30").await;
+    let (stream, _) = attach(&c, &id, "control", json!("start")).await;
+    for _ in 0..400 {
+        c.input(stream, vec![b'x'; 4096]).await.unwrap();
+    }
+    let refused = timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(Frame::Json(v)) = c.next().await {
+                if v["t"] == "error" && v["stream"] == stream {
+                    return v;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the viewer was told its input was not sent");
+    assert_eq!(refused["error"]["code"], "busy", "{refused}");
+    // More refusals are queued behind this one, so end without waiting for a reply and read on.
+    c.send(json!({ "t": "end", "session": id })).await.unwrap();
+    watch_until(&mut c, stream, |s| s.events.iter().any(|e| e["t"] == "exited")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_sent_again_with_its_key_starts_nothing_new() {
+    let m = machine();
+    let c = m.viewer("ada").await;
+    let spawn = json!({
+        "t": "spawn", "kind": "shell", "args": ["-c", "sleep 30"], "key": "run-1", "cols": 80, "rows": 24,
+        "title": "t".repeat(900_000),
+    });
+    let first = c.request(spawn.clone()).await.unwrap();
+    let again = c.request(spawn).await.unwrap();
+    assert_eq!(first["session"]["id"], again["session"]["id"]);
+    assert_eq!(first["session"]["key"], "run-1");
+    assert_eq!(first["session"]["title"].as_str().unwrap().len(), 200, "a huge title is cut, so the reply fits");
+    let listed = c.request(json!({ "t": "sessions" })).await.unwrap();
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    c.request(json!({ "t": "end", "session": first["session"]["id"] })).await.unwrap();
 }

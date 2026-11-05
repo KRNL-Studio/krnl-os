@@ -5,6 +5,10 @@
 //! The reader thread appends output to the log, feeds the screen and tells attachments, all
 //! under the session's lock. An attach takes the same lock to subscribe and read the end offset
 //! (and the screen), so what it is shown and what it hears next meet exactly.
+//!
+//! A session's output ends with its `Exited` event: once the process has exited and its last
+//! output has drained, krnld stops reading and closes the terminal, so a process left behind
+//! hears a hangup and nothing it prints afterwards is kept or shown.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -30,6 +34,9 @@ const READ_CHUNK: usize = 64 * 1024;
 const INPUT_QUEUE: usize = 256;
 /// How long an exited process's last output has to arrive before the session says it ended.
 const DRAIN: Duration = Duration::from_secs(1);
+/// How often a quiet terminal's reader checks whether its session has ended.
+#[cfg(unix)]
+const POLL_MS: i32 = 200;
 /// The largest terminal a viewer may ask for. It bounds the emulator's memory (with its
 /// scrollback, a few tens of MB) and keeps a plain-text screen within one frame.
 pub const MAX_COLS: u16 = 500;
@@ -58,6 +65,7 @@ pub struct Command {
     pub env: Vec<(String, String)>,
     pub title: String,
     pub run: Option<RunRef>,
+    pub key: Option<String>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -113,24 +121,44 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Session {
+    /// Starts `cmd` in a new session. A spawn that fails leaves nothing behind: no process and
+    /// no folder.
     pub fn spawn(
         id: String,
         dir: PathBuf,
         cmd: Command,
         changes: broadcast::Sender<SessionView>,
     ) -> anyhow::Result<Arc<Session>> {
+        let started = Self::start(id, &dir, cmd, changes);
+        if started.is_err() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        started
+    }
+
+    fn start(
+        id: String,
+        dir: &Path,
+        cmd: Command,
+        changes: broadcast::Sender<SessionView>,
+    ) -> anyhow::Result<Arc<Session>> {
+        // The PTY library would start the command in the home folder instead.
+        if !cmd.cwd.is_dir() {
+            anyhow::bail!("{} is not a folder", cmd.cwd.display());
+        }
         let (cols, rows) = clamp_size(cmd.cols, cmd.rows);
         let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(dir)?;
         let log = OutputLog::create(&dir.join("out"), Limits::default())?;
         let pair = native_pty_system().openpty(size)?;
-        let reader = pair.master.try_clone_reader()?;
+        let reader = terminal_reader(&*pair.master)?;
         let writer = pair.master.take_writer()?;
         let view = SessionView {
             id: id.clone(),
             title: cmd.title.clone(),
             kind: cmd.kind,
             run: cmd.run.clone(),
+            key: cmd.key.clone(),
             cwd: cmd.cwd.to_string_lossy().into_owned(),
             pid: None,
             state: State::Running,
@@ -146,7 +174,7 @@ impl Session {
         let session = Arc::new(Session {
             id: id.clone(),
             inner: Mutex::new(Inner { view, log, screen: Some(Screen::new(rows, cols)), viewers: Vec::new() }),
-            dir,
+            dir: dir.to_path_buf(),
             events: broadcast::channel(EVENTS).0,
             changes,
             pty: Mutex::new(None),
@@ -154,6 +182,24 @@ impl Session {
         });
         // Nothing has started yet, so a session that cannot be saved is refused cleanly.
         session.persist()?;
+
+        // The threads start before the process. Once it runs, the only step left that can fail
+        // is starting the wait thread, and until something reaps the process its group's id
+        // cannot be reused, so that failure can kill the whole group and reap it safely.
+        let (drained, drained_rx) = std_mpsc::channel::<()>();
+        let s = session.clone();
+        std::thread::Builder::new().name(format!("krnld-read-{id}")).spawn(move || {
+            read_until_ended(reader, &s);
+            let _ = drained.send(());
+        })?;
+        std::thread::Builder::new().name(format!("krnld-input-{id}")).spawn(move || {
+            let mut writer = writer;
+            for data in input_rx {
+                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        })?;
 
         let mut builder = CommandBuilder::new(&cmd.program);
         builder.args(&cmd.args);
@@ -168,14 +214,9 @@ impl Session {
             pair.slave.spawn_command(builder).map_err(|e| anyhow::anyhow!("could not start {}: {e}", cmd.program))?;
         drop(pair.slave);
         let pid = child.process_id();
-        let mut killer = child.clone_killer();
         *lock(&session.pty) = Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) });
         lock(&session.inner).view.pid = pid;
 
-        // From here the process runs, so every failure stops it again: a spawn that reports an
-        // error has nothing left running that could do its work a second time. The wait thread
-        // starts first, so it is there to reap the process whatever happens next.
-        let (drained, drained_rx) = std_mpsc::channel::<()>();
         let s = session.clone();
         let waiting = std::thread::Builder::new().name(format!("krnld-wait-{id}")).spawn(move || {
             wait_without_reaping(pid);
@@ -194,34 +235,10 @@ impl Session {
             s.on_exit(exit);
         });
         if let Err(e) = waiting {
-            let _ = killer.kill();
             session.stop_now();
-            return Err(e.into());
-        }
-        let s = session.clone();
-        let reading = std::thread::Builder::new().name(format!("krnld-read-{id}")).spawn(move || {
-            let mut reader = reader;
-            let mut buf = vec![0u8; READ_CHUNK];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => s.on_output(&buf[..n]),
-                }
-            }
-            let _ = drained.send(());
-        });
-        let typing = reading.and_then(|_| {
-            std::thread::Builder::new().name(format!("krnld-input-{id}")).spawn(move || {
-                let mut writer = writer;
-                for data in input_rx {
-                    if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
-                        break;
-                    }
-                }
-            })
-        });
-        if let Err(e) = typing {
-            session.stop_now();
+            reap(pid);
+            *lock(&session.pty) = None;
+            lock(&session.inner).view.state = State::Ended;
             return Err(e.into());
         }
         if let Err(e) = session.persist() {
@@ -244,11 +261,10 @@ impl Session {
     /// that krnld stopped (its PTY closed with it), so it is ended with no known exit.
     pub fn load(dir: PathBuf, changes: broadcast::Sender<SessionView>) -> Option<Arc<Session>> {
         let mut view: SessionView = serde_json::from_slice(&fs::read(dir.join("session.json")).ok()?).ok()?;
-        let mut log = OutputLog::open(&dir.join("out"), Limits::default()).ok()?;
-        // Bytes the disk refused at the very end are a gap the pieces do not show: the saved end
-        // keeps offsets from going backwards for a viewer that had already seen them.
-        log.extend_to(view.end);
+        let log = OutputLog::open(&dir.join("out"), Limits::default()).ok()?;
         view.end = log.end();
+        // A terminal no bigger than a new one may be, whatever an earlier krnld allowed.
+        (view.cols, view.rows) = clamp_size(view.cols, view.rows);
         view.viewers = 0;
         let cut_off = view.state == State::Running;
         if cut_off {
@@ -298,14 +314,24 @@ impl Session {
         }
     }
 
-    fn on_output(&self, data: &[u8]) {
+    /// Keeps and shows output. Returns false once the session has ended, since nothing is kept
+    /// after `Exited`: a viewer that leaves when it hears `Exited` has missed nothing.
+    fn on_output(&self, data: &[u8]) -> bool {
         let mut inner = lock(&self.inner);
+        if inner.view.state == State::Ended {
+            return false;
+        }
         let offset = inner.log.append(data);
         if let Some(screen) = inner.screen.as_mut() {
             screen.process(data);
         }
         inner.view.end = inner.log.end();
         let _ = self.events.send(Event::Output { offset, data: Arc::from(data) });
+        true
+    }
+
+    fn ended(&self) -> bool {
+        lock(&self.inner).view.state == State::Ended
     }
 
     fn on_exit(&self, exit: Exit) {
@@ -388,11 +414,14 @@ impl Session {
         lock(&self.inner).log.read(from, max)
     }
 
-    /// The screen now, and the offset it stands for.
-    pub fn snapshot(&self) -> (u64, Vec<u8>) {
+    /// The screen now, the offset it stands for, and the session's exit if it has ended. All
+    /// three are read together, and nothing is printed after an exit, so a screen taken from an
+    /// ended session holds all of its output.
+    pub fn snapshot(&self) -> (u64, Vec<u8>, Option<Exit>) {
         let mut inner = lock(&self.inner);
         let end = inner.log.end();
-        (end, Self::screen_of(&mut inner).snapshot())
+        let exit = inner.view.exit.clone().filter(|_| inner.view.state == State::Ended);
+        (end, Self::screen_of(&mut inner).snapshot(), exit)
     }
 
     pub fn input(&self, data: Vec<u8>) -> Result<(), ProtoError> {
@@ -400,10 +429,10 @@ impl Session {
         let pty = pty.as_ref().ok_or_else(|| ProtoError::new(Code::Gone, "The session has ended."))?;
         match pty.input.try_send(data) {
             Ok(()) => Ok(()),
-            Err(std_mpsc::TrySendError::Full(_)) => {
-                tracing::warn!(session = %self.id, "dropped input: the terminal is not reading");
-                Ok(())
-            }
+            Err(std_mpsc::TrySendError::Full(_)) => Err(ProtoError::new(
+                Code::Busy,
+                "The terminal is not reading its input, so this input was not sent. Send it again later.",
+            )),
             Err(std_mpsc::TrySendError::Disconnected(_)) => Err(ProtoError::new(Code::Gone, "The session has ended.")),
         }
     }
@@ -436,13 +465,25 @@ impl Session {
         let pty = pty.as_ref().ok_or_else(|| ProtoError::new(Code::Gone, "The session has ended."))?;
         #[cfg(unix)]
         {
-            let (group, sig) = match signal {
-                Signal::Interrupt => (pty.master.process_group_leader().or(pty.group), libc::SIGINT),
-                Signal::Terminate => (pty.group, libc::SIGTERM),
-                Signal::Kill => (pty.group, libc::SIGKILL),
+            let sig = match signal {
+                Signal::Interrupt => {
+                    let fd = pty.master.as_raw_fd().ok_or_else(|| ProtoError::new(Code::Gone, "No terminal."))?;
+                    // TIOCSIG has the system signal the terminal's foreground group itself, so that
+                    // group cannot exit and have its id reused between being read and signalled.
+                    // SAFETY: ioctl(2) on the master's open descriptor; TIOCSIG takes the signal
+                    // by value and touches no memory.
+                    if unsafe { libc::ioctl(fd, libc::TIOCSIG as _, libc::SIGINT) } != 0 {
+                        let e = io::Error::last_os_error();
+                        return Err(ProtoError::new(Code::Gone, format!("Could not interrupt the session: {e}.")));
+                    }
+                    return Ok(());
+                }
+                Signal::Terminate => libc::SIGTERM,
+                Signal::Kill => libc::SIGKILL,
             };
-            let group = group.ok_or_else(|| ProtoError::new(Code::Gone, "The session has no process."))?;
+            let group = pty.group.ok_or_else(|| ProtoError::new(Code::Gone, "The session has no process."))?;
             // SAFETY: kill(2) with a negative pid signals that process group and touches no memory.
+            // The group is the session's own, pinned until the wait thread clears it under this lock.
             unsafe { libc::kill(-group, sig) };
             Ok(())
         }
@@ -470,6 +511,74 @@ impl Session {
             unsafe { libc::kill(-group, sig) };
         }
     }
+}
+
+/// A reader of the terminal's output with a descriptor of its own, so it can wait with poll.
+#[cfg(unix)]
+fn terminal_reader(master: &(dyn MasterPty + Send)) -> anyhow::Result<fs::File> {
+    let fd = master.as_raw_fd().ok_or_else(|| anyhow::anyhow!("the terminal has no descriptor"))?;
+    // SAFETY: `fd` is the master's descriptor, open for as long as `master` is borrowed here.
+    let own = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    Ok(fs::File::from(own))
+}
+
+#[cfg(not(unix))]
+fn terminal_reader(master: &(dyn MasterPty + Send)) -> anyhow::Result<Box<dyn Read + Send>> {
+    Ok(master.try_clone_reader()?)
+}
+
+/// Feeds the terminal's output to the session until the terminal closes or the session ends.
+/// It never blocks for longer than `POLL_MS`, so a terminal a leftover process keeps open is
+/// still let go of once the session has ended.
+#[cfg(unix)]
+fn read_until_ended(mut reader: fs::File, s: &Session) {
+    use std::os::fd::AsRawFd;
+    let mut buf = vec![0u8; READ_CHUNK];
+    loop {
+        let mut fds = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll(2) reads and writes only `fds`, which we own.
+        match unsafe { libc::poll(&mut fds, 1, POLL_MS) } {
+            0 if s.ended() => return,
+            0 => continue,
+            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            n if n < 0 => return,
+            _ => {}
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if !s.on_output(&buf[..n]) {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_until_ended(mut reader: Box<dyn Read + Send>, s: &Session) {
+    let mut buf = vec![0u8; READ_CHUNK];
+    while let Ok(n @ 1..) = reader.read(&mut buf) {
+        if !s.on_output(&buf[..n]) {
+            return;
+        }
+    }
+}
+
+/// Reaps process `pid` (a spawn that failed after killing it).
+fn reap(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let mut status = 0;
+        // SAFETY: waitpid(2) writes only into `status`, which we own.
+        while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// Blocks until process `pid` has exited, without reaping it: until it is reaped its id, and so

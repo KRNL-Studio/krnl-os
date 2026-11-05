@@ -33,7 +33,13 @@ pub struct OutputLog {
     /// The last piece, open for appending. None until the first append after `open`.
     file: Option<File>,
     end: u64,
+    /// `end`, kept on disk for when the disk refuses output at the very end, since the pieces
+    /// then fall short of it. Made with the log, so writing it later needs no new room.
+    end_file: Option<File>,
 }
+
+/// The file `end_file` is kept in, beside the pieces.
+const END: &str = "end";
 
 fn piece_path(dir: &Path, start: u64) -> PathBuf {
     dir.join(format!("{start:020}.out"))
@@ -42,7 +48,10 @@ fn piece_path(dir: &Path, start: u64) -> PathBuf {
 impl OutputLog {
     pub fn create(dir: &Path, limits: Limits) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        Ok(OutputLog { dir: dir.to_path_buf(), limits, pieces: VecDeque::new(), file: None, end: 0 })
+        let mut end_file = OpenOptions::new().create(true).truncate(true).write(true).open(dir.join(END))?;
+        end_file.write_all(&0u64.to_le_bytes())?;
+        let pieces = VecDeque::new();
+        Ok(OutputLog { dir: dir.to_path_buf(), limits, pieces, file: None, end: 0, end_file: Some(end_file) })
     }
 
     /// The log a session left on disk, as far as its pieces go.
@@ -51,6 +60,9 @@ impl OutputLog {
         if dir.is_dir() {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
                 let name = entry.file_name();
                 let Some(start) = name.to_str().and_then(|n| n.strip_suffix(".out")).and_then(|n| n.parse().ok())
                 else {
@@ -60,8 +72,17 @@ impl OutputLog {
             }
         }
         pieces.sort_by_key(|p| p.start);
-        let end = pieces.last().map_or(0, |p| p.start + p.len);
-        Ok(OutputLog { dir: dir.to_path_buf(), limits, pieces: pieces.into(), file: None, end })
+        let kept = pieces.last().map_or(0, |p| p.start + p.len);
+        let saved = fs::read(dir.join(END)).ok().and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes);
+        let end_file = OpenOptions::new().write(true).open(dir.join(END)).ok();
+        Ok(OutputLog {
+            dir: dir.to_path_buf(),
+            limits,
+            pieces: pieces.into(),
+            file: None,
+            end: kept.max(saved),
+            end_file,
+        })
     }
 
     /// The oldest offset still kept.
@@ -72,14 +93,6 @@ impl OutputLog {
     /// The offset after the last byte.
     pub fn end(&self) -> u64 {
         self.end
-    }
-
-    /// Moves the end on to `end` if it is further, leaving a gap: bytes counted but never kept.
-    pub fn extend_to(&mut self, end: u64) {
-        if end > self.end {
-            self.end = end;
-            self.file = None;
-        }
     }
 
     /// Where kept output resumes after a gap at `at`: the start of the next piece.
@@ -101,6 +114,7 @@ impl OutputLog {
             }
             self.file = None;
             self.end = first + data.len() as u64;
+            self.save_end();
         }
         if let Err(e) = self.trim() {
             tracing::warn!(dir = %self.dir.display(), "could not drop old output: {e}");
@@ -127,6 +141,15 @@ impl OutputLog {
             data = &data[n..];
         }
         Ok(())
+    }
+
+    /// Writes `end` over the saved one, in place, so a krnld that stops now still knows where
+    /// the output ended when its last bytes never reached the disk.
+    fn save_end(&mut self) {
+        let Some(f) = self.end_file.as_mut() else { return };
+        if let Err(e) = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&self.end.to_le_bytes())) {
+            tracing::warn!(dir = %self.dir.display(), "could not save where the output ends: {e}");
+        }
     }
 
     fn trim(&mut self) -> io::Result<()> {
@@ -223,12 +246,16 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_at_the_end_survives_reopening_when_its_end_was_saved() {
+    fn a_gap_at_the_end_survives_reopening() {
         let d = dir();
-        let mut log = OutputLog::create(&d.0, Limits { piece: 8, total: 64 }).unwrap();
+        let mut log = OutputLog::create(&d.0, Limits { piece: 4, total: 64 }).unwrap();
         log.append(b"kept");
-        let mut back = OutputLog::open(&d.0, Limits { piece: 8, total: 64 }).unwrap();
-        back.extend_to(10);
+        // The next piece cannot be made: a folder has its name.
+        fs::create_dir(piece_path(&d.0, 4)).unwrap();
+        assert_eq!(log.append(b"lost!!"), 4);
+        drop(log);
+        let mut back = OutputLog::open(&d.0, Limits { piece: 4, total: 64 }).unwrap();
+        fs::remove_dir(piece_path(&d.0, 4)).unwrap();
         assert_eq!((back.start(), back.end()), (0, 10));
         assert_eq!(back.read(0, 100).unwrap(), b"kept");
         assert!(back.read(4, 100).is_err(), "the refused bytes are a gap");

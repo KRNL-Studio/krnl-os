@@ -30,6 +30,11 @@ const OUTBOX: usize = 64;
 const VIEWER_NAME_MAX: usize = 100;
 /// How much output an attachment reads from disk at a time while catching up.
 const CATCH_UP: usize = 256 * 1024;
+/// The longest title krnld keeps, and the longest spawn key and folder it accepts. They bound a
+/// session's view, so the reply to a spawn always fits in one frame.
+const TITLE_MAX: usize = 200;
+const KEY_MAX: usize = 200;
+const CWD_MAX: usize = 4096;
 
 pub struct Daemon {
     pub machine: Machine,
@@ -37,6 +42,8 @@ pub struct Daemon {
     _lock: fs::File,
     sessions_dir: PathBuf,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// Held while a session starts, so two spawns with one key cannot both start.
+    spawning: Mutex<()>,
     changes: broadcast::Sender<SessionView>,
     next_key: AtomicU64,
 }
@@ -67,6 +74,7 @@ impl Daemon {
             _lock: lock,
             sessions_dir,
             sessions: Mutex::new(BTreeMap::new()),
+            spawning: Mutex::new(()),
             changes,
             next_key: AtomicU64::new(1),
         });
@@ -94,7 +102,15 @@ impl Daemon {
         views
     }
 
+    /// Starts a session. When `cmd` has a key a kept session already has, it starts nothing and
+    /// returns that session, so a viewer that lost the reply can safely ask again.
     pub fn spawn(&self, cmd: Command) -> anyhow::Result<Arc<Session>> {
+        let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = &cmd.key {
+            if let Some(s) = self.sessions().values().find(|s| s.view().key.as_ref() == Some(key)) {
+                return Ok(s.clone());
+            }
+        }
         let id = format!("s_{}", uuid::Uuid::now_v7().simple());
         let session = Session::spawn(id.clone(), self.sessions_dir.join(&id), cmd, self.changes.clone())?;
         self.sessions().insert(id, session.clone());
@@ -140,7 +156,13 @@ fn hostname() -> String {
 }
 
 /// The command a viewer's `spawn` asks for.
-fn command_for(s: Spawn) -> Command {
+fn command_for(s: Spawn) -> Result<Command, ProtoError> {
+    if s.key.as_ref().is_some_and(|k| k.len() > KEY_MAX) {
+        return Err(ProtoError::new(Code::BadRequest, format!("A spawn key is at most {KEY_MAX} bytes.")));
+    }
+    if s.cwd.as_ref().is_some_and(|c| c.len() > CWD_MAX) {
+        return Err(ProtoError::new(Code::BadRequest, format!("A folder is at most {CWD_MAX} bytes.")));
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     let (program, args) = match s.kind {
         Kind::Claude => ("claude".to_string(), s.args),
@@ -151,17 +173,19 @@ fn command_for(s: Spawn) -> Command {
             (shell, args)
         }
     };
-    Command {
+    let title = s.title.unwrap_or_else(|| program.rsplit('/').next().unwrap_or(&program).to_string());
+    Ok(Command {
         kind: s.kind,
-        title: s.title.unwrap_or_else(|| program.rsplit('/').next().unwrap_or(&program).to_string()),
+        title: title.chars().take(TITLE_MAX).collect(),
         program,
         args,
         cwd: s.cwd.map(PathBuf::from).unwrap_or(home),
         env: Vec::new(),
         run: None,
+        key: s.key,
         cols: s.cols,
         rows: s.rows,
-    }
+    })
 }
 
 struct Stream {
@@ -330,7 +354,7 @@ impl Conn {
             Request::Spawn(spawn) => {
                 let session = self
                     .daemon
-                    .spawn(command_for(spawn))
+                    .spawn(command_for(spawn)?)
                     .map_err(|e| ProtoError::new(Code::BadRequest, e.to_string()))?;
                 Ok(Some(json!({ "session": session.view() })))
             }
@@ -413,7 +437,7 @@ async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mps
                 sent += n;
             }
             _ => {
-                let (at, data) = session.snapshot();
+                let (at, data, _) = session.snapshot();
                 if out.send(Frame::Screen { stream, offset: at, data }).await.is_err() {
                     return;
                 }
@@ -437,7 +461,7 @@ async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mps
                     continue;
                 }
                 if offset > sent {
-                    let (at, data) = session.snapshot();
+                    let (at, data, _) = session.snapshot();
                     sent = at;
                     Frame::Screen { stream, offset: at, data }
                 } else {
@@ -459,14 +483,16 @@ async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mps
                 exited(exit)
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                // The events missed may include the exit, so say it again if the session ended.
-                let (at, data) = session.snapshot();
+                // The events missed may include the exit. The screen and the exit are read
+                // together, and a screen of an ended session holds all of its output, so the
+                // exit comes straight after it, and its own event is skipped when it arrives.
+                let (at, data, exit) = session.snapshot();
                 sent = at;
                 if out.send(Frame::Screen { stream, offset: at, data }).await.is_err() {
                     return;
                 }
-                match session.view() {
-                    SessionView { state: State::Ended, exit: Some(exit), .. } if !told_exit => {
+                match exit {
+                    Some(exit) if !told_exit => {
                         told_exit = true;
                         exited(exit)
                     }
