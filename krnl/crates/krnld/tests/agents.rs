@@ -15,11 +15,12 @@ use krnld::protocol::Frame;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout};
 
-/// Writes a stand-in `claude` that ignores hangups, writes its pid, and stops by itself after a
-/// minute. The guard kills it when the test ends, whether or not the test passed.
+/// Writes a stand-in `claude` that ignores hangups and runs while its `keep` file is there, for a
+/// minute at most. The guard removes the file when the test ends, pass or fail, so the stand-in
+/// stops by itself within a second and no signal is ever sent to a process id that may be reused.
 struct FakeClaude {
     path: PathBuf,
-    pid_file: PathBuf,
+    keep: PathBuf,
 }
 
 impl FakeClaude {
@@ -27,22 +28,21 @@ impl FakeClaude {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let path = bin.join("claude");
-        let pid_file = dir.join("claude.pid");
+        let keep = dir.join("claude.keep");
+        std::fs::write(&keep, "").unwrap();
         let script = format!(
-            "#!/bin/sh\ntrap '' HUP\necho $$ > '{}'\nn=0\nwhile [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done\n",
-            pid_file.display()
+            "#!/bin/sh\ntrap '' HUP\nn=0\nwhile [ -e '{}' ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done\n",
+            keep.display()
         );
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        FakeClaude { path, pid_file }
+        FakeClaude { path, keep }
     }
 }
 
 impl Drop for FakeClaude {
     fn drop(&mut self) {
-        if let Ok(pid) = std::fs::read_to_string(&self.pid_file) {
-            let _ = std::process::Command::new("kill").args(["-9", pid.trim()]).status();
-        }
+        let _ = std::fs::remove_file(&self.keep);
     }
 }
 

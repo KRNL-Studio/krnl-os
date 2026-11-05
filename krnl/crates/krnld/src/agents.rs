@@ -33,6 +33,9 @@ pub struct Scanner {
 
 impl Default for Scanner {
     fn default() -> Self {
+        // sysinfo would otherwise keep a file open per process it has seen, up to half the
+        // descriptors krnld may have, and a krnld out of descriptors cannot keep output.
+        sysinfo::set_open_files_limit(0);
         Scanner { system: System::new() }
     }
 }
@@ -295,6 +298,7 @@ mod tests {
             title: String::new(),
             kind: SessionKind::Claude,
             run: run.map(|r| RunRef { id: r.into(), hub: "https://hub".into() }),
+            key: None,
             cwd: String::new(),
             pid: None,
             state,
