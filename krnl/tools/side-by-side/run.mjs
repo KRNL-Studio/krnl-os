@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+/* The side-by-side check: the same calls, in the same order, against today's TypeScript backend and
+   the Rust core, and a comparison of what each answered, reported per module.
+
+     node krnl/tools/side-by-side/run.mjs --core PATH/krnl-serve [--module issues,messages] [--out FILE]
+     node krnl/tools/side-by-side/run.mjs --rust URL --rust-token TOKEN --person letters [...]
+
+   Today's backend is the verify skill's instance (`atlas-verify.mjs up`); --ts URL names another.
+   With --core the runner starts that krnl-serve itself, on a new database in a temporary folder, as
+   a new person, and stops it at the end. With --rust it uses a core already running, which must have
+   been started as the person given (`--name Letters --email letters@atlas.test`). Each run makes two
+   workspaces, and today's backend lets one person make three, so a person is used for one run only.
+
+   Each other `.mjs` file in this folder is one module's script, named after the module in hub/convex
+   (`issues.mjs` for convex/issues.ts). setup.mjs runs first, then the modules asked for (all of them
+   by default), in name order. A call is counted under the module of the function it calls, so the
+   setup's calls count for theirs. The exit code is 0 when every call matched, 1 when any differed. */
+
+import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { answerOf, diff, moduleOf, namer, tablesOf } from './lib.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const NOT_MODULES = new Set(['run.mjs', 'lib.mjs', 'setup.mjs']);
+
+const arg = (name, fallback) => {
+  const i = process.argv.indexOf(name);
+  return i > 0 ? process.argv[i + 1] : fallback;
+};
+const usage = (why) => {
+  console.error(`${why}\nusage: run.mjs (--core PATH | --rust URL --rust-token TOKEN --person letters) [--ts URL] [--module a,b] [--out FILE]`);
+  process.exit(2);
+};
+
+const available = fs
+  .readdirSync(HERE)
+  .filter((f) => f.endsWith('.mjs') && !NOT_MODULES.has(f))
+  .map((f) => f.slice(0, -'.mjs'.length))
+  .sort();
+if (process.argv.includes('--module') && !arg('--module')?.split(',').some(Boolean)) usage('--module takes module names, such as issues,messages');
+const wanted = arg('--module')?.split(',').filter(Boolean) ?? available;
+const unknown = wanted.filter((w) => !available.includes(w));
+if (unknown.length) usage(`no script for ${unknown.join(', ')}; there are: ${available.join(', ')}`);
+
+const CORE = arg('--core');
+if (!CORE && !(arg('--rust') && arg('--rust-token') && arg('--person'))) usage('give --core, or --rust, --rust-token and --person');
+// Letters only: today's backend signs "dev:<letters>" in as a new person.
+const PERSON = arg('--person') ?? `sbs${[...crypto.randomBytes(8)].map((b) => String.fromCharCode(97 + (b % 26))).join('')}`;
+if (!/^[a-z]+$/.test(PERSON)) usage('--person takes lower-case letters only');
+const NAME = PERSON[0].toUpperCase() + PERSON.slice(1);
+const EMAIL = `${PERSON}@atlas.test`;
+
+/** The verify skill's instance for this checkout, unless --ts names one. */
+function tsUrl() {
+  if (arg('--ts')) return arg('--ts');
+  const verify = path.resolve(HERE, '../../../.claude/skills/verify/atlas-verify.mjs');
+  const info = JSON.parse(execFileSync('node', [verify, 'info'], { encoding: 'utf8' }));
+  if (!info.url) usage('the verify skill has no instance running: start it with `node .claude/skills/verify/atlas-verify.mjs up`, or give --ts');
+  return info.url;
+}
+
+/** Starts krnl-serve on a new database as PERSON, and resolves with its address and token. Its
+ *  process and folder go when `stop` is called, when it fails to start, and when this runner is
+ *  interrupted. */
+function startCore() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-sbs-'));
+  const child = spawn(CORE, ['--db', path.join(dir, 'krnl.db'), '--key-hex', crypto.randomBytes(32).toString('hex'), '--name', NAME, '--email', EMAIL], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let err = '';
+  child.stderr.on('data', (c) => (err += c));
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    child.kill('SIGTERM');
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => {
+      stop();
+      process.exit(130);
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const fail = (why) => {
+      stop();
+      reject(new Error(`krnl-serve ${why}:\n${err.slice(-2000)}`));
+    };
+    let out = '';
+    child.stdout.on('data', (c) => {
+      out += c;
+      const line = out.split('\n').find((l) => l.startsWith('{'));
+      if (!line) return;
+      try {
+        resolve({ ...JSON.parse(line), stop });
+      } catch {
+        fail(`printed something other than its address: ${line}`);
+      }
+    });
+    child.on('error', (e) => fail(`did not start (${e.message})`));
+    child.on('exit', (code) => fail(`exited (${code}) before it listened`));
+  });
+}
+
+async function call(side, kind, fn, args) {
+  const res = await fetch(`${side.base}/api/rpc`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${side.token}` },
+    body: JSON.stringify({ calls: [{ kind, path: fn, args }] }),
+  });
+  if (!res.ok) throw new Error(`${fn}: HTTP ${res.status}`);
+  const { results } = await res.json();
+  return results[0];
+}
+
+// Everything that can fail before the calls do comes first, so a core is started only to be used.
+const ts = tsUrl();
+const scripts = [['setup', (await import('./setup.mjs')).default]];
+for (const w of wanted) scripts.push([w, (await import(`./${w}.mjs`)).default]);
+
+const core = CORE ? await startCore() : { url: arg('--rust'), token: arg('--rust-token'), stop: () => {} };
+const sides = {
+  ts: { base: ts, token: `dev:${PERSON}` },
+  rust: { base: core.url, token: core.token },
+};
+
+const state = { ts: { name: NAME, email: EMAIL }, rust: { name: NAME, email: EMAIL } };
+const names = { ts: namer(), rust: namer() };
+const report = [];
+const modules = new Map();
+let envelopeOrder = 0;
+const tablesDiffer = new Map();
+try {
+  for (const [script, steps] of scripts) {
+    for (const [kind, fn, makeArgs, keep, pick] of steps) {
+      const answers = {};
+      const envelopes = {};
+      const tables = {};
+      for (const which of ['ts', 'rust']) {
+        const s = state[which];
+        const r = await call(sides[which], kind, fn, makeArgs(s));
+        // A kept answer is something later steps are built on. If it failed, those steps would send
+        // the same broken arguments to both sides and match without testing anything, so stop here.
+        if (keep && r.status !== 'success') throw new Error(`${script}: ${fn} failed on the ${which} side, and later steps need it as ${keep}: ${JSON.stringify(r).slice(0, 500)}`);
+        if (keep) s[keep] = pick ? pick(r.value, s) : r.value;
+        answers[which] = answerOf(r, names[which], fn);
+        envelopes[which] = Object.keys(r).join();
+        tables[which] = tablesOf(r);
+      }
+      if (envelopes.ts !== envelopes.rust) envelopeOrder++;
+      const tablesSame = tables.ts === tables.rust;
+      if (!tablesSame) {
+        const k = `${fn}  ts: ${tables.ts}  rust: ${tables.rust}`;
+        tablesDiffer.set(k, (tablesDiffer.get(k) ?? 0) + 1);
+      }
+      const d = diff(answers.ts, answers.rust);
+      const module = moduleOf(fn);
+      const tally = modules.get(module) ?? { calls: 0, same: 0 };
+      tally.calls++;
+      if (!d.length) tally.same++;
+      modules.set(module, tally);
+      report.push({ script, module, path: fn, kind, same: !d.length, differences: d, ...(d.length ? { ts: answers.ts, rust: answers.rust } : { answer: answers.ts }), ...(tablesSame ? {} : { tables }) });
+      if (d.length) console.log(`DIFF  ${script}: ${fn}  (${d.length}: ${d.slice(0, 3).map((x) => x.path).join(', ')})`);
+    }
+  }
+} finally {
+  core.stop();
+}
+
+const total = report.length;
+const same = report.filter((r) => r.same).length;
+const width = Math.max(...[...modules.keys()].map((k) => k.length), 'module'.length);
+console.log(`\n${'module'.padEnd(width)}  calls   same`);
+for (const [module, t] of [...modules].sort(([a], [b]) => a.localeCompare(b))) {
+  console.log(`${module.padEnd(width)}  ${String(t.calls).padStart(5)}  ${String(t.same).padStart(5)}${t.same === t.calls ? '' : '  DIFFERS'}`);
+}
+console.log(`${'all'.padEnd(width)}  ${String(total).padStart(5)}  ${String(same).padStart(5)}`);
+console.log(`\n${same} of ${total} calls answered the same, as ${PERSON}.`);
+if (envelopeOrder) console.log(`The envelope's keys came in another order in ${envelopeOrder} calls (rpc.rs writes them sorted).`);
+if (tablesDiffer.size) {
+  console.log(`Live-update tables differed in ${[...tablesDiffer.values()].reduce((a, b) => a + b, 0)} calls:`);
+  for (const [k, n] of tablesDiffer) console.log(`  ${n} x ${k}`);
+}
+const OUT = arg('--out');
+if (OUT) {
+  const byModule = Object.fromEntries([...modules].sort(([a], [b]) => a.localeCompare(b)));
+  fs.writeFileSync(OUT, JSON.stringify({ person: PERSON, scripts: scripts.map(([s]) => s), same, total, modules: byModule, envelopeOrder, report }, null, 1));
+}
+process.exit(same === total ? 0 : 1);
