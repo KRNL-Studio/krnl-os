@@ -14,6 +14,9 @@
    a new person, and stops it at the end. With --rust it uses a core already running, which must have
    been started as the person given (`--name Letters --email letters@atlas.test`). Each run makes two
    workspaces, and today's backend lets one person make three, so a person is used for one run only.
+   So are the people a run's steps name, whose letters are the run's person's and theirs: a run as
+   alex meets an earlier run's alexout again on today's backend, so give --person letters that no
+   earlier run's person began with. Left out, it is random and new each run.
 
    Each other `.mjs` file in this folder is one module's script, named after the module in hub/convex
    (`issues.mjs` for convex/issues.ts). setup.mjs runs first, then the modules asked for (all of them

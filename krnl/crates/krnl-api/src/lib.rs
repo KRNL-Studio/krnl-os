@@ -390,10 +390,33 @@ mod tests {
         assert!(caller(&app("one"), &naming("bea")).is_none());
     }
 
-    /// One request to a served app, by hand, and the status it was answered with.
-    async fn status_of(app: &Arc<App>, path: &str, person: &[&str]) -> u16 {
+    /// An app being served, whose own person has signed in, so it has a realtime pass to give. It
+    /// keeps the port it was first served on as its own, so it is served once.
+    struct Served {
+        token: String,
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn served(name: &str) -> Served {
+        let app = app(name);
+        let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
+        app.store.write(|w| w.insert(krnl_core::Table::Users, me)).unwrap();
+        let token = app.token.clone();
+        let (port, task) = serve(Arc::new(app), 0).await.unwrap();
+        Served { token, port, task }
+    }
+
+    /// One request, by hand, and the status it was answered with.
+    async fn status_of(app: &Served, path: &str, person: &[&str]) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (port, task) = serve(app.clone(), 0).await.unwrap();
+        let port = app.port;
         let named: String = person.iter().map(|p| format!("{PERSON}: {p}\r\n")).collect();
         let body = r#"{"calls":[]}"#;
         let request = format!(
@@ -405,22 +428,13 @@ mod tests {
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
-        task.abort();
         out[9..12].parse().unwrap()
-    }
-
-    /// An app whose own person has signed in, so it has a realtime pass to give.
-    fn signed_in(name: &str) -> Arc<App> {
-        let app = app(name);
-        let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
-        app.store.write(|w| w.insert(krnl_core::Table::Users, me)).unwrap();
-        Arc::new(app)
     }
 
     #[cfg(not(feature = "test-identities"))]
     #[tokio::test]
     async fn this_build_refuses_a_request_naming_anyone_on_every_route() {
-        let app = signed_in("routes-one");
+        let app = served("routes-one").await;
         assert_eq!(status_of(&app, "/api/realtime-token", &[]).await, 200);
         for path in ["/api/rpc", "/api/realtime-token", "/api/health", "/realtime/v1/api/broadcast"] {
             for person in [&["bea"][..], &[""], &["me"], &["bea", "cal"]] {
@@ -433,7 +447,7 @@ mod tests {
     #[tokio::test]
     async fn a_realtime_pass_is_for_the_person_named() {
         // Bea has not signed in: she gets no pass, and in particular not the app's own person's.
-        let app = signed_in("routes-people");
+        let app = served("routes-people").await;
         assert_eq!(status_of(&app, "/api/realtime-token", &[]).await, 200);
         assert_eq!(status_of(&app, "/api/realtime-token", &["bea"]).await, 401);
         assert_eq!(status_of(&app, "/api/realtime-token", &[""]).await, 400);
