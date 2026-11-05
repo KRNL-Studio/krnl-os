@@ -455,7 +455,7 @@ fn own(ctx: &Ctx, w: &Write, id: &str) -> AppResult<Own> {
 }
 
 /// Whether a message was deleted (`isDeleted`). A root deleted before `deletedAt` existed is known by its words.
-fn is_deleted(m: &Doc) -> bool {
+pub(crate) fn is_deleted(m: &Doc) -> bool {
     m.contains_key("deletedAt") || (str_of(m, "body") == DELETED_BODY && m.contains_key("editedAt"))
 }
 

@@ -26,12 +26,19 @@ pub struct Identity {
 pub struct Ctx<'a> {
     pub app: &'a App,
     pub identity: &'a Identity,
+    /// What the call has read about access, kept for the rest of the call.
+    pub(crate) memo: crate::access::Memo,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    /// One call's context: each call has its own, so nothing it remembers outlives the call.
+    pub fn new(app: &'a App, identity: &'a Identity) -> Ctx<'a> {
+        Ctx { app, identity, memo: Default::default() }
+    }
+
     /// The caller's `users` row, if they have one yet.
     pub fn user(&self, r: &Read) -> AppResult<Option<krnl_store::Doc>> {
-        Ok(r.first(krnl_core::Table::Users, &[("tokenIdentifier", json!(self.identity.token_identifier))])?)
+        crate::access::unique(r, krnl_core::Table::Users, &[("tokenIdentifier", json!(self.identity.token_identifier))])
     }
 
     /// The caller with their memberships. Fails for a caller with no `users` row.
@@ -91,7 +98,7 @@ fn run_call(app: &App, call: &Value) -> Done {
         Some(Value::String(op)) if kind == "mutation" && op_id_ok(op) => Some(op.as_str()),
         Some(_) => return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL })),
     };
-    let ctx = Ctx { app, identity: &app.identity };
+    let ctx = Ctx::new(app, &app.identity);
     match f {
         Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
             Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
@@ -189,7 +196,7 @@ pub async fn handle(app: Arc<App>, body: Value) -> Value {
 /// Turn scopes into topics: deps filtered by what the caller may hear as of now (so a workspace
 /// made in this request is covered), writes in full. Writes are also announced to every socket.
 fn answer(app: &App, done: Vec<Done>) -> Vec<Value> {
-    let ctx = Ctx { app, identity: &app.identity };
+    let ctx = Ctx::new(app, &app.identity);
     let out = app.store.read(|r| {
         let viewer = ctx.user(r).ok().flatten().map(|u| functions::access::viewer_of(r, &u));
         let (user, workspaces) = match viewer {

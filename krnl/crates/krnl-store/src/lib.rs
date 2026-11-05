@@ -362,6 +362,13 @@ mod tests {
     }
 
     /// The names of the migrations a database has run.
+    /// Every migration's name, in the order `ran` lists them.
+    fn every_migration() -> Vec<String> {
+        let mut all: Vec<String> = schema::migrations().map(|m| m.name.to_owned()).collect();
+        all.sort();
+        all
+    }
+
     fn ran(store: &Store) -> Vec<String> {
         store
             .read(|r| {
@@ -392,8 +399,7 @@ mod tests {
             }
         }
         let store = Store::open(&path, &key).unwrap();
-        let all: Vec<String> = schema::migrations().map(|m| m.name.to_owned()).collect();
-        assert_eq!(ran(&store), all);
+        assert_eq!(ran(&store), every_migration());
         assert_eq!(user_version(&store), NAMED);
         let range = Index::get(krnl_core::Table::Issues, "by_projectId_and_status_and_rank")
             .unwrap()
@@ -418,8 +424,7 @@ mod tests {
         let path = temp_db("fresh");
         let key = [6u8; 32];
         let store = Store::open(&path, &key).unwrap();
-        let all: Vec<String> = schema::migrations().map(|m| m.name.to_owned()).collect();
-        assert_eq!(ran(&store), all);
+        assert_eq!(ran(&store), every_migration());
         assert_eq!(user_version(&store), NAMED);
         let first: Vec<f64> = store
             .read(|r| {

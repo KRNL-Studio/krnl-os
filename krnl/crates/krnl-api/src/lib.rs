@@ -3,6 +3,7 @@
 //! it unchanged. It listens on 127.0.0.1 only, on a port picked at launch, and answers only a
 //! caller holding the token made at launch, which the desktop window is given and nothing else is.
 
+pub mod access;
 pub mod functions;
 pub mod live;
 pub mod presence;
@@ -141,7 +142,7 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     let a = app.clone();
     let found = tokio::task::spawn_blocking(move || {
         a.store.read(|r| {
-            let ctx = rpc::Ctx { app: &a, identity: &a.identity };
+            let ctx = rpc::Ctx::new(&a, &a.identity);
             let Some(user) = ctx.user(r).map_err(|e| anyhow::anyhow!("{e}"))? else { return Ok(None) };
             let viewer = functions::access::viewer_of(r, &user).map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(Some((viewer.user_id.clone(), viewer.memberships.keys().cloned().collect::<Vec<_>>())))
