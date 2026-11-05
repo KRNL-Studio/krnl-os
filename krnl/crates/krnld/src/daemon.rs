@@ -1,0 +1,560 @@
+//! The daemon: every session on this machine, and the connections viewers make to it. A
+//! connection is any byte stream (the local socket, an SSH channel through `krnld pipe`, or a
+//! test's in-memory pipe), so all of them are served by `serve_connection`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::protocol::{
+    event, read_frame, refusal, reply, write_frame, Begin, Code, Exit, Frame, Kind, Machine, Mode, ProtoError,
+    ReadError, Request, SessionView, Spawn, State, Viewer, VERSION,
+};
+use crate::session::{now_ms, Attachment, Command, Event, Session};
+
+/// Ended sessions, with their output, are kept this long.
+const KEEP_ENDED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Frames waiting to be written to one connection. A connection that cannot keep up stops its
+/// attachments reading, and they are shown a fresh screen when they catch up. Keep this small:
+/// krnld can collapse a backlog into one screen, and nothing downstream can.
+const OUTBOX: usize = 64;
+/// The longest viewer name or device name krnld keeps.
+const VIEWER_NAME_MAX: usize = 100;
+/// How much output an attachment reads from disk at a time while catching up.
+const CATCH_UP: usize = 256 * 1024;
+/// The longest title krnld keeps, and the longest spawn key and folder it accepts. They bound a
+/// session's view, so the reply to a spawn always fits in one frame.
+const TITLE_MAX: usize = 200;
+const KEY_MAX: usize = 200;
+const CWD_MAX: usize = 4096;
+
+pub struct Daemon {
+    pub machine: Machine,
+    /// The state folder's lock, held for as long as this daemon lives.
+    _lock: fs::File,
+    sessions_dir: PathBuf,
+    sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// Held while a session starts, so two spawns with one key cannot both start.
+    spawning: Mutex<()>,
+    changes: broadcast::Sender<SessionView>,
+    next_key: AtomicU64,
+}
+
+impl Daemon {
+    /// The daemon for a state folder: its machine id, and the sessions earlier runs left. It
+    /// takes the folder's lock before reading anything, so a second krnld started on the same
+    /// state is refused before it can mark the first one's live sessions as ended.
+    pub fn open(state: &Path) -> anyhow::Result<Arc<Daemon>> {
+        crate::paths::private_dir(state)?;
+        let lock = lock_state(state)?;
+        let sessions_dir = state.join("sessions");
+        fs::create_dir_all(&sessions_dir)?;
+        let id_file = state.join("machine-id");
+        let id = match fs::read_to_string(&id_file) {
+            Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => {
+                let id = format!("m_{}", uuid::Uuid::now_v7().simple());
+                fs::write(&id_file, &id)?;
+                id
+            }
+        };
+        let machine =
+            Machine { id, name: hostname(), os: std::env::consts::OS.into(), arch: std::env::consts::ARCH.into() };
+        let (changes, _) = broadcast::channel(256);
+        let daemon = Arc::new(Daemon {
+            machine,
+            _lock: lock,
+            sessions_dir,
+            sessions: Mutex::new(BTreeMap::new()),
+            spawning: Mutex::new(()),
+            changes,
+            next_key: AtomicU64::new(1),
+        });
+        for entry in fs::read_dir(&daemon.sessions_dir)? {
+            let dir = entry?.path();
+            if let Some(s) = Session::load(dir, daemon.changes.clone()) {
+                daemon.sessions().insert(s.id.clone(), s);
+            }
+        }
+        daemon.sweep();
+        Ok(daemon)
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<Session>>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions().get(id).cloned()
+    }
+
+    pub fn list(&self) -> Vec<SessionView> {
+        let mut views: Vec<SessionView> = self.sessions().values().map(|s| s.view()).collect();
+        views.sort_by_key(|v| v.started_at);
+        views
+    }
+
+    /// Starts a session. When `cmd` has a key a kept session already has, it starts nothing and
+    /// returns that session, so a viewer that lost the reply can safely ask again.
+    pub fn spawn(&self, cmd: Command) -> anyhow::Result<Arc<Session>> {
+        let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = &cmd.key {
+            if let Some(s) = self.sessions().values().find(|s| s.view().key.as_ref() == Some(key)) {
+                return Ok(s.clone());
+            }
+        }
+        let id = format!("s_{}", uuid::Uuid::now_v7().simple());
+        let session = Session::spawn(id.clone(), self.sessions_dir.join(&id), cmd, self.changes.clone())?;
+        self.sessions().insert(id, session.clone());
+        Ok(session)
+    }
+
+    /// Drops ended sessions older than `KEEP_ENDED_MS`, and their output.
+    pub fn sweep(&self) {
+        let cutoff = now_ms() - KEEP_ENDED_MS;
+        let old: Vec<Arc<Session>> = self
+            .sessions()
+            .values()
+            .filter(|s| {
+                let v = s.view();
+                v.state == State::Ended && v.ended_at.is_some_and(|t| t < cutoff)
+            })
+            .cloned()
+            .collect();
+        for s in old {
+            self.sessions().remove(&s.id);
+            if let Err(e) = fs::remove_dir_all(s.dir()) {
+                tracing::warn!(session = %s.id, "could not remove an old session: {e}");
+            }
+        }
+    }
+
+    fn key(&self) -> u64 {
+        self.next_key.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: gethostname(2) writes at most `buf.len()` bytes into `buf`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+    }
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into())
+}
+
+/// The command a viewer's `spawn` asks for.
+fn command_for(s: Spawn) -> Result<Command, ProtoError> {
+    if s.key.as_ref().is_some_and(|k| k.len() > KEY_MAX) {
+        return Err(ProtoError::new(Code::BadRequest, format!("A spawn key is at most {KEY_MAX} bytes.")));
+    }
+    if s.cwd.as_ref().is_some_and(|c| c.len() > CWD_MAX) {
+        return Err(ProtoError::new(Code::BadRequest, format!("A folder is at most {CWD_MAX} bytes.")));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    let (program, args) = match s.kind {
+        Kind::Claude => ("claude".to_string(), s.args),
+        Kind::Codex => ("codex".to_string(), s.args),
+        Kind::Shell => {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            let args = if s.args.is_empty() { vec!["-l".into()] } else { s.args };
+            (shell, args)
+        }
+    };
+    let title = s.title.unwrap_or_else(|| program.rsplit('/').next().unwrap_or(&program).to_string());
+    Ok(Command {
+        kind: s.kind,
+        title: title.chars().take(TITLE_MAX).collect(),
+        program,
+        args,
+        cwd: s.cwd.map(PathBuf::from).unwrap_or(home),
+        env: Vec::new(),
+        run: None,
+        key: s.key,
+        cols: s.cols,
+        rows: s.rows,
+    })
+}
+
+struct Stream {
+    session: Arc<Session>,
+    mode: Mode,
+    key: u64,
+    task: JoinHandle<()>,
+}
+
+struct Conn {
+    daemon: Arc<Daemon>,
+    out: mpsc::Sender<Frame>,
+    viewer: Viewer,
+    streams: HashMap<u32, Stream>,
+    next_stream: u32,
+    /// At most one watch of each kind: asking again replaces it.
+    watches: HashMap<&'static str, JoinHandle<()>>,
+}
+
+/// Serves one viewer until it hangs up. Its first message must be `hello`.
+pub async fn serve_connection<S>(daemon: Arc<Daemon>, io: S)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut r, mut w) = tokio::io::split(io);
+    let (out, mut outbox) = mpsc::channel::<Frame>(OUTBOX);
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = outbox.recv().await {
+            if write_frame(&mut w, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let viewer = match read_frame(&mut r).await {
+        Ok(Some(Frame::Json(v))) => {
+            let id = v.get("id").and_then(Value::as_u64);
+            match serde_json::from_value::<Request>(v) {
+                Ok(Request::Hello { v, viewer, .. }) if v == VERSION => {
+                    let fields = json!({ "v": VERSION, "krnld": env!("CARGO_PKG_VERSION"), "machine": daemon.machine });
+                    let _ = out.send(reply(id.unwrap_or(0), fields)).await;
+                    // Other viewers are told these names in every event, so they stay short.
+                    let short = |s: String| s.chars().take(VIEWER_NAME_MAX).collect::<String>();
+                    Some(Viewer { name: short(viewer.name), device: short(viewer.device) })
+                }
+                Ok(Request::Hello { v, .. }) => {
+                    let e =
+                        ProtoError::new(Code::Unsupported, format!("This krnld speaks version {VERSION}, not {v}."));
+                    let _ = out.send(refusal(id, &e)).await;
+                    None
+                }
+                _ => {
+                    let _ = out.send(refusal(id, &ProtoError::new(Code::BadRequest, "Say hello first."))).await;
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    if let Some(viewer) = viewer {
+        let mut conn = Conn { daemon, out, viewer, streams: HashMap::new(), next_stream: 1, watches: HashMap::new() };
+        loop {
+            match read_frame(&mut r).await {
+                Ok(Some(frame)) => conn.handle(frame).await,
+                Ok(None) => break,
+                Err(ReadError::Garbled(e)) => {
+                    let e = ProtoError::new(Code::BadRequest, format!("Could not read that frame: {e}."));
+                    conn.send(refusal(None, &e)).await;
+                }
+                Err(ReadError::Io(e)) => {
+                    tracing::debug!("connection ended: {e}");
+                    break;
+                }
+            }
+        }
+        conn.close();
+    } else {
+        drop(out);
+    }
+    let _ = writer.await;
+}
+
+impl Conn {
+    async fn send(&self, frame: Frame) {
+        let _ = self.out.send(frame).await;
+    }
+
+    async fn handle(&mut self, frame: Frame) {
+        match frame {
+            Frame::Json(v) => {
+                let id = v.get("id").and_then(Value::as_u64);
+                let answer = match serde_json::from_value::<Request>(v) {
+                    Ok(request) => self.request(id, request).await,
+                    Err(e) => Err(ProtoError::new(Code::BadRequest, e.to_string())),
+                };
+                match (answer, id) {
+                    (Ok(Some(fields)), Some(id)) => self.send(reply(id, fields)).await,
+                    (Ok(_), _) => {}
+                    (Err(e), id) => self.send(refusal(id, &e)).await,
+                }
+            }
+            Frame::Input { stream, data } => {
+                let refused = match self.control(stream) {
+                    Ok(s) => s.input(data).err(),
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = refused {
+                    self.send(event("error", json!({ "stream": stream, "error": e }))).await;
+                }
+            }
+            Frame::Output { .. } | Frame::Screen { .. } => {
+                let e = ProtoError::new(Code::BadRequest, "Viewers send input frames only.");
+                self.send(refusal(None, &e)).await;
+            }
+        }
+    }
+
+    fn stream(&self, stream: u32) -> Result<&Stream, ProtoError> {
+        self.streams.get(&stream).ok_or_else(|| ProtoError::new(Code::NotFound, format!("No stream {stream}.")))
+    }
+
+    fn control(&self, stream: u32) -> Result<Arc<Session>, ProtoError> {
+        let s = self.stream(stream)?;
+        if s.mode != Mode::Control {
+            return Err(ProtoError::new(Code::Forbidden, "This stream only watches. Attach in control mode."));
+        }
+        Ok(s.session.clone())
+    }
+
+    fn session(&self, id: &str) -> Result<Arc<Session>, ProtoError> {
+        self.daemon.session(id).ok_or_else(|| ProtoError::new(Code::NotFound, format!("No session {id}.")))
+    }
+
+    /// Answers a request. `Ok(None)` means the reply was already sent (an attach sends its reply
+    /// before its first frame).
+    async fn request(&mut self, id: Option<u64>, request: Request) -> Result<Option<Value>, ProtoError> {
+        match request {
+            Request::Hello { .. } => Err(ProtoError::new(Code::BadRequest, "hello was already said.")),
+            Request::Sessions { watch } => {
+                if watch {
+                    let mut changes = self.daemon.changes.subscribe();
+                    let out = self.out.clone();
+                    let daemon = self.daemon.clone();
+                    let watch = tokio::spawn(async move {
+                        loop {
+                            let views = match changes.recv().await {
+                                Ok(view) => vec![view],
+                                Err(broadcast::error::RecvError::Lagged(_)) => daemon.list(),
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            };
+                            for view in views {
+                                if out.send(event("session", json!({ "session": view }))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                    if let Some(old) = self.watches.insert("sessions", watch) {
+                        old.abort();
+                    }
+                }
+                Ok(Some(json!({ "sessions": self.daemon.list() })))
+            }
+            Request::Agents { .. } => Err(ProtoError::new(Code::Unsupported, "This krnld does not list agents yet.")),
+            Request::Spawn(spawn) => {
+                let session = self
+                    .daemon
+                    .spawn(command_for(spawn)?)
+                    .map_err(|e| ProtoError::new(Code::BadRequest, e.to_string()))?;
+                Ok(Some(json!({ "session": session.view() })))
+            }
+            Request::Attach { session, mode, from } => {
+                let session = self.session(&session)?;
+                let key = self.daemon.key();
+                let attachment = session.attach(key, &self.viewer, mode, from);
+                let stream = self.next_stream;
+                self.next_stream += 1;
+                let fields = json!({
+                    "stream": stream,
+                    "cols": attachment.cols,
+                    "rows": attachment.rows,
+                    "start": attachment.start,
+                    "end": attachment.end,
+                    "begin": attachment.begin,
+                });
+                if let Some(id) = id {
+                    self.send(reply(id, fields)).await;
+                }
+                let task = tokio::spawn(forward(stream, session.clone(), attachment, self.out.clone()));
+                self.streams.insert(stream, Stream { session, mode, key, task });
+                Ok(None)
+            }
+            Request::Resize { stream, cols, rows } => {
+                self.control(stream)?.resize(cols, rows, &self.viewer.name)?;
+                Ok(Some(json!({})))
+            }
+            Request::Signal { stream, signal } => {
+                self.control(stream)?.signal(signal)?;
+                Ok(Some(json!({})))
+            }
+            Request::Detach { stream } => {
+                let s =
+                    self.streams.remove(&stream).ok_or_else(|| ProtoError::new(Code::NotFound, "No such stream."))?;
+                s.task.abort();
+                s.session.detach(s.key);
+                Ok(Some(json!({})))
+            }
+            Request::End { session } => {
+                let session = self.session(&session)?;
+                tokio::spawn(async move { session.end().await });
+                Ok(Some(json!({})))
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        for (_, s) in self.streams.drain() {
+            s.task.abort();
+            s.session.detach(s.key);
+        }
+        for (_, w) in self.watches.drain() {
+            w.abort();
+        }
+    }
+}
+
+/// Sends one attachment its frames: the screen or the kept bytes it asked for, then everything
+/// after, in order. A gap in what it hears (it fell behind, or the bytes were dropped) is
+/// covered with a fresh screen.
+async fn forward(stream: u32, session: Arc<Session>, mut a: Attachment, out: mpsc::Sender<Frame>) {
+    let mut sent = match a.begin {
+        Begin::Screen(at) => {
+            let data = a.snapshot.take().unwrap_or_default();
+            if out.send(Frame::Screen { stream, offset: at, data }).await.is_err() {
+                return;
+            }
+            at
+        }
+        Begin::Bytes(from) => from,
+    };
+    while sent < a.end {
+        match session.read(sent, CATCH_UP.min((a.end - sent) as usize)) {
+            Ok(data) if !data.is_empty() => {
+                let n = data.len() as u64;
+                if out.send(Frame::Output { stream, offset: sent, data }).await.is_err() {
+                    return;
+                }
+                sent += n;
+            }
+            _ => {
+                let (at, data, _) = session.snapshot();
+                if out.send(Frame::Screen { stream, offset: at, data }).await.is_err() {
+                    return;
+                }
+                sent = at;
+            }
+        }
+    }
+    let exited = |exit: Exit| event("exited", json!({ "stream": stream, "code": exit.code, "signal": exit.signal }));
+    let mut told_exit = false;
+    if let Some(exit) = a.exited.take() {
+        told_exit = true;
+        if out.send(exited(exit)).await.is_err() {
+            return;
+        }
+    }
+    loop {
+        let frame = match a.events.recv().await {
+            Ok(Event::Output { offset, data }) => {
+                let end = offset + data.len() as u64;
+                if end <= sent {
+                    continue;
+                }
+                if offset > sent {
+                    let (at, data, _) = session.snapshot();
+                    sent = at;
+                    Frame::Screen { stream, offset: at, data }
+                } else {
+                    let skip = (sent - offset) as usize;
+                    let frame = Frame::Output { stream, offset: sent, data: data[skip..].to_vec() };
+                    sent = end;
+                    frame
+                }
+            }
+            Ok(Event::Resized { cols, rows, by }) => {
+                event("resized", json!({ "stream": stream, "cols": cols, "rows": rows, "by": by }))
+            }
+            Ok(Event::Viewers(viewers)) => event("viewers", json!({ "stream": stream, "viewers": viewers })),
+            Ok(Event::Exited(exit)) => {
+                if told_exit {
+                    continue;
+                }
+                told_exit = true;
+                exited(exit)
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                // The events missed may include the exit. The screen and the exit are read
+                // together, and a screen of an ended session holds all of its output, so the
+                // exit comes straight after it, and its own event is skipped when it arrives.
+                let (at, data, exit) = session.snapshot();
+                sent = at;
+                if out.send(Frame::Screen { stream, offset: at, data }).await.is_err() {
+                    return;
+                }
+                match exit {
+                    Some(exit) if !told_exit => {
+                        told_exit = true;
+                        exited(exit)
+                    }
+                    _ => continue,
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if out.send(frame).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Takes `state/lock`, which the system lets go of when this process ends however it ends.
+fn lock_state(state: &Path) -> anyhow::Result<fs::File> {
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(state.join("lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock(2) on a descriptor we own; it touches no memory.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            anyhow::bail!("another krnld is using {}", state.display());
+        }
+    }
+    Ok(file)
+}
+
+/// Listens on the local socket. Refuses to start if another krnld already answers there, and
+/// refuses any peer that is not this user.
+#[cfg(unix)]
+pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = socket.parent().ok_or_else(|| anyhow::anyhow!("no folder for {}", socket.display()))?;
+    crate::paths::private_dir(dir)?;
+    if socket.exists() {
+        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            anyhow::bail!("krnld is already running at {}", socket.display());
+        }
+        fs::remove_file(socket)?;
+    }
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    tracing::info!(socket = %socket.display(), machine = %daemon.machine.id, "krnld is listening");
+
+    let sweeper = daemon.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            sweeper.sweep();
+        }
+    });
+    let me = crate::paths::uid();
+    loop {
+        let (stream, _) = listener.accept().await?;
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == me => {
+                tokio::spawn(serve_connection(daemon.clone(), stream));
+            }
+            Ok(cred) => tracing::warn!(uid = cred.uid(), "refused a connection from another user"),
+            Err(e) => tracing::warn!("refused a connection whose owner could not be read: {e}"),
+        }
+    }
+}

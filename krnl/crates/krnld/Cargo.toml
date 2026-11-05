@@ -1,0 +1,22 @@
+[package]
+name = "krnld"
+description = "The helper on each machine: agents in real terminals, streamed live to any viewer, every agent on the machine, other machines over SSH."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "io-std", "fs"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+rand.workspace = true
+portable-pty = "0.9"
+vt100 = "0.18"
+libc = "0.2"
+
