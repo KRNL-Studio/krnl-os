@@ -13,6 +13,14 @@ export const q = (path, args, keep, pick) => step('query', path, args, keep, pic
 export const m = (path, args, keep, pick) => step('mutation', path, args, keep, pick);
 export const idOf = (v) => v.id;
 
+/** The same step, called by someone other than the run's person: `by('bea', m('rooms:enter', ...))`.
+ *  Each name is a person of their own on both sides, the same person in every step that names them.
+ *  Names are lower-case letters; the run's person's letters come first, so a run meets new people. */
+export const by = (person, s) => [...s.slice(0, 5), person];
+/** A person's first step: making their account, as the app does when they first sign in. */
+export const signIn = (person) =>
+  by(person, m('users:ensure', (s) => ({ name: s.caller.name, email: s.caller.email }), `signedIn:${person}`));
+
 /** The TypeScript module a function belongs to: `issues` for `issues:create`. */
 export const moduleOf = (path) => path.split(':')[0];
 
