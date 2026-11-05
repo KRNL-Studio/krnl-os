@@ -6,10 +6,14 @@
 pub mod agents;
 pub mod client;
 pub mod daemon;
+#[cfg(unix)]
+pub mod known_hosts;
 mod output;
 pub mod paths;
 pub mod protocol;
 mod screen;
 mod session;
+#[cfg(unix)]
+pub mod ssh;
 
 pub use session::Command;
