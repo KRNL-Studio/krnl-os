@@ -81,7 +81,7 @@ impl Index {
     }
 
     #[cfg(test)]
-    fn sql_name(&self) -> String {
+    pub(crate) fn sql_name(&self) -> String {
         format!("{}_{}", self.table.name(), self.name)
     }
 }

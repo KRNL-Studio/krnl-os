@@ -16,6 +16,9 @@ pub mod people;
 
 mod boot;
 mod chat;
+
+/// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
+pub(crate) use chat::is_deleted;
 mod issues;
 
 use krnl_core::{AppResult, Table};
