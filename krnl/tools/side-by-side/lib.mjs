@@ -1,0 +1,203 @@
+/* What every side-by-side script shares: the steps they are written in, ids that name no row, and how
+   two answers are normalised and compared. Only what is random by design is normalised: ids are
+   replaced by the order each backend first gave them (so the first workspace is <workspaces#1> on
+   both sides) and times by <time>. Key order inside values is compared, since both backends answer
+   with keys sorted. */
+
+/* ------------------------------------------------------------------ steps */
+
+/** One call: [kind, path, args(state of this side), keep the answer as, pick(value, state)]. A kept
+ *  answer is stored in the side's state under that name, for later steps to use. */
+export const step = (kind, path, args, keep, pick) => [kind, path, args, keep, pick];
+export const q = (path, args, keep, pick) => step('query', path, args, keep, pick);
+export const m = (path, args, keep, pick) => step('mutation', path, args, keep, pick);
+export const idOf = (v) => v.id;
+
+/** The TypeScript module a function belongs to: `issues` for `issues:create`. */
+export const moduleOf = (path) => path.split(':')[0];
+
+/* ------------------------------------------------------------------ ids */
+
+const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
+
+/** Table numbers in today's schema (hub/server/engine/ids.ts), for the ones the scripts meet. */
+export const NAMES = {
+  10004: 'channels',
+  10005: 'docs',
+  10006: 'grants',
+  10007: 'issueActivity',
+  10008: 'issues',
+  10009: 'members',
+  10010: 'messages',
+  10011: 'notifications',
+  10012: 'projects',
+  10014: 'runs',
+  10016: 'users',
+  10017: 'workspaces',
+  10100: 'folders',
+  10171: 'issueDescriptions',
+  10194: 'issueViews',
+};
+
+export function tableOf(id) {
+  // The varint table number at the front of the decoded id (hub/server/engine/ids.ts).
+  const byteLen = Math.floor((id.length * 5) / 8);
+  let bits = -(id.length * 5 - byteLen * 8);
+  let buffer = 0;
+  const bytes = [];
+  for (const c of id) {
+    buffer = (buffer << 5) | ALPHABET.indexOf(c);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 255);
+      buffer &= (1 << bits) - 1;
+    }
+  }
+  let n = 0;
+  for (let i = 0; i < 5 && i < bytes.length; i++) {
+    n |= (bytes[i] & 0x7f) << (7 * i);
+    if (!(bytes[i] & 0x80)) return byteLen - (i + 1) === 18 ? (NAMES[n] ?? `t${n}`) : null;
+  }
+  return null;
+}
+
+/** A well-formed id for `table` that no row has: the same on both sides, for "no such" cases. */
+export function missing(table) {
+  const bytes = [];
+  for (let n = table; ; n >>>= 7) {
+    if (n < 0x80) {
+      bytes.push(n);
+      break;
+    }
+    bytes.push((n & 0x7f) | 0x80);
+  }
+  bytes.push(...Array(16).fill(0x5a));
+  let a = 0;
+  let b = 0;
+  for (const x of bytes) {
+    a = (a + x) % 255;
+    b = (b + a) % 255;
+  }
+  bytes.push(a, b);
+  let buffer = 0;
+  let bits = Math.ceil((bytes.length * 8) / 5) * 5 - bytes.length * 8;
+  let out = '';
+  for (const x of bytes) {
+    buffer = (buffer << 8) | x;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += ALPHABET[(buffer >>> bits) & 31];
+    }
+    buffer &= (1 << bits) - 1;
+  }
+  return out;
+}
+
+export const NO_PROJECT = missing(10012);
+export const NO_FOLDER = missing(10100);
+export const NO_ISSUE = missing(10008);
+export const NO_MESSAGE = missing(10010);
+
+/* ------------------------------------------------------------------ normalising */
+
+// Clock readings: each backend stamps its own.
+const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt']);
+const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
+const ID_IN_TEXT = /(?<![0-9a-z])[0-9a-hjkmnp-tv-z]{32}(?![0-9a-z])/g;
+
+/** Ids in the order this side first gave them, per table number. */
+export function namer() {
+  const seen = new Map();
+  const counts = new Map();
+  return (id) => {
+    if (!seen.has(id)) {
+      const table = tableOf(id);
+      const n = (counts.get(table) ?? 0) + 1;
+      counts.set(table, n);
+      seen.set(id, `<${table}#${n}>`);
+    }
+    return seen.get(id);
+  };
+}
+
+const isId = (s) => typeof s === 'string' && ID.test(s) && tableOf(s) !== null;
+
+/** A presence ticket (presence:room): its topic is a keyed hash, its pass a signature and its key a
+ *  public key, each made with a secret or key pair this backend made for itself. */
+const isPresenceTicket = (v) => v && typeof v === 'object' && 'pass' in v && 'topic' in v && 'memberId' in v && v.key?.kty;
+
+function normalise(value, name, key) {
+  if (isPresenceTicket(value)) return { ...normalise({ ...value, key: null, pass: null, topic: null }, name), key: '<jwk>', pass: '<signature>', topic: '<topic>' };
+  if (Array.isArray(value)) {
+    // Today's backend lists a workspace's channels by project id, and its ids are random, so the
+    // order between projects is arbitrary (the UI groups them by project). Within a project both
+    // list them oldest first, and a stable sort keeps that. The sort comes before naming, so the
+    // channels' own ids are named in an order that is not random either.
+    const project = (c) => (isId(c?.projectId) ? name(c.projectId) : '');
+    const items = key === 'channels' ? [...value].sort((a, b) => project(a).localeCompare(project(b))) : value;
+    return items.map((v) => normalise(v, name));
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value);
+    // An object keyed by ids (the people a message or an activity entry mentions, an issue's tickers)
+    // is sorted by the raw ids, which are random, so its order is too: sort it by the names given.
+    const byId = keys.length > 0 && keys.every(isId);
+    const out = {};
+    for (const k of byId ? keys.map((k) => [name(k), k]).sort(([a], [b]) => a.localeCompare(b)).map(([, k]) => k) : keys) {
+      out[byId ? name(k) : k] = normalise(value[k], name, k);
+    }
+    return out;
+  }
+  if (key && TIME_FIELDS.has(key) && typeof value === 'number') return '<time>';
+  // A token identifier names the sign-in, which differs by design ("verify|..." against "local|<device>").
+  if (key === 'tokenIdentifier' && typeof value === 'string') return '<sign-in>';
+  // A cursor is opaque and made of ids and times.
+  if (key === 'continueCursor' && typeof value === 'string' && value !== '_end_cursor' && value !== '') return '<cursor>';
+  if (isId(value)) return name(value);
+  // Ids inside text: a mention (`<@id>`) in a body or a preview. Only a whole word naming a table
+  // listed above counts, so a run of 32 letters in a body stays as it is.
+  if (typeof value === 'string') return value.replace(ID_IN_TEXT, (m) => (Object.values(NAMES).includes(tableOf(m)) ? name(m) : m));
+  return value;
+}
+
+/** Calls whose list is in the order of its rows' raw ids, because the index it walks ends in an id:
+ *  random in today's backend, in creation order in the core. Their rows are compared in the order of
+ *  the names given to those ids, which both sides gave in the same order. */
+const BY_RAW_ID = new Set(['workspaces:mine']);
+
+/** A call's answer, normalised. `deps` and `writes` are left out: their topics are keyed hashes made
+ *  with each backend's own secret, so they never match. The tables they name are compared on their
+ *  own (`tablesOf`). The envelope's keys are compared as a set and their order is counted on its own:
+ *  rpc.rs writes them sorted, today's backend writes `status` first. */
+export function answerOf(result, name, path) {
+  const out = {};
+  for (const k of Object.keys(result).sort()) {
+    if (k === 'deps' || k === 'writes') continue;
+    out[k] = normalise(result[k], name, k);
+  }
+  if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
+  return out;
+}
+
+/** The tables a call's live-update topics name, which should match even though the topics cannot. */
+export function tablesOf(result) {
+  const named = (topics) => [...new Set((topics ?? []).flatMap((t) => t.tables))].sort().join();
+  return `reads ${named(result.deps)}; writes ${named(result.writes)}`;
+}
+
+/** Where two normalised answers differ, as paths into them. */
+export function diff(a, b, path = '') {
+  if (JSON.stringify(a) === JSON.stringify(b)) return [];
+  if (a && b && typeof a === 'object' && typeof b === 'object' && Array.isArray(a) === Array.isArray(b)) {
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    const out = [...keys].flatMap((k) => diff(a[k], b[k], `${path}${Array.isArray(a) ? `[${k}]` : `.${k}`}`));
+    if (!Array.isArray(a)) {
+      const [ka, kb] = [Object.keys(a).filter((k) => k in b), Object.keys(b).filter((k) => k in a)];
+      if (ka.join() !== kb.join()) out.push({ path: `${path || '(value)'} key order`, ts: Object.keys(a), rust: Object.keys(b) });
+    }
+    return out;
+  }
+  return [{ path: path || '(value)', ts: a, rust: b }];
+}

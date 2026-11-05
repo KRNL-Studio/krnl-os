@@ -475,7 +475,9 @@ async fn the_list_orders_counts_and_filters() {
     assert_eq!(keys(&closed), vec!["LAU-4", "LAU-1"]);
     assert_eq!(closed["labels"], json!([]));
 
-    // Triage waits apart; a parent in Triage stands for the findings under it, which wait there with it.
+    // Triage waits apart once an owner or admin turns it on (a workspace starts with it off, KOB-174); a
+    // parent in Triage stands for the findings under it, which wait there with it.
+    l.app.store.write(|w| w.patch(Table::Workspaces, &ws, obj(json!({ "agentTriage": true })))).unwrap();
     let (t, _) = l.file(&project, "Finding", json!({ "status": "triage" })).await;
     let (under, _) = l.file(&project, "Under it", json!({ "parentId": t })).await;
     assert_eq!(l.issue(&under).await["issue"]["status"], "triage");
@@ -927,11 +929,26 @@ async fn fifty_earlier_descriptions_are_kept() {
     assert_eq!(stored, 50);
 }
 
+/// A workspace starts with Triage off (KOB-174): what is filed under a parent waiting in Triage lands where it
+/// asks, and the switch is not set until someone sets it.
+// TS: hub/convex/triage.test.ts ("a workspace starts with Triage off ...")
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_starts_with_triage_off() {
+    let l = local();
+    let (ws, project, _) = l.launch().await;
+    assert_eq!(l.query("workspaces:get", json!({ "workspaceId": ws })).await["workspace"].get("agentTriage"), None);
+    let (t, _) = l.file(&project, "Finding", json!({ "status": "triage" })).await;
+    assert_eq!(l.issue(&t).await["issue"]["status"], "triage");
+    let (under, _) = l.file(&project, "Under it", json!({ "parentId": t })).await;
+    assert_eq!(l.issue(&under).await["issue"]["status"], "todo");
+}
+
 /// Each triage decision, its refusals and its lines, as today's backend gave them for the same steps.
 #[tokio::test(flavor = "multi_thread")]
 async fn triage_decisions_as_todays_backend_makes_them() {
     let l = local();
-    let (_, project, _) = l.launch().await;
+    let (ws, project, _) = l.launch().await;
+    l.app.store.write(|w| w.patch(Table::Workspaces, &ws, obj(json!({ "agentTriage": true })))).unwrap();
     let (t, _) = l.file(&project, "Finding", json!({ "status": "triage" })).await;
     let (u1, _) = l.file(&project, "Under one", json!({ "parentId": t })).await;
     let (u2, _) = l.file(&project, "Under two", json!({ "parentId": t, "status": "in_progress" })).await;

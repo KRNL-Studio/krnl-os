@@ -985,9 +985,11 @@ fn visible_folder(r: &Read, folder_id: &str, project: &Doc) -> AppResult<()> {
     }
 }
 
-/// Whether agents' issues wait for a person in this workspace: on unless a person turned it off in Settings.
+/// Whether agents' issues wait for a person in this workspace: off unless an owner or admin turned it on
+/// in Settings (KOB-162, off by default since KOB-174).
+// TS: hub/convex/issues.ts:565 (triageIsOn)
 fn triage_is_on(r: &Read, workspace_id: &str) -> AppResult<bool> {
-    Ok(r.get(Table::Workspaces, workspace_id)?.and_then(|w| w.get("agentTriage").cloned()) != Some(Value::Bool(false)))
+    Ok(r.get(Table::Workspaces, workspace_id)?.and_then(|w| w.get("agentTriage").cloned()) == Some(Value::Bool(true)))
 }
 
 /// Where an issue someone files starts (KOB-126). An agent's finding waits in Triage for a person, as do findings

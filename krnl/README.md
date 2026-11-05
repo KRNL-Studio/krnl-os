@@ -47,8 +47,17 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
 
 ## Tools
 
-- `tools/side-by-side.mjs` runs the same calls against today's backend (the verify skill's
-  instance) and this core, and compares the answers after normalising ids and times.
+- `tools/side-by-side/` runs the same calls against today's backend (the verify skill's instance)
+  and this core, compares the answers after normalising ids and times, and reports matches per
+  module. Each module has its own script, named after its file in `hub/convex`; a new module adds
+  a file there and nothing else. With the verify skill's instance up:
+
+  ```bash
+  cargo build -p krnl-api --bin krnl-serve
+  node tools/side-by-side/run.mjs --core $CARGO_TARGET_DIR/debug/krnl-serve [--module issues,messages] [--out FILE]
+  ```
+
+  It starts the core itself on a new database, as a new person, and exits 1 if any call differs.
 - `tools/bench.mjs` seeds about 10,000 issues and messages through the normal functions and times
   the calls the issues and chat pages make, against either backend.
 - `tools/startup.mjs` launches the desktop app a few times and reports its start-up marks and its
