@@ -15,7 +15,9 @@ use krnl_store::{Doc, Index, IndexRange, Order, Read};
 use serde_json::Value;
 
 use super::WORKSPACE_KEY_DECIDES;
-use super::{agent_text, forbidden, id, kind, once, removed, take, text, truthy, workspace, workspace_key_of};
+use super::{
+    agent_text, forbidden, id, kind, once, removed, take, template, text, truthy, workspace, workspace_key_of,
+};
 use crate::rpc::Ctx;
 
 pub const STALE_RUN_MS: f64 = 30.0 * 60_000.0;
@@ -202,11 +204,11 @@ pub struct Parties {
 fn parties_for(ctx: &Ctx, r: &Read, m: &Doc) -> AppResult<Arc<Parties>> {
     let run = sealed_run(ctx, m);
     let key = format!(
-        "{}:{}:{:?}:{:?}:{}",
+        "parties:{}:{}:{}:{}:{}",
         id(m),
-        removed(m),
-        agent_text(m, "keyId"),
-        agent_text(m, "hostId"),
+        template(m.get("removed")),
+        template(m.get("agent").and_then(|a| a.get("keyId"))),
+        template(m.get("agent").and_then(|a| a.get("hostId"))),
         run.as_ref().map(id).unwrap_or_default()
     );
     once(&ctx.memo.parties, key, || {
@@ -300,8 +302,13 @@ pub struct Device {
 /// Named agents run on their host's key. A name, createdBy or reported device string cannot
 /// establish ownership. Disconnected and malformed agents fail closed. TS: lib/runPolicy.ts:31
 pub fn device_for(ctx: &Ctx, r: &Read, agent: &Doc) -> AppResult<Option<Arc<Device>>> {
-    let key =
-        format!("{}:{}:{:?}:{:?}", id(agent), removed(agent), agent_text(agent, "keyId"), agent_text(agent, "hostId"));
+    let key = format!(
+        "device:{}:{}:{}:{}",
+        id(agent),
+        template(agent.get("removed")),
+        template(agent.get("agent").and_then(|a| a.get("keyId"))),
+        template(agent.get("agent").and_then(|a| a.get("hostId")))
+    );
     once(&ctx.memo.devices, key, || Ok(find_device(r, agent)?.map(Arc::new)))
 }
 

@@ -5,7 +5,7 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
 
-use super::{agent_text, forbidden, id, kind, parties_of, removed, take, text, truthy, workspace};
+use super::{agent_text, forbidden, id, kind, parties_of, removed, take, text, truthy, unique, workspace};
 use super::{device_for, key_levels, Feature, Level, Perms};
 use crate::functions::now_ms;
 use crate::rpc::Ctx;
@@ -32,7 +32,7 @@ pub fn member_of(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Option<Do
     if truthy(&user, "deletion") {
         return Ok(None);
     }
-    let m = r.first(Table::Members, &[("userId", json!(id(&user))), ("workspaceId", json!(workspace_id))])?;
+    let m = unique(r, Table::Members, &[("userId", json!(id(&user))), ("workspaceId", json!(workspace_id))])?;
     Ok(m.filter(|m| !removed(m)))
 }
 
@@ -55,10 +55,15 @@ pub fn perms_for(ctx: &Ctx, r: &Read, m: &Doc, project_id: Option<&str>) -> AppR
         });
     }
     // A workspace waiting to be deleted is read-only for everyone (KOB-17).
-    if closing_at(r, workspace(m))?.is_some() {
+    if closing_at(r, workspace(m))?.is_some_and(closing) {
         p = p.min(Perms::VIEW);
     }
     Ok(p)
+}
+
+/// `if (at)`: a time of 0 is no time, as JavaScript reads it.
+fn closing(at: f64) -> bool {
+    at != 0.0 && !at.is_nan()
 }
 
 /// When a workspace whose deletion was asked for is purged (KOB-17), or None when it is not going.
@@ -69,7 +74,7 @@ pub fn closing_at(r: &Read, workspace_id: &str) -> AppResult<Option<f64>> {
 
 /// Refuses a change to a workspace waiting to be deleted. TS: lib/access.ts:305
 pub fn assert_open(r: &Read, workspace_id: &str) -> AppResult<()> {
-    match closing_at(r, workspace_id)? {
+    match closing_at(r, workspace_id)?.filter(|at| closing(*at)) {
         Some(at) => Err(AppError::app("read_only", closing_text(at))),
         None => Ok(()),
     }
@@ -102,8 +107,9 @@ pub fn deletion_day(at: f64) -> String {
         "November",
         "December",
     ];
-    // Days since 1970 to a civil date (Howard Hinnant's `civil_from_days`).
-    let z = (at / 86_400_000.0).floor() as i64 + 719_468;
+    // `new Date(at)` drops any fraction of a millisecond towards zero. Then days since 1970 to a
+    // civil date (Howard Hinnant's `civil_from_days`).
+    let z = (at.trunc() / 86_400_000.0).floor() as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -173,12 +179,13 @@ pub fn granted_perms(r: &Read, m: &Doc, project_id: Option<&str>) -> AppResult<P
     if is_admin(m) {
         return Ok(Perms::ALL_EDIT);
     }
-    let mut p = match r.first(Table::Grants, &[("memberId", json!(id(m))), ("projectId", Value::Null)])? {
+    let mut p = match unique(r, Table::Grants, &[("memberId", json!(id(m))), ("projectId", Value::Null)])? {
         Some(wide) => Perms::of(&wide["perms"])?,
         None => Perms::NONE,
     };
     if let Some(project_id) = project_id {
-        if let Some(scoped) = r.first(Table::Grants, &[("memberId", json!(id(m))), ("projectId", json!(project_id))])? {
+        if let Some(scoped) = unique(r, Table::Grants, &[("memberId", json!(id(m))), ("projectId", json!(project_id))])?
+        {
             p = p.max(Perms::of(&scoped["perms"])?);
         }
     }
@@ -238,7 +245,7 @@ fn own_projects(r: &Read, m: &Doc) -> AppResult<Projects> {
         }
         return Ok(Projects::Only(ids));
     }
-    if let Some(wide) = r.first(Table::Grants, &[("memberId", json!(id(m))), ("projectId", Value::Null)])? {
+    if let Some(wide) = unique(r, Table::Grants, &[("memberId", json!(id(m))), ("projectId", Value::Null)])? {
         if Perms::of(&wide["perms"])?.any() {
             return Ok(Projects::All);
         }
@@ -275,7 +282,8 @@ pub fn assert_can(
 /// came with. TS: lib/access.ts:678
 pub fn clear_grants(w: &Write, member_id: &str) -> AppResult<()> {
     loop {
-        let rows = take(w.scan(Table::Grants, &[("memberId", json!(member_id))], Order::Asc, None)?, 200, |_| true);
+        let range = Index::get(Table::Grants, "by_memberId_and_projectId")?.eq("memberId", member_id);
+        let rows = take(w.walk(&range, Order::Asc, None)?, 200, |_| true);
         if rows.is_empty() {
             return Ok(());
         }

@@ -76,9 +76,9 @@ impl Access<'_> {
         let all = parties.iter().all(|x| x.as_ref().is_some_and(|x| is_admin(x) && !removed(x)));
         if !all {
             let folders = self.folders()?;
-            for fid in folders.by_id.keys() {
+            for fid in folders.ids() {
                 if parties.iter().any(|x| x.as_ref().is_none_or(|x| !lets_in(&folders, Some(fid), x))) {
-                    ids.insert(fid.clone());
+                    ids.insert(fid.to_owned());
                 }
             }
         }
@@ -100,7 +100,7 @@ impl Access<'_> {
         if c.all {
             return Ok(true);
         }
-        Ok(self.folders()?.by_id.contains_key(fid) && !c.ids.contains(fid))
+        Ok(self.folders()?.get(fid).is_some() && !c.ids.contains(fid))
     }
 
     /// The perms for one thing where it is filed: none at all inside a folder that shuts them out.
@@ -153,11 +153,12 @@ impl Access<'_> {
     /// while a direct read still fails. TS: lib/access.ts:595
     pub fn list_place(&self, doc: &Doc, known: Option<&HashMap<String, Doc>>) -> AppResult<Place> {
         match self.doc_place(doc, known) {
-            Err(AppError::Internal(e)) => Err(AppError::Internal(e)),
-            Err(_) => {
+            Err(AppError::App { .. }) => {
                 Ok(Place { project_id: text(doc, "projectId").map(str::to_owned), folder_id: Some(UNRESOLVED.into()) })
             }
-            ok => ok,
+            // A database's page is placed by its database, which is not ported yet: guessing would
+            // check it against the wrong project, so the list fails as `doc_place` does.
+            other => other,
         }
     }
 

@@ -24,8 +24,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use krnl_core::access::{Viewer, Visible, Walk};
-use krnl_core::{AppError, AppResult};
-use krnl_store::Doc;
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::{Doc, Order, Read};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -189,6 +189,32 @@ fn once<T: Clone>(
 fn take(walk: Walk<impl Iterator<Item = Doc>>, n: usize, keep: impl Fn(&Doc) -> bool) -> Vec<Doc> {
     let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
     walk.visible_page(&decides, &|_: &Viewer, d: &Doc| keep(d), n).0.into_iter().map(Visible::into_inner).collect()
+}
+
+/// The one row whose fields equal `eq`, as Convex's `.unique()` reads it: a second row is an error,
+/// not a choice between them.
+pub(crate) fn unique(r: &Read, table: Table, eq: &[(&str, Value)]) -> AppResult<Option<Doc>> {
+    let mut rows = take(r.scan(table, eq, Order::Asc, None)?, 2, |_| true);
+    if rows.len() > 1 {
+        let ids: Vec<&str> = rows.iter().map(id).collect();
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "unique() query returned more than one result from table {}: [{}, ...]",
+            table.name(),
+            ids.join(", ")
+        )));
+    }
+    Ok(rows.pop())
+}
+
+/// A field as a JavaScript template literal writes it (`${m.removed}`), for the memo's keys: a field
+/// that is missing is "undefined", not "false".
+fn template(v: Option<&Value>) -> String {
+    match v {
+        None => "undefined".into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(_)) => "[object Object]".into(),
+        Some(v) => v.to_string(),
+    }
 }
 
 /// A string field, as TS reads one where a missing or empty string is falsy.

@@ -47,16 +47,32 @@ pub enum Audience {
     Only(HashSet<String>),
 }
 
-/// Every folder in a workspace by id, and whether there were more than could be read.
+/// Every folder in a workspace, in the order they were read (as TS's `Map` keeps them), and whether
+/// there were more than could be read.
 #[derive(Debug, Default)]
 pub struct Folders {
-    pub by_id: HashMap<String, Doc>,
+    rows: Vec<Doc>,
+    at: HashMap<String, usize>,
     pub truncated: bool,
 }
 
 impl Folders {
+    pub fn new(rows: Vec<Doc>, truncated: bool) -> Folders {
+        let at = rows.iter().enumerate().map(|(i, f)| (id(f).to_owned(), i)).collect();
+        Folders { rows, at, truncated }
+    }
+
     pub fn get(&self, folder_id: &str) -> Option<&Doc> {
-        self.by_id.get(folder_id)
+        self.at.get(folder_id).map(|i| &self.rows[*i])
+    }
+
+    /// Each folder, in the order they were read.
+    pub fn iter(&self) -> impl Iterator<Item = &Doc> {
+        self.rows.iter()
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().map(id)
     }
 }
 
@@ -83,10 +99,7 @@ pub fn audience_of(folders: &Folders, folder_id: Option<&str>) -> Audience {
 
 /// Some folder in both trees lets in different people in `after` than in `before`. TS: lib/access.ts:447
 pub fn audience_changes(before: &Folders, after: &Folders) -> bool {
-    after
-        .by_id
-        .keys()
-        .any(|fid| before.by_id.contains_key(fid) && audience_of(before, Some(fid)) != audience_of(after, Some(fid)))
+    after.ids().any(|fid| before.get(fid).is_some() && audience_of(before, Some(fid)) != audience_of(after, Some(fid)))
 }
 
 /// Whether a folder lets this member in, by its lists alone (no runs, no project access).
@@ -136,7 +149,7 @@ pub fn folders_of(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Arc<Fold
             Index::get(Table::Folders, "by_workspaceId_and_projectId_and_order")?.eq("workspaceId", workspace_id);
         let rows = take(r.walk(&range, Order::Asc, None)?, FOLDER_LIMIT, |_| true);
         let truncated = rows.len() == FOLDER_LIMIT;
-        Ok(Arc::new(Folders { by_id: rows.into_iter().map(|f| (id(&f).to_owned(), f)).collect(), truncated }))
+        Ok(Arc::new(Folders::new(rows, truncated)))
     })
 }
 

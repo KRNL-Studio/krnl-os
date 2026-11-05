@@ -38,7 +38,7 @@ impl<'a> Ctx<'a> {
 
     /// The caller's `users` row, if they have one yet.
     pub fn user(&self, r: &Read) -> AppResult<Option<krnl_store::Doc>> {
-        Ok(r.first(krnl_core::Table::Users, &[("tokenIdentifier", json!(self.identity.token_identifier))])?)
+        crate::access::unique(r, krnl_core::Table::Users, &[("tokenIdentifier", json!(self.identity.token_identifier))])
     }
 
     /// The caller with their memberships. Fails for a caller with no `users` row.

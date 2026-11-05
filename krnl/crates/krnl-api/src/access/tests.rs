@@ -515,6 +515,47 @@ fn a_folder_past_the_depth_limit_lets_in_only_owners_and_admins() {
     assert_eq!(audience_of(&folders, parent.as_deref()), Audience::Only(Default::default()));
     let sam = w.row(Table::Members, &s.sam);
     assert!(!lets_in(&folders, parent.as_deref(), &sam));
+    let rohit = w.row(Table::Members, &s.rohit);
+    assert!(lets_in(&folders, parent.as_deref(), &rohit));
+    assert!(w.ask(|ctx, r| access(ctx, r, &rohit).open(parent.as_deref())).unwrap());
+}
+
+#[test]
+fn a_folder_that_shuts_out_an_agents_owner_shuts_out_the_agent() {
+    let w = World::new("owner-folder");
+    let s = w.studio();
+    w.grant(&s.ws, &s.sam, None, Perms::ALL_EDIT);
+    let key = w.put(
+        Table::ApiKeys,
+        json!({ "workspaceId": s.ws, "label": "sam's", "tokenHash": "h2", "hint": "y", "perms": Perms::ALL_EDIT,
+                "createdBy": s.sam, "revoked": false }),
+    );
+    let bot = w.agent(&s.ws, &s.sam, "bot@sam", Some(&key), None);
+    w.grant(&s.ws, &bot, None, Perms::ALL_EDIT);
+    let only_bot = folder(&w, &s, "Bot's", None, Some(vec![bot.as_str()]));
+    let shared = folder(&w, &s, "Shared", None, Some(vec![s.sam.as_str(), bot.as_str()]));
+    let bot = w.row(Table::Members, &bot);
+    let can = |f: &str| {
+        let at = Place { project_id: Some(s.p.clone()), folder_id: Some(f.to_owned()) };
+        w.ask(|ctx, r| access(ctx, r, &bot).can(&at, Feature::Issues, Level::View)).unwrap()
+    };
+    assert!(!can(&only_bot));
+    assert!(can(&shared));
+    let folders = w.ask(|ctx, r| folders_of(ctx, r, &s.ws)).unwrap();
+    assert!(!w.ask(|ctx, r| lets(ctx, r, &folders, Some(&only_bot), &bot)).unwrap());
+    assert!(w.ask(|ctx, r| lets(ctx, r, &folders, Some(&shared), &bot)).unwrap());
+}
+
+#[test]
+fn folders_are_kept_in_the_order_they_were_read() {
+    let w = World::new("folder-order");
+    let s = w.studio();
+    for (name, order) in [("third", 3), ("first", 1), ("second", 2)] {
+        w.put(Table::Folders, json!({ "workspaceId": s.ws, "projectId": s.p, "name": name, "order": order }));
+    }
+    let folders = w.ask(|ctx, r| folders_of(ctx, r, &s.ws)).unwrap();
+    let names: Vec<&str> = folders.iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["first", "second", "third"]);
 }
 
 #[test]
@@ -612,4 +653,68 @@ fn clearing_a_members_grants_takes_every_one() {
     let left = w.app.store.read(|r| r.count(Table::Grants, &[("memberId", json!(s.sam))])).unwrap();
     assert_eq!(left, 0);
     assert_eq!(w.perms(&s.sam, Some(s.p.as_str())), Perms::NONE);
+}
+
+#[test]
+fn a_second_row_where_today_reads_one_fails_the_call() {
+    // `.unique()`: two workspace grants, or two memberships, are an error rather than a choice.
+    let w = World::new("unique");
+    let s = w.studio();
+    w.grant(&s.ws, &s.sam, None, VIEW_CHAT);
+    w.grant(&s.ws, &s.sam, None, Perms::ALL_EDIT);
+    let sam = w.row(Table::Members, &s.sam);
+    assert!(matches!(w.ask(|ctx, r| perms_for(ctx, r, &sam, None)), Err(AppError::Internal(_))));
+    let user = w.row(Table::Members, &s.rohit)["userId"].clone();
+    w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "human", "userId": user, "name": "Rohit", "role": "member" }),
+    );
+    assert!(matches!(w.ask(|ctx, r| member_of(ctx, r, &s.ws)), Err(AppError::Internal(_))));
+}
+
+#[test]
+fn an_agent_read_again_with_removed_written_out_is_a_new_read() {
+    // TS keys the memo on `${agent.removed}`: a row without the field and one with `removed: false`
+    // are two keys, so the second is read afresh.
+    let w = World::new("memo-key");
+    let s = w.studio();
+    let (before, after) = w
+        .app
+        .store
+        .write(|wr| {
+            let ctx = Ctx::new(&w.app, &w.app.identity);
+            let codex = wr.get(Table::Members, &s.codex)?.unwrap();
+            let before = device_for(&ctx, wr, &codex)?.is_some();
+            wr.patch(Table::ApiKeys, &s.key, fields(json!({ "revoked": true })))?;
+            wr.patch(Table::Members, &s.codex, fields(json!({ "removed": false })))?;
+            let codex = wr.get(Table::Members, &s.codex)?.unwrap();
+            let after = device_for(&ctx, wr, &codex)?.is_some();
+            Ok((before, after))
+        })
+        .unwrap();
+    assert_eq!((before, after), (true, false));
+}
+
+#[test]
+fn a_list_does_not_guess_where_a_database_page_is() {
+    let w = World::new("db-page");
+    let s = w.studio();
+    let page = w.put(
+        Table::Docs,
+        json!({ "workspaceId": s.ws, "projectId": s.p, "databaseTemplateId": "t", "title": "Template" }),
+    );
+    let doc = w.row(Table::Docs, &page);
+    let rohit = w.row(Table::Members, &s.rohit);
+    assert!(matches!(w.ask(|ctx, r| access(ctx, r, &rohit).list_place(&doc, None)), Err(AppError::Unported(_))));
+}
+
+#[test]
+fn a_deletion_time_of_zero_is_no_deletion() {
+    // `if (at)`, and `new Date(at)` drops a fraction of a millisecond towards zero.
+    assert_eq!(deletion_day(-0.1), "1 January 1970");
+    let w = World::new("zero");
+    let s = w.studio();
+    w.patch(Table::Workspaces, &s.ws, json!({ "deletion": { "at": 0 } }));
+    assert_eq!(w.perms(&s.rohit, None), Perms::ALL_EDIT);
+    assert!(w.ask(|_, r| assert_open(r, &s.ws)).is_ok());
 }
