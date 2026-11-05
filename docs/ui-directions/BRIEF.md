@@ -1,5 +1,8 @@
 # KRNL OS design directions (KOB-166, phase 1)
 
+**Decision (5 November 2026): Rohit picked D · Kernel with one sidebar.** The icon strip variant stays in
+`d-kernel.html` (`#rail-mission-light`) for reference only. The system work builds on D.
+
 Three genuinely different directions, shown on the same five screens with the same data (`data.js`).
 Rohit picks one; only then does the system work start. Static HTML so each direction can change its
 layout freely, not only its colours.
