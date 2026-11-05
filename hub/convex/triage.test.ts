@@ -1,5 +1,6 @@
 // KOB-126: issues agents file wait in Triage for a person, audits file under one parent, likely duplicates are caught,
-// and the board hides what waits while saying how much.
+// and the board hides what waits while saying how much. All of that holds only once an owner or admin turns Triage on:
+// a workspace starts with it off (KOB-174).
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
@@ -10,10 +11,11 @@ const DAY = 24 * 60 * 60_000;
 
 afterEach(() => vi.useRealTimers());
 
-async function world() {
+async function world({ triage = false } = {}) {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  if (triage) await owner.mutation(api.workspaces.setAgentTriage, { workspaceId: ws, on: true });
   const project = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'KRNL OS Build' });
   const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
   const as =
@@ -42,7 +44,7 @@ async function world() {
 }
 
 test('an agent files into Triage unless it assigns the work or has started it; people file where they choose', async () => {
-  const w = await world();
+  const w = await world({ triage: true });
   const [finding] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' });
   expect(finding.status).toBe('triage');
   const [handed] = await w.agent('issue_add', {
@@ -73,7 +75,7 @@ test('an agent files into Triage unless it assigns the work or has started it; p
 });
 
 test('the list leaves Triage out and counts it, and shows it when asked for by name', async () => {
-  const w = await world();
+  const w = await world({ triage: true });
   await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' });
   await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Comments on board cards' });
   await w.owner.mutation(api.issues.create, { projectId: w.project, title: 'Plan the launch' });
@@ -85,7 +87,7 @@ test('the list leaves Triage out and counts it, and shows it when asked for by n
 });
 
 test('only a person accepts a finding; the agent that filed it may start it, others may not', async () => {
-  const w = await world();
+  const w = await world({ triage: true });
   const [a] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' });
   const [b] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Comments on board cards' });
   await expect(w.agent('issue_update', { id: a.key, status: 'todo' })).rejects.toThrow(
@@ -105,8 +107,63 @@ test('only a person accepts a finding; the agent that filed it may start it, oth
   );
 });
 
-test('with Triage off an agent files where it asks and takes what already waits; on again, findings wait again', async () => {
+test('a workspace starts with Triage off: an agent files where it asks and moves anything out of Triage, alone and in bulk', async () => {
   const w = await world();
+  expect((await w.owner.query(api.workspaces.get, { workspaceId: w.ws }))!.workspace.agentTriage).toBeUndefined();
+  const [filed] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Export is slow' });
+  expect(filed.status).toBeUndefined();
+  expect((await w.read(await w.idOf(filed.key))).status).toBe('todo');
+
+  // What already waits in Triage (filed there before, or by name) is any agent's to move, to any status.
+  const waiting = async (title: string) =>
+    (await w.agent('issue_add', { project: 'KRNL OS Build', title, status: 'triage' }))[0].key as string;
+  const moves = [
+    ['Templates gallery', 'backlog'],
+    ['Presence cursors', 'todo'],
+    ['Export to PDF', 'in_progress'],
+    ['Snap to grid', 'in_review'],
+    ['Keyboard zoom', 'done'],
+    ['Dark theme for boards', 'canceled'],
+  ] as const;
+  for (const [title, status] of moves) {
+    const key = await waiting(title);
+    await w.codex('issue_update', { id: key, status, comment: 'Moved on Rohit’s word' });
+    expect((await w.read(await w.idOf(key))).status).toBe(status);
+  }
+  const claimed = await waiting('Board minimap is missing');
+  await w.codex('issue_update', { id: claimed, claim: true });
+  expect((await w.read(await w.idOf(claimed))).status).toBe('in_progress');
+
+  const many = [await waiting('Comments on board cards'), await waiting('Search misses titles'), await waiting('Undo for deletes')];
+  const r = await w.codex('issue_update', { ids: many, status: 'in_progress', comment: 'Accepted from triage' });
+  expect(r.updated).toEqual(many);
+  expect(r.skipped).toEqual([]);
+  for (const key of many) expect((await w.read(await w.idOf(key))).status).toBe('in_progress');
+});
+
+test('with Triage on, no agent moves another’s finding out of it, alone or in bulk, and the refusal is as before', async () => {
+  const w = await world({ triage: true });
+  const [a] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' });
+  const [b] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Comments on board cards' });
+  expect([a.status, b.status]).toEqual(['triage', 'triage']);
+  await expect(w.codex('issue_update', { id: a.key, status: 'canceled' })).rejects.toThrow(
+    `conflict: ${a.key} is waiting for triage: a person accepts it, closes it as a duplicate or declines it first. To file work you will do yourself, assign it to yourself as you file it.`,
+  );
+  await expect(w.codex('issue_update', { id: a.key, status: 'todo' })).rejects.toThrow(
+    new RegExp(`${a.key} is waiting for triage: a person accepts it, closes it as a duplicate or declines it first\\.$`),
+  );
+  const r = await w.codex('issue_update', { ids: [a.key, b.key], status: 'in_progress' });
+  expect(r.updated).toEqual([]);
+  expect(r.skipped.map((s: { issue: string; reason: string }) => [s.issue, s.reason.includes('is waiting for triage')])).toEqual([
+    [a.key, true],
+    [b.key, true],
+  ]);
+  expect((await w.read(await w.idOf(a.key))).status).toBe('triage');
+  expect((await w.read(await w.idOf(b.key))).status).toBe('triage');
+});
+
+test('with Triage turned off an agent takes what already waits; on again, findings wait again', async () => {
+  const w = await world({ triage: true });
   const off = (on: boolean) => w.owner.mutation(api.workspaces.setAgentTriage, { workspaceId: w.ws, on });
   const [before] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' });
   const [other] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Comments on board cards' });
@@ -129,19 +186,24 @@ test('with Triage off an agent files where it asks and takes what already waits;
   await expect(w.codex('issue_update', { id: again.key, claim: true })).rejects.toThrow('is waiting for triage');
 });
 
-test('only an owner or admin turns Triage off', async () => {
+test('only an owner or admin turns Triage on or off', async () => {
   const w = await world();
   const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
   const sam = await signIn(w.t, 'Sam');
   await sam.mutation(api.rooms.enter, { code: display });
-  await expect(sam.mutation(api.workspaces.setAgentTriage, { workspaceId: w.ws, on: false })).rejects.toThrow(
+  await expect(sam.mutation(api.workspaces.setAgentTriage, { workspaceId: w.ws, on: true })).rejects.toThrow(
     'Only an owner or admin can change Triage',
   );
   expect((await w.owner.query(api.workspaces.get, { workspaceId: w.ws }))!.workspace.agentTriage).toBeUndefined();
+  await w.owner.mutation(api.workspaces.setAgentTriage, { workspaceId: w.ws, on: true });
+  await expect(sam.mutation(api.workspaces.setAgentTriage, { workspaceId: w.ws, on: false })).rejects.toThrow(
+    'Only an owner or admin can change Triage',
+  );
+  expect((await w.owner.query(api.workspaces.get, { workspaceId: w.ws }))!.workspace.agentTriage).toBe(true);
 });
 
 test('declining needs a reason; closing as a duplicate links both issues', async () => {
-  const w = await world();
+  const w = await world({ triage: true });
   const original = await w.owner.mutation(api.issues.create, {
     projectId: w.project,
     title: 'Minimap for large boards',
@@ -168,7 +230,7 @@ test('declining needs a reason; closing as a duplicate links both issues', async
 });
 
 test('more than five findings at once go under one parent, which is accepted or declined with them', async () => {
-  const w = await world();
+  const w = await world({ triage: true });
   const titles = [
     'Minimap',
     'Templates gallery',
@@ -219,7 +281,7 @@ test('a title like an open issue is refused, naming it, unless the agent says it
   expect(likeness(wordsOf('Board minimap is missing'), wordsOf('Add a minimap to boards'))).toBeGreaterThanOrEqual(0.6);
   expect(likeness(wordsOf('Fix the board export'), wordsOf('Fix the doc export'))).toBeLessThan(0.6);
   expect(likeness(wordsOf('Step 3'), wordsOf('Step 4'))).toBeLessThan(0.6);
-  const w = await world();
+  const w = await world({ triage: true });
   const open = await w.owner.mutation(api.issues.create, { projectId: w.project, title: 'Add a minimap to boards' });
   await expect(w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' })).rejects.toThrow(
     `looks like ${open.key} "Add a minimap to boards"`,
@@ -243,7 +305,7 @@ test('a title like an open issue is refused, naming it, unless the agent says it
 test('the daily digest names findings waiting in Triage for more than two days', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2030-03-01T09:00:00Z'));
-  const w = await world();
+  const w = await world({ triage: true });
   const [old] = await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Board minimap is missing' });
   vi.setSystemTime(Date.now() + 2 * DAY);
   await w.agent('issue_add', { project: 'KRNL OS Build', title: 'Comments on board cards' });

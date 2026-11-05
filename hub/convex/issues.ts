@@ -560,9 +560,10 @@ async function parentFor(ctx: MutationCtx, me: Doc<'members'>, parentId: Id<'iss
   return parent;
 }
 
-/** Whether agents' issues wait for a person in this workspace: on unless a person turned it off in Settings (KOB-162). */
+/** Whether agents' issues wait for a person in this workspace: off unless an owner or admin turned it on in Settings
+ *  (KOB-162, off by default since KOB-174). */
 export async function triageIsOn(ctx: QueryCtx, workspaceId: Id<'workspaces'>) {
-  return (await ctx.db.get('workspaces', workspaceId))?.agentTriage !== false;
+  return (await ctx.db.get('workspaces', workspaceId))?.agentTriage === true;
 }
 
 /** Where an issue someone files starts (KOB-126). An agent's finding waits in Triage for a person, as do findings
@@ -704,7 +705,7 @@ export async function updateIssue(
   const project = (await ctx.db.get('projects', issue.projectId))!;
   const key = `${project.key}-${issue.number}`;
   // A finding leaves Triage by a person's decision (KOB-126). The agent that filed it may start work on it or withdraw
-  // it, but not accept it; other agents wait. With Triage off, what still waits there is anyone's to take.
+  // it, but not accept it; other agents wait. With Triage off (the default), what waits there is anyone's to take.
   if (issue.status === 'triage' && me.kind === 'agent' && a.status !== undefined && a.status !== 'triage' && (await triageIsOn(ctx, me.workspaceId))) {
     const accepting = a.status === 'backlog' || a.status === 'todo';
     if (issue.creatorId !== me._id || accepting)
