@@ -30,6 +30,7 @@ impl Drop for Running {
 }
 
 /// A machine to reach: an sshd that lets in one key, and a krnld serving on its own folder.
+/// Where there is no sshd the tests say so and pass, except on CI, which has to run them.
 struct Machine {
     dir: PathBuf,
     port: u16,
@@ -56,6 +57,7 @@ impl Machine {
     /// None, saying so, where this system has no sshd to test against.
     async fn start() -> Option<Machine> {
         if !Path::new(SSHD).exists() {
+            assert!(std::env::var_os("CI").is_none(), "CI has to run the SSH tests, but there is no {SSHD}");
             eprintln!("no {SSHD} here, so the SSH tests do not run");
             return None;
         }
