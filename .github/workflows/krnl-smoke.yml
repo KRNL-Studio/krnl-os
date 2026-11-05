@@ -1,0 +1,110 @@
+name: Desktop smoke
+
+# Launches the desktop app on the real UI, waits for its first answer, writes, restarts it and reads
+# the writes back (krnl/tools/smoke.mjs). The app is the core in krnl/ and the UI in hub/, so a change
+# to either runs it.
+on:
+  pull_request:
+    # labeled: adding the "mac smoke" label runs the Mac job on that pull request.
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'krnl/**'
+      - 'hub/**'
+      - '.github/workflows/krnl-smoke.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'krnl/**'
+      - 'hub/**'
+      - '.github/workflows/krnl-smoke.yml'
+  # The Mac run on demand, at a track's milestone: Actions, Desktop smoke, Run workflow.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its run still in progress. Runs on main all finish.
+concurrency:
+  group: krnl-smoke-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Third-party actions are pinned to a commit, as in krnl-ci.yml.
+jobs:
+  linux:
+    name: desktop smoke (linux)
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The app's libraries, and for --own-keyring: a private D-Bus session, a GNOME keyring and Xvfb.
+      - name: Install WebKitGTK, a keyring and a virtual display
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config \
+            dbus-daemon gnome-keyring xvfb xauth
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+      - name: Build the UI
+        working-directory: hub
+        run: npm ci && npm run build:desktop
+      - name: Build the app, with the smoke feature
+        run: cargo build -p krnl-desktop --features smoke --locked
+      - name: Smoke test
+        run: node tools/smoke.mjs --bin target/debug/krnl-desktop --own-keyring
+
+  # Mac minutes cost ten Linux minutes, so this runs on main, on demand, and on a pull request labelled
+  # "mac smoke", not on every pull request. The runner's login keychain is unlocked, and the app opens
+  # its window on the runner's screen.
+  mac:
+    name: desktop smoke (mac)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac smoke')
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+      - name: Build the UI
+        working-directory: hub
+        run: npm ci && npm run build:desktop
+      - name: Build the app, with the smoke feature
+        run: cargo build -p krnl-desktop --features smoke --locked
+      - name: Smoke test
+        run: node tools/smoke.mjs --bin target/debug/krnl-desktop

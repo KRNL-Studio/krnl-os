@@ -9,6 +9,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// The launch token opens the whole core to whoever holds it, so the build that prints it is never
+// one that ships.
+#[cfg(all(feature = "smoke", not(debug_assertions)))]
+compile_error!("the `smoke` feature prints the launch token: it is for the smoke test's debug builds, never a release");
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -136,6 +141,9 @@ fn main() -> Result<()> {
             let port = tauri::async_runtime::block_on(listen(&app, &db))?;
             let origin = format!("http://127.0.0.1:{port}");
             tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
+            // The smoke test writes and reads back through the core, as the window does.
+            #[cfg(feature = "smoke")]
+            println!("{}", serde_json::json!({ "url": origin, "token": app.token }));
             let script = token_script(&origin, &app.token, &name);
             for n in 0..windows {
                 open_window(&handle, n, &origin, &script, started)?;

@@ -6,6 +6,12 @@ version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# For the smoke test (krnl/tools/smoke.mjs) only: the app prints the core's address and launch token
+# when it starts, so the test can write and read back through the core. Off unless asked for, and a
+# release build with it does not compile (src/main.rs).
+smoke = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

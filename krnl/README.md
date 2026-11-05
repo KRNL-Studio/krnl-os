@@ -62,5 +62,20 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   the calls the issues and chat pages make, against either backend.
 - `tools/startup.mjs` launches the desktop app a few times and reports its start-up marks and its
   memory once idle.
+- `tools/smoke.mjs` is the desktop smoke test. It launches the app on the built UI and waits for
+  the window's first answer. Then it writes a workspace, a project, an issue and a message, quits,
+  launches again on the same database, and reads them back. The app must be built with the `smoke`
+  feature, which prints the core's address and launch token; a release build with it does not
+  compile. On Linux, `--own-keyring` runs the app on a throwaway keyring and a virtual display,
+  away from yours:
+
+  ```bash
+  cargo build -p krnl-desktop --features smoke
+  node tools/smoke.mjs --bin $CARGO_TARGET_DIR/debug/krnl-desktop --own-keyring
+  ```
+
+  The Desktop smoke workflow runs it on Linux for every pull request that changes `krnl/` or `hub/`.
+  On the Mac runner it runs on main, from Actions on demand, and on pull requests labelled
+  `mac smoke`.
 - `tools/memory.mjs` sums the memory of a process and everything it started (the core and its
   WebKit processes), counting shared pages once.
