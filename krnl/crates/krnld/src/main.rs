@@ -7,8 +7,14 @@
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
 //! krnld attach <session> [--watch] [--from screen|start|N]    Ctrl-] detaches
 //! krnld end <session>
+//! krnld service install|uninstall|status [--name N] [--force]
+//! krnld install --ssh HOST [--trust FINGERPRINT] [--binary FILE] [--force]
 //! krnld version
 //! ```
+//! `service install` makes this krnld the person's own service (systemd --user on Linux, launchd
+//! on macOS), started at login and again whenever it stops; `install --ssh` puts it on another
+//! machine and does the same there. Both refuse to replace a krnld that is running sessions,
+//! since they would end, unless given `--force`. `--name` runs a second service beside the first.
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
 //! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
 //! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
@@ -52,7 +58,7 @@ impl Args {
                     break;
                 }
                 "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
-                "--watch" => a.flags.push((arg, None)),
+                "--watch" | "--force" => a.flags.push((arg, None)),
                 f if f.starts_with("--") => {
                     let value = it.next().with_context(|| format!("{f} needs a value"))?;
                     a.flags.push((arg, Some(value)));
@@ -156,8 +162,120 @@ mod unix {
                 let c = connect(a, &dirs).await?;
                 attach(c, id, a.has("--watch"), a.flag("--from").unwrap_or("screen")).await
             }
+            "service" => service(a, &dirs).await,
+            "install" => {
+                let machine = a.flag("--ssh").context("install needs --ssh HOST: the machine to install krnld on")?;
+                let o = krnld::install::Install {
+                    ssh: krnld::ssh::Options { trust: a.flag("--trust").map(String::from), ..Default::default() },
+                    binary: a.flag("--binary").map(PathBuf::from),
+                    bin_dir: None,
+                    service_args: Vec::new(),
+                    force: a.has("--force"),
+                };
+                let done = krnld::install::over_ssh(machine, &o, |step| eprintln!("krnld: {step}")).await;
+                let done = match done {
+                    Err(e) => match e.downcast_ref::<krnld::ssh::SshError>() {
+                        Some(krnld::ssh::SshError::UnknownHost { fingerprint, .. }) => {
+                            bail!("{e}. Once it is, add --trust {fingerprint}")
+                        }
+                        _ => return Err(e),
+                    },
+                    Ok(done) => done,
+                };
+                if !done.said.is_empty() {
+                    println!("{}", done.said);
+                }
+                println!("{} is on {} and answering.", done.version, done.host);
+                Ok(())
+            }
             other => bail!("unknown command {other}"),
         }
+    }
+
+    async fn service(a: &Args, dirs: &Dirs) -> anyhow::Result<()> {
+        let name = a.flag("--name").unwrap_or("krnld");
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            bail!("a service name is letters, digits, - and _");
+        }
+        let program = std::env::current_exe().context("could not tell where this krnld is")?;
+        let program = program.canonicalize().unwrap_or(program);
+        let dir = a.dir.as_ref().map(std::path::absolute).transpose()?;
+        let s = krnld::service::Service::new(name, program, dir.as_deref());
+        match a.words.get(1).map(String::as_str) {
+            Some("install") => {
+                krnld::service::manager().context("this machine's service manager does not answer")?;
+                // A Unix socket's path has room for 103 bytes on macOS and 107 on Linux; a krnld
+                // given a longer one could never start.
+                let room = if cfg!(target_os = "macos") { 103 } else { 107 };
+                if dirs.socket.as_os_str().len() > room {
+                    bail!(
+                        "krnld's socket would be {}, which is longer than the {room} bytes a socket's path can be; \
+                         use a shorter --dir",
+                        dirs.socket.display()
+                    );
+                }
+                let s = s.with_terminal_path();
+                if !a.has("--force") {
+                    let running = running_sessions(dirs).await;
+                    if running > 0 {
+                        bail!(
+                            "krnld is running {running} session{} here, which would end. Run again with --force to \
+                             replace it anyway",
+                            if running == 1 { "" } else { "s" }
+                        );
+                    }
+                }
+                for note in s.install()? {
+                    eprintln!("krnld: {note}");
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    let pid = s.status()?.pid;
+                    if pid.is_some() && krnld::client::connect_local(&dirs.socket).await.is_ok() {
+                        println!("krnld is running as a service ({}), pid {}.", s.file()?.display(), pid.unwrap_or(0));
+                        return Ok(());
+                    }
+                    if std::time::Instant::now() > deadline {
+                        let log = if cfg!(target_os = "macos") {
+                            format!("~/Library/Logs/KRNL/{name}.log")
+                        } else {
+                            format!("journalctl --user -u {name}")
+                        };
+                        bail!(
+                            "the service was started but krnld is not answering at {}; see {log}",
+                            dirs.socket.display()
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+            Some("uninstall") => {
+                s.uninstall()?;
+                println!("krnld is no longer a service here.");
+                Ok(())
+            }
+            Some("status") => {
+                let st = s.status()?;
+                match (st.installed, st.pid) {
+                    (false, _) => println!("not installed ({} does not exist)", st.file.display()),
+                    (true, Some(pid)) => println!("running, pid {pid} ({})", st.file.display()),
+                    (true, None) => println!("installed but not running ({})", st.file.display()),
+                }
+                if st.linger == Some(false) {
+                    println!("it runs only while you are logged in (loginctl enable-linger is off)");
+                }
+                Ok(())
+            }
+            _ => bail!("service takes install, uninstall or status"),
+        }
+    }
+
+    /// How many sessions the krnld at `dirs` is running; 0 when none is.
+    async fn running_sessions(dirs: &Dirs) -> usize {
+        let viewer = Viewer { name: "krnld service".into(), device: host() };
+        let Ok(c) = Client::connect(&dirs.socket, viewer, "krnld-service").await else { return 0 };
+        let Ok(reply) = c.request(json!({ "t": "sessions" })).await else { return 0 };
+        reply["sessions"].as_array().into_iter().flatten().filter(|s| s["state"] == "running").count()
     }
 
     async fn connect(a: &Args, dirs: &Dirs) -> anyhow::Result<Client> {

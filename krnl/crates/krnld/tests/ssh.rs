@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use common::{attach, remove_soon, shell, temp_dir};
+use common::{attach, remove_soon, service_manager_here, shell, temp_dir, Uninstall};
 use krnld::client::Client;
+use krnld::install::{over_ssh, Install};
 use krnld::protocol::{Frame, Viewer};
 use krnld::ssh::{connect, Options, SshError};
 use serde_json::json;
@@ -74,6 +75,12 @@ impl Machine {
              PidFile {d}/sshd.pid\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
              PubkeyAuthentication yes\nUsePAM no\nStrictModes no\nLogLevel ERROR\n"
         );
+        // Without PAM nothing tells a session where the user's runtime folder is, which
+        // `systemctl --user` needs; a login over the system's sshd has it.
+        let config = match std::env::var("XDG_RUNTIME_DIR") {
+            Ok(dir) if !dir.is_empty() => format!("{config}SetEnv XDG_RUNTIME_DIR={dir}\n"),
+            _ => config,
+        };
         std::fs::write(dir.join("sshd_config"), config).unwrap();
         let sshd =
             Running(Command::new(SSHD).arg("-D").arg("-e").arg("-f").arg(dir.join("sshd_config")).spawn().unwrap());
@@ -260,4 +267,44 @@ async fn the_key_the_config_names_is_offered_before_the_agents_other_keys() {
     let o = Options { config: Some(m.dir.join("ssh_config_agent")), ..m.options(Some(&m.fingerprint())) };
     let c = reach(&o).await;
     assert!(c.is_ok(), "signed in with the key the config names, not the stranger's: {:?}", c.err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn krnld_is_installed_over_ssh_and_runs_there_as_a_service() {
+    use std::os::unix::fs::PermissionsExt;
+    if !service_manager_here() {
+        return;
+    }
+    let Some(m) = Machine::start().await else { return };
+    let name = format!("krnld-test-{}-ssh", std::process::id());
+    let _service = Uninstall(name.clone());
+    let (bin, served) = (m.dir.join("bin"), m.dir.join("served"));
+    let o = Install {
+        ssh: Options {
+            command: format!("{} pipe --dir {}", bin.join("krnld").display(), served.display()),
+            ..m.options(Some(&m.fingerprint()))
+        },
+        binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_krnld"))),
+        bin_dir: Some(bin.clone()),
+        service_args: vec!["--name".into(), name.clone(), "--dir".into(), served.display().to_string()],
+        force: false,
+    };
+    let install = |o: Install| async move { timeout(Duration::from_secs(120), over_ssh("box", &o, |_| {})).await };
+
+    let done = install(o.clone()).await.expect("the install finished").expect("krnld was installed");
+    assert!(done.version.starts_with("krnld "), "{done:?}");
+    let sent = std::fs::metadata(bin.join("krnld")).unwrap();
+    assert_eq!(sent.len(), std::fs::metadata(env!("CARGO_BIN_EXE_krnld")).unwrap().len(), "every byte arrived");
+    assert_eq!(sent.permissions().mode() & 0o777, 0o755);
+    let names: Vec<_> = std::fs::read_dir(&bin).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["krnld"], "nothing else was left beside it");
+
+    let c = reach(&o.ssh).await.expect("the installed krnld answers over SSH");
+    let id = shell(&c, "sleep 60").await;
+    let again = install(o.clone()).await.expect("the second install finished");
+    assert!(matches!(&again, Err(e) if e.to_string().contains("running 1 session")), "{again:?}");
+    let alive = c.request(json!({ "t": "sessions" })).await.unwrap();
+    assert_eq!(alive["sessions"][0]["id"], json!(id), "the session it refused to end is still there");
+    let forced = install(Install { force: true, ..o.clone() }).await.expect("the forced install finished");
+    assert!(forced.is_ok(), "--force replaces it: {forced:?}");
 }
