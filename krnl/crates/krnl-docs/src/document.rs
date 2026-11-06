@@ -216,7 +216,7 @@ pub fn validate_blocks(blocks: &Value, ids: &mut HashSet<String>, depth: usize, 
                     };
                     let value = js_value(prop.clone());
                     type_of(prop) == expected
-                        && !(prop.is_number() && !prop.as_f64().is_some_and(f64::is_finite))
+                        && (!prop.is_number() || prop.as_f64().is_some_and(f64::is_finite))
                         && p.values.as_ref().is_none_or(|values| values.iter().any(|v| js_value(v.clone()) == value))
                 });
                 if !ok {

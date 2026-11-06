@@ -9,6 +9,10 @@ use serde_json::Value;
 
 use super::schema::{schema, Attr, MarkTypeId, NodeTypeId, Schema};
 
+/// What `nodes_between` and `descendants` call: node, position, parent, index in the parent;
+/// false skips the node's children.
+pub type Visit<'a> = dyn FnMut(&Node, usize, Option<&Node>, usize) -> bool + 'a;
+
 /// What prosemirror-model throws as a `RangeError` (and the few plain `Error`s on these paths).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -439,14 +443,7 @@ impl Fragment {
 
     /// Calls `f` with every node between `from` and `to` and its position; `f` returning false
     /// skips that node's children. TS: fragment.ts Fragment.nodesBetween.
-    pub fn nodes_between(
-        &self,
-        from: usize,
-        to: usize,
-        f: &mut dyn FnMut(&Node, usize, Option<&Node>, usize) -> bool,
-        node_start: usize,
-        parent: Option<&Node>,
-    ) {
+    pub fn nodes_between(&self, from: usize, to: usize, f: &mut Visit<'_>, node_start: usize, parent: Option<&Node>) {
         let mut pos = 0;
         for (i, child) in self.nodes.iter().enumerate() {
             if pos >= to {
@@ -696,7 +693,7 @@ impl Node {
     }
 
     /// Calls `f` with every descendant and its position. TS: node.ts Node.descendants.
-    pub fn descendants(&self, f: &mut dyn FnMut(&Node, usize, Option<&Node>, usize) -> bool) {
+    pub fn descendants(&self, f: &mut Visit<'_>) {
         self.content.nodes_between(0, self.content.size, f, 0, Some(self));
     }
 

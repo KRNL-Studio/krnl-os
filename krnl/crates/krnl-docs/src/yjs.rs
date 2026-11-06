@@ -1257,9 +1257,8 @@ impl Writer<'_, '_> {
                 let r = self.child_equality(re, rn);
                 if l.found_mapped_child && !r.found_mapped_child {
                     update_right = false;
-                } else if !l.found_mapped_child && r.found_mapped_child {
-                    update_left = false;
-                } else if l.equality_factor < r.equality_factor {
+                } else if (!l.found_mapped_child && r.found_mapped_child) || l.equality_factor < r.equality_factor {
+                    // Two branches of y-prosemirror's, with the same body.
                     update_left = false;
                 } else {
                     update_right = false;

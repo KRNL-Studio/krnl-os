@@ -224,7 +224,10 @@ fn span(cell: &Value, name: &str) -> PmResult<usize> {
 
 /// The `{row, col}` each relative cell takes in the table's grid. TS: tables.ts
 /// getTableCellOccupancyGrid (with util/table.ts mapTableCell).
-fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<Vec<Vec<Option<(usize, usize)>>>> {
+/// Each grid cell's `(row, col)` in the table's rows, or `None` where no cell covers it.
+type Grid = Vec<Vec<Option<(usize, usize)>>>;
+
+fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<Grid> {
     let height = rows.len();
     let mut width = 0;
     for row in rows {
@@ -440,7 +443,9 @@ pub fn block_to_node(block: &Value) -> PmResult<Node> {
 // ---------------------------------------------------------------- nodes to blocks
 
 /// Styles of a text node, in the order of its marks, and the link it is in.
-fn text_styles(node: &Node) -> PmResult<(Vec<(String, Value)>, Option<Value>)> {
+type Styles = Vec<(String, Value)>;
+
+fn text_styles(node: &Node) -> PmResult<(Styles, Option<Value>)> {
     let bn = blocknote();
     let mut styles: Vec<(String, Value)> = Vec::new();
     let mut link = None;
