@@ -65,7 +65,7 @@ pub type Jobs = &'static [(&'static str, Job)];
 const MODULES: &[Functions] =
     &[agents::FUNCTIONS, boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS, crate::scheduler::TEST_FUNCTIONS];
 
-const MODULE_JOBS: &[Jobs] = &[crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[agents::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.

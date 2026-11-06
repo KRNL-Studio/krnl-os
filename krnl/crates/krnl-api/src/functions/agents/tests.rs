@@ -51,6 +51,8 @@ impl Mac {
         let ran = match f::find(path, "mutation").or_else(|| f::find(path, "query")).expect(path) {
             Run::Mutation(m) => app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)),
             Run::Query(q) => app.store.read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from)),
+            // Only a mutation or a query is looked for above.
+            Run::Action(_) => unreachable!("{path} is an action"),
         };
         ran.map_err(|e| e.downcast::<AppError>().expect("an app error"))
     }
@@ -125,6 +127,22 @@ impl Mac {
         let count =
             |r: &Read| Ok(r.scan(Table::Runs, &eq, Order::Asc, None)?.visible_take(&nobody, &all, 10_000).len());
         self.w.app.store.read(count).unwrap()
+    }
+
+    /// Runs the scheduled jobs that are due, a pass at a time as the scheduler's loop does, until
+    /// none is waiting (`finishAllScheduledFunctions`). Returns how many passes it took.
+    fn run_jobs(&self) -> usize {
+        let pending = || -> i64 {
+            let sql = "select count(*) from _scheduled_functions where doc ->> '$.state.kind' = 'pending'";
+            self.w.app.store.read(|r| Ok(r.conn().query_row(sql, [], |row| row.get(0))?)).unwrap()
+        };
+        let mut passes = 0;
+        while pending() > 0 {
+            crate::scheduler::run_due(&self.w.app, now_ms() + 1.0).unwrap();
+            passes += 1;
+            assert!(passes < 100, "the jobs never ran out");
+        }
+        passes
     }
 
     fn archive(&self, id: &str) -> AppResult<Value> {
@@ -237,20 +255,39 @@ fn only_owners_and_admins_archive_a_device_agent_goes_after_its_named_agents_and
     }
 }
 
-// TS: agentArchive.test.ts:204. Today cancels 200 queued runs and schedules the next batch; the
-// core has no scheduler yet, so a full batch is refused as not ported and nothing changes.
+// TS: agentArchive.test.ts:204, without the poll and the claim in between (T4's runner_poll and
+// run_claim): the first batch is cancelled with the archive, and the scheduler runs the rest.
 #[test]
-fn archiving_cancels_the_queued_runs_and_a_full_batch_says_the_next_is_not_ported() {
+fn archiving_cancels_every_queued_run_a_batch_at_a_time() {
+    let m = mac();
+    m.runs(450, &m.scout, json!({}));
+    m.archive(&m.scout).unwrap();
+    assert_eq!(m.queued(&m.scout), 250);
+    m.run_jobs();
+    assert_eq!(m.queued(&m.scout), 0);
+
+    // A batch that is not full schedules nothing.
     let m = mac();
     m.runs(199, &m.scout, json!({}));
     m.archive(&m.scout).unwrap();
     assert_eq!(m.queued(&m.scout), 0);
+    assert_eq!(m.run_jobs(), 0);
+}
 
+// TS: agentArchive.test.ts:233: a batch scheduled by an archive, arriving after a restore, leaves
+// the restored agent's runs alone.
+#[test]
+fn restoring_stops_the_batches_still_to_come() {
     let m = mac();
-    m.runs(200, &m.scout, json!({}));
-    assert!(matches!(m.archive(&m.scout), Err(AppError::Unported(_))));
-    assert_eq!(m.queued(&m.scout), 200);
-    assert!(m.doc(Table::Members, &m.scout).get("archivedAt").is_none());
+    m.archive(&m.scout).unwrap();
+    let archived_at = m.doc(Table::Members, &m.scout)["archivedAt"].clone();
+    m.restore(&m.scout).unwrap();
+    let fresh = m.run(&m.scout, json!({ "prompt": "After restoring" }));
+    let Some(f::Job::Mutation(retire_more)) = f::job("agents:retireMore") else { panic!("agents:retireMore") };
+    let app = &m.w.app;
+    let args = json!({ "agentId": m.scout, "archivedAt": archived_at });
+    app.store.write(|w| retire_more(app, w, args).map_err(anyhow::Error::from)).unwrap();
+    assert_eq!(m.doc(Table::Runs, &fresh)["status"], "queued");
 }
 
 // TS: agentArchive.test.ts:244, with the runs put in the store.

@@ -5,19 +5,21 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible, Walk};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, optional};
 use super::js::{js_number, js_slice, js_trim, truthy};
-use super::{fields, now_ms, str_of, Functions, Run};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     ask_page, assert_can, current_members, directory_of, held_run, is_admin, key_agents, member_of, require_member,
     unique, viewer_for, Feature, Level,
 };
 use crate::rpc::{Ctx, Reply};
+use crate::scheduler::run_after;
+use crate::App;
 
 /// `agents:retireMore` is internal, so `/api/rpc` does not offer it, as today's backend does not.
 pub const FUNCTIONS: Functions = &[
@@ -29,6 +31,9 @@ pub const FUNCTIONS: Functions = &[
     ("agents:archived", Run::Query(archived)),
     ("agents:archivedNames", Run::Query(archived_names)),
 ];
+
+/// What the scheduler runs by path.
+pub const JOBS: Jobs = &[("agents:retireMore", Job::Mutation(retire_more))];
 
 /// How many of an agent's runs are read, at most, to tell that none still holds its device. TS: agents.ts:22
 const HOLD_SCAN: usize = 1000;
@@ -180,8 +185,10 @@ fn named_on(r: &Read, device: &Doc) -> AppResult<Vec<Doc>> {
     Ok(named)
 }
 
-/// Cancels a batch of an archived agent's queued runs. TS: agents.ts:52 retireQueued
-fn retire_queued(w: &Write, agent_id: &str) -> AppResult<()> {
+/// Cancels a batch of an archived agent's queued runs, and schedules the next. Until every batch has
+/// run, the poll offers none of them and a claim refuses them (T4's runner port), so none starts in
+/// between. TS: agents.ts:52 retireQueued
+fn retire_queued(w: &Write, agent_id: &str, archived_at: f64) -> AppResult<()> {
     let now = js_number(now_ms());
     let queued = [("agentId", json!(agent_id)), ("status", json!("queued"))];
     let batch = rows(w.scan(Table::Runs, &queued, Order::Asc, None)?, RETIRE_BATCH, |_| true);
@@ -192,10 +199,29 @@ fn retire_queued(w: &Write, agent_id: &str) -> AppResult<()> {
         w.patch(Table::Runs, id(run), fields(json!({ "status": "cancelled", "endedAt": now })))?;
     }
     if batch.len() == RETIRE_BATCH {
-        // TS: agents.ts:57 `ctx.scheduler.runAfter(0, internal.agents.retireMore, ...)`, the next batch.
-        unported!("agents:retireMore (the core has no scheduler yet)");
+        let next = json!({ "agentId": agent_id, "archivedAt": js_number(archived_at) });
+        run_after(w, 0.0, "agents:retireMore", next)?;
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetireArgs {
+    agent_id: String,
+    archived_at: f64,
+}
+
+/// The next batch of `retireQueued`, for as long as the agent stays archived from the same time.
+/// TS: agents.ts:60 retireMore
+fn retire_more(_: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let RetireArgs { agent_id, archived_at } = args(a)?;
+    id_arg(&agent_id, Table::Members, "agentId")?;
+    let agent = w.get(Table::Members, &agent_id)?;
+    if agent.and_then(|m| m.get("archivedAt").and_then(Value::as_f64)) == Some(archived_at) {
+        retire_queued(w, &agent_id, archived_at)?;
+    }
+    Ok(Value::Null)
 }
 
 /// `instructions?.trim().slice(0, 8000) || undefined`, and who wrote them. TS: agents.ts:95, 120
@@ -414,8 +440,9 @@ fn archive_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         }
         Hold::Free => {}
     }
-    w.patch(Table::Members, &member_id, fields(json!({ "archivedAt": js_number(now_ms()), "archivedBy": id(&me) })))?;
-    retire_queued(w, &member_id)?;
+    let now = now_ms();
+    w.patch(Table::Members, &member_id, fields(json!({ "archivedAt": js_number(now), "archivedBy": id(&me) })))?;
+    retire_queued(w, &member_id, now)?;
     Ok(Value::Null)
 }
 

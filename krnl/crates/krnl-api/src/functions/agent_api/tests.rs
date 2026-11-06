@@ -19,7 +19,7 @@ use crate::{App, Identity};
 
 /// The app on a new database, for tests here and in the modules beside this one (agents.rs).
 pub(crate) struct World {
-    pub(crate) app: App,
+    pub(crate) app: Arc<App>,
 }
 
 /// A workspace the app's person owns, with their member row.
@@ -43,7 +43,7 @@ impl World {
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-        World { app: App::new(store, me, None) }
+        World { app: Arc::new(App::new(store, me, None)) }
     }
 
     pub(crate) fn put(&self, table: Table, v: Value) -> String {
@@ -595,7 +595,7 @@ async fn served(name: &str) -> (u16, String, tokio::task::JoinHandle<()>) {
     w.key(&s, "Test device");
     let key = w.raw_key("Test device");
     let World { app } = w;
-    let (port, task) = crate::serve(Arc::new(app), 0).await.unwrap();
+    let (port, task) = crate::serve(app, 0).await.unwrap();
     (port, key, task)
 }
 
