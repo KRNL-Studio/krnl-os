@@ -2,16 +2,18 @@ name: krnld release
 
 # Builds krnld, the helper on each machine, for the four platforms its self-update knows
 # (krnld/src/update.rs): Linux and macOS, x86-64 and ARM. Each build is one archive,
-# krnld-<version>-<target>.tar.gz, holding `krnld` and nothing else, as krnld's update unpacks it.
-# Then each archive is unpacked on a clean runner of its kind, where its krnld must run and say its
-# version. The release files test checks the scripts that lay out a release and refuse a bad one
+# krnld-<version>-<target>.tar.gz, a POSIX tar holding `krnld` and nothing else, as krnld's update
+# unpacks it. Then each archive is unpacked on a clean runner of its kind, read as krnld's update reads
+# it (krnl/tools/krnld-archive.mjs), and the krnld read out of it must run and say its version. The
+# release files test checks the scripts that lay out a release and refuse a bad one
 # (krnl/tools/release-files-test.sh).
 #
-# A tag krnld-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: its builds also sign each
+# A tag krnld-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: the sign job signs each
 # archive with the release key, for that version (`tauri signer sign --app-version`, which krnld's
-# update requires), and once every check has passed the publish job puts the archives, their
-# signatures and krnld.json on a release of that tag (krnl/tools/krnld-assets.mjs, which checks each
-# archive and signature as krnld will first). While the release key is the throwaway (krnl-desktop's
+# update requires), on a fresh runner where nothing of the build has run, and once every check has
+# passed the publish job puts the archives, their signatures and krnld.json on a release of that tag
+# (krnl/tools/krnld-assets.mjs, which checks each archive and signature as krnld will first). While
+# the release key is the throwaway (krnl-desktop's
 # update.rs), a release is a test build: always a prerelease, and the rolling `updates` release that
 # installed krnlds read (krnld's MANIFEST_URL) is never pointed at it. That, and where releases are
 # hosted, wait on GATE-RELEASES, as the desktop app's do (krnl-release.yml).
@@ -23,6 +25,7 @@ on:
     paths:
       - '.github/workflows/krnld-release.yml'
       - 'krnl/crates/krnld/Cargo.toml'
+      - 'krnl/tools/krnld-archive.mjs'
       - 'krnl/tools/krnld-assets.mjs'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-signature.mjs'
@@ -102,22 +105,14 @@ jobs:
           [ "$says" = "krnld $VERSION" ] || { echo "the build says \"$says\", not krnld $VERSION"; exit 1; }
           mkdir -p "$RUNNER_TEMP/out"
           archive="$RUNNER_TEMP/out/krnld-$VERSION-${{ matrix.target }}.tar.gz"
-          # On a Mac, without COPYFILE_DISABLE tar adds a ._krnld beside krnld, which krnld's update
-          # refuses (an archive holds krnld alone).
-          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$built" krnld
-          listed=$(tar -tzf "$archive")
-          [ "$listed" = krnld ] || { echo "the archive holds: $listed"; exit 1; }
-          echo "archive=$archive" >> "$GITHUB_ENV"
+          # A POSIX tar of one member, which every tar reader reads alike: GNU and pax headers can
+          # carry a name or size that one reader takes and another passes over. On a Mac, without
+          # COPYFILE_DISABLE tar adds a ._krnld beside krnld, which krnld's update refuses.
+          COPYFILE_DISABLE=1 tar --format=ustar -czf "$archive" -C "$built" krnld
+          # Read back as krnld's update will read it: this very krnld, and nothing else.
+          node tools/krnld-archive.mjs "$archive" "$RUNNER_TEMP/read-back"
+          cmp "$built/krnld" "$RUNNER_TEMP/read-back"
           ls -l "$built/krnld" "$archive"
-      # A release's archive is signed for its version with the release key, as the desktop app's
-      # update packages are. Only a tag's run is given the key.
-      - name: Sign it
-        if: startsWith(github.ref, 'refs/tags/krnld-v')
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx --yes "$TAURI_CLI" signer sign --app-version "$VERSION" "$archive"
       - uses: actions/upload-artifact@v4
         with:
           name: krnld-${{ matrix.target }}
@@ -125,8 +120,49 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Each archive on a clean runner of its kind, with nothing of the build: unpacked as krnld's update
-  # takes it (one file, krnld), its krnld runs and says its version. Linux on each Ubuntu since
+  # A tag's archives, each signed for its version with the release key, as the desktop app's update
+  # packages are. Not in the build, where build scripts and the built krnld run and could read the
+  # key: here, on a fresh runner, nothing of the build runs. The signer is installed at its pinned
+  # version before any step has the key, and only the step that signs has it.
+  sign:
+    name: sign
+    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    needs: build
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the signer
+        run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: krnld-*
+          path: archives
+          merge-multiple: true
+      - name: Sign them
+        env:
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          for archive in archives/krnld-*.tar.gz; do
+            "$RUNNER_TEMP/signer/node_modules/.bin/tauri" signer sign --app-version "${TAG#krnld-v}" "$archive"
+          done
+      # Only the signatures: the archives published are the ones the build uploaded and the runs
+      # below checked. Named apart from the archives' krnld-*, so a re-run signs only archives.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signatures
+          path: archives/*.sig
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  # Each archive on a clean runner of its kind, with nothing of the build. Its krnld is read out of
+  # it as krnld's update reads it (krnld-archive.mjs: one POSIX tar member, krnld, with nothing in
+  # it a tar reader could read differently), the system's tar must find the same, and that krnld
+  # runs and says its version. Linux on each Ubuntu since
   # 22.04 that Blacksmith has, as GitHub's own Linux runners are refused while the organisation's
   # billing is stuck (6 Nov 2026).
   check:
@@ -148,6 +184,13 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: actions/download-artifact@v4
         with:
           name: krnld-${{ matrix.target }}
@@ -157,9 +200,11 @@ jobs:
           archive=$(ls archive/krnld-*-${{ matrix.target }}.tar.gz)
           version=${archive#archive/krnld-}
           version=${version%-${{ matrix.target }}.tar.gz}
-          listed=$(tar -tzf "$archive")
-          [ "$listed" = krnld ] || { echo "the archive holds: $listed"; exit 1; }
-          mkdir unpacked && tar -xzf "$archive" -C unpacked
+          mkdir unpacked by-tar
+          node krnl/tools/krnld-archive.mjs "$archive" unpacked/krnld
+          tar -xzf "$archive" -C by-tar
+          [ "$(ls -A by-tar)" = krnld ] || { echo "the system's tar unpacks: $(ls -A by-tar)"; exit 1; }
+          cmp unpacked/krnld by-tar/krnld
           echo "this machine: $(uname -sm); krnld: $(file unpacked/krnld)"
           says=$(unpacked/krnld version)
           [ "$says" = "krnld $version" ] || { echo "krnld says \"$says\", not krnld $version"; exit 1; }
@@ -183,13 +228,13 @@ jobs:
       - name: Release files test
         run: krnl/tools/release-files-test.sh "$RUNNER_TEMP/release-files"
 
-  # A tag's release, once every archive has been built and run above: the archives, their
+  # A tag's release, once every archive has been built, signed and run above: the archives, their
   # signatures (each checked against the pinned key, its archive and this version) and krnld.json,
   # on a prerelease of the tag. Never the `updates` release.
   publish:
     name: publish (prerelease)
     if: startsWith(github.ref, 'refs/tags/krnld-v')
-    needs: [build, check, release-files]
+    needs: [build, sign, check, release-files]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -203,9 +248,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # Each target's archive and the signatures, into one folder: a signature beside its archive.
       - uses: actions/download-artifact@v4
         with:
           pattern: krnld-*
+          path: archives
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: signatures
           path: archives
       - name: Lay out the release
         env:

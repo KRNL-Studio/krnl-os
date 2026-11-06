@@ -6,16 +6,17 @@
  * It finds one archive for each platform krnld is released for in the ARCHIVES_DIRs, each named as
  * the release job makes it, krnld-<version>-<target>.tar.gz, with its signature beside it (.sig, from
  * `tauri signer sign --app-version`). Before writing anything it checks each one as krnld's update
- * will take it: a gzipped tar holding `krnld` and nothing else, signed by the key the desktop app
- * pins (tauri.conf.json, which krnld's PUBLIC_KEY equals), over this very archive, for this version
- * (release-signature.mjs). Then it copies them into DIR and writes DIR/krnld.json naming each by
+ * will take it: a gzipped POSIX tar of one member holding `krnld` alone, read as krnld-archive.mjs
+ * reads it, signed by the key the desktop app pins (tauri.conf.json, which krnld's PUBLIC_KEY equals),
+ * over this very archive, for this version (release-signature.mjs). Then it copies them into DIR and
+ * writes DIR/krnld.json naming each by
  * krnld's platform keys, `<os>-<arch>` as Tauri names them. URL is where the assets will be downloaded
  * from: a release's download address, ending in its tag. --pubkey FILE checks against another key
  * instead (a .pub file as `tauri signer generate` writes it), for release-files-test.sh.
  */
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { krnldIn } from './krnld-archive.mjs';
 import { idOf, keyFrom, signatureOf } from './release-signature.mjs';
 
 // Each refusal is one line naming the file and what is wrong with it.
@@ -61,50 +62,13 @@ const found = dirs.flatMap(files).filter((f) => f.endsWith('.tar.gz'));
 const stray = found.filter((f) => !Object.keys(TARGETS).some((t) => basename(f) === `krnld-${version}-${t}.tar.gz`));
 if (stray.length) throw new Error(`not a krnld ${version} archive: ${stray.join(', ')}`);
 
-/**
- * That a gzipped tar holds one regular file, `krnld`, as krnld's update reads it (`unpack`): pax
- * headers are passed over, and anything else, a second file, a folder, a link or another name, is
- * refused there, so it is refused here first.
- */
-function checkHoldsKrnld(file) {
-  const name = basename(file);
-  let tar;
-  try {
-    tar = gunzipSync(readFileSync(file));
-  } catch {
-    throw new Error(`${name} is not gzipped`);
-  }
-  const text = (from, to) => tar.subarray(from, to).toString('latin1').replace(/\0.*$/s, '');
-  let at = 0;
-  let size = null;
-  while (at + 512 <= tar.length) {
-    if (tar.subarray(at, at + 512).every((b) => b === 0)) break;
-    const header = text(at + 257, at + 263);
-    if (header !== 'ustar' && header !== 'ustar ') throw new Error(`${name} is not a tar archive`);
-    // A POSIX header may split a long name, its start in the prefix field; GNU's keeps times there.
-    const prefix = header === 'ustar' ? text(at + 345, at + 500) : '';
-    const path = prefix ? `${prefix}/${text(at, at + 100)}` : text(at, at + 100);
-    const length = parseInt(text(at + 124, at + 136).trim() || '0', 8);
-    const kind = String.fromCharCode(tar[at + 156]);
-    if (!Number.isFinite(length)) throw new Error(`${name} is not a tar archive`);
-    if (kind !== 'x' && kind !== 'g') {
-      if (!['krnld', './krnld'].includes(path) || !['0', '\0'].includes(kind) || size !== null) throw new Error(`${name} holds ${path}: krnld's update takes an archive holding krnld alone`);
-      size = length;
-    }
-    at += 512 + Math.ceil(length / 512) * 512;
-  }
-  if (size === null) throw new Error(`${name} has no krnld in it`);
-  if (size === 0) throw new Error(`${name}'s krnld is empty`);
-  return size;
-}
-
 const pinned = keyFrom(flags['--pubkey']);
 const archives = Object.entries(TARGETS).map(([target, platform]) => {
   const named = `krnld-${version}-${target}.tar.gz`;
   const matches = found.filter((f) => basename(f) === named);
   if (matches.length !== 1) throw new Error(`expected one ${named}, found ${matches.length}: ${matches.join(', ') || 'none'}`);
   const from = matches[0];
-  const size = checkHoldsKrnld(from);
+  const size = krnldIn(readFileSync(from), basename(from)).length;
   return { from, to: named, platform, size, signature: signatureOf(from, version, pinned) };
 });
 

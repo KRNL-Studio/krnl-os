@@ -53,10 +53,12 @@ export function signatureOf(file, version, pinned) {
   const comment = lines[2].slice('trusted comment: '.length);
   const global = strict(lines[3], `${name}.sig's global signature`);
   if (sig.length !== 74 || global.length !== 64) throw new Error(`${name}.sig is not a minisign signature`);
+  const marker = sig.subarray(0, 2).toString();
+  if (marker !== 'ED' && marker !== 'Ed') throw new Error(`${name}.sig uses algorithm ${JSON.stringify(marker)}, which the updaters do not read`);
   if (!sig.subarray(2, 10).equals(pinned.id)) throw new Error(`${name} is signed by key ${idOf(sig.subarray(2, 10))}, not the pinned ${idOf(pinned.id)}`);
   const data = readFileSync(file);
   // 'ED' signs the file's BLAKE2b-512, the legacy 'Ed' the file itself.
-  const signed = sig.subarray(0, 2).toString() === 'ED' ? createHash('blake2b512').update(data).digest() : data;
+  const signed = marker === 'ED' ? createHash('blake2b512').update(data).digest() : data;
   if (!verify(null, signed, pinned.key, sig.subarray(10))) throw new Error(`${name}'s signature does not match its bytes`);
   if (!verify(null, Buffer.concat([sig.subarray(10), Buffer.from(comment)]), pinned.key, global)) throw new Error(`${name}'s signed comment was changed`);
   const fields = Object.fromEntries(comment.split('\t').map((f) => [f.slice(0, f.indexOf(':')), f.slice(f.indexOf(':') + 1)]));
