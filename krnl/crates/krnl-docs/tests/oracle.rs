@@ -79,8 +79,10 @@ fn documents_round_trip_through_yjs_in_y_prosemirrors_layout() {
         }
         let name = case["name"].as_str().unwrap();
         let pm = case["pmString"].as_str().unwrap();
-        // Today's document itself, so a fresh random id (the empty document's) is today's too.
-        let doc = parse_document(pm).unwrap();
+        // The empty document's one paragraph has a fresh random id, so take today's document for
+        // it. Others are built from their blocks: a table's column widths keep the `undefined`
+        // that today's JSON text turns into `null`.
+        let doc = if case["blocks"] == json!([]) { parse_document(pm) } else { blocks_node(&case["blocks"]) }.unwrap();
 
         let ours = YDoc::new(1);
         ours.write(&doc, &mut Mapping::default());
