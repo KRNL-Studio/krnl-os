@@ -114,7 +114,8 @@ impl Node {
     }
 
     /// Join the workspace `link` names through the device that made the link, then catch up from it.
-    /// The recovery words come back until the app calls `Profile::words_shown`.
+    /// The recovery words come back until the app calls `Profile::words_shown`, also from a retry
+    /// after a try that was admitted but failed to catch up.
     pub async fn join(
         &self,
         link: &InviteLink,
@@ -122,11 +123,15 @@ impl Node {
         device_name: &str,
         admit_by: Option<EndpointAddr>,
     ) -> Result<Option<RecoveryWords>> {
-        let (join, words) = self.profile.join_request(link, person, device_name)?;
         let addr = match admit_by {
             Some(a) => a,
             None => EndpointAddr::from(EndpointId::from_bytes(&link.admit_by).context("a damaged device id")?),
         };
+        if self.profile.workspace()? == Some(link.workspace) {
+            self.sync_with(addr).await?;
+            return self.profile.pending_words();
+        }
+        let (join, words) = self.profile.join_request(link, person, device_name)?;
         let welcome = self.ask_to_join(addr.clone(), &join).await?;
         self.profile.accept_welcome(link, &welcome)?;
         self.sync_with(addr).await?;

@@ -53,8 +53,11 @@ async fn two_profiles_pair_by_invite_link_edit_apart_and_converge_over_iroh() {
 
     let b = Arc::new(Profile::open(&dir("macbook")).unwrap());
     let node_b = Node::start(b.clone(), Net::Loopback).await.unwrap();
-    let words = node_b.join(&link, "Alex", "macbook", Some(node_a.addr())).await.unwrap();
-    assert_eq!(words.unwrap().phrase().split(' ').count(), 24);
+    let words = node_b.join(&link, "Alex", "macbook", Some(node_a.addr())).await.unwrap().unwrap();
+    assert_eq!(words.phrase().split(' ').count(), 24);
+    // Joining again after being admitted only catches up, and the words still come back.
+    let again = node_b.join(&link, "Alex", "macbook", Some(node_a.addr())).await.unwrap();
+    assert_eq!(again.unwrap().phrase(), words.phrase());
     let alex = b.user().unwrap().unwrap().id();
     assert_eq!(a.state().unwrap().member(&alex).unwrap().role, Role::Member, "the owner's device admitted Alex");
 
@@ -300,4 +303,68 @@ fn a_removed_device_cannot_slip_in_another_version_of_its_earlier_work() {
     assert_eq!(send(&a, &viewer).batches, 2);
     assert_eq!(issue(&viewer, &id), issue(&a, &id));
     assert_eq!(issue(&viewer, &id).unwrap()["title"], "the real first");
+}
+
+/// A removed person asks again on their own old device, in the name of a current member who joined
+/// with the same kind of request. They get nothing.
+#[test]
+fn a_removed_person_cannot_ask_again_in_a_members_name() {
+    let a = owner("gate");
+    let link = a.invite(Role::Member, 600_000, None).unwrap();
+    let member = Profile::open(&dir("vic")).unwrap();
+    let (join, _) = member.join_request(&link, "Vic", "vic").unwrap();
+    a.admit(&join, &member.endpoint_id()).unwrap();
+    let gone = join_direct(&a, Role::Member, "gone");
+    a.remove(&gone.user().unwrap().unwrap().id()).unwrap();
+    let mut forged = join.clone();
+    forged.device = a.state().unwrap().devices[&gone.device.id()].clone();
+    let err = a.admit(&forged, &gone.endpoint_id()).expect_err("a retry from a removed person's device");
+    assert!(err.to_string().contains("already been used"), "{err:#}");
+}
+
+/// A member hears of a removal, but not of the record by which another admin passed the old key to
+/// the person removed. It still seals nothing under a key made before the removal, and seals as soon
+/// as the key made after it arrives.
+#[test]
+fn a_key_made_before_a_removal_is_never_used_after_it_even_without_every_record() {
+    let a = owner("head");
+    let b = join_direct(&a, Role::Admin, "deputy");
+    let m = join_direct(&a, Role::Member, "member");
+    send(&a, &b);
+    send(&a, &m);
+    let r = join_direct(&b, Role::Member, "leaver");
+    send(&b, &a);
+    a.remove(&r.user().unwrap().unwrap().id()).unwrap();
+
+    let mut log_only = a.pack_for(&m.hello().unwrap()).unwrap();
+    log_only.keys.clear();
+    log_only.batches.clear();
+    m.receive(&log_only).unwrap();
+    let id = m.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "after the removal"})))).unwrap();
+    assert_eq!(m.seal_new().unwrap(), 0, "the only key it holds was made before the removal");
+
+    send(&a, &m);
+    assert_eq!(m.seal_new().unwrap(), 1);
+    assert_eq!(send(&m, &a).batches, 1);
+    assert_eq!(issue(&a, &id).unwrap()["title"], "after the removal");
+    let rep = send(&m, &r);
+    assert!(rep.not_yet >= 1 && issue(&r, &id).is_none(), "{rep:?}");
+}
+
+/// One admin's device admits someone before it hears of a key another admin made. The key reaches
+/// the newcomer once a device that holds it hears of them, so they can read what was sealed under it.
+#[test]
+fn a_key_reaches_a_newcomer_admitted_before_it_was_made() {
+    let a = owner("first");
+    let b = join_direct(&a, Role::Admin, "second");
+    let x = join_direct(&a, Role::Member, "leaving");
+    send(&a, &b);
+    a.remove(&x.user().unwrap().unwrap().id()).unwrap();
+    let id = a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "under the new key"})))).unwrap();
+    assert_eq!(a.seal_new().unwrap(), 1);
+
+    let newcomer = join_direct(&b, Role::Member, "newcomer");
+    send(&b, &a);
+    let rep = send(&a, &newcomer);
+    assert_eq!(issue(&newcomer, &id).unwrap()["title"], "under the new key", "{rep:?}");
 }

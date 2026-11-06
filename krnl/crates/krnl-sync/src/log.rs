@@ -13,11 +13,20 @@
 //! An invite names the one device that may admit with it, and the admit carries that device's
 //! signature. Single use then rests on one device's own database, not on devices that may be apart.
 //!
-//! Formats. Every entry carries its format number, and its body is a byte string of its own. A later
-//! format may only add: fields appended to the end of an entry or of a body, which this one skips,
-//! and new kinds of entry, which this one keeps and passes on without effect (`State::unknown`, so
-//! the app can ask the person to update). It never changes what an existing field means. A device
-//! never refuses an entry for holding more than it knows.
+//! Formats. Every entry carries a format number, and its body is a byte string of its own. A later
+//! version may only add: fields appended to the end of an entry or of a body, which this one skips,
+//! and new kinds of entry. It never changes what an existing field means, and a device never drops
+//! an entry for holding more than it knows. The number says what an older device must do with an
+//! entry it cannot read in full:
+//!
+//! - At most `FORMAT`: ignoring what it does not know is safe. A new kind is kept and passed on
+//!   without effect (`State::unknown`).
+//! - Above `FORMAT`: the entry may change who may do what, so a device that cannot read it must not
+//!   act on the log as it understands it. Until it is updated it seals nothing, admits, invites and
+//!   makes keys for no one, and takes and serves no batches (`State::up_to_date`). It still keeps and
+//!   passes on log entries, so it hears of removals and the entry spreads, and everything it holds
+//!   stays readable and editable on it. Such an entry stops devices only while its author is a
+//!   current member, so a member cannot stop everyone for good: removing them lifts it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,9 +121,12 @@ pub enum Body {
         user: UserId,
         cuts: Vec<Cut>,
     },
-    /// An entry of a kind a later format added. Never written by this version: it is what reading
-    /// one becomes, so the entry still counts in the graph but changes nothing.
-    Unknown,
+    /// An entry this version cannot read in full. Never written: it is what reading one becomes, so
+    /// the entry still counts in the graph but changes nothing. `must_update` when its format is
+    /// above `FORMAT` (see the module notes).
+    Unknown {
+        must_update: bool,
+    },
 }
 
 /// What a joiner sends: who they are, their first device, and proof they hold the invite's secret.
@@ -154,7 +166,8 @@ impl Join {
         postcard::to_stdvec(self).expect("serialises")
     }
 
-    fn check(&self, workspace: &WorkspaceId) -> Result<()> {
+    /// Whether the join is for `workspace` and both its signatures hold.
+    pub fn check(&self, workspace: &WorkspaceId) -> Result<()> {
         if &self.workspace != workspace {
             return Err(anyhow!("a join for another workspace"));
         }
@@ -216,18 +229,17 @@ impl SignedEntry {
         Hash32::of(&self.bytes)
     }
 
-    /// The entry, if its author signed it. A body of a kind this version does not know reads as
-    /// `Body::Unknown`; fields appended after the ones it knows are skipped.
+    /// The entry, if its author signed it. An entry of a later format, or of a kind this version
+    /// does not know, reads as `Body::Unknown`; fields appended after the ones it knows are skipped.
     pub fn open(&self) -> Result<Entry> {
         let wire: Wire = postcard::from_bytes(&self.bytes)?;
         wire.author.0.verify(Domain::LogEntry, &self.bytes, &self.sig)?;
-        Ok(Entry {
-            workspace: wire.workspace,
-            parents: wire.parents,
-            author: wire.author,
-            at_ms: wire.at_ms,
-            body: postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown),
-        })
+        let body = if wire.format > FORMAT {
+            Body::Unknown { must_update: true }
+        } else {
+            postcard::from_bytes(&wire.body).unwrap_or(Body::Unknown { must_update: false })
+        };
+        Ok(Entry { workspace: wire.workspace, parents: wire.parents, author: wire.author, at_ms: wire.at_ms, body })
     }
 }
 
@@ -284,8 +296,11 @@ pub struct State {
     pub refused: Vec<(Hash32, String)>,
     /// Entries whose parents this device does not have yet.
     pub waiting: Vec<Hash32>,
-    /// Entries of a kind a later format added: kept and passed on, without effect here.
+    /// Entries this version cannot read in full: kept and passed on, without effect here.
     pub unknown: Vec<Hash32>,
+    /// Of those, the ones whose format says this device must be updated before it acts on the log
+    /// (see the module notes), from authors who are still members.
+    pub too_new: Vec<Hash32>,
 }
 
 impl State {
@@ -324,6 +339,12 @@ impl State {
             return Err(anyhow!("a batch from a viewer, who may not write"));
         }
         Ok(card)
+    }
+
+    /// Whether this version understands enough of the log to act on it: seal, admit, invite, make
+    /// keys, and take or serve batches.
+    pub fn up_to_date(&self) -> bool {
+        self.too_new.is_empty()
     }
 
     pub fn owners(&self) -> impl Iterator<Item = &Member> {
@@ -374,6 +395,7 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
         refused: vec![],
         waiting: vec![],
         unknown: vec![],
+        too_new: vec![],
     };
 
     let order = replay_order(workspace, opened, &mut state);
@@ -384,6 +406,9 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
             state.refused.push((*hash, why.to_string()));
         }
     }
+    let still_members: Vec<Hash32> =
+        state.too_new.iter().filter(|h| state.member(&opened[*h].author).is_some()).copied().collect();
+    state.too_new = still_members;
     let named: BTreeSet<Hash32> = order.iter().flat_map(|h| opened[h].parents.iter().copied()).collect();
     state.heads = order.iter().filter(|h| !named.contains(h)).copied().collect();
     Ok(state)
@@ -536,7 +561,15 @@ fn apply(
                 state.cuts.insert((cut.device, cut.scope), cut.clone());
             }
         }
-        Body::Unknown => state.unknown.push(*hash),
+        Body::Unknown { must_update } => {
+            if author_role.is_none() {
+                return Err(anyhow!("an entry from someone not in the workspace"));
+            }
+            state.unknown.push(*hash);
+            if *must_update {
+                state.too_new.push(*hash);
+            }
+        }
     }
     Ok(())
 }
@@ -785,17 +818,18 @@ mod tests {
         assert!(replay_at(&ws, &opened, &[Hash32([7; 32])]).unwrap().is_none());
     }
 
-    /// Entries from a later format: format 2, a field appended to an invite's body and one to the
-    /// entry itself, and a kind this version lacks. The first is read for what it knows; the second
-    /// is kept without effect; an admit that follows both still counts.
+    /// Entries from later versions. At this format: a field appended to an invite's body and one to
+    /// the entry itself, and a kind this version lacks; the first is read for what it knows, the
+    /// second kept without effect, and an admit that follows both still counts. Above this format:
+    /// the device must be updated before it acts, until its author is removed.
     #[test]
-    fn a_device_keeps_entries_from_a_later_format() {
-        let (ws, owner, _, mut entries) = base();
-        let later = |parents: Vec<Hash32>, at_ms, body: Vec<u8>| {
-            let wire = Wire { format: 2, workspace: Some(ws), parents, author: owner.id(), at_ms, body };
+    fn a_device_keeps_entries_from_later_versions_and_stops_for_one_it_must_understand() {
+        let (ws, owner, alex, mut entries) = base();
+        let later = |by: &UserKeys, format, parents: Vec<Hash32>, at_ms, body: Vec<u8>| {
+            let wire = Wire { format, workspace: Some(ws), parents, author: by.id(), at_ms, body };
             let mut bytes = postcard::to_stdvec(&wire).unwrap();
             bytes.extend([1, 2, 3]);
-            SignedEntry { sig: owner.sign.sign(Domain::LogEntry, &bytes), bytes }
+            SignedEntry { sig: by.sign.sign(Domain::LogEntry, &bytes), bytes }
         };
         let key = SignSecret::from_seed([95; 32]);
         let admitter = DeviceKeys::from_root([1; 32]).id();
@@ -803,14 +837,28 @@ mod tests {
             Body::Invite { key: key.public(), role: Role::Member, expires_ms: 1000, admitter, license: None };
         let mut body = postcard::to_stdvec(&invite_body).unwrap();
         body.extend([7, 7]);
-        let extended = later(vec![entries[3].hash()], 5, body);
-        let new_kind = later(vec![extended.hash()], 6, vec![99, 1, 2]);
+        let extended = later(&owner, FORMAT, vec![entries[3].hash()], 5, body);
+        let new_kind = later(&owner, FORMAT, vec![extended.hash()], 6, vec![99, 1, 2]);
         let after = admit(&ws, vec![new_kind.hash()], &owner, 7, 1, join(&ws, &key, &person(7), 7));
-        entries.extend([extended, new_kind.clone(), after]);
+        entries.extend([extended, new_kind.clone(), after.clone()]);
         let s = replay(&ws, &entries).unwrap();
         assert!(s.invites.contains_key(&key.public()), "the fields it knows are read");
         assert_eq!(s.unknown, vec![new_kind.hash()]);
         assert!(s.refused.is_empty(), "{:?}", s.refused);
         assert!(s.member(&person(7).id()).is_some(), "an entry after one it cannot read still counts");
+        assert!(s.up_to_date());
+
+        let must = later(&alex, FORMAT + 1, vec![after.hash()], 8, postcard::to_stdvec(&invite_body).unwrap());
+        entries.push(must.clone());
+        let s = replay(&ws, &entries).unwrap();
+        assert_eq!(s.too_new, vec![must.hash()]);
+        assert!(!s.up_to_date(), "even a body it could read, under a format it does not know");
+
+        let stranger = later(&person(9), FORMAT + 1, vec![after.hash()], 8, vec![]);
+        assert!(replay(&ws, &[entries.clone(), vec![stranger.clone()]].concat()).unwrap().too_new == vec![must.hash()]);
+
+        let removal = entry(&ws, vec![must.hash()], &owner, 9, Body::Remove { user: alex.id(), cuts: vec![] });
+        entries.push(removal);
+        assert!(replay(&ws, &entries).unwrap().up_to_date(), "removing its author lifts it");
     }
 }
