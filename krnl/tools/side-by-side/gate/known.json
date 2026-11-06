@@ -35,6 +35,27 @@
       "calls": [
         "users members:mentionable #1"
       ]
+    },
+    "KOB-363": {
+      "why": "The runs script connects a device, lab, and starts runs of codex@lab on it. The core's agentApi:runner_poll is unported until the runner side of the agent API lands (#299), so no agent is connected there: availability names no runner on lab, the two runs:start calls go without an agent id (\"Server Error\", as bad arguments are answered), the empty-prompt start is refused for the missing id rather than the empty prompt, and every list, cancel, cancelMany and release that names those runs differs, by the script's person and by someone in no workspace.",
+      "calls": [
+        "runs agentApi:runner_poll #1",
+        "runs runLimits:availability #1",
+        "runs runs:start #1",
+        "runs runs:start #2",
+        "runs runs:start #3",
+        "runs runs:list #6",
+        "runs runs:list #7",
+        "runs runs:cancel #3",
+        "runs runs:cancel #4",
+        "runs runs:cancelMany #5",
+        "runs runs:list #8",
+        "runs runs:release #3",
+        "runs runs:list #9",
+        "runs runs:cancel #5",
+        "runs runs:cancelMany #6",
+        "runs runs:release #4"
+      ]
     }
   }
 }
