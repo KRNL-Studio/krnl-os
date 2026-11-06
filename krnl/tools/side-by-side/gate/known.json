@@ -1,0 +1,40 @@
+{
+  "_": "Calls the side-by-side job (.github/workflows/side-by-side.yml) lets differ, each under the KOB issue that clears it; gate.mjs explains the rules. Any other call that differs fails the job, and so does a listed call that answers the same: the change that makes it match removes it here. The list only shrinks by default: a pull request that adds a call lists it in its description with the reason, and needs the coordinator's OK. A call is its script, its function, and which call of that function it is in that script.",
+  "known": {
+    "KOB-181": {
+      "why": "Agent keys are in the core now (#283), and every call that differed for want of them matches. These still differ, in T4's and T5's scripts: agentLive:feed gives each event an \"at\" time a few milliseconds apart on each side; agentLive:sessionPush and agentApi:runner_poll are unported; runLimits:devices and runLimits:availability leave out the codex@rog agent, as members:mentionable does under KOB-361.",
+      "calls": [
+        "agentLive agentLive:feed #3",
+        "agentLive agentLive:feed #4",
+        "agentLive agentLive:feed #5",
+        "agentLive agentLive:sessionPush #2",
+        "runLimits agentApi:runner_poll #1",
+        "runLimits runLimits:devices #4",
+        "runLimits runLimits:availability #4",
+        "runLimits runLimits:devices #5",
+        "runLimits runLimits:devices #6",
+        "runLimits runLimits:devices #7"
+      ]
+    },
+    "KOB-182": {
+      "why": "history:search with words and a project filter stops at unported!(\"withSearchIndex\") in the core's history module (#280): the search index is in krnl-store now (#293), but history does not search through it yet.",
+      "calls": [
+        "history history:search #5"
+      ]
+    },
+    "KOB-348": {
+      "why": "Today's backend in the verify skill serves no remote MCP: it answers 503 \"Remote MCP is not configured\". The core answers 401 for want of an agent key until KOB-181.",
+      "calls": [
+        "agentApi mcp:tools/list #1",
+        "agentApi mcp:tools/call #1",
+        "agentApi mcp:tools/call #2"
+      ]
+    },
+    "KOB-361": {
+      "why": "In the users script, members:mentionable lists the codex@rog agent (made by an earlier script) on the TS side, and the core leaves it out (.value[6]). T1.",
+      "calls": [
+        "users members:mentionable #1"
+      ]
+    }
+  }
+}
