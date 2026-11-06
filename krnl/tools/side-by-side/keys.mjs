@@ -27,10 +27,13 @@ const paired = (v) => {
   return v.pairingId;
 };
 
-/** A listing's rows with each hint as the key it is the end of, and its time as a time. */
+/** A listing's rows with each hint as the key it is the end of, and its time as a time. A hint is
+ *  the key's last four characters (keys.ts `key.slice(-4)`), so a longer one, the key itself
+ *  included, is never taken for a hint. */
 const listed = (v, s) => {
   for (const k of v) {
-    const whose = Object.entries(s.keys ?? {}).filter(([, key]) => key.endsWith(k.hint));
+    const hint = typeof k.hint === 'string' && k.hint.length === 4 ? k.hint : null;
+    const whose = hint ? Object.entries(s.keys ?? {}).filter(([, key]) => key.endsWith(hint)) : [];
     k.hint = whose.length === 1 ? `<hint of ${whose[0][0]}>` : `not one key's hint: ${k.hint}`;
     if (typeof k.createdAt === 'number') k.createdAt = '<time>';
   }
