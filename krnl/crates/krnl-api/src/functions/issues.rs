@@ -7,6 +7,10 @@
 //! at all inside a folder that shuts the caller out. What only happens with other people or agents (telling them,
 //! starting runs, claims, review rounds) keeps its place in the code as a comment, and the answers keep their full
 //! shape.
+//!
+//! The agent API makes and changes issues through the same member-level helpers as the app (`create_issue`,
+//! `update_issue`, `move_issue_for`, `check_item`, `comment_on`, and `lands_in`, `triage_is_on`, `valid_priority_of`
+//! and `shown` to check first), each taking the acting member, so an agent gets exactly the rules a person gets.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -43,7 +47,7 @@ pub const FUNCTIONS: Functions = &[
     ("issues:create", Run::Mutation(create)),
     ("issues:update", Run::Mutation(update)),
     ("issues:move", Run::Mutation(move_issue)),
-    ("issues:check", Run::Mutation(check_item)),
+    ("issues:check", Run::Mutation(check_done_when)),
     ("issues:triage", Run::Mutation(triage)),
     ("issues:comment", Run::Mutation(comment)),
     // Parts of the issue pages that are empty in a local, offline workspace: no GitHub, no review rounds
@@ -1035,13 +1039,14 @@ fn valid_assignee(
 /// Whether agents' issues wait for a person in this workspace: off unless an owner or admin turned it on
 /// in Settings (KOB-162, off by default since KOB-174).
 // TS: hub/convex/issues.ts:565 (triageIsOn)
-fn triage_is_on(r: &Read, workspace_id: &str) -> AppResult<bool> {
+pub(crate) fn triage_is_on(r: &Read, workspace_id: &str) -> AppResult<bool> {
     Ok(r.get(Table::Workspaces, workspace_id)?.and_then(|w| w.get("agentTriage").cloned()) == Some(Value::Bool(true)))
 }
 
 /// Where an issue someone files starts (KOB-126). An agent's finding waits in Triage for a person, as do findings
 /// filed under a parent still in Triage. With Triage off nothing waits.
-fn lands_in(me: &Doc, asked: &'static str, assigned: bool, parent: Option<&Doc>, triage: bool) -> &'static str {
+// TS: hub/convex/issues.ts:572 (landsIn)
+pub(crate) fn lands_in<'a>(me: &Doc, asked: &'a str, assigned: bool, parent: Option<&Doc>, triage: bool) -> &'a str {
     if !triage || (asked != "backlog" && asked != "todo") {
         return asked;
     }
@@ -1055,17 +1060,56 @@ fn lands_in(me: &Doc, asked: &'static str, assigned: bool, parent: Option<&Doc>,
     }
 }
 
-/// 0 (none) to 4 (low), whole numbers. Anything else is refused: bending 9 to 4 files an issue under a priority
-/// nobody chose.
-fn valid_priority(p: f64) -> AppResult<i64> {
+/// `validPriority`: 0 (none) to 4 (low), whole numbers. Anything else is refused: bending 9 to 4 or 2.5 to 3
+/// files an issue under a priority nobody chose. TS: issues.ts:644
+pub(crate) fn valid_priority(p: f64) -> AppResult<i64> {
     if p.fract() != 0.0 || !(0.0..=4.0).contains(&p) {
-        let shown = js_number_text(p);
-        return Err(bad(format!(
-            "priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got {}",
-            js_slice(&shown, 40)
-        )));
+        return Err(priority_refused(&js_number(p)));
     }
     Ok(p as i64)
+}
+
+/// `validPriority` of a value the agent API was sent, which may not be a number at all.
+/// TS: issues.ts:644
+// The agent API's issue writes (T5) call it; until they land only the tests do.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn valid_priority_of(p: &Value) -> AppResult<i64> {
+    match p.as_f64() {
+        Some(n) => valid_priority(n),
+        None => Err(priority_refused(p)),
+    }
+}
+
+fn priority_refused(p: &Value) -> AppError {
+    bad(format!(
+        "priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got {}",
+        shown(p)
+    ))
+}
+
+/// `shown`: a refused value, short enough to quote back in an error. A string is cut to 40 characters and
+/// then written as JSON; anything else is written as `JSON.stringify` writes it and then cut to 40.
+/// TS: issues.ts:640
+pub(crate) fn shown(x: &Value) -> String {
+    match x {
+        Value::String(s) => Value::String(js_slice(s, 40).to_owned()).to_string(),
+        other => js_slice(&js_json(other), 40).to_owned(),
+    }
+}
+
+/// `JSON.stringify` of a value sent as an argument, with numbers as JavaScript writes them. An object's
+/// fields come in name order, as serde_json keeps them, where JavaScript keeps the order they were sent in.
+fn js_json(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n.as_f64().map_or_else(|| n.to_string(), js_number_text),
+        Value::Array(items) => format!("[{}]", items.iter().map(js_json).collect::<Vec<_>>().join(",")),
+        Value::Object(o) => {
+            let fields: Vec<String> =
+                o.iter().map(|(k, x)| format!("{}:{}", Value::String(k.clone()), js_json(x))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        other => other.to_string(),
+    }
 }
 
 fn valid_date(d: Option<&str>) -> AppResult<Option<&str>> {
@@ -1106,33 +1150,39 @@ fn open_queue_job(issue: &Doc) -> bool {
     matches!(queue_state(issue), Some("queued" | "working" | "in_review"))
 }
 
-#[derive(Deserialize)]
+/// What an issue is filed with (TS `CreateIssueArgs`), as `issues:create` takes it.
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateArgs {
-    project_id: String,
+pub(crate) struct CreateIssueArgs {
+    pub(crate) project_id: String,
     #[serde(default, deserialize_with = "optional")]
-    folder_id: Option<String>,
-    title: String,
+    pub(crate) folder_id: Option<String>,
+    pub(crate) title: String,
     #[serde(default, deserialize_with = "optional")]
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    priority: Option<f64>,
+    pub(crate) priority: Option<f64>,
     #[serde(default, deserialize_with = "optional")]
-    assignee_id: Option<String>,
+    pub(crate) assignee_id: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    due_date: Option<String>,
+    pub(crate) due_date: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    labels: Option<Vec<String>>,
+    pub(crate) labels: Option<Vec<String>>,
+    /// Makes it a sub-issue of this issue, in the same project (KOB-127).
     #[serde(default, deserialize_with = "optional")]
-    parent_id: Option<String>,
+    pub(crate) parent_id: Option<String>,
 }
 
-/// Files an issue (issues.ts createIssue). Its number is the next this device may give in the project (per-device
-/// blocks, so two devices offline never give the same key), and the project's `nextIssueNumber` stays past it.
+/// What `create_issue` answers: the new issue's id, and its key (`LAU-12`).
+pub(crate) struct Created {
+    pub(crate) id: String,
+    pub(crate) key: String,
+}
+
 pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let a: CreateArgs = args(a)?;
+    let a: CreateIssueArgs = args(a)?;
     id_arg(&a.project_id, Table::Projects, "projectId")?;
     for (id, table, field) in [
         (&a.folder_id, Table::Folders, "folderId"),
@@ -1143,33 +1193,48 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             id_arg(id, table, field)?;
         }
     }
-    let asked = a.status.as_deref().map(status_arg).transpose()?;
+    if let Some(s) = &a.status {
+        status_arg(s)?;
+    }
     let project =
         w.get(Table::Projects, &a.project_id)?.ok_or_else(|| AppError::app("not_found", "No such project"))?;
+    let me = require_member(ctx, w, str_of(&project, "workspaceId"))?;
+    let Created { id, key } = create_issue(ctx, w, &me, &a)?;
+    Ok(json!({ "id": id, "key": key }))
+}
+
+/// Files an issue as a member (issues.ts createIssue), from the app or by an agent over the API. Its number is the
+/// next this device may give in the project (per-device blocks, so two devices offline never give the same key), and
+/// the project's `nextIssueNumber` stays past it.
+// TS: hub/convex/issues.ts:579 (createIssue)
+pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) -> AppResult<Created> {
+    let asked = a.status.as_deref().map(status_arg).transpose()?;
+    let found =
+        w.get(Table::Projects, &a.project_id)?.filter(|p| str_of(p, "workspaceId") == str_of(me, "workspaceId"));
+    let project = found.ok_or_else(|| AppError::app("not_found", "No such project"))?;
     let workspace_id = str_of(&project, "workspaceId").to_owned();
     let project_id = str_of(&project, "_id").to_owned();
-    let me = require_member(ctx, w, &workspace_id)?;
     // TS: hub/convex/issues.ts:582. A folder named must be one the caller can see, in this project, before the
     // caller's edit access is asked where the issue would go.
     if let Some(f) = &a.folder_id {
-        visible_folder(&access(ctx, w, &me), f, Some(&project_id))?;
+        visible_folder(&access(ctx, w, me), f, Some(&project_id))?;
     }
     let place = Place { project_id: Some(project_id.clone()), folder_id: a.folder_id.clone() };
-    assert_can_at(ctx, w, &me, &place, Feature::Issues, Level::Edit, "item")?;
+    assert_can_at(ctx, w, me, &place, Feature::Issues, Level::Edit, "item")?;
     let title = js_slice(js_trim(&a.title), 300);
     if title.is_empty() {
         return Err(bad("Give the issue a title"));
     }
     let assignee = valid_assignee(ctx, w, &project, a.folder_id.as_deref(), a.assignee_id.as_deref())?;
     let parent = match &a.parent_id {
-        Some(id) => Some(parent_for(ctx, w, &me, id, None, &project_id)?),
+        Some(id) => Some(parent_for(ctx, w, me, id, None, &project_id)?),
         None => None,
     };
     let status =
-        lands_in(&me, asked.unwrap_or("todo"), assignee.is_some(), parent.as_ref(), triage_is_on(w, &workspace_id)?);
+        lands_in(me, asked.unwrap_or("todo"), assignee.is_some(), parent.as_ref(), triage_is_on(w, &workspace_id)?);
     let priority = valid_priority(a.priority.unwrap_or(0.0))?;
     let due = valid_date(a.due_date.as_deref())?;
-    let labels = clean_labels(&a.labels.unwrap_or_default())?;
+    let labels = clean_labels(a.labels.as_deref().unwrap_or_default())?;
 
     let number = w.next_issue_number(&project_id)?;
     if f64_of(&project, "nextIssueNumber").is_none_or(|next| next < (number + 1) as f64) {
@@ -1182,7 +1247,7 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if status == "done" {
         doc.insert("completedAt", js_number(now_ms()));
     }
-    doc.insert("creatorId", json!(str_of(&me, "_id")));
+    doc.insert("creatorId", json!(str_of(me, "_id")));
     if let Some(d) = &a.description {
         doc.insert("description", json!(js_slice(d, 50000)));
     }
@@ -1208,41 +1273,45 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if let Some(p) = &parent {
         let parent_id = str_of(p, "_id");
         recount_children(w, Some(parent_id))?;
-        add_activity(w, parent_id, str_of(&me, "_id"), "change", &format!("added sub-issue {key}"))?;
+        add_activity(w, parent_id, str_of(me, "_id"), "change", &format!("added sub-issue {key}"))?;
     }
     // Telling the assignee (tellAssignee) and starting an agent's run come with the full port: no one is told of
     // their own assignment, and one local owner is the only person here.
-    Ok(json!({ "id": id, "key": key }))
+    Ok(Created { id, key })
 }
 
+/// A change to an issue (TS `UpdateIssueArgs`), as `issues:update` takes it: the issue, and each field to change.
+/// `None` leaves a field as it is; for the assignee, due date and parent, `Some(None)` clears it.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateArgs {
-    issue_id: String,
+pub(crate) struct UpdateIssueArgs {
+    pub(crate) issue_id: String,
     #[serde(default, deserialize_with = "optional")]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    description: Option<String>,
+    pub(crate) description: Option<String>,
+    /// The description revision the writer read. A save over a newer description is refused.
     #[serde(default, deserialize_with = "optional")]
-    description_revision: Option<f64>,
+    pub(crate) description_revision: Option<f64>,
     #[serde(default, deserialize_with = "optional")]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    priority: Option<f64>,
+    pub(crate) priority: Option<f64>,
     #[serde(default, deserialize_with = "nullable")]
-    assignee_id: Option<Option<String>>,
+    pub(crate) assignee_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable")]
-    due_date: Option<Option<String>>,
+    pub(crate) due_date: Option<Option<String>>,
     #[serde(default, deserialize_with = "optional")]
-    labels: Option<Vec<String>>,
+    pub(crate) labels: Option<Vec<String>>,
     #[serde(default, deserialize_with = "nullable")]
-    parent_id: Option<Option<String>>,
+    pub(crate) parent_id: Option<Option<String>>,
+    /// Closes a parent whose sub-issues are still open. Without it, that is refused.
     #[serde(default, deserialize_with = "optional")]
-    close_with_open_children: Option<bool>,
+    pub(crate) close_with_open_children: Option<bool>,
 }
 
 pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let a: UpdateArgs = args(a)?;
+    let a: UpdateIssueArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     for (id, table, field) in
         [(&a.assignee_id, Table::Members, "assigneeId"), (&a.parent_id, Table::Issues, "parentId")]
@@ -1256,24 +1325,33 @@ pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let issue = w.get(Table::Issues, &a.issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    update_issue(ctx, w, &me, &a, None)?;
+    update_issue(ctx, w, &me, &a, false, None)?;
     Ok(Value::Null)
 }
 
 /// A change of status alone, as a drag on the board and a triage decision make it.
-fn status_change(issue_id: &str, status: &str, close_with_open_children: bool) -> UpdateArgs {
-    UpdateArgs {
+fn status_change(issue_id: &str, status: &str, close_with_open_children: bool) -> UpdateIssueArgs {
+    UpdateIssueArgs {
         issue_id: issue_id.to_owned(),
         status: Some(status.to_owned()),
         close_with_open_children: close_with_open_children.then_some(true),
-        ..UpdateArgs::default()
+        ..UpdateIssueArgs::default()
     }
 }
 
-/// Changes an issue (issues.ts updateIssue). Each visible change is a line on its activity; `status_note` says what
-/// the line for a status change says instead of "moved it from … to …".
+/// Changes an issue as a member (issues.ts updateIssue), from the app or by an agent over the API. Each visible
+/// change is a line on its activity; `status_note` says what the line for a status change says instead of "moved it
+/// from … to …". `from_queue` is the work queue's own move (workQueue.ts): it may move a queued issue, and close one
+/// whatever its sub-issues say.
 // TS: hub/convex/issues.ts:687
-fn update_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>) -> AppResult<()> {
+pub(crate) fn update_issue(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &UpdateIssueArgs,
+    from_queue: bool,
+    status_note: Option<String>,
+) -> AppResult<()> {
     let to_status = a.status.as_deref().map(status_arg).transpose()?;
     let found = w.get(Table::Issues, &a.issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
     let issue = found.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
@@ -1287,7 +1365,7 @@ fn update_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &UpdateArgs, status_note: Opt
 
     let new_status = to_status.filter(|s| *s != was);
     let reassigns = a.assignee_id.as_ref().is_some_and(|to| to.as_deref() != opt_str(&issue, "assigneeId"));
-    if open_queue_job(&issue) && (new_status.is_some() || reassigns) {
+    if open_queue_job(&issue) && !from_queue && (new_status.is_some() || reassigns) {
         return Err(conflict("Use Work queue to claim, review or cancel this issue"));
     }
     // A live claim lets only its holder or a person move the issue (lib/claims.ts assertMayMoveClaimed). A person
@@ -1325,7 +1403,12 @@ fn update_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &UpdateArgs, status_note: Opt
     }
     // An agent may not close an issue whose latest review round left blocking findings (reviews.ts
     // assertNoBlockingFindings). Review rounds come with the reviews module's port. TS: hub/convex/issues.ts:717
-    if new_status.is_some_and(is_closed) && !is_closed(was) && !a.close_with_open_children.unwrap_or(false) {
+    // The work queue closes what its review accepted, whatever the sub-issues say.
+    if new_status.is_some_and(is_closed)
+        && !is_closed(was)
+        && !from_queue
+        && !a.close_with_open_children.unwrap_or(false)
+    {
         assert_may_close(w, &issue, &key)?;
     }
 
@@ -1520,8 +1603,7 @@ fn reorder(w: &Write, issue: &Doc, status: &str, above: Option<&Doc>) -> AppResu
     Ok(())
 }
 
-/// Drag on the board (issues.ts moveIssueFor): into a column, just below the card `before` or just above the card
-/// `after`.
+/// Drag on the board: into a column, between two cards.
 pub fn move_issue(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let MoveArgs { issue_id, status, before, after } = args(a)?;
     id_arg(&issue_id, Table::Issues, "issueId")?;
@@ -1533,32 +1615,49 @@ pub fn move_issue(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let issue = w.get(Table::Issues, &issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    move_issue_for(ctx, w, &me, &issue, status, before.as_deref(), after.as_deref())?;
+    Ok(Value::Null)
+}
+
+/// Puts an issue in a column (issues.ts moveIssueFor), just below the card `before` or just above the card `after`,
+/// as a drag on the board does. The app and the agent API both move cards with it.
+// TS: hub/convex/issues.ts:1088 (moveIssueFor)
+pub(crate) fn move_issue_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    issue: &Doc,
+    status: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> AppResult<()> {
+    let issue_id = str_of(issue, "_id");
     // TS: hub/convex/issues.ts:1097
-    need_at(ctx, w, &me, &issue, Level::Edit, "issue")?;
-    let above = before.as_deref().map(|id| beside(w, &issue, id, status)).transpose()?;
-    let below = after.as_deref().map(|id| beside(w, &issue, id, status)).transpose()?;
-    let stays = status == str_of(&issue, "status");
+    need_at(ctx, w, me, issue, Level::Edit, "issue")?;
+    let above = before.map(|id| beside(w, issue, id, status)).transpose()?;
+    let below = after.map(|id| beside(w, issue, id, status)).transpose()?;
+    let stays = status == str_of(issue, "status");
     if !stays {
-        update_issue(ctx, w, &me, &status_change(&issue_id, status, false), None)?;
+        update_issue(ctx, w, me, &status_change(issue_id, status, false), false, None)?;
     }
     // A filtered board shows only some cards, so the cards dropped between may have hidden ones between them. The card
     // goes right after the one above (or right before the one below), between it and its real neighbour, so it never
     // lands on a hidden card's rank.
     let (upper, lower) = match (above, below) {
         (Some(above), _) => {
-            let next = neighbour(w, &issue, &above, true)?;
+            let next = neighbour(w, issue, &above, true)?;
             (Some(above), next)
         }
-        (None, Some(below)) => (neighbour(w, &issue, &below, false)?, Some(below)),
-        (None, None) => return Ok(Value::Null),
+        (None, Some(below)) => (neighbour(w, issue, &below, false)?, Some(below)),
+        (None, None) => return Ok(()),
     };
-    let at = rank_of(&issue);
+    let at = rank_of(issue);
     let fits = |rank: f64| {
         upper.as_ref().is_none_or(|u| rank_of(u) < rank) && lower.as_ref().is_none_or(|l| rank < rank_of(l))
     };
     // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
     if stays && fits(at) {
-        return Ok(Value::Null);
+        return Ok(());
     }
     let rank = match (&upper, &lower) {
         (Some(u), Some(l)) => (rank_of(u) + rank_of(l)) / 2.0,
@@ -1567,12 +1666,12 @@ pub fn move_issue(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     };
     // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
     if fits(rank) {
-        w.patch(Table::Issues, &issue_id, fields(json!({ "rank": js_number(rank) })))?;
+        w.patch(Table::Issues, issue_id, fields(json!({ "rank": js_number(rank) })))?;
     } else {
-        reorder(w, &issue, status, upper.as_ref())?;
+        reorder(w, issue, status, upper.as_ref())?;
     }
-    touch_issue(w, &issue_id)?;
-    Ok(Value::Null)
+    touch_issue(w, issue_id)?;
+    Ok(())
 }
 
 /* ------------------------------------------------------------------ "Done when" */
@@ -1722,15 +1821,34 @@ struct CheckArgs {
     reference: Option<String>,
 }
 
-/// Ticks or unticks one item of an issue's "Done when" list (issues.ts checkItem). `text` is the item as the ticker
-/// saw it, so a description edited meanwhile is caught rather than the wrong item ticked.
-pub fn check_item(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let a: CheckArgs = args(a)?;
-    id_arg(&a.issue_id, Table::Issues, "issueId")?;
-    let issue = w.get(Table::Issues, &a.issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
+/// One item to tick or untick (the `a` of issues.ts checkItem): its place in the list, its words as the ticker saw
+/// them, whether it is done, and what proves it, such as a pull request.
+pub(crate) struct CheckItemArgs {
+    pub(crate) index: f64,
+    pub(crate) text: String,
+    pub(crate) done: bool,
+    pub(crate) reference: Option<String>,
+}
+
+/// `issues:check`: ticks or unticks one item of an issue's "Done when" list.
+pub fn check_done_when(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let CheckArgs { issue_id, index, text, done, reference } = args(a)?;
+    id_arg(&issue_id, Table::Issues, "issueId")?;
+    let issue = w.get(Table::Issues, &issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    check_item(ctx, w, &me, &issue_id, &CheckItemArgs { index, text, done, reference })?;
+    Ok(Value::Null)
+}
+
+/// Ticks or unticks one item of an issue's "Done when" list as a member (issues.ts checkItem), from the app or by an
+/// agent over the API. `text` is the item as the ticker saw it, so a description edited meanwhile is caught rather
+/// than the wrong item ticked.
+// TS: hub/convex/issues.ts:312 (checkItem)
+pub(crate) fn check_item(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, a: &CheckItemArgs) -> AppResult<()> {
+    let found = w.get(Table::Issues, issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
+    let issue = found.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     // TS: hub/convex/issues.ts:320
-    need_at(ctx, w, &me, &issue, Level::Edit, "issue")?;
+    need_at(ctx, w, me, &issue, Level::Edit, "issue")?;
     let items = checklist_of(opt_str(&issue, "description"));
     if items.is_empty() {
         return Err(bad("This issue has no \"Done when\" list to tick"));
@@ -1753,12 +1871,12 @@ pub fn check_item(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         None => !a.done,
     };
     if unchanged {
-        return Ok(Value::Null);
+        return Ok(());
     }
     let shown = reference.filter(|r| !r.is_empty());
     let mut next: Vec<Value> = ticks.iter().filter(|t| tick_text(t) != Some(item)).cloned().collect();
     if a.done {
-        let mut t = json!({ "at": js_number(now_ms()), "by": str_of(&me, "_id"), "text": item });
+        let mut t = json!({ "at": js_number(now_ms()), "by": str_of(me, "_id"), "text": item });
         if let Some(r) = shown {
             t["ref"] = json!(r);
         }
@@ -1766,7 +1884,7 @@ pub fn check_item(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     w.patch(
         Table::Issues,
-        &a.issue_id,
+        issue_id,
         fields(json!({ "ticks": if next.is_empty() { Value::Null } else { Value::Array(next) } })),
     )?;
     let words = plain_item(item);
@@ -1777,8 +1895,8 @@ pub fn check_item(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         (true, None) => format!("ticked {quoted}"),
         (false, _) => format!("unticked {quoted}"),
     };
-    add_activity(w, &a.issue_id, str_of(&me, "_id"), "change", &body)?;
-    Ok(Value::Null)
+    add_activity(w, issue_id, str_of(me, "_id"), "change", &body)?;
+    Ok(())
 }
 
 /* ------------------------------------------------------------------ triage */
@@ -1837,9 +1955,16 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         ("accept", _) => {
             let note = format!("accepted it into {} with {key}", status_label(accept_into));
             for c in &waiting {
-                update_issue(ctx, w, &me, &status_change(str_of(c, "_id"), accept_into, false), Some(note.clone()))?;
+                update_issue(
+                    ctx,
+                    w,
+                    &me,
+                    &status_change(str_of(c, "_id"), accept_into, false),
+                    false,
+                    Some(note.clone()),
+                )?;
             }
-            update_issue(ctx, w, &me, &status_change(issue_id, accept_into, false), None)?;
+            update_issue(ctx, w, &me, &status_change(issue_id, accept_into, false), false, None)?;
         }
         ("decline", _) => {
             let reason = js_slice(js_trim(a.reason.as_deref().unwrap_or_default()), 500);
@@ -1852,11 +1977,12 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                     w,
                     &me,
                     &status_change(str_of(c, "_id"), "canceled", false),
+                    false,
                     Some(format!("declined it with {key}: {reason}")),
                 )?;
             }
             let note = Some(format!("declined it: {reason}"));
-            update_issue(ctx, w, &me, &status_change(issue_id, "canceled", true), note)?;
+            update_issue(ctx, w, &me, &status_change(issue_id, "canceled", true), false, note)?;
         }
         (_, duplicate_of) => {
             let found = w
@@ -1881,6 +2007,7 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                 w,
                 &me,
                 &status_change(issue_id, "canceled", true),
+                false,
                 Some(format!("closed it as a duplicate of {original_key}")),
             )?;
             w.patch(Table::Issues, issue_id, fields(json!({ "duplicateOf": original_id })))?;
@@ -1905,22 +2032,30 @@ struct CommentArgs {
     body: String,
 }
 
-/// A comment on an issue's activity (issues.ts commentOn).
 pub fn comment(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let CommentArgs { issue_id, body } = args(a)?;
     id_arg(&issue_id, Table::Issues, "issueId")?;
     let issue = w.get(Table::Issues, &issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    comment_on(ctx, w, &me, &issue_id, &body)?;
+    Ok(Value::Null)
+}
+
+/// A comment on an issue's activity as a member (issues.ts commentOn), from the app or by an agent over the API.
+// TS: hub/convex/issues.ts:1119 (commentOn)
+pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &str) -> AppResult<()> {
+    let found = w.get(Table::Issues, issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
+    let issue = found.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     // TS: hub/convex/issues.ts:1122
-    need_at(ctx, w, &me, &issue, Level::Comment, "issue")?;
-    let text = js_slice(js_trim(&body), 20000);
+    need_at(ctx, w, me, &issue, Level::Comment, "issue")?;
+    let text = js_slice(js_trim(body), 20000);
     if text.is_empty() {
         return Err(bad("Write something first"));
     }
-    add_activity(w, &issue_id, str_of(&me, "_id"), "comment", text)?;
+    add_activity(w, issue_id, str_of(me, "_id"), "comment", text)?;
     // Telling those it mentions, its assignee and whoever filed it, and summoning mentioned agents, come with the
     // full port: no one is told of their own comment, and one local owner is the only person here.
-    Ok(Value::Null)
+    Ok(())
 }
 
 /* ------------------------------------------------------------------ what the issue pages ask of other modules */
@@ -2022,6 +2157,64 @@ pub fn issue_pins(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `validPriority` and `shown` say of values the agent API may send, as today's code says it.
+    #[test]
+    fn a_priority_that_is_not_a_whole_number_from_0_to_4_is_refused_quoting_it() {
+        let refused = |p: Value| match valid_priority_of(&p) {
+            Err(AppError::App { code: "bad_request", message }) => message.rsplit("; got ").next().unwrap().to_owned(),
+            other => panic!("{p}: {other:?}"),
+        };
+        assert_eq!(valid_priority_of(&json!(3)).unwrap(), 3);
+        assert_eq!(valid_priority_of(&json!(0.0)).unwrap(), 0);
+        assert_eq!(refused(json!(2.5)), "2.5");
+        assert_eq!(refused(json!(9)), "9");
+        assert_eq!(refused(json!("high")), r#""high""#);
+        assert_eq!(refused(json!("x".repeat(50))), format!("\"{}\"", "x".repeat(40)));
+        assert_eq!(refused(json!(true)), "true");
+        assert_eq!(refused(Value::Null), "null");
+        assert_eq!(refused(json!([1.0, "a"])), r#"[1,"a"]"#);
+        assert_eq!(refused(json!({ "p": 2 })), r#"{"p":2}"#);
+        assert_eq!(refused(json!(["y".repeat(50)])), format!("[\"{}", "y".repeat(38)));
+    }
+
+    /// The work queue's own moves (`fromQueue`, issues.ts:692): only they move a queued issue, and they close one
+    /// whatever its sub-issues say.
+    #[test]
+    fn only_the_work_queue_moves_a_queued_issue_and_closes_it_with_open_sub_issues() {
+        let w = crate::functions::world::World::new("from-queue");
+        let p = w.put(
+            Table::Projects,
+            json!({ "workspaceId": w.ws, "name": "Launch", "key": "LAU", "color": "#111", "status": "active",
+                    "nextIssueNumber": 3, "order": 1 }),
+        );
+        let issue = |number: i64, extra: Value| {
+            let mut row = json!({ "workspaceId": w.ws, "projectId": p, "number": number, "title": "Fix login",
+                                  "status": "todo", "priority": 0, "creatorId": w.me, "labels": [], "rank": 1024 * number });
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            w.put(Table::Issues, row)
+        };
+        let queued = issue(1, json!({ "workQueue": { "state": "queued" } }));
+        issue(2, json!({ "parentId": queued }));
+        let me = w.app.store.read(|r| r.get(Table::Members, &w.me)).unwrap().unwrap();
+        let ctx = Ctx::new(&w.app, &w.owner);
+        let change = |status: &str, from_queue: bool| {
+            let a = status_change(&queued, status, false);
+            w.app.store.write(|t| Ok(update_issue(&ctx, t, &me, &a, from_queue, None))).unwrap()
+        };
+        let refused = |r: AppResult<()>| match r {
+            Err(AppError::App { code: "conflict", message }) => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(change("in_progress", false)), "Use Work queue to claim, review or cancel this issue");
+        change("in_progress", true).unwrap();
+        change("done", true).unwrap();
+        let row = w.app.store.read(|r| r.get(Table::Issues, &queued)).unwrap().unwrap();
+        assert_eq!(row["status"], json!("done"));
+        // Anyone else is held to the open sub-issue.
+        w.patch(Table::Issues, &queued, json!({ "status": "in_progress", "workQueue": null }));
+        assert!(refused(change("done", false)).contains("1 open sub-issue"));
+    }
 
     #[test]
     fn labels_order_as_locale_compare() {
