@@ -8,7 +8,7 @@ use krnl_store::{Doc, Order};
 use serde_json::{json, Value};
 
 use super::{is_snoozed, wake, OPEN_LIMIT, STALE_AFTER_MS};
-use crate::functions::world::{person, World};
+use crate::functions::world::World;
 use crate::functions::{fields, now_ms, str_of};
 use crate::Identity;
 

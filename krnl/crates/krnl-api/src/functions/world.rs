@@ -9,7 +9,7 @@ use krnl_store::Store;
 use serde_json::{json, Value};
 
 use super::{fields, find, now_ms, Run};
-use crate::rpc::Ctx;
+use crate::rpc::{ActionCtx, Ctx};
 use crate::{App, Identity};
 
 pub(crate) struct World {
@@ -50,10 +50,11 @@ impl World {
     }
 
     /// A call by `who`, as /api/rpc runs it: a query in a snapshot, a mutation in its own
-    /// transaction, rolled back when it fails.
+    /// transaction, rolled back when it fails, an action outside any.
     pub(crate) fn call(&self, who: &Identity, path: &str, a: Value) -> AppResult<Value> {
         let ctx = Ctx::new(&self.app, who);
-        let run = find(path, "query").or_else(|| find(path, "mutation")).unwrap_or_else(|| panic!("{path}"));
+        let run =
+            ["query", "mutation", "action"].into_iter().find_map(|k| find(path, k)).unwrap_or_else(|| panic!("{path}"));
         match run {
             Run::Query(q) => self.app.store.read(|r| Ok(q(&ctx, r, a).map(Visible::into_inner))).unwrap(),
             Run::Mutation(m) => {
@@ -62,6 +63,7 @@ impl World {
                     Err(e) => AppError::Internal(e),
                 })
             }
+            Run::Action(f) => f(&ActionCtx::new(&self.app, Some(who)), a),
         }
     }
 

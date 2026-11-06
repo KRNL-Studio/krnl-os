@@ -14,9 +14,8 @@ use super::args::{args, id_arg, no_args, optional};
 use super::js::truthy;
 use super::{fields, str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, assert_can_at, assert_open, current_members, directory_of, in_workspace, perms_for,
-    require_member, seen_member, viewer_for, viewer_of, visible_folder, visible_project_ids, Feature, Level, Perms,
-    Place, FOLDER_LIMIT,
+    access, ask_page, assert_open, current_members, directory_of, in_workspace, perms_for, require_member, seen_member,
+    viewer_for, viewer_of, visible_project_ids, Level, Perms, FOLDER_LIMIT,
 };
 use crate::rpc::{Ctx, Reply};
 
