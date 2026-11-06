@@ -16,6 +16,7 @@ use crate::access::{
 use crate::functions::agent_dispatch::sha256_hex;
 use crate::functions::agent_hooks::on_issue_of_another;
 use crate::functions::js::{js_number, js_slice, truthy};
+use crate::functions::keys::new_secret;
 use crate::functions::notify::{notify, Notice};
 use crate::functions::run_policy::{refuse_moved_run, run_level_of, RunLevel};
 use crate::functions::runs::{
@@ -29,11 +30,6 @@ use crate::rpc::Ctx;
 // TS: hub/convex/agentApi.ts:122
 fn clip<'a>(a: &'a Args, k: &str, max: usize) -> AppResult<Option<&'a str>> {
     Ok(str(a, k, usize::MAX)?.map(|s| js_slice(s, max)))
-}
-
-// TS: hub/convex/keys.ts:20
-fn new_secret(_prefix: &str) -> AppResult<String> {
-    krnl_core::unported!("keys:newSecret");
 }
 
 // TS: hub/convex/agentApi.ts:1013
@@ -270,8 +266,8 @@ fn withhold(w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
 
 // TS: hub/convex/agentApi.ts:1159
 fn reissue_claim(w: &Write, run: &Doc, hold: bool) -> AppResult<Value> {
-    let token = new_secret("atlasrun_")?;
-    let release = if hold && truthy(run.get("foreignHold")) { Some(new_secret("atlasrel_")?) } else { None };
+    let token = new_secret("atlasrun_");
+    let release = if hold && truthy(run.get("foreignHold")) { Some(new_secret("atlasrel_")) } else { None };
     let mut patch = fields(json!({ "tokenHash": sha256_hex(&token) }));
     if let Some(release) = &release {
         patch.insert("releaseHash".into(), json!(sha256_hex(release)));
@@ -485,9 +481,9 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         return Ok(shown.map(|_| json!({ "won": false, "status": "queued" })));
     }
     let device = clip(a, "device", 60)?.ok_or_else(|| fail("bad_request", "device is required"))?;
-    let token = new_secret("atlasrun_")?;
+    let token = new_secret("atlasrun_");
     let release = if a.get("hold") == Some(&Value::Bool(true)) && foreign_run(&run, &key) {
-        Some(new_secret("atlasrel_")?)
+        Some(new_secret("atlasrel_"))
     } else {
         None
     };
