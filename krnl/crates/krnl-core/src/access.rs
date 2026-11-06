@@ -110,17 +110,25 @@ impl<T, I: Iterator<Item = T>> Walk<I> {
         Walk { rows }
     }
 
-    /// Up to `n` rows the viewer may see, checking each as it walks, and whether more may follow.
+    /// Only the rows `keep` says yes to, still a walk, as a query's `.filter` reads: a page's size
+    /// never counts the rows it leaves out.
+    pub fn filter(self, keep: impl FnMut(&T) -> bool) -> Walk<impl Iterator<Item = T>> {
+        Walk { rows: self.rows.filter(keep) }
+    }
+
+    /// Up to `n` rows the viewer may see, checking each as it walks, and whether another the viewer
+    /// may see follows. As today's `takeVisible`, the page is only cut short by a row that passed
+    /// its check, so one more row is checked once the page is full.
     pub fn visible_page(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize) -> (Vec<Visible<T>>, bool) {
         let mut page = Vec::with_capacity(n.min(256));
-        let mut rows = self.rows;
-        for row in rows.by_ref() {
+        for row in self.rows {
+            if !policy.may_view(viewer, &row) {
+                continue;
+            }
             if page.len() == n {
                 return (page, true);
             }
-            if policy.may_view(viewer, &row) {
-                page.push(Visible { value: row });
-            }
+            page.push(Visible { value: row });
         }
         (page, false)
     }
@@ -164,6 +172,22 @@ mod tests {
         let (page, more) = Walk::new(1..=10u32).visible_page(&viewer(), &even, 3);
         assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![2, 4, 6]);
         assert!(more);
+    }
+
+    #[test]
+    fn a_filtered_walk_fills_its_page_from_the_rows_it_keeps() {
+        let all = |_: &Viewer, _: &u32| true;
+        let (page, more) = Walk::new(1..=10u32).filter(|n| n % 3 == 0).visible_page(&viewer(), &all, 2);
+        assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![3, 6]);
+        assert!(more);
+    }
+
+    #[test]
+    fn a_full_page_followed_only_by_refused_rows_is_the_end() {
+        let small = |_: &Viewer, n: &u32| *n <= 3;
+        let (page, more) = Walk::new(1..=10u32).visible_page(&viewer(), &small, 3);
+        assert_eq!(page.len(), 3);
+        assert!(!more);
     }
 
     #[test]

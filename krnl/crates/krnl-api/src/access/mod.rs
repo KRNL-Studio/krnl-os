@@ -7,13 +7,17 @@
 //!   and who decides for it.
 //! - `folders.rs`: who a folder lets in.
 //! - `reach.rs`: `access(ctx, r, m)`, everything one member may reach for the length of one call.
+//! - `directory.rs`: who a guest may see in the workspace's directory (lib/directory.ts).
+//! - `proof.rs`: those answers as the proofs a reply is made of.
 //!
 //! What a call reads here it keeps for the rest of the call and never reads again (`Memo`), as
 //! today's backend does (`perRequest`, keyed on `ctx.db`), so a mutation that changes access sees the
 //! access it began with, on both backends.
 
+mod directory;
 mod folders;
 mod perms;
+mod proof;
 mod reach;
 mod runs;
 #[cfg(test)]
@@ -29,8 +33,10 @@ use krnl_store::{Doc, Order, Read};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use directory::*;
 pub use folders::*;
 pub use perms::*;
+pub use proof::*;
 pub use reach::*;
 pub use runs::*;
 
