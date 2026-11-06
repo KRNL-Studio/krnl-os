@@ -23,6 +23,11 @@ mod boot;
 mod channels;
 mod chat;
 pub(crate) mod client_errors;
+mod doc_content;
+mod doc_mentions;
+mod docs;
+mod docs_node;
+mod knowledge;
 mod many;
 mod notify;
 mod scan;
@@ -35,6 +40,8 @@ pub(crate) use chat::is_deleted;
 mod inbox;
 mod issues;
 mod presence;
+mod prosemirror;
+mod revision_maintenance;
 #[cfg(test)]
 mod threads;
 #[cfg(test)]
@@ -79,13 +86,22 @@ const MODULES: &[Functions] = &[
     boot::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    docs::FUNCTIONS,
     inbox::FUNCTIONS,
     issues::FUNCTIONS,
     presence::FUNCTIONS,
+    prosemirror::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] = &[agents::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[
+    agents::JOBS,
+    docs_node::JOBS,
+    inbox::JOBS,
+    prosemirror::JOBS,
+    revision_maintenance::JOBS,
+    crate::scheduler::TEST_JOBS,
+];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.
