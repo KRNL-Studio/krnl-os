@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::digest::{digest_item, DIGEST_NAMED, PREVIEW_MAX};
 use super::report::{answer, report_at, CLIENT_ERRORS_PER_MINUTE, SERVER_REPORTS_PER_MINUTE};
 use super::scrub::MESSAGE_LIMIT;
-use super::{clean_message, clean_route, record, rows, Report, MAX_CLIENT_ERRORS};
+use super::{clean_message, clean_route, fingerprint_of, record, rows, Report, MAX_CLIENT_ERRORS};
 use crate::functions::{fields, find, now_ms, str_of, Run};
 use crate::rpc::Ctx;
 use crate::{App, Identity};
@@ -159,15 +159,22 @@ fn a_report_names_a_workspace_only_when_the_reporter_is_a_member_of_it() {
     );
 }
 
+/// The `i`th old row's message, with no digits, so each has a fingerprint of its own.
+fn old(i: usize) -> String {
+    let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
+    format!("old {}{}{}", letter(i / 676), letter(i / 26), letter(i))
+}
+
 /// As clientErrors.test.ts's, with the old rows ones a digest has told owners of: until the digest
-/// is ported, a row nobody has been told of is never pushed out (the next test).
+/// is ported, a row nobody has been told of is never pushed out (the next test). Its rows carry the
+/// fingerprints `record` makes, so the one seen again is that row and not a new one.
 #[test]
 fn only_the_newest_1000_rows_are_kept() {
     let app = app("newest");
     put_rows(
         &app,
         (1..=MAX_CLIENT_ERRORS).map(|i| {
-            json!({ "source": "browser", "fingerprint": format!("old-{i}"), "message": format!("old {i}"),
+            json!({ "source": "browser", "fingerprint": fingerprint_of("browser", None, &old(i), "/"), "message": old(i),
                     "route": "/", "firstSeen": i, "lastSeen": i, "count": 1, "told": true })
         }),
     );
@@ -175,14 +182,17 @@ fn only_the_newest_1000_rows_are_kept() {
     let kept = messages(&app);
     assert_eq!(kept.len(), MAX_CLIENT_ERRORS);
     assert!(kept.iter().any(|m| m == "brand new"));
-    assert!(!kept.iter().any(|m| m == "old 1"));
-    assert!(kept.iter().any(|m| m == "old 2"));
-    // Seen again, an old row is no longer the oldest.
-    report(&app, json!({ "message": "old 2", "route": "/" }));
+    assert!(!kept.contains(&old(1)));
+    assert!(kept.contains(&old(2)));
+    // Seen again, an old row is no longer the oldest: the same row, counted twice, waiting to be told.
+    report(&app, json!({ "message": old(2), "route": "/" }));
     report(&app, json!({ "message": "another new one" }));
-    let after = messages(&app);
+    let after = saved(&app);
     assert_eq!(after.len(), MAX_CLIENT_ERRORS);
-    assert!(!after.iter().any(|m| m == "old 3"));
+    let seen: Vec<&Doc> = after.iter().filter(|r| str_of(r, "message") == old(2)).collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0]["count"].as_f64(), &seen[0]["told"]), (Some(2.0), &json!(false)));
+    assert!(!after.iter().any(|r| str_of(r, "message") == old(3)));
 }
 
 #[test]
