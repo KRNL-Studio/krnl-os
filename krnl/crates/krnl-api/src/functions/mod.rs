@@ -23,10 +23,15 @@ mod boot;
 mod channels;
 mod chat;
 pub(crate) mod client_errors;
+mod colors;
 mod many;
 mod notify;
+mod project_keys;
+mod projects;
 mod scan;
 mod session_route;
+mod users;
+mod workspaces;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
@@ -82,6 +87,9 @@ const MODULES: &[Functions] = &[
     inbox::FUNCTIONS,
     issues::FUNCTIONS,
     presence::FUNCTIONS,
+    projects::FUNCTIONS,
+    users::FUNCTIONS,
+    workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 

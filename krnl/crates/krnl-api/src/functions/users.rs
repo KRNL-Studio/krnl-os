@@ -1,0 +1,156 @@
+//! Who I am (hub/convex/users.ts): the account the sign-in names, its Terms and its name.
+
+use krnl_core::access::{check, Viewer, Visible};
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::{Doc, Order, Read, Write};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::args::{args, no_args, optional};
+use super::js::{js_slice, js_trim};
+use super::{fields, now_ms, str_of, Functions, Run};
+use crate::access::{require_user, take, viewer_of};
+use crate::rpc::{Ctx, Reply};
+
+pub const FUNCTIONS: Functions = &[
+    ("users:me", Run::Query(users_me)),
+    ("users:ensure", Run::Mutation(users_ensure)),
+    ("users:acceptTerms", Run::Mutation(accept_terms)),
+    ("users:rename", Run::Mutation(rename)),
+];
+
+/// The Terms' version (hub/shared/legal.ts `TERMS_VERSION`).
+const TERMS_VERSION: f64 = 1.0;
+
+/// One's own row.
+fn own(v: &Viewer, d: &Doc) -> bool {
+    str_of(d, "_id") == v.user_id
+}
+
+pub fn users_me(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    no_args(a)?;
+    let Some(user) = ctx.user(r)? else { return Ok(Visible::empty()) };
+    let viewer = viewer_of(r, &user)?;
+    Ok(check(&viewer, user, &own).map(|u| u.map(Value::Object)).unwrap_or_else(Visible::empty))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnsureArgs {
+    #[serde(default, deserialize_with = "optional")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    email: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    avatar_url: Option<String>,
+}
+
+/// The part of an email before the `@`, if it is not empty.
+fn local_part(email: &str) -> Option<String> {
+    email.split('@').next().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Called once the app has a session: creates or refreshes the user row. Identity always comes from
+/// the sign-in; the app's hint is only a display name.
+pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let hint: EnsureArgs = args(a)?;
+    let id = ctx.identity;
+    // A local identity has no given and family name, and no picture.
+    let name = Some(id.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| hint.name.as_deref().map(|n| js_slice(js_trim(n), 60).to_owned()).filter(|n| !n.is_empty()))
+        .or_else(|| local_part(&id.email))
+        .or_else(|| hint.email.as_deref().and_then(local_part))
+        .unwrap_or_else(|| "Someone".into());
+    let email = Some(id.email.clone()).filter(|e| !e.is_empty()).or(hint.email);
+    let avatar = hint.avatar_url.filter(|u| u.starts_with("https://"));
+    if let Some(existing) = ctx.user(w)? {
+        let mut patch = Doc::new();
+        if let Some(e) = &email {
+            if existing.get("email").and_then(Value::as_str) != Some(e) {
+                patch.insert("email".into(), json!(e));
+            }
+        }
+        if let Some(a) = &avatar {
+            if existing.get("avatarUrl").and_then(Value::as_str) != Some(a) {
+                patch.insert("avatarUrl".into(), json!(a));
+            }
+        }
+        if str_of(&existing, "name") == "Someone" && name != "Someone" {
+            patch.insert("name".into(), json!(name));
+        }
+        if !patch.is_empty() {
+            w.patch(Table::Users, str_of(&existing, "_id"), patch)?;
+        }
+        return Ok(existing["_id"].clone());
+    }
+    // TS: users.ts:51 moves an account last signed in through the hosted app's former sign-in, but
+    // only for an email the signed token vouches for (`emailVerified`). A local identity carries no
+    // such token, so that never applies here.
+    let mut doc = fields(json!({ "tokenIdentifier": id.token_identifier, "name": name }));
+    if let Some(e) = email {
+        doc.insert("email".into(), json!(e));
+    }
+    if let Some(a) = avatar {
+        doc.insert("avatarUrl".into(), json!(a));
+    }
+    Ok(json!(w.insert(Table::Users, doc)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermsArgs {
+    version: f64,
+}
+
+/// Accepting the Terms (KOB-16): the version is kept on the account, with the time. Only the current
+/// version is accepted, so an old window cannot record an older one.
+fn accept_terms(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let TermsArgs { version } = args(a)?;
+    let user = require_user(ctx, w)?;
+    if version != TERMS_VERSION {
+        return Err(AppError::app(
+            "bad_request",
+            "These Terms have changed. Reload the page to read the current ones.",
+        ));
+    }
+    let accepted = user.get("terms").and_then(|t| t.get("version")).and_then(Value::as_f64);
+    if accepted != Some(version) {
+        w.patch(Table::Users, str_of(&user, "_id"), fields(json!({ "terms": { "version": 1, "at": now_ms() } })))?;
+    }
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameArgs {
+    name: String,
+}
+
+fn rename(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let RenameArgs { name } = args(a)?;
+    let user = require_user(ctx, w)?;
+    let clean = js_slice(js_trim(&name), 60);
+    if clean.is_empty() {
+        return Err(AppError::app("bad_request", "Name cannot be empty"));
+    }
+    let user_id = str_of(&user, "_id");
+    w.patch(Table::Users, user_id, fields(json!({ "name": clean })))?;
+    // The name people see in every workspace stays in step.
+    let rows = take(w.scan(Table::Members, &[("userId", json!(user_id))], Order::Asc, None)?, 200, |_| true);
+    for m in rows {
+        w.patch(Table::Members, str_of(&m, "_id"), fields(json!({ "name": clean })))?;
+    }
+    Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hint_email_names_someone_with_no_other_name() {
+        assert_eq!(local_part("bea@example.com").as_deref(), Some("bea"));
+        assert_eq!(local_part("@example.com"), None);
+    }
+}

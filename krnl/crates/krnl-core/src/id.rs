@@ -50,6 +50,7 @@ tables! {
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
     Projects = 10012 => "projects",
+    RetiredKeys = 10290 => "retiredKeys",
     Runs = 10014 => "runs",
     Users = 10016 => "users",
     Workspaces = 10017 => "workspaces",
