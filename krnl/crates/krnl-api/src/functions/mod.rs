@@ -20,13 +20,25 @@ mod agent_dispatch;
 mod agent_limits;
 mod agents;
 mod boot;
+mod channels;
 mod chat;
+pub(crate) mod client_errors;
+mod many;
+mod notify;
+mod scan;
+mod session_route;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+mod inbox;
 mod issues;
+mod presence;
+#[cfg(test)]
+mod threads;
+#[cfg(test)]
+pub(crate) mod world;
 
 use krnl_core::{AppResult, Table};
 use krnl_store::{Doc, Read, Write};
@@ -62,10 +74,18 @@ pub type Functions = &'static [(&'static str, Run)];
 /// A module's jobs, by path.
 pub type Jobs = &'static [(&'static str, Job)];
 
-const MODULES: &[Functions] =
-    &[agents::FUNCTIONS, boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS, crate::scheduler::TEST_FUNCTIONS];
+const MODULES: &[Functions] = &[
+    agents::FUNCTIONS,
+    boot::FUNCTIONS,
+    channels::FUNCTIONS,
+    chat::FUNCTIONS,
+    inbox::FUNCTIONS,
+    issues::FUNCTIONS,
+    presence::FUNCTIONS,
+    crate::scheduler::TEST_FUNCTIONS,
+];
 
-const MODULE_JOBS: &[Jobs] = &[agents::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[agents::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.

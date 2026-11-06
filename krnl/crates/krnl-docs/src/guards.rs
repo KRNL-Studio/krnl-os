@@ -3,6 +3,10 @@
 
 use krnl_core::{AppError, AppResult};
 
+use crate::document::{check_document, parse_stored_json, MAX_STORED_JSON_DEPTH};
+use crate::pm::model::{len16, Node};
+use crate::pm::step::Step;
+use crate::pm::transform::Transform;
 use crate::revisions::{RevisionKind, RevisionMetadata, EDIT_SESSION_MS};
 
 /// The conflict every stale write gets.
@@ -34,6 +38,38 @@ pub fn expect_current(
         return Err(AppError::app("conflict", CHANGED));
     }
     Ok(())
+}
+
+/// How large, in positions, steps may make a page on the way. Not today's: today has no limit but
+/// its memory, and steps whose range ends before it starts copy what lies between, so each one can
+/// double a page. A page that can be stored is under 2,000,000 positions (its JSON is longer than
+/// that), and steps add at most 2,000,000 more, so no edit a client makes comes near this.
+pub const MAX_STEPS_DOC_SIZE: usize = 1 << 22;
+
+/// How many levels of nodes steps may nest a page on the way. Not today's: past this the page could
+/// never be stored (its JSON would nest deeper than `MAX_STORED_JSON_DEPTH`), and each step works
+/// down the levels it touches one call at a time, so a page nested without end would use up the
+/// stack where today's runtime would throw.
+pub const MAX_STEPS_DOC_NESTING: usize = MAX_STORED_JSON_DEPTH / 2;
+
+/// TS: prosemirror.ts:208 transformSteps: a client's steps (each as JSON text) applied to the live
+/// page, then checked as any page is before it is stored. Every failure is the one refusal.
+pub fn transform_steps(live: &Node, steps: &[String]) -> AppResult<Node> {
+    if steps.len() > 1000 || steps.iter().map(|s| len16(s)).sum::<usize>() > 2_000_000 {
+        return Err(AppError::app("bad_request", "Too many or too large document steps"));
+    }
+    let invalid = || AppError::app("bad_request", "Invalid document steps");
+    let mut transform = Transform::new(live.clone());
+    for text in steps {
+        // Today's JSON.parse has no nesting limit; a step past MAX_STORED_JSON_DEPTH is refused.
+        let json = parse_stored_json(text).map_err(|_| invalid())?;
+        let step = Step::from_json(&json).map_err(|_| invalid())?;
+        transform.step(&step).map_err(|_| invalid())?;
+        if transform.doc.content.size() > MAX_STEPS_DOC_SIZE || transform.doc.nesting() > MAX_STEPS_DOC_NESTING {
+            return Err(invalid());
+        }
+    }
+    check_document(transform.doc).map_err(|_| invalid())
 }
 
 /// TS: prosemirror.ts:132: the number the next recorded revision gets. It advances on every
