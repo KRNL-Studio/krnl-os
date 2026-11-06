@@ -7,15 +7,15 @@
 //!
 //! - A mutation runs in a transaction of its own, which also marks the job done, so it runs once
 //!   however the app stops. One that fails leaves nothing behind and is marked failed.
-//! - An action is marked running, then runs outside any transaction, on its own thread. One that a
-//!   stop cut short may have done part of its work, so, as in Convex, it is marked failed and never
-//!   run again.
+//! - An action is marked running, then runs outside any transaction, on its own thread, at most
+//!   twenty at once. One that a stop cut short may have done part of its work, so, as in Convex, it
+//!   is marked failed and never run again.
 //!
 //! Finished jobs are kept for a week, then purged. Jobs are this device's own (`Table::is_local`).
 //! The loop also runs, at start and every five minutes, the jobs today's `/api/jobs` runs on that
 //! cron (`functions::PERIODIC`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -38,16 +38,18 @@ const PASS: usize = 20;
 pub const JOB_RETENTION_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
 /// The most finished jobs one purge removes. TS: runtime.ts:1359
 const PURGE_BATCH: usize = 500;
-/// A job cut short this many times is not tried again. TS: runtime.ts:1273
-const MAX_INTERRUPTIONS: u64 = 3;
+/// The most actions running at once. Today's engine runs a pass's jobs together, twenty at most.
+/// TS: runtime.ts:1377
+const MAX_RUNNING_ACTIONS: usize = PASS;
 /// The most of a failure's message a job keeps. TS: runtime.ts:1317
 const ERROR_MAX: usize = 500;
 
-/// The app's scheduler: what wakes its loop.
+/// The app's scheduler: what wakes its loop, and how many actions it has running.
 #[derive(Default)]
 pub struct Scheduler {
     wake: tokio::sync::Notify,
     started: AtomicBool,
+    running: AtomicUsize,
 }
 
 impl Scheduler {
@@ -84,6 +86,12 @@ pub fn run_at(w: &Write, at_ms: f64, path: &str, args: Value) -> AppResult<Strin
 
 /// `ctx.scheduler.cancel`: the job is marked canceled, whatever its state, as today's engine does. A
 /// pending job then never runs. TS: runtime.ts:1497
+///
+/// It reaches only a job this device scheduled: jobs never sync (`Table::is_local`), so on another
+/// device of the same workspace the id names nothing and this does nothing. So a job whose work
+/// someone may call off from another device, as a deletion's, must not trust that `cancel` reached
+/// it: when it runs, it checks the synced rows it acts on (that the deletion is still asked for)
+/// before it changes anything.
 pub fn cancel(w: &Write, id: &str) -> AppResult<()> {
     if w.get(Table::ScheduledFunctions, id)?.is_some() {
         set_state(w, id, json!({ "kind": "canceled" }))?;
@@ -193,27 +201,45 @@ pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
         Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
     })?;
     let mut actions = Vec::new();
+    let mut busy = false;
     for id in &due {
-        actions.extend(run_job(app, id));
+        match run_job(app, id) {
+            Ran::Done => {}
+            Ran::Started(action) => actions.push(action),
+            Ran::Busy => busy = true,
+        }
     }
+    // An action that found every place taken is due already, and waits for one to end, which wakes
+    // the loop. So, then, the loop's next time is only the next job due later.
     let next = app.store.read(|r| {
         Ok(r.conn().query_row(
-            "select min(doc ->> '$.scheduledTime') from _scheduled_functions where doc ->> '$.state.kind' = 'pending'",
-            [],
+            "select min(doc ->> '$.scheduledTime') from _scheduled_functions where doc ->> '$.state.kind' = 'pending'
+               and (?1 = 0 or doc ->> '$.scheduledTime' > ?2)",
+            krnl_store::rusqlite::params![busy, now],
             |r| r.get::<_, Option<f64>>(0),
         )?)
     })?;
     Ok(Pass { next, actions })
 }
 
+/// What became of a due job.
+enum Ran {
+    /// It ran, or it was no longer pending.
+    Done,
+    /// It is an action, now running on its own thread.
+    Started(JoinHandle<()>),
+    /// It is an action, and as many as may run already are. It is still pending.
+    Busy,
+}
+
 /// Run one pending job. An action runs on its own thread, which is returned. TS: runtime.ts:1290 runJob
-fn run_job(app: &Arc<App>, id: &str) -> Option<JoinHandle<()>> {
+fn run_job(app: &Arc<App>, id: &str) -> Ran {
     let job = match app.store.read(|r| r.get(Table::ScheduledFunctions, id)) {
         Ok(Some(job)) if state_of(&job) == "pending" => job,
-        Ok(_) => return None,
+        Ok(_) => return Ran::Done,
         Err(e) => {
             tracing::error!("[jobs] reading job {id}: {e:#}");
-            return None;
+            return Ran::Done;
         }
     };
     let name = str_of(&job, "name").to_owned();
@@ -221,13 +247,13 @@ fn run_job(app: &Arc<App>, id: &str) -> Option<JoinHandle<()>> {
     match functions::job(&name) {
         Some(Job::Mutation(f)) => {
             run_mutation(app, id, &name, f, args);
-            None
+            Ran::Done
         }
         Some(Job::Action(f)) => start_action(app, id, &name, f, args),
         None => {
             let e = AppError::Internal(anyhow!("Could not find function for '{name}'"));
             finish(app, id, &name, Err(e), "pending");
-            None
+            Ran::Done
         }
     }
 }
@@ -249,8 +275,19 @@ fn run_mutation(app: &App, id: &str, name: &str, f: functions::Internal, args: V
     }
 }
 
-/// Mark the job running, then run the action on its own thread.
-fn start_action(app: &Arc<App>, id: &str, name: &str, f: functions::Action, args: Value) -> Option<JoinHandle<()>> {
+/// Mark the job running, then run the action on its own thread, if fewer than
+/// `MAX_RUNNING_ACTIONS` are running.
+fn start_action(app: &Arc<App>, id: &str, name: &str, f: functions::Action, args: Value) -> Ran {
+    let running = &app.scheduler.running;
+    if running.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING_ACTIONS {
+        running.fetch_sub(1, Ordering::SeqCst);
+        return Ran::Busy;
+    }
+    // Each way out from here gives the place back, and wakes the loop for the jobs that waited for it.
+    let give_back = |app: &App| {
+        app.scheduler.running.fetch_sub(1, Ordering::SeqCst);
+        app.scheduler.wake.notify_one();
+    };
     let claimed = app.store.write(|w| {
         let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
         if state_of(&job) != "pending" {
@@ -261,19 +298,32 @@ fn start_action(app: &Arc<App>, id: &str, name: &str, f: functions::Action, args
     });
     match claimed {
         Ok(true) => {}
-        Ok(false) => return None,
+        Ok(false) => {
+            give_back(app);
+            return Ran::Done;
+        }
         Err(e) => {
             tracing::error!("[jobs] claiming {name}: {e:#}");
-            return None;
+            give_back(app);
+            return Ran::Done;
         }
     }
-    let (app, id, name) = (app.clone(), id.to_owned(), name.to_owned());
-    Some(std::thread::spawn(move || {
-        let ctx = ActionCtx::new(&app, None);
-        let result = f(&ctx, args);
-        announce(&app, &ctx.writes());
-        finish(&app, &id, &name, result.map(|_| ()), "inProgress");
-    }))
+    let (thread_app, thread_id, thread_name) = (app.clone(), id.to_owned(), name.to_owned());
+    let spawned = std::thread::Builder::new().name(format!("job {name}")).spawn(move || {
+        // Its mutations announce themselves as each commits (`ActionCtx::write`).
+        let result = f(&ActionCtx::new(&thread_app, None), args);
+        finish(&thread_app, &thread_id, &thread_name, result.map(|_| ()), "inProgress");
+        give_back(&thread_app);
+    });
+    match spawned {
+        Ok(thread) => Ran::Started(thread),
+        Err(e) => {
+            // It never started, so nothing of it ran: it is failed, not left marked running.
+            finish(app, id, name, Err(AppError::Internal(anyhow!("could not start: {e}"))), "inProgress");
+            give_back(app);
+            Ran::Done
+        }
+    }
 }
 
 /// Mark a job done or failed, if it is still `was`. TS: runtime.ts:1314
@@ -295,39 +345,28 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
 }
 
 /// Settle the jobs a stop cut short. Only this process runs this database's jobs (krnl-store's
-/// `DbLock`), so at start every job still marked running was cut short. A mutation rolled back with
-/// the app, so it runs again, up to three times; an action may have done part of its work, so it is
-/// marked failed and not repeated. In this core only an action is ever marked running.
-/// TS: runtime.ts:1326 recoverJobs
+/// `DbLock`), so at start every job still marked running was cut short. Only an action is ever
+/// marked running here (a mutation and its success mark are one transaction), and an action may
+/// have done part of its work, so each is marked failed and never run again, whatever its path
+/// names now. Today's engine runs an interrupted mutation again, up to three times; none can be
+/// interrupted here. The rows are found and changed under one write, so nothing changes them
+/// between. TS: runtime.ts:1326 recoverJobs
 fn recover(app: &App) -> anyhow::Result<usize> {
-    let running: Vec<String> = app.store.read(|r| {
-        let mut stmt = r
-            .conn()
-            .prepare_cached("select id from _scheduled_functions where doc ->> '$.state.kind' = 'inProgress'")?;
-        let ids = stmt.query_map([], |r| r.get(0))?;
-        Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
-    })?;
     app.store.write(|w| {
+        let running: Vec<String> = {
+            let mut stmt = w
+                .conn()
+                .prepare_cached("select id from _scheduled_functions where doc ->> '$.state.kind' = 'inProgress'")?;
+            let ids = stmt.query_map([], |r| r.get(0))?;
+            ids.collect::<krnl_store::rusqlite::Result<_>>()?
+        };
         for id in &running {
             let Some(job) = w.get(Table::ScheduledFunctions, id)? else { continue };
-            let interrupted = job.get("interrupted").and_then(Value::as_u64).unwrap_or(0) + 1;
-            let name = str_of(&job, "name");
-            let retry = interrupted < MAX_INTERRUPTIONS && matches!(functions::job(name), Some(Job::Mutation(_)));
-            tracing::warn!(
-                "[jobs] {name} was interrupted ({interrupted}); {}",
-                if retry { "running it again" } else { "marked failed" }
-            );
-            let state = if retry {
-                json!({ "kind": "pending" })
-            } else {
-                json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." })
-            };
-            set_state(w, id, state)?;
-            w.patch(Table::ScheduledFunctions, id, fields(json!({ "interrupted": interrupted })))?;
+            tracing::warn!("[jobs] {} was interrupted; marked failed", str_of(&job, "name"));
+            set_state(w, id, json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." }))?;
         }
-        Ok(())
-    })?;
-    Ok(running.len())
+        Ok(running.len())
+    })
 }
 
 /// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1358 purgeJobs
@@ -362,12 +401,7 @@ fn run_periodic(app: &Arc<App>) {
                 .write_tracked(|w| f(app, w, json!({})).map_err(anyhow::Error::from))
                 .map(|(_, writes)| announce(app, &writes))
                 .map_err(app_error),
-            Some(Job::Action(f)) => {
-                let ctx = ActionCtx::new(app, None);
-                let ran = f(&ctx, json!({})).map(|_| ());
-                announce(app, &ctx.writes());
-                ran
-            }
+            Some(Job::Action(f)) => f(&ActionCtx::new(app, None), json!({})).map(|_| ()),
             None => Err(AppError::Internal(anyhow!("Could not find function for '{path}'"))),
         };
         if let Err(e) = ran {
