@@ -1,6 +1,6 @@
-//! What the shell needs before any page: who I am, my workspaces, the one I am in, its people,
-//! my inbox badge and the presence room. Ports of hub/convex/users.ts, workspaces.ts, projects.ts,
-//! channels.ts, members.ts, inbox.ts and presence.ts.
+//! What the shell needs before any page: who I am, my workspaces, the one I am in and its people.
+//! Ports of hub/convex/users.ts, workspaces.ts, projects.ts and members.ts. Channels, the inbox
+//! badge and the presence room are in `channels`, `inbox` and `presence`.
 
 use std::collections::HashMap;
 
@@ -14,9 +14,8 @@ use super::args::{args, id_arg, no_args, optional};
 use super::js::truthy;
 use super::{fields, str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, assert_can_at, assert_open, current_members, directory_of, in_workspace, perms_for,
-    require_member, seen_member, viewer_for, viewer_of, visible_folder, visible_project_ids, Feature, Level, Perms,
-    Place, FOLDER_LIMIT,
+    access, ask_page, assert_open, current_members, directory_of, in_workspace, perms_for, require_member, seen_member,
+    viewer_for, viewer_of, visible_project_ids, Level, Perms, FOLDER_LIMIT,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -28,12 +27,7 @@ pub const FUNCTIONS: Functions = &[
     ("workspaces:visit", Run::Mutation(workspaces_visit)),
     ("workspaces:create", Run::Mutation(workspaces_create)),
     ("projects:create", Run::Mutation(projects_create)),
-    ("channels:create", Run::Mutation(channels_create)),
     ("members:mentionable", Run::Query(members_mentionable)),
-    ("inbox:unreadCount", Run::Query(inbox_unread_count)),
-    ("inbox:list", Run::Query(inbox_list)),
-    ("inbox:snoozed", Run::Query(inbox_snoozed)),
-    ("presence:room", Run::Query(presence_room)),
     // Lists that are empty in a local workspace: run limits, and the issue pages' saved views.
     ("runLimits:availability", Run::Query(run_limits_availability)),
     ("issueViews:list", Run::Query(issue_views_list)),
@@ -354,85 +348,6 @@ pub fn projects_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(json!(id))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateChannelArgs {
-    workspace_id: String,
-    #[serde(default, deserialize_with = "optional")]
-    project_id: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
-    folder_id: Option<String>,
-    name: String,
-    #[serde(default, deserialize_with = "optional")]
-    topic: Option<String>,
-}
-
-pub fn channels_create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let CreateChannelArgs { workspace_id, project_id, folder_id, name, topic } = args(a)?;
-    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
-    if let Some(p) = &project_id {
-        id_arg(p, Table::Projects, "projectId")?;
-    }
-    if let Some(f) = &folder_id {
-        id_arg(f, Table::Folders, "folderId")?;
-    }
-    let me = require_member(ctx, w, &workspace_id)?;
-    if let Some(p) = &project_id {
-        match w.get(Table::Projects, p)? {
-            Some(p) if str_of(&p, "workspaceId") == workspace_id => {}
-            _ => return Err(AppError::app("not_found", "No such project")),
-        }
-    }
-    if let Some(f) = &folder_id {
-        let Some(p) = &project_id else {
-            return Err(AppError::app("bad_request", "Only things in a project go in its folders"));
-        };
-        visible_folder(&access(ctx, w, &me), f, Some(p))?;
-    }
-    let place = Place { project_id: project_id.clone(), folder_id: folder_id.clone() };
-    assert_can_at(ctx, w, &me, &place, Feature::Chat, Level::Edit, "folder")?;
-    if project_id.is_none() && str_of(&me, "role") == "guest" {
-        return Err(AppError::app("forbidden", "Guests cannot add workspace channels"));
-    }
-    let lowered = name.trim().to_lowercase();
-    let lowered = lowered.strip_prefix('#').unwrap_or(&lowered);
-    let kept: String = lowered
-        .chars()
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | ' '))
-        .collect();
-    let n: String = kept.split_whitespace().collect::<Vec<_>>().join("-").chars().take(40).collect();
-    if n.is_empty() {
-        return Err(AppError::app("bad_request", "Give the channel a name"));
-    }
-    // A room's channel names are its own (`assertNameFree`). Only names you can see clash: one in a
-    // folder you are not in, or an archived one, may share it. #general always clashes.
-    if n == "general" {
-        return Err(AppError::app("conflict", format!("#{n} already exists here")));
-    }
-    let pid = project_id.clone().map(Value::String).unwrap_or(Value::Null);
-    let (siblings, _) = w
-        .scan(Table::Channels, &[("workspaceId", json!(workspace_id)), ("projectId", pid)], Order::Asc, None)?
-        .visible_page(&viewer_for(&me), &in_workspace, 200);
-    let ac = access(ctx, w, &me);
-    for c in &siblings {
-        let c = c.get();
-        if str_of(c, "name") == n && !truthy(c.get("archivedAt")) && ac.open(set(c, "folderId"))? {
-            return Err(AppError::app("conflict", format!("#{n} already exists here. Rename one of them first.")));
-        }
-    }
-    let mut doc = fields(json!({ "workspaceId": workspace_id, "name": n }));
-    if let Some(p) = project_id {
-        doc.insert("projectId".into(), json!(p));
-    }
-    if let Some(f) = folder_id {
-        doc.insert("folderId".into(), json!(f));
-    }
-    if let Some(t) = topic {
-        doc.insert("topic".into(), json!(t.chars().take(200).collect::<String>()));
-    }
-    Ok(json!(w.insert(Table::Channels, doc)?))
-}
-
 pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let workspace_id = workspace_args(a)?;
     let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
@@ -460,79 +375,6 @@ pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         }
     }
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
-}
-
-/// The inbox: notifications for me in this workspace. One person alone is never notified of their
-/// own messages, so in this slice it is always empty; the read is still made, so the badge would
-/// update when sync brings someone else's mention.
-fn my_notifications(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Option<(Viewer, Vec<Visible<Doc>>)>> {
-    let Some((viewer, me)) = seen_member(ctx, r, workspace_id)? else { return Ok(None) };
-    // Nothing about what is now in a folder I cannot see (`seesNotice`), skipped as the walk goes.
-    let ac = access(ctx, r, me.get());
-    let mine = |n: &Doc| -> AppResult<bool> {
-        Ok(!n.contains_key("doneAt") && !n.contains_key("readAt") && ac.sees_notice(n)?)
-    };
-    let walk = r.scan(Table::Notifications, &[("recipientId", me.get()["_id"].clone())], Order::Desc, None)?;
-    let (rows, _) = ask_page(walk, &viewer, mine, 200)?;
-    Ok(Some((viewer, rows)))
-}
-
-pub fn inbox_unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let workspace_id = workspace_args(a)?;
-    let Some((_, rows)) = my_notifications(ctx, r, &workspace_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!(0)));
-    };
-    let sources: std::collections::BTreeSet<String> =
-        rows.iter().map(|n| n.get().get("sourceKey").and_then(Value::as_str).unwrap_or_default().to_owned()).collect();
-    Ok(Visible::from_rows(rows).map(|_| json!(sources.len())))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct InboxArgs {
-    workspace_id: String,
-    // Done notifications instead of open ones: there are none either way in this slice.
-    #[serde(default, rename = "done", deserialize_with = "optional")]
-    _done: Option<bool>,
-}
-
-/// An inbox listing. Describing a notification (its source, its preview) comes with the inbox's port.
-fn inbox_listing(ctx: &Ctx, r: &Read, workspace_id: &str) -> Reply {
-    let Some((_, rows)) = my_notifications(ctx, r, workspace_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    Ok(Visible::from_rows(rows).map(|_| json!([])))
-}
-
-pub fn inbox_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let InboxArgs { workspace_id, .. } = args(a)?;
-    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
-    inbox_listing(ctx, r, &workspace_id)
-}
-
-pub fn inbox_snoozed(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let workspace_id = workspace_args(a)?;
-    inbox_listing(ctx, r, &workspace_id)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RoomArgs {
-    room_id: String,
-}
-
-pub fn presence_room(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let RoomArgs { room_id } = args(a)?;
-    if !krnl_core::id::is_id_of(&room_id, Table::Workspaces) {
-        return Err(AppError::app("bad_request", "Unknown room"));
-    }
-    let Some((_, me)) = seen_member(ctx, r, &room_id)? else {
-        return Err(AppError::app("forbidden", "You are not in this workspace"));
-    };
-    let topic = ctx.app.topics.topic(&format!("presence:{room_id}"), &format!("p{room_id}"));
-    let pass = ctx.app.presence.pass(&topic, str_of(me.get(), "_id"));
-    let key = ctx.app.presence.public_jwk();
-    Ok(me.map(|m| json!({ "key": key, "memberId": m["_id"], "pass": pass, "topic": topic })))
 }
 
 /// A list that is empty in a local workspace, after the caller's membership is checked so a

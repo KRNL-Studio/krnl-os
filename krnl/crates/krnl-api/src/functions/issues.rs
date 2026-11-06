@@ -868,7 +868,7 @@ pub fn description_history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 /// The one way to write on an issue's activity (lib/issueActivity.ts addActivity). It also stamps the issue as
 /// updated now and raises its revision, which a time cannot do for two lines in the same millisecond.
-fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &str, body: &str) -> AppResult<()> {
+pub(crate) fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &str, body: &str) -> AppResult<()> {
     w.insert(
         Table::IssueActivity,
         fields(json!({ "authorId": author_id, "body": body, "issueId": issue_id, "kind": kind })),
