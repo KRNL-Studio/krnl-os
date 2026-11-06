@@ -56,8 +56,10 @@ cargo run -p krnl-desktop -- --windows 2
 The packages, as the Desktop release workflow builds them (`.github/workflows/krnl-release.yml`):
 a `.deb` and an AppImage on Ubuntu 22.04, and one `.dmg` holding the Apple silicon and Intel builds.
 Each is then installed on a clean runner and opened with `tools/smoke.mjs --installed`, and the
-pictures of its window are kept with the run. A tag `desktop-v*` runs it, as does a pull request that
-changes `tauri.conf.json`, the icons or the workflow, or Actions, Desktop release, Run workflow. The
+pictures of its window are kept with the run. A tag `app-v*` runs it and publishes the packages as a
+prerelease (test builds, while the update key is a throwaway), as does a pull request that changes
+`tauri.conf.json`, the icons or the workflow (without publishing), or Actions, Desktop release, Run
+workflow. The
 `.dmg` is signed ad hoc and not notarised until there is an Apple Developer account, so a Mac that
 downloaded it refuses the first launch: open it once, then System Settings, Privacy & Security,
 Open Anyway. Locally, on Linux:
@@ -66,6 +68,17 @@ Open Anyway. Locally, on Linux:
 (cd ../hub && npm run build:desktop)
 (cd crates/krnl-desktop && npx --yes @tauri-apps/cli@2.12.4 build --bundles deb,appimage)
 ```
+
+Updates: a release build looks for a newer version at start and every 12 hours
+(`crates/krnl-desktop/src/update.rs`, Tauri's updater). It installs one only when the package
+carries a signature by the key pinned in `tauri.conf.json` (`plugins.updater.pubkey`), bound to the
+version it announces. A Mac's .app and an AppImage replace themselves and ask whether to restart; a
+`.deb` asks first, since installing it needs an administrator's password. The pinned key is a
+throwaway until Rohit approves a real one; its private half is in vault (KRNL OS,
+`KRNL_DESKTOP_UPDATER_THROWAWAY_KEY` and its `_PASSWORD`). `tools/update-test.sh` proves it: it
+builds 0.0.1 and 0.0.2 with a key of its own and a release channel on 127.0.0.1, then checks that the
+installed 0.0.1 refuses 0.0.2 signed with another key, installs it signed with the pinned one, and
+starts as 0.0.2. The Desktop release workflow runs it on a clean Linux runner and a clean Mac.
 
 The core alone, for a browser or the tools below. It prints its address and token; open
 `<url>/#krnl=<token>` in a browser:
