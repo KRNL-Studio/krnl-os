@@ -242,7 +242,7 @@ pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
 /// The earliest `n` pending mutation jobs due at `now`.
 fn due_mutations(app: &App, now: f64, n: usize) -> anyhow::Result<Vec<String>> {
     let paths = serde_json::to_string(&functions::mutation_jobs().collect::<Vec<_>>())?;
-    Ok(app.store.read(|r| {
+    app.store.read(|r| {
         let mut stmt = r.conn().prepare_cached(
             "select id from _scheduled_functions where doc ->> '$.state.kind' = 'pending'
                and doc ->> '$.scheduledTime' <= ?1 and doc ->> '$.name' in (select value from json_each(?2))
@@ -250,7 +250,7 @@ fn due_mutations(app: &App, now: f64, n: usize) -> anyhow::Result<Vec<String>> {
         )?;
         let ids = stmt.query_map(krnl_store::rusqlite::params![now, paths, n as i64], |r| r.get(0))?;
         Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
-    })?)
+    })
 }
 
 /// What became of a due job.
