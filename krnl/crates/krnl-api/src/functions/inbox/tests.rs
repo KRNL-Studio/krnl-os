@@ -153,6 +153,9 @@ fn a_groups_items_move_to_done_together_can_be_undone_and_only_the_callers_own_i
     assert_eq!(w.badge(&w.owner), 2);
     assert_eq!(w.badge(&priya), 1);
 
+    // Time passes between the two clicks. In the same millisecond, the read one would have been read
+    // when the group moved, which restoreDone makes unread again, as today's does.
+    std::thread::sleep(std::time::Duration::from_millis(2));
     let some: Vec<&String> = [&mine[0], &mine[1]].into_iter().chain(&theirs).collect();
     let at = w.ok(&w.owner, "inbox:markManyDone", json!({ "workspaceId": w.ws, "ids": some }));
     assert_eq!(ids(&w.list(&w.owner)), vec![mine[2].clone()]);
