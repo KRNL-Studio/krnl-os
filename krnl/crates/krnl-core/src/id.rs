@@ -32,6 +32,7 @@ macro_rules! tables {
 
 // In alphabetical order of the name, so tracks adding tables in parallel touch different lines.
 tables! {
+    ScheduledFunctions = 20002 => "_scheduled_functions",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
     Docs = 10005 => "docs",
@@ -54,7 +55,21 @@ impl Table {
     /// Whether its rows name a workspace (`workspaceId`). Rows other rows point at in such a table
     /// (a channel, an issue) get their own live-update scope.
     pub fn in_workspace(self) -> bool {
-        !matches!(self, Table::Users | Table::Workspaces | Table::IssueActivity | Table::IssueDescriptions)
+        !matches!(
+            self,
+            Table::ScheduledFunctions
+                | Table::Users
+                | Table::Workspaces
+                | Table::IssueActivity
+                | Table::IssueDescriptions
+        )
+    }
+
+    /// Whether its rows stay on this device: never in the change log, so never sent to another
+    /// device, and never taken from one. The functions this device has scheduled are its own to run:
+    /// a copy on a second device would run each of them twice.
+    pub fn is_local(self) -> bool {
+        matches!(self, Table::ScheduledFunctions)
     }
 
     pub fn number(self) -> u32 {

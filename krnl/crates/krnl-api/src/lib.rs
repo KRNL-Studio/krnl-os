@@ -9,6 +9,7 @@ pub mod live;
 pub mod presence;
 pub mod realtime;
 pub mod rpc;
+pub mod scheduler;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,6 +105,8 @@ pub struct App {
     pub port: std::sync::OnceLock<u16>,
     /// When the program started, for the first-answer timing in the log.
     pub started: std::time::Instant,
+    /// Runs the functions scheduled for later (`scheduler`).
+    pub(crate) scheduler: scheduler::Scheduler,
 }
 
 impl App {
@@ -122,6 +125,7 @@ impl App {
             ui,
             port: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
+            scheduler: Default::default(),
         }
     }
 }
@@ -338,11 +342,13 @@ pub fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
-/// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped.
+/// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's
+/// scheduled functions start running too, once.
 pub async fn serve(app: Arc<App>, port: u16) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let port = listener.local_addr()?.port();
     app.port.set(port).ok();
+    scheduler::start(&app);
     let router = router(app);
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, router).await {
