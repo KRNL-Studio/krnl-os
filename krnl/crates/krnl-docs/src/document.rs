@@ -479,7 +479,7 @@ fn nests_within(text: &str, limit: usize) -> bool {
 
 /// `JSON.parse` for stored JSON, without serde_json's own nesting limit of 128: a page 31 blocks
 /// deep is 129 levels of ProseMirror JSON.
-fn parse_stored_json(content: &str) -> Result<Value, PmError> {
+pub(crate) fn parse_stored_json(content: &str) -> Result<Value, PmError> {
     if !nests_within(content, MAX_STORED_JSON_DEPTH) {
         return Err(PmError(format!("JSON nests deeper than {MAX_STORED_JSON_DEPTH}")));
     }

@@ -25,6 +25,10 @@ mod chat;
 pub(crate) mod client_errors;
 mod history;
 mod history_web;
+mod many;
+mod notify;
+mod scan;
+mod session_route;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
