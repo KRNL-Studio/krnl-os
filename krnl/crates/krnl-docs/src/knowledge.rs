@@ -7,7 +7,7 @@ use krnl_core::{AppError, AppResult};
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::js::JsValue;
+use crate::js::{js_trim, utf16_len, JsValue, JS_SPACE_CHARS};
 
 pub const MAX_LINKS: usize = 500;
 pub const MAX_RELATIONS: usize = 100;
@@ -18,10 +18,6 @@ pub const INDEXED_CHARS: usize = 100_000;
 
 fn bad(message: &str) -> AppError {
     AppError::app("bad_request", message)
-}
-
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
 }
 
 /// The byte offset of UTF-16 unit `at`, rounded up to the next character when `at` falls inside
@@ -48,28 +44,10 @@ fn token() -> &'static Regex {
     TOKEN.get_or_init(|| Regex::new(r"[\p{L}\p{N}]+").expect("a valid pattern"))
 }
 
-/// JavaScript's `\s`: WhiteSpace and LineTerminator, which is not Rust's White_Space (JavaScript
-/// counts U+FEFF and not U+0085).
-const JS_SPACE: &str =
-    "[\t\n\u{0B}\u{0C}\r \u{A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
-
-fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
-    )
-}
-
-/// `String.prototype.trim`.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_space)
-}
-
 /// `s.replace(/\s+/g, ' ')`.
 fn squash_spaces(s: &str) -> String {
     static SPACES: OnceLock<Regex> = OnceLock::new();
-    let re = SPACES.get_or_init(|| Regex::new(&format!("{JS_SPACE}+")).expect("a valid pattern"));
+    let re = SPACES.get_or_init(|| Regex::new(&format!("[{JS_SPACE_CHARS}]+")).expect("a valid pattern"));
     re.replace_all(s, " ").into_owned()
 }
 
