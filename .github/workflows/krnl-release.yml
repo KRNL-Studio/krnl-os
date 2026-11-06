@@ -242,6 +242,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+        run: |
+          for id in "$LINUX"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
@@ -299,6 +308,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          MAC: ${{ needs.mac.outputs.packages }}
+        run: |
+          for id in "$MAC"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
@@ -317,6 +335,13 @@ jobs:
           # type, mode and bytes.
           update=$(find packages -name '*.app.tar.gz')
           [ "$(printf '%s\n' "$update" | grep -c .)" = 1 ] || { echo "expected one .app.tar.gz: $update"; exit 1; }
+          # The updater reads only the first gzip member, where tar reads them all, so the package
+          # must be exactly one member with nothing after it, or the two would see different apps.
+          python3 -I -c 'import sys, zlib
+          d = zlib.decompressobj(31)
+          d.decompress(open(sys.argv[1], "rb").read())
+          d.flush()
+          sys.exit(0 if d.eof and not d.unused_data else sys.argv[1] + " is not exactly one gzip member")' "$update"
           mkdir "$RUNNER_TEMP/update"
           tar -xzf "$update" -C "$RUNNER_TEMP/update"
           [ "$(ls -A "$RUNNER_TEMP/update")" = "$(basename "$app")" ] || { echo "the update package holds:"; ls -A "$RUNNER_TEMP/update"; exit 1; }
@@ -425,6 +450,16 @@ jobs:
           node-version: '22'
       - name: Install the signer
         run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+          MAC: ${{ needs.mac.outputs.packages }}
+        run: |
+          for id in "$LINUX" "$MAC"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
@@ -487,6 +522,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+          MAC: ${{ needs.mac.outputs.packages }}
+          SIGNATURES: ${{ needs.sign.outputs.signatures }}
+        run: |
+          for id in "$LINUX" "$MAC" "$SIGNATURES"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
