@@ -13,7 +13,9 @@
 //!
 //! Finished jobs are kept for a week, then purged. Jobs are this device's own (`Table::is_local`).
 //! The loop also runs, at start and every five minutes, the jobs today's `/api/jobs` runs on that
-//! cron (`functions::PERIODIC`).
+//! cron (`functions::PERIODIC`). A periodic action takes no place under the twenty: the loop runs
+//! the periodic jobs one after another on its own thread and waits for each, so at most one runs
+//! beside the scheduled ones, and while it does no new scheduled job starts.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -202,11 +204,26 @@ pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
     })?;
     let mut actions = Vec::new();
     let mut busy = false;
+    let mut ran = 0;
     for id in &due {
         match run_job(app, id) {
-            Ran::Done => {}
-            Ran::Started(action) => actions.push(action),
+            Ran::Done => ran += 1,
+            Ran::Started(action) => {
+                ran += 1;
+                actions.push(action);
+            }
             Ran::Busy => busy = true,
+        }
+    }
+    // The actions that found every place taken wait for one to end. The due mutations behind them
+    // need no place, so they run now, up to a pass in all, and if that fills the pass the loop comes
+    // straight back for the rest.
+    let mut more_due = false;
+    if busy {
+        let behind = due_mutations(app, now, PASS - ran)?;
+        more_due = behind.len() == PASS - ran;
+        for id in &behind {
+            run_job(app, id);
         }
     }
     // An action that found every place taken is due already, and waits for one to end, which wakes
@@ -219,7 +236,21 @@ pub(crate) fn run_due(app: &Arc<App>, now: f64) -> anyhow::Result<Pass> {
             |r| r.get::<_, Option<f64>>(0),
         )?)
     })?;
-    Ok(Pass { next, actions })
+    Ok(Pass { next: if more_due { Some(now) } else { next }, actions })
+}
+
+/// The earliest `n` pending mutation jobs due at `now`.
+fn due_mutations(app: &App, now: f64, n: usize) -> anyhow::Result<Vec<String>> {
+    let paths = serde_json::to_string(&functions::mutation_jobs().collect::<Vec<_>>())?;
+    app.store.read(|r| {
+        let mut stmt = r.conn().prepare_cached(
+            "select id from _scheduled_functions where doc ->> '$.state.kind' = 'pending'
+               and doc ->> '$.scheduledTime' <= ?1 and doc ->> '$.name' in (select value from json_each(?2))
+               order by doc ->> '$.scheduledTime', created limit ?3",
+        )?;
+        let ids = stmt.query_map(krnl_store::rusqlite::params![now, paths, n as i64], |r| r.get(0))?;
+        Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
+    })
 }
 
 /// What became of a due job.
