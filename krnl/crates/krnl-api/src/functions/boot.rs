@@ -1,5 +1,5 @@
-//! What the shell needs before any page that has no module of its own yet: the workspace's people,
-//! run limits and the issue pages' saved views. Users, workspaces, projects, channels, the inbox
+//! What the shell needs before any page that has no module of its own yet: the workspace's people
+//! and the issue pages' saved views. Users, workspaces, projects, channels, run limits, the inbox
 //! badge and the presence room are in their own modules.
 
 use krnl_core::access::Visible;
@@ -8,7 +8,7 @@ use krnl_store::{Doc, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::args::{args, id_arg, optional};
+use super::args::{args, id_arg};
 use super::{str_of, Functions, Run};
 use crate::access::{ask_page, current_members, directory_of, seen_member};
 use crate::rpc::{Ctx, Reply};
