@@ -68,9 +68,9 @@ pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
 }
 
 /// Whether the database at `path` holds nothing yet, so a new key may be made for it: it and its
-/// logs (`-wal`, `-journal`) are missing or empty. A main file that is empty while its `-wal` holds
-/// pages (after a partial restore, say) is refused, whatever key there is: SQLite deletes that log
-/// when it opens an empty file, and the pages with it.
+/// logs (`-wal`, `-journal`) are missing or empty. A main file that is empty while a log holds pages
+/// (after a partial restore, say) is refused, whatever key there is: SQLite deletes either log when it
+/// opens an empty file, and the pages with it.
 pub fn database_is_new(path: &Path) -> Result<bool> {
     let size = |suffix: &str| -> Result<u64> {
         let mut name = path.as_os_str().to_owned();
@@ -82,19 +82,23 @@ pub fn database_is_new(path: &Path) -> Result<bool> {
             Err(e) => Err(anyhow!(e).context(format!("looking at {}", file.display()))),
         }
     };
-    let (main, wal, journal) = (size("")?, size("-wal")?, size("-journal")?);
-    ensure!(
-        main > 0 || wal == 0,
-        "{} is empty, but its write-ahead log holds {wal} bytes. SQLite would delete that log on opening \
-         the empty file, so KRNL OS won't open it: put the database and its log back together.",
-        path.display()
-    );
-    Ok(main == 0 && journal == 0)
+    let main = size("")?;
+    for (suffix, log) in [("-wal", "write-ahead log"), ("-journal", "rollback journal")] {
+        let held = size(suffix)?;
+        ensure!(
+            main > 0 || held == 0,
+            "{} is empty, but its {log} holds {held} bytes. SQLite would delete that log on opening the \
+             empty file, so KRNL OS won't open it: put the database and its log back together.",
+            path.display()
+        );
+    }
+    Ok(main == 0)
 }
 
 /// The database's real path, as SQLite opens it: every link resolved. A database not made yet is its
-/// folder's real path and its name.
-fn real_path(path: &Path) -> Result<PathBuf> {
+/// folder's real path and its name. Take the database's lock on this path too, so two names for one
+/// file share one lock.
+pub fn real_path(path: &Path) -> Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Ok(real) => Ok(real),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -210,12 +214,13 @@ impl Store for OsKeychain {
 }
 
 /// Whether a keychain error means there is no Secret Service at all: a bus on which nothing owns the
-/// Secret Service's name or can be started for it, or, with no session bus configured, no bus that
-/// libdbus could find or start. keyring reports a refusal (`AccessDenied`), a timeout (`NoReply`) and a
-/// provider that failed to start as the same `PlatformFailure`, and its text leaves out the D-Bus error's
-/// name, so the name is read from the backend's own error. Anything else is not an absence: with no bus
-/// configured, libdbus can still reach a running one (X11 autolaunch), and a refusal there is a
-/// refusal. A locked keyring or a dismissed prompt is `NoStorageAccess`, and never counts.
+/// Secret Service's name or can be started for it, or, when libdbus had no way to any bus
+/// (`session_bus_missing`), its errors for finding none. keyring reports a refusal (`AccessDenied`), a
+/// timeout (`NoReply`) and a provider that failed to start as the same `PlatformFailure`, and its text
+/// leaves out the D-Bus error's name, so the name is read from the backend's own error. Anything else
+/// is not an absence, and neither are those bus errors while libdbus could still have reached a bus:
+/// a running Secret Service can answer `NotSupported` itself. A locked keyring or a dismissed prompt
+/// is `NoStorageAccess`, and never counts.
 #[cfg(target_os = "linux")]
 fn no_secret_service(e: &keyring::Error, bus_missing: bool) -> bool {
     let keyring::Error::PlatformFailure(inner) = e else { return false };
@@ -240,12 +245,17 @@ fn no_secret_service(_: &keyring::Error, _: bool) -> bool {
     false
 }
 
-/// No session bus is configured: no address in the environment and no socket where the user's bus
-/// lives (`$XDG_RUNTIME_DIR/bus`, which libdbus also looks for).
+/// libdbus has no way to a session bus: no address in the environment, no socket where the user's bus
+/// lives (`$XDG_RUNTIME_DIR/bus`), and no X11 display, through which it would find a running bus or
+/// start one (autolaunch).
 fn session_bus_missing() -> bool {
-    let addressed = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|a| !a.is_empty());
-    let socket = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| Path::new(&d).join("bus").exists());
-    !addressed && !socket
+    no_way_to_a_bus(|name| std::env::var_os(name))
+}
+
+fn no_way_to_a_bus(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let set = |name: &str| var(name).is_some_and(|v| !v.is_empty());
+    let socket = var("XDG_RUNTIME_DIR").is_some_and(|d| !d.is_empty() && Path::new(&d).join("bus").exists());
+    !set("DBUS_SESSION_BUS_ADDRESS") && !socket && !set("DISPLAY")
 }
 
 fn decode(hex: &str) -> Result<[u8; 32]> {
@@ -396,17 +406,21 @@ mod tests {
         write("krnl.db-wal", b"");
         write("krnl.db-shm", b"index only, rebuilt from the log");
         assert!(database_is_new(&db).unwrap(), "empty, with an empty log");
-        write("krnl.db-journal", b"a rollback journal");
-        assert!(!database_is_new(&db).unwrap(), "a journal with pages");
-        write("krnl.db-journal", b"");
         write("krnl.db", b"pages");
         assert!(!database_is_new(&db).unwrap(), "a database with pages");
         write("krnl.db-wal", b"committed pages");
-        assert!(!database_is_new(&db).unwrap(), "a database with pages and a log");
-        // A main file emptied by a partial restore, its committed pages still in the log: refused, key or not.
+        write("krnl.db-journal", b"a rollback journal");
+        assert!(!database_is_new(&db).unwrap(), "a database with pages and its logs");
+        // A main file emptied by a partial restore, its pages still in a log: refused, key or not.
         write("krnl.db", b"");
+        write("krnl.db-journal", b"");
         let e = database_is_new(&db).unwrap_err();
         assert!(format!("{e:#}").contains("write-ahead log holds 15 bytes"), "{e:#}");
+        assert!(database_key_for(&KeySource::Hex("11".repeat(32)), &db).is_err());
+        write("krnl.db-wal", b"");
+        write("krnl.db-journal", b"a rollback journal");
+        let e = database_is_new(&db).unwrap_err();
+        assert!(format!("{e:#}").contains("rollback journal holds 18 bytes"), "{e:#}");
         assert!(database_key_for(&KeySource::Hex("11".repeat(32)), &db).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -470,13 +484,36 @@ mod tests {
                 "org.freedesktop.DBus.Error.Timeout",
                 "org.freedesktop.DBus.Error.Spawn.ChildExited",
             ] {
-                // Even with no bus configured: libdbus can still reach a running one (X11 autolaunch).
+                // Even with no way to a bus: an answer like these can only come from one.
                 for bus_missing in [false, true] {
                     assert!(!no_secret_service(&dbus(name), bus_missing), "{name}, bus missing: {bus_missing}");
                 }
             }
             let other = keyring::Error::PlatformFailure("not from the bus".into());
             assert!(!no_secret_service(&other, true));
+        }
+
+        #[test]
+        fn libdbus_has_no_way_to_a_bus_only_without_an_address_a_socket_or_a_display() {
+            use super::super::no_way_to_a_bus;
+            let dir = std::env::temp_dir().join(format!("krnl-keys-bus-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = dir.to_str().unwrap();
+            let with = |vars: &[(&str, &str)]| {
+                no_way_to_a_bus(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).into()))
+            };
+            assert!(with(&[]));
+            assert!(with(&[
+                ("XDG_RUNTIME_DIR", run),
+                ("DBUS_SESSION_BUS_ADDRESS", ""),
+                ("WAYLAND_DISPLAY", "wayland-0")
+            ]));
+            assert!(!with(&[("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")]));
+            // libdbus finds a running bus through X11, or starts one there.
+            assert!(!with(&[("DISPLAY", ":0")]));
+            std::fs::write(dir.join("bus"), b"").unwrap();
+            assert!(!with(&[("XDG_RUNTIME_DIR", run)]));
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]

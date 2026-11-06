@@ -41,9 +41,14 @@ impl Credential {
         let mut name = file.to_owned();
         name.push(".key.cred");
         // Hex, so any profile name makes a valid credential name, and two profiles never share one.
-        let bound = format!("{NAME}{}", hex::encode(profile));
-        ensure!(bound.len() <= 200, "the keychain profile name is too long for a systemd credential");
-        Ok(Credential { path: database.with_file_name(name), name: bound })
+        Ok(Credential { path: database.with_file_name(name), name: format!("{NAME}{}", hex::encode(profile)) })
+    }
+
+    /// The name systemd binds it to. Checked only when the credential is used, so a long profile
+    /// name still works with a keychain.
+    fn bound_name(&self) -> Result<&str> {
+        ensure!(self.name.len() <= 200, "the keychain profile name is too long for a systemd credential");
+        Ok(&self.name)
     }
 
     fn folder(&self) -> &Path {
@@ -61,7 +66,7 @@ impl Credential {
     /// `systemd-creds encrypt`, the key in on stdin, the credential out to `to`.
     fn encrypt(&self, hex: &str, to: &Path) -> Result<()> {
         let mut child = Command::new("systemd-creds")
-            .args(["encrypt", "--user", &format!("--name={}", self.name), "-"])
+            .args(["encrypt", "--user", &format!("--name={}", self.bound_name()?), "-"])
             .arg(to)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -88,10 +93,11 @@ impl Store for Credential {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed(anyhow!(e).context(format!("looking for {}", self.path.display())))),
         }
+        let name = self.bound_name().map_err(failed)?;
         // One a launch linked but did not live to sync: on the disk before its key is used.
         self.sync().map_err(failed)?;
         let out = Command::new("systemd-creds")
-            .args(["decrypt", "--user", &format!("--name={}", self.name)])
+            .args(["decrypt", "--user", &format!("--name={name}")])
             .arg(&self.path)
             .arg("-")
             .stdin(Stdio::null())
@@ -150,6 +156,10 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-'));
         assert!(Credential::beside(Path::new("/"), "default").is_err());
+        // A profile too long to name a credential still opens with a keychain: nothing beside it to read.
+        let long = Credential::beside(Path::new("/nowhere/krnl.db"), &"p".repeat(120)).unwrap();
+        assert!(matches!(long.get(), Ok(None)));
+        assert!(long.set(&"11".repeat(32)).is_err());
     }
 
     /// The real thing: encrypt, decrypt, refuse to replace, refuse another name's credential. It

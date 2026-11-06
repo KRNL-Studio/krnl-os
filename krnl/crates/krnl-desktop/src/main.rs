@@ -164,6 +164,8 @@ fn main() -> Result<()> {
             let data = handle.path().app_data_dir().context("no app data folder")?;
             std::fs::create_dir_all(&data)?;
             let db = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+            // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
+            let db = krnl_keys::real_path(&db)?;
             // The lock comes first: two launches at once must not both make a key.
             let lock = DbLock::take(&db)?;
             let key = krnl_keys::database_key_for(&KeySource::Keychain { profile }, &db)?;
