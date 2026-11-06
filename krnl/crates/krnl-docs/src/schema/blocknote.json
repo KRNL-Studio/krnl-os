@@ -1,0 +1,461 @@
+{
+ "blocks": {
+  "audio": {
+   "type": "audio",
+   "content": "none",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "name": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "url": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "caption": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "showPreview": {
+     "default": true,
+     "type": null,
+     "values": null
+    }
+   }
+  },
+  "bulletListItem": {
+   "type": "bulletListItem",
+   "content": "inline",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    }
+   }
+  },
+  "checkListItem": {
+   "type": "checkListItem",
+   "content": "inline",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    },
+    "checked": {
+     "default": false,
+     "type": "boolean",
+     "values": null
+    }
+   }
+  },
+  "codeBlock": {
+   "type": "codeBlock",
+   "content": "plain",
+   "propSchema": {
+    "language": {
+     "default": "text",
+     "type": null,
+     "values": null
+    }
+   }
+  },
+  "divider": {
+   "type": "divider",
+   "content": "none",
+   "propSchema": {}
+  },
+  "file": {
+   "type": "file",
+   "content": "none",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "name": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "url": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "caption": {
+     "default": "",
+     "type": null,
+     "values": null
+    }
+   }
+  },
+  "heading": {
+   "type": "heading",
+   "content": "inline",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    },
+    "level": {
+     "default": 1,
+     "type": null,
+     "values": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ]
+    },
+    "isToggleable": {
+     "default": false,
+     "type": null,
+     "values": null
+    }
+   }
+  },
+  "image": {
+   "type": "image",
+   "content": "none",
+   "propSchema": {
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    },
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "name": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "url": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "caption": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "showPreview": {
+     "default": true,
+     "type": null,
+     "values": null
+    },
+    "previewWidth": {
+     "default": "__undefined__",
+     "type": "number",
+     "values": null
+    }
+   }
+  },
+  "numberedListItem": {
+   "type": "numberedListItem",
+   "content": "inline",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    },
+    "start": {
+     "default": "__undefined__",
+     "type": "number",
+     "values": null
+    }
+   }
+  },
+  "paragraph": {
+   "type": "paragraph",
+   "content": "inline",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    }
+   }
+  },
+  "quote": {
+   "type": "quote",
+   "content": "inline",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    }
+   }
+  },
+  "table": {
+   "type": "table",
+   "content": "table",
+   "propSchema": {
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    }
+   }
+  },
+  "toggleListItem": {
+   "type": "toggleListItem",
+   "content": "inline",
+   "propSchema": {
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    }
+   }
+  },
+  "video": {
+   "type": "video",
+   "content": "none",
+   "propSchema": {
+    "textAlignment": {
+     "default": "left",
+     "type": null,
+     "values": [
+      "left",
+      "center",
+      "right",
+      "justify"
+     ]
+    },
+    "backgroundColor": {
+     "default": "default",
+     "type": null,
+     "values": null
+    },
+    "name": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "url": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "caption": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "showPreview": {
+     "default": true,
+     "type": null,
+     "values": null
+    },
+    "previewWidth": {
+     "default": "__undefined__",
+     "type": "number",
+     "values": null
+    }
+   }
+  },
+  "databaseView": {
+   "type": "databaseView",
+   "content": "none",
+   "propSchema": {
+    "databaseId": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "viewId": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "config": {
+     "default": "{}",
+     "type": null,
+     "values": null
+    },
+    "databaseName": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "viewName": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "url": {
+     "default": "",
+     "type": null,
+     "values": null
+    }
+   }
+  }
+ },
+ "inline": {
+  "text": "text",
+  "link": "link",
+  "mention": {
+   "type": "mention",
+   "content": "none",
+   "propSchema": {
+    "memberId": {
+     "default": ""
+    },
+    "name": {
+     "default": ""
+    }
+   }
+  }
+ },
+ "styles": {
+  "bold": {
+   "type": "bold",
+   "propSchema": "boolean"
+  },
+  "italic": {
+   "type": "italic",
+   "propSchema": "boolean"
+  },
+  "underline": {
+   "type": "underline",
+   "propSchema": "boolean"
+  },
+  "strike": {
+   "type": "strike",
+   "propSchema": "boolean"
+  },
+  "code": {
+   "type": "code",
+   "propSchema": "boolean"
+  },
+  "textColor": {
+   "type": "textColor",
+   "propSchema": "string"
+  },
+  "backgroundColor": {
+   "type": "backgroundColor",
+   "propSchema": "string"
+  }
+ }
+}

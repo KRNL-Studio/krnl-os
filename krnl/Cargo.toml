@@ -3,7 +3,7 @@
 # same /api/rpc protocol it uses with today's TypeScript backend. See README.md.
 [workspace]
 resolver = "2"
-members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-api", "crates/krnl-desktop", "crates/krnld"]
+members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-api", "crates/krnl-desktop", "crates/krnld", "crates/krnl-docs"]
 
 [workspace.package]
 edition = "2021"
