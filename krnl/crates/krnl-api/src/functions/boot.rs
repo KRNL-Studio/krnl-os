@@ -13,9 +13,7 @@ use super::{Functions, Run};
 use crate::access::{ask_page, current_members, directory_of, seen_member};
 use crate::rpc::{Ctx, Reply};
 
-pub const FUNCTIONS: Functions = &[
-    ("members:mentionable", Run::Query(members_mentionable)),
-];
+pub const FUNCTIONS: Functions = &[("members:mentionable", Run::Query(members_mentionable))];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
