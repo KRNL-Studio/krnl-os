@@ -83,6 +83,11 @@ macro_rules! search {
 
 mod access;
 mod agent_api;
+mod client_errors;
+mod import;
+mod inbox;
+mod live_sessions;
+mod scheduler;
 #[cfg(test)]
 mod search_test;
 mod slice;
@@ -115,6 +120,11 @@ pub static SCHEMAS: &[&Schema] = &[
     &slice::SCHEMA,
     &access::SCHEMA,
     &agent_api::SCHEMA,
+    &scheduler::SCHEMA,
+    &live_sessions::SCHEMA,
+    &inbox::SCHEMA,
+    &client_errors::SCHEMA,
+    &import::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

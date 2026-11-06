@@ -115,6 +115,15 @@ fn clean_name(name: &str) -> &str {
     js_slice(js_trim(name), 60)
 }
 
+/// The calling agent on a device key, read-only: None when the name has never called before. A run's
+/// token is not a key here. `runner` lets an archived name through, for the device's runner only (see
+/// agent_on_key). TS: agentApi.ts:181 existingAgent
+pub fn existing_agent(r: &Read, token_hash: &str, name: &str, runner: bool) -> AppResult<(Doc, Option<Doc>)> {
+    let key = key_for(r, token_hash)?.ok_or_else(|| fail("unauthorized", NOT_VALID))?;
+    let (_, me) = agent_on_key(r, &key, name, runner)?;
+    Ok((key, me))
+}
+
 /// The agent a device key names. An archived one is refused, except to the device's runner (`runner`).
 /// TS: agentApi.ts:189
 fn agent_on_key(r: &Read, key: &Doc, name: &str, runner: bool) -> AppResult<(String, Option<Doc>)> {

@@ -2,10 +2,15 @@
 //! starts the core on 127.0.0.1 at a free port, and opens a window on it. The window is the same
 //! React UI as the hosted app, given the core's launch token before any page script runs.
 //!
-//!   krnl-desktop [--windows N] [--db PATH]
+//!   krnl-desktop [--windows N] [--db PATH] [--import FILE --as EMAIL]
+//!
+//! `--import` moves a workspace exported from os.krnl.studio into the database before the window
+//! opens (krnl-import), as the person with that email, and prints what went where.
 //!
 //! The UI talks to the core the way it talks to today's backend; it has no Tauri commands, so a
-//! page in the window can do nothing a page in a browser holding the token could not.
+//! page in the window can do nothing a page in a browser holding the token could not. The updater
+//! and dialog plugins add commands, but no capability grants them to a window (there is no
+//! `capabilities/` folder), so only the Rust side calls them (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -24,6 +29,8 @@ use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+mod update;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
 // is for the side-by-side check only (krnl-api's `test-identities` feature).
@@ -72,6 +79,16 @@ fn key_profile() -> Result<String> {
     }
     Ok("default".into())
 }
+
+/// The file `DbLock` locks for the database at `db`.
+fn lock_file(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".krnl-lock");
+    PathBuf::from(name)
+}
+
+/// The lock on a link's own name, held as long as the app runs.
+struct LinkLock(#[allow(dead_code)] DbLock);
 
 /// The person's name, from the account they are signed in to the computer with.
 fn os_name() -> String {
@@ -157,20 +174,33 @@ fn main() -> Result<()> {
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |tauri_app| {
             tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
             let profile = key_profile()?;
             let handle = tauri_app.handle().clone();
             let data = handle.path().app_data_dir().context("no app data folder")?;
             std::fs::create_dir_all(&data)?;
-            let db = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+            let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+            // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
+            let db = krnl_keys::real_path(&given)?;
             // The lock comes first: two launches at once must not both make a key.
             let lock = DbLock::take(&db)?;
-            let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
-            let key = krnl_keys::database_key(&KeySource::Keychain { profile }, !has_data)?;
+            // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
+            if krnl_keys::real_path(&lock_file(&given))? != krnl_keys::real_path(&lock_file(&db))? {
+                tauri_app.manage(LinkLock(DbLock::take(&given)?));
+            }
+            let key = krnl_keys::database_key_for(&KeySource::Keychain { profile }, &db)?;
             tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
             let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
             tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
+            if let Some(file) = arg("--import") {
+                let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
+                let report = krnl_import::import(&store, Path::new(&file), &email)?;
+                print!("{report}");
+                tracing::info!(target: "krnl::import", "moved in {} rows and {} files from {file}", report.rows(), report.files);
+            }
             let ui = handle.path().resource_dir().map(|d| d.join("ui")).ok().filter(|d| d.join("index.html").is_file()).or_else(|| {
                 // Run from the source tree: the UI built next door.
                 let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../hub/dist-desktop");
@@ -192,6 +222,7 @@ fn main() -> Result<()> {
                 open_window(&handle, n, &origin, &script, started)?;
             }
             tauri_app.manage(app);
+            update::check_in_background(handle);
             Ok(())
         })
         .run(tauri::generate_context!())

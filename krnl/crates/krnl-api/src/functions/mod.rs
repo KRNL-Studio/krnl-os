@@ -4,9 +4,11 @@
 //! A query returns `Reply`, which can only be made from rows that passed an access check
 //! (`krnl_core::access`): there is no way to answer with a row nobody checked.
 //!
-//! Each module lists its own functions in `FUNCTIONS`; a new module adds itself to `MODULES`. What
-//! modules share lives in the helper modules: `args` (validators), `js` (JavaScript's values),
-//! `access` (membership and levels), `people` (authors and mentions) and `paging`.
+//! Each module lists its own functions in `FUNCTIONS`; a new module adds itself to `MODULES`. The
+//! functions only the app runs (Convex's internal mutations and actions, which the scheduler runs)
+//! are listed the same way, in a module's `JOBS` and `MODULE_JOBS`. What modules share lives in the
+//! helper modules: `args` (validators), `js` (JavaScript's values), `access` (membership and
+//! levels), `people` (authors and mentions) and `paging`.
 
 pub mod args;
 pub mod js;
@@ -16,34 +18,90 @@ pub mod people;
 mod agent_api;
 mod agent_dispatch;
 mod agent_limits;
+mod agent_live;
+mod agents;
 mod boot;
+mod channels;
 mod chat;
+pub(crate) mod client_errors;
+mod many;
+mod notify;
+mod scan;
+mod session_route;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+mod inbox;
 mod issues;
+mod presence;
+#[cfg(test)]
+mod threads;
+#[cfg(test)]
+pub(crate) mod world;
 
 use krnl_core::{AppResult, Table};
 use krnl_store::{Doc, Read, Write};
 use serde_json::Value;
 
-use crate::rpc::{Ctx, Reply};
+use crate::rpc::{ActionCtx, Ctx, Reply};
+use crate::App;
 
 pub type Query = fn(&Ctx, &Read, Value) -> Reply;
 pub type Mutation = fn(&Ctx, &Write, Value) -> AppResult<Value>;
+/// An action runs outside any transaction, and may wait on the network. Each query or mutation it
+/// runs is a transaction of its own (`ActionCtx`).
+pub type Action = fn(&ActionCtx, Value) -> AppResult<Value>;
+/// A mutation only the app runs (Convex's `internalMutation`). It runs as no one.
+pub type Internal = fn(&App, &Write, Value) -> AppResult<Value>;
 
 #[derive(Clone, Copy)]
 pub enum Run {
     Query(Query),
     Mutation(Mutation),
+    Action(Action),
+}
+
+/// A function only the app runs, which the scheduler runs by its path.
+#[derive(Clone, Copy)]
+pub enum Job {
+    Mutation(Internal),
+    Action(Action),
 }
 
 /// A module's functions, by path.
 pub type Functions = &'static [(&'static str, Run)];
+/// A module's jobs, by path.
+pub type Jobs = &'static [(&'static str, Job)];
 
-const MODULES: &[Functions] = &[boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS];
+const MODULES: &[Functions] = &[
+    agent_live::FUNCTIONS,
+    agents::FUNCTIONS,
+    boot::FUNCTIONS,
+    channels::FUNCTIONS,
+    chat::FUNCTIONS,
+    inbox::FUNCTIONS,
+    issues::FUNCTIONS,
+    presence::FUNCTIONS,
+    crate::scheduler::TEST_FUNCTIONS,
+];
+
+const MODULE_JOBS: &[Jobs] = &[agents::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
+
+/// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
+/// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.
+pub const PERIODIC: &[&str] = &[];
+
+/// The job at `path`, for the scheduler.
+pub fn job(path: &str) -> Option<Job> {
+    MODULE_JOBS.iter().flat_map(|m| m.iter()).find(|(p, _)| *p == path).map(|(_, j)| *j)
+}
+
+/// The paths of the jobs that are mutations, for the scheduler.
+pub fn mutation_jobs() -> impl Iterator<Item = &'static str> {
+    MODULE_JOBS.iter().flat_map(|m| m.iter()).filter(|(_, j)| matches!(j, Job::Mutation(_))).map(|(p, _)| *p)
+}
 
 fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
     MODULES.iter().flat_map(|m| m.iter())
@@ -52,7 +110,7 @@ fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
 pub fn find(path: &str, kind: &str) -> Option<Run> {
     let (_, run) = all().find(|(p, _)| *p == path)?;
     match (run, kind) {
-        (Run::Query(_), "query") | (Run::Mutation(_), "mutation") => Some(*run),
+        (Run::Query(_), "query") | (Run::Mutation(_), "mutation") | (Run::Action(_), "action") => Some(*run),
         _ => None,
     }
 }
@@ -97,9 +155,22 @@ mod tests {
 
     #[test]
     fn every_path_is_a_module_and_a_function() {
-        for path in paths() {
+        let jobs = MODULE_JOBS.iter().flat_map(|m| m.iter()).map(|(p, _)| *p);
+        for path in paths().chain(jobs) {
             let parts: Vec<&str> = path.split(':').collect();
             assert!(parts.len() == 2 && parts.iter().all(|p| !p.is_empty()), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_registered_once_and_is_not_also_public() {
+        let mut seen = std::collections::HashSet::new();
+        for (path, _) in MODULE_JOBS.iter().flat_map(|m| m.iter()) {
+            assert!(seen.insert(*path), "{path} is registered twice");
+            assert!(!paths().any(|p| p == *path), "{path} is both a job and a public function");
+        }
+        for path in PERIODIC {
+            assert!(job(path).is_some(), "{path} runs every five minutes but is not a job");
         }
     }
 }
