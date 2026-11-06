@@ -1,22 +1,13 @@
-//! What the shell needs before any page that has no module of its own yet: the issue pages' saved
-//! views. Users, workspaces, projects, members, channels, run limits, the inbox badge and the
-//! presence room are in their own modules.
+//! Helpers the workspace modules share. The shell's first calls (users, workspaces, projects,
+//! members, channels, run limits, saved issue views, the inbox badge and the presence room) are each
+//! in their own module.
 
-use krnl_core::access::Visible;
 use krnl_core::{AppResult, Table};
-use krnl_store::{Doc, Read};
+use krnl_store::Doc;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::args::{args, id_arg};
-use super::{str_of, Functions, Run};
-use crate::access::seen_member;
-use crate::rpc::{Ctx, Reply};
-
-pub const FUNCTIONS: Functions = &[
-    // A list that is empty in a local workspace: the issue pages' saved views.
-    ("issueViews:list", Run::Query(issue_views_list)),
-];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -34,29 +25,4 @@ pub(super) fn workspace_args(a: Value) -> AppResult<String> {
 /// A string field that is set: TS reads a missing or empty one as falsy.
 pub(super) fn set<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
     d.get(field).and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-
-/// A list that is empty in a local workspace, after the caller's membership is checked so a
-/// stranger learns nothing.
-fn nothing_listed(ctx: &Ctx, r: &Read, workspace_id: &str) -> Reply {
-    let Some((_, me)) = seen_member(ctx, r, workspace_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    Ok(me.map(|_| json!([])))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProjectArgs {
-    project_id: String,
-}
-
-/// issueViews:list: my saved views of a project's issues, which this store has no table for yet.
-pub fn issue_views_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let ProjectArgs { project_id } = args(a)?;
-    id_arg(&project_id, Table::Projects, "projectId")?;
-    let Some(project) = r.get(Table::Projects, &project_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    nothing_listed(ctx, r, str_of(&project, "workspaceId"))
 }
