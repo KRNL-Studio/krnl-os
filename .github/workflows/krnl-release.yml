@@ -85,6 +85,10 @@ jobs:
     # Ubuntu 22.04, so the packages need no newer system libraries than 22.04 has, and run there and
     # on everything since.
     runs-on: blacksmith-4vcpu-ubuntu-2204
+    # The packages' artifact by ID, for the jobs that open, sign and publish them: they take exactly
+    # what this job uploaded, and fail if it is gone, never another artifact uploaded under its name.
+    outputs:
+      packages: ${{ steps.packages.outputs.artifact-id }}
     defaults:
       run:
         working-directory: krnl
@@ -133,6 +137,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
             npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" -- --locked
       - uses: actions/upload-artifact@v4
+        id: packages
         with:
           name: linux-packages
           path: |
@@ -158,6 +163,9 @@ jobs:
     name: build (mac)
     needs: ui
     runs-on: macos-15
+    # By ID, as on Linux.
+    outputs:
+      packages: ${{ steps.packages.outputs.artifact-id }}
     defaults:
       run:
         working-directory: krnl
@@ -192,6 +200,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
             npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg --config "$UPDATER" -- --locked
       - uses: actions/upload-artifact@v4
+        id: packages
         with:
           name: mac-packages
           path: |
@@ -235,8 +244,9 @@ jobs:
           node-version: '22'
       - uses: actions/download-artifact@v4
         with:
-          name: linux-packages
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
           path: packages
+          merge-multiple: true
       - name: Install what the test runs the app in
         run: |
           sudo apt-get update -q
@@ -291,8 +301,9 @@ jobs:
           node-version: '22'
       - uses: actions/download-artifact@v4
         with:
-          name: mac-packages
+          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
           path: packages
+          merge-multiple: true
       - name: Install the .dmg into Applications
         id: install
         run: |
@@ -301,6 +312,18 @@ jobs:
           [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$dmg"
           app=$(ls -d "$RUNNER_TEMP"/dmg/*.app)
+          # The update package (the .app as a .app.tar.gz) is what installed apps update to, and what
+          # the sign job signs, so it must hold this same app: the same files, each with the same
+          # type, mode and bytes.
+          update=$(find packages -name '*.app.tar.gz')
+          [ "$(printf '%s\n' "$update" | grep -c .)" = 1 ] || { echo "expected one .app.tar.gz: $update"; exit 1; }
+          mkdir "$RUNNER_TEMP/update"
+          tar -xzf "$update" -C "$RUNNER_TEMP/update"
+          [ "$(ls -A "$RUNNER_TEMP/update")" = "$(basename "$app")" ] || { echo "the update package holds:"; ls -A "$RUNNER_TEMP/update"; exit 1; }
+          listing() { (cd "$1" && find . -exec stat -f '%Sp %HT %N' {} + | LC_ALL=C sort); }
+          diff <(listing "$app") <(listing "$RUNNER_TEMP/update/$(basename "$app")")
+          diff -r "$app" "$RUNNER_TEMP/update/$(basename "$app")"
+          echo "the update package holds the .dmg's app"
           cp -R "$app" /Applications/
           hdiutil detach "$RUNNER_TEMP/dmg"
           app="/Applications/$(basename "$app")"
@@ -379,31 +402,39 @@ jobs:
           if-no-files-found: warn
 
   # A tag's update packages, signed for its version with the release key, once every package has been
-  # built, opened and updated above: only packages those runs checked are signed. Not in a build,
-  # where build scripts, Tauri's bundler and its AppImage tools run and could read the key: here, on
-  # a fresh runner, nothing of the build runs. Linux's and the Mac's packages stay in folders of their
-  # own and must be exactly the four packages of this version, so nothing else a build left there is
-  # signed. The signer is installed at its pinned version before any step has the key, and only the
-  # step that signs has it.
+  # built, opened and updated above: only the artifacts those runs checked are signed, taken by the
+  # IDs the builds uploaded them under. Not in a build, where build scripts, Tauri's bundler and its
+  # AppImage tools run and could read the key: here, on a fresh runner, nothing of the build runs.
+  # Linux's and the Mac's packages stay in folders of their own and must be exactly the four packages
+  # of this version, so nothing else a build left there is signed. The signer is installed at its
+  # pinned version, with no install scripts, before any step has the key, and only the step that
+  # signs has it in its environment. The runner holds the job's secrets for the whole job, though, so
+  # any code here could reach the key: each action is pinned to a commit, and the job runs nothing
+  # else but the signer.
   sign:
     name: sign
     if: startsWith(github.ref, 'refs/tags/app-v')
     needs: [linux, mac, open-linux, open-mac, update-linux, update-mac]
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # The signatures' artifact by ID, for publish.
+    outputs:
+      signatures: ${{ steps.signatures.outputs.artifact-id }}
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Install the signer
         run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: linux-packages
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
           path: packages/linux
-      - uses: actions/download-artifact@v4
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: mac-packages
+          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
           path: packages/mac
+          merge-multiple: true
       - name: Check the packages are this version's four, and nothing else
         env:
           TAG: ${{ github.ref_name }}
@@ -426,7 +457,8 @@ jobs:
       # Only the signatures, each in its package's folder (linux/deb/…, linux/appimage/…,
       # mac/macos/…): the packages published are the ones the builds uploaded and the runs above
       # checked.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: signatures
         with:
           name: signatures
           path: packages/*/*/*.sig
@@ -457,17 +489,20 @@ jobs:
           node-version: '22'
       - uses: actions/download-artifact@v4
         with:
-          name: linux-packages
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
           path: packages/linux
+          merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
-          name: mac-packages
+          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
           path: packages/mac
+          merge-multiple: true
       # Each signature beside its package.
       - uses: actions/download-artifact@v4
         with:
-          name: signatures
+          artifact-ids: ${{ needs.sign.outputs.signatures || 'none' }}
           path: packages
+          merge-multiple: true
       - name: Lay out the release
         env:
           TAG: ${{ github.ref_name }}
