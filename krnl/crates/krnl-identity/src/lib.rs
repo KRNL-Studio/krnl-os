@@ -30,5 +30,5 @@ pub use license::{License, LicenseTerms};
 pub use log::{
     replay, Body, DeviceCard, Entry, Join, Role, SignedCard, SignedEntry, Signer, State, UserCard, WorkspaceId,
 };
-pub use pairing::{recover, PairApproval, PairRequest, Pairing, PairingOffer, Pending};
+pub use pairing::{recover, Asking, Challenged, PairAnswer, PairApproval, PairRequest, Pairing, PairingOffer, Pending};
 pub use user::{RecoveryWords, UserId, UserKeys};

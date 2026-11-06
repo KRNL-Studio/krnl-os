@@ -1,21 +1,29 @@
 //! Adding your own device by a short code approved on a device you already have, and recovery by
 //! the 24 words. Nothing here touches the network: the app carries the offer (a QR code or a link
-//! the existing device shows), the request, the challenge and the approval however it likes.
+//! the existing device shows), the request, the challenge, the answer and the approval however it
+//! likes.
 //!
 //! 1. The existing device makes an offer: a random secret, who you are, its own device id, and when
 //!    the offer ends. It shows the offer.
-//! 2. The new device reads the offer, makes its keys and its signed card, and sends a request: the
-//!    card, with a tag only someone holding the offer's secret can make.
-//! 3. The existing device picks a random challenge and sends it back. Both devices show a 6-digit
-//!    code made from the secret, the existing device, the new device's card and the challenge. The
-//!    person checks the two codes match and approves on the existing device. Someone who read the
-//!    offer and sent their own card instead makes the existing device show a different code from
-//!    the one on the person's new device, so the person does not approve. The challenge is picked
-//!    only once a card has arrived, so they cannot try keys offline until a card of theirs gives the
-//!    same code as the person's.
+//! 2. The new device reads the offer, makes its keys and its signed card, and picks a random nonce
+//!    it keeps to itself for now. It sends a request: the card, a commitment to the nonce, and a tag
+//!    only someone holding the offer's secret can make.
+//! 3. The existing device picks a random challenge and sends it back. Only then does the new device
+//!    send its nonce, and it answers one challenge only. The existing device checks the nonce is the
+//!    one the request committed to. Both devices show a 6-digit code made from the secret, the
+//!    existing device, the new device's card, the challenge and the nonce. The person checks the
+//!    two codes match and approves on the existing device.
+//!
+//!    Each side's random part is fixed before it sees the other's: the nonce before the challenge,
+//!    the challenge before the nonce. So someone who read the offer and sits between the devices,
+//!    sending their own card one way, cannot search for a challenge or a nonce that makes the two
+//!    codes match: for them each code is a fresh one-in-a-million guess. (Without the nonce, they
+//!    could take the challenge for their own card and try challenges for the person's new device
+//!    offline until its code matched: the Terra review of PR 279.)
 //! 4. The existing device signs the new device's enrol entry with its own device key, in each of the
-//!    person's workspaces. No key moves between devices: scope keys reach the new device sealed to
-//!    its own key, as they reach every device.
+//!    person's workspaces. It signs only the card the code was made from, once, and not after the
+//!    offer ends. No key moves between devices: scope keys reach the new device sealed to its own
+//!    key, as they reach every device.
 //!
 //! An offer takes one request: the first with a correct tag uses it up, approved or not, so someone
 //! who saw the offer gets one try, at one-in-a-million odds of a matching code, and the person must
@@ -25,11 +33,12 @@
 //! (`UserKeys::from_words`), and the new device signs its own enrol entry with it (`recover`), on the
 //! log a member's device passed it. `recover` checks first that the words make a current member, so
 //! a mistyped word that still passes the words' checksum says so, instead of making an entry every
-//! device would refuse. A removed person's words make an entry every device refuses.
+//! device would refuse. A removed person's words make an entry every device refuses. Like every
+//! other act, recovery waits while the log holds an entry this version must understand and cannot.
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{derive, random32};
 use crate::device::{DeviceId, DeviceKeys};
@@ -58,32 +67,90 @@ impl PairingOffer {
         blake3::keyed_hash(&derive(&self.secret, label), msg)
     }
 
-    fn placed(&self, card: &SignedCard) -> Vec<u8> {
-        postcard::to_stdvec(&(self.user, self.device, card)).expect("serialises")
+    fn placed(&self, card: &SignedCard, extra: &[&[u8; 32]]) -> Vec<u8> {
+        let mut placed = postcard::to_stdvec(&(self.user, self.device, card)).expect("serialises");
+        for e in extra {
+            placed.extend_from_slice(&e[..]);
+        }
+        placed
     }
 
-    /// The 6 digits both devices show for `card` and the existing device's `challenge`.
-    pub fn code(&self, card: &SignedCard, challenge: &[u8; 32]) -> String {
-        let mut placed = self.placed(card);
-        placed.extend_from_slice(challenge);
-        let h = self.keyed("krnl pairing code v1", &placed);
+    /// The new device's commitment to `nonce`, for `card`.
+    fn commitment(&self, card: &SignedCard, nonce: &[u8; 32]) -> blake3::Hash {
+        self.keyed("krnl pairing commitment v1", &self.placed(card, &[nonce]))
+    }
+
+    /// The tag that shows a request was made by someone who read the offer.
+    fn tag(&self, card: &SignedCard, commitment: &[u8; 32]) -> blake3::Hash {
+        self.keyed("krnl pairing request v2", &self.placed(card, &[commitment]))
+    }
+
+    /// The 6 digits both devices show.
+    fn code(&self, card: &SignedCard, challenge: &[u8; 32], nonce: &[u8; 32]) -> String {
+        let h = self.keyed("krnl pairing code v2", &self.placed(card, &[challenge, nonce]));
         let n = u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"));
         format!("{:06}", n % 1_000_000)
     }
 }
 
-/// What the new device sends.
+/// What the new device sends first.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct PairRequest {
     pub card: SignedCard,
+    commitment: [u8; 32],
     tag: [u8; 32],
 }
 
-impl PairRequest {
+/// What the new device sends once the challenge has come: the nonce its request committed to.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct PairAnswer {
+    nonce: [u8; 32],
+}
+
+/// The new device's side while it pairs: the offer it read, its card, and its nonce.
+pub struct Asking {
+    offer: PairingOffer,
+    card: SignedCard,
+    nonce: Zeroizing<[u8; 32]>,
+    answered: bool,
+}
+
+impl Asking {
     /// The new device's request, from the offer it read and the card its own keys signed.
-    pub fn new(offer: &PairingOffer, card: SignedCard) -> PairRequest {
-        let tag = *offer.keyed("krnl pairing request v1", &offer.placed(&card)).as_bytes();
-        PairRequest { card, tag }
+    pub fn new(offer: PairingOffer, card: SignedCard) -> (Asking, PairRequest) {
+        let nonce = random32();
+        let commitment = *offer.commitment(&card, &nonce).as_bytes();
+        let tag = *offer.tag(&card, &commitment).as_bytes();
+        let request = PairRequest { card: card.clone(), commitment, tag };
+        (Asking { offer, card, nonce, answered: false }, request)
+    }
+
+    /// The existing device's challenge in: the answer to send back, and the code to show. Once
+    /// only, so no one learns this device's code for a second challenge.
+    pub fn answer(&mut self, challenge: &[u8; 32]) -> Result<(PairAnswer, String)> {
+        if self.answered {
+            return Err(anyhow!("this request was already answered: start again"));
+        }
+        self.answered = true;
+        let code = self.offer.code(&self.card, challenge, &self.nonce);
+        Ok((PairAnswer { nonce: *self.nonce }, code))
+    }
+
+    /// The workspaces the approval added this device to, if every entry adds exactly the card this
+    /// device sent and the device the offer named signed it.
+    pub fn check(&self, approval: &PairApproval) -> Result<Vec<WorkspaceId>> {
+        let check = |signed: &SignedEntry| {
+            let entry = signed.open()?;
+            if entry.signer != Signer::Device(self.offer.device) {
+                return Err(anyhow!("an approval not from the device that made the offer"));
+            }
+            match &entry.body {
+                Body::EnrolDevice { device: card } if card == &self.card => {}
+                _ => return Err(anyhow!("an approval that does not add the card this device sent")),
+            }
+            entry.workspace.ok_or_else(|| anyhow!("an approval without a workspace"))
+        };
+        approval.enrols.iter().map(check).collect()
     }
 }
 
@@ -104,18 +171,16 @@ impl Pairing {
         &self.offer
     }
 
-    /// Takes the request to the person: the challenge to send the new device, the code to compare,
-    /// and the card to approve. The first request with a correct tag uses the offer up, whatever
-    /// the person decides.
-    pub fn receive(&mut self, request: &PairRequest, now_ms: u64) -> Result<Pending> {
+    /// Takes a request: the challenge to send the new device. The first request with a correct tag
+    /// uses the offer up, whatever follows.
+    pub fn receive(&mut self, request: &PairRequest, now_ms: u64) -> Result<Challenged> {
         if self.used {
             return Err(anyhow!("this pairing was already used: make a new one"));
         }
         if now_ms > self.offer.expires_ms {
             return Err(anyhow!("this pairing has expired: make a new one"));
         }
-        let expected = self.offer.keyed("krnl pairing request v1", &self.offer.placed(&request.card));
-        if expected != blake3::Hash::from(request.tag) {
+        if self.offer.tag(&request.card, &request.commitment) != blake3::Hash::from(request.tag) {
             return Err(anyhow!("this request was not made from the pairing offer"));
         }
         self.used = true;
@@ -123,31 +188,78 @@ impl Pairing {
         if request.card.card.user != self.offer.user {
             return Err(anyhow!("this request is for someone else"));
         }
-        let challenge = *random32();
-        Ok(Pending {
-            code: self.offer.code(&request.card, &challenge),
-            challenge,
+        Ok(Challenged {
+            offer: self.offer.clone(),
             card: request.card.clone(),
-            by: self.offer.device,
+            commitment: request.commitment,
+            challenge: *random32(),
         })
     }
 }
 
-/// A request waiting for the person to compare codes. `challenge` goes to the new device, which
-/// shows `offer.code(card, challenge)`.
+/// A request the existing device has challenged. `challenge` goes to the new device, whose answer
+/// gives the code.
+#[derive(Debug)]
+pub struct Challenged {
+    offer: PairingOffer,
+    card: SignedCard,
+    commitment: [u8; 32],
+    challenge: [u8; 32],
+}
+
+impl Challenged {
+    pub fn challenge(&self) -> &[u8; 32] {
+        &self.challenge
+    }
+
+    /// The new device's answer in: the code for the person to compare, if its nonce is the one the
+    /// request committed to.
+    pub fn reveal(self, answer: &PairAnswer) -> Result<Pending> {
+        if self.offer.commitment(&self.card, &answer.nonce) != blake3::Hash::from(self.commitment) {
+            return Err(anyhow!("this answer is not the one the request committed to: make a new pairing"));
+        }
+        Ok(Pending {
+            code: self.offer.code(&self.card, &self.challenge, &answer.nonce),
+            by: self.offer.device,
+            expires_ms: self.offer.expires_ms,
+            approved: false,
+            card: self.card,
+        })
+    }
+}
+
+/// A request waiting for the person to compare codes. What it holds cannot change: the person
+/// approves the card the code was made from.
 #[derive(Debug)]
 pub struct Pending {
-    pub code: String,
-    pub challenge: [u8; 32],
-    pub card: SignedCard,
+    code: String,
+    card: SignedCard,
     by: DeviceId,
+    expires_ms: u64,
+    approved: bool,
 }
 
 impl Pending {
+    /// The code to show the person.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// The card the person approves.
+    pub fn card(&self) -> &SignedCard {
+        &self.card
+    }
+
     /// After the person saw the same code on both devices: the new device's enrol entry in each
     /// workspace, signed by `device`, the one that made the offer. Each state is a workspace's log
-    /// as this device replays it; the entry follows its heads.
-    pub fn approve(&self, device: &DeviceKeys, workspaces: &[&State], at_ms: u64) -> Result<PairApproval> {
+    /// as this device replays it; the entry follows its heads. Once, and not after the offer ends.
+    pub fn approve(&mut self, device: &DeviceKeys, workspaces: &[&State], at_ms: u64) -> Result<PairApproval> {
+        if self.approved {
+            return Err(anyhow!("this pairing was already approved"));
+        }
+        if at_ms > self.expires_ms {
+            return Err(anyhow!("this pairing has expired: make a new one"));
+        }
         if device.id() != self.by {
             return Err(anyhow!("only the device that made the offer approves it"));
         }
@@ -163,6 +275,7 @@ impl Pending {
             let body = Body::EnrolDevice { device: self.card.clone() };
             enrols.push(SignedEntry::sign(Some(state.workspace), state.heads.clone(), at_ms, &body, device));
         }
+        self.approved = true;
         Ok(PairApproval { enrols })
     }
 }
@@ -173,28 +286,13 @@ pub struct PairApproval {
     pub enrols: Vec<SignedEntry>,
 }
 
-impl PairApproval {
-    /// The new device's side: the workspaces it was added to, if every entry adds this device and
-    /// the device the offer named signed it.
-    pub fn check(&self, device: &DeviceKeys, offer: &PairingOffer) -> Result<Vec<WorkspaceId>> {
-        let check = |signed: &SignedEntry| {
-            let entry = signed.open()?;
-            if entry.signer != Signer::Device(offer.device) {
-                return Err(anyhow!("an approval not from the device that made the offer"));
-            }
-            match &entry.body {
-                Body::EnrolDevice { device: card } if card.card.device == device.id() => {}
-                _ => return Err(anyhow!("an approval that does not add this device")),
-            }
-            entry.workspace.ok_or_else(|| anyhow!("an approval without a workspace"))
-        };
-        self.enrols.iter().map(check).collect()
-    }
-}
-
 /// Recovery: the entry adding `card` to the workspace whose log is `state`, signed with the user key
-/// the words make, after the log's heads. Refused here unless the words make a current member.
+/// the words make, after the log's heads. Refused here unless the words make a current member, and
+/// while the log holds an entry this version must understand and cannot.
 pub fn recover(state: &State, keys: &UserKeys, card: SignedCard, at_ms: u64) -> Result<SignedEntry> {
+    if !state.up_to_date() {
+        return Err(anyhow!("update the app before recovering in {}", state.name));
+    }
     if state.member(&keys.id()).is_none() {
         return Err(anyhow!("these words are not those of anyone in {}: check each word", state.name));
     }
@@ -225,6 +323,14 @@ mod tests {
         (pairing, offer)
     }
 
+    /// The four messages between the two devices: the existing device's pending approval, and the
+    /// code the new device shows.
+    fn exchange(pairing: &mut Pairing, asking: &mut Asking, request: &PairRequest, now_ms: u64) -> (Pending, String) {
+        let challenged = pairing.receive(request, now_ms).unwrap();
+        let (answer, code) = asking.answer(challenged.challenge()).unwrap();
+        (challenged.reveal(&answer).unwrap(), code)
+    }
+
     #[test]
     fn a_paired_device_joins_each_workspace_as_the_persons_device_and_no_key_moves() {
         let owner = person("Rohit");
@@ -234,11 +340,13 @@ mod tests {
         let (mut pairing, offer) = offer_from(&owner);
         let (phone, phone_card) = phone_for(offer.user);
 
-        let pending = pairing.receive(&PairRequest::new(&offer, phone_card.clone()), 1_000).unwrap();
-        assert_eq!(pending.code, offer.code(&phone_card, &pending.challenge), "the phone shows the same code");
-        assert_eq!(pending.code.len(), 6);
+        let (mut asking, request) = Asking::new(offer.clone(), phone_card.clone());
+        let (mut pending, phone_code) = exchange(&mut pairing, &mut asking, &request, 1_000);
+        assert_eq!(pending.code(), phone_code, "the phone shows the same code");
+        assert_eq!(phone_code.len(), 6);
+        assert_eq!(pending.card(), &phone_card);
         let approval = pending.approve(&owner.device, &[&log.state(), &studio.state()], 2_000).unwrap();
-        assert_eq!(approval.check(&phone, &offer).unwrap(), vec![log.ws, studio.ws]);
+        assert_eq!(asking.check(&approval).unwrap(), vec![log.ws, studio.ws]);
 
         log.entries.push(approval.enrols[0].clone());
         studio.entries.push(approval.enrols[1].clone());
@@ -265,59 +373,109 @@ mod tests {
         let (mut pairing, offer) = offer_from(&owner);
         let (_, phone_card) = phone_for(offer.user);
         let (thief, swapped) = phone_for(offer.user);
+        let (mut phone_asks, phone_request) = Asking::new(offer.clone(), phone_card);
+        let (mut thief_asks, thief_request) = Asking::new(offer.clone(), swapped.clone());
 
-        let pending = pairing.receive(&PairRequest::new(&offer, swapped.clone()), 1_000).unwrap();
-        assert_ne!(pending.code, offer.code(&phone_card, &pending.challenge), "the person sees two different codes");
-        assert_eq!(pending.code, offer.code(&swapped, &pending.challenge));
+        let challenged = pairing.receive(&thief_request, 1_000).unwrap();
+        let challenge = *challenged.challenge();
+        let (_, phone_code) = phone_asks.answer(&challenge).unwrap();
+        let (thief_answer, thief_code) = thief_asks.answer(&challenge).unwrap();
+        let pending = challenged.reveal(&thief_answer).unwrap();
+        assert_eq!(pending.code(), thief_code);
+        assert_ne!(pending.code(), phone_code, "the person sees two different codes");
         let (again, _) = offer_from(&owner);
-        assert_ne!(again.offer().code(&swapped, &pending.challenge), pending.code, "the code needs the secret");
+        let elsewhere = again.offer().code(&swapped, &challenge, &thief_answer.nonce);
+        assert_ne!(elsewhere, pending.code(), "the code needs the secret");
         drop(pending);
-        let honest = pairing.receive(&PairRequest::new(&offer, phone_card), 1_001);
+        let honest = pairing.receive(&phone_request, 1_001);
         assert!(honest.unwrap_err().to_string().contains("already used"), "one try only");
 
         let (mut guessing, offer) = offer_from(&owner);
         let guessed = PairingOffer { secret: [7; 32], ..offer.clone() };
         let (_, phone_card) = phone_for(offer.user);
-        assert!(
-            guessing.receive(&PairRequest::new(&guessed, phone_card), 1_000).is_err(),
-            "a request needs the secret"
-        );
+        let (_, request) = Asking::new(guessed, phone_card);
+        assert!(guessing.receive(&request, 1_000).is_err(), "a request needs the secret");
 
         // Someone holding the secret sends a card for a device that did not sign it.
         let (mut pairing, offer) = offer_from(&owner);
         let mut claimed = SignedCard::new(&thief, offer.user, "phone");
         claimed.card.device = new_device().id();
-        assert!(pairing.receive(&PairRequest::new(&offer, claimed), 5).is_err());
+        let (_, request) = Asking::new(offer, claimed);
+        assert!(pairing.receive(&request, 5).is_err());
 
-        // Approved: only the offer's device signs, only in the person's own workspaces, and what it
-        // sends adds only the device approved.
+        // Approved: only the offer's device signs, only in the person's own workspaces, once, and
+        // what it sends adds only the card approved.
         let (mut pairing, offer) = offer_from(&owner);
         let (laptop, laptop_card) = phone_for(offer.user);
-        let pending = pairing.receive(&PairRequest::new(&offer, laptop_card), 5).unwrap();
+        let (mut asking, request) = Asking::new(offer.clone(), laptop_card);
+        let (mut pending, _) = exchange(&mut pairing, &mut asking, &request, 5);
         assert!(pending.approve(&laptop, &[&log.state()], 6).is_err(), "only the device that made the offer");
         assert!(pending.approve(&owner.device, &[&Log::new(&person("Kim")).state()], 6).is_err());
         let approval = pending.approve(&owner.device, &[&log.state()], 6).unwrap();
-        assert!(approval.check(&thief, &offer).is_err(), "it adds only the device approved");
-        assert_eq!(approval.check(&laptop, &offer).unwrap(), vec![log.ws]);
+        assert!(pending.approve(&owner.device, &[&log.state()], 7).is_err(), "approved once");
+        let (thief_asks, _) = Asking::new(offer.clone(), SignedCard::new(&thief, offer.user, "phone"));
+        assert!(thief_asks.check(&approval).is_err(), "it adds only the device approved");
+        let (older, _) = Asking::new(offer.clone(), SignedCard::new(&laptop, offer.user, "an older card"));
+        assert!(older.check(&approval).is_err(), "nor another card of the same device");
+        let body = Body::EnrolDevice { device: pending.card().clone() };
+        let forged =
+            PairApproval { enrols: vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &laptop)] };
+        assert!(asking.check(&forged).is_err(), "an approval signed by another device");
+        assert_eq!(asking.check(&approval).unwrap(), vec![log.ws]);
+    }
+
+    /// review-279 finding 1. A thief who read the offer sits between the two devices and sends their
+    /// own card to the existing device. Without the nonce, they could take the challenge for their
+    /// card and try challenges for the person's phone offline until its code matched. Now the phone
+    /// answers one challenge, and the existing device takes only the nonce the request committed to,
+    /// so neither code can be searched for.
+    #[test]
+    fn a_relay_that_read_the_offer_cannot_steer_the_codes() {
+        let owner = person("Rohit");
+        let (mut pairing, offer) = offer_from(&owner);
+        let (_, phone_card) = phone_for(offer.user);
+        let (_, thief_card) = phone_for(offer.user);
+        let (mut phone_asks, _) = Asking::new(offer.clone(), phone_card);
+        let (_, thief_request) = Asking::new(offer.clone(), thief_card.clone());
+
+        let challenged = pairing.receive(&thief_request, 1_000).unwrap();
+        let (relayed, _) = phone_asks.answer(challenged.challenge()).unwrap();
+        assert!(phone_asks.answer(&[2; 32]).is_err(), "the phone answers one challenge");
+        let refused = challenged.reveal(&relayed).unwrap_err();
+        assert!(refused.to_string().contains("committed"), "{refused}");
+
+        let (mut pairing, offer) = offer_from(&owner);
+        let (_, thief_request) = Asking::new(offer, thief_card);
+        let challenged = pairing.receive(&thief_request, 1_000).unwrap();
+        assert!(challenged.reveal(&PairAnswer { nonce: [9; 32] }).is_err(), "only the nonce committed to");
     }
 
     #[test]
     fn a_pairing_works_once_and_expires() {
         let owner = person("Rohit");
+        let log = Log::new(&owner);
         let mut pairing = Pairing::new(owner.keys.id(), owner.device.id(), 1_000, 60_000);
         let offer = pairing.offer().clone();
         let (_, phone_card) = phone_for(offer.user);
-        let late = pairing.receive(&PairRequest::new(&offer, phone_card.clone()), 61_001);
+        let (_, request) = Asking::new(offer, phone_card.clone());
+        let late = pairing.receive(&request, 61_001);
         assert!(late.unwrap_err().to_string().contains("expired"));
 
         let mut pairing = Pairing::new(owner.keys.id(), owner.device.id(), 1_000, 60_000);
         let offer = pairing.offer().clone();
-        assert!(pairing.receive(&PairRequest::new(&offer, phone_card.clone()), 61_000).is_ok());
-        assert!(pairing.receive(&PairRequest::new(&offer, phone_card), 61_000).is_err());
+        let (mut asking, request) = Asking::new(offer, phone_card);
+        let challenged = pairing.receive(&request, 61_000).unwrap();
+        assert!(pairing.receive(&request, 61_000).is_err());
+        // review-279 finding 3: the codes compared in time, but the approval comes after the end.
+        let (answer, _) = asking.answer(challenged.challenge()).unwrap();
+        let mut pending = challenged.reveal(&answer).unwrap();
+        let late = pending.approve(&owner.device, &[&log.state()], 1_000_000).unwrap_err();
+        assert!(late.to_string().contains("expired"), "{late}");
     }
 
     /// Lost every device: the words alone, on a new laptop, make an entry the log takes for a member
-    /// and refuses for a person who was removed. Words that are not a member's are caught first.
+    /// and refuses for a person who was removed. Words that are not a member's are caught first, and
+    /// a log with an entry this version must understand and cannot stops recovery too.
     #[test]
     fn the_words_alone_enrol_a_new_device_for_a_member_and_not_for_a_removed_person() {
         let owner = person("Rohit");
@@ -353,6 +511,13 @@ mod tests {
         let laptop_card = SignedCard::new(&new_device(), stranger.id(), "laptop");
         let wrong = recover(&state, &stranger, laptop_card, 9_000).unwrap_err();
         assert!(wrong.to_string().contains("check each word"), "{wrong}");
+
+        // review-279 finding 4.
+        log.add_too_new(&owner.device);
+        let keys = typed(&alex_words);
+        let card = SignedCard::new(&new_device(), keys.id(), "another laptop");
+        let waits = recover(&log.state(), &keys, card, 9_500).unwrap_err();
+        assert!(waits.to_string().contains("update the app"), "{waits}");
     }
 
     /// Lost every device. Where someone else is left, their devices can pass every scope key on to
