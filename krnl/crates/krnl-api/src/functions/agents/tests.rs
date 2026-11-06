@@ -346,6 +346,20 @@ fn an_archived_device_agent_cannot_be_given_a_named_agent() {
     assert_eq!(m.refused(None, "agents:updateAgent", json!({ "memberId": m.scout, "hostId": m.codex })), why);
 }
 
+// TS: agentArchive.test.ts:386, without the poll (T4's runner_poll): a full check-in does not offer
+// an archived agent among the others.
+#[test]
+fn a_full_check_in_does_not_offer_an_archived_agent() {
+    let m = mac();
+    m.w.ok(&m.hash, "Scout", "checkin", json!({}));
+    m.archive(&m.scout).unwrap();
+    let checkin = m.w.ok(&m.hash, "codex@mac", "checkin", json!({ "full": true }));
+    let others: Vec<&str> =
+        checkin["otherAgents"].as_array().unwrap().iter().map(|a| a["agent"].as_str().unwrap()).collect();
+    assert!(others.contains(&"claude-code@mac"), "{others:?}");
+    assert!(!others.contains(&"Scout"), "{others:?}");
+}
+
 // TS: agentArchive.test.ts:447
 #[test]
 fn an_archived_agents_name_is_still_there_only_for_those_who_see_it() {
