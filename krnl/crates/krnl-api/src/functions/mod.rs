@@ -26,6 +26,7 @@ mod chat;
 pub(crate) mod client_errors;
 mod doc_content;
 mod doc_mentions;
+mod doc_move_in;
 mod docs;
 mod docs_node;
 mod knowledge;
@@ -98,6 +99,7 @@ const MODULES: &[Functions] = &[
 
 const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
+    doc_move_in::JOBS,
     docs_node::JOBS,
     inbox::JOBS,
     prosemirror::JOBS,
