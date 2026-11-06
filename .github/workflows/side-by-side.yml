@@ -96,13 +96,14 @@ jobs:
       - name: Start today's backend, signed in and seeded
         run: node .claude/skills/verify/atlas-verify.mjs up
       - name: Run every script against both
-        run: node krnl/tools/side-by-side/run.mjs --core krnl/target/debug/krnl-serve --out "$RUNNER_TEMP/side-by-side.json"
+        run: node krnl/tools/side-by-side/run.mjs --core krnl/target/debug/krnl-serve --out side-by-side.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: side-by-side-report
+          # Both under the checkout, so the artifact keeps short paths a download can write back.
           path: |
-            ${{ runner.temp }}/side-by-side.json
+            side-by-side.json
             .verify/server.log
           if-no-files-found: warn
           retention-days: 14
