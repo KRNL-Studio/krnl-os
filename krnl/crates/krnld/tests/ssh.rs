@@ -276,7 +276,7 @@ async fn krnld_is_installed_over_ssh_and_runs_there_as_a_service() {
         return;
     }
     let Some(m) = Machine::start().await else { return };
-    let name = format!("krnld-test-{}-ssh", std::process::id());
+    let name = common::service_name("ssh");
     let _service = Uninstall(name.clone());
     let (bin, served) = (m.dir.join("bin"), m.dir.join("served"));
     let o = Install {

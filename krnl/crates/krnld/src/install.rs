@@ -59,6 +59,8 @@ pub async fn over_ssh(alias: &str, o: &Install, progress: impl Fn(&str)) -> anyh
         );
     }
 
+    // An early stop before anything is sent. The check that holds is `krnld service install`'s
+    // there, which also stops that krnld starting sessions until it is replaced.
     if !o.force {
         progress("checking for a krnld already running there");
         let viewer = Viewer { name: "krnld install".into(), device: String::new() };
@@ -103,15 +105,21 @@ pub async fn over_ssh(alias: &str, o: &Install, progress: impl Fn(&str)) -> anyh
     let viewer = Viewer { name: "krnld install".into(), device: String::new() };
     let c = machine.krnld(&o.ssh.command, viewer, "krnld-install").await?;
     c.request(serde_json::json!({ "t": "sessions" })).await?;
-    Ok(Installed { host, version, said: String::from_utf8_lossy(&started.out).trim().to_string() })
+    let said = [&started.err, &started.out].map(|b| String::from_utf8_lossy(b).trim().to_string());
+    Ok(Installed { host, version, said: said.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n") })
 }
 
-/// The command that writes standard input to `dir/krnld`: to a file beside it first, checked
-/// to be all `size` bytes and to run there, then moved into place, so a krnld that is running
-/// keeps its own binary and a failed copy changes nothing.
+/// The command that writes standard input to `dir/krnld`: to a new file of its own beside it
+/// first (`mktemp`), checked to be all `size` bytes and to run there, then moved into place, so
+/// a krnld that is running keeps its own binary and a failed copy changes nothing. A file there
+/// that is not a krnld (it lacks `service::MARK`, which every krnld holds) is left alone.
 fn upload(dir: &str, size: u64) -> String {
+    let mark = crate::service::MARK;
     let script = format!(
-        "set -e; umask 077; d={dir}; mkdir -p \"$d\"; t=\"$d/.krnld-new.$$\"; trap 'rm -f \"$t\"' EXIT; \
+        "set -e; umask 077; d={dir}; mkdir -p \"$d\"; \
+         if [ -e \"$d/krnld\" ] || [ -L \"$d/krnld\" ]; then [ -f \"$d/krnld\" ] && LC_ALL=C grep -q -F '{mark}' \"$d/krnld\" \
+         || {{ echo \"$d/krnld is there and is not krnld, so it is left alone; move it away first\" >&2; exit 1; }}; fi; \
+         t=$(mktemp \"$d/.krnld-new.XXXXXX\"); trap 'rm -f \"$t\"' EXIT; \
          cat > \"$t\"; chmod 755 \"$t\"; n=$(wc -c < \"$t\" | tr -d ' '); \
          [ \"$n\" = {size} ] || {{ echo \"only $n of {size} bytes arrived\" >&2; exit 1; }}; \
          v=$(\"$t\" version 2>&1) || {{ echo \"the krnld sent does not run there: $v\" >&2; exit 1; }}; \
@@ -166,5 +174,55 @@ mod tests {
         let script = upload("\"$HOME/.local/bin\"", 1234);
         assert!(script.starts_with("sh -c 'set -e; umask 077; d=\"$HOME/.local/bin\";"), "{script}");
         assert!(script.contains("[ \"$n\" = 1234 ]") && script.contains("mv -f"), "{script}");
+    }
+
+    /// Runs the upload script for `size` bytes with `sh` in a folder of its own, sending `bytes`.
+    fn send(dir: &std::path::Path, bytes: &[u8], size: usize) -> std::process::Output {
+        use std::io::Write;
+        let script = upload(&quote(&dir.display().to_string()), size as u64);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn the_upload_replaces_a_krnld_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("krnld-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = |said: &str| format!("#!/bin/sh\n# {}\necho '{said}'\n", crate::service::MARK).into_bytes();
+        let names = || {
+            let mut n: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            n
+        };
+
+        let out = send(&dir, &fake("krnld one"), fake("krnld one").len());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "krnld one\n");
+        let out = send(&dir, &fake("krnld two"), fake("krnld two").len());
+        assert!(out.status.success(), "a krnld is replaced: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(std::fs::read_to_string(dir.join("krnld")).unwrap().contains("krnld two"));
+        assert_eq!(names(), ["krnld"], "and nothing is left beside it");
+
+        std::fs::write(dir.join("krnld"), "#!/bin/sh\necho someone else's\n").unwrap();
+        let out = send(&dir, &fake("krnld three"), fake("krnld three").len());
+        assert!(!out.status.success(), "another program called krnld is left alone");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("is not krnld"));
+        assert_eq!(std::fs::read_to_string(dir.join("krnld")).unwrap(), "#!/bin/sh\necho someone else's\n");
+
+        std::fs::remove_file(dir.join("krnld")).unwrap();
+        let out = send(&dir, &fake("krnld four")[..10], fake("krnld four").len());
+        assert!(!out.status.success(), "a short copy is not put in place");
+        assert_eq!(names(), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

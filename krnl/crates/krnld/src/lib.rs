@@ -14,6 +14,7 @@ mod output;
 pub mod paths;
 pub mod protocol;
 mod screen;
+#[cfg(unix)]
 pub mod service;
 mod session;
 #[cfg(unix)]

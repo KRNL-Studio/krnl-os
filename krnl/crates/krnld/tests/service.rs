@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use common::{remove_soon, service_manager_here, shell, temp_dir, Uninstall};
+use common::{remove_soon, service_manager_here, service_name, shell, temp_dir, Uninstall};
 use krnld::client::Client;
 use krnld::protocol::Viewer;
 
@@ -53,7 +53,7 @@ async fn krnld_runs_as_a_service_that_comes_back_when_killed_and_goes_when_unins
         return;
     }
     let exe = Path::new(env!("CARGO_BIN_EXE_krnld"));
-    let name = format!("krnld-test-{}", std::process::id());
+    let name = service_name("local");
     let installed = Installed { name: name.clone(), dir: temp_dir("service"), _service: Uninstall(name) };
     let (name, dir) = (installed.name.as_str(), installed.dir.display().to_string());
     let socket = installed.dir.join("krnld.sock");
@@ -69,7 +69,15 @@ async fn krnld_runs_as_a_service_that_comes_back_when_killed_and_goes_when_unins
     let again = krnld(exe, &["service", "install", "--name", name, "--dir", &dir]);
     assert!(!again.status.success(), "a krnld running a session is not replaced: {}", said(&again));
     assert!(said(&again).contains("running 1 session"), "{}", said(&again));
+    let elsewhere = temp_dir("service-elsewhere");
+    let moved = krnld(exe, &["service", "install", "--name", name, "--dir", &elsewhere.display().to_string()]);
+    assert!(!moved.status.success(), "nor when the service is to serve another folder: {}", said(&moved));
+    assert!(said(&moved).contains("running 1 session"), "{}", said(&moved));
+    let gone = krnld(exe, &["service", "uninstall", "--name", name]);
+    assert!(!gone.status.success(), "nor uninstalled: {}", said(&gone));
+    assert!(said(&gone).contains("running 1 session"), "{}", said(&gone));
     assert_eq!(pid(name), Some(first), "and it was left running");
+    assert!(!elsewhere.exists(), "with nothing made for the other folder");
     c.request(serde_json::json!({ "t": "end", "session": id })).await.unwrap();
     drop(c);
 
@@ -96,4 +104,42 @@ async fn krnld_runs_as_a_service_that_comes_back_when_killed_and_goes_when_unins
         assert!(Instant::now() < deadline, "krnld stopped when the service was uninstalled");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// A definition krnld did not write is never replaced or removed, whatever it is called. The
+/// test gives krnld a home and config folder of its own, so it touches none of this machine's.
+#[test]
+fn a_service_file_krnld_did_not_write_is_left_alone() {
+    if !service_manager_here() {
+        return;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_krnld"));
+    let home = temp_dir("service-home");
+    let name = service_name("alien");
+    let file = if cfg!(target_os = "macos") {
+        home.join(format!("Library/LaunchAgents/studio.krnl.{name}.plist"))
+    } else {
+        home.join(format!(".config/systemd/user/{name}.service"))
+    };
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let theirs = "[Service]\nExecStart=/usr/bin/their-sync\n";
+    std::fs::write(&file, theirs).unwrap();
+    let dir = home.join("k");
+    for args in [
+        vec!["service", "install", "--name", &name, "--dir", dir.to_str().unwrap()],
+        vec!["service", "uninstall", "--name", &name],
+    ] {
+        let out = Command::new(exe)
+            .args(&args)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {}", said(&out));
+        assert!(said(&out).contains("was not written by krnld"), "{args:?}: {}", said(&out));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "{args:?} left it as it was");
+    }
+    let out = krnld(exe, &["service", "install", "--name", "syncthing"]);
+    assert!(!out.status.success() && said(&out).contains("a service name is krnld"), "{}", said(&out));
+    remove_soon(&home);
 }

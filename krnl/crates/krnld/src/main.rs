@@ -7,14 +7,15 @@
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
 //! krnld attach <session> [--watch] [--from screen|start|N]    Ctrl-] detaches
 //! krnld end <session>
-//! krnld service install|uninstall|status [--name N] [--force]
+//! krnld service install|uninstall|status [--name krnld-N] [--force]
 //! krnld install --ssh HOST [--trust FINGERPRINT] [--binary FILE] [--force]
 //! krnld version
 //! ```
 //! `service install` makes this krnld the person's own service (systemd --user on Linux, launchd
 //! on macOS), started at login and again whenever it stops; `install --ssh` puts it on another
-//! machine and does the same there. Both refuse to replace a krnld that is running sessions,
-//! since they would end, unless given `--force`. `--name` runs a second service beside the first.
+//! machine and does the same there. They and `service uninstall` refuse to replace or stop a
+//! krnld that is running sessions, since they would end, unless given `--force`, and the krnld
+//! starts no new session meanwhile. `--name` runs a second service beside the first.
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
 //! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
 //! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
@@ -194,13 +195,11 @@ mod unix {
 
     async fn service(a: &Args, dirs: &Dirs) -> anyhow::Result<()> {
         let name = a.flag("--name").unwrap_or("krnld");
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            bail!("a service name is letters, digits, - and _");
-        }
         let program = std::env::current_exe().context("could not tell where this krnld is")?;
         let program = program.canonicalize().unwrap_or(program);
         let dir = a.dir.as_ref().map(std::path::absolute).transpose()?;
-        let s = krnld::service::Service::new(name, program, dir.as_deref());
+        let s = krnld::service::Service::new(name, program, dir.as_deref())?;
+        let force = a.has("--force");
         match a.words.get(1).map(String::as_str) {
             Some("install") => {
                 krnld::service::manager().context("this machine's service manager does not answer")?;
@@ -214,17 +213,12 @@ mod unix {
                         dirs.socket.display()
                     );
                 }
+                // The krnld the service runs now, and any at the new folder, stop starting
+                // sessions until this ends: it has replaced them, or failed and left them be.
+                let mut sockets = vec![dirs.socket.clone()];
+                sockets.extend(serving(&s)?);
+                let _held = hold(&sockets, force).await?;
                 let s = s.with_terminal_path();
-                if !a.has("--force") {
-                    let running = running_sessions(dirs).await;
-                    if running > 0 {
-                        bail!(
-                            "krnld is running {running} session{} here, which would end. Run again with --force to \
-                             replace it anyway",
-                            if running == 1 { "" } else { "s" }
-                        );
-                    }
-                }
                 for note in s.install()? {
                     eprintln!("krnld: {note}");
                 }
@@ -250,6 +244,7 @@ mod unix {
                 }
             }
             Some("uninstall") => {
+                let _held = hold(&serving(&s)?.into_iter().collect::<Vec<_>>(), force).await?;
                 s.uninstall()?;
                 println!("krnld is no longer a service here.");
                 Ok(())
@@ -270,12 +265,51 @@ mod unix {
         }
     }
 
-    /// How many sessions the krnld at `dirs` is running; 0 when none is.
-    async fn running_sessions(dirs: &Dirs) -> usize {
-        let viewer = Viewer { name: "krnld service".into(), device: host() };
-        let Ok(c) = Client::connect(&dirs.socket, viewer, "krnld-service").await else { return 0 };
-        let Ok(reply) = c.request(json!({ "t": "sessions" })).await else { return 0 };
-        reply["sessions"].as_array().into_iter().flatten().filter(|s| s["state"] == "running").count()
+    /// The socket of the krnld the installed service runs, if one is installed.
+    fn serving(s: &krnld::service::Service) -> anyhow::Result<Option<PathBuf>> {
+        let Some(args) = s.installed()? else { return Ok(None) };
+        let dir = args.iter().position(|a| a == "--dir").and_then(|i| args.get(i + 1));
+        Ok(Some(match dir {
+            Some(dir) => Dirs::under(dir.as_ref()).socket,
+            None => Dirs::for_user()?.socket,
+        }))
+    }
+
+    /// Asks the krnld at each socket to retire: to start no sessions while the returned clients
+    /// stay open. Refuses, unless `force`, when one is running sessions, which would end, or
+    /// answers there but cannot be asked. A socket nothing answers at needs nothing.
+    async fn hold(sockets: &[PathBuf], force: bool) -> anyhow::Result<Vec<Client>> {
+        let again = "Run again with --force to replace it anyway";
+        let mut held = Vec::new();
+        for (i, socket) in sockets.iter().enumerate() {
+            if sockets[..i].contains(socket) {
+                continue;
+            }
+            match std::os::unix::net::UnixStream::connect(socket) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+                    continue
+                }
+                _ => {}
+            }
+            let viewer = Viewer { name: "krnld service".into(), device: host() };
+            let asked = match Client::connect(socket, viewer, "krnld-service").await {
+                Ok(c) => c.request(json!({ "t": "retire", "force": force })).await.map(|_| c).map_err(Into::into),
+                Err(e) => Err(e),
+            };
+            match asked {
+                Ok(c) => held.push(c),
+                Err(_) if force => {}
+                Err(e) => match e.downcast_ref::<krnld::client::ClientError>() {
+                    Some(krnld::client::ClientError::Refused(p)) if p.code == krnld::protocol::Code::Busy => {
+                        bail!("{} {again}", p.message)
+                    }
+                    _ => {
+                        bail!("a krnld answers at {} but could not be asked to stop ({e:#}). {again}", socket.display())
+                    }
+                },
+            }
+        }
+        Ok(held)
     }
 
     async fn connect(a: &Args, dirs: &Dirs) -> anyhow::Result<Client> {

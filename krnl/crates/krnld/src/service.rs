@@ -9,11 +9,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 
+/// Written into every service definition krnld writes, so krnld replaces or removes only its
+/// own, and into every krnld binary, so installing over SSH replaces only a krnld.
+pub const MARK: &str = "Written by krnld service install";
+
 /// One krnld run by the service manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     /// The systemd unit `<name>.service`, the launchd label `studio.krnl.<name>`. `krnld` for the
-    /// person's own; tests and a second krnld beside the first use another.
+    /// person's own; tests and a second krnld beside the first use another starting `krnld-`, so
+    /// no other program's service can be named.
     pub name: String,
     /// The krnld binary it runs, and the arguments after it.
     pub program: PathBuf,
@@ -33,14 +38,20 @@ pub struct Status {
 
 impl Service {
     /// The service running `program serve`, with `--dir dir` when given, and this process's
-    /// PATH (see `with_terminal_path`).
-    pub fn new(name: &str, program: PathBuf, dir: Option<&Path>) -> Service {
+    /// PATH (see `with_terminal_path`). Refuses a name that is not `krnld` or `krnld-` and
+    /// letters, digits, `-` and `_`, and a path a definition could not hold as it is.
+    pub fn new(name: &str, program: PathBuf, dir: Option<&Path>) -> anyhow::Result<Service> {
+        let word = |r: &str| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if name != "krnld" && !name.strip_prefix("krnld-").is_some_and(word) {
+            bail!("a service name is krnld, or krnld- followed by letters, digits, - and _");
+        }
         let mut args = vec!["serve".to_string()];
         if let Some(dir) = dir {
-            args.extend(["--dir".into(), dir.display().to_string()]);
+            args.extend(["--dir".into(), plain_path(dir)?]);
         }
+        plain_path(&program)?;
         let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-        Service { name: name.to_string(), program, args, path_env }
+        Ok(Service { name: name.to_string(), program, args, path_env: merge_paths(None, &path_env) })
     }
 
     /// The same service with the PATH the person's own terminal has: their login shell's, run as
@@ -49,7 +60,7 @@ impl Service {
     /// service manager's own PATH has far less. `KRNLD_RESOLVING_ENVIRONMENT=1` is set while the
     /// shell runs, so a profile can skip what it should not do then.
     pub fn with_terminal_path(self) -> Service {
-        let path_env = terminal_path(&self.path_env);
+        let path_env = merge_paths(login_shell_path().as_deref(), &self.path_env);
         Service { path_env, ..self }
     }
 
@@ -78,10 +89,11 @@ impl Service {
             .map(|a| systemd_quote(&a))
             .collect();
         format!(
-            "[Unit]\nDescription=KRNL helper (krnld)\n\n[Service]\nExecStart={}\nEnvironment={}\n\
+            "# {MARK}; krnld service uninstall removes it.\n\
+             [Unit]\nDescription=KRNL helper (krnld)\n\n[Service]\nExecStart={}\nEnvironment={}\n\
              Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
             exec.join(" "),
-            systemd_quote(&format!("PATH={}", self.path_env))
+            systemd_env_quote(&format!("PATH={}", self.path_env))
         )
     }
 
@@ -94,6 +106,7 @@ impl Service {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <!-- {MARK}; krnld service uninstall removes it. -->\n\
              <plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{label}</string>\n\
              \x20 <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n\
              \x20 <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>{path}</string>\n  </dict>\n\
@@ -107,10 +120,33 @@ impl Service {
         )
     }
 
+    /// The arguments the installed definition runs krnld with, if one is installed. Refuses a
+    /// file at that place that krnld did not write.
+    pub fn installed(&self) -> anyhow::Result<Option<Vec<String>>> {
+        let file = self.file()?;
+        let text = match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            read => read.with_context(|| format!("could not read {}", file.display()))?,
+        };
+        if !text.contains(MARK) {
+            bail!("{} was not written by krnld, so it is left alone; give krnld another --name", file.display());
+        }
+        let words = if cfg!(target_os = "macos") {
+            plist_words(&text)
+        } else {
+            text.lines().find_map(|l| l.strip_prefix("ExecStart=")).and_then(systemd_words)
+        };
+        match words {
+            Some(words) if !words.is_empty() => Ok(Some(words[1..].to_vec())),
+            _ => bail!("could not read what {} runs", file.display()),
+        }
+    }
+
     /// Writes the definition and (re)starts the service with it, so it ends running this
     /// definition and this binary however often it is run. Returns notes for the person.
     pub fn install(&self) -> anyhow::Result<Vec<String>> {
         let file = self.file()?;
+        self.installed()?;
         std::fs::create_dir_all(file.parent().context("no folder for the service file")?)?;
         let mut notes = Vec::new();
         if cfg!(target_os = "macos") {
@@ -118,7 +154,7 @@ impl Service {
             std::fs::create_dir_all(&logs)?;
             write_if_changed(&file, &self.plist(&logs.join(format!("{}.log", self.name))))?;
             // Bootstrapping a label that is loaded fails, so the old one is taken out first.
-            self.boot_out();
+            self.boot_out()?;
             let [gui, user] = launchd_domains();
             let plist = file.display().to_string();
             if let Err(in_gui) = run("launchctl", &["bootstrap", &gui, &plist]) {
@@ -131,6 +167,14 @@ impl Service {
                 ));
             }
         } else {
+            let elsewhere = run("systemctl", &["--user", "show", "-p", "FragmentPath", "--value", &self.unit_name()])?;
+            let elsewhere = elsewhere.trim();
+            if !elsewhere.is_empty() && Path::new(elsewhere) != file {
+                bail!(
+                    "systemd already has a {} at {elsewhere}, so it is left alone; give krnld another --name",
+                    self.unit_name()
+                );
+            }
             write_if_changed(&file, &self.unit())?;
             run("systemctl", &["--user", "daemon-reload"])?;
             run("systemctl", &["--user", "enable", &self.unit_name()])?;
@@ -149,13 +193,15 @@ impl Service {
         Ok(notes)
     }
 
-    /// Stops the service and removes its definition. Safe when it is not installed.
+    /// Stops the service and removes its definition. Safe when it is not installed; refuses a
+    /// definition krnld did not write.
     pub fn uninstall(&self) -> anyhow::Result<()> {
         let file = self.file()?;
+        let installed = self.installed()?.is_some();
         if cfg!(target_os = "macos") {
-            self.boot_out();
+            self.boot_out()?;
             remove(&file)?;
-        } else {
+        } else if installed {
             let _ = run("systemctl", &["--user", "disable", "--now", &self.unit_name()]);
             remove(&file)?;
             run("systemctl", &["--user", "daemon-reload"])?;
@@ -187,16 +233,19 @@ impl Service {
 
     /// Takes the launchd job out of whichever domain has it and waits until launchd has let it
     /// go, so it can be loaded again.
-    fn boot_out(&self) {
-        let Some((domain, _)) = self.loaded() else { return };
+    fn boot_out(&self) -> anyhow::Result<()> {
+        let Some((domain, _)) = self.loaded() else { return Ok(()) };
         let target = format!("{domain}/{}", self.label());
-        if run("launchctl", &["bootout", &target]).is_err() {
-            return;
-        }
+        let out = run("launchctl", &["bootout", &target]);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while run("launchctl", &["print", &target]).is_ok() && Instant::now() < deadline {
+        while run("launchctl", &["print", &target]).is_ok() {
+            if Instant::now() > deadline {
+                let why = out.err().map(|e| format!(": {e:#}")).unwrap_or_default();
+                bail!("launchd still has {target} loaded{why}");
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
+        Ok(())
     }
 }
 
@@ -229,65 +278,96 @@ fn linger() -> Option<bool> {
     Some(said.trim() == "yes")
 }
 
-/// The login shell's PATH followed by the rest of `mine` (see `Service::with_terminal_path`).
-fn terminal_path(mine: &str) -> String {
-    let theirs = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).and_then(|shell| {
-        const MARK: &str = "KRNLD_PATH=";
-        let child = Command::new(shell)
-            .args(["-i", "-l", "-c", &format!("printf '\\n{MARK}%s\\n' \"$PATH\"")])
-            .env("KRNLD_RESOLVING_ENVIRONMENT", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let out = wait_for(child, Duration::from_secs(10))?;
-        out.lines().rev().find_map(|l| l.strip_prefix(MARK)).map(str::to_string)
+/// The PATH the person's login shell has, run as an interactive login shell as a terminal runs
+/// it (see `Service::with_terminal_path`), within ten seconds. A program the profile leaves
+/// running with the shell's output does not hold it up: the PATH is taken from the line the
+/// shell prints, not from the end of its output.
+fn login_shell_path() -> Option<String> {
+    use std::io::BufRead;
+    const SAID: &str = "KRNLD_PATH=";
+    let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/'))?;
+    let mut child = Command::new(shell)
+        .args(["-i", "-l", "-c", &format!("printf '\\n{SAID}%s\\n' \"$PATH\"")])
+        .env("KRNLD_RESOLVING_ENVIRONMENT", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) => match line.strip_prefix(SAID) {
+                    Some(path) => drop(tx.send(path.to_string())),
+                    None => continue,
+                },
+                Err(_) => break,
+            }
+        }
     });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let path = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
+    while !matches!(child.try_wait(), Ok(Some(_))) {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    path
+}
+
+/// `theirs` followed by the rest of `mine`, each folder once. A folder a definition could not
+/// hold as it is (one with a control character) is left out.
+fn merge_paths(theirs: Option<&str>, mine: &str) -> String {
     let mut seen = Vec::new();
-    for dir in theirs.iter().flat_map(|p| p.split(':')).chain(mine.split(':')) {
-        if !dir.is_empty() && !seen.contains(&dir) {
+    for dir in theirs.into_iter().flat_map(|p| p.split(':')).chain(mine.split(':')) {
+        if !dir.is_empty() && !dir.chars().any(char::is_control) && !seen.contains(&dir) {
             seen.push(dir);
         }
     }
     seen.join(":")
 }
 
-/// What a child printed, if it finished in time; it is killed if not.
-fn wait_for(mut child: std::process::Child, limit: Duration) -> Option<String> {
-    use std::io::Read;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
-    let deadline = Instant::now() + limit;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+/// A path as text a service definition holds as it is: UTF-8, with no control characters.
+fn plain_path(path: &Path) -> anyhow::Result<String> {
+    match path.to_str() {
+        Some(p) if !p.chars().any(char::is_control) => Ok(p.to_string()),
+        _ => bail!("{} has characters a service definition cannot hold", path.display()),
     }
-    reader.join().ok().map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 fn home() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty()).context("HOME is not set")?))
 }
 
+/// Puts `text` in `file` unless it holds it already: written to a new file of its own beside
+/// it (never one that is there, nor where a link points), then renamed over it.
 fn write_if_changed(file: &Path, text: &str) -> anyhow::Result<()> {
-    if std::fs::read_to_string(file).ok().as_deref() != Some(text) {
-        let tmp = file.with_extension("krnld-tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, file)?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if std::fs::read_to_string(file).ok().as_deref() == Some(text) {
+        return Ok(());
     }
-    Ok(())
+    let name = file.file_name().context("no name for the service file")?.to_string_lossy();
+    for n in 0..100u32 {
+        let tmp = file.with_file_name(format!(".{name}.krnld-{}-{n}", std::process::id()));
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            opened => opened.with_context(|| format!("could not write {}", tmp.display()))?,
+        };
+        let written =
+            f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, file));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("could not write {}", file.display()));
+        }
+        return Ok(());
+    }
+    bail!("could not find a free name beside {}", file.display())
 }
 
 fn remove(file: &Path) -> anyhow::Result<()> {
@@ -311,17 +391,26 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// A value systemd reads as one word whatever it holds: double-quoted, with `\` and `"` escaped,
-/// and `$` and `%` doubled, since systemd would expand them.
+/// A word of `ExecStart=` that systemd reads as it is: double-quoted, with `\` and `"` escaped,
+/// and `$` and `%` doubled, since systemd would expand them there.
 fn systemd_quote(s: &str) -> String {
+    quote_for_systemd(s, true)
+}
+
+/// An `Environment=` assignment systemd reads as it is. There `$` is not expanded, so it is not
+/// doubled; `%` still is.
+fn systemd_env_quote(s: &str) -> String {
+    quote_for_systemd(s, false)
+}
+
+fn quote_for_systemd(s: &str, dollars: bool) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '$' => out.push_str("$$"),
+            '$' if dollars => out.push_str("$$"),
             '%' => out.push_str("%%"),
-            '\n' => out.push_str("\\n"),
             c => out.push(c),
         }
     }
@@ -329,8 +418,44 @@ fn systemd_quote(s: &str) -> String {
     out
 }
 
+/// The words of an `ExecStart=` line `systemd_quote` wrote, read back.
+fn systemd_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut chars = line.chars();
+    loop {
+        match chars.find(|&c| c != ' ') {
+            None => return Some(words),
+            Some('"') => {}
+            Some(_) => return None,
+        }
+        let mut word = String::new();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => word.push(chars.next()?),
+                c @ ('$' | '%') if chars.next()? == c => word.push(c),
+                '$' | '%' => return None,
+                c => word.push(c),
+            }
+        }
+        words.push(word);
+    }
+}
+
+/// The `ProgramArguments` of a plist `Service::plist` wrote, read back.
+fn plist_words(text: &str) -> Option<Vec<String>> {
+    let (_, rest) = text.split_once("<key>ProgramArguments</key>")?;
+    let (array, _) = rest.split_once("</array>")?;
+    let words = array.lines().filter_map(|l| l.trim().strip_prefix("<string>")?.strip_suffix("</string>"));
+    Some(words.map(unxml).collect())
+}
+
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn unxml(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -350,7 +475,7 @@ mod tests {
     fn the_unit_runs_this_krnld_with_the_terminals_path_and_always_restarts_it() {
         let unit = service().unit();
         assert!(unit.contains("ExecStart=\"/home/ada/My Apps/krnld\" \"serve\" \"--dir\" \"/tmp/k 1\"\n"), "{unit}");
-        assert!(unit.contains("Environment=\"PATH=/home/ada/.local/bin:/usr/bin:$$weird%%\"\n"), "{unit}");
+        assert!(unit.contains("Environment=\"PATH=/home/ada/.local/bin:/usr/bin:$weird%%\"\n"), "{unit}");
         assert!(unit.contains("Restart=always\n") && unit.contains("WantedBy=default.target\n"), "{unit}");
     }
 
@@ -365,17 +490,62 @@ mod tests {
 
     #[test]
     fn a_service_for_another_folder_serves_that_folder() {
-        let s = Service::new("krnld-2", "/opt/krnld".into(), Some(Path::new("/srv/k")));
+        let s = Service::new("krnld-2", "/opt/krnld".into(), Some(Path::new("/srv/k"))).unwrap();
         assert_eq!(s.args, ["serve", "--dir", "/srv/k"]);
         assert_eq!(s.label(), "studio.krnl.krnld-2");
     }
 
     #[test]
-    fn the_terminal_path_keeps_everything_this_process_had_once_each() {
-        let path = terminal_path("/only/here:/usr/bin:/only/here");
-        let dirs: Vec<&str> = path.split(':').collect();
-        assert!(dirs.contains(&"/only/here") && dirs.contains(&"/usr/bin"), "{path}");
-        assert_eq!(dirs.iter().filter(|d| **d == "/only/here").count(), 1, "{path}");
+    fn only_krnlds_own_names_can_be_given() {
+        let named = |name: &str| Service::new(name, "/opt/krnld".into(), None).is_ok();
+        assert!(named("krnld") && named("krnld-test-1_a"));
+        for name in ["syncthing", "krnldx", "krnld-", "krnld-a.b", "krnld-a/b", "krnld-a b", ""] {
+            assert!(!named(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_path_a_definition_cannot_hold_is_refused() {
+        assert!(Service::new("krnld", "/opt/krnld".into(), Some(Path::new("/tmp/a\u{1}"))).is_err());
+        assert!(Service::new("krnld", "/opt/kr\nld".into(), None).is_err());
+    }
+
+    #[test]
+    fn the_terminal_path_comes_first_and_keeps_everything_this_process_had_once_each() {
+        let path = merge_paths(Some("/nvm/bin:/usr/bin"), "/only/here:/usr/bin:/only/here:/bad\x07");
+        assert_eq!(path, "/nvm/bin:/usr/bin:/only/here");
+    }
+
+    #[test]
+    fn what_a_definition_runs_is_read_back_as_it_was_written() {
+        let s = Service { program: "/Users/a\"d$a%\\/k&<r>".into(), ..service() };
+        let unit = s.unit();
+        let exec = unit.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap();
+        let mut want = vec![s.program.display().to_string()];
+        want.extend(s.args.clone());
+        assert_eq!(systemd_words(exec), Some(want.clone()), "{exec}");
+        assert_eq!(plist_words(&s.plist(Path::new("/tmp/k.log"))), Some(want));
+        assert!(unit.contains(MARK) && s.plist(Path::new("/l")).contains(MARK));
+        assert_eq!(systemd_words("\"a$b\""), None, "a word systemd would expand is not one krnld wrote");
+    }
+
+    #[test]
+    fn a_new_definition_is_written_beside_the_old_one_and_never_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("krnld-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("krnld.service");
+        let other = dir.join("report");
+        std::fs::write(&other, "keep").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("krnld.krnld-tmp")).unwrap();
+        write_if_changed(&file, "one").unwrap();
+        write_if_changed(&file, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["krnld.krnld-tmp", "krnld.service", "report"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

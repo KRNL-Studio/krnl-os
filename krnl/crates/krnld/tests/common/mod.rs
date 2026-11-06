@@ -57,6 +57,11 @@ impl Drop for Uninstall {
     }
 }
 
+/// A service name of a test's own, which no service already on the machine has.
+pub fn service_name(what: &str) -> String {
+    format!("krnld-test-{what}-{}-{:x}", std::process::id(), rand_u64() & 0xffff_ffff)
+}
+
 /// A new folder name under the system's temporary folder.
 pub fn temp_dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("krnld-{name}-{}-{:x}", std::process::id(), rand_u64()))

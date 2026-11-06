@@ -168,20 +168,30 @@ impl Machine {
                     ChannelMsg::Data { data } => keep(&mut ran.out, &data),
                     ChannelMsg::ExtendedData { data, ext: 1 } => keep(&mut ran.err, &data),
                     ChannelMsg::ExitStatus { exit_status } => ran.code = Some(exit_status),
+                    // The server would not run it, and need not close the channel.
+                    ChannelMsg::Failure => break,
                     _ => {}
                 }
             }
             ran
         };
         let sending = async move {
-            if let Some(input) = input {
-                write.data(input).await?;
-            }
-            write.eof().await
+            let sent = match input {
+                Some(input) => write.data(input).await,
+                None => Ok(()),
+            };
+            // The input ends even when it could not all be read, so the command is not left
+            // waiting for more.
+            let ended = write.eof().await;
+            sent.and(ended)
         };
         tokio::pin!(reading);
         tokio::select! {
-            _ = sending => Ok(reading.await),
+            sent = sending => {
+                let ran = reading.await;
+                sent.map_err(failed)?;
+                Ok(ran)
+            }
             ran = &mut reading => Ok(ran),
         }
     }
