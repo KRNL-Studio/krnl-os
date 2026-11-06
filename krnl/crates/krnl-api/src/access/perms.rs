@@ -1,6 +1,7 @@
 //! A member's own access: their membership, their grants and projects, and the refusals
 //! (lib/access.ts:37-402, 665-684).
 
+use krnl_core::access::Walk;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
@@ -38,6 +39,39 @@ pub fn member_of(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Option<Do
 
 pub fn require_member(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Doc> {
     member_of(ctx, r, workspace_id)?.ok_or_else(|| forbidden("You are not in this workspace"))
+}
+
+/// `removed !== true`, as a query's `q.neq(q.field('removed'), true)` reads it.
+fn not_removed(m: &Doc) -> bool {
+    m.get("removed") != Some(&Value::Bool(true))
+}
+
+/// A workspace's people or agents, in the order they joined, without removed ones, and without
+/// archived ones unless `archived`. TS: lib/access.ts:99
+pub(crate) fn current_members<'r, 'c>(
+    r: &'r Read<'c>,
+    workspace_id: &str,
+    kind: &str,
+    archived: bool,
+) -> AppResult<Walk<impl Iterator<Item = Doc> + use<'r, 'c>>> {
+    let walk =
+        r.scan(Table::Members, &[("workspaceId", json!(workspace_id)), ("kind", json!(kind))], Order::Asc, None)?;
+    Ok(walk.filter(move |m| not_removed(m) && (archived || !m.contains_key("archivedAt"))))
+}
+
+/// The agents in a workspace that run on one device key (its own and the named agents they host),
+/// without removed ones. TS: lib/access.ts:107. Today's backend reads them by `agent.keyId`, an
+/// index on a nested field this store does not have; the workspace's members are the same rows in
+/// the same order, as both walk in the order they were made.
+#[allow(dead_code, reason = "T4's runs, runLimits and workQueue ports are its first callers")]
+pub(crate) fn key_agents<'r, 'c>(
+    r: &'r Read<'c>,
+    key_id: &str,
+    workspace_id: &str,
+) -> AppResult<Walk<impl Iterator<Item = Doc> + use<'r, 'c>>> {
+    let walk = r.scan(Table::Members, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?;
+    let key_id = key_id.to_owned();
+    Ok(walk.filter(move |m| m.get("agent").and_then(|a| a.get("keyId")) == Some(&json!(key_id)) && not_removed(m)))
 }
 
 pub fn is_admin(m: &Doc) -> bool {

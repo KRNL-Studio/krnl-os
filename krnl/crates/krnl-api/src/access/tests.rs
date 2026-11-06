@@ -1,6 +1,7 @@
 //! lib/access.ts's rules, checked on rows put in the store directly, as today's tests set up agents,
 //! keys and runs with `t.run`. Each test is one rule a member, an agent or a folder lives by.
 
+use krnl_core::access::Walk;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Read, Store};
 use serde_json::{json, Value};
@@ -161,12 +162,12 @@ fn a_removed_member_a_deleted_account_and_a_project_going_for_good_reach_nothing
     assert_eq!(w.perms(&s.sam, Some(s.q.as_str())), Perms::NONE);
     assert_eq!(w.perms(&s.sam, Some(s.p.as_str())), Perms::ALL_EDIT);
     let sam = w.row(Table::Members, &s.sam);
-    w.patch(
-        Table::Users,
-        sam["userId"].as_str().unwrap(),
-        json!({ "deletion": { "at": 1, "requestedAt": 1, "job": "j" } }),
-    );
+    let sam_user = sam["userId"].as_str().unwrap();
+    let hears = |w: &World| w.ask(|_, r| viewer_of(r, &w.row(Table::Users, sam_user))).unwrap().memberships;
+    assert!(hears(&w).contains_key(&s.ws));
+    w.patch(Table::Users, sam_user, json!({ "deletion": { "at": 1, "requestedAt": 1, "job": "j" } }));
     assert_eq!(w.perms(&s.sam, Some(s.p.as_str())), Perms::NONE);
+    assert!(hears(&w).is_empty(), "an account waiting to be deleted hears no workspace's changes");
     w.patch(Table::Members, &s.rohit, json!({ "removed": true }));
     assert_eq!(w.perms(&s.rohit, Some(s.p.as_str())), Perms::NONE);
     // And the caller is in no workspace: removed from it, or an account waiting to be deleted.
@@ -717,4 +718,78 @@ fn a_deletion_time_of_zero_is_no_deletion() {
     w.patch(Table::Workspaces, &s.ws, json!({ "deletion": { "at": 0 } }));
     assert_eq!(w.perms(&s.rohit, None), Perms::ALL_EDIT);
     assert!(w.ask(|_, r| assert_open(r, &s.ws)).is_ok());
+}
+
+/// The ids a walk gives up, in its order, with nothing more asked of them.
+fn ids_of(walk: Walk<impl Iterator<Item = Doc>>) -> Vec<String> {
+    take(walk, 100, |_| true).iter().map(|m| id(m).to_owned()).collect()
+}
+
+#[test]
+fn current_members_leave_out_the_removed_and_archived_unless_asked() {
+    let w = World::new("current");
+    let s = w.studio();
+    w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "human", "name": "Gone", "role": "member", "removed": true }),
+    );
+    let later = w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "human", "name": "Later", "role": "member", "removed": false }),
+    );
+    let shelved = w.agent(&s.ws, &s.rohit, "shelved@mac", Some(&s.key), None);
+    w.patch(Table::Members, &shelved, json!({ "archivedAt": 1 }));
+    let elsewhere = w.put(Table::Workspaces, json!({ "name": "Elsewhere", "color": "#000", "createdBy": "u" }));
+    w.put(Table::Members, json!({ "workspaceId": elsewhere, "kind": "human", "name": "Out", "role": "owner" }));
+    let people = w.ask(|_, r| Ok(ids_of(current_members(r, &s.ws, "human", false)?))).unwrap();
+    assert_eq!(people, vec![s.rohit.clone(), s.sam.clone(), later]);
+    let agents = w.ask(|_, r| Ok(ids_of(current_members(r, &s.ws, "agent", false)?))).unwrap();
+    assert_eq!(agents, vec![s.codex.clone()]);
+    let with_archived = w.ask(|_, r| Ok(ids_of(current_members(r, &s.ws, "agent", true)?))).unwrap();
+    assert_eq!(with_archived, vec![s.codex.clone(), shelved]);
+}
+
+#[test]
+fn key_agents_are_the_keys_own_and_hosted_agents_in_one_workspace() {
+    let w = World::new("key-agents");
+    let s = w.studio();
+    let hosted = w.agent(&s.ws, &s.rohit, "scout", Some(&s.key), Some(&s.codex));
+    let removed = w.agent(&s.ws, &s.rohit, "old@mac", Some(&s.key), None);
+    w.patch(Table::Members, &removed, json!({ "removed": true }));
+    let other_key = w.put(
+        Table::ApiKeys,
+        json!({ "workspaceId": s.ws, "label": "pc", "tokenHash": "h2", "hint": "y", "perms": Perms::ALL_EDIT,
+                "createdBy": s.rohit, "revoked": false }),
+    );
+    w.agent(&s.ws, &s.rohit, "codex@pc", Some(&other_key), None);
+    let elsewhere = w.put(Table::Workspaces, json!({ "name": "Elsewhere", "color": "#000", "createdBy": "u" }));
+    w.agent(&elsewhere, &s.rohit, "codex@mac", Some(&s.key), None);
+    let on_key = w.ask(|_, r| Ok(ids_of(key_agents(r, &s.key, &s.ws)?))).unwrap();
+    assert_eq!(on_key, vec![s.codex.clone(), hosted]);
+}
+
+#[test]
+fn a_page_whose_check_fails_stops_there_and_fails() {
+    use krnl_core::access::{Membership, Role, Viewer};
+    let viewer = Viewer {
+        user_id: "u".into(),
+        memberships: HashMap::from([("w".to_owned(), Membership { member_id: "m".into(), role: Role::Member })]),
+    };
+    let asked = std::cell::Cell::new(0);
+    let rows = (1..=1000).map(|n| fields(json!({ "_id": format!("r{n}"), "workspaceId": "w" })));
+    let failed = ask_page(
+        Walk::new(rows),
+        &viewer,
+        |d| {
+            asked.set(asked.get() + 1);
+            if d["_id"] == "r2" {
+                Err(AppError::app("conflict", "two grants"))
+            } else {
+                Ok(true)
+            }
+        },
+        500,
+    );
+    assert!(failed.is_err());
+    assert_eq!(asked.get(), 2, "no row after the failed check is asked about");
 }

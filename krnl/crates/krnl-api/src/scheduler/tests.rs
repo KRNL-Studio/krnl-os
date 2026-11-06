@@ -1,0 +1,400 @@
+//! The scheduler's rules, from today's engine (hub/server/engine/runtime.ts:1249-1380), with jobs of
+//! the tests' own. Each test's jobs leave a `users` row named by the test's key when they run, so a
+//! test can count runs in the store itself.
+
+use std::sync::{Arc, Mutex};
+
+use krnl_core::{AppError, AppResult, Clock, Table};
+use krnl_store::{Doc, Op, Store, Write};
+use serde_json::{json, Value};
+
+use super::{cancel, purge, recover, run_after, run_at, run_due, start, JOB_RETENTION_MS};
+use crate::functions::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
+use crate::rpc::{ActionCtx, Ctx, Identity};
+use crate::App;
+
+/// The keys the tests' actions ran with, once per run.
+static ACTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn key(args: &Value) -> String {
+    args["key"].as_str().unwrap_or_default().to_owned()
+}
+
+fn leave_a_row(w: &Write, key: &str) -> AppResult<()> {
+    w.insert(Table::Users, fields(json!({ "name": key, "tokenIdentifier": format!("job|{key}") })))?;
+    Ok(())
+}
+
+fn count(_: &App, w: &Write, args: Value) -> AppResult<Value> {
+    leave_a_row(w, &key(&args))?;
+    Ok(Value::Null)
+}
+
+fn fail(_: &App, w: &Write, args: Value) -> AppResult<Value> {
+    leave_a_row(w, &key(&args))?;
+    Err(AppError::app("conflict", "x".repeat(600)))
+}
+
+fn act(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
+    ACTED.lock().unwrap().push(key(&args));
+    ctx.write(|w| leave_a_row(w, &key(&args)))?;
+    Ok(Value::Null)
+}
+
+/// Whether the actions of `waiting` may end.
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An action that runs until the test lets it end.
+fn wait(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
+    while !RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    ctx.write(|w| leave_a_row(w, &key(&args)))?;
+    Ok(Value::Null)
+}
+
+fn panic(_: &ActionCtx, _: Value) -> AppResult<Value> {
+    panic!("an action that panics");
+}
+
+pub(super) const JOBS: Jobs = &[
+    ("schedulerTest:act", Job::Action(act)),
+    ("schedulerTest:count", Job::Mutation(count)),
+    ("schedulerTest:fail", Job::Mutation(fail)),
+    ("schedulerTest:panic", Job::Action(panic)),
+    ("schedulerTest:wait", Job::Action(wait)),
+];
+
+fn later(_: &Ctx, w: &Write, args: Value) -> AppResult<Value> {
+    let delay = args["delay"].as_f64().unwrap_or(0.0);
+    Ok(json!(run_after(w, delay, "schedulerTest:count", json!({ "key": key(&args) }))?))
+}
+
+fn later_then_fail(_: &Ctx, w: &Write, args: Value) -> AppResult<Value> {
+    run_after(w, 0.0, "schedulerTest:count", json!({ "key": key(&args) }))?;
+    Err(AppError::app("conflict", "changed my mind"))
+}
+
+/// An action that writes as its caller and answers with who that was.
+fn echo(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
+    ctx.mutation(|ctx, w| {
+        leave_a_row(w, &key(&args))?;
+        Ok(json!(ctx.identity.token_identifier))
+    })
+}
+
+pub(super) const FUNCTIONS: Functions = &[
+    ("schedulerTest:echo", Run::Action(echo)),
+    ("schedulerTest:later", Run::Mutation(later)),
+    ("schedulerTest:laterThenFail", Run::Mutation(later_then_fail)),
+];
+
+fn app(name: &str) -> Arc<App> {
+    let dir = std::env::temp_dir().join(format!("krnl-jobs-{}-{name}-{}", std::process::id(), rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+    let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
+    Arc::new(App::new(store, me, None))
+}
+
+fn schedule(app: &App, at: f64, path: &str, key: &str) -> String {
+    app.store.write(|w| Ok(run_at(w, at, path, json!({ "key": key }))?)).unwrap()
+}
+
+fn job(app: &App, id: &str) -> Doc {
+    app.store.read(|r| r.get(Table::ScheduledFunctions, id)).unwrap().expect("the job is there")
+}
+
+fn kind(job: &Doc) -> &str {
+    job["state"]["kind"].as_str().unwrap()
+}
+
+fn runs(app: &App, key: &str) -> u64 {
+    app.store.read(|r| r.count(Table::Users, &[("name", json!(key))])).unwrap()
+}
+
+fn jobs(app: &App) -> i64 {
+    app.store.read(|r| Ok(r.conn().query_row("select count(*) from _scheduled_functions", [], |r| r.get(0))?)).unwrap()
+}
+
+fn due(app: &Arc<App>, at: f64) {
+    for action in run_due(app, at).unwrap().actions {
+        action.join().unwrap();
+    }
+}
+
+fn set(app: &App, id: &str, patch: Value) {
+    app.store.write(|w| w.patch(Table::ScheduledFunctions, id, fields(patch))).unwrap();
+}
+
+#[test]
+fn a_job_runs_once_when_it_is_due_and_not_before() {
+    let app = app("once");
+    let id = schedule(&app, now_ms() + 60_000.0, "schedulerTest:count", "once");
+    let stored = job(&app, &id);
+    assert_eq!(str_of(&stored, "name"), "schedulerTest:count");
+    assert_eq!(stored["args"], json!([{ "key": "once" }]));
+    assert_eq!(kind(&stored), "pending");
+
+    let pass = run_due(&app, now_ms()).unwrap();
+    assert_eq!(runs(&app, "once"), 0);
+    assert_eq!(pass.next, stored["scheduledTime"].as_f64());
+
+    due(&app, now_ms() + 61_000.0);
+    assert_eq!(runs(&app, "once"), 1);
+    let done = job(&app, &id);
+    assert_eq!(kind(&done), "success");
+    assert!(done["completedTime"].as_f64().is_some());
+
+    due(&app, now_ms() + 120_000.0);
+    assert_eq!(runs(&app, "once"), 1);
+    assert_eq!(run_due(&app, now_ms()).unwrap().next, None);
+}
+
+#[test]
+fn jobs_run_earliest_first_and_a_pass_runs_at_most_twenty() {
+    let app = app("order");
+    let now = now_ms();
+    let late = schedule(&app, now - 1_000.0, "schedulerTest:count", "late");
+    let early = schedule(&app, now - 5_000.0, "schedulerTest:count", "early");
+    for i in 0..19 {
+        schedule(&app, now - 2_000.0, "schedulerTest:count", &format!("middle-{i}"));
+    }
+    let pass = run_due(&app, now).unwrap();
+    assert_eq!(kind(&job(&app, &early)), "success");
+    assert_eq!(kind(&job(&app, &late)), "pending", "the twenty-first job waits for the next pass");
+    assert_eq!(pass.next, Some(now - 1_000.0));
+    due(&app, now);
+    assert_eq!(kind(&job(&app, &late)), "success");
+}
+
+#[test]
+fn a_job_scheduled_by_a_write_that_fails_is_never_stored() {
+    let app = app("rolled-back");
+    let body =
+        json!({ "calls": [{ "kind": "mutation", "path": "schedulerTest:laterThenFail", "args": { "key": "never" } }] });
+    let answer = tokio::runtime::Runtime::new().unwrap().block_on(crate::rpc::handle_as(
+        app.clone(),
+        app.identity.clone(),
+        body,
+    ));
+    assert_eq!(answer["results"][0]["errorData"]["message"], "changed my mind", "{answer}");
+    assert_eq!(jobs(&app), 0);
+    due(&app, now_ms() + 1_000.0);
+    assert_eq!(runs(&app, "never"), 0);
+}
+
+#[test]
+fn a_failing_job_is_marked_failed_with_its_message_and_leaves_nothing_behind() {
+    let app = app("fails");
+    let id = schedule(&app, now_ms(), "schedulerTest:fail", "fails");
+    due(&app, now_ms() + 1.0);
+    let failed = job(&app, &id);
+    assert_eq!(kind(&failed), "failed");
+    assert_eq!(failed["state"]["error"], json!("x".repeat(500)));
+    assert!(failed["completedTime"].as_f64().is_some());
+    assert_eq!(runs(&app, "fails"), 0, "its writes rolled back");
+}
+
+#[test]
+fn a_canceled_job_never_runs() {
+    let app = app("cancel");
+    let id = schedule(&app, now_ms(), "schedulerTest:count", "canceled");
+    app.store.write(|w| Ok(cancel(w, &id)?)).unwrap();
+    // An id that names no job, or another table's row, changes nothing.
+    app.store.write(|w| Ok(cancel(w, "not a job")?)).unwrap();
+    due(&app, now_ms() + 1_000.0);
+    assert_eq!(runs(&app, "canceled"), 0);
+    let canceled = job(&app, &id);
+    assert_eq!(kind(&canceled), "canceled");
+    assert!(canceled["completedTime"].as_f64().is_some());
+}
+
+#[test]
+fn an_action_runs_outside_a_transaction_and_one_a_stop_cut_short_is_failed_not_run_again() {
+    let app = app("actions");
+    let id = schedule(&app, now_ms(), "schedulerTest:act", "acted");
+    due(&app, now_ms() + 1.0);
+    assert_eq!(kind(&job(&app, &id)), "success");
+    assert_eq!(runs(&app, "acted"), 1);
+    assert_eq!(ACTED.lock().unwrap().iter().filter(|k| *k == "acted").count(), 1);
+
+    // The app stopped while this one ran: it is still marked running when the app starts again.
+    let cut = schedule(&app, now_ms(), "schedulerTest:act", "cut short");
+    set(&app, &cut, json!({ "state": { "kind": "inProgress" } }));
+    assert_eq!(recover(&app).unwrap(), 1);
+    let settled = job(&app, &cut);
+    assert_eq!(
+        settled["state"],
+        json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." })
+    );
+    due(&app, now_ms() + 1_000.0);
+    assert!(!ACTED.lock().unwrap().iter().any(|k| k == "cut short"));
+}
+
+#[test]
+fn an_action_that_panics_is_failed_and_gives_its_place_back() {
+    let app = app("panics");
+    let id = schedule(&app, now_ms(), "schedulerTest:panic", "panics");
+    due(&app, now_ms() + 1.0);
+    assert_eq!(job(&app, &id)["state"], json!({ "kind": "failed", "error": "the action panicked" }));
+    assert_eq!(app.scheduler.running.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_job_left_running_is_failed_whatever_its_path_names_now() {
+    // Marked running by a build in which this path was an action; now it names a mutation.
+    let app = app("renamed");
+    let id = schedule(&app, now_ms(), "schedulerTest:count", "renamed");
+    set(&app, &id, json!({ "state": { "kind": "inProgress" } }));
+    assert_eq!(recover(&app).unwrap(), 1);
+    assert_eq!(kind(&job(&app, &id)), "failed");
+    due(&app, now_ms() + 1_000.0);
+    assert_eq!(runs(&app, "renamed"), 0);
+}
+
+#[test]
+fn at_most_twenty_actions_run_at_once_and_the_rest_wait_their_turn() {
+    let app = app("busy");
+    let now = now_ms();
+    let ids: Vec<String> =
+        (0..21).map(|i| schedule(&app, now - 100.0 + i as f64, "schedulerTest:wait", &format!("busy-{i}"))).collect();
+    // A pass reads twenty: it starts them all, and the twenty-first is due at once.
+    let pass = run_due(&app, now).unwrap();
+    assert_eq!(pass.actions.len(), 20);
+    assert_eq!(pass.next, Some(now - 80.0));
+    // The next pass finds no place for it: it stays pending, and the loop waits for an action to
+    // end, not for a time.
+    let waiting = run_due(&app, now).unwrap();
+    assert!(waiting.actions.is_empty());
+    assert_eq!(waiting.next, None);
+    assert_eq!(kind(&job(&app, &ids[20])), "pending");
+
+    RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    for action in pass.actions {
+        action.join().unwrap();
+    }
+    due(&app, now);
+    assert!(ids.iter().all(|id| kind(&job(&app, id)) == "success"));
+}
+
+#[test]
+fn finished_jobs_are_purged_after_a_week_and_the_rest_are_kept() {
+    let app = app("purge");
+    let now = now_ms();
+    let week = JOB_RETENTION_MS;
+    let old_done = schedule(&app, now - week - 60_000.0, "schedulerTest:count", "a");
+    set(&app, &old_done, json!({ "state": { "kind": "success" }, "completedTime": now - week - 1.0 }));
+    let recent = schedule(&app, now - week - 60_000.0, "schedulerTest:count", "b");
+    set(&app, &recent, json!({ "state": { "kind": "success" }, "completedTime": now - 60_000.0 }));
+    // Finished with no time it finished: its due time counts.
+    let old_failed = schedule(&app, now - week - 60_000.0, "schedulerTest:count", "c");
+    set(&app, &old_failed, json!({ "state": { "kind": "failed", "error": "x" } }));
+    let waiting = schedule(&app, now - week - 60_000.0, "schedulerTest:count", "d");
+    assert_eq!(purge(&app, now).unwrap(), 2);
+    let left = |id: &str| app.store.read(|r| r.get(Table::ScheduledFunctions, id)).unwrap().is_some();
+    assert!(!left(&old_done) && !left(&old_failed));
+    assert!(left(&recent) && left(&waiting));
+}
+
+#[test]
+fn jobs_stay_on_this_device() {
+    let app = app("local");
+    let id = schedule(&app, now_ms(), "schedulerTest:count", "local");
+    due(&app, now_ms() + 1.0);
+    let (ops, _) = app.store.ops_since(0, 10_000).unwrap();
+    assert!(ops.iter().any(|op| op.table == Table::Users.number()), "the job's own write is logged");
+    assert!(!ops.iter().any(|op| op.table == Table::ScheduledFunctions.number()), "{ops:?}");
+
+    // Another device's job is never taken in.
+    let mut clock = Clock::new(99);
+    let theirs = krnl_core::new_id(Table::ScheduledFunctions);
+    let ops: Vec<Op> = ["name", "scheduledTime"]
+        .into_iter()
+        .map(|field| Op {
+            hlc: clock.now().encode(),
+            table: Table::ScheduledFunctions.number(),
+            id: theirs.clone(),
+            field: field.into(),
+            value: Some(if field == "name" { json!("schedulerTest:count") } else { json!(0) }),
+        })
+        .collect();
+    assert_eq!(app.store.write(|w| w.apply(&ops)).unwrap(), 0);
+    assert!(app.store.read(|r| r.get(Table::ScheduledFunctions, &theirs)).unwrap().is_none());
+    assert!(app.store.read(|r| r.get(Table::ScheduledFunctions, &id)).unwrap().is_some());
+}
+
+#[test]
+fn only_a_job_can_be_scheduled_and_one_whose_function_is_gone_fails() {
+    let app = app("unknown");
+    let refused = app.store.write(|w| Ok(run_at(w, now_ms(), "nowhere:job", json!({}))?));
+    assert!(refused.unwrap_err().to_string().contains("nowhere:job"));
+    assert!(
+        app.store.write(|w| Ok(run_at(w, now_ms(), "schedulerTest:echo", json!({}))?)).is_err(),
+        "a public function is not a job"
+    );
+
+    // Scheduled by a build that had it.
+    let gone = app
+        .store
+        .write(|w| {
+            w.insert(
+                Table::ScheduledFunctions,
+                fields(json!({ "name": "gone:job", "component": "", "args": [{}], "scheduledTime": 0, "state": { "kind": "pending" } })),
+            )
+        })
+        .unwrap();
+    due(&app, now_ms());
+    assert_eq!(
+        job(&app, &gone)["state"],
+        json!({ "kind": "failed", "error": "Could not find function for 'gone:job'" })
+    );
+}
+
+#[test]
+fn an_action_called_over_rpc_runs_as_its_caller_and_says_what_it_wrote() {
+    let app = app("rpc-action");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let call = |kind: &str| {
+        let body = json!({ "calls": [{ "kind": kind, "path": "schedulerTest:echo", "args": { "key": "echo" } }] });
+        rt.block_on(crate::rpc::handle_as(app.clone(), app.identity.clone(), body))
+    };
+    let answer = call("action");
+    let result = &answer["results"][0];
+    assert_eq!(result["status"], "success", "{answer}");
+    assert_eq!(result["value"], "local|me");
+    assert!(!result["writes"].as_array().unwrap().is_empty());
+    assert_eq!(runs(&app, "echo"), 1);
+    assert_eq!(
+        call("mutation")["results"][0]["errorMessage"],
+        "Could not find public function for 'schedulerTest:echo'"
+    );
+
+    // Run by the scheduler, an action has no caller to run a mutation as.
+    let ctx = ActionCtx::new(&app, None);
+    assert!(matches!(echo(&ctx, json!({ "key": "nobody" })), Err(AppError::Unauthenticated)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_loop_runs_a_job_a_call_schedules_as_soon_as_it_is_due() {
+    let app = app("loop");
+    start(&app);
+    start(&app);
+    let body = json!({ "calls": [{ "kind": "mutation", "path": "schedulerTest:later", "args": { "key": "loop", "delay": 300 } }] });
+    let answer = crate::rpc::handle_as(app.clone(), app.identity.clone(), body).await;
+    let id = answer["results"][0]["value"].as_str().unwrap().to_owned();
+    let asked = std::time::Instant::now();
+    loop {
+        let a = app.clone();
+        if tokio::task::spawn_blocking(move || runs(&a, "loop")).await.unwrap() == 1 {
+            break;
+        }
+        assert!(asked.elapsed() < std::time::Duration::from_secs(20), "the job never ran");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let a = app.clone();
+    let done = tokio::task::spawn_blocking(move || job(&a, &id)).await.unwrap();
+    assert_eq!(kind(&done), "success");
+    let (due_at, ran_at) = (done["scheduledTime"].as_f64().unwrap(), done["completedTime"].as_f64().unwrap());
+    assert!(ran_at >= due_at, "it ran {} ms before it was due", due_at - ran_at);
+}
