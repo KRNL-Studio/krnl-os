@@ -8,7 +8,7 @@ use krnl_store::{Doc, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::args::{args, id_arg, optional};
+use super::args::{args, id_arg};
 use super::{str_of, Functions, Run};
 use crate::access::seen_member;
 use crate::rpc::{Ctx, Reply};
