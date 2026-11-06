@@ -49,6 +49,7 @@ mod inbox;
 mod live_sessions;
 mod scheduler;
 mod slice;
+mod storage;
 
 /// One migration: its name, `<owner>/<nnn>-<what>`, and its SQL.
 pub struct Migration {
@@ -81,6 +82,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &live_sessions::SCHEMA,
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
+    &storage::SCHEMA,
 ];
 
 /// Every Convex index any module declares.
