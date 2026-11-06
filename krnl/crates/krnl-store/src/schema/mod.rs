@@ -88,6 +88,8 @@ mod client_errors;
 mod import;
 mod inbox;
 mod live_sessions;
+mod run_limits;
+mod run_refusals;
 mod scheduler;
 #[cfg(test)]
 mod search_test;
@@ -125,6 +127,8 @@ pub static SCHEMAS: &[&Schema] = &[
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
     &import::SCHEMA,
+    &run_refusals::SCHEMA,
+    &run_limits::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];
