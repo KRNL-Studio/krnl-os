@@ -18,6 +18,7 @@ pub mod people;
 mod agent_api;
 mod agent_dispatch;
 mod agent_limits;
+mod agent_live;
 mod agents;
 mod boot;
 mod chat;
@@ -62,8 +63,14 @@ pub type Functions = &'static [(&'static str, Run)];
 /// A module's jobs, by path.
 pub type Jobs = &'static [(&'static str, Job)];
 
-const MODULES: &[Functions] =
-    &[agents::FUNCTIONS, boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS, crate::scheduler::TEST_FUNCTIONS];
+const MODULES: &[Functions] = &[
+    agent_live::FUNCTIONS,
+    agents::FUNCTIONS,
+    boot::FUNCTIONS,
+    chat::FUNCTIONS,
+    issues::FUNCTIONS,
+    crate::scheduler::TEST_FUNCTIONS,
+];
 
 const MODULE_JOBS: &[Jobs] = &[agents::JOBS, crate::scheduler::TEST_JOBS];
 
