@@ -68,12 +68,6 @@
         "runLimits runLimits:update #19"
       ]
     },
-    "KOB-182": {
-      "why": "history:search with words and a project filter stops at unported!(\"withSearchIndex\") in the core's history module (#280): the search index is in krnl-store now (#293), but history does not search through it yet.",
-      "calls": [
-        "history history:search #5"
-      ]
-    },
     "KOB-348": {
       "why": "Today's backend in the verify skill serves no remote MCP: it answers 503 \"Remote MCP is not configured\". The core answers 401 for want of an agent key until KOB-181.",
       "calls": [
