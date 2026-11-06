@@ -235,4 +235,4 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

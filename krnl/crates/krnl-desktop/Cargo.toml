@@ -25,3 +25,7 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tauri = { version = "2", features = [] }
+# Updates from signed releases (src/update.rs), and the question it asks before a restart.
+tauri-plugin-updater = "2.14"
+tauri-plugin-dialog = "2.8"
+tokio.workspace = true
