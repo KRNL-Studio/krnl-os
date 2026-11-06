@@ -510,13 +510,14 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
     not_archived(channel)?;
     // A post about an issue goes nowhere wider than the issue: its words would reach people its folder keeps out.
     if let Some(issue_id) = &a.issue_id {
-        let issue = w.get(Table::Issues, issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
         let ac = access(ctx, w, me);
+        let issue = w.get(Table::Issues, issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
         let issue_folder = match issue.map(|i| Place::of(&i).folder_id) {
             Some(folder) if ac.open(folder.as_deref())? => folder,
             _ => return Err(AppError::app("not_found", "No such issue")),
         };
-        if widens(ac.folders()?.as_ref(), issue_folder.as_deref(), Place::of(channel).folder_id.as_deref()) {
+        let folders = ac.folders()?;
+        if widens(&folders, issue_folder.as_deref(), Place::of(channel).folder_id.as_deref()) {
             return Err(AppError::app(
                 "bad_request",
                 "That issue is in a folder fewer people can see than this channel. Post about it in a channel in its folder, or comment on the issue.",
