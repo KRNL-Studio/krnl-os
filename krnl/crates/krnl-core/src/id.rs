@@ -33,6 +33,7 @@ macro_rules! tables {
 // In alphabetical order of the name, so tracks adding tables in parallel touch different lines.
 tables! {
     ScheduledFunctions = 20002 => "_scheduled_functions",
+    Storage = 540 => "_storage",
     AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
@@ -53,7 +54,10 @@ tables! {
     Members = 10009 => "members",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
+    Pairings = 10021 => "pairings",
     Projects = 10012 => "projects",
+    RetiredKeys = 10290 => "retiredKeys",
+    RoomCodes = 10013 => "roomCodes",
     RunRefusals = 10101 => "runRefusals",
     Runs = 10014 => "runs",
     Users = 10016 => "users",
