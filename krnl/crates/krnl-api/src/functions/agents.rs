@@ -138,22 +138,46 @@ fn holds_run(r: &Read, agent: &Doc) -> AppResult<Hold> {
         if read.get() > HOLD_SCAN {
             return Ok(Hold::Unknown);
         }
-        read_all(r, &eq, scanned.get())?;
+        read_all(r, Table::Runs, &eq, scanned.get())?;
     }
     Ok(Hold::Free)
 }
 
-/// Fails the call when a walk of runs ended before its last row. The store ends a walk at a row it
-/// cannot read and only logs it, so a walk that found nothing could otherwise say "free" or "all of
-/// them" without having read every row; failing rolls the whole call back instead.
-fn read_all(r: &Read, eq: &[(&str, Value)], scanned: u64) -> AppResult<()> {
-    let matching = r.count(Table::Runs, eq)?;
+/// Fails the call when a walk ended before its last row. The store ends a walk at a row it cannot
+/// read and only logs it (KOB-276), so a walk that found nothing could otherwise say "free", "none"
+/// or "all of them" without having read every row; failing rolls the whole call back instead.
+fn read_all(r: &Read, table: Table, eq: &[(&str, Value)], scanned: u64) -> AppResult<()> {
+    let matching = r.count(table, eq)?;
     if scanned != matching {
         return Err(AppError::Internal(anyhow::anyhow!(
-            "read {scanned} of an agent's {matching} runs: the store stopped early, so this call changes nothing"
+            "read {scanned} of {matching} {}: the store stopped early, so this call changes nothing",
+            table.name()
         )));
     }
     Ok(())
+}
+
+/// Up to three named agents that run as this device agent and are not archived: `keyAgents` with
+/// `takeVisible(.., 3, ..)`, TS: agents.ts:170. key_agents' own walk (lib/access.ts:107, the
+/// workspace's members on this key, not removed) is read here directly so it can be counted.
+fn named_on(r: &Read, device: &Doc) -> AppResult<Vec<Doc>> {
+    let workspace = [("workspaceId", json!(str_of(device, "workspaceId")))];
+    let key = agent_field(device, "keyId").cloned();
+    let scanned = Cell::new(0u64);
+    let walk = r.scan(Table::Members, &workspace, Order::Asc, None)?.take_while(|_| {
+        scanned.set(scanned.get() + 1);
+        true
+    });
+    let named = rows(walk, 3, |m| {
+        agent_field(m, "keyId") == key.as_ref()
+            && m.get("removed") != Some(&Value::Bool(true))
+            && agent_field(m, "hostId").and_then(Value::as_str) == Some(id(device))
+            && !truthy(m.get("archivedAt"))
+    });
+    if named.len() < 3 {
+        read_all(r, Table::Members, &workspace, scanned.get())?;
+    }
+    Ok(named)
 }
 
 /// Cancels a batch of an archived agent's queued runs. TS: agents.ts:52 retireQueued
@@ -162,7 +186,7 @@ fn retire_queued(w: &Write, agent_id: &str) -> AppResult<()> {
     let queued = [("agentId", json!(agent_id)), ("status", json!("queued"))];
     let batch = rows(w.scan(Table::Runs, &queued, Order::Asc, None)?, RETIRE_BATCH, |_| true);
     if batch.len() < RETIRE_BATCH {
-        read_all(w, &queued, batch.len() as u64)?;
+        read_all(w, Table::Runs, &queued, batch.len() as u64)?;
     }
     for run in &batch {
         w.patch(Table::Runs, id(run), fields(json!({ "status": "cancelled", "endedAt": now })))?;
@@ -362,9 +386,7 @@ fn archive_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let name = str_of(&agent, "name");
     if truthy(agent_field(&agent, "keyId")) && !truthy(agent_field(&agent, "hostId")) {
-        let named = rows(key_agents(w, agent_text(&agent, "keyId"), str_of(&agent, "workspaceId"))?, 3, |m| {
-            agent_field(m, "hostId").and_then(Value::as_str) == Some(id(&agent)) && !truthy(m.get("archivedAt"))
-        });
+        let named = named_on(w, &agent)?;
         if !named.is_empty() {
             let names = if named.len() == 3 {
                 format!("{}, {} and others", str_of(&named[0], "name"), str_of(&named[1], "name"))

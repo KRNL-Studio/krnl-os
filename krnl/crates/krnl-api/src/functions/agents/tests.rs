@@ -105,20 +105,17 @@ impl Mac {
         Value::Object(self.w.app.store.read(|r| r.get(table, id)).unwrap().unwrap())
     }
 
-    /// A run's stored row that the store's queries still match (SQLite reads JSON5's trailing comma)
-    /// but cannot load, as a row damaged on disk would be.
-    fn damage(&self, run: &str) {
-        let mut doc = self.doc(Table::Runs, run);
+    /// A stored row that the store's queries still match (SQLite reads JSON5's trailing comma) but
+    /// cannot load, as a row damaged on disk would be.
+    fn damage(&self, table: Table, row: &str) {
+        let mut doc = self.doc(table, row);
         let doc = doc.as_object_mut().unwrap();
         doc.remove("_id");
         doc.remove("_creationTime");
         let text = Value::Object(doc.clone()).to_string();
         let text = format!("{},}}", &text[..text.len() - 1]);
-        self.w
-            .app
-            .store
-            .write(|w| Ok(w.conn().execute("update runs set doc = ?1 where id = ?2", [text.as_str(), run])?))
-            .unwrap();
+        let sql = format!("update {} set doc = ?1 where id = ?2", table.name());
+        self.w.app.store.write(|w| Ok(w.conn().execute(&sql, [text.as_str(), row])?)).unwrap();
     }
 
     fn queued(&self, agent: &str) -> usize {
@@ -358,7 +355,7 @@ fn a_run_the_store_cannot_read_fails_the_archive_and_the_move_rather_than_lettin
     m.run(&m.scout, json!({ "status": "done", "endedAt": now_ms(), "releaseHash": "h" }));
     let queued = m.run(&m.scout, json!({}));
     let studio = m.elsewhere();
-    m.damage(&damaged);
+    m.damage(Table::Runs, &damaged);
     assert!(matches!(m.archive(&m.scout), Err(AppError::Internal(_))));
     assert!(m.doc(Table::Members, &m.scout).get("archivedAt").is_none());
     assert_eq!(m.doc(Table::Runs, &queued)["status"], "queued");
@@ -376,10 +373,20 @@ fn a_queued_run_the_store_cannot_read_fails_the_archive_with_nothing_cancelled()
     // Let go of already, so the hold check does not read it; only the queued batch does.
     let damaged = m.run(&m.scout, json!({ "releasedAt": now_ms() }));
     m.run(&m.scout, json!({}));
-    m.damage(&damaged);
+    m.damage(Table::Runs, &damaged);
     assert!(matches!(m.archive(&m.scout), Err(AppError::Internal(_))));
     assert!(m.doc(Table::Members, &m.scout).get("archivedAt").is_none());
     assert_eq!(m.doc(Table::Runs, &first)["status"], "queued");
+}
+
+// Terra's fix-check of #271: a member the store cannot read, before Scout in the workspace's walk,
+// fails archiving the device agent Scout runs as, rather than finding no named agent on it.
+#[test]
+fn a_member_the_store_cannot_read_fails_archiving_a_device_agent() {
+    let m = mac();
+    m.damage(Table::Members, &m.codex);
+    assert!(matches!(m.archive(&m.host), Err(AppError::Internal(_))));
+    assert!(m.doc(Table::Members, &m.host).get("archivedAt").is_none());
 }
 
 // TS: agentArchive.test.ts:322
