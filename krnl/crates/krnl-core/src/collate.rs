@@ -9,8 +9,8 @@ use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 use icu_collator::options::{CollatorOptions, Strength};
-use icu_collator::preferences::{CollationNumericOrdering, CollatorPreferences};
-use icu_collator::{Collator, CollatorBorrowed};
+use icu_collator::preferences::CollationNumericOrdering;
+use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 
 /// `a.localeCompare(b)` in an English runtime: every difference counts, accents and case last.
 pub fn locale_compare(a: &str, b: &str) -> Ordering {
@@ -69,9 +69,8 @@ mod tests {
             .iter()
             .filter_map(|p| {
                 let (plain, base) = (sign(locale_compare(&p.a, &p.b)), sign(locale_compare_base_numeric(&p.a, &p.b)));
-                (plain != p.plain || base != p.base_numeric).then(|| {
-                    format!("{:?} {:?}: {plain} {base}, today {} {}", p.a, p.b, p.plain, p.base_numeric)
-                })
+                (plain != p.plain || base != p.base_numeric)
+                    .then(|| format!("{:?} {:?}: {plain} {base}, today {} {}", p.a, p.b, p.plain, p.base_numeric))
             })
             .collect();
         assert!(wrong.is_empty(), "{} of {}: {wrong:#?}", wrong.len(), cases.pairs.len());
