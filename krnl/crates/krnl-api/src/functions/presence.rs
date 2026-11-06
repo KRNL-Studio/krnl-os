@@ -40,3 +40,43 @@ pub fn room(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 pub fn board_room(_ctx: &Ctx, _r: &Read, _a: Value) -> Reply {
     unported!("presence:boardRoom");
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use p256::ecdsa::signature::Verifier;
+    use p256::ecdsa::{Signature, VerifyingKey};
+    use serde_json::{json, Value};
+
+    use crate::functions::world::World;
+
+    /// hub/shared/presence.ts `verifyPresence`: whether `pass` is the core's word that `user` is on `topic`.
+    fn verify(key: &Value, topic: &str, user: &str, pass: Option<&str>) -> bool {
+        let Some(pass) = pass else { return false };
+        let mut point = vec![4u8];
+        point.extend(URL_SAFE_NO_PAD.decode(key["x"].as_str().unwrap()).unwrap());
+        point.extend(URL_SAFE_NO_PAD.decode(key["y"].as_str().unwrap()).unwrap());
+        let key = VerifyingKey::from_sec1_bytes(&point).unwrap();
+        let Ok(sig) = URL_SAFE_NO_PAD.decode(pass).map_err(drop).and_then(|b| Signature::from_slice(&b).map_err(drop))
+        else {
+            return false;
+        };
+        key.verify(format!("atlas-presence:{topic}:{user}").as_bytes(), &sig).is_ok()
+    }
+
+    /// collab.test.ts 10: a presence pass names its member, so nobody can speak as someone else.
+    #[test]
+    fn a_presence_pass_names_its_member_so_nobody_can_speak_as_someone_else() {
+        let w = World::new("presence");
+        let (priya, priya_id) = w.join("priya");
+        let mine = w.ok(&priya, "presence:room", json!({ "roomId": w.ws }));
+        assert_eq!(mine["memberId"], json!(priya_id));
+        let (key, topic, pass) = (&mine["key"], mine["topic"].as_str().unwrap(), mine["pass"].as_str());
+        assert!(verify(key, topic, &priya_id, pass));
+        // Priya's pass does not let her say Rohit is here, or work in another room.
+        assert!(!verify(key, topic, &w.me, pass));
+        assert!(!verify(key, "atlas-p-other", &priya_id, pass));
+        assert!(!verify(key, topic, &w.me, None));
+    }
+}
