@@ -166,8 +166,7 @@ fn main() -> Result<()> {
             let db = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
             // The lock comes first: two launches at once must not both make a key.
             let lock = DbLock::take(&db)?;
-            let has_data = db.metadata().is_ok_and(|m| m.len() > 0);
-            let key = krnl_keys::database_key(&KeySource::Keychain { profile }, !has_data)?;
+            let key = krnl_keys::database_key_for(&KeySource::Keychain { profile }, &db)?;
             tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
             let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
             tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());

@@ -372,9 +372,9 @@ function uiCaught(run) {
   throw e;
 }
 
-/** --no-keyring: the app kept its key as a systemd credential, in the run's own data folder. */
-function credentialMade(profile) {
-  const file = path.join(dir, 'data', 'krnl-os', 'keys', `database-key-${profile}.cred`);
+/** --no-keyring: the app kept its key as a systemd credential, beside its database. */
+function credentialMade() {
+  const file = `${DB}.key.cred`;
   if (!fs.existsSync(file)) throw new Error(`there is no Secret Service, yet the app made no systemd credential at ${file}`);
   console.log(`the key is a systemd credential: ${path.relative(dir, file)}`);
 }
@@ -397,7 +397,7 @@ async function openInstalled() {
   const run = await launch('installed');
   report.launches.push({ marks: run.marks });
   console.log(`launch (new database): ${marksOf(run)}`);
-  if (NO_KEYRING) credentialMade('default');
+  if (NO_KEYRING) credentialMade();
   for (const text of EXPECT) {
     const line = await printed(run, text);
     console.log(`the app printed: ${line}`);
@@ -420,7 +420,7 @@ async function writeRestartReadBack() {
   const first = await launch('first');
   report.launches.push({ url: first.url, marks: first.marks });
   console.log(`launch 1 (new database): ${marksOf(first)}`);
-  if (NO_KEYRING) credentialMade(PROFILE);
+  if (NO_KEYRING) credentialMade();
 
   await m(first, 'users:ensure');
   const workspace = await m(first, 'workspaces:create', { name: 'Smoke' });

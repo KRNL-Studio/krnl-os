@@ -3,15 +3,19 @@
 //! Manager, or the Secret Service (GNOME Keyring, KWallet) on Linux. It never touches the disk in the
 //! clear, and nothing in KRNL OS's servers ever sees it.
 //!
-//! A Linux machine with no Secret Service running (a headless box, a desktop without GNOME Keyring or
-//! KWallet) keeps it as a systemd credential instead (`systemd_creds`): encrypted by systemd with the
+//! A Linux machine with no Secret Service at all (no session bus, or nothing on it that provides
+//! one: a headless box, a desktop without GNOME Keyring or KWallet) keeps a new database's key as a
+//! systemd credential beside the database instead (`systemd_creds`): encrypted by systemd with the
 //! machine's own key, in its TPM when it has one, and bound to this user, so another user, or a copy
-//! of the file on another machine, can't open it. That needs systemd 256 or newer. The fallback is
-//! used only when the Secret Service can't be reached at all, not when it is there but locked, and
-//! a key it holds is read before the keychain's, since that key opened the database from then on.
+//! of the file on another machine, can't open it. That needs systemd 256 or newer. A Secret Service
+//! that is there but locked, refusing, slow or broken is an error, never a reason to use the fallback.
+//! The credential belongs to its one database, and is read before the keychain, since that key has
+//! opened that database from the start.
 //!
 //! Later (the KOB-18 design) the keychain also holds the device key that unwraps the user key, and
 //! the database key is derived under it, so a new device is enrolled once rather than per database.
+
+use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 use rand::RngCore;
@@ -29,29 +33,64 @@ pub enum KeySource {
     Hex(String),
 }
 
-/// The database key, made and stored on first use. With `may_create` false (the database already
-/// has data), a missing key is an error: a new key could never open that file.
-pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
+/// The key of the database at `database`, made and kept when the database is new
+/// (`database_is_new`). On Linux with no Secret Service, a new database's key is kept beside it as a
+/// systemd credential, and a key kept there is the one used. Call it while holding the database's
+/// lock, so two launches never both make a key.
+pub fn database_key_for(source: &KeySource, database: &Path) -> Result<[u8; 32]> {
     match source {
         KeySource::Hex(hex) => decode(hex),
         KeySource::Keychain { profile } => {
             let keychain = OsKeychain::new(profile)?;
+            let is_new = database_is_new(database)?;
             #[cfg(target_os = "linux")]
-            let credential = systemd_creds::Credential::for_profile(profile)?;
+            let credential = systemd_creds::Credential::beside(database)?;
             #[cfg(target_os = "linux")]
             let fallback = Some(&credential as &dyn Store);
             #[cfg(not(target_os = "linux"))]
             let fallback = None;
-            key_from(&keychain, fallback, may_create)
+            key_from(&keychain, fallback, is_new)
         }
     }
+}
+
+/// The key from the keychain alone. With `may_create` false (the database already has data), a
+/// missing key is an error: a new key could never open that file. `krnl-serve` still calls this; the
+/// desktop app calls `database_key_for`, which also decides `may_create` from the files themselves.
+pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
+    match source {
+        KeySource::Hex(hex) => decode(hex),
+        KeySource::Keychain { profile } => key_from(&OsKeychain::new(profile)?, None, may_create),
+    }
+}
+
+/// Whether the database at `path` holds nothing yet, so a new key may be made for it: its file is
+/// missing or empty, and so are its rollback journal and write-ahead log. A main file emptied by a
+/// partial restore can still have committed pages in its `-wal`; SQLite would delete that log on
+/// opening the empty file with a new key, so that database is not new.
+pub fn database_is_new(path: &Path) -> Result<bool> {
+    let mut files = vec![path.to_path_buf()];
+    for suffix in ["-wal", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        files.push(name.into());
+    }
+    for file in files {
+        match file.metadata() {
+            Ok(m) if m.len() > 0 => return Ok(false),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(anyhow!(e).context(format!("looking at {}", file.display()))),
+        }
+    }
+    Ok(true)
 }
 
 /// Why a store gave no key.
 enum Fault {
     /// The store isn't there at all (no Secret Service on the bus): the fallback may stand in.
     Unreachable(anyhow::Error),
-    /// Anything else (locked, refused, broken): an error, never a reason to make a key elsewhere.
+    /// Anything else (locked, refused, slow, broken): an error, never a reason to make a key elsewhere.
     Failed(anyhow::Error),
 }
 
@@ -59,7 +98,7 @@ enum Fault {
 trait Store {
     /// The key it holds, or `None` when it holds none.
     fn get(&self) -> Result<Option<String>, Fault>;
-    /// Keep a new key. Called only after `get` found none.
+    /// Keep a new key, durably, before the database is written. Called only after `get` found none.
     fn set(&self, hex: &str) -> Result<()>;
     /// What to call it in a message.
     fn name(&self) -> &'static str;
@@ -67,8 +106,8 @@ trait Store {
 
 /// The rules, apart from where the keys live (tested below with stand-ins).
 fn key_from(keychain: &dyn Store, fallback: Option<&dyn Store>, may_create: bool) -> Result<[u8; 32]> {
-    // A key in the fallback was made because there was no keychain, and that key has opened this
-    // profile's database since, so it comes first even once a keychain appears.
+    // A key in the fallback was made for this database because there was no keychain, and that key
+    // has opened it since, so it comes first even once a keychain appears.
     if let Some(fallback) = fallback {
         match fallback.get() {
             Ok(Some(hex)) => return decode(&hex),
@@ -134,11 +173,7 @@ impl Store for OsKeychain {
         match self.0.get_password() {
             Ok(hex) => Ok(Some(hex)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            // The Secret Service is absent (no session bus, or nothing on it owns the name). A locked
-            // keyring or a refused prompt is NoStorageAccess, and stays an error.
-            Err(e @ keyring::Error::PlatformFailure(_)) if cfg!(target_os = "linux") => {
-                Err(Fault::Unreachable(anyhow!(e)))
-            }
+            Err(e) if no_secret_service(&e, session_bus_missing()) => Err(Fault::Unreachable(anyhow!(e))),
             Err(e) => Err(Fault::Failed(anyhow!(e))),
         }
     }
@@ -150,6 +185,37 @@ impl Store for OsKeychain {
     fn name(&self) -> &'static str {
         "OS keychain"
     }
+}
+
+/// Whether a keychain error means there is no Secret Service at all: no session bus to ask, or a bus
+/// on which nothing owns the Secret Service's name or can be started for it. keyring reports a
+/// refusal (`AccessDenied`), a timeout (`NoReply`) and a provider that failed to start as the same
+/// `PlatformFailure`, so the D-Bus error's own name decides, read from the backend's error. A locked
+/// keyring or a dismissed prompt is `NoStorageAccess`, and never counts.
+#[cfg(target_os = "linux")]
+fn no_secret_service(e: &keyring::Error, bus_missing: bool) -> bool {
+    let keyring::Error::PlatformFailure(inner) = e else { return false };
+    if bus_missing {
+        return true;
+    }
+    matches!(
+        inner.downcast_ref::<dbus_secret_service::Error>(),
+        Some(dbus_secret_service::Error::Dbus(d))
+            if matches!(d.name(), Some("org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"))
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_secret_service(_: &keyring::Error, _: bool) -> bool {
+    false
+}
+
+/// No session bus is configured: no address in the environment and no socket where the user's bus
+/// lives (`$XDG_RUNTIME_DIR/bus`, which libdbus also looks for).
+fn session_bus_missing() -> bool {
+    let addressed = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|a| !a.is_empty());
+    let socket = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| Path::new(&d).join("bus").exists());
+    !addressed && !socket
 }
 
 fn decode(hex: &str) -> Result<[u8; 32]> {
@@ -286,5 +352,71 @@ mod tests {
     fn with_no_fallback_an_unreachable_keychain_is_an_error() {
         let k = Fake::new(None, Reach::Unreachable);
         assert!(key_from(&k, None, true).is_err());
+    }
+
+    #[test]
+    fn a_database_is_new_only_when_it_and_its_logs_are_empty() {
+        let dir = std::env::temp_dir().join(format!("krnl-keys-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("krnl.db");
+        let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        assert!(database_is_new(&db).unwrap(), "missing");
+        write("krnl.db", b"");
+        write("krnl.db-wal", b"");
+        write("krnl.db-shm", b"index only, rebuilt from the log");
+        assert!(database_is_new(&db).unwrap(), "empty, with an empty log");
+        // A main file emptied by a partial restore, its committed pages still in the log.
+        write("krnl.db-wal", b"committed pages");
+        assert!(!database_is_new(&db).unwrap(), "a log with pages");
+        write("krnl.db-wal", b"");
+        write("krnl.db-journal", b"a rollback journal");
+        assert!(!database_is_new(&db).unwrap(), "a journal with pages");
+        write("krnl.db-journal", b"");
+        write("krnl.db", b"pages");
+        assert!(!database_is_new(&db).unwrap(), "a database with pages");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    mod secret_service {
+        use super::super::no_secret_service;
+
+        fn dbus(name: &str) -> keyring::Error {
+            let e = dbus::Error::new_custom(name, "from the bus");
+            keyring::Error::PlatformFailure(Box::new(dbus_secret_service::Error::Dbus(e)))
+        }
+
+        #[test]
+        fn nothing_on_the_bus_providing_it_is_no_secret_service() {
+            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.ServiceUnknown"), false));
+            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.NameHasNoOwner"), false));
+        }
+
+        #[test]
+        fn no_session_bus_is_no_secret_service() {
+            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.NotSupported"), true));
+        }
+
+        #[test]
+        fn a_refusing_slow_or_broken_secret_service_is_not_absent() {
+            for name in [
+                "org.freedesktop.DBus.Error.AccessDenied",
+                "org.freedesktop.DBus.Error.NoReply",
+                "org.freedesktop.DBus.Error.Timeout",
+                "org.freedesktop.DBus.Error.Spawn.ChildExited",
+                "org.freedesktop.DBus.Error.NoServer",
+            ] {
+                assert!(!no_secret_service(&dbus(name), false), "{name}");
+            }
+            let other = keyring::Error::PlatformFailure("not from the bus".into());
+            assert!(!no_secret_service(&other, false));
+        }
+
+        #[test]
+        fn a_locked_keyring_is_never_absent_even_with_no_bus() {
+            let locked = keyring::Error::NoStorageAccess(Box::new(dbus_secret_service::Error::Locked));
+            assert!(!no_secret_service(&locked, true));
+        }
     }
 }

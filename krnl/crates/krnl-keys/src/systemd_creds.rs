@@ -5,12 +5,16 @@
 //! can decrypt it. Another user, or a copy of the file taken elsewhere, can't. The key goes to
 //! systemd on stdin and comes back on stdout, never on a command line or in a file in the clear.
 //!
+//! Each database has its own, beside it (`krnl.db.key.cred`), so a key made for one database is never
+//! taken for another's, and the credential moves with its database.
+//!
 //! Why not a key file the person unlocks with a passphrase: the app would ask for it at every
 //! launch, and a headless machine has no one to ask. Why not the kernel keyring: it forgets the key
 //! at reboot, and the database with it.
 
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -18,32 +22,25 @@ use anyhow::{anyhow, ensure, Context, Result};
 
 use super::{Fault, Store};
 
-/// The database key of one keychain profile, as a systemd credential in the person's data folder.
+/// The name systemd binds every database key credential to: a credential made for anything else,
+/// by KRNL OS or another program, does not decrypt as one.
+const NAME: &str = "krnl-os-database-key";
+
+/// The key of one database, as a systemd credential beside it.
 pub struct Credential {
     path: PathBuf,
-    name: String,
+    name: &'static str,
 }
 
 impl Credential {
-    /// `$XDG_DATA_HOME/krnl-os/keys/database-key-PROFILE.cred`, `~/.local/share` when that is unset.
-    pub fn for_profile(profile: &str) -> Result<Self> {
-        ensure!(
-            !profile.is_empty() && profile.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "a keychain profile is letters, digits, - and _, not {profile:?}"
-        );
-        let data = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute()) {
-            Some(d) => d,
-            None => PathBuf::from(std::env::var_os("HOME").context("no HOME to keep the database key in")?)
-                .join(".local/share"),
-        };
-        Ok(Credential {
-            path: data.join("krnl-os").join("keys").join(format!("database-key-{profile}.cred")),
-            name: format!("krnl-os-database-key-{profile}"),
-        })
+    /// `DATABASE.key.cred`, in the database's own folder.
+    pub fn beside(database: &Path) -> Result<Self> {
+        let file = database.file_name().with_context(|| format!("{} names no file", database.display()))?;
+        let mut name = file.to_owned();
+        name.push(".key.cred");
+        Ok(Credential { path: database.with_file_name(name), name: NAME })
     }
-}
 
-impl Credential {
     /// `systemd-creds encrypt`, the key in on stdin, the credential out to `to`.
     fn encrypt(&self, hex: &str, to: &Path) -> Result<()> {
         let mut child = Command::new("systemd-creds")
@@ -93,21 +90,22 @@ impl Store for Credential {
 
     fn set(&self, hex: &str) -> Result<()> {
         let dir = self.path.parent().context("the credential has no folder")?;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("making {}", dir.display()))?;
+        let file = self.path.file_name().context("the credential has no name")?.to_string_lossy();
         // Written beside its final name and then linked to it, so a credential already there is
         // never replaced (the link fails instead) and a crash leaves no half-written one.
-        let temp = dir.join(format!(".{}.{}.tmp", self.name, std::process::id()));
+        let temp = dir.join(format!(".{file}.{}.tmp", std::process::id()));
         let _ = std::fs::remove_file(&temp);
         let result = self.encrypt(hex, &temp).and_then(|()| {
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+            let written = File::open(&temp)?;
+            written.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            // On the disk before its name is: the database is written with this key straight after.
+            written.sync_all().context("writing the credential to disk")?;
             std::fs::hard_link(&temp, &self.path).with_context(|| format!("saving {}", self.path.display()))
         });
         let _ = std::fs::remove_file(&temp);
-        result
+        result?;
+        // And its name on the disk too, before the database exists to need it.
+        File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("writing {} to disk", dir.display()))
     }
 
     fn name(&self) -> &'static str {
@@ -119,43 +117,44 @@ impl Store for Credential {
 mod tests {
     use super::*;
 
-    /// The real thing: encrypt, decrypt, refuse to replace, refuse a renamed file. It needs
-    /// `systemd-creds --user` (systemd 256 or newer), so CI runs it on purpose, on Ubuntu 26.04
+    #[test]
+    fn a_database_s_credential_is_its_own() {
+        let a = Credential::beside(Path::new("/data/krnl-os/krnl.db")).unwrap();
+        let b = Credential::beside(Path::new("/data/krnl-os/other.db")).unwrap();
+        assert_eq!(a.path, Path::new("/data/krnl-os/krnl.db.key.cred"));
+        assert_eq!(b.path, Path::new("/data/krnl-os/other.db.key.cred"));
+        assert!(Credential::beside(Path::new("/")).is_err());
+    }
+
+    /// The real thing: encrypt, decrypt, refuse to replace, refuse another name's credential. It
+    /// needs `systemd-creds --user` (systemd 256 or newer), so CI runs it on purpose, on Ubuntu 26.04
     /// (`cargo test -p krnl-keys -- --ignored`), rather than skipping it where it can't run.
     #[test]
     #[ignore = "needs systemd-creds --user (systemd 256+): run with --ignored"]
     fn a_key_survives_systemd_and_stays_bound_to_its_name() {
         let dir = std::env::temp_dir().join(format!("krnl-keys-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let at = |profile: &str| Credential {
-            path: dir.join(format!("database-key-{profile}.cred")),
-            name: format!("krnl-os-database-key-{profile}"),
-        };
-        let one = at("one");
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = Credential::beside(&dir.join("one.db")).unwrap();
         assert!(matches!(one.get(), Ok(None)));
         let hex = "11".repeat(32);
         one.set(&hex).unwrap();
         assert!(matches!(one.get(), Ok(Some(h)) if h == hex));
         let mode = std::fs::metadata(&one.path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        // Never written over.
+        // Never written over, and no temporary file left behind.
         assert!(one.set(&"22".repeat(32)).is_err());
         assert!(matches!(one.get(), Ok(Some(h)) if h == hex));
-        // Bound to its name: the same file under another profile's name does not decrypt.
-        let two = at("two");
-        std::fs::copy(&one.path, &two.path).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["one.db.key.cred"]);
+        // Bound to its name: a credential made under another name does not decrypt as a database key.
+        let other = Credential { path: dir.join("two.db.key.cred"), name: "some-other-credential" };
+        other.set(&"33".repeat(32)).unwrap();
+        let two = Credential::beside(&dir.join("two.db")).unwrap();
         assert!(matches!(two.get(), Err(Fault::Failed(_))));
         // Nothing in the clear on disk.
         let bytes = std::fs::read(&one.path).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains(&hex));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_profile_name_cannot_leave_the_folder() {
-        for bad in ["", "../x", "a/b", "a b", "a.cred"] {
-            assert!(Credential::for_profile(bad).is_err(), "{bad:?}");
-        }
-        assert!(Credential::for_profile("smoke-0af3").is_ok());
     }
 }

@@ -2787,6 +2787,8 @@ name = "krnl-keys"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dbus",
+ "dbus-secret-service",
  "hex",
  "keyring",
  "rand 0.8.8",

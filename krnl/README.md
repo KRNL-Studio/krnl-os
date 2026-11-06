@@ -13,7 +13,7 @@ module by module. The core speaks the same `/api/rpc` protocol, so the UI does n
 |---|---|
 | `krnl-core` | Ids (today's format, on UUIDv7), the hybrid logical clock, access proofs (`Visible<T>`, `Walk`), errors. No IO. |
 | `krnl-store` | The encrypted database (SQLCipher), rows, indexes, migrations, the change log sync sends, issue number blocks, live-update tracking. |
-| `krnl-keys` | The database key in the OS keychain, or on Linux with no Secret Service, a systemd credential bound to the machine and the user. |
+| `krnl-keys` | The database key in the OS keychain, or on Linux with no Secret Service, a systemd credential beside the database, bound to the machine and the user. |
 | `krnl-api` | The functions the UI calls, `/api/rpc`, the realtime pass and websocket, the UI's files. `krnl-serve` runs it without a window. |
 | `krnl-desktop` | The Tauri app: keychain, core, windows. |
 
@@ -135,7 +135,8 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   The app keeps its key under the usual `default` profile, which on Linux is the throwaway keyring.
 
   `--no-keyring` (Linux) runs the app with no Secret Service at all, so it keeps its key as a systemd
-  credential (krnl-keys' fallback, systemd 256 or newer); the test checks the credential was made, and
+  credential beside the database, `krnl.db.key.cred` (krnl-keys' fallback, systemd 256 or newer); the
+  test checks the credential was made, and
   the restart proves it opens the database. Desktop smoke runs it on Ubuntu 26.04, with
   `cargo test -p krnl-keys -- --ignored`, the fallback's own test against the real `systemd-creds`.
 - `tools/memory.mjs` sums the memory of a process and everything it started (the core and its
