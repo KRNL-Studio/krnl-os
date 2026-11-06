@@ -16,6 +16,7 @@ pub mod people;
 mod agent_api;
 mod agent_dispatch;
 mod agent_limits;
+mod agents;
 mod boot;
 mod chat;
 
@@ -43,7 +44,7 @@ pub enum Run {
 /// A module's functions, by path.
 pub type Functions = &'static [(&'static str, Run)];
 
-const MODULES: &[Functions] = &[boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS];
+const MODULES: &[Functions] = &[agents::FUNCTIONS, boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS];
 
 fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
     MODULES.iter().flat_map(|m| m.iter())

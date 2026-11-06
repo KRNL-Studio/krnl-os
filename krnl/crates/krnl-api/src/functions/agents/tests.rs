@@ -1,0 +1,443 @@
+//! hub/convex/agentArchive.test.ts and kit.test.ts, for what agents.ts does, and the Agents page's
+//! part of deviceNames.test.ts. Runs are put in the store as runs.ts writes them, as the TypeScript
+//! tests do with `t.run`: starting, claiming and ending one are T4's to port.
+
+use krnl_core::access::{Viewer, Visible};
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::{Doc, Order, Read};
+use serde_json::{json, Value};
+
+use crate::functions::agent_api::tests::{message, Studio, World};
+use crate::functions::{self as f, fields, now_ms, Run};
+use crate::rpc::{Ctx, Identity};
+
+/// Rohit owns the workspace and the MacBook, whose key has claude-code and codex; Scout runs as
+/// claude-code. TS: agentArchive.test.ts:13 world
+struct Mac {
+    w: World,
+    s: Studio,
+    key_id: String,
+    hash: String,
+    host: String,
+    codex: String,
+    scout: String,
+}
+
+fn mac() -> Mac {
+    let w = World::new("agents");
+    let s = w.studio("KRNL");
+    let (key_id, hash) = w.key(&s, "MacBook");
+    w.ok(&hash, "claude-code@mac", "checkin", json!({}));
+    w.ok(&hash, "codex@mac", "checkin", json!({}));
+    let host = w.member(&s, "claude-code@mac");
+    let codex = w.member(&s, "codex@mac");
+    let scout = w.ui("agents:createAgent", json!({ "workspaceId": s.ws, "name": "Scout", "hostId": host }));
+    let scout = scout.as_str().unwrap().to_owned();
+    Mac { w, s, key_id, hash, host, codex, scout }
+}
+
+/// Someone signed in, as a caller of their own.
+struct Person {
+    who: Identity,
+    id: String,
+}
+
+impl Mac {
+    /// A function the UI calls, as `who` (the app's own person when None), with its refusal.
+    fn try_as(&self, who: Option<&Person>, path: &str, args: Value) -> AppResult<Value> {
+        let app = &self.w.app;
+        let ctx = Ctx::new(app, who.map_or(&app.identity, |p| &p.who));
+        // A refused mutation is rolled back, as `/api/rpc` rolls it back.
+        let ran = match f::find(path, "mutation").or_else(|| f::find(path, "query")).expect(path) {
+            Run::Mutation(m) => app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)),
+            Run::Query(q) => app.store.read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from)),
+        };
+        ran.map_err(|e| e.downcast::<AppError>().expect("an app error"))
+    }
+
+    fn refused(&self, who: Option<&Person>, path: &str, args: Value) -> String {
+        match self.try_as(who, path, args) {
+            Ok(v) => panic!("{path} answered {v}"),
+            Err(e) => message(e),
+        }
+    }
+
+    fn ui(&self, path: &str, args: Value) -> Value {
+        self.w.ui(path, args)
+    }
+
+    /// A person with an account, and with a membership when `role` is given.
+    fn person(&self, name: &str, role: Option<&str>) -> Person {
+        let token = format!("local|{}", name.to_lowercase());
+        let user = self.w.put(Table::Users, json!({ "tokenIdentifier": token, "name": name }));
+        let id = match role {
+            Some(role) => self.w.put(
+                Table::Members,
+                json!({ "workspaceId": self.s.ws, "userId": user, "kind": "human", "name": name, "role": role }),
+            ),
+            None => String::new(),
+        };
+        Person { who: Identity { token_identifier: token, name: name.into(), email: String::new() }, id }
+    }
+
+    fn run(&self, agent: &str, extra: Value) -> String {
+        let mut run = json!({ "workspaceId": self.s.ws, "agentId": agent, "prompt": "Task", "status": "queued" });
+        run.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.w.put(Table::Runs, run)
+    }
+
+    fn runs(&self, n: usize, agent: &str, extra: Value) {
+        let mut run = json!({ "workspaceId": self.s.ws, "agentId": agent, "prompt": "Task", "status": "queued" });
+        run.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.w
+            .app
+            .store
+            .write(|w| {
+                for _ in 0..n {
+                    w.insert(Table::Runs, fields(run.clone()))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn doc(&self, table: Table, id: &str) -> Value {
+        Value::Object(self.w.app.store.read(|r| r.get(table, id)).unwrap().unwrap())
+    }
+
+    fn queued(&self, agent: &str) -> usize {
+        let eq = [("agentId", json!(agent)), ("status", json!("queued"))];
+        let all = |_: &Viewer, _: &Doc| true;
+        let nobody = Viewer { user_id: String::new(), memberships: Default::default() };
+        let count =
+            |r: &Read| Ok(r.scan(Table::Runs, &eq, Order::Asc, None)?.visible_take(&nobody, &all, 10_000).len());
+        self.w.app.store.read(count).unwrap()
+    }
+
+    fn archive(&self, id: &str) -> AppResult<Value> {
+        self.try_as(None, "agents:archiveAgent", json!({ "memberId": id }))
+    }
+
+    fn restore(&self, id: &str) -> AppResult<Value> {
+        self.try_as(None, "agents:restoreAgent", json!({ "memberId": id }))
+    }
+
+    /// Another device's agent, for moving Scout off the MacBook. TS: agentArchive.test.ts:51 elsewhere
+    fn elsewhere(&self) -> String {
+        let (_, hash) = self.w.key(&self.s, "Studio");
+        self.w.ok(&hash, "codex@studio", "checkin", json!({}));
+        self.w.member(&self.s, "codex@studio")
+    }
+
+    fn mentionable(&self) -> Vec<String> {
+        let all = self.ui("members:mentionable", json!({ "workspaceId": self.s.ws }));
+        all.as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap().to_owned()).collect()
+    }
+}
+
+fn refusal(r: AppResult<Value>) -> String {
+    match r {
+        Ok(v) => panic!("answered {v}"),
+        Err(e) => message(e),
+    }
+}
+
+// TS: agentArchive.test.ts:64, without what needs a post, a run started, a mention or an issue
+// assigned (T2's and T4's ports).
+#[test]
+fn an_archived_agent_leaves_the_lists_is_refused_on_its_key_and_comes_back_as_it_was() {
+    let m = mac();
+    let queued = m.run(&m.scout, json!({ "prompt": "Check the venue list" }));
+    assert!(m.mentionable().contains(&"Scout".to_owned()));
+
+    m.archive(&m.scout).unwrap();
+    // Gone from the mention picker and the agent API's members tool.
+    assert!(!m.mentionable().contains(&"Scout".to_owned()));
+    assert!(!m.w.ok(&m.hash, "claude-code@mac", "members", json!({})).to_string().contains("Scout"));
+    let archived = m.ui("agents:archived", json!({ "workspaceId": m.s.ws }));
+    let at = archived[0]["archivedAt"].clone();
+    assert!(at.is_number());
+    assert_eq!(
+        archived,
+        json!([{ "id": m.scout, "name": "Scout", "archivedAt": at, "by": "Rohit", "runsAs": "claude-code@mac" }])
+    );
+    // Its run waiting to start was cancelled.
+    assert_eq!(m.doc(Table::Runs, &queued)["status"], "cancelled");
+    assert_eq!(m.queued(&m.scout), 0);
+
+    // Its key is refused under that name.
+    let e = m.w.call(&m.hash, "Scout", "checkin", json!({ "doing": "still here" })).unwrap_err();
+    assert!(message(e).contains("Scout is archived"));
+    // A new agent cannot take the name.
+    let taken =
+        m.refused(None, "agents:createAgent", json!({ "workspaceId": m.s.ws, "name": "Scout", "hostId": m.host }));
+    assert_eq!(
+        taken,
+        "There is already an agent called Scout, archived. Restore it on the Agents page, or pick another name."
+    );
+
+    m.restore(&m.scout).unwrap();
+    assert!(m.mentionable().contains(&"Scout".to_owned()));
+    assert_eq!(m.ui("agents:archived", json!({ "workspaceId": m.s.ws })), json!([]));
+    assert_eq!(m.w.ok(&m.hash, "Scout", "checkin", json!({ "doing": "back" }))["you"], "Scout");
+}
+
+// TS: agentArchive.test.ts:123. Sam joins as a member row, as rooms:enter makes one; the run is
+// put in the store running, then stopped and let go of, as runs:cancel and its runner leave it.
+#[test]
+fn only_owners_and_admins_archive_a_device_agent_goes_after_its_named_agents_and_never_mid_run() {
+    let m = mac();
+    let sam = m.person("Sam", Some("member"));
+    assert_eq!(
+        m.refused(Some(&sam), "agents:archiveAgent", json!({ "memberId": m.scout })),
+        "Only an owner or an admin can archive an agent"
+    );
+    assert_eq!(m.try_as(Some(&sam), "agents:archived", json!({ "workspaceId": m.s.ws })).unwrap(), json!([]));
+
+    // claude-code@mac still has Scout running as it.
+    assert_eq!(
+        refusal(m.archive(&m.host)),
+        "Scout runs as claude-code@mac. Archive them, or move them to another device, first."
+    );
+
+    // Not while a run of it holds the device.
+    let run = m.run(&m.scout, json!({ "status": "running", "startedAt": now_ms() }));
+    assert_eq!(refusal(m.archive(&m.scout)), "Scout is running. Stop its run, or let it end, before archiving it.");
+    m.w.patch(Table::Runs, &run, json!({ "status": "cancelled", "endedAt": now_ms(), "releasedAt": now_ms() }));
+
+    m.archive(&m.scout).unwrap();
+    m.archive(&m.host).unwrap();
+    let e = m.w.call(&m.hash, "claude-code@mac", "checkin", json!({})).unwrap_err();
+    assert!(message(e).contains("claude-code@mac is archived"));
+    // The device's other agent carries on.
+    m.w.ok(&m.hash, "codex@mac", "checkin", json!({}));
+    // Scout comes back only after the agent it runs as.
+    assert_eq!(
+        refusal(m.restore(&m.scout)),
+        "Scout runs as claude-code@mac, which is archived. Restore claude-code@mac first."
+    );
+    m.restore(&m.host).unwrap();
+    m.restore(&m.scout).unwrap();
+    let names = m.mentionable();
+    for n in ["claude-code@mac", "codex@mac", "Scout"] {
+        assert!(names.contains(&n.to_owned()), "{n} in {names:?}");
+    }
+}
+
+// TS: agentArchive.test.ts:204. Today cancels 200 queued runs and schedules the next batch; the
+// core has no scheduler yet, so a full batch is refused as not ported and nothing changes.
+#[test]
+fn archiving_cancels_the_queued_runs_and_a_full_batch_says_the_next_is_not_ported() {
+    let m = mac();
+    m.runs(199, &m.scout, json!({}));
+    m.archive(&m.scout).unwrap();
+    assert_eq!(m.queued(&m.scout), 0);
+
+    let m = mac();
+    m.runs(200, &m.scout, json!({}));
+    assert!(matches!(m.archive(&m.scout), Err(AppError::Unported(_))));
+    assert_eq!(m.queued(&m.scout), 200);
+    assert!(m.doc(Table::Members, &m.scout).get("archivedAt").is_none());
+}
+
+// TS: agentArchive.test.ts:244, with the runs put in the store.
+#[test]
+fn old_cancelled_runs_neither_hide_a_cancelled_run_still_going_nor_keep_an_agent_from_archive() {
+    let m = mac();
+    // More than holdsRun reads at once, so only reading the right rows can tell the old ones apart.
+    m.runs(1100, &m.scout, json!({ "status": "cancelled", "endedAt": now_ms() }));
+    m.archive(&m.scout).unwrap();
+    m.restore(&m.scout).unwrap();
+    // Claimed, then cancelled before its runner said it had stopped.
+    let live = m.run(&m.scout, json!({ "status": "cancelled", "startedAt": now_ms() }));
+    assert!(refusal(m.archive(&m.scout)).contains("running"));
+    // Once its runner says it has stopped, the agent can be archived.
+    m.w.patch(Table::Runs, &live, json!({ "endedAt": now_ms() }));
+    m.archive(&m.scout).unwrap();
+}
+
+// TS: agentArchive.test.ts:300 (`test.each`) and, in part, agentArchive.test.ts:266 and
+// agents.test.ts:271: an ended run with a release secret still holds the device, for archiving and
+// for moving, until it is let go of.
+#[test]
+fn an_ended_run_with_a_release_secret_keeps_the_agent_from_archive_and_from_moving() {
+    for status in ["done", "failed", "cancelled"] {
+        let m = mac();
+        let run =
+            m.run(&m.scout, json!({ "status": status, "endedAt": now_ms(), "releaseHash": "older-hub-release-hash" }));
+        assert_eq!(refusal(m.archive(&m.scout)), "Scout is running. Stop its run, or let it end, before archiving it.");
+        let studio = m.elsewhere();
+        assert_eq!(
+            m.refused(None, "agents:updateAgent", json!({ "memberId": m.scout, "hostId": studio })),
+            "Scout is still running on its device. Let its run end before moving it."
+        );
+        // runs:release lets go of it.
+        m.w.patch(Table::Runs, &run, json!({ "releasedAt": now_ms() }));
+        assert_eq!(m.ui("agents:updateAgent", json!({ "memberId": m.scout, "hostId": studio })), Value::Null);
+        m.archive(&m.scout).unwrap();
+    }
+}
+
+// TS: agents.test.ts:257, with the run put in the store as run_claim (without holding it) and
+// run_update leave it. Once moved, Scout runs on the other device's key.
+#[test]
+fn an_agent_cannot_move_devices_while_a_run_it_has_is_still_held_on_the_old_one() {
+    let m = mac();
+    let desktop = m.elsewhere();
+    let run = m.run(&m.scout, json!({ "status": "running", "startedAt": now_ms() }));
+    assert_eq!(
+        m.refused(None, "agents:updateAgent", json!({ "memberId": m.scout, "hostId": desktop })),
+        "Scout is still running on its device. Let its run end before moving it."
+    );
+    m.w.patch(Table::Runs, &run, json!({ "status": "done", "endedAt": now_ms() }));
+    assert_eq!(m.ui("agents:updateAgent", json!({ "memberId": m.scout, "hostId": desktop })), Value::Null);
+    let agent = m.doc(Table::Members, &m.scout)["agent"].clone();
+    assert_eq!(agent["hostId"], json!(desktop));
+    assert_eq!(agent["keyId"], m.doc(Table::Members, &desktop)["agent"]["keyId"]);
+    assert_ne!(agent["keyId"], json!(m.key_id));
+}
+
+// TS: agents.test.ts:32, without the run (T4's runs:start, runner_poll and run_claim): a named
+// agent keeps the instructions it was made with, cannot be a device agent itself, and answers on
+// its device's key under its own name.
+#[test]
+fn a_named_agent_runs_through_its_device_agent_with_its_instructions() {
+    let m = mac();
+    let scribe = m.ui(
+        "agents:createAgent",
+        json!({ "workspaceId": m.s.ws, "name": "Scribe", "instructions": "Be brief.", "hostId": m.host }),
+    );
+    let scribe = scribe.as_str().unwrap();
+    let agent = m.doc(Table::Members, scribe)["agent"].clone();
+    assert_eq!(
+        (agent["instructions"].clone(), agent["instructionsBy"].clone()),
+        (json!("Be brief."), json!(m.s.owner))
+    );
+    assert_eq!(
+        m.refused(None, "agents:createAgent", json!({ "workspaceId": m.s.ws, "name": "Echo", "hostId": scribe })),
+        "Pick a connected device agent, like claude-code@macbook"
+    );
+    assert_eq!(m.w.ok(&m.hash, "Scribe", "checkin", json!({ "doing": "working" }))["you"], "Scribe");
+}
+
+// Past HOLD_SCAN rows that are not held, today cannot tell, and says so (agents.ts:181).
+#[test]
+fn an_agent_with_more_runs_than_can_be_checked_is_not_archived() {
+    let m = mac();
+    // Queued with a release secret: in the rows the first read reaches, and not held.
+    m.runs(1001, &m.host, json!({ "releaseHash": "h" }));
+    m.archive(&m.scout).unwrap();
+    assert_eq!(
+        refusal(m.archive(&m.host)),
+        "claude-code@mac's device holds more runs than KRNL OS can check at once, so it cannot tell that none of claude-code@mac's is still going. Try again once some have ended."
+    );
+}
+
+// TS: agentArchive.test.ts:322
+#[test]
+fn an_archived_device_agent_cannot_be_given_a_named_agent() {
+    let m = mac();
+    m.archive(&m.codex).unwrap();
+    let why = "codex@mac is archived. Restore it on the Agents page, or pick another device agent.";
+    assert_eq!(
+        m.refused(None, "agents:createAgent", json!({ "workspaceId": m.s.ws, "name": "Late", "hostId": m.codex })),
+        why
+    );
+    assert_eq!(m.refused(None, "agents:updateAgent", json!({ "memberId": m.scout, "hostId": m.codex })), why);
+}
+
+// TS: agentArchive.test.ts:447
+#[test]
+fn an_archived_agents_name_is_still_there_only_for_those_who_see_it() {
+    let m = mac();
+    m.archive(&m.scout).unwrap();
+    assert_eq!(
+        m.ui("agents:archivedNames", json!({ "workspaceId": m.s.ws })),
+        json!([{ "id": m.scout, "name": "Scout" }])
+    );
+    let stranger = m.person("Stranger", None);
+    assert_eq!(m.try_as(Some(&stranger), "agents:archivedNames", json!({ "workspaceId": m.s.ws })).unwrap(), json!([]));
+}
+
+// TS: kit.test.ts:53, without the runner's side (T4's runnerWatch and runner_poll).
+#[test]
+fn update_lands_on_the_device_key_with_a_copy_on_its_agents_status_rows() {
+    let m = mac();
+    let before = now_ms();
+    assert_eq!(m.ui("agents:requestKitUpdate", json!({ "memberId": m.host })), Value::Null);
+    let seen = m.doc(Table::ApiKeys, &m.key_id)["updateRequestedAt"].as_f64().unwrap();
+    assert!(seen >= before);
+    let status = m.w.first(Table::AgentStatus, &[("memberId", json!(m.codex))]).unwrap();
+    assert_eq!(status["updateRequestedAt"].as_f64(), Some(seen));
+}
+
+// TS: kit.test.ts:83
+#[test]
+fn only_an_owner_an_admin_or_whoever_made_the_device_key_may_press_update() {
+    let m = mac();
+    let press =
+        |who: Option<&Person>, member: &str| m.try_as(who, "agents:requestKitUpdate", json!({ "memberId": member }));
+    let admin = m.person("Priya", Some("admin"));
+    let creator = m.person("Kim", Some("member"));
+    let member = m.person("Sam", Some("member"));
+    let guest = m.person("Gus", Some("guest"));
+    let stranger = m.person("Stranger", None);
+    // Kim connected this device (made its key) and has since been made a plain member.
+    m.w.patch(Table::ApiKeys, &m.key_id, json!({ "createdBy": creator.id }));
+
+    assert_eq!(press(None, &m.host).unwrap(), Value::Null);
+    assert_eq!(press(Some(&admin), &m.host).unwrap(), Value::Null);
+    assert_eq!(press(Some(&creator), &m.host).unwrap(), Value::Null);
+    let only = "Only an owner, an admin or whoever connected this device can update it";
+    assert_eq!(refusal(press(Some(&member), &m.host)), only);
+    assert_eq!(refusal(press(Some(&guest), &m.host)), only);
+    assert_eq!(refusal(press(Some(&stranger), &m.host)), "You are not in this workspace");
+
+    // A person is not a device, and a revoked key has no device left to update.
+    assert_eq!(refusal(press(None, &member.id)), "No such device agent");
+    m.w.patch(Table::ApiKeys, &m.key_id, json!({ "revoked": true }));
+    assert_eq!(refusal(press(None, &m.host)), "That device is no longer connected");
+}
+
+// TS: deviceNames.test.ts:65, the Agents page's part: a named agent answers on its device's key.
+#[test]
+fn a_named_agent_added_on_the_agents_page_answers_on_its_key() {
+    let m = mac();
+    assert_eq!(m.w.ok(&m.hash, "Scout", "checkin", json!({}))["you"], "Scout");
+    assert_eq!(m.w.ok(&m.hash, "claude-code@mac", "checkin", json!({}))["you"], "claude-code@mac");
+}
+
+// agents.ts's own rules for a name, a host and instructions, which no TypeScript test spells out.
+#[test]
+fn a_named_agent_needs_a_free_name_and_a_device_agent_and_keeps_its_instructions_trimmed() {
+    let m = mac();
+    let create = |name: &str, host: &str| {
+        m.refused(None, "agents:createAgent", json!({ "workspaceId": m.s.ws, "name": name, "hostId": host }))
+    };
+    assert_eq!(create(" @scout ", &m.host), "Give the agent a name without \"@\"");
+    assert_eq!(create("   ", &m.host), "Give the agent a name without \"@\"");
+    assert_eq!(create("Rohit", &m.host), "There is already a member called Rohit");
+    let pick = "Pick a connected device agent, like claude-code@macbook";
+    assert_eq!(create("Scribe", &m.s.owner), pick);
+    assert_eq!(create("Scribe", &m.scout), pick);
+
+    let scout = |field: &str| m.doc(Table::Members, &m.scout)["agent"].get(field).cloned();
+    assert_eq!(scout("runtime"), Some(json!("local")));
+    assert_eq!(scout("hostId"), Some(json!(m.host)));
+    assert_eq!(scout("instructions"), None);
+    m.ui("agents:updateAgent", json!({ "memberId": m.scout, "instructions": "  Be brief.  " }));
+    assert_eq!(scout("instructions"), Some(json!("Be brief.")));
+    assert_eq!(scout("instructionsBy"), Some(json!(m.s.owner)));
+    m.ui("agents:updateAgent", json!({ "memberId": m.scout, "instructions": " " }));
+    assert_eq!((scout("instructions"), scout("instructionsBy")), (None, None));
+    // A named agent gets the access today's createAgent gives it.
+    let grant = m.w.first(Table::Grants, &[("memberId", json!(m.scout))]).unwrap();
+    assert_eq!(
+        grant["perms"],
+        json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "view" })
+    );
+    assert_eq!(
+        m.refused(None, "agents:updateAgent", json!({ "memberId": m.host, "instructions": "x" })),
+        "No such named agent"
+    );
+}
