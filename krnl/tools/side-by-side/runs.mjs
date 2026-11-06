@@ -15,9 +15,11 @@ import { agent, by, m, missing, q, signIn, step } from './lib.mjs';
 const NO_RUN = missing(10014);
 const NO_KEY = missing(10018);
 const action = (path, args, keep, pick) => step('action', path, args, keep, pick);
+// codex@rog, by the device its runner polls from: an earlier script's agents may be listed too.
 const agentOf = (v) => {
-  if (!v[0]?.agentId) throw new Error(`runLimits:availability named no agent, so runner_poll did not connect codex@rog: ${JSON.stringify(v)}`);
-  return v[0].agentId;
+  const codex = v.find((a) => a.device === 'rog' && a.runner);
+  if (!codex) throw new Error(`runLimits:availability named no runner on rog, so runner_poll did not connect codex@rog: ${JSON.stringify(v)}`);
+  return codex.agentId;
 };
 
 export default [
@@ -41,7 +43,7 @@ export default [
 
   // The device rog, its runner, and a run of codex@rog on it.
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'rog' }), 'rog'),
-  agent('runner_poll', (s) => ({ key: s.rog.key, agent: 'codex@rog', args: { agents: ['codex@rog'], device: 'rog' } })),
+  agent('runner_poll', (s) => ({ key: s.rog.key, agent: 'codex@rog', args: { agents: ['codex@rog'], device: 'rog' } }), 'polled'),
   q('runLimits:availability', (s) => ({ workspaceId: s.ws, refreshAt: 0 }), 'codex', agentOf),
   action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Summarize the plan' }), 'run'),
   action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Check the launch list', issueId: s.i1 }), 'issueRun'),
