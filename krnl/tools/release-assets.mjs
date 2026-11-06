@@ -69,11 +69,20 @@ const publicKey = createPublicKey({ key: Buffer.concat([Buffer.from('302a3005060
 function signatureOf(file) {
   const text = readFileSync(`${file}.sig`, 'utf8').trim();
   const lines = Buffer.from(text, 'base64').toString('utf8').split('\n');
-  const sig = Buffer.from(lines[1] ?? '', 'base64');
-  const comment = (lines[2] ?? '').replace(/^trusted comment: /, '');
-  const global = Buffer.from(lines[3] ?? '', 'base64');
   const name = basename(file);
-  if (sig.length !== 74) throw new Error(`${name}.sig is not a minisign signature`);
+  // The four lines minisign writes, each as the app's parser (minisign-verify) requires.
+  const shaped =
+    lines.length >= 4 &&
+    lines[0].startsWith('untrusted comment: ') &&
+    /^[A-Za-z0-9+/]+=*$/.test(lines[1]) &&
+    lines[2].startsWith('trusted comment: ') &&
+    /^[A-Za-z0-9+/]+=*$/.test(lines[3]) &&
+    lines.slice(4).every((l) => l === '');
+  if (!shaped) throw new Error(`${name}.sig is not a minisign signature`);
+  const sig = Buffer.from(lines[1], 'base64');
+  const comment = lines[2].slice('trusted comment: '.length);
+  const global = Buffer.from(lines[3], 'base64');
+  if (sig.length !== 74 || global.length !== 64) throw new Error(`${name}.sig is not a minisign signature`);
   if (!sig.subarray(2, 10).equals(keyId)) throw new Error(`${name} is signed by key ${idOf(sig.subarray(2, 10))}, not the pinned ${idOf(keyId)}`);
   const data = readFileSync(file);
   // 'ED' signs the file's BLAKE2b-512, the legacy 'Ed' the file itself.

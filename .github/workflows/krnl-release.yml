@@ -297,7 +297,10 @@ jobs:
       - name: Install the .dmg into Applications
         id: install
         run: |
-          dmg=$(ls packages/*.dmg)
+          # The artifact keeps the folders below what its paths share: bundle/dmg/ on a release's
+          # run, which also uploads bundle/macos/, and none otherwise.
+          dmg=$(find packages -name '*.dmg')
+          [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$dmg"
           app=$(ls -d "$RUNNER_TEMP"/dmg/*.app)
           cp -R "$app" /Applications/
