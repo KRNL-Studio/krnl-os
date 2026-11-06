@@ -39,6 +39,7 @@ pub use agent_dispatch::router as agent_router;
 pub(crate) use chat::is_deleted;
 mod inbox;
 mod issues;
+mod keys;
 mod presence;
 #[cfg(test)]
 mod threads;
@@ -86,6 +87,7 @@ const MODULES: &[Functions] = &[
     chat::FUNCTIONS,
     inbox::FUNCTIONS,
     issues::FUNCTIONS,
+    keys::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     users::FUNCTIONS,
