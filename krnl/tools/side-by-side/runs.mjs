@@ -1,26 +1,25 @@
 /* runs: the Agents page's list of runs, and stopping and releasing them. As runs.test.ts does, the
-   run's person connects a device, rog, whose runner polls as codex@rog, starts a run of it, lists it
-   and cancels it, then lets go of what rog is held to.
+   run's person connects a device, lab, whose runner polls as codex@lab, starts a run of it, lists it
+   and cancels it, then lets go of what lab is held to. lab, not rog: runLimits.mjs runs first and
+   has already given codex@rog to its own device.
 
-   If the device, its agent or the run cannot be made on either side, the script stops there rather
-   than compare later steps that would send both sides the same broken arguments. No runner claims a
-   run here (the agent API's run_claim comes with the runner's port), so `release` and
-   `releaseDevice` only meet runs that never started. A run's `order`, `endedAt` and `releasedAt` are
-   clock readings that lib.mjs does not normalise yet, so a list naming a run differs on them too. The
-   cases that need a second person in the workspace, a restricted folder, or a chain of agents are
-   runs.rs's tests. */
+   Until the core has the runner side of the agent API, its runner_poll is unported, so no agent is
+   connected there and no run starts: the poll, availability and the two starts are kept only where
+   they succeed, and every call after them that names the run differs. gate/known.json lists those
+   under the issue that clears them. The gate fails a listed call that answers the same, so a run in
+   which both sides failed the same way would not pass unseen. No runner claims a run here, so
+   `release` and `releaseDevice` only meet runs that never started (KOB-358). A run's `order`,
+   `endedAt` and `releasedAt` are clock readings that lib.mjs does not normalise yet, so a list naming
+   a run differs on them too. The cases that need a second person in the workspace, a restricted
+   folder, or a chain of agents are runs.rs's tests. */
 
-import { agent, by, m, missing, q, signIn, step } from './lib.mjs';
+import { agent, by, m, mayFail, missing, q, signIn, step } from './lib.mjs';
 
 const NO_RUN = missing(10014);
 const NO_KEY = missing(10018);
 const action = (path, args, keep, pick) => step('action', path, args, keep, pick);
-// codex@rog, by the device its runner polls from: an earlier script's agents may be listed too.
-const agentOf = (v) => {
-  const codex = v.find((a) => a.device === 'rog' && a.runner);
-  if (!codex) throw new Error(`runLimits:availability named no runner on rog, so runner_poll did not connect codex@rog: ${JSON.stringify(v)}`);
-  return codex.agentId;
-};
+// codex@lab, by the device its runner polls from: an earlier script's agents may be listed too.
+const agentOf = (v) => v.find((a) => a.device === 'lab' && a.runner)?.agentId;
 
 export default [
   q('runs:list', (s) => ({ workspaceId: s.ws })),
@@ -41,12 +40,12 @@ export default [
   m('runs:release', () => ({})),
   m('runs:releaseDevice', (s) => ({ keyId: s.ws })),
 
-  // The device rog, its runner, and a run of codex@rog on it.
-  m('keys:create', (s) => ({ workspaceId: s.ws, label: 'rog' }), 'rog'),
-  agent('runner_poll', (s) => ({ key: s.rog.key, agent: 'codex@rog', args: { agents: ['codex@rog'], device: 'rog' } }), 'polled'),
-  q('runLimits:availability', (s) => ({ workspaceId: s.ws, refreshAt: 0 }), 'codex', agentOf),
-  action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Summarize the plan' }), 'run'),
-  action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Check the launch list', issueId: s.i1 }), 'issueRun'),
+  // The device lab, its runner, and a run of codex@lab on it.
+  m('keys:create', (s) => ({ workspaceId: s.ws, label: 'lab' }), 'lab'),
+  agent('runner_poll', (s) => ({ key: s.lab.key, agent: 'codex@lab', args: { agents: ['codex@lab'], device: 'lab' } })),
+  mayFail(q('runLimits:availability', (s) => ({ workspaceId: s.ws, refreshAt: 0 }), 'codex', agentOf)),
+  mayFail(action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Summarize the plan' }), 'run')),
+  mayFail(action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Check the launch list', issueId: s.i1 }), 'issueRun')),
   action('runs:start', (s) => ({ agentId: s.codex, prompt: '   ' })),
   q('runs:list', (s) => ({ workspaceId: s.ws })),
   q('runs:list', (s) => ({ workspaceId: s.ws, issueId: s.i1 })),
@@ -56,7 +55,7 @@ export default [
   m('runs:cancelMany', (s) => ({ workspaceId: s.ws, runIds: [s.run, s.issueRun, NO_RUN] })),
   q('runs:list', (s) => ({ workspaceId: s.ws })),
   m('runs:release', (s) => ({ runId: s.run })),
-  m('runs:releaseDevice', (s) => ({ keyId: s.rog.id })),
+  m('runs:releaseDevice', (s) => ({ keyId: s.lab.id })),
   q('runs:list', (s) => ({ workspaceId: s.ws })),
 
   // Someone in no workspace sees no runs, and stops and releases none.
@@ -65,5 +64,5 @@ export default [
   by('out', m('runs:cancel', (s) => ({ runId: s.run }))),
   by('out', m('runs:cancelMany', (s) => ({ workspaceId: s.ws, runIds: [s.run] }))),
   by('out', m('runs:release', (s) => ({ runId: s.run }))),
-  by('out', m('runs:releaseDevice', (s) => ({ keyId: s.rog.id }))),
+  by('out', m('runs:releaseDevice', (s) => ({ keyId: s.lab.id }))),
 ];
