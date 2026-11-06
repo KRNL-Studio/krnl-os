@@ -26,6 +26,8 @@ mod chat;
 pub(crate) mod client_errors;
 mod many;
 mod notify;
+mod run_limits;
+mod run_policy;
 mod scan;
 mod session_route;
 
@@ -84,6 +86,7 @@ const MODULES: &[Functions] = &[
     inbox::FUNCTIONS,
     issues::FUNCTIONS,
     presence::FUNCTIONS,
+    run_limits::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
