@@ -11,6 +11,7 @@ anyhow.workspace = true
 hex.workspace = true
 rand.workspace = true
 keyring.workspace = true
+sha2.workspace = true
 
 # keyring's own Secret Service backend: its errors carry the D-Bus error name that tells an absent
 # Secret Service from one that refused (lib.rs, `no_secret_service`). The same versions keyring uses.

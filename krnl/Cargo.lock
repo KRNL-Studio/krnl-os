@@ -2938,6 +2938,7 @@ dependencies = [
  "hex",
  "keyring",
  "rand 0.8.8",
+ "sha2 0.10.9",
 ]
 
 [[package]]

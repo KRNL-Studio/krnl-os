@@ -19,16 +19,17 @@
 //! keychain.
 //!
 //! Beside it, a marker (`krnl-os-device-root-PROFILE.keychain`, `Marker`) says the root is in the OS
-//! keychain instead. It holds no key, and is written before a root from the keychain is used, so a
-//! launch that can't reach the keychain then fails rather than make a second root here, which would
-//! come first once the keychain is back.
+//! keychain instead, naming it by its fingerprint. It holds no key, and is written before a root from
+//! the keychain is used. With a marker, a missing or different root in the keychain is an error and no
+//! root is made. A launch that can't reach the keychain also fails rather than make a second root
+//! here, which would come first once the keychain is back.
 //!
 //! Why not a key file the person unlocks with a passphrase: the app would ask for it at every
 //! launch, and a headless machine has no one to ask. Why not the kernel keyring: it forgets the key
 //! at reboot, and the database with it.
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -182,7 +183,7 @@ impl Store for Credential {
 }
 
 /// The note, beside the device root's credential, that the root is in the OS keychain instead
-/// (`krnl-os-device-root-PROFILE.keychain`). It holds no key, only that fact, in plain words.
+/// (`krnl-os-device-root-PROFILE.keychain`). Its fingerprint names the root without holding the key.
 pub struct Marker {
     path: PathBuf,
     /// The keychain profile, in hex, for the words in it.
@@ -203,38 +204,67 @@ impl Marker {
     fn words(&self) -> String {
         format!(
             "KRNL OS keeps this device's root for the keychain profile {} (in hex) in the OS keychain. \
-             This file holds no key: it stops KRNL OS making a second root here when the keychain can't \
-             be reached.\n",
+             This file names the root by its fingerprint and holds no key: it stops KRNL OS making a \
+             second root here when the keychain can't be reached.\n",
             self.profile
         )
     }
 
-    /// Its words in `temp`, on the disk, and then renamed to its own name.
-    fn write(&self, temp: &Path) -> std::io::Result<()> {
-        let mut written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(temp)?;
-        written.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        written.write_all(self.words().as_bytes())?;
-        written.sync_all()?;
-        std::fs::rename(temp, &self.path)
+    /// A link publishes the whole marker without replacing anything at its name, as a rename would.
+    fn write(&self, temp: &Path, fingerprint: &[u8; 32]) -> Result<()> {
+        let saving = || format!("saving {}", self.path.display());
+        let mut written =
+            OpenOptions::new().write(true).create_new(true).mode(0o600).open(temp).with_context(saving)?;
+        written.set_permissions(std::fs::Permissions::from_mode(0o600)).with_context(saving)?;
+        written.write_all(self.words().as_bytes()).with_context(saving)?;
+        writeln!(written, "root: {}", hex::encode(fingerprint)).with_context(saving)?;
+        written.sync_all().with_context(saving)?;
+        match std::fs::hard_link(temp, &self.path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => bail!("{} is there already", self.path.display()),
+            result => result.with_context(saving),
+        }
     }
 }
 
 impl Record for Marker {
-    fn in_keychain(&self) -> Result<bool> {
-        found(&self.path, Some(folder_of(&self.path)))
+    fn noted(&self) -> Result<Option<[u8; 32]>> {
+        if !found(&self.path, Some(folder_of(&self.path)))? {
+            return Ok(None);
+        }
+        let invalid = || {
+            anyhow!(
+                "{} is not a marker KRNL OS wrote: remove it only if this device has no device root in use",
+                self.path.display()
+            )
+        };
+        let metadata = self.path.symlink_metadata().map_err(|_| invalid())?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err(invalid());
+        }
+        let mut words = String::new();
+        File::open(&self.path).and_then(|file| file.take(4097).read_to_string(&mut words)).map_err(|_| invalid())?;
+        let hex = words
+            .strip_prefix(&self.words())
+            .and_then(|line| line.strip_prefix("root: "))
+            .and_then(|line| line.strip_suffix('\n'))
+            .filter(|hex| {
+                words.len() <= 4096 && hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .ok_or_else(invalid)?;
+        let mut fingerprint = [0u8; 32];
+        hex::decode_to_slice(hex, &mut fingerprint).map_err(|_| invalid())?;
+        Ok(Some(fingerprint))
     }
 
-    fn note_keychain(&self) -> Result<()> {
+    fn note_keychain(&self, fingerprint: &[u8; 32]) -> Result<()> {
         let folder = folder_of(&self.path);
         let file = self.path.file_name().context("the marker has no name")?.to_string_lossy();
-        // Written beside its final name and renamed onto it, so a crash leaves a whole marker or none.
         let temp = folder.join(format!(".{file}.{}.tmp", std::process::id()));
         let _ = std::fs::remove_file(&temp);
-        let result = self.write(&temp);
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        result.with_context(|| format!("saving {}", self.path.display()))?;
+        let result = self.write(&temp, fingerprint);
+        let removed = std::fs::remove_file(&temp);
+        result?;
+        removed.with_context(|| format!("removing {}", temp.display()))?;
         File::open(folder).and_then(|d| d.sync_all()).with_context(|| format!("writing {} to disk", folder.display()))
     }
 
@@ -382,7 +412,7 @@ mod tests {
         let root = Credential::device_root(&deep, "default");
         assert!(root.path.as_os_str().len() > 4095);
         assert!(failure(root.get()).starts_with("looking for "));
-        assert!(Marker::device_root(&deep, "default").unwrap().in_keychain().is_err());
+        assert!(Marker::device_root(&deep, "default").unwrap().noted().is_err());
         // A database's key there is an error too, as it always was: never a reason to use the keychain's.
         let key = Credential::beside(&deep.join("krnl.db"), "default").unwrap();
         assert!(key.path.as_os_str().len() > 4095);
@@ -400,7 +430,7 @@ mod tests {
         let root = Credential::device_root(&dir, "default");
         let marker = Marker::device_root(&dir, "default").unwrap();
         assert!(matches!(root.get(), Ok(None)));
-        assert!(!marker.in_keychain().unwrap());
+        assert_eq!(marker.noted().unwrap(), None);
         // Gone (a volume that isn't mounted, say), or a file in its place.
         let gone = dir.join("unmounted");
         let file = dir.join("a-file");
@@ -409,7 +439,7 @@ mod tests {
             let not_there = format!("the app's data folder {} is not there", place.display());
             assert_eq!(failure(Credential::device_root(place, "default").get()), not_there);
             let marker = Marker::device_root(place, "default").unwrap();
-            assert_eq!(format!("{:#}", marker.in_keychain().unwrap_err()), not_there);
+            assert_eq!(format!("{:#}", marker.noted().unwrap_err()), not_there);
         }
         // A database's credential is as it was: its folder holds the database, whose own checks run first.
         assert!(matches!(Credential::beside(&gone.join("krnl.db"), "default").unwrap().get(), Ok(None)));
@@ -424,23 +454,67 @@ mod tests {
         let dir = folder("marker");
         let marker = Marker::device_root(&dir, "default").unwrap();
         assert_eq!(marker.path, dir.join("krnl-os-device-root-64656661756c74.keychain"));
-        assert!(!marker.in_keychain().unwrap());
-        marker.note_keychain().unwrap();
-        assert!(marker.in_keychain().unwrap());
+        assert_eq!(marker.noted().unwrap(), None);
+        let fingerprint = super::super::fingerprint(&[1; 32]);
+        marker.note_keychain(&fingerprint).unwrap();
+        assert_eq!(marker.noted().unwrap(), Some(fingerprint));
         assert_eq!(std::fs::metadata(&marker.path).unwrap().permissions().mode() & 0o777, 0o600);
         let words = std::fs::read_to_string(&marker.path).unwrap();
         assert!(words.contains("64656661756c74 (in hex) in the OS keychain"), "{words}");
-        // Written again over itself, whole, with no temporary file left behind.
-        marker.note_keychain().unwrap();
+        assert!(words.ends_with(&format!("root: {}\n", hex::encode(fingerprint))), "{words}");
+        assert!(!words.contains(&hex::encode([1; 32])), "no key in it");
+        // A second note never replaces the first, and leaves no temporary file behind.
+        let before = std::fs::read(&marker.path).unwrap();
+        let e = marker.note_keychain(&super::super::fingerprint(&[2; 32])).unwrap_err();
+        assert_eq!(format!("{e:#}"), format!("{} is there already", marker.path.display()));
+        assert_eq!(std::fs::read(&marker.path).unwrap(), before);
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["krnl-os-device-root-64656661756c74.keychain"]);
         // Another profile's is its own.
         let smoke = Marker::device_root(&dir, "smoke-0af3").unwrap();
         assert_ne!(smoke.path, marker.path);
-        assert!(!smoke.in_keychain().unwrap());
+        assert_eq!(smoke.noted().unwrap(), None);
         // A profile too long for the root's credential needs none: no root can be kept there.
         assert!(Marker::device_root(&dir, &"p".repeat(90)).is_some());
         assert!(Marker::device_root(&dir, &"p".repeat(91)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_marker_must_be_a_small_regular_file_with_one_fingerprint() {
+        let dir = folder("marker-format");
+        let marker = Marker::device_root(&dir, "default").unwrap();
+        let root = format!("root: {}\n", "ab".repeat(32));
+        let valid = format!("{}{root}", marker.words());
+        let invalid = format!(
+            "{} is not a marker KRNL OS wrote: remove it only if this device has no device root in use",
+            marker.path.display()
+        );
+        for words in [
+            String::new(),
+            root.clone(),
+            format!("{}root: {}\n", marker.words(), "ab".repeat(31)),
+            format!("{}root: {}\n", marker.words(), "AB".repeat(32)),
+            format!("{}root: {}\n", marker.words(), "gg".repeat(32)),
+            format!("{valid}{root}"),
+            format!("{valid}\n"),
+            valid.trim_end().to_owned(),
+            "x".repeat(4097),
+        ] {
+            std::fs::write(&marker.path, &words).unwrap();
+            assert_eq!(format!("{:#}", marker.noted().unwrap_err()), invalid);
+            assert_eq!(std::fs::read_to_string(&marker.path).unwrap(), words);
+        }
+        std::fs::write(&marker.path, [0xff]).unwrap();
+        assert_eq!(format!("{:#}", marker.noted().unwrap_err()), invalid);
+        std::fs::remove_file(&marker.path).unwrap();
+        std::fs::create_dir(&marker.path).unwrap();
+        assert_eq!(format!("{:#}", marker.noted().unwrap_err()), invalid);
+        std::fs::remove_dir(&marker.path).unwrap();
+        let target = dir.join("a-file");
+        std::fs::write(&target, &valid).unwrap();
+        std::os::unix::fs::symlink(&target, &marker.path).unwrap();
+        assert_eq!(format!("{:#}", marker.noted().unwrap_err()), invalid);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
