@@ -1,6 +1,7 @@
 //! `POST /api/rpc`: up to 64 calls, each run on its own (a query in a snapshot, a mutation in its
 //! own write transaction), answered in call order in today's shapes (wire notes, section 4).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -45,7 +46,48 @@ impl<'a> Ctx<'a> {
     /// The caller with their memberships. Fails for a caller with no `users` row.
     pub fn viewer(&self, r: &Read) -> AppResult<Viewer> {
         let user = self.user(r)?.ok_or(AppError::Unauthenticated)?;
-        functions::access::viewer_of(r, &user)
+        crate::access::viewer_of(r, &user)
+    }
+}
+
+/// What an action sees (Convex's `ActionCtx`): the app, and who called it, None for one the
+/// scheduler runs. An action runs outside any transaction: each query and mutation it runs is a
+/// transaction of its own, run as the caller, as `ctx.runQuery` and `ctx.runMutation` are.
+pub struct ActionCtx<'a> {
+    pub app: &'a App,
+    identity: Option<&'a Identity>,
+    writes: RefCell<Scopes>,
+}
+
+impl<'a> ActionCtx<'a> {
+    pub(crate) fn new(app: &'a App, identity: Option<&'a Identity>) -> ActionCtx<'a> {
+        ActionCtx { app, identity, writes: RefCell::default() }
+    }
+
+    /// `ctx.runQuery` as the caller. An action with no caller has no one to run it as.
+    pub fn query<T>(&self, f: impl FnOnce(&Ctx, &Read) -> AppResult<T>) -> AppResult<T> {
+        let ctx = Ctx::new(self.app, self.identity.ok_or(AppError::Unauthenticated)?);
+        self.app.store.read(|r| Ok(f(&ctx, r)))?
+    }
+
+    /// `ctx.runMutation` as the caller, committed when it returns.
+    pub fn mutation<T>(&self, f: impl FnOnce(&Ctx, &Write) -> AppResult<T>) -> AppResult<T> {
+        let ctx = Ctx::new(self.app, self.identity.ok_or(AppError::Unauthenticated)?);
+        self.write(|w| f(&ctx, w))
+    }
+
+    /// `ctx.runMutation` of an internal mutation, which runs as no one. Open windows hear of what
+    /// it wrote as soon as it commits, as with any mutation, whatever the action does next.
+    pub fn write<T>(&self, f: impl FnOnce(&Write) -> AppResult<T>) -> AppResult<T> {
+        let (v, writes) = self.app.store.write_tracked(|w| f(w).map_err(anyhow::Error::from)).map_err(app_error)?;
+        crate::scheduler::announce(self.app, &writes);
+        self.writes.borrow_mut().merge(writes);
+        Ok(v)
+    }
+
+    /// What its mutations have written so far.
+    pub(crate) fn writes(&self) -> Scopes {
+        self.writes.borrow().clone()
     }
 }
 
@@ -69,7 +111,7 @@ fn op_id_ok(op: &str) -> bool {
 }
 
 /// An error a mutation returned, back from the transaction's anyhow wrapper.
-fn app_error(e: anyhow::Error) -> AppError {
+pub(crate) fn app_error(e: anyhow::Error) -> AppError {
     match e.downcast::<AppError>() {
         Ok(app) => app,
         Err(other) => AppError::Internal(other),
@@ -79,6 +121,8 @@ fn app_error(e: anyhow::Error) -> AppError {
 enum Done {
     Query(Value, Scopes),
     Mutation(Value, Scopes),
+    /// An action's answer and what its mutations wrote, each announced already as it committed.
+    Action(Value, Scopes),
     Failed(Value),
 }
 
@@ -123,10 +167,19 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
             match ran {
                 Ok(((v, Some(replayed)), _)) => Done::Mutation(v, replayed),
                 Ok(((v, None), writes)) => {
+                    app.scheduler.wrote(&writes);
                     // The receipt holds the scopes so a replay can tell the writer what changed.
                     Done::Mutation(v, writes)
                 }
                 Err(e) => Done::Failed(result_of_error(path, &app_error(e))),
+            }
+        }
+        // Answered as a mutation is: its value, and what its mutations wrote. TS: server/handler.ts:117
+        Run::Action(a) => {
+            let actx = ActionCtx::new(app, Some(caller));
+            match a(&actx, args) {
+                Ok(v) => Done::Action(v, actx.writes()),
+                Err(e) => Done::Failed(result_of_error(path, &e)),
             }
         }
     }
@@ -208,7 +261,7 @@ pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> V
 fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
     let ctx = Ctx::new(app, caller);
     let out = app.store.read(|r| {
-        let viewer = ctx.user(r).ok().flatten().map(|u| functions::access::viewer_of(r, &u));
+        let viewer = ctx.user(r).ok().flatten().map(|u| crate::access::viewer_of(r, &u));
         let (user, workspaces) = match viewer {
             Some(Ok(v)) => {
                 (Some(v.user_id.clone()), v.memberships.keys().map(|w| (w.clone(), true)).collect::<BTreeMap<_, _>>())
@@ -227,6 +280,9 @@ fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
                     app.hub.changed(&topics);
                     json!({ "status": "success", "value": v, "writes": topics })
                 }
+                Done::Action(v, writes) => {
+                    json!({ "status": "success", "value": v, "writes": app.topics.deps(r, writes, None)? })
+                }
                 Done::Failed(e) => e.clone(),
             });
         }
@@ -237,7 +293,7 @@ fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
         // A mutation has committed by now, so it still succeeded; only its topics are unknown.
         done.iter()
             .map(|d| match d {
-                Done::Mutation(v, _) => json!({ "status": "success", "value": v, "writes": [] }),
+                Done::Mutation(v, _) | Done::Action(v, _) => json!({ "status": "success", "value": v, "writes": [] }),
                 Done::Failed(e) => e.clone(),
                 Done::Query(..) => json!({ "status": "error", "errorMessage": "Server Error" }),
             })

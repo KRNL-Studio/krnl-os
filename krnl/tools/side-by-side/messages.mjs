@@ -1,6 +1,6 @@
 /* messages: posting, threads, pages, editing, resolving and deleting, with the refusals. */
 
-import { idOf, m, NO_MESSAGE, q } from './lib.mjs';
+import { by, idOf, m, NO_MESSAGE, q, signIn } from './lib.mjs';
 
 /** Posting and reading: a channel's first page, a thread, and a cursor. */
 function posting() {
@@ -127,4 +127,19 @@ function chat() {
   ];
 }
 
-export default [...posting(), ...chat()];
+/** Someone in no workspace reads nothing in its channel and changes nothing there. */
+function outsider() {
+  return [
+    signIn('out'),
+    by('out', q('messages:channel', (s) => ({ channelId: s.channel }))),
+    by('out', q('messages:list', (s) => ({ channelId: s.channel, paginationOpts: { cursor: null, numItems: 40 } }))),
+    by('out', q('messages:thread', (s) => ({ rootId: s.m1, limit: 200 }))),
+    by('out', m('messages:send', (s) => ({ channelId: s.channel, body: 'let me in' }))),
+    by('out', m('messages:edit', (s) => ({ id: s.m1, body: 'mine now' }))),
+    by('out', m('messages:resolve', (s) => ({ id: s.m1, resolved: true }))),
+    by('out', m('messages:remove', (s) => ({ id: s.m1 }))),
+    by('out', m('messages:removeMany', (s) => ({ workspaceId: s.ws, ids: [s.m1] }))),
+  ];
+}
+
+export default [...posting(), ...outsider(), ...chat()];
