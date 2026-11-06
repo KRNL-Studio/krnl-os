@@ -3018,6 +3018,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "krnl-api",
+ "krnl-import",
  "krnl-keys",
  "krnl-store",
  "serde_json",
@@ -3066,6 +3067,20 @@ dependencies = [
  "sha2 0.11.1",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "krnl-import"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "krnl-core",
+ "krnl-keys",
+ "krnl-store",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -33,6 +33,11 @@ export const mcp = (method, params, keep, pick) => step('mcp', `mcp:${method}`, 
  *  run, and its value is kept only where it succeeded. Later steps then send what they have, and the
  *  differences say where a side fell short (an agent key the core cannot make yet, say). */
 export const mayFail = (s) => [s[0], s[1], s[2], `?${s[3]}`, ...s.slice(4)];
+/** A wait before the next step, until neither side has a scheduled job that is due or running, so the
+ *  work a step left for later (docs:create's docsNode:seed, say) is done on both before a later step
+ *  reads it. It calls nothing, so it is neither counted nor compared. A job set for later than now
+ *  (prosemirror's settle) is not waited for. */
+export const jobs = () => ['jobs'];
 
 /** The TypeScript module a function belongs to: `issues` for `issues:create`. */
 export const moduleOf = (path) => path.split(':')[0];
@@ -56,6 +61,9 @@ export const NAMES = {
   10016: 'users',
   10017: 'workspaces',
   10100: 'folders',
+  10103: 'docRevisions',
+  10104: 'docLinks',
+  10160: 'docEdits',
   10171: 'issueDescriptions',
   10194: 'issueViews',
 };
@@ -124,20 +132,26 @@ export const NO_MESSAGE = missing(10010);
 /* ------------------------------------------------------------------ normalising */
 
 // Clock readings: each backend stamps its own.
-const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen']);
+const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen', 'createdAt', 'reviewedAt', 'revisionMaintenanceAt', 'restoredAt']);
 const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
 const ID_IN_TEXT = /(?<![0-9a-z])[0-9a-hjkmnp-tv-z]{32}(?![0-9a-z])/g;
 const AGENT_KEY = /^atlas_[A-Za-z0-9_-]{43}$/;
 // A time an agent's answer gives as text (`toISOString`).
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+// A random UUID (`crypto.randomUUID`), such as a page's block ids, which each backend makes for itself.
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID_IN_TEXT = /(?<![0-9a-z-])[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![0-9a-z-])/g;
+// An atlas-block fence in a page's Markdown: a rich block written as JSON, its id among it
+// (hub/convex/lib/blocknote.ts:493). Its fence is longer than any run of backticks inside it.
+const ATLAS_BLOCK = /(`{3,})atlas-block\n[\s\S]*?\n[ \t]*\1(?!`)/g;
 
-/** Ids in the order this side first gave them, per table number. */
+/** Ids in the order this side first gave them, per table number, and UUIDs (`<uuid#1>`) likewise. */
 export function namer() {
   const seen = new Map();
   const counts = new Map();
   return (id) => {
     if (!seen.has(id)) {
-      const table = tableOf(id);
+      const table = UUID.test(id) ? 'uuid' : tableOf(id);
       const n = (counts.get(table) ?? 0) + 1;
       counts.set(table, n);
       seen.set(id, `<${table}#${n}>`);
@@ -182,9 +196,15 @@ function normalise(value, name, key) {
   // An agent key (keys.ts `newSecret`), made at random.
   if (typeof value === 'string' && AGENT_KEY.test(value)) return '<agent key>';
   if (isId(value)) return name(value);
+  if (typeof value === 'string' && UUID.test(value)) return name(value);
   // Ids inside text: a mention (`<@id>`) in a body or a preview. Only a whole word naming a table
-  // listed above counts, so a run of 32 letters in a body stays as it is.
-  if (typeof value === 'string') return value.replace(ID_IN_TEXT, (m) => (Object.values(NAMES).includes(tableOf(m)) ? name(m) : m));
+  // listed above counts, so a run of 32 letters in a body stays as it is. UUIDs count only inside an
+  // atlas-block fence, where a block's id is written, so one typed in a page's text stays as it is.
+  if (typeof value === 'string') {
+    return value
+      .replace(ID_IN_TEXT, (m) => (Object.values(NAMES).includes(tableOf(m)) ? name(m) : m))
+      .replace(ATLAS_BLOCK, (fence) => fence.replace(UUID_IN_TEXT, (u) => name(u)));
+  }
   return value;
 }
 

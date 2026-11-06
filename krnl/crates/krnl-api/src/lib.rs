@@ -10,6 +10,7 @@ pub mod presence;
 pub mod realtime;
 pub mod rpc;
 pub mod scheduler;
+mod side_by_side;
 pub mod storage;
 
 use std::path::{Path, PathBuf};
@@ -337,6 +338,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
+        .merge(side_by_side::router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .with_state(app)

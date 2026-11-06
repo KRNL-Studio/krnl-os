@@ -1,0 +1,837 @@
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use base64::Engine as _;
+use krnl_core::new_id;
+use serde_json::json;
+
+use super::*;
+
+const KEY: [u8; 32] = [7; 32];
+const EXPORTED: &str = "2026-11-06T01:07:28.299Z";
+
+/// A folder of its own for one test, gone afterwards.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("krnl-import-{}-{name}-{}", std::process::id(), rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Temp(dir)
+    }
+    fn store(&self) -> Store {
+        Store::open(&self.0.join("krnl.db"), &KEY).unwrap()
+    }
+    /// The lines as an export file: gzipped JSON Lines.
+    fn file(&self, lines: &[Value]) -> PathBuf {
+        let path = self.0.join(format!("export-{}.jsonl.gz", rand_suffix()));
+        let mut gz = flate2::write::GzEncoder::new(File::create(&path).unwrap(), flate2::Compression::fast());
+        for line in lines {
+            writeln!(gz, "{line}").unwrap();
+        }
+        gz.finish().unwrap();
+        path
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rand_suffix() -> String {
+    new_id(Table::Users)
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A small workspace as the export writes one: something of each kind of row the import places
+/// differently, and a file in two chunks.
+struct Sample {
+    ws: String,
+    me: String,
+    bea: String,
+    project: String,
+    issue: String,
+    ended_run: String,
+    open_run: String,
+    key: String,
+    board: String,
+    file: String,
+    lines: Vec<Value>,
+}
+
+/// Line numbers in `Sample::lines`.
+const WORKSPACE: usize = 1;
+const ME_MEMBER: usize = 3;
+const BEA_MEMBER: usize = 4;
+const PROJECT: usize = 5;
+const ISSUE: usize = 6;
+const ENDED_RUN: usize = 7;
+const BOARD_ROW: usize = 9;
+const ME_USER: usize = 10;
+const BEA_USER: usize = 11;
+const STORAGE: usize = 12;
+const FILE_LINE: usize = 13;
+
+/// An id of a table the core has not ported, as the hosted app makes them: unique, and not one the
+/// core can read the table of.
+fn other_id(prefix: &str) -> String {
+    format!("{prefix}{}", &new_id(Table::Users)[prefix.len()..])
+}
+
+fn row(table: &str, id: &str, created: f64, doc: Value) -> Value {
+    json!({ "kind": "row", "table": table, "id": id, "creationTime": created, "doc": doc })
+}
+
+fn sample() -> Sample {
+    sample_of(new_id(Table::Users), new_id(Table::Users))
+}
+
+/// A sample whose two people have these ids: two workspaces can share a person.
+fn sample_of(me: String, bea: String) -> Sample {
+    let ws = new_id(Table::Workspaces);
+    let (project, issue) = (new_id(Table::Projects), new_id(Table::Issues));
+    let (ended_run, open_run, key) = (new_id(Table::Runs), new_id(Table::Runs), new_id(Table::ApiKeys));
+    let (board, file) = (other_id("jd7"), other_id("kg2"));
+    let bytes = b"hello";
+    let digest = b64(&Sha256::digest(bytes));
+    let tables = ["workspaces", "apiKeys", "members", "projects", "issues", "runs", "boards", "users", "_storage"];
+    let lines = vec![
+        json!({ "kind": "header", "format": FORMAT, "version": 1, "exportedAt": EXPORTED, "workspace": { "id": ws, "name": "Verify" }, "tables": tables }),
+        row("workspaces", &ws, 1793927223251.0, json!({ "name": "Verify", "slug": "verify" })),
+        row("apiKeys", &key, 1793927223300.0, json!({ "workspaceId": ws, "label": "mac" })),
+        row(
+            "members",
+            &new_id(Table::Members),
+            1793927223346.0,
+            json!({ "workspaceId": ws, "userId": me, "role": "owner", "kind": "human" }),
+        ),
+        row(
+            "members",
+            &new_id(Table::Members),
+            1793927223347.5,
+            json!({ "workspaceId": ws, "userId": bea, "role": "member", "kind": "human" }),
+        ),
+        row(
+            "projects",
+            &project,
+            1793927223400.0,
+            json!({ "workspaceId": ws, "name": "Launch", "key": "LAU", "nextIssueNumber": 4 }),
+        ),
+        row(
+            "issues",
+            &issue,
+            1793927223797.0,
+            json!({ "workspaceId": ws, "projectId": project, "number": 3, "title": "Venue", "labels": [] }),
+        ),
+        row(
+            "runs",
+            &ended_run,
+            1793927224000.0,
+            json!({ "workspaceId": ws, "status": "done", "endedAt": 1793927225000.0_f64 }),
+        ),
+        row("runs", &open_run, 1793927224100.0, json!({ "workspaceId": ws, "status": "queued" })),
+        row("boards", &board, 1793927224200.0, json!({ "workspaceId": ws, "name": "Launch map" })),
+        row("users", &me, 1793927223250.0, json!({ "name": "Verify Owner", "email": "Verify@Atlas.test" })),
+        row("users", &bea, 1793927223260.0, json!({ "name": "Bea", "email": "bea@atlas.test" })),
+        row(
+            "_storage",
+            &file,
+            1793927237840.0,
+            json!({ "path": "p", "store": "postgres", "size": 5, "sha256": digest, "workspaceId": ws }),
+        ),
+        json!({ "kind": "file", "id": file, "size": 5, "sha256": digest, "contentType": "text/plain" }),
+        json!({ "kind": "bytes", "id": file, "at": 0, "data": b64(&bytes[..3]) }),
+        json!({ "kind": "bytes", "id": file, "at": 3, "data": b64(&bytes[3..]) }),
+    ];
+    let mut s = Sample { ws, me, bea, project, issue, ended_run, open_run, key, board, file, lines };
+    s.lines.push(footer(&s.lines));
+    s
+}
+
+impl Sample {
+    /// These lines changed, with the footer counted again.
+    fn edited(&self, f: impl FnOnce(&mut Vec<Value>)) -> Vec<Value> {
+        let mut lines = self.lines.clone();
+        lines.pop();
+        f(&mut lines);
+        let f = footer(&lines);
+        lines.push(f);
+        lines
+    }
+}
+
+/// The footer the export would write for these lines.
+fn footer(lines: &[Value]) -> Value {
+    let mut rows = BTreeMap::<String, u64>::new();
+    let (mut files, mut bytes) = (0, 0);
+    for l in lines {
+        match l["kind"].as_str() {
+            Some("row") => *rows.entry(l["table"].as_str().unwrap().to_owned()).or_default() += 1,
+            Some("file") => {
+                files += 1;
+                bytes += l["size"].as_u64().unwrap();
+            }
+            _ => {}
+        }
+    }
+    json!({ "kind": "footer", "rows": rows, "files": files, "bytes": bytes, "notReached": {}, "missingFiles": [], "census": [] })
+}
+
+fn count(in_file: u64, in_store: u64, kept: u64) -> Count {
+    Count { in_file, in_store, kept }
+}
+
+fn sql_count(store: &Store, sql: &str) -> i64 {
+    store.read(|r| Ok(r.conn().query_row(sql, [], |row| row.get(0))?)).unwrap()
+}
+
+fn ops(store: &Store) -> usize {
+    store.ops_since(0, 10_000_000).unwrap().0.len()
+}
+
+/// A row that came here by sync from another device, field by field.
+fn arrived_by_sync(store: &Store, table: Table, id: &str, fields: Value) {
+    let from = Hlc { millis: 1_793_927_000_000, counter: 0, device: 42 };
+    let mut ops = vec![Op {
+        hlc: from.encode(),
+        table: table.number(),
+        id: id.to_owned(),
+        field: "_creationTime".to_owned(),
+        value: Some(json!(1793927000000.0)),
+    }];
+    for (n, (field, value)) in fields.as_object().unwrap().iter().enumerate() {
+        ops.push(Op {
+            hlc: Hlc { counter: n as u32 + 1, ..from }.encode(),
+            table: table.number(),
+            id: id.to_owned(),
+            field: field.clone(),
+            value: Some(value.clone()),
+        });
+    }
+    store.write(|w| w.apply(&ops)).unwrap();
+}
+
+fn millis_now() -> u64 {
+    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
+}
+
+/// A member's id in a sample, by its line.
+fn member_of(s: &Sample, line: usize) -> String {
+    s.lines[line]["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_workspace_moves_in_with_every_row_accounted_for() {
+    let t = Temp::new("moves-in");
+    let s = sample();
+    let store = t.store();
+    let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+
+    let want: BTreeMap<String, Count> = [
+        ("_storage", count(1, 0, 1)),
+        ("apiKeys", count(1, 0, 1)),
+        ("boards", count(1, 0, 1)),
+        ("issues", count(1, 1, 0)),
+        ("members", count(2, 2, 0)),
+        ("projects", count(1, 1, 0)),
+        ("runs", count(2, 1, 1)),
+        ("users", count(2, 2, 0)),
+        ("workspaces", count(1, 1, 0)),
+    ]
+    .into_iter()
+    .map(|(t, c)| (t.to_owned(), c))
+    .collect();
+    assert_eq!(report.tables, want);
+    assert_eq!((report.files, report.bytes, report.rows()), (1, 5, 12));
+    assert_eq!((report.me.as_str(), report.replaced.as_deref()), (s.me.as_str(), None));
+
+    store
+        .read(|r| {
+            // Its own id, creation time to the fraction, and fields.
+            let member = r.first(Table::Members, &[("userId", json!(s.bea))])?.unwrap();
+            assert_eq!(member["_creationTime"], json!(1793927223347.5));
+            let ws = r.get(Table::Workspaces, &s.ws)?.unwrap();
+            assert_eq!((ws["name"].as_str(), ws["_creationTime"].as_f64()), (Some("Verify"), Some(1793927223251.0)));
+            // This device's person is now the one with that email; the others say nothing of signing in.
+            let me = r.get(Table::Users, &s.me)?.unwrap();
+            assert_eq!(me["tokenIdentifier"], json!(format!("local|{}", store.device())));
+            assert!(r.get(Table::Users, &s.bea)?.unwrap().get("tokenIdentifier").is_none());
+            assert!(r.get(Table::Runs, &s.ended_run)?.is_some());
+            // Kept aside as they came, not in the core's tables.
+            assert!(r.get(Table::Runs, &s.open_run)?.is_none());
+            assert!(r.get(Table::ApiKeys, &s.key)?.is_none());
+            let kept: String = r.conn().query_row(
+                "select group_concat(tbl || ' ' || id, ', ') from (select * from importedRows order by tbl, id)",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut want = [
+                format!("_storage {}", s.file),
+                format!("apiKeys {}", s.key),
+                format!("boards {}", s.board),
+                format!("runs {}", s.open_run),
+            ];
+            want.sort();
+            assert_eq!(kept, want.join(", "));
+            let board: String =
+                r.conn().query_row("select doc from importedRows where id = ?1", [&s.board], |row| row.get(0))?;
+            assert_eq!(serde_json::from_str::<Value>(&board)?, json!({ "workspaceId": s.ws, "name": "Launch map" }));
+            let (content, sha): (Vec<u8>, String) =
+                r.conn().query_row("select content, sha256 from importedFiles where id = ?1", [&s.file], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+            assert_eq!((content.as_slice(), sha), (&b"hello"[..], b64(&Sha256::digest(b"hello"))));
+            Ok(())
+        })
+        .unwrap();
+    // Sync sends what came in: the rows' fields are in the change log.
+    assert!(ops(&store) > 0);
+    // A new issue in the project never takes a number already used.
+    let next = store.write(|w| w.next_issue_number(&s.project)).unwrap();
+    assert!(next >= 4, "next issue number {next}");
+}
+
+#[test]
+fn a_workspace_moves_in_once() {
+    let t = Temp::new("once");
+    let s = sample();
+    let store = t.store();
+    let file = t.file(&s.lines);
+    import(&store, &file, "verify@atlas.test").unwrap();
+    store
+        .write(|w| w.patch(Table::Issues, &s.issue, json!({ "title": "Venue (booked)" }).as_object().unwrap().clone()))
+        .unwrap();
+    let logged = ops(&store);
+    // The same file again, and a newer export of the workspace: neither undoes what changed here.
+    let newer = s.edited(|l| {
+        l[0]["exportedAt"] = json!("2026-11-06T02:00:00.000Z");
+        l[ISSUE]["doc"]["title"] = json!("Venue (renamed in the hosted app)");
+    });
+    for again in [file, t.file(&newer)] {
+        let e = import(&store, &again, "verify@atlas.test").unwrap_err();
+        assert!(format!("{e:#}").contains("has been in this database before: a workspace moves in once"), "{e:#}");
+    }
+    assert_eq!(ops(&store), logged, "a refused import logged changes");
+    let title = store.read(|r| Ok(r.get(Table::Issues, &s.issue)?.unwrap()["title"].clone())).unwrap();
+    assert_eq!(title, json!("Venue (booked)"));
+}
+
+#[test]
+fn another_workspaces_rows_are_out_of_reach() {
+    let t = Temp::new("reach");
+    let a = sample();
+    let store = t.store();
+    import(&store, &t.file(&a.lines), "verify@atlas.test").unwrap();
+    let before = (ops(&store), sql_count(&store, "select count(*) from importedRows"));
+    let b = sample();
+    let cases: Vec<(&str, Vec<Value>, &str)> = vec![
+        (
+            "an issue of A's, renamed",
+            b.edited(|l| l[ISSUE]["id"] = json!(a.issue)),
+            "is in this database already: an import only adds rows",
+        ),
+        (
+            "an issue in A's project",
+            b.edited(|l| l[ISSUE]["doc"]["projectId"] = json!(a.project)),
+            "which is in this database already and not in the file",
+        ),
+        (
+            "a run of A's, named deep in a field",
+            b.edited(|l| l[ISSUE]["doc"]["links"] = json!([{ "runs": [a.ended_run] }])),
+            "which is in this database already and not in the file",
+        ),
+        ("A's board, kept aside", b.edited(|l| l[BOARD_ROW]["id"] = json!(a.board)), "is in this database already"),
+        (
+            "a project saying it is A's",
+            b.edited(|l| l[PROJECT]["doc"]["workspaceId"] = json!(a.ws)),
+            "is not of workspace",
+        ),
+        (
+            "a board saying it is A's",
+            b.edited(|l| l[BOARD_ROW]["doc"]["workspaceId"] = json!(a.ws)),
+            "is not of workspace",
+        ),
+        (
+            "a mention of A's member",
+            b.edited(|l| {
+                l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{}> about the venue", member_of(&a, BEA_MEMBER)))
+            }),
+            "which is in this database already and not in the file",
+        ),
+        ("A itself, under B's rows", b.edited(|l| l[WORKSPACE]["id"] = json!(a.ws)), "a second workspace"),
+        ("A's export again", a.lines.clone(), "a workspace moves in once"),
+    ];
+    for (what, lines, says) in cases {
+        let e = import(&store, &t.file(&lines), "verify@atlas.test").expect_err(what);
+        assert!(format!("{e:#}").contains(says), "{what}: {e:#}");
+        assert_eq!((ops(&store), sql_count(&store, "select count(*) from importedRows")), before, "{what}");
+    }
+    let issue = store.read(|r| Ok(r.get(Table::Issues, &a.issue)?.unwrap())).unwrap();
+    assert_eq!((issue["title"].as_str(), issue["workspaceId"].as_str()), (Some("Venue"), Some(a.ws.as_str())));
+}
+
+#[test]
+fn a_person_in_two_workspaces_keeps_one_account() {
+    let t = Temp::new("two");
+    let a = sample();
+    let store = t.store();
+    import(&store, &t.file(&a.lines), "verify@atlas.test").unwrap();
+    // Workspace B has the same two people. The file says Bea is someone else now: her row stays.
+    let b = sample_of(a.me.clone(), a.bea.clone());
+    let lines = b.edited(|l| l[BEA_USER]["doc"]["name"] = json!("Bea from B"));
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!((report.me.as_str(), report.people_here, report.tables["users"]), (a.me.as_str(), 2, count(2, 2, 0)));
+    store
+        .read(|r| {
+            assert_eq!(r.get(Table::Users, &a.bea)?.unwrap()["name"], json!("Bea"));
+            let me = r.get(Table::Users, &a.me)?.unwrap();
+            assert_eq!(me["tokenIdentifier"], json!(format!("local|{}", store.device())));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sql_count(&store, "select count(*) from users"), 2);
+    assert_eq!(sql_count(&store, "select count(*) from workspaces"), 2);
+    // A person here already is the same person: their email says so.
+    let c = sample_of(new_id(Table::Users), a.bea.clone());
+    let lines = c.edited(|l| l[BEA_USER]["doc"]["email"] = json!("not-bea@atlas.test"));
+    let e = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+    assert!(format!("{e:#}").contains("is in this database already, with another email"), "{e:#}");
+}
+
+#[test]
+fn two_devices_importing_one_file_write_the_same_changes() {
+    let s = sample();
+    let (one, two, three) = (Temp::new("dev-1"), Temp::new("dev-2"), Temp::new("dev-3"));
+    let file = one.file(&s.lines);
+    let copy = two.0.join("copy.jsonl.gz");
+    std::fs::copy(&file, &copy).unwrap();
+    // The same workspace and export time, one field different.
+    let other = three.file(&s.edited(|l| l[ISSUE]["doc"]["title"] = json!("Venue!")));
+    let mut changes = Vec::new();
+    for (t, file) in [(&one, &file), (&two, &copy), (&three, &other)] {
+        let store = t.store();
+        import(&store, file, "verify@atlas.test").unwrap();
+        let all = store.ops_since(0, 10_000).unwrap().0;
+        // The sign-in is this device's own change, on its own clock.
+        let (sign_in, rows): (Vec<Op>, Vec<Op>) = all.into_iter().partition(|o| o.field == "tokenIdentifier");
+        assert_eq!(sign_in.len(), 1);
+        assert!(!rows.iter().any(|o| o.hlc == sign_in[0].hlc));
+        changes.push(rows.into_iter().map(|o| (o.hlc, o.id, o.field, o.value)).collect::<Vec<_>>());
+    }
+    assert_eq!(changes[0], changes[1]);
+    let device = |c: &Vec<(String, String, String, Option<Value>)>| c[0].0.rsplit('-').next().unwrap().to_owned();
+    assert_ne!(device(&changes[0]), device(&changes[2]), "two different files share clock readings");
+}
+
+/// Each of these files is wrong in one way, and leaves the database as it was.
+#[test]
+fn a_file_that_does_not_add_up_changes_nothing() {
+    let s = sample();
+    let n = s.lines.len();
+    let edit = |f: &dyn Fn(&mut Vec<Value>)| {
+        let mut lines = s.lines.clone();
+        f(&mut lines);
+        lines
+    };
+    let cases: Vec<(&str, Vec<Value>, &str)> = vec![
+        ("footer count", edit(&|l| l[n - 1]["rows"]["issues"] = json!(2)), "the footer counts 2 rows of issues"),
+        (
+            "cut short",
+            edit(&|l| {
+                l.pop();
+            }),
+            "cut short",
+        ),
+        ("bytes changed", edit(&|l| l[n - 2]["data"] = json!(b64(b"LO"))), "not the ones exported"),
+        (
+            "bytes missing",
+            edit(&|l| {
+                l.remove(n - 2);
+            }),
+            "has 3 bytes of its 5",
+        ),
+        (
+            "a row twice",
+            s.edited(|l| {
+                let again = l[ISSUE].clone();
+                l.insert(ISSUE + 1, again);
+            }),
+            "is in the file twice",
+        ),
+        ("a stranger", s.lines.clone(), "no one in the export has the email"),
+        (
+            "not a member",
+            s.edited(|l| {
+                l.remove(BEA_MEMBER);
+            }),
+            "is not a member of Verify",
+        ),
+        ("removed from it", edit(&|l| l[ME_MEMBER]["doc"]["removed"] = json!(true)), "was removed from Verify"),
+        (
+            "a room's code",
+            s.edited(|l| {
+                l[0]["tables"].as_array_mut().unwrap().push(json!("roomCodes"));
+                l.push(row(
+                    "roomCodes",
+                    &other_id("rc1"),
+                    1793927224400.0,
+                    json!({ "workspaceId": s.ws, "code": "4821" }),
+                ));
+            }),
+            "has code, which an export never carries",
+        ),
+        (
+            "a sign-in in the file",
+            edit(&|l| l[ME_USER]["doc"]["tokenIdentifier"] = json!("local|0000")),
+            "has tokenIdentifier, which an export never carries",
+        ),
+        (
+            "more of a person than the export carries",
+            edit(&|l| l[ME_USER]["doc"]["previousTokenIdentifier"] = json!("x")),
+            "has previousTokenIdentifier, which an export never carries",
+        ),
+        (
+            "a run's claim",
+            edit(&|l| l[ENDED_RUN]["doc"]["claimNonceHash"] = json!("x")),
+            "has claimNonceHash, which an export never carries",
+        ),
+        (
+            "a field the header says was removed",
+            edit(&|l| {
+                l[0]["removed"] = json!([{ "table": "boards", "fields": ["secret"] }]);
+                l[BOARD_ROW]["doc"]["secret"] = json!("x");
+            }),
+            "has secret, which an export never carries",
+        ),
+        (
+            "no row of its workspace",
+            s.edited(|l| {
+                l.remove(WORKSPACE);
+            }),
+            "holds no row of workspace",
+        ),
+        (
+            "from the future",
+            edit(&|l| l[0]["exportedAt"] = json!("2099-01-01T00:00:00.000Z")),
+            "not a time it could have been made",
+        ),
+        (
+            "from the past",
+            edit(&|l| l[0]["exportedAt"] = json!("2020-01-01T00:00:00.000Z")),
+            "not a time it could have been made",
+        ),
+        ("another format", edit(&|l| l[0]["format"] = json!("something-else")), "not a KRNL OS workspace export"),
+        ("a later version", edit(&|l| l[0]["version"] = json!(2)), "this app reads version 1"),
+    ];
+    for (what, lines, says) in cases {
+        let t = Temp::new("bad");
+        let store = t.store();
+        let email = if what == "a stranger" {
+            "nobody@atlas.test"
+        } else if what == "not a member" {
+            "bea@atlas.test"
+        } else {
+            "verify@atlas.test"
+        };
+        let e = import(&store, &t.file(&lines), email).expect_err(what);
+        assert!(format!("{e:#}").contains(says), "{what}: {e:#}");
+        for table in ["workspaces", "users", "importedRows", "importedFiles", "ops"] {
+            assert_eq!(sql_count(&store, &format!("select count(*) from {table}")), 0, "{what}: {table} was written");
+        }
+    }
+}
+
+#[test]
+fn work_that_had_not_ended_is_kept_aside() {
+    let t = Temp::new("not-ended");
+    let s = sample();
+    let store = t.store();
+    // A run with an end time that says it is still running, and an issue whose queued job controls it.
+    let job = json!({ "dependsOn": [], "reviewerId": "r", "budgetMinutes": 30, "maxAttempts": 1, "attempts": 0, "revision": 1, "state": "queued" });
+    // And a scheduled job, which an export never carries: here it would run again.
+    let scheduled = new_id(Table::ScheduledFunctions);
+    let lines = s.edited(|l| {
+        l[ENDED_RUN]["doc"]["status"] = json!("running");
+        l[ISSUE]["doc"]["workQueue"] = job.clone();
+        l[0]["tables"].as_array_mut().unwrap().push(json!("_scheduled_functions"));
+        let fields =
+            json!({ "name": "runs:claim", "args": [{ "runId": s.ended_run }], "scheduledTime": 1793927300000.0_f64 });
+        l.push(row("_scheduled_functions", &scheduled, 1793927224500.0, fields));
+    });
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(
+        (report.tables["runs"], report.tables["issues"], report.queue_jobs),
+        (count(2, 0, 2), count(1, 1, 0), 1)
+    );
+    assert_eq!(report.tables["_scheduled_functions"], count(1, 0, 1));
+    assert_eq!(sql_count(&store, "select count(*) from _scheduled_functions"), 0);
+    store
+        .read(|r| {
+            assert!(r.get(Table::Runs, &s.ended_run)?.is_none());
+            let issue = r.get(Table::Issues, &s.issue)?.unwrap();
+            assert_eq!((issue["title"].as_str(), issue.get("workQueue")), (Some("Venue"), None));
+            let kept: String = r.conn().query_row(
+                "select doc from importedRows where id = ?1 and tbl = ?2",
+                [&s.issue, QUEUE_JOBS],
+                |row| row.get(0),
+            )?;
+            assert_eq!(serde_json::from_str::<Value>(&kept)?, json!({ "workQueue": job }));
+            Ok(())
+        })
+        .unwrap();
+    // A job that has ended stays on its issue.
+    let t = Temp::new("ended-job");
+    let store = t.store();
+    let accepted = json!({ "dependsOn": [], "reviewerId": "r", "budgetMinutes": 30, "maxAttempts": 1, "attempts": 1, "revision": 1, "state": "accepted" });
+    let lines = s.edited(|l| l[ISSUE]["doc"]["workQueue"] = accepted.clone());
+    assert_eq!(import(&store, &t.file(&lines), "verify@atlas.test").unwrap().queue_jobs, 0);
+    let issue = store.read(|r| Ok(r.get(Table::Issues, &s.issue)?.unwrap())).unwrap();
+    assert_eq!(issue["workQueue"], accepted);
+}
+
+#[test]
+fn a_file_with_no_recorded_sha256_moves_in() {
+    let t = Temp::new("no-sha");
+    let s = sample();
+    let store = t.store();
+    let lines = s.edited(|l| {
+        l[STORAGE]["doc"]["sha256"] = json!("");
+        l[FILE_LINE].as_object_mut().unwrap().remove("sha256");
+    });
+    assert_eq!(import(&store, &t.file(&lines), "verify@atlas.test").unwrap().files, 1);
+    let sha: String = store
+        .read(|r| {
+            Ok(r.conn().query_row("select sha256 from importedFiles where id = ?1", [&s.file], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(sha, b64(&Sha256::digest(b"hello")));
+}
+
+#[test]
+fn a_person_who_signs_in_on_another_device_is_refused() {
+    let t = Temp::new("kob-18");
+    let s = sample();
+    let store = t.store();
+    // Their account came here by sync from the device they sign in on.
+    let fields = json!({ "email": "verify@atlas.test", "tokenIdentifier": "local|someone-elses-device" });
+    arrived_by_sync(&store, Table::Users, &s.me, fields);
+    let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+    assert!(format!("{e:#}").contains("signs in on another device already"), "{e:#}");
+    assert_eq!(sql_count(&store, "select count(*) from workspaces"), 0);
+}
+
+#[test]
+fn an_account_the_app_made_first_gives_way_when_nothing_names_it() {
+    let t = Temp::new("earlier");
+    let s = sample();
+    let store = t.store();
+    let token = format!("local|{}", store.device());
+    let earlier = store
+        .write(|w| {
+            w.insert(Table::Users, json!({ "tokenIdentifier": token, "name": "rohit" }).as_object().unwrap().clone())
+        })
+        .unwrap();
+    let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.replaced.as_deref(), Some(earlier.as_str()));
+    store
+        .read(|r| {
+            assert!(r.get(Table::Users, &earlier)?.is_none());
+            let me = r.first(Table::Users, &[("tokenIdentifier", json!(token))])?.unwrap();
+            assert_eq!(me["_id"], json!(s.me));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_account_already_in_use_stops_the_import() {
+    let t = Temp::new("in-use");
+    let s = sample();
+    let store = t.store();
+    let token = format!("local|{}", store.device());
+    store
+        .write(|w| {
+            let earlier = w.insert(
+                Table::Users,
+                json!({ "tokenIdentifier": token, "name": "rohit" }).as_object().unwrap().clone(),
+            )?;
+            w.insert(Table::Workspaces, json!({ "name": "Mine", "ownerId": earlier }).as_object().unwrap().clone())
+        })
+        .unwrap();
+    let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+    assert!(format!("{e:#}").contains("already has an account of its own, and 1 workspaces name it"), "{e:#}");
+    assert_eq!(sql_count(&store, "select count(*) from workspaces"), 1);
+    assert_eq!(sql_count(&store, "select count(*) from importedRows"), 0);
+}
+
+#[test]
+fn a_row_kept_aside_that_names_the_earlier_account_stops_the_import() {
+    let t = Temp::new("kept-names");
+    let s = sample();
+    let store = t.store();
+    let token = format!("local|{}", store.device());
+    let earlier = store
+        .write(|w| {
+            w.insert(Table::Users, json!({ "tokenIdentifier": token, "name": "rohit" }).as_object().unwrap().clone())
+        })
+        .unwrap();
+    let lines = s.edited(|l| l[BOARD_ROW]["doc"]["ownerId"] = json!(earlier));
+    let e = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+    assert!(format!("{e:#}").contains("1 importedRows name it"), "{e:#}");
+    assert_eq!(sql_count(&store, "select count(*) from importedRows"), 0);
+    assert_eq!(sql_count(&store, "select count(*) from users"), 1);
+}
+
+#[test]
+fn times_are_read_as_javascript_writes_them() {
+    assert_eq!(millis_of("1970-01-01T00:00:00.000Z"), Some(0));
+    assert_eq!(millis_of(EXPORTED), Some(1_793_927_248_299));
+    assert_eq!(millis_of("2000-02-29T23:59:59.999Z"), Some(951_868_799_999));
+    for good in ["1970-01-01T00:00:00.000Z", EXPORTED, "2000-02-29T23:59:59.999Z", "2099-12-31T23:59:59.999Z"] {
+        assert_eq!(iso_of(millis_of(good).unwrap()), good);
+    }
+    for bad in ["2026-11-06T01:07:28Z", "2026-13-06T01:07:28.299Z", "2026-11-06 01:07:28.299Z", "x"] {
+        assert_eq!(millis_of(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn an_account_here_that_this_device_does_not_sign_in_as_is_never_taken() {
+    let t = Temp::new("unbound");
+    let s = sample();
+    let store = t.store();
+    // The same person came here by sync, from a workspace of theirs this device has, signing in on no
+    // device: an email in a file is no reason for this device to become them.
+    arrived_by_sync(&store, Table::Users, &s.me, json!({ "email": "verify@atlas.test", "name": "Verify Owner" }));
+    let before = ops(&store);
+    let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+    assert!(format!("{e:#}").contains("this device does not sign in as them"), "{e:#}");
+    assert_eq!((sql_count(&store, "select count(*) from workspaces"), ops(&store)), (0, before));
+    let me = store.read(|r| Ok(r.get(Table::Users, &s.me)?.unwrap())).unwrap();
+    assert!(me.get("tokenIdentifier").is_none());
+}
+
+#[test]
+fn a_workspace_partly_here_by_sync_is_refused() {
+    let s = sample();
+    // A project of the workspace synced here, and one synced here and deleted since: either way the
+    // workspace has been here, and moving it in again could undo what changed.
+    for deleted in [false, true] {
+        let t = Temp::new("partly");
+        let store = t.store();
+        store
+            .write(|w| {
+                let fields = json!({ "workspaceId": s.ws, "name": "Synced", "key": "SYN" });
+                let project = w.insert(Table::Projects, fields.as_object().unwrap().clone())?;
+                if deleted {
+                    w.delete(Table::Projects, &project)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let before = ops(&store);
+        let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{e:#}").contains("has been in this database before"), "deleted {deleted}: {e:#}");
+        assert_eq!((sql_count(&store, "select count(*) from workspaces"), ops(&store)), (0, before));
+    }
+}
+
+#[test]
+fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
+    let s = sample();
+    let with_grant = |grant: Value, at: usize| {
+        s.edited(|l| {
+            l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
+            l.insert(at, grant);
+        })
+    };
+    let grant = |member: &str| {
+        let fields = json!({ "workspaceId": s.ws, "memberId": member, "projectId": s.project, "role": "write" });
+        row("grants", &new_id(Table::Grants), 1793927224300.0, fields)
+    };
+    // Rows the hosted app had deleted, or that another device has: here they could let someone into
+    // this workspace, or put its rows into another.
+    let stranger = new_id(Table::Members);
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("a grant to a member it does not hold", with_grant(grant(&stranger), ISSUE)),
+        (
+            "an issue in a project it does not hold",
+            s.edited(|l| l[ISSUE]["doc"]["projectId"] = json!(new_id(Table::Projects))),
+        ),
+        (
+            "a mention of a member it does not hold",
+            s.edited(|l| l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{stranger}> about the venue"))),
+        ),
+    ];
+    for (what, lines) in cases {
+        let t = Temp::new("links");
+        let store = t.store();
+        let e = import(&store, &t.file(&lines), "verify@atlas.test").expect_err(what);
+        assert!(format!("{e:#}").contains("which is not in the export of Verify"), "{what}: {e:#}");
+        assert_eq!(ops(&store), 0, "{what}");
+    }
+    // The same links to rows it holds, before them in the file, move in; and a link to a person or a
+    // run the hosted app no longer had lets no one in.
+    let bea = member_of(&s, BEA_MEMBER);
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
+        l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{bea}> about the venue"));
+        l[ISSUE]["doc"]["assigneeId"] = json!(new_id(Table::Users));
+        l[ISSUE]["doc"]["lastRunId"] = json!(new_id(Table::Runs));
+        l.insert(WORKSPACE + 1, grant(&bea));
+    });
+    let t = Temp::new("links-ok");
+    let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["grants"], count(1, 1, 0));
+}
+
+#[test]
+fn a_person_here_already_leaves_the_other_rows_readings_as_they_are() {
+    let s = sample();
+    // Bea's row comes before most of the others.
+    let lines = s.edited(|l| {
+        let bea = l.remove(BEA_USER);
+        l.insert(WORKSPACE + 1, bea);
+    });
+    let (one, two) = (Temp::new("seq-1"), Temp::new("seq-2"));
+    let file = one.file(&lines);
+    let mut changes = Vec::new();
+    for (t, bea_here) in [(&one, false), (&two, true)] {
+        let store = t.store();
+        if bea_here {
+            // Bea came here by sync, from a workspace of hers this file is not.
+            arrived_by_sync(&store, Table::Users, &s.bea, json!({ "email": "bea@atlas.test", "name": "Bea" }));
+        }
+        let report = import(&store, &file, "verify@atlas.test").unwrap();
+        assert_eq!(report.people_here, u64::from(bea_here));
+        let all = store.ops_since(0, 10_000).unwrap().0;
+        let rows = all.into_iter().filter(|o| o.id != s.bea && o.field != "tokenIdentifier");
+        changes.push(rows.map(|o| (o.hlc, o.id, o.field, o.value)).collect::<Vec<_>>());
+    }
+    assert!(!changes[0].is_empty());
+    assert_eq!(changes[0], changes[1]);
+}
+
+#[test]
+fn an_export_from_a_clock_running_fast_never_moves_this_clock_ahead() {
+    let s = sample();
+    let now = millis_now();
+    let ahead = now + 2 * 60 * 1000;
+    let lines = s.edited(|l| l[0]["exportedAt"] = json!(iso_of(ahead)));
+    let t = Temp::new("fast");
+    let store = t.store();
+    // Refused, then taken: neither stamps what this device does next with the export's time.
+    import(&store, &t.file(&lines), "nobody@atlas.test").unwrap_err();
+    import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    store
+        .write(|w| w.patch(Table::Issues, &s.issue, json!({ "title": "Venue (booked)" }).as_object().unwrap().clone()))
+        .unwrap();
+    let readings = store.ops_since(0, 10_000).unwrap().0;
+    let latest = readings.iter().map(|o| o.hlc[..13].parse::<u64>().unwrap()).max().unwrap();
+    assert!(latest < ahead, "a reading at {latest}, the export's time {ahead}");
+}
