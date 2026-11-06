@@ -14,11 +14,17 @@ pub mod paging;
 pub mod people;
 
 mod boot;
+mod channels;
 mod chat;
+pub(crate) mod client_errors;
 
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+mod inbox;
 mod issues;
+mod presence;
+#[cfg(test)]
+pub(crate) mod world;
 
 use krnl_core::{AppResult, Table};
 use krnl_store::{Doc, Read, Write};
@@ -38,7 +44,8 @@ pub enum Run {
 /// A module's functions, by path.
 pub type Functions = &'static [(&'static str, Run)];
 
-const MODULES: &[Functions] = &[boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS];
+const MODULES: &[Functions] =
+    &[boot::FUNCTIONS, channels::FUNCTIONS, chat::FUNCTIONS, inbox::FUNCTIONS, issues::FUNCTIONS, presence::FUNCTIONS];
 
 fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
     MODULES.iter().flat_map(|m| m.iter())

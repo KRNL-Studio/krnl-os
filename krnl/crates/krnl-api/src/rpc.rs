@@ -63,6 +63,15 @@ fn result_of_error(path: &str, e: &AppError) -> Value {
     e.to_result()
 }
 
+/// A call that ran and failed. A failure the function did not mean (arguments a validator refused, a
+/// bug, an outage) is also kept in the app's own error reports. TS: server/handler.ts:120
+fn failed(app: &App, path: &str, e: &AppError) -> Done {
+    if matches!(e, AppError::BadArgs(_) | AppError::Internal(_)) {
+        functions::client_errors::report_server_error(app, path, e);
+    }
+    Done::Failed(result_of_error(path, e))
+}
+
 /// An `opId` as the handler takes it: `/^[A-Za-z0-9_-]{16,64}$/`.
 fn op_id_ok(op: &str) -> bool {
     (16..=64).contains(&op.len()) && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -103,8 +112,8 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
     match f {
         Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
             Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
-            Ok((Err(e), _)) => Done::Failed(result_of_error(path, &e)),
-            Err(e) => Done::Failed(result_of_error(path, &AppError::Internal(e))),
+            Ok((Err(e), _)) => failed(app, path, &e),
+            Err(e) => failed(app, path, &AppError::Internal(e)),
         },
         Run::Mutation(m) => {
             let owner = &caller.token_identifier;
@@ -126,7 +135,7 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
                     // The receipt holds the scopes so a replay can tell the writer what changed.
                     Done::Mutation(v, writes)
                 }
-                Err(e) => Done::Failed(result_of_error(path, &app_error(e))),
+                Err(e) => failed(app, path, &app_error(e)),
             }
         }
     }

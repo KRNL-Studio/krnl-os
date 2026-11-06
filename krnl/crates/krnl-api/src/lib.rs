@@ -104,6 +104,8 @@ pub struct App {
     pub port: std::sync::OnceLock<u16>,
     /// When the program started, for the first-answer timing in the log.
     pub started: std::time::Instant,
+    /// What error reports keep between calls (`functions::client_errors`).
+    pub(crate) errors: functions::client_errors::Reporting,
 }
 
 impl App {
@@ -122,6 +124,7 @@ impl App {
             ui,
             port: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
+            errors: Default::default(),
         }
     }
 }
@@ -320,16 +323,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
-        // A crash a page's error boundary caught. The hosted app keeps these; here they go to the
-        // log, where the person running the app can see them.
-        .route(
-            "/api/client-error",
-            post(|body: String| async move {
-                let end = body.char_indices().nth(800).map_or(body.len(), |(i, _)| i);
-                tracing::warn!(target: "krnl::client", "{}", &body[..end]);
-                StatusCode::NO_CONTENT
-            }),
-        )
+        .route("/api/client-error", post(functions::client_errors::handle))
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))

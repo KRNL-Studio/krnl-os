@@ -34,7 +34,9 @@ macro_rules! tables {
 tables! {
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
+    ClientErrors = 10200 => "clientErrors",
     Docs = 10005 => "docs",
+    ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
     Grants = 10006 => "grants",
     IssueActivity = 10007 => "issueActivity",
@@ -54,7 +56,10 @@ impl Table {
     /// Whether its rows name a workspace (`workspaceId`). Rows other rows point at in such a table
     /// (a channel, an issue) get their own live-update scope.
     pub fn in_workspace(self) -> bool {
-        !matches!(self, Table::Users | Table::Workspaces | Table::IssueActivity | Table::IssueDescriptions)
+        !matches!(
+            self,
+            Table::ErrorDigests | Table::IssueActivity | Table::IssueDescriptions | Table::Users | Table::Workspaces
+        )
     }
 
     pub fn number(self) -> u32 {
