@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Moving in, end to end (KOB-190). Exports the verify workspace from the test Postgres (test.sh), imports
-# the file into a new database with krnl-import, imports it again and checks nothing changed, then opens
-# the database with krnl-serve and the desktop UI and checks it from outside (import-check.mjs): every
-# issue, channel and message read back through the API, and the pages the core serves opened in a browser.
+# the file into a new database with krnl-import, imports it again and checks that is refused (a workspace
+# moves in once), then opens the database with krnl-serve and the desktop UI and checks it from outside
+# (import-check.mjs): every issue, channel and message read back through the API, and the pages the core
+# serves opened in a browser.
 #
 #   krnl/tools/export/import-test.sh OUT_DIR
 #
@@ -36,12 +37,15 @@ rm -f "$db" "$db-wal" "$db-shm" "$db.krnl-lock"
 key=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
 
 "$KRNL_BIN/krnl-import" --db "$db" --key-hex "$key" --as "$email" "$file" | tee "$out/import-first.txt"
-"$KRNL_BIN/krnl-import" --db "$db" --key-hex "$key" --as "$email" "$file" > "$out/import-again.txt"
-if ! diff "$out/import-first.txt" "$out/import-again.txt"; then
-  echo "importing the same file again changed what the database holds" >&2
+if "$KRNL_BIN/krnl-import" --db "$db" --key-hex "$key" --as "$email" "$file" > "$out/import-again.txt" 2>&1; then
+  echo "importing the same workspace a second time was not refused" >&2
   exit 1
 fi
-echo "importing again changed nothing"
+if ! grep -q "a workspace moves in once" "$out/import-again.txt"; then
+  cat "$out/import-again.txt" >&2
+  exit 1
+fi
+echo "importing again was refused: $(grep -o 'has been in this database before: a workspace moves in once' "$out/import-again.txt")"
 
 "$KRNL_BIN/krnl-serve" --db "$db" --key-hex "$key" --ui "$ui" --name "Verify Owner" --email "$email" \
   > "$out/serve.json" 2> "$out/serve.log" &

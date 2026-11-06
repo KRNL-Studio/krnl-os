@@ -2,7 +2,9 @@
 //! table for yet, kept in the database as it came. `importedRows` holds those rows (boards, databases,
 //! page contents, reviews and the rest), and `importedFiles` the bytes of the files they name. A module
 //! that ports one of those tables moves its rows from here into its own, in its own migration. They
-//! are not in the change log, so sync does not send them until then.
+//! are not in the change log, so sync does not send them until then. Under the table name
+//! `issues.workQueue` it also keeps, by issue id, a work queue job that was still open in the hosted
+//! app: the issue moved in without it, so it is never run twice, and the work queue's port decides.
 
 use super::{Migration, Schema};
 
