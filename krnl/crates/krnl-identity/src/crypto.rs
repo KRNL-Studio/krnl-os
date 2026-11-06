@@ -26,6 +26,14 @@ pub enum Domain {
     LogEntry,
     /// A scope key, sealed to one member device.
     ScopeKey,
+    /// A joiner's proof they hold an invite's secret, signed by the invite key.
+    InviteProof,
+    /// A joiner's own signature over what they send, so no one carrying it can swap a part.
+    JoinStatement,
+    /// A device's own signature over its card: only the device can say whose device it is.
+    DeviceCard,
+    /// A KRNL license's terms, signed by a license key.
+    License,
 }
 
 impl Domain {
@@ -33,6 +41,10 @@ impl Domain {
         match self {
             Domain::LogEntry => b"krnl v1 log entry",
             Domain::ScopeKey => b"krnl v1 scope key",
+            Domain::InviteProof => b"krnl v1 invite proof",
+            Domain::JoinStatement => b"krnl v1 join statement",
+            Domain::DeviceCard => b"krnl v1 device card",
+            Domain::License => b"krnl v1 license",
         }
     }
 }
@@ -50,6 +62,30 @@ pub fn derive(ikm: &[u8], label: &str) -> Zeroizing<[u8; 32]> {
         .expand(label.as_bytes(), out.as_mut())
         .expect("32 bytes is a valid HKDF length");
     out
+}
+
+/// A BLAKE3 hash: what names a log entry, and a workspace (the hash of its first entry).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Hash32(pub [u8; 32]);
+
+impl Hash32 {
+    pub fn of(bytes: &[u8]) -> Hash32 {
+        Hash32(*blake3::hash(bytes).as_bytes())
+    }
+
+    pub fn hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn short(&self) -> String {
+        hex::encode(&self.0[..4])
+    }
+}
+
+impl std::fmt::Debug for Hash32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.short())
+    }
 }
 
 /// An Ed25519 public key.
