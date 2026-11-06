@@ -19,10 +19,10 @@ mod agent_limits;
 mod boot;
 mod chat;
 
-/// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
-pub(crate) use chat::is_deleted;
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
+/// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
+pub(crate) use chat::is_deleted;
 mod issues;
 
 use krnl_core::{AppResult, Table};
