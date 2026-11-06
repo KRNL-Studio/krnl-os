@@ -19,5 +19,7 @@ pub mod service;
 mod session;
 #[cfg(unix)]
 pub mod ssh;
+#[cfg(unix)]
+pub mod update;
 
 pub use session::Command;

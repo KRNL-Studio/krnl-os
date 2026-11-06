@@ -9,6 +9,7 @@
 //! krnld end <session>
 //! krnld service install|uninstall|status [--name krnld-N] [--force]
 //! krnld install --ssh HOST [--trust FINGERPRINT] [--binary FILE] [--force]
+//! krnld update [--check] [--name krnld-N] [--force] [--from URL]
 //! krnld version
 //! ```
 //! `service install` makes this krnld the person's own service (systemd --user on Linux, launchd
@@ -16,6 +17,11 @@
 //! machine and does the same there. They and `service uninstall` refuse to replace or stop a
 //! krnld that is running sessions, since they would end, unless given `--force`, and the krnld
 //! starts no new session meanwhile. `--name` runs a second service beside the first.
+//! `update` puts KRNL's newest signed release in place of this krnld and restarts the service
+//! that runs it, if one does; `--check` only says whether there is one, and `--from` reads the
+//! release manifest at another address, still taking only releases signed by KRNL's key. A
+//! service's krnld also updates itself: it looks every 6 hours, and takes a release once no
+//! session is running.
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
 //! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
 //! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
@@ -59,7 +65,7 @@ impl Args {
                     break;
                 }
                 "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
-                "--watch" | "--force" => a.flags.push((arg, None)),
+                "--watch" | "--force" | "--check" => a.flags.push((arg, None)),
                 f if f.starts_with("--") => {
                     let value = it.next().with_context(|| format!("{f} needs a value"))?;
                     a.flags.push((arg, Some(value)));
@@ -118,6 +124,7 @@ mod unix {
     use krnld::client::Client;
     use krnld::protocol::{Frame, Viewer};
     use serde_json::{json, Value};
+    use std::path::Path;
     use tokio::io::AsyncWriteExt;
 
     pub async fn run(word: &str, a: &Args) -> anyhow::Result<()> {
@@ -125,8 +132,23 @@ mod unix {
         match word {
             "serve" => {
                 let daemon = krnld::daemon::Daemon::open(&dirs.state)?;
+                // A service's krnld keeps itself current (its definition names the service); one
+                // started by hand or by a test does not.
+                let exe = this_krnld();
+                let updates = async {
+                    match (a.flag("--name"), &exe) {
+                        (Some(_), Ok(exe)) => {
+                            krnld::update::keep_current(&daemon, &krnld::update::Source::krnl(), exe).await
+                        }
+                        _ => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
-                    r = krnld::daemon::listen(daemon, &dirs.socket) => r,
+                    r = krnld::daemon::listen(daemon.clone(), &dirs.socket) => r,
+                    (version, _held) = updates => {
+                        tracing::info!("krnld {version} is in place; stopping so the service starts it");
+                        std::process::exit(RESTART)
+                    }
                     _ = tokio::signal::ctrl_c() => Ok(()),
                 }
             }
@@ -175,6 +197,7 @@ mod unix {
                 attach(c, id, a.has("--watch"), a.flag("--from").unwrap_or("screen")).await
             }
             "service" => service(a, &dirs).await,
+            "update" => update(a).await,
             "install" => {
                 let machine = a.flag("--ssh").context("install needs --ssh HOST: the machine to install krnld on")?;
                 let o = krnld::install::Install {
@@ -204,10 +227,86 @@ mod unix {
         }
     }
 
+    /// How a service's krnld exits once a new krnld is in place, for its service manager to start
+    /// that one: the runner's restart code.
+    const RESTART: i32 = 75;
+
+    /// Where this krnld's own binary is.
+    fn this_krnld() -> anyhow::Result<PathBuf> {
+        let program = std::env::current_exe().context("could not tell where this krnld is")?;
+        Ok(program.canonicalize().unwrap_or(program))
+    }
+
+    /// `krnld update`: KRNL's newest release in place of this krnld, then the service that runs
+    /// this krnld, if one does, restarted on it through the new krnld's own `service install`.
+    /// Like `service install`, it refuses to replace a krnld running sessions unless `--force`,
+    /// and that krnld starts none meanwhile. Nothing changes until the release is checked.
+    async fn update(a: &Args) -> anyhow::Result<()> {
+        use krnld::update::{Source, MANIFEST_URL, PUBLIC_KEY};
+        let source = Source { manifest: a.flag("--from").unwrap_or(MANIFEST_URL).into(), key: PUBLIC_KEY.into() };
+        let running = krnld::update::running();
+        let Some(release) = krnld::update::check(&source, &running).await? else {
+            println!("krnld {running} is up to date.");
+            return Ok(());
+        };
+        if a.has("--check") {
+            println!("krnld {} is out; this is {running}. krnld update puts it in.", release.version);
+            return Ok(());
+        }
+        let exe = this_krnld()?;
+        let name = a.flag("--name").unwrap_or("krnld");
+        let service = krnld::service::Service::new(name, exe.clone(), &Dirs::for_user()?)?;
+        let installed = service.installed()?;
+        let force = a.has("--force");
+        // The service runs this krnld when its definition names this file, through a link or not.
+        let ours = installed.as_ref().filter(|d| std::fs::canonicalize(&d.program).is_ok_and(|p| p == exe));
+        let restart = match ours {
+            Some(d) => {
+                let what = |flag: &str| {
+                    d.arg(flag).map(String::from).with_context(|| format!("the {name} service names no {flag}"))
+                };
+                Some((what("--socket")?, what("--state")?))
+            }
+            None => None,
+        };
+        // The service's krnld is held, and checked to be the one the service manager runs, before
+        // anything is fetched. `service install` checks it again just before it restarts it.
+        let _held = match &restart {
+            Some((socket, _)) => {
+                let held = hold(&[PathBuf::from(socket)], force).await?;
+                if !force {
+                    runs_at(&service, name, Path::new(socket)).await?;
+                }
+                held
+            }
+            None => Vec::new(),
+        };
+        let binary = release.fetch(&source).await?;
+        let (to, version) = (exe.clone(), release.version.clone());
+        tokio::task::spawn_blocking(move || krnld::update::put(&to, &binary, &version)).await??;
+        println!("krnld {} is at {}.", release.version, exe.display());
+        match (restart, installed) {
+            (Some((socket, state)), _) => {
+                let mut args = vec!["service", "install", "--name", name, "--socket", &socket, "--state", &state];
+                if force {
+                    args.push("--force");
+                }
+                let done = tokio::process::Command::new(&exe).args(&args).status().await?;
+                if !done.success() {
+                    bail!("the {name} service did not restart on it; run krnld service install --name {name}");
+                }
+            }
+            (None, Some(d)) => {
+                println!("The {name} service runs {}, not this krnld, so it is as it was.", d.program.display())
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     async fn service(a: &Args, dirs: &Dirs) -> anyhow::Result<()> {
         let name = a.flag("--name").unwrap_or("krnld");
-        let program = std::env::current_exe().context("could not tell where this krnld is")?;
-        let program = program.canonicalize().unwrap_or(program);
+        let program = this_krnld()?;
         let dirs = Dirs { socket: std::path::absolute(&dirs.socket)?, state: std::path::absolute(&dirs.state)? };
         let dirs = &dirs;
         let s = krnld::service::Service::new(name, program, dirs)?;
@@ -234,8 +333,12 @@ mod unix {
                 // The krnld the service runs now, and any at the new folder, stop starting
                 // sessions until this ends: it has replaced them, or failed and left them be.
                 let mut sockets = vec![dirs.socket.clone()];
-                sockets.extend(serving(&s)?);
+                let serves = serving(&s)?;
+                sockets.extend(serves.clone());
                 let _held = hold(&sockets, force).await?;
+                if let (Some(socket), false) = (&serves, force) {
+                    runs_at(&s, name, socket).await?;
+                }
                 let s = s.with_terminal_path();
                 for note in s.install()? {
                     eprintln!("krnld: {note}");
@@ -286,8 +389,8 @@ mod unix {
     /// The socket of the krnld the installed service runs, if one is installed, as its definition
     /// names it (`--socket`), whatever this process's environment would choose.
     fn serving(s: &krnld::service::Service) -> anyhow::Result<Option<PathBuf>> {
-        let Some(args) = s.installed()? else { return Ok(None) };
-        match args.iter().position(|a| a == "--socket").and_then(|i| args.get(i + 1)) {
+        let Some(d) = s.installed()? else { return Ok(None) };
+        match d.arg("--socket") {
             Some(socket) => Ok(Some(socket.into())),
             None => bail!("could not tell which socket {} serves", s.file()?.display()),
         }
@@ -300,6 +403,33 @@ mod unix {
         krnld::paths::private_dir(dir)?;
         let file = dir.join("service.lock");
         krnld::paths::lock(&file).with_context(|| format!("could not lock {}", file.display()))
+    }
+
+    /// Checks that the krnld the service manager runs for `s` is the one at `socket`, its
+    /// definition's: the definition on disk may not be the one loaded (a drop-in, or a change not
+    /// reloaded yet), and restarting the service would then end the sessions of a krnld nobody
+    /// has held.
+    async fn runs_at(s: &krnld::service::Service, name: &str, socket: &Path) -> anyhow::Result<()> {
+        let Some(main) = s.main_pid().context("could not ask the service manager which krnld it runs")? else {
+            return Ok(());
+        };
+        let at = pid_at(socket).await;
+        if at != Some(main) {
+            let at = at.map_or("no krnld".to_string(), |p| format!("pid {p}"));
+            bail!(
+                "the {name} service runs pid {main}, but at {} there is {at}, so its definition on disk is not \
+                 the one it runs. Nothing has changed; run systemctl --user daemon-reload, or remove what overrides \
+                 it, and try again",
+                socket.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// The process listening at `socket`, if one is.
+    async fn pid_at(socket: &Path) -> Option<u32> {
+        let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+        stream.peer_cred().ok()?.pid().and_then(|p| u32::try_from(p).ok())
     }
 
     /// Asks the krnld at each socket to retire: to start no sessions while the returned clients
@@ -323,8 +453,15 @@ mod unix {
                 Ok(c) => c.request(json!({ "t": "retire", "force": force })).await.map(|_| c).map_err(Into::into),
                 Err(e) => Err(e),
             };
+            // A krnld putting a new release of itself in place is about to exit; holding it, or
+            // going on without holding it, would be holding nothing.
+            let itself = |e: &anyhow::Error| {
+                matches!(e.downcast_ref::<krnld::client::ClientError>(),
+                    Some(krnld::client::ClientError::Refused(p)) if p.message.contains("new release of itself"))
+            };
             match asked {
                 Ok(c) => held.push(c),
+                Err(e) if itself(&e) => bail!("{e:#} Run this again once it has restarted."),
                 Err(_) if force => {}
                 Err(e) => match e.downcast_ref::<krnld::client::ClientError>() {
                     Some(krnld::client::ClientError::Refused(p)) if p.code == krnld::protocol::Code::Busy => {

@@ -245,10 +245,9 @@ fn a_key_cannot_impersonate_a_person_or_read_another_workspace() {
     assert_eq!(w.ok(&key, "codex@test", "projects", json!({})), json!([]));
 }
 
-// TS: agentApi.test.ts:134, for `messages`: posting as an agent and the live feed are not ported
-// yet, so the owner posts the mentions.
+// TS: agentApi.test.ts:134. Posting as an agent is not ported yet, so the owner posts the mentions.
 #[test]
-fn messages_show_mentioned_names_and_leave_them_out_when_there_are_none() {
+fn messages_and_the_live_feed_show_mentioned_names_and_leave_them_out_when_there_are_none() {
     let w = World::new("mentions");
     let s = w.studio("Atlas");
     let (_, key) = w.key(&s, "Test device");
@@ -263,6 +262,9 @@ fn messages_show_mentioned_names_and_leave_them_out_when_there_are_none() {
     assert_eq!(m["mentions"], json!(["codex@test"]));
     assert_eq!(m["text"], json!("@codex@test please reply, @codex@test"));
     assert!(find(&unrelated).get("mentions").is_none());
+    let feed = w.ui("agentLive:feed", json!({ "token": w.raw_key("Test device"), "agent": "codex@test", "since": 1 }));
+    let fed = feed.as_array().unwrap().iter().find(|m| m["id"] == json!(mentioned)).unwrap();
+    assert_eq!(fed["mentions"], json!(["codex@test"]));
 }
 
 // TS: agentApi.test.ts:151

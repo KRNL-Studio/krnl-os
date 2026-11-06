@@ -28,8 +28,6 @@ pub const FUNCTIONS: Functions = &[
     ("workspaces:create", Run::Mutation(workspaces_create)),
     ("projects:create", Run::Mutation(projects_create)),
     ("members:mentionable", Run::Query(members_mentionable)),
-    // Lists that are empty in a local workspace: run limits, and the issue pages' saved views.
-    ("runLimits:availability", Run::Query(run_limits_availability)),
 ];
 
 const COLORS: [&str; 8] = ["#4f46e5", "#0e7490", "#15803d", "#b45309", "#be123c", "#7e22ce", "#1d4ed8", "#9f1239"];
@@ -374,31 +372,6 @@ pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         }
     }
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
-}
-
-/// A list that is empty in a local workspace, after the caller's membership is checked so a
-/// stranger learns nothing.
-fn nothing_listed(ctx: &Ctx, r: &Read, workspace_id: &str) -> Reply {
-    let Some((_, me)) = seen_member(ctx, r, workspace_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    Ok(me.map(|_| json!([])))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AvailabilityArgs {
-    workspace_id: String,
-    // When a limit lifts, so the query runs again then: there are no limits here.
-    #[serde(default, rename = "refreshAt", deserialize_with = "optional")]
-    _refresh_at: Option<f64>,
-}
-
-/// runLimits:availability: which agents may start a run now. A local workspace runs none yet.
-pub fn run_limits_availability(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let AvailabilityArgs { workspace_id, .. } = args(a)?;
-    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
-    nothing_listed(ctx, r, &workspace_id)
 }
 
 #[cfg(test)]
