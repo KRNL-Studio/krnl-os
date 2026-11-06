@@ -29,7 +29,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { answerOf, diff, moduleOf, namer, tablesOf } from './lib.mjs';
+import { agentAnswerOf, answerOf, diff, moduleOf, namer, tablesOf } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NOT_MODULES = new Set(['run.mjs', 'lib.mjs', 'setup.mjs']);
@@ -140,6 +140,44 @@ async function call(side, kind, fn, args, who) {
   return results[0];
 }
 
+/** hub/server/mcp.ts MCP_VERSION: what a current client sends, with no handshake. */
+const MCP_VERSION = '2026-07-28';
+
+/** An agent step (`agent` or `mcp` in lib.mjs): one request with the step's key, answered as
+ *  { status, body }. */
+async function callAgent(side, kind, fn, made) {
+  const { key, agent, args, params } = made ?? {};
+  const headers = { 'content-type': 'application/json', ...(typeof key === 'string' ? { authorization: `Bearer ${key}` } : {}) };
+  let url;
+  let body;
+  if (kind === 'agent') {
+    url = `${side.base}/api/agent`;
+    body = { agent, action: fn.slice('agentApi:'.length), args };
+  } else {
+    const method = fn.slice('mcp:'.length);
+    url = `${side.base}/api/mcp`;
+    Object.assign(headers, {
+      accept: 'application/json, text/event-stream',
+      'mcp-protocol-version': MCP_VERSION,
+      'mcp-method': method,
+      ...(typeof params?.name === 'string' ? { 'mcp-name': params.name } : {}),
+      ...(typeof agent === 'string' ? { 'x-atlas-agent': agent } : {}),
+    });
+    const meta = { 'io.modelcontextprotocol/protocolVersion': MCP_VERSION, 'io.modelcontextprotocol/clientCapabilities': {} };
+    body = { jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: meta } };
+  }
+  const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+  const text = await res.text();
+  try {
+    return { status: res.status, body: JSON.parse(text) };
+  } catch {
+    return { status: res.status, body: text };
+  }
+}
+
+/** Whether an agent step's answer is a success: HTTP 200, and no error in it. */
+const agentOk = (r) => r.status === 200 && !(r.body && typeof r.body === 'object' && ('error' in r.body || r.body.result?.isError));
+
 // Everything that can fail before the calls do comes first, so a core is started only to be used.
 const ts = tsUrl();
 const scripts = [['setup', (await import('./setup.mjs')).default]];
@@ -183,12 +221,18 @@ try {
         const s = state[which];
         const { name, email } = personOf(who);
         s.caller = { name, email };
-        const r = await call(sides[which], kind, fn, makeArgs(s), who);
+        const agentStep = kind === 'agent' || kind === 'mcp';
+        const r = agentStep ? await callAgent(sides[which], kind, fn, makeArgs(s)) : await call(sides[which], kind, fn, makeArgs(s), who);
+        const ok = agentStep ? agentOk(r) : r.status === 'success';
+        const value = agentStep ? r.body : r.value;
+        // A step `mayFail` marks (`?name`) is kept only where it succeeded, and compared either way.
+        const mayFail = keep?.startsWith('?');
+        const kept = mayFail ? keep.slice(1) : keep;
         // A kept answer is something later steps are built on. If it failed, those steps would send
         // the same broken arguments to both sides and match without testing anything, so stop here.
-        if (keep && r.status !== 'success') throw new Error(`${script}: ${fn}${who ? ` by ${who}` : ''} failed on the ${which} side, and later steps need it as ${keep}: ${JSON.stringify(r).slice(0, 500)}`);
-        if (keep) s[keep] = pick ? pick(r.value, s) : r.value;
-        answers[which] = answerOf(r, names[which], fn);
+        if (keep && !mayFail && !ok) throw new Error(`${script}: ${fn}${who ? ` by ${who}` : ''} failed on the ${which} side, and later steps need it as ${keep}: ${JSON.stringify(r).slice(0, 500)}`);
+        if (keep && ok) s[kept] = pick ? pick(value, s) : value;
+        answers[which] = agentStep ? agentAnswerOf(r, names[which], fn) : answerOf(r, names[which], fn);
         envelopes[which] = Object.keys(r).join();
         tables[which] = tablesOf(r);
       }

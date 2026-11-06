@@ -104,8 +104,11 @@ pub fn unknown_arguments_error(tool: &Tool, names: &[String]) -> String {
     };
     let takes: Vec<&str> = order.into_iter().filter(|k| *k != "agent").collect();
     let which: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
-    let tail =
-        if takes.is_empty() { "It takes no arguments.".to_string() } else { format!("It takes: {}.", takes.join(", ")) };
+    let tail = if takes.is_empty() {
+        "It takes no arguments.".to_string()
+    } else {
+        format!("It takes: {}.", takes.join(", "))
+    };
     format!("{} does not take {}. {tail}", tool.name, which.join(", "))
 }
 
@@ -142,7 +145,8 @@ fn without_prepare(tool: Tool) -> Tool {
     }
     t.property_order.retain(|k| k != "prepare");
     let before = t.description.split(FORMULA).next().unwrap_or_default().to_string();
-    t.description = format!("{before}{FORMULA}, open a view with that filter in KRNL OS once, which stores those values.");
+    t.description =
+        format!("{before}{FORMULA}, open a view with that filter in KRNL OS once, which stores those values.");
     t
 }
 

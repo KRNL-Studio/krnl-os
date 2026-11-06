@@ -264,7 +264,7 @@ fn js_to_number(text: &str) -> f64 {
 }
 
 /// What `Headers.get` gives: the values of a header joined by ", ", each byte as one character.
-fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
     let values: Vec<String> =
         headers.get_all(name).iter().map(|v| v.as_bytes().iter().map(|&b| b as char).collect()).collect();
     if values.is_empty() {
@@ -275,7 +275,7 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// JavaScript's `\s`, for the characters a header can hold.
-fn js_space(c: char) -> bool {
+pub fn js_space(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{feff}')
 }
 
@@ -296,7 +296,9 @@ fn accepts_json(header: Option<&str>) -> bool {
 fn decoder() -> GeneralPurpose {
     GeneralPurpose::new(
         &base64::alphabet::STANDARD,
-        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true).with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
     )
 }
 
@@ -485,8 +487,8 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
             return Some(reply(json!({ "error": "method_not_allowed" }), 405, &[("allow", "POST".into())]));
         }
         let register = path.ends_with("register");
-        let content_type = header_text(headers, "content-type")
-            .map(|c| c.split(';').next().unwrap_or_default().trim().to_lowercase());
+        let content_type =
+            header_text(headers, "content-type").map(|c| c.split(';').next().unwrap_or_default().trim().to_lowercase());
         let wanted = if register { "application/json" } else { "application/x-www-form-urlencoded" };
         if content_type.as_deref() != Some(wanted) {
             return Some(reply(json!({ "error": "invalid_request" }), 415, &[]));
@@ -620,12 +622,14 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
         let named = ["tools/call", "resources/read", "prompts/get"].contains(&rpc_method);
         let name = if rpc_method == "resources/read" { params.get("uri") } else { params.get("name") };
         let method_header = header_text(headers, "mcp-method").filter(|m| !m.is_empty());
-        let same_version = header_version.as_deref().filter(|h| !h.is_empty()).map(|h| json!(h)).as_ref() == body_version;
-        let header_ok = method_header.as_deref().is_some_and(|m| m.chars().all(|c| ('!'..='~').contains(&c)) && m == rpc_method);
+        let same_version =
+            header_version.as_deref().filter(|h| !h.is_empty()).map(|h| json!(h)).as_ref() == body_version;
+        let header_ok =
+            method_header.as_deref().is_some_and(|m| m.chars().all(|c| ('!'..='~').contains(&c)) && m == rpc_method);
         let name_ok = !named
-            || name.and_then(Value::as_str).is_some_and(|n| {
-                decoded_header(header_text(headers, "mcp-name").as_deref()).as_deref() == Some(n)
-            });
+            || name
+                .and_then(Value::as_str)
+                .is_some_and(|n| decoded_header(header_text(headers, "mcp-name").as_deref()).as_deref() == Some(n));
         if !same_version || !header_ok || !name_ok {
             return Some(err(-32020, "Required HTTP headers are missing or do not match the request", 400, None));
         }
@@ -757,7 +761,8 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
         Some(_) => return Some(err(-32602, "Arguments must be an object", 200, None)),
     };
     // A tool never ignores an argument it does not define (KOB-69): the caller hears which one.
-    let order = keys_in_order(raw.as_bytes(), &["params", "arguments"]).unwrap_or_else(|| args.keys().cloned().collect());
+    let order =
+        keys_in_order(raw.as_bytes(), &["params", "arguments"]).unwrap_or_else(|| args.keys().cloned().collect());
     let unknown = unknown_arguments(tool, order.iter().map(String::as_str));
     if !unknown.is_empty() {
         return Some(ok(result(json!({
@@ -791,8 +796,7 @@ fn bearer_of(authorization: &str) -> Option<String> {
     }
     let token = &authorization[7..];
     let n = token.chars().count();
-    ((1..=256).contains(&n) && !token.chars().any(js_space))
-        .then(|| token.to_owned())
+    ((1..=256).contains(&n) && !token.chars().any(js_space)).then(|| token.to_owned())
 }
 
 #[cfg(test)]

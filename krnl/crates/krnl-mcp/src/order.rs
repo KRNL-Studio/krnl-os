@@ -5,14 +5,25 @@ use std::fmt;
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-/// The keys of the object at `path` in the JSON text `raw`, in the order they were sent, or None when
+/// The keys of the object at `path` in the JSON text `raw`, in `Object.keys` order, or None when
 /// there is no object there (or the text is not JSON). A key sent twice is kept where JSON.parse keeps
 /// it: at its first place, as JavaScript's objects keep a key where it was first set.
 pub fn keys_in_order(raw: &[u8], path: &[&str]) -> Option<Vec<String>> {
     let mut de = serde_json::Deserializer::from_slice(raw);
-    let found = Seek { path }.deserialize(&mut de).ok()?;
+    let mut found = Seek { path }.deserialize(&mut de).ok()?;
     de.end().ok()?;
+    if let Some(keys) = &mut found {
+        // JavaScript lists the keys that are array indexes first, smallest first, then the rest in
+        // the order they were set.
+        keys.sort_by_key(|k| index_of(k).map_or((1, 0), |i| (0, i)));
+    }
     found
+}
+
+/// A key that is an array index: "0", or digits with no leading zero, below 2^32 - 1.
+fn index_of(key: &str) -> Option<u64> {
+    let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) && (key == "0" || !key.starts_with('0'));
+    key.parse::<u64>().ok().filter(|i| plain && *i < u64::from(u32::MAX))
 }
 
 struct Seek<'p> {
@@ -97,6 +108,13 @@ mod tests {
         assert_eq!(keys_in_order(br#"{"params":{}}"#, &["params", "arguments"]), None);
         assert_eq!(keys_in_order(br#"{"params":{"arguments":{}}"#, &["params", "arguments"]), None);
         assert_eq!(keys_in_order(b"[]", &[]), None);
+    }
+
+    #[test]
+    fn index_keys_come_first_smallest_first() {
+        // As node lists them.
+        let raw = br#"{"b":1,"10":1,"a":1,"2":1,"01":1,"4294967295":1,"4294967294":1,"0":1}"#;
+        assert_eq!(keys_in_order(raw, &[]).unwrap(), ["0", "2", "10", "4294967294", "b", "a", "01", "4294967295"]);
     }
 
     #[test]

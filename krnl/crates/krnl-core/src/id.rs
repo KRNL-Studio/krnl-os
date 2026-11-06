@@ -32,6 +32,7 @@ macro_rules! tables {
 
 // In alphabetical order of the name, so tracks adding tables in parallel touch different lines.
 tables! {
+    AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
     Docs = 10005 => "docs",

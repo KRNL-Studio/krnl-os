@@ -131,7 +131,9 @@ fn post_raw(body: String, headers: &[(&str, &str)]) -> Request<Body> {
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json");
     for (k, v) in headers {
-        b.headers_mut().unwrap().insert(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+        b.headers_mut()
+            .unwrap()
+            .insert(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
     }
     b.body(Body::from(body)).unwrap()
 }
@@ -190,7 +192,9 @@ async fn discovery_uses_the_canonical_issuer_and_protected_resource_metadata() {
 #[tokio::test]
 async fn every_request_is_authenticated_and_invalid_origins_stop_before_authentication_or_execution() {
     let fake = Fake::new();
-    let hostile = run(post(legacy("tools/call", json!({ "name": "doc_read" })), &[("origin", "https://other.test")]), &fake).await;
+    let hostile =
+        run(post(legacy("tools/call", json!({ "name": "doc_read" })), &[("origin", "https://other.test")]), &fake)
+            .await;
     assert_eq!(hostile.status, 403);
     assert!(fake.authenticated.lock().unwrap().is_empty());
     assert_eq!(run(post(legacy("ping", json!({})), &[("origin", "")]), &fake).await.status, 403);
@@ -206,7 +210,8 @@ async fn every_request_is_authenticated_and_invalid_origins_stop_before_authenti
 async fn legacy_versions_initialize_and_modern_clients_discover_without_a_handshake() {
     let fake = Fake::new();
     for version in ["2025-03-26", "2025-06-18", "2025-11-25"] {
-        let params = json!({ "protocolVersion": version, "clientInfo": { "name": "test", "version": "1" }, "capabilities": {} });
+        let params =
+            json!({ "protocolVersion": version, "clientInfo": { "name": "test", "version": "1" }, "capabilities": {} });
         let answer = run(post(legacy("initialize", params), &[]), &fake).await;
         let result = &answer.json()["result"];
         assert_eq!(result["protocolVersion"], version);
@@ -251,7 +256,8 @@ async fn modern_metadata_and_mirrored_headers_are_required_and_must_match() {
 async fn the_cloud_catalog_leaves_out_history_runner_and_local_files_and_read_grants_cannot_write() {
     let fake = Fake::new();
     assert_eq!(names(&run(modern("tools/list", json!({})), &fake).await.json()), ["doc_read"]);
-    let forbidden = run(modern("tools/call", json!({ "name": "doc_write", "arguments": { "markdown": "no" } })), &fake).await;
+    let forbidden =
+        run(modern("tools/call", json!({ "name": "doc_write", "arguments": { "markdown": "no" } })), &fake).await;
     assert_eq!(forbidden.status, 403);
     assert!(forbidden.header("www-authenticate").unwrap().contains("insufficient_scope"));
     assert_eq!(forbidden.json()["error"]["code"], -32602);
@@ -271,7 +277,8 @@ async fn old_atlas_names_still_call_their_tool_but_are_never_listed() {
     assert_eq!(run(old, &fake).await.status, 200);
     assert_eq!(fake.calls(), [("doc_read".to_owned(), json!({ "id": "A" }).as_object().unwrap().clone())]);
     fake.called.lock().unwrap().clear();
-    let blocked = run(modern("tools/call", json!({ "name": "atlas_doc_write", "arguments": { "markdown": "no" } })), &fake).await;
+    let blocked =
+        run(modern("tools/call", json!({ "name": "atlas_doc_write", "arguments": { "markdown": "no" } })), &fake).await;
     assert_eq!(blocked.status, 403);
     assert!(fake.calls().is_empty());
     let unknown = run(modern("tools/call", json!({ "name": "atlas_nothing" })), &fake).await;
@@ -286,24 +293,39 @@ async fn a_tool_refuses_an_argument_it_does_not_define_naming_it_and_runs_nothin
     let tools = [issues];
     let fake = Fake::new();
     let call = |args: &str, name: &str| {
-        let meta = format!(r#""_meta":{{"io.modelcontextprotocol/protocolVersion":"{MCP_VERSION}","io.modelcontextprotocol/clientCapabilities":{{}}}}"#);
+        let meta = format!(
+            r#""_meta":{{"io.modelcontextprotocol/protocolVersion":"{MCP_VERSION}","io.modelcontextprotocol/clientCapabilities":{{}}}}"#
+        );
         post_raw(
-            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{args},{meta}}}}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{args},{meta}}}}}"#
+            ),
             &[("mcp-protocol-version", MCP_VERSION), ("mcp-method", "tools/call"), ("mcp-name", name)],
         )
     };
-    let misspelt = send(call(r#"{"project":"ResumeGuru","labels":"admin-simplify"}"#, "issues"), &tools, None, &fake).await;
+    let misspelt =
+        send(call(r#"{"project":"ResumeGuru","labels":"admin-simplify"}"#, "issues"), &tools, None, &fake).await;
     let result = &misspelt.json()["result"];
     assert_eq!(result["isError"], true);
-    assert_eq!(result["content"], json!([{ "type": "text", "text": "issues does not take \"labels\". It takes: project, label, status." }]));
+    assert_eq!(
+        result["content"],
+        json!([{ "type": "text", "text": "issues does not take \"labels\". It takes: project, label, status." }])
+    );
     // The old name answers the same way, naming them in the order sent.
     let old = send(call(r#"{"label":"x","folderz":"y","sort":"z"}"#, "atlas_issues"), &tools, None, &fake).await;
-    assert_eq!(old.json()["result"]["content"][0]["text"], "issues does not take \"folderz\", \"sort\". It takes: project, label, status.");
+    assert_eq!(
+        old.json()["result"]["content"][0]["text"],
+        "issues does not take \"folderz\", \"sort\". It takes: project, label, status."
+    );
     let backwards = send(call(r#"{"sort":"z","folderz":"y"}"#, "issues"), &tools, None, &fake).await;
-    assert_eq!(backwards.json()["result"]["content"][0]["text"], "issues does not take \"sort\", \"folderz\". It takes: project, label, status.");
+    assert_eq!(
+        backwards.json()["result"]["content"][0]["text"],
+        "issues does not take \"sort\", \"folderz\". It takes: project, label, status."
+    );
     assert!(fake.calls().is_empty());
     // What it defines goes through, and `agent`, which prompts written for the device kit still send.
-    send(call(r#"{"project":"ResumeGuru","label":"admin-simplify","agent":"claude"}"#, "issues"), &tools, None, &fake).await;
+    send(call(r#"{"project":"ResumeGuru","label":"admin-simplify","agent":"claude"}"#, "issues"), &tools, None, &fake)
+        .await;
     let sent = json!({ "project": "ResumeGuru", "label": "admin-simplify", "agent": "claude" });
     assert_eq!(fake.calls(), [("issues".to_owned(), sent.as_object().unwrap().clone())]);
 }
@@ -334,11 +356,22 @@ async fn a_person_connected_with_oauth_hears_why_their_input_was_refused_and_not
 async fn an_agent_hears_why_its_call_failed() {
     let agent = Principal::Agent { token_hash: "key-hash".into(), agent: "codex@test".into(), grant_token_hash: None };
     let fake = Fake {
-        answer: Box::new(|| Err(CallError { code: Some("not_found".into()), message: "No issue \"VAL-9\". Use a key like VAL-12.".into() })),
+        answer: Box::new(|| {
+            Err(CallError {
+                code: Some("not_found".into()),
+                message: "No issue \"VAL-9\". Use a key like VAL-12.".into(),
+            })
+        }),
         ..Fake::as_(Some(agent))
     };
     let tools = [tool("issue", true)];
-    let answer = send(modern("tools/call", json!({ "name": "issue", "arguments": { "id": "VAL-9" } })), &[], Some(&tools), &fake).await;
+    let answer = send(
+        modern("tools/call", json!({ "name": "issue", "arguments": { "id": "VAL-9" } })),
+        &[],
+        Some(&tools),
+        &fake,
+    )
+    .await;
     assert_eq!(answer.json()["result"]["content"][0]["text"], "No issue \"VAL-9\". Use a key like VAL-12.");
     let init = send(
         post(legacy("initialize", json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "c", "version": "1" }, "capabilities": {} })), &[]),
@@ -347,7 +380,10 @@ async fn an_agent_hears_why_its_call_failed() {
         &fake,
     )
     .await;
-    assert_eq!(init.json()["result"]["instructions"], format!("You are codex@test in KRNL OS. {}", agent_instructions()));
+    assert_eq!(
+        init.json()["result"]["instructions"],
+        format!("You are codex@test in KRNL OS. {}", agent_instructions())
+    );
 }
 
 #[tokio::test]
@@ -363,7 +399,9 @@ async fn malformed_oversized_and_unnegotiated_requests_run_no_tools() {
     assert_eq!(run(post(legacy("ping", json!({})), &[("content-type", "text/plain")]), &fake).await.status, 415);
     let big = legacy("tools/call", json!({ "name": "doc_read", "arguments": { "markdown": "x".repeat(270_000) } }));
     assert_eq!(run(post(big, &[]), &fake).await.status, 413);
-    let notification = run(post(json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "doc_read" } }), &[]), &fake).await;
+    let notification =
+        run(post(json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "doc_read" } }), &[]), &fake)
+            .await;
     assert_eq!(notification.status, 202);
     assert_eq!(notification.text, "");
     assert!(fake.calls().is_empty());
@@ -382,12 +420,22 @@ async fn oauth_registration_answers_201_token_errors_400_and_duplicate_parameter
         ..Fake::new()
     };
     let form = |path: &str, kind: &str, body: &str| {
-        Request::builder().method("POST").uri(path).header("content-type", kind).body(Body::from(body.to_owned())).unwrap()
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", kind)
+            .body(Body::from(body.to_owned()))
+            .unwrap()
     };
-    let register = run(form("/api/mcp/register", "application/json", r#"{"redirect_uris":["https://client.test/callback"]}"#), &fake).await;
+    let register = run(
+        form("/api/mcp/register", "application/json", r#"{"redirect_uris":["https://client.test/callback"]}"#),
+        &fake,
+    )
+    .await;
     assert_eq!(register.status, 201);
     let urlencoded = "application/x-www-form-urlencoded";
-    let token = run(form("/api/mcp/token", urlencoded, "client_id=local-client&grant_type=authorization_code"), &fake).await;
+    let token =
+        run(form("/api/mcp/token", urlencoded, "client_id=local-client&grant_type=authorization_code"), &fake).await;
     assert_eq!(token.status, 400);
     let duplicate = run(form("/api/mcp/token", urlencoded, "client_id=first&client_id=second"), &fake).await;
     assert_eq!(duplicate.status, 400);
@@ -399,7 +447,14 @@ async fn a_write_grant_gets_the_board_tools_a_person_can_use_and_a_read_grant_on
     let mut create = tool("board_create", false);
     create.input_schema = json!({ "type": "object", "properties": { "name": { "type": "string" } } });
     create.quiet = vec!["theme".into()];
-    let tools = [tool("boards", true), tool("board_read", true), create, tool("board_add", false), tool("board_edit", false), tool("board_image", false)];
+    let tools = [
+        tool("boards", true),
+        tool("board_read", true),
+        create,
+        tool("board_add", false),
+        tool("board_edit", false),
+        tool("board_image", false),
+    ];
     for (scope, want) in [
         (Scope::Read, vec!["boards", "board_read"]),
         // board_image reads a local file, so it stays on the device kit.
@@ -411,9 +466,18 @@ async fn a_write_grant_gets_the_board_tools_a_person_can_use_and_a_read_grant_on
         assert_eq!(names(&listed.json()), want);
     }
     let fake = Fake::as_(Some(principal(Scope::Write)));
-    let old = send(modern("tools/call", json!({ "name": "board_create", "arguments": { "name": "Plan", "theme": "marker" } })), &tools, None, &fake).await;
+    let old = send(
+        modern("tools/call", json!({ "name": "board_create", "arguments": { "name": "Plan", "theme": "marker" } })),
+        &tools,
+        None,
+        &fake,
+    )
+    .await;
     assert!(old.json()["result"].get("isError").is_none());
-    assert_eq!(fake.calls(), [("board_create".to_owned(), json!({ "name": "Plan", "theme": "marker" }).as_object().unwrap().clone())]);
+    assert_eq!(
+        fake.calls(),
+        [("board_create".to_owned(), json!({ "name": "Plan", "theme": "marker" }).as_object().unwrap().clone())]
+    );
 }
 
 #[tokio::test]
@@ -425,7 +489,13 @@ async fn an_agents_tools_that_write_never_say_they_only_add() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|t| (t["name"].as_str().unwrap().into(), t["annotations"]["readOnlyHint"] == true, t["annotations"]["destructiveHint"] == true))
+        .map(|t| {
+            (
+                t["name"].as_str().unwrap().into(),
+                t["annotations"]["readOnlyHint"] == true,
+                t["annotations"]["destructiveHint"] == true,
+            )
+        })
         .collect();
     assert_eq!(hints, [("issues".into(), true, false), ("db_property_remove".into(), false, true)]);
     // db_query stores formula values first when asked to prepare, and a row page takes a new body.
