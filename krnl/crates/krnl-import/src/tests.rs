@@ -553,15 +553,23 @@ fn work_that_had_not_ended_is_kept_aside() {
     let store = t.store();
     // A run with an end time that says it is still running, and an issue whose queued job controls it.
     let job = json!({ "dependsOn": [], "reviewerId": "r", "budgetMinutes": 30, "maxAttempts": 1, "attempts": 0, "revision": 1, "state": "queued" });
+    // And a scheduled job, which an export never carries: here it would run again.
+    let scheduled = new_id(Table::ScheduledFunctions);
     let lines = s.edited(|l| {
         l[ENDED_RUN]["doc"]["status"] = json!("running");
         l[ISSUE]["doc"]["workQueue"] = job.clone();
+        l[0]["tables"].as_array_mut().unwrap().push(json!("_scheduled_functions"));
+        let fields =
+            json!({ "name": "runs:claim", "args": [{ "runId": s.ended_run }], "scheduledTime": 1793927300000.0_f64 });
+        l.push(row("_scheduled_functions", &scheduled, 1793927224500.0, fields));
     });
     let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
     assert_eq!(
         (report.tables["runs"], report.tables["issues"], report.queue_jobs),
         (count(2, 0, 2), count(1, 1, 0), 1)
     );
+    assert_eq!(report.tables["_scheduled_functions"], count(1, 0, 1));
+    assert_eq!(sql_count(&store, "select count(*) from _scheduled_functions"), 0);
     store
         .read(|r| {
             assert!(r.get(Table::Runs, &s.ended_run)?.is_none());

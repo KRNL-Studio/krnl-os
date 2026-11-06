@@ -23,8 +23,9 @@
 //!   ports one of those tables moves its rows out (krnl-store's `schema/import.rs`).
 //! - Some rows and fields the core does have a table for are kept aside instead: agent keys, whose
 //!   secrets stayed with the hosted app (the export leaves them out), so they could never be used here;
-//!   runs that had not ended, which an agent here could otherwise claim and run a second time; and an
-//!   issue's work queue job that was still open, for the same reason (the issue moves in without it).
+//!   runs that had not ended, which an agent here could otherwise claim and run a second time; an
+//!   issue's work queue job that was still open, for the same reason (the issue moves in without it);
+//!   and a scheduled job, which the export never carries and which would run here again.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
 //!   their email: their account becomes this device's (`tokenIdentifier` `local|<device>`), written
 //!   on this device's own clock after the rows. An account the app made for them at an earlier launch
@@ -718,6 +719,9 @@ fn place(table: &str, doc: &Map<String, Value>) -> Place {
         Table::ApiKeys => Place::Kept,
         // Not ended: an agent here could claim it and do its work a second time.
         Table::Runs if !ended(doc) => Place::Kept,
+        // A scheduled job runs when its time comes: here it would run a second time. The export
+        // never carries one, so a file that does is kept aside rather than trusted.
+        Table::ScheduledFunctions => Place::Kept,
         t => Place::Store(t),
     }
 }
