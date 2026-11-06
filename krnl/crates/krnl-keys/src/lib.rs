@@ -1,19 +1,21 @@
-//! The keys a device holds. For now, the key that opens the local database. It is 32 random bytes
-//! made on first launch and kept only in the OS keychain: the macOS Keychain, the Windows Credential
-//! Manager, or the Secret Service (GNOME Keyring, KWallet) on Linux. It never touches the disk in the
-//! clear, and nothing in KRNL OS's servers ever sees it.
+//! The keys a device holds. There are two: the key that opens the local database (`database_key_for`),
+//! and the device root (`device_root`), from which `krnl-identity` derives the device's signing, iroh,
+//! HPKE and database keys (the KOB-18 design). Each is 32 random bytes made on first launch and kept
+//! only in the OS keychain, in an entry of its own: the macOS Keychain, the Windows Credential Manager,
+//! or the Secret Service (GNOME Keyring, KWallet) on Linux. They never touch the disk in the clear,
+//! and nothing in KRNL OS's servers ever sees them.
 //!
 //! A Linux machine with no Secret Service at all (no session bus, or nothing on it that provides
-//! one: a headless box, a desktop without GNOME Keyring or KWallet) keeps a new database's key as a
-//! systemd credential beside the database instead (`systemd_creds`): encrypted by systemd with the
-//! machine's own key, in its TPM when it has one, and bound to this user, so another user, or a copy
-//! of the file on another machine, can't open it. That needs systemd 256 or newer. A Secret Service
-//! that is there but locked, refusing, slow or broken is an error, never a reason to use the fallback.
-//! The credential belongs to its one database, and is read before the keychain, since that key has
-//! opened that database from the start.
+//! one: a headless box, a desktop without GNOME Keyring or KWallet) keeps a new key as a systemd
+//! credential instead (`systemd_creds`): encrypted by systemd with the machine's own key, in its TPM
+//! when it has one, and bound to this user, so another user, or a copy of the file on another
+//! machine, can't open it. That needs systemd 256 or newer. A Secret Service that is there but locked,
+//! refusing, slow or broken is an error, never a reason to use the fallback. A database's key is kept
+//! beside its one database, and the device root in the app's data folder, one per keychain profile.
+//! A credential is read before the keychain, since its key has been the one in use from the start.
 //!
-//! Later (the KOB-18 design) the keychain also holds the device key that unwraps the user key, and
-//! the database key is derived under it, so a new device is enrolled once rather than per database.
+//! For now the database key is still made at random for each database; once `krnl-identity` derives
+//! it from the device root, a new device is enrolled once rather than per database.
 
 use std::path::{Path, PathBuf};
 
@@ -25,9 +27,9 @@ mod systemd_creds;
 
 const SERVICE: &str = "KRNL OS";
 
-/// Where the database key comes from.
+/// Where the device's keys come from.
 pub enum KeySource {
-    /// The OS keychain, under this profile name (one key per local profile).
+    /// The OS keychain, under this profile name (one of each key per local profile).
     Keychain { profile: String },
     /// A key given as 64 hex digits, for tests and headless machines with no keychain.
     Hex(String),
@@ -45,7 +47,7 @@ pub fn database_key_for(source: &KeySource, database: &Path) -> Result<[u8; 32]>
     match source {
         KeySource::Hex(hex) => decode(hex),
         KeySource::Keychain { profile } => {
-            let keychain = OsKeychain::new(profile)?;
+            let keychain = OsKeychain::new(Secret::DatabaseKey, profile)?;
             #[cfg(target_os = "linux")]
             let credential = systemd_creds::Credential::beside(&database, profile)?;
             #[cfg(target_os = "linux")]
@@ -63,7 +65,34 @@ pub fn database_key_for(source: &KeySource, database: &Path) -> Result<[u8; 32]>
 pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
     match source {
         KeySource::Hex(hex) => decode(hex),
-        KeySource::Keychain { profile } => key_from(&OsKeychain::new(profile)?, None, may_create),
+        KeySource::Keychain { profile } => key_from(&OsKeychain::new(Secret::DatabaseKey, profile)?, None, may_create),
+    }
+}
+
+/// The device root: 32 random bytes from which `krnl-identity` derives the device's other keys. With
+/// `may_create` false (something made from the root already exists, which a new root could never
+/// make again), a missing root is an error, never a new one. On Linux with no Secret Service, a new
+/// root is kept as a systemd credential in `folder` (the app's data folder, where the databases live),
+/// one per profile, and a root kept there is the one used. Call it while holding a lock no other
+/// launch under this profile can take, so two launches never both make a root: the keychain would keep
+/// whichever was written last.
+pub fn device_root(source: &KeySource, folder: &Path, may_create: bool) -> Result<[u8; 32]> {
+    match source {
+        KeySource::Hex(hex) => Secret::DeviceRoot.decode(hex),
+        KeySource::Keychain { profile } => {
+            let keychain = OsKeychain::new(Secret::DeviceRoot, profile)?;
+            #[cfg(target_os = "linux")]
+            let credential = systemd_creds::Credential::device_root(folder, profile);
+            #[cfg(target_os = "linux")]
+            let fallback = Some(&credential as &dyn Store);
+            // Only Linux keeps anything in the folder.
+            #[cfg(not(target_os = "linux"))]
+            let fallback = {
+                let _ = folder;
+                None
+            };
+            secret_from(Secret::DeviceRoot, &keychain, fallback, may_create)
+        }
     }
 }
 
@@ -124,63 +153,127 @@ enum Fault {
 trait Store {
     /// The key it holds, or `None` when it holds none.
     fn get(&self) -> Result<Option<String>, Fault>;
-    /// Keep a new key, durably, before the database is written. Called only after `get` found none.
+    /// Keep a new key, durably, before anything is made with it. Called only after `get` found none.
     fn set(&self, hex: &str) -> Result<()>;
     /// What to call it in a message.
     fn name(&self) -> &'static str;
 }
 
-/// The rules, apart from where the keys live (tested below with stand-ins).
+/// Which key is kept. Each has its own keychain entry and credential, and its own words in messages
+/// (the database key's are worded as they always were).
+#[derive(Clone, Copy)]
+enum Secret {
+    /// The key that opens the local database.
+    DatabaseKey,
+    /// The device's root, from which its other keys are derived.
+    DeviceRoot,
+}
+
+impl Secret {
+    /// Its keychain account under the profile `profile`.
+    fn account(self, profile: &str) -> String {
+        match self {
+            Secret::DatabaseKey => format!("database-key:{profile}"),
+            Secret::DeviceRoot => format!("device-root:{profile}"),
+        }
+    }
+
+    /// What a message calls it.
+    fn noun(self) -> &'static str {
+        match self {
+            Secret::DatabaseKey => "database key",
+            Secret::DeviceRoot => "device root",
+        }
+    }
+
+    /// What a message calls it where the database key's messages say just "key".
+    fn short(self) -> &'static str {
+        match self {
+            Secret::DatabaseKey => "key",
+            Secret::DeviceRoot => "device root",
+        }
+    }
+
+    /// The error when it is not in `keychain` and a new one may not be made.
+    fn missing(self, keychain: &str) -> String {
+        match self {
+            Secret::DatabaseKey => format!("the database already exists, but its key is not in the {keychain}"),
+            Secret::DeviceRoot => format!("the device root is not in the {keychain}"),
+        }
+    }
+
+    /// The error when it is not in `fallback`, `keychain` can't be reached, and a new one may not be made.
+    fn out_of_reach(self, fallback: &str, keychain: &str) -> String {
+        match self {
+            Secret::DatabaseKey => format!(
+                "the database already exists, its key is not in the {fallback}, and the {keychain} can't be reached"
+            ),
+            Secret::DeviceRoot => {
+                format!("the device root is not in the {fallback}, and the {keychain} can't be reached")
+            }
+        }
+    }
+
+    fn decode(self, hex: &str) -> Result<[u8; 32]> {
+        let bytes = hex::decode(hex.trim()).with_context(|| format!("the {} is not hex", self.noun()))?;
+        bytes.try_into().map_err(|_| anyhow!("the {} must be 32 bytes", self.noun()))
+    }
+}
+
+/// The database key's rules (`secret_from`).
 fn key_from(keychain: &dyn Store, fallback: Option<&dyn Store>, may_create: bool) -> Result<[u8; 32]> {
-    // A key in the fallback was made for this database because there was no keychain, and that key
-    // has opened it since, so it comes first even once a keychain appears.
+    secret_from(Secret::DatabaseKey, keychain, fallback, may_create)
+}
+
+/// The rules, apart from where the keys live (tested below with stand-ins).
+fn secret_from(what: Secret, keychain: &dyn Store, fallback: Option<&dyn Store>, may_create: bool) -> Result<[u8; 32]> {
+    // A key in the fallback was made there because there was no keychain, and has been the one in use
+    // since (opening its database, or under the device's keys), so it comes first even once a keychain
+    // appears.
     if let Some(fallback) = fallback {
         match fallback.get() {
-            Ok(Some(hex)) => return decode(&hex),
+            Ok(Some(hex)) => return what.decode(&hex),
             Ok(None) => {}
             Err(Fault::Unreachable(e) | Fault::Failed(e)) => {
-                return Err(e.context(format!("reading the database key from the {}", fallback.name())))
+                return Err(e.context(format!("reading the {} from the {}", what.noun(), fallback.name())))
             }
         }
     }
     match keychain.get() {
-        Ok(Some(hex)) => decode(&hex),
-        Ok(None) if !may_create => {
-            Err(anyhow!("the database already exists, but its key is not in the {}", keychain.name()))
-        }
-        Ok(None) => create(keychain),
+        Ok(Some(hex)) => what.decode(&hex),
+        Ok(None) if !may_create => Err(anyhow!(what.missing(keychain.name()))),
+        Ok(None) => create(what, keychain),
         Err(Fault::Unreachable(e)) => match fallback {
-            Some(fallback) if may_create => create(fallback).with_context(|| {
+            Some(fallback) if may_create => create(what, fallback).with_context(|| {
                 format!(
-                    "there is no {} ({e:#}), so the key went to the {}, which failed",
+                    "there is no {} ({e:#}), so the {} went to the {}, which failed",
                     keychain.name(),
+                    what.short(),
                     fallback.name()
                 )
             }),
-            Some(fallback) => Err(e.context(format!(
-                "the database already exists, its key is not in the {}, and the {} can't be reached",
-                fallback.name(),
-                keychain.name()
-            ))),
-            None => Err(e.context(format!("reading the database key from the {}", keychain.name()))),
+            Some(fallback) => Err(e.context(what.out_of_reach(fallback.name(), keychain.name()))),
+            None => Err(e.context(format!("reading the {} from the {}", what.noun(), keychain.name()))),
         },
-        Err(Fault::Failed(e)) => Err(e.context(format!("reading the database key from the {}", keychain.name()))),
+        Err(Fault::Failed(e)) => Err(e.context(format!("reading the {} from the {}", what.noun(), keychain.name()))),
     }
 }
 
 /// A new random key, kept in `store` and read back.
-fn create(store: &dyn Store) -> Result<[u8; 32]> {
+fn create(what: Secret, store: &dyn Store) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut key);
-    store.set(&hex::encode(key)).with_context(|| format!("saving the database key in the {}", store.name()))?;
+    store.set(&hex::encode(key)).with_context(|| format!("saving the {} in the {}", what.noun(), store.name()))?;
     // Read it back: a store that accepts a write and drops it would lock the data out on the next launch.
     let stored = match store.get() {
-        Ok(Some(hex)) => decode(&hex)?,
-        Ok(None) => return Err(anyhow!("the {} lost the database key it was given", store.name())),
-        Err(Fault::Unreachable(e) | Fault::Failed(e)) => return Err(e.context("reading back the database key")),
+        Ok(Some(hex)) => what.decode(&hex)?,
+        Ok(None) => return Err(anyhow!("the {} lost the {} it was given", store.name(), what.noun())),
+        Err(Fault::Unreachable(e) | Fault::Failed(e)) => {
+            return Err(e.context(format!("reading back the {}", what.noun())))
+        }
     };
     if stored != key {
-        return Err(anyhow!("the {} returned a different key than it was given", store.name()));
+        return Err(anyhow!("the {} returned a different {} than it was given", store.name(), what.short()));
     }
     Ok(key)
 }
@@ -189,8 +282,8 @@ fn create(store: &dyn Store) -> Result<[u8; 32]> {
 struct OsKeychain(keyring::Entry);
 
 impl OsKeychain {
-    fn new(profile: &str) -> Result<Self> {
-        Ok(Self(keyring::Entry::new(SERVICE, &format!("database-key:{profile}")).context("opening the OS keychain")?))
+    fn new(what: Secret, profile: &str) -> Result<Self> {
+        Ok(Self(keyring::Entry::new(SERVICE, &what.account(profile)).context("opening the OS keychain")?))
     }
 }
 
@@ -268,8 +361,7 @@ fn no_bus(name: Option<&str>) -> bool {
 }
 
 fn decode(hex: &str) -> Result<[u8; 32]> {
-    let bytes = hex::decode(hex.trim()).context("the database key is not hex")?;
-    bytes.try_into().map_err(|_| anyhow!("the database key must be 32 bytes"))
+    Secret::DatabaseKey.decode(hex)
 }
 
 #[cfg(test)]
@@ -401,6 +493,147 @@ mod tests {
     fn with_no_fallback_an_unreachable_keychain_is_an_error() {
         let k = Fake::new(None, Reach::Unreachable);
         assert!(key_from(&k, None, true).is_err());
+    }
+
+    #[test]
+    fn the_database_key_s_messages_read_as_before() {
+        let (k, f) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up));
+        let e = run(&k, &f, false).unwrap_err();
+        assert_eq!(format!("{e:#}"), "the database already exists, but its key is not in the fake");
+        let k = Fake::new(None, Reach::Unreachable);
+        let e = run(&k, &f, false).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "the database already exists, its key is not in the fake, and the fake can't be reached: not on the bus"
+        );
+        let mut f = Fake::new(None, Reach::Up);
+        f.drops_writes = true;
+        let e = run(&k, &f, true).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "there is no fake (not on the bus), so the key went to the fake, which failed: the fake lost the \
+             database key it was given"
+        );
+    }
+
+    /// The device root under the same rules, with the same stand-ins.
+    fn root(keychain: &Fake, fallback: &Fake, may_create: bool) -> Result<[u8; 32]> {
+        secret_from(Secret::DeviceRoot, keychain, Some(fallback), may_create)
+    }
+
+    /// A store that keeps something other than what it was given.
+    struct Altering(RefCell<Option<String>>);
+
+    impl Store for Altering {
+        fn get(&self) -> Result<Option<String>, Fault> {
+            Ok(self.0.borrow().clone())
+        }
+        fn set(&self, _: &str) -> Result<()> {
+            *self.0.borrow_mut() = Some(hex::encode(B));
+            Ok(())
+        }
+        fn name(&self) -> &'static str {
+            "altering store"
+        }
+    }
+
+    #[test]
+    fn a_device_root_given_as_hex_is_used_and_bad_hex_is_refused() {
+        let folder = Path::new("/nowhere");
+        assert_eq!(device_root(&KeySource::Hex("11".repeat(32)), folder, false).unwrap(), [0x11; 32]);
+        let e = device_root(&KeySource::Hex("zz".repeat(32)), folder, true).unwrap_err();
+        assert!(format!("{e:#}").starts_with("the device root is not hex"), "{e:#}");
+        let e = device_root(&KeySource::Hex("11".repeat(31)), folder, true).unwrap_err();
+        assert_eq!(format!("{e:#}"), "the device root must be 32 bytes");
+    }
+
+    #[test]
+    fn a_first_launch_makes_a_device_root_and_reads_it_back() {
+        let (k, f) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up));
+        let made = root(&k, &f, true).unwrap();
+        assert_eq!(k.held(), Some(made));
+        assert_eq!(f.held(), None);
+        assert_eq!(root(&k, &f, false).unwrap(), made);
+    }
+
+    #[test]
+    fn a_missing_device_root_is_an_error_when_none_may_be_made() {
+        let (k, f) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up));
+        let e = root(&k, &f, false).unwrap_err();
+        assert_eq!(format!("{e:#}"), "the device root is not in the fake");
+        assert_eq!((k.held(), f.held()), (None, None));
+    }
+
+    #[test]
+    fn a_store_that_drops_or_alters_the_device_root_is_caught() {
+        let mut k = Fake::new(None, Reach::Up);
+        k.drops_writes = true;
+        let e = root(&k, &Fake::new(None, Reach::Up), true).unwrap_err();
+        assert!(format!("{e:#}").contains("the fake lost the device root it was given"), "{e:#}");
+        let e = secret_from(Secret::DeviceRoot, &Altering(RefCell::new(None)), None, true).unwrap_err();
+        assert!(format!("{e:#}").contains("the altering store returned a different device root"), "{e:#}");
+        // The same check when the root goes to the fallback.
+        let k = Fake::new(None, Reach::Unreachable);
+        let e = secret_from(Secret::DeviceRoot, &k, Some(&Altering(RefCell::new(None))), true).unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with(
+                "there is no fake (not on the bus), so the device root went to the altering store, which failed: \
+                 the altering store returned a different device root"
+            ),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn with_no_secret_service_a_device_root_goes_to_the_fallback_and_stays_there() {
+        let (k, f) = (Fake::new(None, Reach::Unreachable), Fake::new(None, Reach::Up));
+        let made = root(&k, &f, true).unwrap();
+        assert_eq!(f.held(), Some(made));
+        assert_eq!(root(&k, &f, false).unwrap(), made);
+    }
+
+    #[test]
+    fn with_no_secret_service_a_device_root_is_never_made_when_none_may_be() {
+        let (k, f) = (Fake::new(None, Reach::Unreachable), Fake::new(None, Reach::Up));
+        let e = root(&k, &f, false).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "the device root is not in the fake, and the fake can't be reached: not on the bus"
+        );
+        assert_eq!(f.held(), None);
+    }
+
+    #[test]
+    fn a_locked_keychain_or_fallback_is_an_error_for_the_device_root_too() {
+        let (k, f) = (Fake::new(Some(A), Reach::Failing), Fake::new(None, Reach::Up));
+        let e = root(&k, &f, true).unwrap_err();
+        assert_eq!(format!("{e:#}"), "reading the device root from the fake: locked");
+        assert_eq!(f.held(), None);
+        let (k, f) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Failing));
+        let e = root(&k, &f, true).unwrap_err();
+        assert_eq!(format!("{e:#}"), "reading the device root from the fake: locked");
+        assert_eq!(k.held(), None);
+    }
+
+    #[test]
+    fn the_fallback_device_root_comes_first_once_a_keychain_appears() {
+        let (k, f) = (Fake::new(Some(B), Reach::Up), Fake::new(Some(A), Reach::Up));
+        assert_eq!(root(&k, &f, false).unwrap(), A);
+        assert_eq!(root(&k, &f, true).unwrap(), A);
+        assert_eq!(k.held(), Some(B));
+    }
+
+    #[test]
+    fn the_database_key_and_the_device_root_never_share_a_keychain_entry() {
+        assert_eq!(Secret::DatabaseKey.account("default"), "database-key:default");
+        assert_eq!(Secret::DeviceRoot.account("default"), "device-root:default");
+        // Not for any two profiles either, even one named like the other's entry.
+        let profiles = ["default", "", "smoke-0af3", "device-root:default", "database-key:default", "root:x"];
+        for a in profiles {
+            for b in profiles {
+                assert_ne!(Secret::DatabaseKey.account(a), Secret::DeviceRoot.account(b), "{a} {b}");
+            }
+        }
     }
 
     #[test]
