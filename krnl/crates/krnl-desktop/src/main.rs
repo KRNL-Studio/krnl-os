@@ -73,6 +73,16 @@ fn key_profile() -> Result<String> {
     Ok("default".into())
 }
 
+/// The file `DbLock` locks for the database at `db`.
+fn lock_file(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".krnl-lock");
+    PathBuf::from(name)
+}
+
+/// The lock on a link's own name, held as long as the app runs.
+struct LinkLock(#[allow(dead_code)] DbLock);
+
 /// The person's name, from the account they are signed in to the computer with.
 fn os_name() -> String {
     if let Ok(n) = std::env::var("KRNL_NAME") {
@@ -163,11 +173,15 @@ fn main() -> Result<()> {
             let handle = tauri_app.handle().clone();
             let data = handle.path().app_data_dir().context("no app data folder")?;
             std::fs::create_dir_all(&data)?;
-            let db = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+            let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
             // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
-            let db = krnl_keys::real_path(&db)?;
+            let db = krnl_keys::real_path(&given)?;
             // The lock comes first: two launches at once must not both make a key.
             let lock = DbLock::take(&db)?;
+            // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
+            if krnl_keys::real_path(&lock_file(&given))? != lock_file(&db) {
+                tauri_app.manage(LinkLock(DbLock::take(&given)?));
+            }
             let key = krnl_keys::database_key_for(&KeySource::Keychain { profile }, &db)?;
             tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
             let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;

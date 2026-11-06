@@ -214,13 +214,13 @@ impl Store for OsKeychain {
 }
 
 /// Whether a keychain error means there is no Secret Service at all: a bus on which nothing owns the
-/// Secret Service's name or can be started for it, or, when libdbus had no way to any bus
-/// (`session_bus_missing`), its errors for finding none. keyring reports a refusal (`AccessDenied`), a
-/// timeout (`NoReply`) and a provider that failed to start as the same `PlatformFailure`, and its text
-/// leaves out the D-Bus error's name, so the name is read from the backend's own error. Anything else
-/// is not an absence, and neither are those bus errors while libdbus could still have reached a bus:
-/// a running Secret Service can answer `NotSupported` itself. A locked keyring or a dismissed prompt
-/// is `NoStorageAccess`, and never counts.
+/// Secret Service's name or can be started for it, or, when there is no session bus to reach
+/// (`session_bus_missing`), libdbus's errors for finding none. keyring reports a refusal
+/// (`AccessDenied`), a timeout (`NoReply`) and a provider that failed to start as the same
+/// `PlatformFailure`, and its text leaves out the D-Bus error's name, so the name is read from the
+/// backend's own error. Anything else is not an absence, and neither are those bus errors while a bus
+/// can be reached: a running Secret Service can answer `NotSupported` itself. A locked keyring or a
+/// dismissed prompt is `NoStorageAccess`, and never counts.
 #[cfg(target_os = "linux")]
 fn no_secret_service(e: &keyring::Error, bus_missing: bool) -> bool {
     let keyring::Error::PlatformFailure(inner) = e else { return false };
@@ -245,17 +245,16 @@ fn no_secret_service(_: &keyring::Error, _: bool) -> bool {
     false
 }
 
-/// libdbus has no way to a session bus: no address in the environment, no socket where the user's bus
-/// lives (`$XDG_RUNTIME_DIR/bus`), and no X11 display, through which it would find a running bus or
-/// start one (autolaunch).
+/// No session bus can be reached: libdbus, asked for one as keyring asks, finds none and can start
+/// none (by its address, its socket, or X11).
+#[cfg(target_os = "linux")]
 fn session_bus_missing() -> bool {
-    no_way_to_a_bus(|name| std::env::var_os(name))
+    dbus::blocking::Connection::new_session().is_err()
 }
 
-fn no_way_to_a_bus(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
-    let set = |name: &str| var(name).is_some_and(|v| !v.is_empty());
-    let socket = var("XDG_RUNTIME_DIR").is_some_and(|d| !d.is_empty() && Path::new(&d).join("bus").exists());
-    !set("DBUS_SESSION_BUS_ADDRESS") && !socket && !set("DISPLAY")
+#[cfg(not(target_os = "linux"))]
+fn session_bus_missing() -> bool {
+    false
 }
 
 fn decode(hex: &str) -> Result<[u8; 32]> {
@@ -491,29 +490,6 @@ mod tests {
             }
             let other = keyring::Error::PlatformFailure("not from the bus".into());
             assert!(!no_secret_service(&other, true));
-        }
-
-        #[test]
-        fn libdbus_has_no_way_to_a_bus_only_without_an_address_a_socket_or_a_display() {
-            use super::super::no_way_to_a_bus;
-            let dir = std::env::temp_dir().join(format!("krnl-keys-bus-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let run = dir.to_str().unwrap();
-            let with = |vars: &[(&str, &str)]| {
-                no_way_to_a_bus(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).into()))
-            };
-            assert!(with(&[]));
-            assert!(with(&[
-                ("XDG_RUNTIME_DIR", run),
-                ("DBUS_SESSION_BUS_ADDRESS", ""),
-                ("WAYLAND_DISPLAY", "wayland-0")
-            ]));
-            assert!(!with(&[("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")]));
-            // libdbus finds a running bus through X11, or starts one there.
-            assert!(!with(&[("DISPLAY", ":0")]));
-            std::fs::write(dir.join("bus"), b"").unwrap();
-            assert!(!with(&[("XDG_RUNTIME_DIR", run)]));
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]
