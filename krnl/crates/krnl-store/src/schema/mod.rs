@@ -45,6 +45,7 @@ macro_rules! key {
 mod access;
 mod agent_api;
 mod client_errors;
+mod history;
 mod inbox;
 mod issue_views;
 mod scheduler;
@@ -81,6 +82,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
     &issue_views::SCHEMA,
+    &history::SCHEMA,
 ];
 
 /// Every Convex index any module declares.

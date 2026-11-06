@@ -22,6 +22,8 @@ mod boot;
 mod channels;
 mod chat;
 pub(crate) mod client_errors;
+mod history;
+mod history_web;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
@@ -75,6 +77,8 @@ const MODULES: &[Functions] = &[
     boot::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    history::FUNCTIONS,
+    history_web::FUNCTIONS,
     inbox::FUNCTIONS,
     issue_views::FUNCTIONS,
     issues::FUNCTIONS,
@@ -83,7 +87,7 @@ const MODULES: &[Functions] = &[
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] = &[inbox::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[history::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.
