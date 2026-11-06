@@ -18,6 +18,7 @@ pub mod people;
 mod agent_api;
 mod agent_dispatch;
 mod agent_limits;
+mod agent_live;
 mod agents;
 mod boot;
 mod channels;
@@ -75,6 +76,7 @@ pub type Functions = &'static [(&'static str, Run)];
 pub type Jobs = &'static [(&'static str, Job)];
 
 const MODULES: &[Functions] = &[
+    agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     boot::FUNCTIONS,
     channels::FUNCTIONS,
