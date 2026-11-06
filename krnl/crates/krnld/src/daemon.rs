@@ -54,6 +54,15 @@ pub struct Daemon {
     next_key: AtomicU64,
 }
 
+/// A krnld starting no sessions, until this is dropped (`Daemon::hold_idle`).
+pub struct Held(Arc<Daemon>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.retiring.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Daemon {
     /// The daemon for a state folder: its machine id, and the sessions earlier runs left. It
     /// takes the folder's lock before reading anything, so a second krnld started on the same
@@ -161,6 +170,25 @@ impl Daemon {
             self.retiring.fetch_add(1, Ordering::SeqCst);
         }
         Ok(running)
+    }
+
+    /// Stops sessions starting for as long as the returned hold lives, as `Request::Retire` does,
+    /// if none is running now.
+    pub fn hold_idle(self: &Arc<Self>) -> Result<Held, ProtoError> {
+        self.retire(true, false)?;
+        Ok(Held(self.clone()))
+    }
+
+    /// `hold_idle`, once no session is running: it asks again whenever a session changes, and
+    /// each minute in any case.
+    pub async fn hold_when_idle(self: &Arc<Self>) -> Held {
+        let mut changes = self.changes.subscribe();
+        loop {
+            if let Ok(held) = self.hold_idle() {
+                return held;
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), changes.recv()).await;
+        }
     }
 
     /// Drops ended sessions older than `KEEP_ENDED_MS`, and their output.

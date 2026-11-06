@@ -1,0 +1,286 @@
+//! krnld's self-update, against releases served from this machine and signed with a key made for
+//! the test, as `tauri signer sign --app-version` signs them. Only a newer release, signed for its
+//! own version, whose krnld runs here as that version, goes in; a krnld takes one only once no
+//! session is running, and starts none while it goes in.
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use krnld::client::ClientError;
+use krnld::protocol::Code;
+use krnld::update::{self, Source};
+use semver::Version;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct Key(minisign::KeyPair);
+
+impl Key {
+    fn new() -> Key {
+        Key(minisign::KeyPair::generate_unencrypted_keypair().unwrap())
+    }
+
+    fn public(&self) -> String {
+        b64(self.0.pk.to_box().unwrap().to_string())
+    }
+
+    /// A `.sig` file's text for `data`, with `comment` as its trusted comment.
+    fn sign_with(&self, data: &[u8], comment: &str) -> String {
+        let data = std::io::Cursor::new(data);
+        let sig =
+            minisign::sign(Some(&self.0.pk), &self.0.sk, data, Some(comment), Some("signature from tauri secret key"));
+        b64(sig.unwrap().to_string())
+    }
+
+    /// As `tauri signer sign --app-version VERSION` signs it.
+    fn sign(&self, data: &[u8], version: &str) -> String {
+        self.sign_with(data, &format!("timestamp:1762400000\tfile:krnld.tar.gz\tversion:{version}"))
+    }
+}
+
+fn b64(s: String) -> String {
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+/// A stand-in for a new krnld: it says it is krnld `says`.
+fn says(version: &str) -> Vec<u8> {
+    format!("#!/bin/sh\necho 'krnld {version}'\n").into_bytes()
+}
+
+fn archive(binary: &[u8]) -> Vec<u8> {
+    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_size(binary.len() as u64);
+    h.set_mode(0o755);
+    b.append_data(&mut h, "krnld", binary).unwrap();
+    b.into_inner().unwrap().finish().unwrap()
+}
+
+/// Files served over HTTP on this machine, as a release host serves a manifest and archives.
+struct Server {
+    base: String,
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+}
+
+impl Server {
+    async fn start() -> Server {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+        let served = files.clone();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut asked = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match conn.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => asked.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&asked).lines().next().unwrap_or("").to_string();
+                    let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                    let body = served.lock().unwrap().get(&path).cloned();
+                    let (status, body) = match body {
+                        Some(b) => ("200 OK", b),
+                        None => ("404 Not Found", b"none".to_vec()),
+                    };
+                    let head =
+                        format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    let _ = conn.write_all(head.as_bytes()).await;
+                    let _ = conn.write_all(&body).await;
+                });
+            }
+        });
+        Server { base, files }
+    }
+
+    fn put(&self, path: &str, body: Vec<u8>) {
+        self.files.lock().unwrap().insert(path.into(), body);
+    }
+
+    /// Announces krnld `version` for this machine, with `archive` signed as `signature`, and
+    /// returns where, with `key` as the key releases must be signed with.
+    fn announce(&self, version: &str, archive: Vec<u8>, signature: String, key: &Key) -> Source {
+        self.put("/krnld-new.tar.gz", archive);
+        let manifest = json!({
+            "version": version, "notes": "test", "pub_date": "2026-11-06T00:00:00Z",
+            "platforms": { update::platform().unwrap(): {
+                "url": format!("{}/krnld-new.tar.gz", self.base), "signature": signature,
+            } },
+        });
+        self.put("/krnld.json", serde_json::to_vec(&manifest).unwrap());
+        Source { manifest: format!("{}/krnld.json", self.base), key: key.public() }
+    }
+
+    /// A release of `binary` as krnld `version`, signed by `key` for that version.
+    fn release(&self, version: &str, binary: &[u8], key: &Key) -> Source {
+        let archive = archive(binary);
+        let signature = key.sign(&archive, version);
+        self.announce(version, archive, signature, key)
+    }
+}
+
+/// A folder holding an old krnld, which an update replaces.
+struct Installed {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl Installed {
+    fn new() -> Installed {
+        let dir = common::temp_dir("update");
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("krnld");
+        std::fs::write(&exe, b"the old krnld").unwrap();
+        Installed { dir, exe }
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn is_old(&self) -> bool {
+        std::fs::read(&self.exe).unwrap() == b"the old krnld" && self.files() == ["krnld"]
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn v(s: &str) -> Version {
+    Version::parse(s).unwrap()
+}
+
+#[tokio::test]
+async fn a_newer_release_signed_for_its_version_takes_the_place_of_krnld() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let release = update::check(&source, &update::running()).await.unwrap().expect("99.1.0 is newer");
+    assert_eq!(release.version, v("99.1.0"));
+    let binary = release.fetch(&source).await.unwrap();
+    assert_eq!(binary, says("99.1.0"));
+    update::put(&here.exe, &binary, &release.version).unwrap();
+    assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.1.0"));
+    assert_eq!(std::fs::metadata(&here.exe).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(here.files(), ["krnld"], "nothing is left beside it");
+}
+
+#[tokio::test]
+async fn a_release_that_is_not_newer_is_not_taken() {
+    let (server, key) = (Server::start().await, Key::new());
+    let running = update::running();
+    for version in [running.to_string(), "0.0.1".into()] {
+        let source = server.release(&version, &says(&version), &key);
+        assert!(update::check(&source, &running).await.unwrap().is_none(), "{version}");
+    }
+}
+
+#[tokio::test]
+async fn a_release_not_signed_by_the_key_for_its_own_version_is_refused() {
+    let (server, key, other) = (Server::start().await, Key::new(), Key::new());
+    let new = archive(&says("99.1.0"));
+    let cases = [
+        ("another key", other.sign(&new, "99.1.0"), new.clone(), "not signed by KRNL's release key"),
+        ("an older release announced as this one", key.sign(&new, "99.0.0"), new.clone(), "is for version 99.0.0"),
+        ("no version", key.sign_with(&new, "timestamp:1762400000\tfile:krnld.tar.gz"), new.clone(), "does not say"),
+        ("changed after signing", key.sign(&new, "99.1.0"), archive(&says("99.1.0 and more")), "not signed"),
+        ("not a signature", b64("hello".into()), new.clone(), "not a minisign signature"),
+    ];
+    for (what, signature, served, says) in cases {
+        let source = server.announce("99.1.0", served, signature, &key);
+        let release = update::check(&source, &update::running()).await.unwrap().unwrap();
+        let e = release.fetch(&source).await.expect_err(what);
+        assert!(format!("{e:#}").contains(says), "{what}: {e:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_krnld_that_does_not_run_here_as_its_version_changes_nothing() {
+    let here = Installed::new();
+    for binary in [says("1.0.0"), b"\x7fELF not really".to_vec(), b"#!/bin/sh\nexit 3\n".to_vec()] {
+        let e = update::put(&here.exe, &binary, &v("99.1.0")).unwrap_err();
+        assert!(format!("{e:#}").contains("does not run here") || format!("{e:#}").contains("could not run"), "{e:#}");
+        assert!(here.is_old(), "{:?}", here.files());
+    }
+}
+
+#[tokio::test]
+async fn a_krnld_takes_a_release_once_no_session_is_running_and_starts_none_meanwhile() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let busy = common::shell(&c, "sleep 60").await;
+    let taking = tokio::spawn({
+        let (daemon, exe) = (m.daemon.clone(), here.exe.clone());
+        async move { update::take(&daemon, &source, &exe).await }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!taking.is_finished() && here.is_old(), "it waits while a session runs");
+    c.request(json!({ "t": "end", "session": busy })).await.unwrap();
+    let (version, held) =
+        tokio::time::timeout(Duration::from_secs(30), taking).await.unwrap().unwrap().unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.1.0"));
+    let refused = c.request(json!({ "t": "spawn", "kind": "shell", "args": ["-c", "true"], "cols": 80, "rows": 24 }));
+    let e = refused.await.unwrap_err();
+    assert!(
+        matches!(&e, ClientError::Refused(p) if p.code == Code::Busy && p.message.contains("being replaced")),
+        "{e}"
+    );
+    drop(held);
+    common::shell(&c, "true").await;
+}
+
+// The krnld it runs reaches this test's server, so the server needs a thread of its own while the
+// test waits for that krnld.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn krnld_update_checks_and_takes_only_releases_signed_by_krnls_key() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let krnld = |args: &[&str]| std::process::Command::new(&here.exe).args(args).output().unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_krnld"), &here.exe).unwrap();
+    let before = std::fs::read(&here.exe).unwrap();
+    let running = update::running().to_string();
+    let current = server.release(&running, &says(&running), &key);
+    let out = krnld(&["update", "--check", "--from", &current.manifest]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("is up to date"), "{out:?}");
+    let newer = server.release("99.1.0", &says("99.1.0"), &key);
+    let out = krnld(&["update", "--check", "--from", &newer.manifest]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("krnld 99.1.0 is out"), "{out:?}");
+    let out = krnld(&["update", "--name", &common::service_name("update"), "--from", &newer.manifest]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not signed by KRNL's release key"), "{out:?}");
+    assert!(std::fs::read(&here.exe).unwrap() == before && here.files() == ["krnld"], "it changed nothing");
+}
+
+#[test]
+fn a_krnld_that_cannot_be_written_beside_is_left_as_it_was() {
+    let here = Installed::new();
+    std::fs::set_permissions(&here.dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let e = update::put(&here.exe, &says("99.1.0"), &v("99.1.0"));
+    std::fs::set_permissions(&here.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // SAFETY: geteuid has no preconditions. Root writes anywhere, so there it proves nothing.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(format!("{:#}", e.unwrap_err()).contains("could not write beside"));
+    }
+    assert!(here.is_old());
+}

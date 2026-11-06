@@ -27,6 +27,20 @@ pub struct Service {
 }
 
 /// What the service manager says of a service.
+/// What an installed definition runs: a krnld, and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl Definition {
+    /// The value it gives `flag`, as `--socket` in `serve --socket S`.
+    pub fn arg(&self, flag: &str) -> Option<&str> {
+        self.args.iter().position(|a| a == flag).and_then(|i| self.args.get(i + 1)).map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub file: PathBuf,
@@ -48,6 +62,8 @@ impl Service {
         }
         let args = vec![
             "serve".into(),
+            "--name".into(),
+            name.into(),
             "--socket".into(),
             plain_path(&dirs.socket)?,
             "--state".into(),
@@ -124,9 +140,9 @@ impl Service {
         )
     }
 
-    /// The arguments the installed definition runs krnld with, if one is installed. Refuses a
-    /// file at that place that krnld did not write.
-    pub fn installed(&self) -> anyhow::Result<Option<Vec<String>>> {
+    /// What the installed definition runs, if one is installed. Refuses a file at that place that
+    /// krnld did not write.
+    pub fn installed(&self) -> anyhow::Result<Option<Definition>> {
         let file = self.file()?;
         let text = match std::fs::read_to_string(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -141,7 +157,10 @@ impl Service {
             text.lines().find_map(|l| l.strip_prefix("ExecStart=")).and_then(systemd_words)
         };
         match words {
-            Some(words) if !words.is_empty() => Ok(Some(words[1..].to_vec())),
+            Some(mut words) if !words.is_empty() => {
+                let program = words.remove(0).into();
+                Ok(Some(Definition { program, args: words }))
+            }
             _ => bail!("could not read what {} runs", file.display()),
         }
     }
@@ -503,7 +522,7 @@ mod tests {
     #[test]
     fn a_service_serves_the_folders_chosen_when_it_was_installed() {
         let s = Service::new("krnld-2", "/opt/krnld".into(), &dirs("/srv/k")).unwrap();
-        assert_eq!(s.args, ["serve", "--socket", "/srv/k/krnld.sock", "--state", "/srv/k/state"]);
+        assert_eq!(s.args, ["serve", "--name", "krnld-2", "--socket", "/srv/k/krnld.sock", "--state", "/srv/k/state"]);
         assert_eq!(s.label(), "studio.krnl.krnld-2");
     }
 

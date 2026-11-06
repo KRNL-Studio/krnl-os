@@ -9,6 +9,7 @@
 //! krnld end <session>
 //! krnld service install|uninstall|status [--name krnld-N] [--force]
 //! krnld install --ssh HOST [--trust FINGERPRINT] [--binary FILE] [--force]
+//! krnld update [--check] [--name krnld-N] [--force] [--from URL]
 //! krnld version
 //! ```
 //! `service install` makes this krnld the person's own service (systemd --user on Linux, launchd
@@ -16,6 +17,11 @@
 //! machine and does the same there. They and `service uninstall` refuse to replace or stop a
 //! krnld that is running sessions, since they would end, unless given `--force`, and the krnld
 //! starts no new session meanwhile. `--name` runs a second service beside the first.
+//! `update` puts KRNL's newest signed release in place of this krnld and restarts the service
+//! that runs it, if one does; `--check` only says whether there is one, and `--from` reads the
+//! release manifest at another address, still taking only releases signed by KRNL's key. A
+//! service's krnld also updates itself: it looks every 6 hours, and takes a release once no
+//! session is running.
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
 //! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
 //! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
@@ -59,7 +65,7 @@ impl Args {
                     break;
                 }
                 "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
-                "--watch" | "--force" => a.flags.push((arg, None)),
+                "--watch" | "--force" | "--check" => a.flags.push((arg, None)),
                 f if f.starts_with("--") => {
                     let value = it.next().with_context(|| format!("{f} needs a value"))?;
                     a.flags.push((arg, Some(value)));
@@ -125,8 +131,23 @@ mod unix {
         match word {
             "serve" => {
                 let daemon = krnld::daemon::Daemon::open(&dirs.state)?;
+                // A service's krnld keeps itself current (its definition names the service); one
+                // started by hand or by a test does not.
+                let exe = this_krnld();
+                let updates = async {
+                    match (a.flag("--name"), &exe) {
+                        (Some(_), Ok(exe)) => {
+                            krnld::update::keep_current(&daemon, &krnld::update::Source::krnl(), exe).await
+                        }
+                        _ => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
-                    r = krnld::daemon::listen(daemon, &dirs.socket) => r,
+                    r = krnld::daemon::listen(daemon.clone(), &dirs.socket) => r,
+                    (version, _held) = updates => {
+                        tracing::info!("krnld {version} is in place; stopping so the service starts it");
+                        std::process::exit(RESTART)
+                    }
                     _ = tokio::signal::ctrl_c() => Ok(()),
                 }
             }
@@ -175,6 +196,7 @@ mod unix {
                 attach(c, id, a.has("--watch"), a.flag("--from").unwrap_or("screen")).await
             }
             "service" => service(a, &dirs).await,
+            "update" => update(a).await,
             "install" => {
                 let machine = a.flag("--ssh").context("install needs --ssh HOST: the machine to install krnld on")?;
                 let o = krnld::install::Install {
@@ -204,10 +226,75 @@ mod unix {
         }
     }
 
+    /// How a service's krnld exits once a new krnld is in place, for its service manager to start
+    /// that one: the runner's restart code.
+    const RESTART: i32 = 75;
+
+    /// Where this krnld's own binary is.
+    fn this_krnld() -> anyhow::Result<PathBuf> {
+        let program = std::env::current_exe().context("could not tell where this krnld is")?;
+        Ok(program.canonicalize().unwrap_or(program))
+    }
+
+    /// `krnld update`: KRNL's newest release in place of this krnld, then the service that runs
+    /// this krnld, if one does, restarted on it through the new krnld's own `service install`.
+    /// Like `service install`, it refuses to replace a krnld running sessions unless `--force`,
+    /// and that krnld starts none meanwhile. Nothing changes until the release is checked.
+    async fn update(a: &Args) -> anyhow::Result<()> {
+        use krnld::update::{Source, MANIFEST_URL, PUBLIC_KEY};
+        let source = Source { manifest: a.flag("--from").unwrap_or(MANIFEST_URL).into(), key: PUBLIC_KEY.into() };
+        let running = krnld::update::running();
+        let Some(release) = krnld::update::check(&source, &running).await? else {
+            println!("krnld {running} is up to date.");
+            return Ok(());
+        };
+        if a.has("--check") {
+            println!("krnld {} is out; this is {running}. krnld update puts it in.", release.version);
+            return Ok(());
+        }
+        let exe = this_krnld()?;
+        let name = a.flag("--name").unwrap_or("krnld");
+        let installed = krnld::service::Service::new(name, exe.clone(), &Dirs::for_user()?)?.installed()?;
+        let binary = release.fetch(&source).await?;
+        let force = a.has("--force");
+        let restart = match installed.as_ref().filter(|d| d.program == exe) {
+            Some(d) => {
+                let what = |flag: &str| {
+                    d.arg(flag).map(String::from).with_context(|| format!("the {name} service names no {flag}"))
+                };
+                Some((what("--socket")?, what("--state")?))
+            }
+            None => None,
+        };
+        let _held = match &restart {
+            Some((socket, _)) => hold(&[PathBuf::from(socket)], force).await?,
+            None => Vec::new(),
+        };
+        let (to, version) = (exe.clone(), release.version.clone());
+        tokio::task::spawn_blocking(move || krnld::update::put(&to, &binary, &version)).await??;
+        println!("krnld {} is at {}.", release.version, exe.display());
+        match (restart, installed) {
+            (Some((socket, state)), _) => {
+                let mut args = vec!["service", "install", "--name", name, "--socket", &socket, "--state", &state];
+                if force {
+                    args.push("--force");
+                }
+                let done = tokio::process::Command::new(&exe).args(&args).status().await?;
+                if !done.success() {
+                    bail!("the {name} service did not restart on it; run krnld service install --name {name}");
+                }
+            }
+            (None, Some(d)) => {
+                println!("The {name} service runs {}, not this krnld, so it is as it was.", d.program.display())
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     async fn service(a: &Args, dirs: &Dirs) -> anyhow::Result<()> {
         let name = a.flag("--name").unwrap_or("krnld");
-        let program = std::env::current_exe().context("could not tell where this krnld is")?;
-        let program = program.canonicalize().unwrap_or(program);
+        let program = this_krnld()?;
         let dirs = Dirs { socket: std::path::absolute(&dirs.socket)?, state: std::path::absolute(&dirs.state)? };
         let dirs = &dirs;
         let s = krnld::service::Service::new(name, program, dirs)?;
@@ -286,8 +373,8 @@ mod unix {
     /// The socket of the krnld the installed service runs, if one is installed, as its definition
     /// names it (`--socket`), whatever this process's environment would choose.
     fn serving(s: &krnld::service::Service) -> anyhow::Result<Option<PathBuf>> {
-        let Some(args) = s.installed()? else { return Ok(None) };
-        match args.iter().position(|a| a == "--socket").and_then(|i| args.get(i + 1)) {
+        let Some(d) = s.installed()? else { return Ok(None) };
+        match d.arg("--socket") {
             Some(socket) => Ok(Some(socket.into())),
             None => bail!("could not tell which socket {} serves", s.file()?.display()),
         }

@@ -28,4 +28,16 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa"]
 hmac = "0.13"
 sha1 = "0.11"
 data-encoding = "2.3"
+# Self-update from signed releases (src/update.rs), with what the desktop app's updater uses:
+# reqwest on rustls with ring, minisign signatures, gzipped tar archives.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+minisign-verify = "0.3"
+semver = "1"
+base64.workspace = true
+tar = "0.4"
+flate2 = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+minisign = "0.7"
 
