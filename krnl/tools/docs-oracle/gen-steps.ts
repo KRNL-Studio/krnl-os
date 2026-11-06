@@ -42,8 +42,8 @@ textProto.withText = function (this: Node, text: string) {
   return withText.call(this, text);
 };
 
-const MAX_JSON_DEPTH = 1024; // krnl-docs' MAX_STORED_JSON_DEPTH
-const MAX_NESTING = 512; // krnl-docs' MAX_STEPS_DOC_NESTING
+const MAX_JSON_DEPTH = 512; // krnl-docs' MAX_STORED_JSON_DEPTH
+const MAX_NESTING = 256; // krnl-docs' MAX_STEPS_DOC_NESTING
 const MAX_SIZE = 1 << 22; // krnl-docs' MAX_STEPS_DOC_SIZE
 
 /** How deep JSON text nests, counted as krnl-docs counts it (brackets outside strings). */
@@ -764,7 +764,7 @@ function chain(levels: number, id: string): any {
 record('a chain 100 blocks deep', plain, [j(insertBlocks([chain(100, 'c')]))]);
 record('a chain 300 blocks deep', plain, [j(insertBlocks([chain(300, 'c')]))]);
 {
-  // Chains of 100 blocks put each inside the last, past 512 levels, and the last taken off again.
+  // Chains of 100 blocks put each inside the last, past MAX_NESTING levels, and the last taken off again.
   const steps: string[] = [];
   let doc = docs[plain];
   let deepest = 1;

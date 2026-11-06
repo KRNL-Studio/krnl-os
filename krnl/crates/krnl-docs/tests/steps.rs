@@ -21,12 +21,12 @@ fn message(e: AppError) -> String {
     }
 }
 
-/// What krnl-docs refuses that today accepts, as gen-steps.ts marks each case today accepts:
+/// What krnl-docs refuses that today accepts (KOB-300), as gen-steps.ts marks each case today accepts:
 /// - `surrogate`: text cut through a surrogate pair, or a step holding half of one, which a Rust
 ///   string cannot hold;
 /// - `fractional`: a position or open depth that is not a whole number below 2^53;
 /// - `infinite`: a number past the largest double, which JSON.parse reads as Infinity;
-/// - `nesting`: a step, or the page it makes, nesting deeper than 1,024 levels of JSON;
+/// - `nesting`: a step, or the page it makes, nesting deeper than `MAX_STORED_JSON_DEPTH` levels of JSON;
 /// - `deep`: a page nested deeper than `MAX_STEPS_DOC_NESTING` on the way;
 /// - `large`: a page larger than `MAX_STEPS_DOC_SIZE` on the way.
 const REFUSED: [&str; 6] = ["surrogate", "fractional", "infinite", "nesting", "deep", "large"];
