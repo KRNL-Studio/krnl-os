@@ -28,8 +28,6 @@ pub const FUNCTIONS: Functions = &[
     ("workspaces:create", Run::Mutation(workspaces_create)),
     ("projects:create", Run::Mutation(projects_create)),
     ("members:mentionable", Run::Query(members_mentionable)),
-    // A list that is empty in a local workspace: the issue pages' saved views.
-    ("issueViews:list", Run::Query(issue_views_list)),
 ];
 
 const COLORS: [&str; 8] = ["#4f46e5", "#0e7490", "#15803d", "#b45309", "#be123c", "#7e22ce", "#1d4ed8", "#9f1239"];
@@ -374,31 +372,6 @@ pub fn members_mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         }
     }
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
-}
-
-/// A list that is empty in a local workspace, after the caller's membership is checked so a
-/// stranger learns nothing.
-fn nothing_listed(ctx: &Ctx, r: &Read, workspace_id: &str) -> Reply {
-    let Some((_, me)) = seen_member(ctx, r, workspace_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    Ok(me.map(|_| json!([])))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProjectArgs {
-    project_id: String,
-}
-
-/// issueViews:list: my saved views of a project's issues, which this store has no table for yet.
-pub fn issue_views_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let ProjectArgs { project_id } = args(a)?;
-    id_arg(&project_id, Table::Projects, "projectId")?;
-    let Some(project) = r.get(Table::Projects, &project_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    nothing_listed(ctx, r, str_of(&project, "workspaceId"))
 }
 
 #[cfg(test)]
