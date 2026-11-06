@@ -310,8 +310,11 @@ fn start_action(app: &Arc<App>, id: &str, name: &str, f: functions::Action, args
     }
     let (thread_app, thread_id, thread_name) = (app.clone(), id.to_owned(), name.to_owned());
     let spawned = std::thread::Builder::new().name(format!("job {name}")).spawn(move || {
-        // Its mutations announce themselves as each commits (`ActionCtx::write`).
-        let result = f(&ActionCtx::new(&thread_app, None), args);
+        // Its mutations announce themselves as each commits (`ActionCtx::write`). One that panics
+        // fails, and gives its place back, like one that returns an error.
+        let ran =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&ActionCtx::new(&thread_app, None), args)));
+        let result = ran.unwrap_or_else(|_| Err(AppError::Internal(anyhow!("the action panicked"))));
         finish(&thread_app, &thread_id, &thread_name, result.map(|_| ()), "inProgress");
         give_back(&thread_app);
     });
