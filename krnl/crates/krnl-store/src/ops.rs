@@ -38,6 +38,10 @@ impl Op {
 
 impl<'c> Write<'c> {
     pub(crate) fn log(&self, hlc: &Hlc, table: Table, id: &str, field: &str, value: Option<&Value>) -> Result<()> {
+        // A local table's rows are this device's own (`Table::is_local`): nothing to send.
+        if table.is_local() {
+            return Ok(());
+        }
         self.conn
             .prepare_cached("insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, ?4, ?5)")?
             .execute(rusqlite::params![hlc.encode(), table.number(), id, field, value.map(|v| v.to_string())])?;
@@ -50,7 +54,8 @@ impl<'c> Write<'c> {
         for op in ops {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;
             self.store.clock.lock().unwrap().observe(hlc);
-            let Some(table) = Table::from_number(op.table) else { continue };
+            // A change to a local table never comes from another device; one that claims to is dropped.
+            let Some(table) = Table::from_number(op.table).filter(|t| !t.is_local()) else { continue };
             // Already here (sent twice, or came back by another path).
             let seen: Option<i64> = self
                 .conn

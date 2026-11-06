@@ -362,8 +362,7 @@ let failure = null;
 
 /** Fail if the UI crashed: an error boundary in the window caught an error, which the core logs
     (krnl-api's /api/client-error). The core answering is not enough; the page has to work too.
-    Only --installed checks it for now: a first launch crashes about one time in six until KOB-236
-    is fixed, and the write-restart run is on every pull request. */
+    Every launch is checked, just before it quits. */
 function uiCaught(run) {
   const crash = run.lines.find((l) => l.includes('krnl::client'));
   if (!crash) return;
@@ -433,6 +432,9 @@ async function writeRestartReadBack() {
   report.before = await readBack(first, wrote);
   console.log(`wrote a workspace, a project, an issue and a message in #general; read back before quitting: ${JSON.stringify(report.before)}`);
 
+  // A crash reaches the core a moment after the page fails, as in openInstalled.
+  await pause(2000);
+  uiCaught(first);
   await quit(first);
   const second = await launch('second');
   report.launches.push({ url: second.url, marks: second.marks });
@@ -441,6 +443,8 @@ async function writeRestartReadBack() {
 
   report.after = await readBack(second, wrote);
   console.log(`read back after the restart: ${JSON.stringify(report.after)}`);
+  await pause(2000);
+  uiCaught(second);
   await quit(second);
 
   const b = report.before;

@@ -8,7 +8,9 @@
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
 //! The UI talks to the core the way it talks to today's backend; it has no Tauri commands, so a
-//! page in the window can do nothing a page in a browser holding the token could not.
+//! page in the window can do nothing a page in a browser holding the token could not. The updater
+//! and dialog plugins add commands, but no capability grants them to a window (there is no
+//! `capabilities/` folder), so only the Rust side calls them (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -27,6 +29,8 @@ use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+mod update;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
 // is for the side-by-side check only (krnl-api's `test-identities` feature).
@@ -170,6 +174,8 @@ fn main() -> Result<()> {
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |tauri_app| {
             tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
             let profile = key_profile()?;
@@ -216,6 +222,7 @@ fn main() -> Result<()> {
                 open_window(&handle, n, &origin, &script, started)?;
             }
             tauri_app.manage(app);
+            update::check_in_background(handle);
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -1,0 +1,708 @@
+//! hub/convex/agentApi.test.ts, for the actions ported so far (checkin, messages, issues), and the
+//! dispatcher in front of them. Rows the core has no function for yet (keys, access changes, inbox
+//! entries) are put in the store as today's functions write them, as the TypeScript tests do with
+//! `t.run`.
+
+use std::sync::Arc;
+
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::{Doc, Store};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::access::Perms;
+use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply};
+use crate::functions::{self as f, fields, Run};
+use crate::rpc::Ctx;
+use crate::{App, Identity};
+
+/// The app on a new database, for tests here and in the modules beside this one (agents.rs).
+pub(crate) struct World {
+    pub(crate) app: Arc<App>,
+}
+
+/// A workspace the app's person owns, with their member row.
+pub(crate) struct Studio {
+    pub(crate) ws: String,
+    pub(crate) owner: String,
+}
+
+fn perms(chat: &str, issues: &str, docs: &str, boards: &str, agents: &str) -> Value {
+    json!({ "chat": chat, "issues": issues, "docs": docs, "boards": boards, "agents": agents })
+}
+
+pub(crate) fn sha256(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+impl World {
+    pub(crate) fn new(name: &str) -> World {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("krnl-agent-{}-{name}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
+        World { app: Arc::new(App::new(store, me, None)) }
+    }
+
+    pub(crate) fn put(&self, table: Table, v: Value) -> String {
+        self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
+    }
+
+    pub(crate) fn patch(&self, table: Table, id: &str, v: Value) {
+        self.app.store.write(|w| w.patch(table, id, fields(v)).map(|_| ())).unwrap();
+    }
+
+    pub(crate) fn first(&self, table: Table, eq: &[(&str, Value)]) -> Option<Doc> {
+        self.app.store.read(|r| r.first(table, eq)).unwrap()
+    }
+
+    pub(crate) fn id_of(&self, table: Table, eq: &[(&str, Value)]) -> String {
+        self.first(table, eq).unwrap()["_id"].as_str().unwrap().to_owned()
+    }
+
+    /// A function the UI calls, as the app's own person.
+    pub(crate) fn ui(&self, path: &str, args: Value) -> Value {
+        let ctx = Ctx::new(&self.app, &self.app.identity);
+        match f::find(path, "mutation").or_else(|| f::find(path, "query")).expect(path) {
+            Run::Mutation(m) => self.app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)).unwrap(),
+            Run::Query(q) => {
+                self.app.store.read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from)).unwrap()
+            }
+            // Only a mutation or a query is looked for above.
+            Run::Action(_) => unreachable!("{path} is an action"),
+        }
+    }
+
+    pub(crate) fn studio(&self, name: &str) -> Studio {
+        self.ui("users:ensure", json!({}));
+        let ws = self.ui("workspaces:create", json!({ "name": name })).as_str().unwrap().to_owned();
+        let owner = self.id_of(Table::Members, &[("workspaceId", json!(ws)), ("role", json!("owner"))]);
+        Studio { ws, owner }
+    }
+
+    pub(crate) fn project(&self, s: &Studio, name: &str) -> String {
+        self.ui("projects:create", json!({ "workspaceId": s.ws, "name": name })).as_str().unwrap().to_owned()
+    }
+
+    /// The secret `key` makes for a label.
+    pub(crate) fn raw_key(&self, label: &str) -> String {
+        format!("atlas_{}", sha256(&format!("{label}{}", self.app.token)))
+    }
+
+    /// keys.ts `create`: a device key with every level, as its hash.
+    pub(crate) fn key(&self, s: &Studio, label: &str) -> (String, String) {
+        let key = self.raw_key(label);
+        let id = self.put(
+            Table::ApiKeys,
+            json!({ "workspaceId": s.ws, "label": label, "tokenHash": sha256(&key), "hint": &key[key.len() - 4..],
+                    "perms": Perms::ALL_EDIT, "createdBy": s.owner, "revoked": false }),
+        );
+        (id, sha256(&key))
+    }
+
+    /// `internal.agentApi.call`.
+    pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
+        let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+        let ctx = Ctx::new(&self.app, &nobody);
+        let call = Call { token_hash, agent, action, args: &args, session_id: None };
+        let ran = self.app.store.write(|w| Ok(handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner)));
+        ran.unwrap()
+    }
+
+    pub(crate) fn ok(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Value {
+        self.call(token_hash, agent, action, args).unwrap_or_else(|e| panic!("{action}: {e}"))
+    }
+
+    pub(crate) fn member(&self, s: &Studio, name: &str) -> String {
+        self.id_of(Table::Members, &[("workspaceId", json!(s.ws)), ("name", json!(name))])
+    }
+
+    pub(crate) fn channel(&self, s: &Studio, project: Option<&str>) -> String {
+        self.id_of(Table::Channels, &[("workspaceId", json!(s.ws)), ("projectId", json!(project))])
+    }
+
+    /// members.ts `setAccessFor`, without the decider check: the member's grant there, set or removed.
+    pub(crate) fn set_access(&self, member: &str, project: Option<&str>, perms: Value) {
+        let grant = self.first(Table::Grants, &[("memberId", json!(member)), ("projectId", json!(project))]);
+        let ws = self.app.store.read(|r| r.get(Table::Members, member)).unwrap().unwrap()["workspaceId"].clone();
+        self.app
+            .store
+            .write(|w| {
+                match (grant, perms.is_null()) {
+                    (Some(g), true) => {
+                        w.delete(Table::Grants, g["_id"].as_str().unwrap())?;
+                    }
+                    (Some(g), false) => {
+                        w.patch(Table::Grants, g["_id"].as_str().unwrap(), fields(json!({ "perms": perms })))?;
+                    }
+                    (None, true) => {}
+                    (None, false) => {
+                        let mut g = json!({ "workspaceId": ws, "memberId": member, "perms": perms });
+                        if let Some(p) = project {
+                            g["projectId"] = json!(p);
+                        }
+                        w.insert(Table::Grants, fields(g))?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// messages.ts `send`, then `tellMentioned` for each member named, as the inbox port will.
+    pub(crate) fn send(&self, s: &Studio, channel: &str, body: &str, told: &[&str]) -> String {
+        let id = self.ui("messages:send", json!({ "channelId": channel, "body": body })).as_str().unwrap().to_owned();
+        for to in told {
+            self.put(
+                Table::Notifications,
+                json!({ "recipientId": to, "workspaceId": s.ws, "kind": "mention", "actorId": s.owner,
+                        "title": "Rohit mentioned you", "preview": body.chars().take(140).collect::<String>(),
+                        "messageId": id, "channelId": channel }),
+            );
+        }
+        id
+    }
+
+    /// issues.ts `create`, then `tellAssignee`, as the inbox port will.
+    pub(crate) fn issue(&self, s: &Studio, args: Value) -> Value {
+        let made = self.ui("issues:create", args.clone());
+        if let Some(to) = args["assigneeId"].as_str() {
+            self.put(
+                Table::Notifications,
+                json!({ "recipientId": to, "workspaceId": s.ws, "kind": "assigned", "actorId": s.owner,
+                        "title": format!("{} {}", made["key"].as_str().unwrap(), args["title"].as_str().unwrap()),
+                        "preview": "Rohit assigned this to you", "issueId": made["id"] }),
+            );
+        }
+        made
+    }
+
+    pub(crate) fn dispatch(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Reply {
+        let arg_keys = args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default();
+        dispatch(
+            &self.app,
+            &Dispatch { token_hash, agent, action, args: &args, arg_keys, grant_token_hash: None, session: None },
+        )
+    }
+}
+
+pub(crate) fn message(e: AppError) -> String {
+    match e {
+        AppError::App { message, .. } => message,
+        other => panic!("not an app error: {other:?}"),
+    }
+}
+
+fn titles(v: &Value) -> Vec<&str> {
+    v["issues"].as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap()).collect()
+}
+
+// TS: agentApi.test.ts:6
+#[test]
+fn an_agent_key_creates_its_member_and_revocation_stops_later_calls() {
+    let w = World::new("revoke");
+    let s = w.studio("Atlas");
+    let (id, key) = w.key(&s, "Test device");
+    assert!(message(w.call("invalid", "codex@test", "checkin", json!({})).unwrap_err()).contains("not valid"));
+
+    let first = w.ok(&key, "codex@test", "checkin", json!({ "doing": "testing" }));
+    assert_eq!((first["you"].as_str(), first["workspace"].as_str()), (Some("codex@test"), Some("Atlas")));
+    let named = w.app.store.read(|r| r.count(Table::Members, &[("name", json!("codex@test"))])).unwrap();
+    assert_eq!(named, 1);
+
+    let (_, other) = w.key(&s, "Other device");
+    let refused = message(w.call(&other, "codex@test", "checkin", json!({})).unwrap_err());
+    assert!(refused.contains("belongs to another key"), "{refused}");
+
+    // keys.ts `revoke`.
+    w.patch(Table::ApiKeys, &id, json!({ "revoked": true }));
+    assert!(message(w.call(&key, "codex@test", "checkin", json!({})).unwrap_err()).contains("not valid"));
+}
+
+// TS: agentApi.test.ts:35. Priya's workspace is put in the store as workspaces.create makes it, with a
+// project in it, since this core serves one person.
+#[test]
+fn a_key_cannot_impersonate_a_person_or_read_another_workspace() {
+    let w = World::new("person");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let refused = message(w.call(&key, "Rohit", "checkin", json!({})).unwrap_err());
+    assert!(refused.contains("person here"), "{refused}");
+
+    let priya = w.put(Table::Users, json!({ "tokenIdentifier": "test|priya", "name": "Priya" }));
+    let private = w.put(Table::Workspaces, json!({ "name": "Private", "color": "#000", "createdBy": priya }));
+    w.put(
+        Table::Members,
+        json!({ "workspaceId": private, "kind": "human", "userId": priya, "name": "Priya", "role": "owner" }),
+    );
+    w.put(
+        Table::Projects,
+        json!({ "workspaceId": private, "name": "Secret", "key": "SEC", "color": "#111", "status": "active",
+                "nextIssueNumber": 1, "order": 1 }),
+    );
+    assert_eq!(w.ok(&key, "codex@test", "projects", json!({})), json!([]));
+}
+
+// TS: agentApi.test.ts:134, for `messages`: posting as an agent and the live feed are not ported
+// yet, so the owner posts the mentions.
+#[test]
+fn messages_show_mentioned_names_and_leave_them_out_when_there_are_none() {
+    let w = World::new("mentions");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let codex = w.member(&s, "codex@test");
+    let general = w.channel(&s, None);
+    let mentioned = w.send(&s, &general, &format!("<@{codex}> please reply, <@{codex}>"), &[]);
+    let unrelated = w.send(&s, &general, "Just a note", &[]);
+    let rows = w.ok(&key, "codex@test", "messages", json!({}));
+    let find = |id: &str| rows.as_array().unwrap().iter().find(|m| m["id"] == json!(id)).unwrap().clone();
+    let m = find(&mentioned);
+    assert_eq!(m["mentions"], json!(["codex@test"]));
+    assert_eq!(m["text"], json!("@codex@test please reply, @codex@test"));
+    assert!(find(&unrelated).get("mentions").is_none());
+}
+
+// TS: agentApi.test.ts:151
+#[test]
+fn checkin_gives_a_compact_inbox_and_issue_summaries_with_full_on_request() {
+    let w = World::new("compact");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    w.ok(&key, "claude@test", "checkin", json!({ "doing": "Testing" }));
+    let agent = w.member(&s, "codex@test");
+    let other = w.member(&s, "claude@test");
+    let channel = w.channel(&s, Some(&vale));
+    let text = "Please investigate. ".repeat(60);
+    let message_id = w.send(&s, &channel, &format!("<@{agent}> {text}"), &[&agent]);
+    let unrelated = w.send(&s, &channel, &format!("<@{other}> For somebody else"), &[&other]);
+    let issue = w.issue(
+        &s,
+        json!({ "projectId": vale, "title": "Fix login", "description": text, "priority": 2, "assigneeId": agent }),
+    );
+    w.issue(&s, json!({ "projectId": vale, "title": "Already done", "status": "done", "assigneeId": agent }));
+
+    let compact = w.ok(&key, "codex@test", "checkin", json!({}));
+    let waiting = compact["waiting"].as_array().unwrap();
+    let inbox = waiting.iter().find(|n| n["message"]["id"] == json!(message_id)).unwrap();
+    let shown = inbox["message"]["text"].as_str().unwrap();
+    assert_eq!(shown.encode_utf16().count(), 401);
+    assert!(shown.contains("@codex@test") && shown.ends_with('…'), "{shown}");
+    assert!(inbox.get("text").is_none());
+    assert!(!waiting.iter().any(|n| n["message"]["id"] == json!(unrelated)));
+    let summary = json!({ "id": issue["id"], "title": "Fix login", "status": "todo", "priority": 2 });
+    assert_eq!(compact["yourIssues"], json!([summary]));
+    assert_eq!(waiting.iter().find(|n| n["issue"]["id"] == issue["id"]).unwrap()["issue"], summary);
+    assert!(compact.get("otherAgents").is_none() && compact.get("howTo").is_none());
+
+    let full = w.ok(&key, "codex@test", "checkin", json!({ "full": true }));
+    let waiting = full["waiting"].as_array().unwrap();
+    let detailed = waiting.iter().find(|n| n["message"]["id"] == json!(message_id)).unwrap();
+    assert_eq!(detailed["message"]["text"], json!(format!("@codex@test {}", text.trim_end())));
+    assert!(detailed["text"].as_str().is_some_and(|t| !t.is_empty()));
+    let mine = &full["yourIssues"][0];
+    for (k, v) in [
+        ("id", issue["id"].clone()),
+        ("title", json!("Fix login")),
+        ("status", json!("todo")),
+        ("priority", json!(2)),
+        ("key", json!("VAL-1")),
+        ("description", json!(text)),
+        ("assignee", json!("codex@test")),
+    ] {
+        assert_eq!(mine[k], v, "{k}");
+    }
+    assert_eq!(waiting.iter().find(|n| n["issue"]["id"] == issue["id"]).unwrap()["issue"]["description"], json!(text));
+    let others = full["otherAgents"].as_array().unwrap();
+    assert!(others.iter().any(|a| a["agent"] == "claude@test" && a["doing"] == "Testing"), "{others:?}");
+    assert!(full["howTo"].as_str().unwrap().contains("done"));
+}
+
+// TS: agentApi.test.ts:195
+#[test]
+fn checkin_stops_showing_issues_and_mentions_the_agent_can_no_longer_see() {
+    let w = World::new("sec3");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    let channel = w.channel(&s, Some(&vale));
+    w.issue(&s, json!({ "projectId": vale, "title": "Fix login", "assigneeId": agent }));
+    w.send(&s, &channel, &format!("<@{agent}> look at the login secret"), &[&agent]);
+
+    let before = w.ok(&key, "codex@test", "checkin", json!({ "full": true }));
+    assert_eq!(before["yourIssues"].as_array().unwrap().len(), 1);
+    let mut kinds: Vec<&str> =
+        before["waiting"].as_array().unwrap().iter().map(|n| n["kind"].as_str().unwrap()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["assigned", "mention"]);
+
+    w.set_access(&agent, None, perms("none", "none", "none", "none", "none"));
+    let after = w.ok(&key, "codex@test", "checkin", json!({ "full": true }));
+    assert_eq!(after["yourIssues"], json!([]));
+    assert_eq!(after["waiting"], json!([]));
+}
+
+// TS: agentApi.test.ts:247
+#[test]
+fn the_issue_list_is_not_crowded_out_by_issues_the_agent_cannot_see() {
+    let w = World::new("sec13a");
+    let s = w.studio("Atlas");
+    let hidden = w.project(&s, "Aardvark");
+    let open = w.project(&s, "Beacon");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    w.app
+        .store
+        .write(|wr| {
+            for i in 1..=200 {
+                wr.insert(
+                    Table::Issues,
+                    fields(json!({ "workspaceId": s.ws, "projectId": hidden, "number": i, "title": format!("Hidden {i}"),
+                                   "status": "todo", "priority": 0, "creatorId": s.owner, "labels": [], "rank": i * 1024 })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    w.issue(&s, json!({ "projectId": open, "title": "Visible one" }));
+    w.set_access(&agent, None, perms("none", "none", "none", "none", "none"));
+    w.set_access(&agent, Some(&open), perms("view", "view", "view", "view", "none"));
+    assert_eq!(titles(&w.ok(&key, "codex@test", "issues", json!({}))), ["Visible one"]);
+}
+
+// TS: agentApi.test.ts:272
+#[test]
+fn the_issue_list_reaches_a_visible_project_behind_200_hidden_ones() {
+    let w = World::new("sec13b");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    w.app
+        .store
+        .write(|wr| {
+            let mut first = None;
+            for i in 1..=200 {
+                let id = wr.insert(
+                    Table::Projects,
+                    fields(json!({ "workspaceId": s.ws, "name": format!("Hidden {i}"), "key": format!("H{i}"),
+                                   "color": "#777777", "status": "active", "nextIssueNumber": 2, "order": i })),
+                )?;
+                first.get_or_insert(id);
+            }
+            wr.insert(
+                Table::Issues,
+                fields(json!({ "workspaceId": s.ws, "projectId": first, "number": 1, "title": "Hidden one",
+                               "status": "todo", "priority": 0, "creatorId": s.owner, "labels": [], "rank": 1024 })),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let open = w.project(&s, "Beacon");
+    w.issue(&s, json!({ "projectId": open, "title": "Visible one" }));
+    w.set_access(&agent, None, perms("none", "none", "none", "none", "none"));
+    w.set_access(&agent, Some(&open), perms("view", "view", "view", "view", "none"));
+    assert_eq!(titles(&w.ok(&key, "codex@test", "issues", json!({}))), ["Visible one"]);
+}
+
+// TS: agentApi.test.ts:300
+#[test]
+fn the_issue_list_finds_a_projects_issues_for_an_assignee_with_500_elsewhere() {
+    let w = World::new("assignee");
+    let s = w.studio("Atlas");
+    let busy = w.project(&s, "Busy");
+    let target = w.project(&s, "Target");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    w.app
+        .store
+        .write(|wr| {
+            for i in 1..=500 {
+                wr.insert(
+                    Table::Issues,
+                    fields(json!({ "workspaceId": s.ws, "projectId": busy, "number": i, "title": format!("Busy {i}"),
+                                   "status": "todo", "priority": 0, "creatorId": s.owner, "assigneeId": s.owner,
+                                   "labels": [], "rank": i * 1024 })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    w.issue(&s, json!({ "projectId": target, "title": "Wanted", "assigneeId": s.owner }));
+    let found = w.ok(&key, "codex@test", "issues", json!({ "project": "Target", "assignee": "Rohit" }));
+    assert_eq!(titles(&found), ["Wanted"]);
+}
+
+// TS: agentApi.test.ts:363
+#[test]
+fn checkin_lists_a_visible_notice_behind_30_newer_ones_the_agent_cannot_see() {
+    let w = World::new("notices");
+    let s = w.studio("Atlas");
+    let hidden = w.project(&s, "Hidden");
+    let open = w.project(&s, "Open");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    w.set_access(&agent, None, perms("none", "none", "none", "none", "none"));
+    w.set_access(&agent, Some(&open), perms("view", "view", "view", "view", "none"));
+    let seen = w.ui("issues:create", json!({ "projectId": open, "title": "Seen" }));
+    let unseen = w.ui("issues:create", json!({ "projectId": hidden, "title": "Unseen" }));
+    w.put(
+        Table::Notifications,
+        json!({ "workspaceId": s.ws, "recipientId": agent, "kind": "assigned", "title": "Wanted", "issueId": seen["id"] }),
+    );
+    for i in 1..=30 {
+        w.put(
+            Table::Notifications,
+            json!({ "workspaceId": s.ws, "recipientId": agent, "kind": "assigned", "title": format!("Hidden {i}"),
+                    "issueId": unseen["id"] }),
+        );
+    }
+    let waiting = w.ok(&key, "codex@test", "checkin", json!({}))["waiting"].clone();
+    let titles: Vec<&str> = waiting.as_array().unwrap().iter().map(|n| n["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Wanted"]);
+}
+
+// The dispatcher (agentDispatch.ts), in front of every call.
+
+#[test]
+fn a_misspelt_argument_is_refused_before_anything_runs() {
+    let w = World::new("unknown");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let Reply::Refused { code, message, status, .. } =
+        w.dispatch(&key, "codex@test", "issues", json!({ "projekt": "Vale" }))
+    else {
+        panic!("not refused")
+    };
+    assert_eq!((code.as_str(), status), ("bad_request", 400));
+    assert!(message.starts_with("issues does not take \"projekt\". It takes: "), "{message}");
+    // Nothing ran: the agent was not made a member.
+    assert!(w.first(Table::Members, &[("name", json!("codex@test"))]).is_none());
+}
+
+#[test]
+fn a_read_only_key_reads_and_checks_in_but_cannot_change_anything() {
+    let w = World::new("readonly");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    // workspaceKeys.ts: a key for some projects, at one level, with the one agent it speaks as.
+    let (id, key) = w.key(&s, "Reader");
+    w.patch(Table::ApiKeys, &id, json!({ "scope": { "projects": [vale], "level": "read", "expiresAt": 4.0e12 } }));
+    w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "agent", "name": "reader", "role": "member",
+                "agent": { "runtime": "local", "keyId": id, "createdBy": s.owner } }),
+    );
+    let reply = w.dispatch(&key, "codex@test", "checkin", json!({}));
+    assert!(matches!(reply, Reply::Result(_)), "{reply:?}");
+    assert!(matches!(w.dispatch(&key, "codex@test", "issues", json!({})), Reply::Result(_)));
+    let Reply::Refused { code, message, status, .. } = w.dispatch(&key, "codex@test", "post", json!({ "text": "hi" }))
+    else {
+        panic!("not refused")
+    };
+    assert_eq!((code.as_str(), status), ("forbidden", 403));
+    assert_eq!(message, "level: this workspace API key is read-only, so it cannot use post");
+}
+
+#[test]
+fn a_first_read_under_a_new_name_makes_the_member_then_reads() {
+    let w = World::new("firstread");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let Reply::Result(found) = w.dispatch(&key, "codex@test", "issues", json!({})) else { panic!() };
+    assert_eq!(found["issues"], json!([]));
+    assert!(w.first(Table::Members, &[("name", json!("codex@test"))]).is_some());
+}
+
+#[test]
+fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
+    let w = World::new("errors");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let Reply::Refused { code, status, message, .. } = w.dispatch("nope", "codex@test", "checkin", json!({})) else {
+        panic!()
+    };
+    assert_eq!((code.as_str(), status), ("unauthorized", 401), "{message}");
+    let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", "nonsense", json!({})) else {
+        panic!()
+    };
+    assert_eq!((code.as_str(), status), ("bad_request", 400));
+    assert!(message.starts_with("Unknown action \"nonsense\". Known: db_list, db_create,"), "{message}");
+    assert!(message.ends_with(", doc_update, doc_write"), "{message}");
+    let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", "post", json!({ "text": "hi" }))
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (code.as_str(), status, message.as_str()),
+        ("unported", 501, "agentApi:post is not in the desktop app yet")
+    );
+}
+
+#[test]
+fn a_failed_call_gives_its_place_in_the_limit_back() {
+    use super::super::agent_limits::{limit, Limit};
+    let w = World::new("giveback");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    // 121 calls that fail, more than a minute's budget of 120: none of them counts.
+    for _ in 0..121 {
+        assert!(matches!(w.dispatch(&key, "Rohit", "checkin", json!({})), Reply::Refused { status: 409, .. }));
+    }
+    assert!(limit(Limit::AgentWrite, &key).is_ok());
+}
+
+#[test]
+fn an_agent_change_is_announced_to_open_windows() {
+    let w = World::new("announce");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let mut heard = w.app.hub.subscribe();
+    assert!(matches!(w.dispatch(&key, "codex@test", "checkin", json!({})), Reply::Result(_)));
+    assert!(heard.try_recv().is_ok(), "no change was announced");
+}
+
+// The routes, served on a port as the app serves them.
+
+/// One request by hand, as an agent's HTTP client sends it: the status, the headers and the body.
+async fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    (head[9..12].parse().unwrap(), head.to_ascii_lowercase(), body.to_owned())
+}
+
+/// A workspace with a device key, served: the port, the key and the task serving it.
+async fn served(name: &str) -> (u16, String, tokio::task::JoinHandle<()>) {
+    let w = World::new(name);
+    let s = w.studio("Atlas");
+    w.key(&s, "Test device");
+    let key = w.raw_key("Test device");
+    let World { app } = w;
+    let (port, task) = crate::serve(app, 0).await.unwrap();
+    (port, key, task)
+}
+
+#[tokio::test]
+async fn the_agent_route_checks_its_request_as_today() {
+    let (port, key, task) = served("route").await;
+    let bearer = format!("Bearer {key}");
+    let json = ("Content-Type", "application/json");
+    let post = |headers: Vec<(&'static str, String)>, body: &'static str| {
+        let headers: Vec<(&str, String)> = headers;
+        async move {
+            let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            send(port, "POST", "/api/agent", &h, body).await
+        }
+    };
+    let error = |b: &str| serde_json::from_str::<Value>(b).unwrap()["error"].clone();
+
+    let (status, _, body) = post(vec![], r#"{"agent":"codex@test","action":"checkin"}"#).await;
+    assert_eq!(
+        (status, error(&body)["message"].as_str()),
+        (401, Some("Send the key as \"Authorization: Bearer <key>\""))
+    );
+    let (status, _, body) = post(vec![("Authorization", bearer.clone())], "{nope").await;
+    assert_eq!((status, error(&body)), (400, json!({ "code": "bad_request", "message": "Body must be JSON" })));
+    let (status, _, body) = post(vec![("Authorization", bearer.clone())], r#"{"agent":5,"action":"checkin"}"#).await;
+    assert_eq!((status, error(&body)["message"].as_str()), (400, Some("Send { agent, action, args }")));
+    let (status, _, body) = post(
+        vec![("Authorization", bearer.clone())],
+        r#"{"agent":"codex@test","action":"checkin","session":{"cli":"vim","id":"x"}}"#,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, head, body) = post(
+        vec![("Authorization", bearer.clone()), (json.0, json.1.into())],
+        r#"{"agent":"codex@test","action":"checkin","args":{"doing":"testing"}}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"));
+    let result = serde_json::from_str::<Value>(&body).unwrap()["result"].clone();
+    assert_eq!((result["you"].as_str(), result["workspace"].as_str()), (Some("codex@test"), Some("Atlas")));
+
+    // A minute's reads, then one too many: told when to come back, in a header too.
+    for _ in 0..60 {
+        let (status, _, body) =
+            post(vec![("Authorization", bearer.clone())], r#"{"agent":"codex@test","action":"heartbeat"}"#).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, head, body) =
+        post(vec![("Authorization", bearer.clone())], r#"{"agent":"codex@test","action":"heartbeat"}"#).await;
+    assert_eq!(status, 429);
+    assert!(head.contains("retry-after: 1"), "{head}");
+    assert_eq!(error(&body)["message"], "Too many reads; try again in 1s. Use the live feed instead of polling.");
+
+    // Any other method is a path today's server does not have.
+    let (status, _, body) = send(port, "GET", "/api/agent", &[], "").await;
+    assert_eq!((status, body.as_str()), (404, r#"{"error":"not_found"}"#));
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_agent_checks_in_over_mcp_with_its_key() {
+    let (port, key, task) = served("mcp").await;
+    let bearer = format!("Bearer {key}");
+    let meta = format!(
+        r#""_meta":{{"io.modelcontextprotocol/protocolVersion":"{}","io.modelcontextprotocol/clientCapabilities":{{}}}}"#,
+        krnl_mcp::MCP_VERSION
+    );
+    let call = |method: &'static str, name: Option<&'static str>, params: String| {
+        let (bearer, port) = (bearer.clone(), port);
+        async move {
+            let mut h = vec![
+                ("Authorization", bearer.as_str()),
+                ("Accept", "application/json, text/event-stream"),
+                ("Content-Type", "application/json"),
+                ("MCP-Protocol-Version", krnl_mcp::MCP_VERSION),
+                ("Mcp-Method", method),
+                ("X-Atlas-Agent", "codex@test"),
+            ];
+            if let Some(n) = name {
+                h.push(("Mcp-Name", n));
+            }
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            let (status, _, body) = send(port, "POST", "/api/mcp", &h, &body).await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        }
+    };
+    let listed = call("tools/list", None, format!("{{{meta}}}")).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let checkin = tools.iter().find(|t| t["name"] == "checkin").unwrap();
+    assert!(checkin["inputSchema"]["properties"].get("agent").is_none(), "the key names the agent");
+
+    let answer = call(
+        "tools/call",
+        Some("checkin"),
+        format!(r#"{{"name":"checkin","arguments":{{"doing":"testing"}},{meta}}}"#),
+    )
+    .await;
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let checked = serde_json::from_str::<Value>(text).unwrap();
+    assert_eq!((checked["you"].as_str(), checked["workspace"].as_str()), (Some("codex@test"), Some("Atlas")));
+
+    // A refusal reaches the agent as the tool's error, in today's words.
+    let refused =
+        call("tools/call", Some("issue"), format!(r#"{{"name":"issue","arguments":{{"key":"NOPE-1"}},{meta}}}"#)).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    task.abort();
+}
