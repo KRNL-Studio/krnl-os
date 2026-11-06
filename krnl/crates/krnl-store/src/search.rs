@@ -330,10 +330,13 @@ fn candidates(query: &SearchQuery, probes: &[String]) -> (String, Vec<Sql>) {
     sql += &format!(" from {} where id in ({})", index.table.name(), words.join(" union all "));
     // A string filter is asked of SQLite too, so rows of other workspaces never leave it. The JSON
     // is the field when it is a string (json_type 'text'), so this only drops rows `admits` would.
+    // The unary `+` changes nothing in the value; it keeps SQLite from answering the filter with an
+    // index on the same field (messages_by_channel), which would read the whole channel instead of
+    // only the rows the words name.
     for (f, want) in &query.eq {
         if let Want::Equal(Value::String(s)) = want {
             params.push(Sql::Text(s.clone()));
-            sql += &format!(" and json_type(doc, '$.{f}') = 'text' and doc ->> '$.{f}' = ?{}", params.len());
+            sql += &format!(" and json_type(doc, '$.{f}') = 'text' and +(doc ->> '$.{f}') = ?{}", params.len());
         }
     }
     (sql, params)
