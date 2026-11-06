@@ -47,6 +47,9 @@ pub struct Daemon {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     /// Held while a session starts, so two spawns with one key cannot both start.
     spawning: Mutex<()>,
+    /// How many connections have asked this krnld to retire (`Request::Retire`). While any has,
+    /// it starts no sessions.
+    retiring: AtomicU64,
     changes: broadcast::Sender<SessionView>,
     next_key: AtomicU64,
 }
@@ -78,6 +81,7 @@ impl Daemon {
             sessions_dir,
             sessions: Mutex::new(BTreeMap::new()),
             spawning: Mutex::new(()),
+            retiring: AtomicU64::new(0),
             changes,
             next_key: AtomicU64::new(1),
         });
@@ -123,17 +127,40 @@ impl Daemon {
 
     /// Starts a session. When `cmd` has a key a kept session already has, it starts nothing and
     /// returns that session, so a viewer that lost the reply can safely ask again.
-    pub fn spawn(&self, cmd: Command) -> anyhow::Result<Arc<Session>> {
+    pub fn spawn(&self, cmd: Command) -> Result<Arc<Session>, ProtoError> {
         let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = &cmd.key {
             if let Some(s) = self.sessions().values().find(|s| s.view().key.as_ref() == Some(key)) {
                 return Ok(s.clone());
             }
         }
+        if self.retiring.load(Ordering::SeqCst) > 0 {
+            return Err(ProtoError::new(Code::Busy, "This krnld is being replaced; try again in a moment."));
+        }
         let id = format!("s_{}", uuid::Uuid::now_v7().simple());
-        let session = Session::spawn(id.clone(), self.sessions_dir.join(&id), cmd, self.changes.clone())?;
+        let session = Session::spawn(id.clone(), self.sessions_dir.join(&id), cmd, self.changes.clone())
+            .map_err(|e| ProtoError::new(Code::BadRequest, e.to_string()))?;
         self.sessions().insert(id, session.clone());
         Ok(session)
+    }
+
+    /// Stops sessions starting, counting one more connection that asked (`first`), unless
+    /// sessions are running and `force` is not given. Returns how many are running. It holds the
+    /// spawn lock, so no session starts between the count and the stop.
+    fn retire(&self, first: bool, force: bool) -> Result<usize, ProtoError> {
+        let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        let running = self.sessions().values().filter(|s| s.view().state == State::Running).count();
+        if running > 0 && !force {
+            let s = if running == 1 { "" } else { "s" };
+            return Err(ProtoError::new(
+                Code::Busy,
+                format!("This krnld is running {running} session{s}, which would end."),
+            ));
+        }
+        if first {
+            self.retiring.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(running)
     }
 
     /// Drops ended sessions older than `KEEP_ENDED_MS`, and their output.
@@ -222,6 +249,8 @@ struct Conn {
     next_stream: u32,
     /// At most one watch of each kind: asking again replaces it.
     watches: HashMap<&'static str, JoinHandle<()>>,
+    /// Whether this viewer asked krnld to retire, which lasts until it hangs up.
+    retiring: bool,
 }
 
 /// Serves one viewer until it hangs up. Its first message must be `hello`.
@@ -266,7 +295,15 @@ where
     };
 
     if let Some(viewer) = viewer {
-        let mut conn = Conn { daemon, out, viewer, streams: HashMap::new(), next_stream: 1, watches: HashMap::new() };
+        let mut conn = Conn {
+            daemon,
+            out,
+            viewer,
+            streams: HashMap::new(),
+            next_stream: 1,
+            watches: HashMap::new(),
+            retiring: false,
+        };
         loop {
             match read_frame(&mut r).await {
                 Ok(Some(frame)) => conn.handle(frame).await,
@@ -395,10 +432,7 @@ impl Conn {
                 Ok(Some(json!({ "agents": list })))
             }
             Request::Spawn(spawn) => {
-                let session = self
-                    .daemon
-                    .spawn(command_for(spawn)?)
-                    .map_err(|e| ProtoError::new(Code::BadRequest, e.to_string()))?;
+                let session = self.daemon.spawn(command_for(spawn)?)?;
                 Ok(Some(json!({ "session": session.view() })))
             }
             Request::Attach { session, mode, from } => {
@@ -442,10 +476,18 @@ impl Conn {
                 tokio::spawn(async move { session.end().await });
                 Ok(Some(json!({})))
             }
+            Request::Retire { force } => {
+                let running = self.daemon.retire(!self.retiring, force)?;
+                self.retiring = true;
+                Ok(Some(json!({ "running": running })))
+            }
         }
     }
 
     fn close(&mut self) {
+        if std::mem::take(&mut self.retiring) {
+            self.daemon.retiring.fetch_sub(1, Ordering::SeqCst);
+        }
         for (_, s) in self.streams.drain() {
             s.task.abort();
             s.session.detach(s.key);
