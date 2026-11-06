@@ -15,8 +15,7 @@ use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
     ("members:mentionable", Run::Query(members_mentionable)),
-    // Lists that are empty in a local workspace: run limits, and the issue pages' saved views.
-    ("runLimits:availability", Run::Query(run_limits_availability)),
+    // A list that is empty in a local workspace: the issue pages' saved views.
     ("issueViews:list", Run::Query(issue_views_list)),
 ];
 
@@ -74,22 +73,6 @@ fn nothing_listed(ctx: &Ctx, r: &Read, workspace_id: &str) -> Reply {
         return Ok(Visible::empty().map(|_: Value| json!([])));
     };
     Ok(me.map(|_| json!([])))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AvailabilityArgs {
-    workspace_id: String,
-    // When a limit lifts, so the query runs again then: there are no limits here.
-    #[serde(default, rename = "refreshAt", deserialize_with = "optional")]
-    _refresh_at: Option<f64>,
-}
-
-/// runLimits:availability: which agents may start a run now. A local workspace runs none yet.
-pub fn run_limits_availability(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let AvailabilityArgs { workspace_id, .. } = args(a)?;
-    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
-    nothing_listed(ctx, r, &workspace_id)
 }
 
 #[derive(Deserialize)]
