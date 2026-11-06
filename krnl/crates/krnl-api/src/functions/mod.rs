@@ -24,6 +24,7 @@ mod channels;
 mod chat;
 pub(crate) mod client_errors;
 mod colors;
+mod folders;
 mod many;
 mod notify;
 mod project_keys;
@@ -87,6 +88,7 @@ const MODULES: &[Functions] = &[
     boot::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    folders::FUNCTIONS,
     inbox::FUNCTIONS,
     issues::FUNCTIONS,
     keys::FUNCTIONS,
