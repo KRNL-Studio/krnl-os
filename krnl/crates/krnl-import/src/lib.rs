@@ -751,6 +751,9 @@ fn place(table: &str, doc: &Map<String, Value>) -> Result<Place> {
         // A scheduled job runs when its time comes: here it would run a second time. The export
         // never carries one, so a file that does is kept aside rather than trusted.
         Table::ScheduledFunctions => Place::Kept,
+        // Its bytes go into `importedFiles`, which file storage does not read yet: the row stays
+        // beside them until both move into storage's own tables (KOB-181).
+        Table::Storage => Place::Kept,
         t => Place::Store(t),
     })
 }
