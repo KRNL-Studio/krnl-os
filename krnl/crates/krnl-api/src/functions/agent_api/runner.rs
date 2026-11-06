@@ -14,6 +14,7 @@ use crate::access::{
     owner_runs, sees_own, starters_of, unique, Feature, Folders, Place, RUNS_READ, STALE_OWNER_RUN_MS, STALE_RUN_MS,
 };
 use crate::functions::agent_dispatch::sha256_hex;
+use crate::functions::agent_hooks::on_issue_of_another;
 use crate::functions::js::{js_number, js_slice, truthy};
 use crate::functions::notify::{notify, Notice};
 use crate::functions::run_policy::{refuse_moved_run, run_level_of, RunLevel};
@@ -33,11 +34,6 @@ fn clip<'a>(a: &'a Args, k: &str, max: usize) -> AppResult<Option<&'a str>> {
 // TS: hub/convex/keys.ts:20
 fn new_secret(_prefix: &str) -> AppResult<String> {
     krnl_core::unported!("keys:newSecret");
-}
-
-// TS: hub/convex/lib/agentHooks.ts:219
-fn on_issue_of_another(_ctx: &Ctx, _r: &Read, _run: &Doc) -> AppResult<bool> {
-    krnl_core::unported!("agentHooks:onIssueOfAnother");
 }
 
 // TS: hub/convex/agentApi.ts:1013
@@ -181,12 +177,12 @@ const FOLLOWS: &str = "Waiting for its run before it in this conversation to end
 const SAME_ISSUE: &str = "Waiting for another run of this agent on the same issue to end.";
 
 // TS: hub/convex/agentApi.ts:1102
-fn still_behind(ctx: &Ctx, r: &Read, run: &Doc) -> AppResult<Option<&'static str>> {
-    let before = get(r, Table::Runs, text(run, "afterRunId"))?;
+fn still_behind(w: &Write, run: &Doc) -> AppResult<Option<&'static str>> {
+    let before = get(w, Table::Runs, text(run, "afterRunId"))?;
     if before.is_some_and(|b| matches!(str_of(&b, "status"), "queued" | "running")) {
         return Ok(Some(FOLLOWS));
     }
-    Ok(on_issue_of_another(ctx, r, run)?.then_some(SAME_ISSUE))
+    Ok(on_issue_of_another(w, run)?.then_some(SAME_ISSUE))
 }
 
 // TS: hub/convex/agentApi.ts:1110
@@ -356,7 +352,7 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
                 if refuse_moved_run(w, &viewer, &key, run)? {
                     return Ok(false);
                 }
-                if let Some(behind) = still_behind(ctx, w, run)? {
+                if let Some(behind) = still_behind(w, run)? {
                     wait_for(w, run, behind)?;
                     return Ok(false);
                 }
@@ -471,7 +467,7 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         w.patch(Table::Runs, id(&run), fields(json!({ "resume": null })))?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "queued" })));
     }
-    if let Some(behind) = still_behind(ctx, w, &run)? {
+    if let Some(behind) = still_behind(w, &run)? {
         wait_for(w, &run, behind)?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "queued" })));
     }

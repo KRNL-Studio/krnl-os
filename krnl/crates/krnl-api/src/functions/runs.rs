@@ -291,7 +291,6 @@ fn preamble(agent: &Doc, by: &Doc, place: &str, issue_key: Option<&str>, depth: 
 /// device owner wrote them; anyone else's are fenced the same way, under a tag of their own (KOB-130).
 /// A run queued before requests were fenced has its fixed words in its prompt already.
 /// TS: hub/convex/runs.ts:97
-#[allow(dead_code, reason = "T4's agent API port (run_claim) is its first caller")]
 pub(crate) fn prompt_for(run: &Doc, by: Option<&Doc>, owner_id: &str, author: Option<&Doc>) -> String {
     let prompt = str_of(run, "prompt");
     let Some(preamble) = run.get("preamble") else { return prompt.to_owned() };
@@ -597,7 +596,6 @@ pub(crate) fn order_of(run: &Doc) -> f64 {
 }
 
 /// Whether run `x` comes before run `y`: by order, and two of one order by id, so every check agrees.
-#[allow(dead_code, reason = "T4's agentHooks port is its first caller")]
 pub(crate) fn comes_before(x: &Doc, y: &Doc) -> bool {
     order_of(x) < order_of(y) || (order_of(x) == order_of(y) && id(x) < id(y))
 }
@@ -992,7 +990,6 @@ fn channel_within(
 
 /// A run ended. If the agent said nothing itself, say it for it: a finished run always leaves a trace
 /// where it was asked for, and the person who started it hears. TS: hub/convex/runs.ts:459
-#[allow(dead_code, reason = "T4's agent API port (the runner's report) is its first caller")]
 pub(crate) fn finish(
     ctx: &Ctx,
     w: &Write,

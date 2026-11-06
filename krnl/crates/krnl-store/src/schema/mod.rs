@@ -49,6 +49,7 @@ mod client_errors;
 mod import;
 mod inbox;
 mod live_sessions;
+mod run_issues;
 mod run_limits;
 mod run_refusals;
 mod runs;
@@ -91,6 +92,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &run_limits::SCHEMA,
     &agent_sessions::SCHEMA,
     &runs::SCHEMA,
+    &run_issues::SCHEMA,
 ];
 
 /// Every Convex index any module declares.

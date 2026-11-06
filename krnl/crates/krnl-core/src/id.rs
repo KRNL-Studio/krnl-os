@@ -51,6 +51,7 @@ tables! {
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
     Projects = 10012 => "projects",
+    RunIssues = 10271 => "runIssues",
     RunRefusals = 10101 => "runRefusals",
     Runs = 10014 => "runs",
     Users = 10016 => "users",

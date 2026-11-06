@@ -30,11 +30,15 @@ pub(super) static SCHEMA: Schema = Schema {
             sql: concat!(
                 key!("runs", "agentId"),
                 key!("runs", "heartbeatAt"),
+                key!("runs", "order"),
                 "create index runs_by_agentId_and_status on runs",
                 " (ix_agentId_t, ix_agentId_v, ix_status_t, ix_status_v, created, id);\n",
                 "create index runs_by_deviceKeyId_and_status_and_starterId_and_heartbeatAt on runs",
                 " (ix_deviceKeyId_t, ix_deviceKeyId_v, ix_status_t, ix_status_v, ix_starterId_t, ix_starterId_v,",
-                " ix_heartbeatAt_t, ix_heartbeatAt_v, created, id)",
+                " ix_heartbeatAt_t, ix_heartbeatAt_v, created, id);\n",
+                "create index runs_by_issueId_and_agentId_and_status_and_order on runs",
+                " (ix_issueId_t, ix_issueId_v, ix_agentId_t, ix_agentId_v, ix_status_t, ix_status_v,",
+                " ix_order_t, ix_order_v, created, id)",
             ),
         },
     ],
@@ -50,6 +54,11 @@ pub(super) static SCHEMA: Schema = Schema {
             Table::Runs,
             "by_deviceKeyId_and_status_and_starterId_and_heartbeatAt",
             &["deviceKeyId", "status", "starterId", "heartbeatAt"],
+        ),
+        Index::new(
+            Table::Runs,
+            "by_issueId_and_agentId_and_status_and_order",
+            &["issueId", "agentId", "status", "order"],
         ),
     ],
 };

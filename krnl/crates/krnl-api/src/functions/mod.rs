@@ -17,6 +17,7 @@ pub mod people;
 
 mod agent_api;
 mod agent_dispatch;
+mod agent_hooks;
 mod agent_limits;
 mod agents;
 mod boot;
