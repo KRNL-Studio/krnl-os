@@ -189,7 +189,9 @@ fn rows_for_change(walk: Walk<impl Iterator<Item = Doc>>, n: usize, keep: impl F
     walk.visible_page(&anyone, &|_: &Viewer, d: &Doc| keep(d), n).0.into_iter().map(Visible::into_inner).collect()
 }
 
-/// What is filed in a folder, read by the folder's own id, in the order it was made.
+/// What is filed in a folder, read by the folder's own id, in the order it was made. TS reads each
+/// table's `by_folderId`, which that table's own migration adds (standing order 17; docs' is T6's
+/// docs/001-tables), so until then this is a scan on one field.
 fn filed_in(r: &Read, table: Table, folder_id: &str, n: usize) -> AppResult<Vec<Doc>> {
     Ok(rows_for_change(r.scan(table, &[("folderId", json!(folder_id))], Order::Asc, None)?, n, |_| true))
 }

@@ -45,7 +45,6 @@ macro_rules! key {
 mod access;
 mod agent_api;
 mod client_errors;
-mod folders;
 mod inbox;
 mod keys;
 mod live_sessions;
@@ -88,7 +87,6 @@ pub static SCHEMAS: &[&Schema] = &[
     &projects::SCHEMA,
     &keys::SCHEMA,
     &rooms::SCHEMA,
-    &folders::SCHEMA,
 ];
 
 /// Every Convex index any module declares.
