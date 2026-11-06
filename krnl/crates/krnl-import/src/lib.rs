@@ -170,11 +170,7 @@ impl<'a, 'c> Run<'a, 'c> {
     }
 
     fn header(&mut self, h: &Value) -> Result<()> {
-        ensure!(
-            h["format"] == FORMAT,
-            "this is not a KRNL OS workspace export (its format is {})",
-            h["format"]
-        );
+        ensure!(h["format"] == FORMAT, "this is not a KRNL OS workspace export (its format is {})", h["format"]);
         ensure!(
             h["version"].as_u64() == Some(VERSION),
             "the export is of version {}, and this app reads version {VERSION}",
@@ -216,7 +212,10 @@ impl<'a, 'c> Run<'a, 'c> {
             "users" => {
                 // The export keeps only a person's name, email and picture: an account that says how
                 // it signs in did not come from it, and could pass for this device's person.
-                ensure!(!doc.contains_key("tokenIdentifier"), "users {id} says how it signs in, which an export never does");
+                ensure!(
+                    !doc.contains_key("tokenIdentifier"),
+                    "users {id} says how it signs in, which an export never does"
+                );
                 let email = doc.get("email").and_then(Value::as_str).map(|e| e.trim().to_lowercase());
                 if email.as_deref() == Some(self.email.as_str()) {
                     ensure!(self.me.is_none(), "two people in the export have the email {}", self.email);
@@ -327,7 +326,11 @@ impl<'a, 'c> Run<'a, 'c> {
             ensure!(n.as_u64() == Some(here), "the footer counts {n} rows of {table}, and the file holds {here}");
         }
         for (table, c) in &self.counts {
-            ensure!(rows.contains_key(table), "the file holds {} rows of {table}, which the footer does not count", c.in_file);
+            ensure!(
+                rows.contains_key(table),
+                "the file holds {} rows of {table}, which the footer does not count",
+                c.in_file
+            );
         }
         ensure!(
             footer["files"].as_u64() == Some(self.files),
@@ -374,7 +377,10 @@ impl<'a, 'c> Run<'a, 'c> {
         let mut naming = Vec::new();
         for table in Table::ALL {
             let n: i64 = conn
-                .prepare_cached(&format!("select count(*) from {} where id != ?1 and instr(doc, ?1) > 0", table.name()))?
+                .prepare_cached(&format!(
+                    "select count(*) from {} where id != ?1 and instr(doc, ?1) > 0",
+                    table.name()
+                ))?
                 .query_row([&earlier], |r| r.get(0))?;
             if n > 0 {
                 naming.push(format!("{n} {}", table.name()));
@@ -419,7 +425,12 @@ impl<'a, 'c> Run<'a, 'c> {
             lost[0]
         );
         for (table, c) in &self.counts {
-            ensure!(c.in_store + c.kept == c.in_file, "{table}: {} in the file, {} found", c.in_file, c.in_store + c.kept);
+            ensure!(
+                c.in_store + c.kept == c.in_file,
+                "{table}: {} in the file, {} found",
+                c.in_file,
+                c.in_store + c.kept
+            );
         }
         Ok(())
     }
@@ -444,9 +455,10 @@ fn text<'v>(v: &'v Value, field: &str) -> Result<&'v str> {
 /// Milliseconds since 1970 of a time as JavaScript's `toISOString` writes it: `2026-11-06T01:07:28.299Z`.
 fn millis_of(iso: &str) -> Option<u64> {
     let b = iso.as_bytes();
-    let shape = b.len() == 24 && [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':'), (19, b'.'), (23, b'Z')]
-        .iter()
-        .all(|&(i, c)| b[i] == c);
+    let shape = b.len() == 24
+        && [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':'), (19, b'.'), (23, b'Z')]
+            .iter()
+            .all(|&(i, c)| b[i] == c);
     if !shape {
         return None;
     }

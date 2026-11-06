@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 krnl-api.workspace = true
 krnl-store.workspace = true
 krnl-keys.workspace = true
+krnl-import.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
