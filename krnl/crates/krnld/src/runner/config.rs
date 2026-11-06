@@ -323,7 +323,7 @@ fn normalize(p: &str) -> String {
 }
 
 /// Node's path.join (posix).
-fn join(parts: &[&str]) -> String {
+pub(crate) fn join(parts: &[&str]) -> String {
     let joined = parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("/");
     if joined.is_empty() {
         ".".into()

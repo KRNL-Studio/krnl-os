@@ -23,9 +23,12 @@ macro_rules! unported {
 mod api;
 mod claims;
 mod config;
+mod cwd;
 mod cycle;
 mod js;
 mod launch;
+mod plan;
+mod resume;
 mod tools;
 
 pub use api::{ApiError, Hub};
