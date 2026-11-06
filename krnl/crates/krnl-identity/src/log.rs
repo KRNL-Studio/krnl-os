@@ -1394,6 +1394,25 @@ pub(crate) mod testkit {
             let at = self.entries.len() as u64 * 10;
             self.admit_after(self.state().heads, at, admin, who, role)
         }
+
+        /// An entry above this version's format on `by`, after everything so far: every device
+        /// stops acting on the log until its author is removed.
+        pub fn add_too_new(&mut self, by: &DeviceKeys) -> Hash32 {
+            let at_ms = self.entries.len() as u64 * 10;
+            let parents = self.state().heads;
+            let wire = Wire {
+                format: FORMAT + 1,
+                workspace: Some(self.ws),
+                parents,
+                signer: by.signer(),
+                at_ms,
+                body: vec![],
+            };
+            let bytes = postcard::to_stdvec(&wire).expect("serialises");
+            let signed = SignedEntry { sig: by.sign_entry(&bytes), bytes };
+            self.entries.push(signed.clone());
+            signed.hash()
+        }
     }
 
     pub(crate) fn removal(user: &Person) -> Body {
