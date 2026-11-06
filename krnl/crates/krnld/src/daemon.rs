@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,8 +50,23 @@ pub struct Daemon {
     /// How many connections have asked this krnld to retire (`Request::Retire`). While any has,
     /// it starts no sessions.
     retiring: AtomicU64,
+    /// Whether this krnld is putting a release of itself in place (`hold_idle`). While it is, no
+    /// one else may hold it: it is about to exit, and a hold taken now would outlive it and be
+    /// mistaken for a hold on the krnld that starts next.
+    updating: AtomicBool,
     changes: broadcast::Sender<SessionView>,
     next_key: AtomicU64,
+}
+
+/// A krnld starting no sessions, until this is dropped (`Daemon::hold_idle`).
+pub struct Held(Arc<Daemon>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _spawning = self.0.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.updating.store(false, Ordering::SeqCst);
+        self.0.retiring.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Daemon {
@@ -82,6 +97,7 @@ impl Daemon {
             sessions: Mutex::new(BTreeMap::new()),
             spawning: Mutex::new(()),
             retiring: AtomicU64::new(0),
+            updating: AtomicBool::new(false),
             changes,
             next_key: AtomicU64::new(1),
         });
@@ -149,18 +165,59 @@ impl Daemon {
     /// spawn lock, so no session starts between the count and the stop.
     fn retire(&self, first: bool, force: bool) -> Result<usize, ProtoError> {
         let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
-        let running = self.sessions().values().filter(|s| s.view().state == State::Running).count();
-        if running > 0 && !force {
-            let s = if running == 1 { "" } else { "s" };
+        if self.updating.load(Ordering::SeqCst) {
             return Err(ProtoError::new(
                 Code::Busy,
-                format!("This krnld is running {running} session{s}, which would end."),
+                "This krnld is putting a new release of itself in place; try again in a moment.",
             ));
+        }
+        let running = self.running();
+        if running > 0 && !force {
+            return Err(Self::would_end(running));
         }
         if first {
             self.retiring.fetch_add(1, Ordering::SeqCst);
         }
         Ok(running)
+    }
+
+    /// Stops sessions starting for as long as the returned hold lives, for this krnld to put a
+    /// release of itself in place: only when no session is running, and no one else holds it (a
+    /// `krnld update` or `service install` replacing it already).
+    pub fn hold_idle(self: &Arc<Self>) -> Result<Held, ProtoError> {
+        let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        if self.retiring.load(Ordering::SeqCst) > 0 {
+            return Err(ProtoError::new(Code::Busy, "This krnld is being replaced; try again in a moment."));
+        }
+        let running = self.running();
+        if running > 0 {
+            return Err(Self::would_end(running));
+        }
+        self.updating.store(true, Ordering::SeqCst);
+        self.retiring.fetch_add(1, Ordering::SeqCst);
+        Ok(Held(self.clone()))
+    }
+
+    /// How many sessions are running, counting one that has ended until its end is saved.
+    fn running(&self) -> usize {
+        self.sessions().values().filter(|s| !s.settled()).count()
+    }
+
+    fn would_end(running: usize) -> ProtoError {
+        let s = if running == 1 { "" } else { "s" };
+        ProtoError::new(Code::Busy, format!("This krnld is running {running} session{s}, which would end."))
+    }
+
+    /// `hold_idle`, once no session is running: it asks again whenever a session changes, and
+    /// each minute in any case.
+    pub async fn hold_when_idle(self: &Arc<Self>) -> Held {
+        let mut changes = self.changes.subscribe();
+        loop {
+            if let Ok(held) = self.hold_idle() {
+                return held;
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), changes.recv()).await;
+        }
     }
 
     /// Drops ended sessions older than `KEEP_ENDED_MS`, and their output.
