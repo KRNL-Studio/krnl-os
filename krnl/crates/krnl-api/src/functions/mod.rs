@@ -24,6 +24,8 @@ mod boot;
 mod channels;
 mod chat;
 pub(crate) mod client_errors;
+mod history;
+mod history_web;
 mod many;
 mod notify;
 mod run_limits;
@@ -36,7 +38,9 @@ pub use agent_dispatch::router as agent_router;
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
 mod inbox;
+mod issue_views;
 mod issues;
+mod link_preview;
 mod presence;
 #[cfg(test)]
 mod threads;
@@ -83,14 +87,19 @@ const MODULES: &[Functions] = &[
     boot::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    history::FUNCTIONS,
+    history_web::FUNCTIONS,
     inbox::FUNCTIONS,
+    issue_views::FUNCTIONS,
     issues::FUNCTIONS,
+    link_preview::FUNCTIONS,
     presence::FUNCTIONS,
     run_limits::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] = &[agents::JOBS, client_errors::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] =
+    &[agents::JOBS, client_errors::JOBS, history::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order. Each is in a module's `JOBS`, added by that
