@@ -47,6 +47,7 @@ mod agent_api;
 mod client_errors;
 mod inbox;
 mod issue_views;
+mod live_sessions;
 mod scheduler;
 mod slice;
 
@@ -78,6 +79,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &access::SCHEMA,
     &agent_api::SCHEMA,
     &scheduler::SCHEMA,
+    &live_sessions::SCHEMA,
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
     &issue_views::SCHEMA,
