@@ -15,9 +15,9 @@
 //! Later (the KOB-18 design) the keychain also holds the device key that unwraps the user key, and
 //! the database key is derived under it, so a new device is enrolled once rather than per database.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use rand::RngCore;
 
 #[cfg(target_os = "linux")]
@@ -38,13 +38,16 @@ pub enum KeySource {
 /// systemd credential, and a key kept there is the one used. Call it while holding the database's
 /// lock, so two launches never both make a key.
 pub fn database_key_for(source: &KeySource, database: &Path) -> Result<[u8; 32]> {
+    // SQLite opens the file a link points at, and keeps its logs beside that file: so do the checks
+    // and the credential.
+    let database = real_path(database)?;
+    let is_new = database_is_new(&database)?;
     match source {
         KeySource::Hex(hex) => decode(hex),
         KeySource::Keychain { profile } => {
             let keychain = OsKeychain::new(profile)?;
-            let is_new = database_is_new(database)?;
             #[cfg(target_os = "linux")]
-            let credential = systemd_creds::Credential::beside(database)?;
+            let credential = systemd_creds::Credential::beside(&database, profile)?;
             #[cfg(target_os = "linux")]
             let fallback = Some(&credential as &dyn Store);
             #[cfg(not(target_os = "linux"))]
@@ -64,26 +67,45 @@ pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
     }
 }
 
-/// Whether the database at `path` holds nothing yet, so a new key may be made for it: its file is
-/// missing or empty, and so are its rollback journal and write-ahead log. A main file emptied by a
-/// partial restore can still have committed pages in its `-wal`; SQLite would delete that log on
-/// opening the empty file with a new key, so that database is not new.
+/// Whether the database at `path` holds nothing yet, so a new key may be made for it: it and its
+/// logs (`-wal`, `-journal`) are missing or empty. A main file that is empty while its `-wal` holds
+/// pages (after a partial restore, say) is refused, whatever key there is: SQLite deletes that log
+/// when it opens an empty file, and the pages with it.
 pub fn database_is_new(path: &Path) -> Result<bool> {
-    let mut files = vec![path.to_path_buf()];
-    for suffix in ["-wal", "-journal"] {
+    let size = |suffix: &str| -> Result<u64> {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
-        files.push(name.into());
-    }
-    for file in files {
+        let file = PathBuf::from(name);
         match file.metadata() {
-            Ok(m) if m.len() > 0 => return Ok(false),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow!(e).context(format!("looking at {}", file.display()))),
+            Ok(m) => Ok(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(anyhow!(e).context(format!("looking at {}", file.display()))),
         }
+    };
+    let (main, wal, journal) = (size("")?, size("-wal")?, size("-journal")?);
+    ensure!(
+        main > 0 || wal == 0,
+        "{} is empty, but its write-ahead log holds {wal} bytes. SQLite would delete that log on opening \
+         the empty file, so KRNL OS won't open it: put the database and its log back together.",
+        path.display()
+    );
+    Ok(main == 0 && journal == 0)
+}
+
+/// The database's real path, as SQLite opens it: every link resolved. A database not made yet is its
+/// folder's real path and its name.
+fn real_path(path: &Path) -> Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(path.symlink_metadata().is_err(), "{} is a link to nothing", path.display());
+            let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let folder = std::fs::canonicalize(folder).with_context(|| format!("finding {}", folder.display()))?;
+            Ok(folder.join(name))
+        }
+        Err(e) => Err(anyhow!(e).context(format!("finding {}", path.display()))),
     }
-    Ok(true)
 }
 
 /// Why a store gave no key.
@@ -187,22 +209,30 @@ impl Store for OsKeychain {
     }
 }
 
-/// Whether a keychain error means there is no Secret Service at all: no session bus to ask, or a bus
-/// on which nothing owns the Secret Service's name or can be started for it. keyring reports a
-/// refusal (`AccessDenied`), a timeout (`NoReply`) and a provider that failed to start as the same
-/// `PlatformFailure`, so the D-Bus error's own name decides, read from the backend's error. A locked
-/// keyring or a dismissed prompt is `NoStorageAccess`, and never counts.
+/// Whether a keychain error means there is no Secret Service at all: a bus on which nothing owns the
+/// Secret Service's name or can be started for it, or, with no session bus configured, no bus that
+/// libdbus could find or start. keyring reports a refusal (`AccessDenied`), a timeout (`NoReply`) and a
+/// provider that failed to start as the same `PlatformFailure`, and its text leaves out the D-Bus error's
+/// name, so the name is read from the backend's own error. Anything else is not an absence: with no bus
+/// configured, libdbus can still reach a running one (X11 autolaunch), and a refusal there is a
+/// refusal. A locked keyring or a dismissed prompt is `NoStorageAccess`, and never counts.
 #[cfg(target_os = "linux")]
 fn no_secret_service(e: &keyring::Error, bus_missing: bool) -> bool {
     let keyring::Error::PlatformFailure(inner) = e else { return false };
-    if bus_missing {
-        return true;
+    let Some(dbus_secret_service::Error::Dbus(d)) = inner.downcast_ref::<dbus_secret_service::Error>() else {
+        return false;
+    };
+    match d.name() {
+        Some("org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => true,
+        Some(
+            "org.freedesktop.DBus.Error.NotSupported"
+            | "org.freedesktop.DBus.Error.NoServer"
+            | "org.freedesktop.DBus.Error.FileNotFound"
+            | "org.freedesktop.DBus.Error.BadAddress"
+            | "org.freedesktop.DBus.Error.Spawn.ExecFailed",
+        ) => bus_missing,
+        _ => false,
     }
-    matches!(
-        inner.downcast_ref::<dbus_secret_service::Error>(),
-        Some(dbus_secret_service::Error::Dbus(d))
-            if matches!(d.name(), Some("org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"))
-    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -366,15 +396,40 @@ mod tests {
         write("krnl.db-wal", b"");
         write("krnl.db-shm", b"index only, rebuilt from the log");
         assert!(database_is_new(&db).unwrap(), "empty, with an empty log");
-        // A main file emptied by a partial restore, its committed pages still in the log.
-        write("krnl.db-wal", b"committed pages");
-        assert!(!database_is_new(&db).unwrap(), "a log with pages");
-        write("krnl.db-wal", b"");
         write("krnl.db-journal", b"a rollback journal");
         assert!(!database_is_new(&db).unwrap(), "a journal with pages");
         write("krnl.db-journal", b"");
         write("krnl.db", b"pages");
         assert!(!database_is_new(&db).unwrap(), "a database with pages");
+        write("krnl.db-wal", b"committed pages");
+        assert!(!database_is_new(&db).unwrap(), "a database with pages and a log");
+        // A main file emptied by a partial restore, its committed pages still in the log: refused, key or not.
+        write("krnl.db", b"");
+        let e = database_is_new(&db).unwrap_err();
+        assert!(format!("{e:#}").contains("write-ahead log holds 15 bytes"), "{e:#}");
+        assert!(database_key_for(&KeySource::Hex("11".repeat(32)), &db).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_checks_follow_a_link_to_the_database_itself() {
+        let dir = std::env::temp_dir().join(format!("krnl-keys-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let (real, link) = (dir.join("real.db"), dir.join("alias.db"));
+        std::fs::write(&real, b"").unwrap();
+        std::fs::write(dir.join("real.db-wal"), b"committed pages").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(real_path(&link).unwrap(), real);
+        // The log beside the real file is found through the link.
+        assert!(database_key_for(&KeySource::Hex("11".repeat(32)), &link).is_err());
+        // A database not made yet, named relative to here or through a link to nothing.
+        assert_eq!(real_path(&dir.join("new.db")).unwrap(), dir.join("new.db"));
+        assert!(real_path(Path::new("new.db")).unwrap().is_absolute());
+        std::os::unix::fs::symlink(dir.join("nowhere.db"), dir.join("dangling.db")).unwrap();
+        assert!(real_path(&dir.join("dangling.db")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -394,8 +449,17 @@ mod tests {
         }
 
         #[test]
-        fn no_session_bus_is_no_secret_service() {
-            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.NotSupported"), true));
+        fn no_session_bus_to_find_is_no_secret_service() {
+            for name in [
+                "org.freedesktop.DBus.Error.NotSupported",
+                "org.freedesktop.DBus.Error.NoServer",
+                "org.freedesktop.DBus.Error.FileNotFound",
+                "org.freedesktop.DBus.Error.Spawn.ExecFailed",
+            ] {
+                assert!(no_secret_service(&dbus(name), true), "{name}");
+                // With a bus configured, the same failure is a broken bus, not a missing one.
+                assert!(!no_secret_service(&dbus(name), false), "{name}");
+            }
         }
 
         #[test]
@@ -405,12 +469,14 @@ mod tests {
                 "org.freedesktop.DBus.Error.NoReply",
                 "org.freedesktop.DBus.Error.Timeout",
                 "org.freedesktop.DBus.Error.Spawn.ChildExited",
-                "org.freedesktop.DBus.Error.NoServer",
             ] {
-                assert!(!no_secret_service(&dbus(name), false), "{name}");
+                // Even with no bus configured: libdbus can still reach a running one (X11 autolaunch).
+                for bus_missing in [false, true] {
+                    assert!(!no_secret_service(&dbus(name), bus_missing), "{name}, bus missing: {bus_missing}");
+                }
             }
             let other = keyring::Error::PlatformFailure("not from the bus".into());
-            assert!(!no_secret_service(&other, false));
+            assert!(!no_secret_service(&other, true));
         }
 
         #[test]
