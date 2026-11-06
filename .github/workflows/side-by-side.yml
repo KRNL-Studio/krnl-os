@@ -9,7 +9,8 @@ name: Side-by-side
 # to differ, each under the KOB issue that clears it), and on any listed call that now answers the
 # same, so the change that makes it match removes it from the list. Entries a change adds are named
 # in the job's summary and as a warning: the list only shrinks without the coordinator's OK. The
-# report (each call, and both answers where they differ) is kept as an artifact.
+# report (each call, and both answers where they differ) is kept as an artifact, with known.patch
+# when the list has stale entries: the patch that drops them.
 #
 # A change to either side can make them differ, so a pull request that changes krnl/ or hub/ runs it.
 # It has a workflow of its own because Core CI runs for krnl/ alone, and its Mac and Windows jobs have
@@ -115,7 +116,22 @@ jobs:
           # commit before on main. A list not there yet is empty: every entry counts as added.
           git show HEAD^1:krnl/tools/side-by-side/gate/known.json > "$RUNNER_TEMP/known-before.json" 2>/dev/null \
             || echo '{"known":{}}' > "$RUNNER_TEMP/known-before.json"
-          node krnl/tools/side-by-side/gate/gate.mjs side-by-side.json --before "$RUNNER_TEMP/known-before.json"
+          status=0
+          node krnl/tools/side-by-side/gate/gate.mjs side-by-side.json --before "$RUNNER_TEMP/known-before.json" \
+            --fixed "$RUNNER_TEMP/known-fixed.json" || status=$?
+          # A list with stale entries (two merges racing, say) becomes a patch that drops them, printed
+          # here and in the summary and kept in the artifact: `git apply known.patch` is the fix.
+          if [ -f "$RUNNER_TEMP/known-fixed.json" ]; then
+            diff -u --label a/krnl/tools/side-by-side/gate/known.json --label b/krnl/tools/side-by-side/gate/known.json \
+              krnl/tools/side-by-side/gate/known.json "$RUNNER_TEMP/known-fixed.json" > known.patch || true
+            echo; echo 'known.json without its stale entries (known.patch in the side-by-side-report artifact):'
+            cat known.patch
+            {
+              echo '**known.json without its stale entries.** `git apply known.patch`, from the side-by-side-report artifact, or apply this:'
+              echo; echo '```diff'; cat known.patch; echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
       # Out of .verify/, which some gh versions refuse to download into.
       - name: Keep today's backend's log
         if: always()
@@ -128,6 +144,7 @@ jobs:
           path: |
             side-by-side.json
             server.log
+            known.patch
           if-no-files-found: warn
           retention-days: 14
       - name: Stop today's backend
