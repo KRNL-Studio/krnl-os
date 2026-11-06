@@ -76,6 +76,17 @@ impl Local {
     }
 }
 
+/// The first launch: the window can ask for these before `users:ensure` has made the account.
+/// Today's backend answers no account with null and no workspaces with [] (KOB-236).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shell_asks_before_the_account_exists() {
+    let l = local();
+    assert_eq!(l.ok("query", "users:me", json!({})).await, Value::Null);
+    assert_eq!(l.ok("query", "workspaces:mine", json!({})).await, json!([]));
+    l.ok("mutation", "users:ensure", json!({})).await;
+    assert_eq!(l.ok("query", "workspaces:mine", json!({})).await, json!([]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_of_the_wrong_shape_are_bad_calls() {
     let l = local();
