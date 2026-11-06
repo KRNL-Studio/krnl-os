@@ -585,13 +585,13 @@ mod tests {
                 Ok((a, b))
             })
             .unwrap();
-        assert_eq!(found(&store, &in_w("ship")), [a.clone()]);
-        assert_eq!(found(&store, &in_w("fri")), [a.clone()]);
-        assert_eq!(found(&store, &in_w("lunch")), [b.clone()]);
+        assert_eq!(found(&store, &in_w("ship")), [a.as_str()]);
+        assert_eq!(found(&store, &in_w("fri")), [a.as_str()]);
+        assert_eq!(found(&store, &in_w("lunch")), [b.as_str()]);
 
         store.write(|w| w.patch(Table::Messages, &a, obj(json!({"body": "Release moved to Monday"})))).unwrap();
         assert!(found(&store, &in_w("ship")).is_empty());
-        assert_eq!(found(&store, &in_w("monday")), [a.clone()]);
+        assert_eq!(found(&store, &in_w("monday")), [a.as_str()]);
         assert_eq!(words(&store, &a), ["monday", "moved", "release", "to"]);
 
         // A patch of another field leaves the words as they were; one that removes the body takes them.
@@ -622,11 +622,11 @@ mod tests {
             .write(|w| w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": "Ship it on Friday"}))))
             .unwrap();
         sync(&a, &b);
-        assert_eq!(found(&b, &in_w("friday")), [id.clone()]);
+        assert_eq!(found(&b, &in_w("friday")), [id.as_str()]);
         a.write(|w| w.patch(Table::Messages, &id, obj(json!({"body": "Ship it on Monday"})))).unwrap();
         sync(&a, &b);
         assert!(found(&b, &in_w("friday")).is_empty());
-        assert_eq!(found(&b, &in_w("monday")), [id.clone()]);
+        assert_eq!(found(&b, &in_w("monday")), [id.as_str()]);
         a.write(|w| w.delete(Table::Messages, &id)).unwrap();
         sync(&a, &b);
         assert!(found(&b, &in_w("monday")).is_empty());
@@ -854,7 +854,7 @@ mod tests {
                 w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": body})))
             })
             .unwrap();
-        assert_eq!(found(&store, &in_w("zebr")), [id.clone()]);
+        assert_eq!(found(&store, &in_w("zebr")), [id.as_str()]);
         assert!(found(&store, &in_w("zebra")).is_empty());
         assert_eq!(words(&store, &id), ["aé", "zebr"]);
     }
