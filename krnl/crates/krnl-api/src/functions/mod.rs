@@ -47,7 +47,9 @@ mod issue_views;
 mod issues;
 mod keys;
 mod link_preview;
+mod members;
 mod presence;
+mod rooms;
 #[cfg(test)]
 mod threads;
 #[cfg(test)]
@@ -90,7 +92,6 @@ pub type Jobs = &'static [(&'static str, Job)];
 const MODULES: &[Functions] = &[
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
-    boot::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
     history::FUNCTIONS,
@@ -100,8 +101,10 @@ const MODULES: &[Functions] = &[
     issues::FUNCTIONS,
     keys::FUNCTIONS,
     link_preview::FUNCTIONS,
+    members::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
+    rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     users::FUNCTIONS,
     workspaces::FUNCTIONS,
