@@ -19,6 +19,12 @@
 #   2. it offers 0.0.2 signed with the pinned key: the app installs it;
 #   3. the app now starts as 0.0.2 and finds itself up to date.
 # Pictures of each go to DIR/shots.
+#
+# On a Mac each launch reads its key from the login keychain, under the "default" profile. The test's
+# 0.0.2 is signed ad hoc like 0.0.1, but each build's signature differs, so macOS would ask before
+# letting 0.0.2 read the key 0.0.1 made, and on a runner no one answers. A .dmg signed with a Developer
+# ID (GATE-APPLE) keeps one signature across versions and is not asked. So before step 3 the test
+# deletes that key, if it made it, and never one it found there.
 set -euo pipefail
 
 usage() { echo "usage: update-test.sh build|run DIR" >&2; exit 2; }
@@ -109,7 +115,15 @@ offer() {
 }
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir/serve" > "$dir/server.log" 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null || true' EXIT
+mac_key=(-s "KRNL OS" -a "database-key:default")
+made_key=no
+if [ "$bundle" = app ] && ! security find-generic-password "${mac_key[@]}" > /dev/null 2>&1; then
+  made_key=yes
+fi
+forget_key() {
+  if [ "$made_key" = yes ]; then security delete-generic-password "${mac_key[@]}" > /dev/null 2>&1 || true; fi
+}
+trap 'kill $server 2>/dev/null || true; forget_key' EXIT
 for _ in $(seq 50); do
   curl -sf -o /dev/null "http://127.0.0.1:$port/" && break
   sleep 0.2
@@ -154,5 +168,13 @@ fi
 echo "the installed app changed: $(version)"
 
 echo "== 3. it starts as $new, up to date"
+if [ "$bundle" = app ]; then
+  if [ "$made_key" = yes ]; then
+    forget_key
+    echo "deleted the key $old made: macOS would ask before letting $new, signed ad hoc, read it"
+  else
+    echo "this Mac had a KRNL OS key before the test, so macOS will ask whether $new may read it" >&2
+  fi
+fi
 opens --expect "update: this is KRNL OS $new" --expect "update: up to date" --shot "$dir/shots/3-new.png"
 echo "the update test passed"
