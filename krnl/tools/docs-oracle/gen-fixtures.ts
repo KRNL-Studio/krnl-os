@@ -204,7 +204,9 @@ const cases = Object.entries(corpus).map(([name, blocks]) => {
   try {
     const doc = blocksNode(blocks);
     const json = doc.toJSON();
-    const ydoc = prosemirrorToYDoc(doc, FRAGMENT);
+    // The document as stored: today keeps its JSON text, so a column width that blocksNode
+    // leaves undefined is kept as null.
+    const ydoc = prosemirrorToYDoc(parseDocument(JSON.stringify(json)), FRAGMENT);
     return {
       name,
       ...(markdown[name] !== undefined ? { markdownIn: markdown[name] } : {}),
