@@ -162,12 +162,12 @@ fn a_removed_member_a_deleted_account_and_a_project_going_for_good_reach_nothing
     assert_eq!(w.perms(&s.sam, Some(s.q.as_str())), Perms::NONE);
     assert_eq!(w.perms(&s.sam, Some(s.p.as_str())), Perms::ALL_EDIT);
     let sam = w.row(Table::Members, &s.sam);
-    w.patch(
-        Table::Users,
-        sam["userId"].as_str().unwrap(),
-        json!({ "deletion": { "at": 1, "requestedAt": 1, "job": "j" } }),
-    );
+    let sam_user = sam["userId"].as_str().unwrap();
+    let hears = |w: &World| w.ask(|_, r| viewer_of(r, &w.row(Table::Users, sam_user))).unwrap().memberships;
+    assert!(hears(&w).contains_key(&s.ws));
+    w.patch(Table::Users, sam_user, json!({ "deletion": { "at": 1, "requestedAt": 1, "job": "j" } }));
     assert_eq!(w.perms(&s.sam, Some(s.p.as_str())), Perms::NONE);
+    assert!(hears(&w).is_empty(), "an account waiting to be deleted hears no workspace's changes");
     w.patch(Table::Members, &s.rohit, json!({ "removed": true }));
     assert_eq!(w.perms(&s.rohit, Some(s.p.as_str())), Perms::NONE);
     // And the caller is in no workspace: removed from it, or an account waiting to be deleted.

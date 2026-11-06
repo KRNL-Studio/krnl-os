@@ -1,7 +1,7 @@
 /* issues: making and changing them, sub-issues, assignees, earlier descriptions, "Done when" ticks,
    the board and triage, with the refusals. setup.mjs makes i1 and, in the other workspace, far. */
 
-import { idOf, m, NO_FOLDER, NO_ISSUE, NO_PROJECT, q } from './lib.mjs';
+import { by, idOf, m, NO_FOLDER, NO_ISSUE, NO_PROJECT, q, signIn } from './lib.mjs';
 
 /** Making issues and changing them, then reading them back. */
 function basics() {
@@ -227,4 +227,19 @@ function triage() {
   ];
 }
 
-export default [...basics(), ...family(), ...board(), ...triage()];
+/** Someone in no workspace sees none of its issues and changes none. */
+function outsider() {
+  return [
+    signIn('out'),
+    by('out', q('issues:get', (s) => ({ issueId: s.i1 }))),
+    by('out', q('issues:list', (s) => ({ projectId: s.project, closedLimit: 200 }))),
+    by('out', q('issues:mine', (s) => ({ workspaceId: s.ws }))),
+    by('out', q('issues:children', (s) => ({ issueId: s.i1 }))),
+    by('out', q('issues:assignable', (s) => ({ projectId: s.project }))),
+    by('out', m('issues:create', (s) => ({ projectId: s.project, title: 'Not yours' }))),
+    by('out', m('issues:update', (s) => ({ issueId: s.i1, status: 'done' }))),
+    by('out', m('issues:comment', (s) => ({ issueId: s.i1, body: 'hello' }))),
+  ];
+}
+
+export default [...basics(), ...family(), ...board(), ...triage(), ...outsider()];

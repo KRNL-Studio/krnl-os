@@ -202,11 +202,14 @@ pub fn workspaces_get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Ok(Visible::empty());
     };
     let visible = visible_project_ids(ctx, r, me.get())?;
-    // Today's walk is by_workspaceId_and_order; this store reads them in creation order and sorts.
+    // TS walks by_workspaceId_and_order and keeps the first 500. This store has no such index, so
+    // it reads every visible project in creation order, sorts them stably by order (the index's
+    // order, ties by creation) and keeps the first 500.
     let (mut projects, _) = r
         .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
-        .visible_page(&viewer, &|v: &Viewer, p: &Doc| in_workspace(v, p) && visible.has(str_of(p, "_id")), 500);
+        .visible_page(&viewer, &|v: &Viewer, p: &Doc| in_workspace(v, p) && visible.has(str_of(p, "_id")), usize::MAX);
     projects.sort_by(by_order);
+    projects.truncate(500);
     let mut perms_of: HashMap<String, Perms> = HashMap::new();
     for p in &projects {
         let id = str_of(p.get(), "_id");
