@@ -41,6 +41,10 @@ tables! {
     ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
     Grants = 10006 => "grants",
+    HistoryItems = 10030 => "historyItems",
+    HistoryMessages = 10028 => "historyMessages",
+    HistoryNodes = 10031 => "historyNodes",
+    HistorySessions = 10029 => "historySessions",
     IssueActivity = 10007 => "issueActivity",
     IssueDescriptions = 10171 => "issueDescriptions",
     IssueViews = 10194 => "issueViews",
@@ -66,6 +70,10 @@ impl Table {
             self,
             Table::ScheduledFunctions
                 | Table::ErrorDigests
+                | Table::HistoryItems
+                | Table::HistoryMessages
+                | Table::HistoryNodes
+                | Table::HistorySessions
                 | Table::IssueActivity
                 | Table::IssueDescriptions
                 | Table::Users
