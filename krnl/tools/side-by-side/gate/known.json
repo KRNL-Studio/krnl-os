@@ -1,0 +1,86 @@
+{
+  "_": "Calls the side-by-side job (.github/workflows/side-by-side.yml) lets differ, each under the KOB issue that clears it; gate.mjs explains the rules. Any other call that differs fails the job, and so does a listed call that answers the same: the change that makes it match removes it here. The list only shrinks by default: a pull request that adds a call lists it in its description with the reason, and needs the coordinator's OK. A call is its script, its function, and which call of that function it is in that script.",
+  "known": {
+    "KOB-181": {
+      "why": "The core has no keys:create yet (T1, #283). So it has no agent key, no device and none of the agents they make, and each call that needs one differs, as do the lists that show those agents in later scripts (issues:assignable, members:mentionable).",
+      "calls": [
+        "agentApi keys:create #1",
+        "agentApi agentApi:checkin #1",
+        "agentApi agentApi:checkin #2",
+        "agentApi agentApi:heartbeat #1",
+        "agentApi agentApi:projects #1",
+        "agentApi agentApi:projects #2",
+        "agentApi agentApi:members #1",
+        "agentApi agentApi:issues #1",
+        "agentApi agentApi:issues #2",
+        "agentApi agentApi:issues #3",
+        "agentApi agentApi:issue #1",
+        "agentApi agentApi:issue #2",
+        "agentApi agentApi:messages #1",
+        "agentApi agentApi:messages #2",
+        "agentApi agentApi:thread #1",
+        "agentApi agentApi:issues #4",
+        "agentApi agentApi:no_such_action #1",
+        "agentApi agentApi:checkin #3",
+        "agentLive keys:create #1",
+        "agentLive agentLive:feed #2",
+        "agentLive agentApi:checkin #1",
+        "agentLive agentLive:feed #3",
+        "agentLive agentLive:feed #4",
+        "agentLive agentLive:feed #5",
+        "agentLive agentLive:sessionPush #2",
+        "agents keys:create #1",
+        "agents agentApi:checkin #1",
+        "agents members:mentionable #1",
+        "agents agents:createAgent #4",
+        "agents agents:updateAgent #2",
+        "agents agents:requestKitUpdate #2",
+        "agents agents:archiveAgent #2",
+        "agents agents:archiveAgent #3",
+        "agents agents:archived #2",
+        "agents agents:archivedNames #2",
+        "agents agents:createAgent #5",
+        "agents agentApi:checkin #2",
+        "agents agents:restoreAgent #2",
+        "issues issues:assignable #1",
+        "members members:mentionable #1",
+        "runLimits runLimits:availability #1",
+        "runLimits runLimits:availability #2",
+        "runLimits runLimits:devices #1",
+        "runLimits runLimits:devices #2",
+        "runLimits keys:create #1",
+        "runLimits agentApi:runner_poll #1",
+        "runLimits runLimits:devices #4",
+        "runLimits runLimits:availability #4",
+        "runLimits runLimits:update #8",
+        "runLimits runLimits:update #9",
+        "runLimits runLimits:devices #5",
+        "runLimits runLimits:update #10",
+        "runLimits runLimits:devices #6",
+        "runLimits runLimits:update #11",
+        "runLimits runLimits:update #12",
+        "runLimits runLimits:update #13",
+        "runLimits runLimits:update #14",
+        "runLimits runLimits:update #15",
+        "runLimits runLimits:update #16",
+        "runLimits runLimits:update #17",
+        "runLimits runLimits:devices #7",
+        "runLimits runLimits:update #19"
+      ]
+    },
+    "KOB-182": {
+      "why": "history:search with words and a project filter stops at unported!(\"withSearchIndex\") in the core's history module (#280): the search index is in krnl-store now (#293), but history does not search through it yet.",
+      "calls": [
+        "history history:search #5"
+      ]
+    },
+    "KOB-348": {
+      "why": "Today's backend in the verify skill serves no remote MCP: it answers 503 \"Remote MCP is not configured\". The core answers 401 for want of an agent key until KOB-181.",
+      "calls": [
+        "agentApi mcp:tools/list #1",
+        "agentApi mcp:tools/call #1",
+        "agentApi mcp:tools/call #2"
+      ]
+    }
+  }
+}
