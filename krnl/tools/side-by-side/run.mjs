@@ -24,10 +24,10 @@
    by default), in name order. A call is counted under the module of the function it calls, so the
    setup's calls count for theirs. The exit code is 0 when every call matched, 1 when any differed.
 
-   A script's `jobs()` step waits for both sides' scheduled jobs. Today's backend's are read from the
-   verify skill's Postgres schema, or --ts-schema NAME in --ts-db URL (the verify skill's database by
-   default), which a run with --ts needs. The core shows its jobs to nothing outside it, so its side
-   is a fixed pause (CORE_JOBS_MS), long enough for the jobs a step starts at once. */
+   A script's `jobs()` step waits until neither side has a scheduled job due or running. Today's
+   backend's are read from the verify skill's Postgres schema, or --ts-schema NAME in --ts-db URL
+   (the verify skill's database by default), which a run with --ts needs. The core's come from its
+   /api/test/jobs, which only a krnl-serve built with --features test-identities has. */
 
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -92,19 +92,17 @@ function tsUrl() {
   return info.url;
 }
 
-/** How long `jobs()` gives the core's jobs. Its scheduler runs a job that is due as soon as the write
- *  that scheduled it commits (krnl-api scheduler.rs `Scheduler::wrote`), so this covers a job that
- *  runs in well under that. */
-const CORE_JOBS_MS = 500;
-/** How often `jobs()` looks at today's backend's jobs, and how long it waits for them at most. */
+/** How often `jobs()` looks at each side's jobs, and how long it waits for them at most. */
 const JOBS_POLL_MS = 25;
 const JOBS_TIMEOUT_MS = 60_000;
 
-/** `jobs()` for today's backend: waits until none of the scheduled functions made since `since` is
- *  running (`inProgress`) or due and not yet started (`pending`, its time come), as the engine marks
- *  them (hub/server/engine/runtime.ts:1290 runJob). Jobs from before this run are left out, so one an
- *  earlier server stopped mid-run cannot hold this one up. Resolves with how long it waited. */
-function tsJobs(since) {
+/** `jobs()`: waits until neither side has a scheduled job that is running (`inProgress`) or due and
+ *  not yet started (`pending`, its time come), as both mark them (hub/server/engine/runtime.ts:1290
+ *  runJob, krnl-api scheduler.rs run_due). Today's backend's are read from its database, leaving out
+ *  jobs made before `since` (this run's start), so one an earlier server stopped mid-run cannot hold
+ *  this run up. The core's come from krnl-api side_by_side.rs. A side still busy after
+ *  JOBS_TIMEOUT_MS stops the run, naming what it was waiting for. */
+function scheduledJobs(since) {
   const schema = arg('--ts-schema') ?? (arg('--ts') ? undefined : verifySchema());
   if (!schema) usage('jobs() reads the scheduled functions of today\'s backend: with --ts, give --ts-schema (and --ts-db)');
   if (!/^[a-z_][a-z0-9_]*$/.test(schema)) usage(`--ts-schema takes a Postgres schema name, not ${schema}`);
@@ -120,16 +118,33 @@ function tsJobs(since) {
   const busy = `select doc->>'name' as name, doc->'state'->>'kind' as kind from ${schema}.documents
     where tbl = '_scheduled_functions' and creation_time >= $1
       and (doc->'state'->>'kind' = 'inProgress' or (doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $2))`;
-  const wait = async () => {
+  const tsBusy = async () => (await sql.unsafe(busy, [since, Date.now()])).map((r) => `${r.name} (${r.kind})`);
+  const rustBusy = async (core) => {
+    const res = await fetch(`${core.url}/api/test/jobs`, { headers: { authorization: `Bearer ${core.token}` } });
+    if (!res.ok) throw new Error(`jobs(): the core answered ${res.status} when asked for its jobs`);
+    const n = (await res.json()).busy;
+    if (typeof n !== 'number') throw new Error(`jobs(): the core gave no count of its jobs: ${JSON.stringify(n)}`);
+    return n ? [`${n} job${n === 1 ? '' : 's'}`] : [];
+  };
+  const quiet = async (side, look) => {
     const started = Date.now();
     for (;;) {
-      const rows = await sql.unsafe(busy, [since, Date.now()]);
-      if (!rows.length) return Date.now() - started;
-      if (Date.now() - started > JOBS_TIMEOUT_MS) throw new Error(`jobs(): today's backend still has ${rows.map((r) => `${r.name} (${r.kind})`).join(', ')} after ${JOBS_TIMEOUT_MS / 1000}s`);
+      const busyNow = await look();
+      if (!busyNow.length) return Date.now() - started;
+      if (Date.now() - started > JOBS_TIMEOUT_MS) throw new Error(`jobs(): ${side} still has ${busyNow.join(', ')} due or running after ${JOBS_TIMEOUT_MS / 1000}s`);
       await new Promise((r) => setTimeout(r, JOBS_POLL_MS));
     }
   };
-  return { wait, end: () => sql.end() };
+  return {
+    /** Resolves with how long each side took to be quiet: [today's backend, the core]. */
+    wait: (core) => Promise.all([quiet("today's backend", tsBusy), quiet('the core', () => rustBusy(core))]),
+    /** Whether the core can say what jobs it has (a krnl-serve built with test-identities). */
+    coreAnswers: async (core) => {
+      const res = await fetch(`${core.url}/api/test/jobs`, { headers: { authorization: `Bearer ${core.token}` } });
+      return res.ok && typeof (await res.json().catch(() => null))?.busy === 'number';
+    },
+    end: () => sql.end(),
+  };
 }
 
 /** The verify skill's Postgres schema for this checkout's instance. */
@@ -240,9 +255,9 @@ for (const w of wanted) scripts.push([w, (await import(`./${w}.mjs`)).default]);
 for (const [, steps] of scripts) for (const s of steps) if (s[5] !== undefined) personOf(s[5]);
 // And where today's backend's jobs are, if a script waits for them.
 const RUN_STARTED = Date.now();
-const waits = scripts.some(([, steps]) => steps.some((s) => s[0] === 'jobs')) ? tsJobs(RUN_STARTED) : null;
+const waits = scripts.some(([, steps]) => steps.some((s) => s[0] === 'jobs')) ? scheduledJobs(RUN_STARTED) : null;
 let jobWaits = 0;
-let longestJobWait = 0;
+const longestJobWait = { ts: 0, rust: 0 };
 
 const core = CORE ? await startCore() : { url: arg('--rust'), token: arg('--rust-token'), stop: () => {} };
 const sides = {
@@ -262,6 +277,20 @@ if (people.size) {
     usage('these scripts sign other people in, and this core serves one person: build krnl-serve with --features test-identities');
   }
 }
+if (waits) {
+  let answers;
+  try {
+    answers = await waits.coreAnswers(core);
+  } catch (e) {
+    core.stop();
+    throw e;
+  }
+  if (!answers) {
+    core.stop();
+    await waits.end();
+    usage('these scripts wait for scheduled jobs, and this core cannot say what jobs it has: build krnl-serve with --features test-identities');
+  }
+}
 
 const state = { ts: { name: NAME, email: EMAIL }, rust: { name: NAME, email: EMAIL } };
 const names = { ts: namer(), rust: namer() };
@@ -273,9 +302,10 @@ try {
   for (const [script, steps] of scripts) {
     for (const [kind, fn, makeArgs, keep, pick, who] of steps) {
       if (kind === 'jobs') {
-        const [waited] = await Promise.all([waits.wait(), new Promise((r) => setTimeout(r, CORE_JOBS_MS))]);
+        const [ts, rust] = await waits.wait(core);
         jobWaits++;
-        longestJobWait = Math.max(longestJobWait, waited);
+        longestJobWait.ts = Math.max(longestJobWait.ts, ts);
+        longestJobWait.rust = Math.max(longestJobWait.rust, rust);
         continue;
       }
       const answers = {};
@@ -330,7 +360,7 @@ for (const [module, t] of [...modules].sort(([a], [b]) => a.localeCompare(b))) {
 }
 console.log(`${'all'.padEnd(width)}  ${String(total).padStart(5)}  ${String(same).padStart(5)}`);
 console.log(`\n${same} of ${total} calls answered the same, as ${[PERSON, ...[...people.values()].map((p) => p.letters)].join(' and ')}.`);
-if (jobWaits) console.log(`Waited for scheduled jobs ${jobWaits} times, today's backend's for ${longestJobWait} ms at most.`);
+if (jobWaits) console.log(`Waited for scheduled jobs ${jobWaits} times: today's backend's for ${longestJobWait.ts} ms at most, the core's for ${longestJobWait.rust} ms.`);
 if (envelopeOrder) console.log(`The envelope's keys came in another order in ${envelopeOrder} calls (rpc.rs writes them sorted).`);
 if (tablesDiffer.size) {
   console.log(`Live-update tables differed in ${[...tablesDiffer.values()].reduce((a, b) => a + b, 0)} calls:`);
