@@ -18,7 +18,9 @@ use krnl_store::{Doc, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::agent_api::shapes::plain;
 use super::args::{args, id_arg, optional};
+use super::folders::folders_settled;
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
@@ -299,28 +301,6 @@ fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> App
         }
     }
     Ok(out)
-}
-
-/// Plain text for notifications: mentions become @Name.
-// TS: lib/mentions.ts:12. The other Rust `plain` is private to agent_api::shapes.
-fn plain(body: &str, names: &HashMap<String, String>) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(at) = rest.find("<@") {
-        let after = &rest[at + 2..];
-        let n = after.bytes().take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit()).count();
-        if (10..=64).contains(&n) && after.as_bytes().get(n) == Some(&b'>') {
-            out.push_str(&rest[..at]);
-            out.push('@');
-            out.push_str(names.get(&after[..n]).map_or("someone", String::as_str));
-            rest = &after[n + 1..];
-        } else {
-            out.push_str(&rest[..at + 1]);
-            rest = &rest[at + 1..];
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The project name, or the channel's name prefixed with #.
@@ -633,6 +613,8 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
             },
         )?;
     }
+    // TS: messages.ts:349 `addressAgents`: agents among `found.hear` start work. Left for T4's runs port
+    // (`onAgentAddressed`), as before this port; they are told in their inbox above.
     Ok(Posted { id, reach: Reach { not_told: found.not_told, nobody_told } })
 }
 
@@ -758,6 +740,7 @@ pub(crate) fn edit_message(ctx: &Ctx, w: &Write, me: &Doc, m: &Doc, channel: &Do
     if truthy(m.get("noOneAsked")) && !fresh.is_empty() {
         w.patch(Table::Messages, id, fields(json!({ "noOneAsked": null })))?;
     }
+    // TS: messages.ts:437 `addressAgents` for the fresh mentions: left for T4's runs port, as in a post.
     let not_told: Vec<Value> =
         found.not_told.into_iter().filter(|x| !before.contains(&x["id"].as_str().unwrap_or_default())).collect();
     Ok(Reach { not_told, nobody_told: false })
@@ -779,24 +762,6 @@ pub fn share_mention(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let Own { m, me, channel } = own(ctx, w, &message_id)?;
     share_mention_for(ctx, w, &me, &m, &channel, &member_id)?;
     Ok(Value::Null)
-}
-
-/// Whether docs, databases and boards are moving out of a project, or into it.
-// TS: lib/moves.ts:6
-fn moving_through(project: &Doc) -> bool {
-    truthy(project.get("moving")) || truthy(project.get("movingIn"))
-}
-
-/// Refuse changes to a project's folders while a move goes through it.
-// TS: lib/moves.ts:21
-fn assert_folders_settled(r: &Read, project_id: &str) -> AppResult<()> {
-    if r.get(Table::Projects, project_id)?.is_some_and(|project| moving_through(&project)) {
-        return Err(AppError::app(
-            "conflict",
-            "Docs, databases and boards are moving between projects here. Change its folders once they are there.",
-        ));
-    }
-    Ok(())
 }
 
 /// Share a mentioned person's channel access, as the app and agent API do, with the decider's say.
@@ -857,7 +822,8 @@ pub(crate) fn share_mention_for(
         if restricted_to.len() >= 500 {
             return Err(AppError::app("bad_request", format!("{} cannot let in anyone else", str_of(&f, "name"))));
         }
-        assert_folders_settled(w, project_id)?;
+        // Opening a folder is changing it, which waits for a move through the project to finish (lib/moves.ts).
+        folders_settled(w, project_id)?;
         let mut restricted_to = restricted_to.clone();
         restricted_to.push(json!(member_id));
         w.patch(Table::Folders, str_of(&f, "_id"), fields(json!({ "restrictedTo": restricted_to })))?;

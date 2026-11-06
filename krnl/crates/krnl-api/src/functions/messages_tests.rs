@@ -1,6 +1,7 @@
 //! hub/convex/messages.test.ts and messagesDeleteMany.test.ts, using the shared test world.
-//! The two setAccess tests wait for members:setAccess. The agent delete test waits for its agent actions.
-//! Room-code joins use the same membership and grant rows as World::join.
+//! Not here: messagesDeleteMany.test.ts:59, an agent's bulk delete, which needs `runs:start` and the agent API's
+//! `run_claim` (T4's runs port). Room-code joins use the same membership and grant rows as World::join, and an
+//! issue's assignee is told by a row written as `tellAssignee` would (issues' full port).
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::Doc;
@@ -162,6 +163,60 @@ fn only_the_author_edits_admins_can_delete_a_root_with_replies_keeps_its_thread(
     let thread = w.ok(&w.owner, "messages:thread", json!({ "rootId": root }));
     assert!(thread["root"]["message"]["body"].as_str().unwrap().contains("deleted"));
     assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
+}
+
+// TS: messages.test.ts:83
+#[test]
+fn a_view_only_member_cannot_edit_or_delete_messages_they_wrote_before_sec_6_chat_1() {
+    let (w, _, _) = messages_world("view-only-own-messages");
+    let (priya, priya_id) = w.join("priya");
+    let root =
+        w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "written while I could comment" }));
+    let view = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });
+    w.ok(&w.owner, "members:setAccess", json!({ "memberId": priya_id, "perms": view }));
+    assert!(w
+        .refused(&priya, "messages:edit", json!({ "id": root, "body": "changed" }))
+        .contains("comment access to chat"));
+    assert!(w.refused(&priya, "messages:remove", json!({ "id": root })).contains("comment access to chat"));
+    let thread = w.ok(&w.owner, "messages:thread", json!({ "rootId": root }));
+    assert_eq!(thread["root"]["message"]["body"], "written while I could comment");
+}
+
+// TS: messages.test.ts:96
+#[test]
+fn an_inbox_item_goes_once_its_channel_or_issue_feature_is_no_longer_open_to_the_member_sec_3_inbox_1() {
+    let (w, vale, vale_chat) = messages_world("inbox-access-gone");
+    let all = json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "none" });
+    let (guest, client_id) = add_person(&w, "client", "guest");
+    w.put(Table::Grants, json!({ "workspaceId": w.ws, "memberId": client_id, "projectId": vale, "perms": all }));
+    w.ok(
+        &w.owner,
+        "messages:send",
+        json!({ "channelId": vale_chat, "body": format!("<@{client_id}> the launch note is private") }),
+    );
+    let issue =
+        w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Pricing", "assigneeId": client_id }));
+    w.put(
+        Table::Notifications,
+        json!({ "workspaceId": w.ws, "recipientId": client_id, "kind": "assigned", "actorId": w.me,
+                "title": "VAL-1 Pricing", "issueId": issue["id"] }),
+    );
+    let items = inbox(&w, &guest);
+    let mut both = kinds(&items);
+    both.sort();
+    assert_eq!(both, ["assigned", "mention"]);
+
+    // Chat turned off: the mention goes, the issue assignment stays.
+    let mut no_chat = all.clone();
+    no_chat["chat"] = json!("none");
+    w.ok(&w.owner, "members:setAccess", json!({ "memberId": client_id, "projectId": vale, "perms": no_chat }));
+    assert_eq!(kinds(&inbox(&w, &guest)), ["assigned"]);
+    assert_eq!(w.ok(&guest, "inbox:unreadCount", json!({ "workspaceId": w.ws })), 1);
+
+    // Project access gone: nothing about it, and its unread count drops to zero.
+    w.ok(&w.owner, "members:setAccess", json!({ "memberId": client_id, "projectId": vale, "perms": null }));
+    assert!(inbox(&w, &guest).is_empty());
+    assert_eq!(w.ok(&guest, "inbox:unreadCount", json!({ "workspaceId": w.ws })), 0);
 }
 
 // TS: messagesDeleteMany.test.ts:23

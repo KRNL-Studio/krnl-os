@@ -50,10 +50,10 @@ mod issues;
 mod keys;
 mod link_preview;
 mod members;
-mod presence;
-mod rooms;
 #[cfg(test)]
 mod messages_tests;
+mod presence;
+mod rooms;
 #[cfg(test)]
 mod threads;
 #[cfg(test)]
