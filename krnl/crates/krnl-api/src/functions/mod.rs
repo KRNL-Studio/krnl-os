@@ -27,6 +27,8 @@ mod many;
 mod notify;
 mod scan;
 mod session_route;
+mod work_queue;
+mod work_queue_state;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
@@ -83,6 +85,7 @@ const MODULES: &[Functions] = &[
     inbox::FUNCTIONS,
     issues::FUNCTIONS,
     presence::FUNCTIONS,
+    work_queue::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 

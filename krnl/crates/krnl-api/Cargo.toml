@@ -29,6 +29,8 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 icu_properties = "2.4"
 p256 = { version = "0.13", features = ["ecdsa"] }
 subtle = "2"
+# WHATWG URL parsing, as `new URL` reads links (workQueue.ts).
+url = "2"
 
 [features]
 # Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
