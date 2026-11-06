@@ -5,8 +5,8 @@
 //! `preview.example` made for these tests alone (openssl, P-256, valid to 2126). Nothing trusts them
 //! but the tests that ask to.
 
-use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Shutdown, TcpListener, TcpStream as StdStream};
+use std::io::Write as _;
+use std::net::{IpAddr, Shutdown, TcpListener};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
