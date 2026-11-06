@@ -45,6 +45,9 @@ env:
   CARGO_TERM_COLOR: always
   # Tauri's signer, the desktop release's (krnl-release.yml): one key and one format for both.
   TAURI_CLI: '@tauri-apps/cli@2.12.4'
+  # The targets the build's matrix makes, one artifact each (krnld-<target>), which the sign and
+  # publish jobs take one by one.
+  KRNLD_TARGETS: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
 
 # Third-party actions are pinned to a commit, as in krnl-ci.yml.
 jobs:
@@ -116,18 +119,22 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: krnld-${{ matrix.target }}
-          path: ${{ runner.temp }}/out/
+          # This target's archive alone, by its name: nothing else the build left there.
+          path: ${{ runner.temp }}/out/krnld-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 30
 
   # A tag's archives, each signed for its version with the release key, as the desktop app's update
-  # packages are. Not in the build, where build scripts and the built krnld run and could read the
-  # key: here, on a fresh runner, nothing of the build runs. The signer is installed at its pinned
-  # version before any step has the key, and only the step that signs has it.
+  # packages are, once every run below has passed: only bytes those runs checked are signed. Not in
+  # the build, where build scripts and the built krnld run and could read the key: here, on a fresh
+  # runner, nothing of the build runs. Each target's artifact stays in a folder of its own and must
+  # hold that target's archive alone, so an archive one build left for another target is never
+  # signed. The signer is installed at its pinned version before any step has the key, and only the
+  # step that signs has it.
   sign:
     name: sign
     if: startsWith(github.ref, 'refs/tags/krnld-v')
-    needs: build
+    needs: [build, check]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/setup-node@v4
@@ -139,22 +146,32 @@ jobs:
         with:
           pattern: krnld-*
           path: archives
-          merge-multiple: true
+      - name: Check each target's artifact holds its archive alone
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          expected=$(printf 'krnld-%s\n' $KRNLD_TARGETS | sort)
+          [ "$(ls -A archives | sort)" = "$expected" ] || { echo "the artifacts are: $(ls -A archives | xargs)"; exit 1; }
+          for target in $KRNLD_TARGETS; do
+            name=krnld-${TAG#krnld-v}-$target.tar.gz
+            [ "$(ls -A "archives/krnld-$target")" = "$name" ] || { echo "krnld-$target holds: $(ls -A "archives/krnld-$target" | xargs), not $name alone"; exit 1; }
+          done
       - name: Sign them
         env:
           TAG: ${{ github.ref_name }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          for archive in archives/krnld-*.tar.gz; do
-            "$RUNNER_TEMP/signer/node_modules/.bin/tauri" signer sign --app-version "${TAG#krnld-v}" "$archive"
+          for target in $KRNLD_TARGETS; do
+            "$RUNNER_TEMP/signer/node_modules/.bin/tauri" signer sign --app-version "${TAG#krnld-v}" "archives/krnld-$target/krnld-${TAG#krnld-v}-$target.tar.gz"
           done
-      # Only the signatures: the archives published are the ones the build uploaded and the runs
-      # below checked. Named apart from the archives' krnld-*, so a re-run signs only archives.
+      # Only the signatures, each in its target's folder (krnld-<target>/<archive>.sig): the archives
+      # published are the ones the build uploaded and the runs below checked. Named apart from the
+      # archives' krnld-*, so a re-run takes only archives.
       - uses: actions/upload-artifact@v4
         with:
           name: signatures
-          path: archives/*.sig
+          path: archives/*/*.sig
           if-no-files-found: error
           overwrite: true
           retention-days: 30
@@ -198,6 +215,7 @@ jobs:
       - name: Unpack it and run krnld
         run: |
           archive=$(ls archive/krnld-*-${{ matrix.target }}.tar.gz)
+          [ "$(ls -A archive)" = "${archive#archive/}" ] || { echo "the artifact holds: $(ls -A archive | xargs)"; exit 1; }
           version=${archive#archive/krnld-}
           version=${version%-${{ matrix.target }}.tar.gz}
           mkdir unpacked by-tar
@@ -228,9 +246,10 @@ jobs:
       - name: Release files test
         run: krnl/tools/release-files-test.sh "$RUNNER_TEMP/release-files"
 
-  # A tag's release, once every archive has been built, signed and run above: the archives, their
+  # A tag's release, once every archive has been built, run and signed above: the archives, their
   # signatures (each checked against the pinned key, its archive and this version) and krnld.json,
-  # on a prerelease of the tag. Never the `updates` release.
+  # on a prerelease of the tag. Never the `updates` release. Each target's archive and its signature
+  # stay in that target's folder, which must hold them alone.
   publish:
     name: publish (prerelease)
     if: startsWith(github.ref, 'refs/tags/krnld-v')
@@ -248,12 +267,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # Each target's archive and the signatures, into one folder: a signature beside its archive.
+      # Each target's archive in archives/krnld-<target>/, and each signature beside it.
       - uses: actions/download-artifact@v4
         with:
           pattern: krnld-*
           path: archives
-          merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
           name: signatures
@@ -261,7 +279,14 @@ jobs:
       - name: Lay out the release
         env:
           TAG: ${{ github.ref_name }}
-        run: node krnl/tools/krnld-assets.mjs --version "${TAG#krnld-v}" --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out release archives
+        run: |
+          expected=$(printf 'krnld-%s\n' $KRNLD_TARGETS | sort)
+          [ "$(ls -A archives | sort)" = "$expected" ] || { echo "the artifacts are: $(ls -A archives | xargs)"; exit 1; }
+          for target in $KRNLD_TARGETS; do
+            name=krnld-${TAG#krnld-v}-$target.tar.gz
+            [ "$(ls -A "archives/krnld-$target" | xargs)" = "$name $name.sig" ] || { echo "krnld-$target holds: $(ls -A "archives/krnld-$target" | xargs), not $name and its signature alone"; exit 1; }
+          done
+          node krnl/tools/krnld-assets.mjs --version "${TAG#krnld-v}" --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out release archives
       - name: Publish it as a prerelease
         env:
           GH_TOKEN: ${{ github.token }}
