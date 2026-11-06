@@ -67,6 +67,17 @@ Open Anyway. Locally, on Linux:
 (cd crates/krnl-desktop && npx --yes @tauri-apps/cli@2.12.4 build --bundles deb,appimage)
 ```
 
+Updates: a release build looks for a newer version at start and every 12 hours
+(`crates/krnl-desktop/src/update.rs`, Tauri's updater). It installs one only when the package
+carries a signature by the key pinned in `tauri.conf.json` (`plugins.updater.pubkey`), bound to the
+version it announces. A Mac's .app and an AppImage replace themselves and ask whether to restart; a
+`.deb` asks first, since installing it needs an administrator's password. The pinned key is a
+throwaway until Rohit approves a real one; its private half is in vault (KRNL OS,
+`KRNL_DESKTOP_UPDATER_THROWAWAY_KEY` and its `_PASSWORD`). `tools/update-test.sh` proves it: it
+builds 0.0.1 and 0.0.2 with a key of its own and a release channel on 127.0.0.1, then checks that the
+installed 0.0.1 refuses 0.0.2 signed with another key, installs it signed with the pinned one, and
+starts as 0.0.2. The Desktop release workflow runs it on a clean Linux runner and a clean Mac.
+
 The core alone, for a browser or the tools below. It prints its address and token; open
 `<url>/#krnl=<token>` in a browser:
 

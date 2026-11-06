@@ -1,0 +1,91 @@
+//! The app updates itself from signed releases (KOB-190), with Tauri's updater: the release's
+//! latest.json names a package and its minisign signature for each platform, and a package is
+//! installed only when it carries a signature by the key pinned in tauri.conf.json
+//! (`plugins.updater.pubkey`), bound to the version it announces (`requireSignedVersion`), so an old
+//! release can't be passed off as a new one.
+//!
+//! Only release builds check. A Mac's .app and a Linux AppImage replace themselves quietly, and the
+//! new version starts at the next launch, or at once if the person says so. A .deb goes through the
+//! system's package tool, which asks for an administrator's password, so it asks first.
+//!
+//! Every outcome goes to the log as an `update:` line, which the release workflow's update test
+//! waits for (krnl/tools/smoke.mjs --expect).
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tauri::utils::config::BundleType;
+use tauri::AppHandle;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_updater::{Error, UpdaterExt};
+
+/// How often a running app looks again: a window can stay open for days.
+const EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Look for an update now and then every [`EVERY`], in the background, until one is installed.
+pub fn check_in_background(handle: AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tracing::info!(target: "krnl::update", "update: this is KRNL OS {}", handle.package_info().version);
+        loop {
+            match check(&handle).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(target: "krnl::update", "update: {e:#}"),
+            }
+            tokio::time::sleep(EVERY).await;
+        }
+    });
+}
+
+/// One look. True when an update was installed, so there is nothing more to look for.
+async fn check(handle: &AppHandle) -> Result<bool> {
+    let updater = handle.updater().context("the updater is not set up")?;
+    let Some(update) = updater.check().await.context("no answer from the release channel")? else {
+        tracing::info!(target: "krnl::update", "update: up to date");
+        return Ok(false);
+    };
+    let version = update.version.clone();
+    tracing::info!(target: "krnl::update", "update: {version} is out");
+    // `download` checks the signature and the version it was signed for before handing the bytes over.
+    let bytes = match update.download(|_, _| {}, || {}).await {
+        Ok(bytes) => bytes,
+        Err(
+            e @ (Error::Minisign(_)
+            | Error::SignedVersionMismatch { .. }
+            | Error::MissingSignedVersion
+            | Error::Base64(_)
+            | Error::SignatureUtf8(_)),
+        ) => {
+            tracing::warn!(target: "krnl::update", "update: {version} refused, its signature is not KRNL's: {e}");
+            return Ok(false);
+        }
+        Err(e) => return Err(e).context(format!("downloading {version}")),
+    };
+    let deb = matches!(tauri::utils::platform::bundle_type(), Some(BundleType::Deb));
+    if deb
+        && !ask(handle, format!("KRNL OS {version} is out. Installing it needs your computer's password."), "Install")
+            .await
+    {
+        tracing::info!(target: "krnl::update", "update: {version} not installed for now");
+        return Ok(false);
+    }
+    update.install(&bytes).with_context(|| format!("installing {version}"))?;
+    tracing::info!(target: "krnl::update", "update: {version} installed; it starts with the next launch");
+    if ask(handle, format!("KRNL OS {version} is installed. Restart now to use it?"), "Restart now").await {
+        handle.restart();
+    }
+    Ok(true)
+}
+
+/// A question in a window of its own, answered with `yes` or Later. Never on the main thread.
+async fn ask(handle: &AppHandle, question: String, yes: &str) -> bool {
+    let dialog = handle
+        .dialog()
+        .message(question)
+        .title("KRNL OS")
+        .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), "Later".into()));
+    tauri::async_runtime::spawn_blocking(move || dialog.blocking_show()).await.unwrap_or(false)
+}

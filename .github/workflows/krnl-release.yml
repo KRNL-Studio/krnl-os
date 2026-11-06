@@ -4,7 +4,9 @@ name: Desktop release
 # Apple silicon or Intel. Then it installs each package on a clean runner, opens the app on a new
 # database, waits for its window's first answer and keeps a picture of the window
 # (krnl/tools/smoke.mjs --installed). The .dmg is signed ad hoc, not by a developer, and is not
-# notarised: that waits for an Apple Developer account (GATE-APPLE).
+# notarised: that waits for an Apple Developer account (GATE-APPLE). The update jobs check that an
+# installed app updates itself from a signed release and refuses one signed with another key
+# (krnl/tools/update-test.sh).
 on:
   # A tag such as desktop-v0.2.0 is a release.
   push:
@@ -16,7 +18,10 @@ on:
       - '.github/workflows/krnl-release.yml'
       - 'krnl/crates/krnl-desktop/tauri.conf.json'
       - 'krnl/crates/krnl-desktop/icons/**'
+      - 'krnl/crates/krnl-desktop/Cargo.toml'
+      - 'krnl/crates/krnl-desktop/src/update.rs'
       - 'krnl/tools/smoke.mjs'
+      - 'krnl/tools/update-test.sh'
   # Actions, Desktop release, Run workflow: the packages of any branch.
   workflow_dispatch:
 
@@ -105,6 +110,19 @@ jobs:
             krnl/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 30
+      # Two more builds for the update test (the update-linux job): 0.0.1, and 0.0.2 signed with a key
+      # made here. They differ from the packages above only in that version, that key and the
+      # release channel's address.
+      - name: Build the update test's two versions
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-test-linux
+          path: ${{ runner.temp }}/update-test/
+          if-no-files-found: error
+          retention-days: 7
 
   mac:
     name: build (mac)
@@ -144,6 +162,15 @@ jobs:
           path: krnl/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 30
+      # The update test's two builds for Apple silicon, as on Linux (the update-mac job).
+      - name: Build the update test's two versions
+        run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-test-mac
+          path: ${{ runner.temp }}/update-test/
+          if-no-files-found: error
+          retention-days: 7
 
   # Each Linux package on a clean runner. The test installs only what it runs the app in (a private
   # D-Bus session, a throwaway keyring, Xvfb and ImageMagick for the picture); the .deb brings the
@@ -252,4 +279,61 @@ jobs:
         with:
           name: shot-dmg-${{ matrix.os }}
           path: shots/
+          if-no-files-found: warn
+
+  # An installed app updates itself from a release signed with its pinned key, and refuses the same
+  # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
+  # runner, mounted with FUSE as on a desktop, and a .app on a clean Mac.
+  update-linux:
+    name: update (appimage, ubuntu-24.04)
+    needs: linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-test-linux
+          path: ${{ runner.temp }}/update-test
+      - name: Install what the test runs the app in, and FUSE for the AppImage
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64
+      - name: Update test
+        run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-linux
+          path: ${{ runner.temp }}/update-test/shots/
+          if-no-files-found: warn
+
+  update-mac:
+    name: update (app, macos-15)
+    needs: mac
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-test-mac
+          path: ${{ runner.temp }}/update-test
+      - name: Update test
+        run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-mac
+          path: ${{ runner.temp }}/update-test/shots/
           if-no-files-found: warn
