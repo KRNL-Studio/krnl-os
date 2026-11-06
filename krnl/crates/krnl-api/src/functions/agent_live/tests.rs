@@ -143,6 +143,11 @@ fn the_feed_reads_what_is_newer_in_the_project_named_with_long_texts_cut() {
     let first = feed(json!({}));
     assert_eq!(first.as_array().unwrap().len(), 50);
     assert_eq!(ids(&first)[0], long, "the earliest after `since` first, so the next read starts from the last");
+    // `since: 0` reaches `messages` as "0", which V8 reads as 1 January 2000: the earliest 50 since
+    // then, so a client starting from 0 misses none, not the latest 50.
+    let from_zero = live(&w, "agentLive:feed", json!({ "token": token, "agent": "codex@test", "since": 0 })).unwrap();
+    assert_eq!(from_zero.as_array().unwrap().len(), 50);
+    assert_eq!(ids(&from_zero)[0], before);
 }
 
 // agentLive.ts:85 sessionPush reads `liveSessions` by session, which comes with KOB-237. Until then the
