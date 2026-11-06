@@ -27,8 +27,8 @@
 //!   issue's work queue job that was still open, for the same reason (the issue moves in without it);
 //!   and a scheduled job, which the export never carries and which would run here again.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
-//!   their email: their account becomes this device's (`tokenIdentifier` `local|<device>`), written
-//!   on this device's own clock after the rows. An account the app made for them at an earlier launch
+//!   their email: their account becomes this device's through a local sign-in binding, made after
+//!   the rows. An account the app made for them at an earlier launch
 //!   is replaced only when nothing names it. An account that was here already becomes this device's
 //!   only if it was already: an email in a file proves nothing.
 //!
@@ -47,6 +47,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use krnl_core::{table_number_of, Hlc, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
+use krnl_store::sign_in::{self, Binding, Via};
 use krnl_store::{Op, Store, Write};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -304,6 +305,9 @@ impl<'a, 'c> Run<'a, 'c> {
              database (krnl-desktop --db NEW.db --import FILE --as EMAIL)."
         );
         let tables = h["tables"].as_array().context("the header lists no tables")?;
+        for table in tables.iter().filter_map(Value::as_str) {
+            table_of(table)?;
+        }
         let removed = h["removed"].as_array().into_iter().flatten().filter_map(|r| {
             let fields = r["fields"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             Some((r["table"].as_str()?.to_owned(), fields))
@@ -334,7 +338,7 @@ impl<'a, 'c> Run<'a, 'c> {
             // export, and here it could act.
             bail!("{table} {id} has {field}, which an export never carries");
         }
-        let place = place(&table, &doc);
+        let place = place(&table, &doc)?;
         // Of this workspace, and no other.
         let named = doc.get("workspaceId");
         match place {
@@ -616,13 +620,29 @@ impl<'a, 'c> Run<'a, 'c> {
     /// the app), the import stops rather than leave those rows pointing at no one.
     fn replace_earlier_account(&self, me: &str) -> Result<Option<String>> {
         let conn = self.w.conn();
-        let earlier: Option<String> = conn
-            .prepare_cached("select id from users where doc ->> '$.tokenIdentifier' = ?1 and id != ?2")?
-            .query_row(params![self.token, me], |r| r.get(0))
-            .optional()?;
+        let earlier = match sign_in::bound_user(self.w, &self.token)? {
+            Binding::Bound { user_id, via } if user_id != me => {
+                ensure!(
+                    via == Via::Ensure,
+                    "this device already signs in as another person from an earlier import. Import into a new \
+                     database (krnl-desktop --db NEW.db --import FILE --as EMAIL)."
+                );
+                Some(user_id)
+            }
+            Binding::Bound { .. } | Binding::Unbound => None,
+            Binding::Empty => conn
+                .prepare_cached("select id from users where doc ->> '$.tokenIdentifier' = ?1 and id != ?2")?
+                .query_row(params![self.token, me], |r| r.get(0))
+                .optional()?,
+        };
         let Some(earlier) = earlier else { return Ok(None) };
         let mut naming = Vec::new();
-        let tables = Table::ALL.iter().map(|t| (t.name(), "id != ?1 and ")).chain([("importedRows", "")]);
+        // A binding's own reference does not count. Scheduled jobs still count as before.
+        let tables = Table::ALL
+            .iter()
+            .filter(|t| !t.is_local() || **t == Table::ScheduledFunctions)
+            .map(|t| (t.name(), "id != ?1 and "))
+            .chain([("importedRows", "")]);
         for (table, not_itself) in tables {
             let n: i64 = conn
                 .prepare_cached(&format!("select count(*) from {table} where {not_itself}instr(doc, ?1) > 0"))?
@@ -641,16 +661,19 @@ impl<'a, 'c> Run<'a, 'c> {
         Ok(Some(earlier))
     }
 
-    /// This device's person becomes `me`. Written on this device's own clock, as any change made here
-    /// is, and not among the file's changes, which every device importing the file writes alike.
+    /// This device's person becomes `me` through its local binding. An existing binding to them
+    /// stays as it is, even when their row carries no tokenIdentifier.
     fn sign_in(&self, me: &str) -> Result<()> {
+        if matches!(sign_in::bound_user(self.w, &self.token)?, Binding::Bound { user_id, .. } if user_id == me) {
+            return Ok(());
+        }
         let signs_in: Option<String> = self
             .w
             .conn()
             .prepare_cached("select doc ->> '$.tokenIdentifier' from users where id = ?1")?
             .query_row([me], |r| r.get(0))?;
         match signs_in {
-            Some(t) if t == self.token => Ok(()),
+            Some(t) if t == self.token => sign_in::bind(self.w, &self.token, me, Via::Import),
             // An email in a file proves nothing: a person this database had already (from another
             // workspace, or by sync) becomes this device's only if they were already.
             None if self.me_here => bail!(
@@ -663,11 +686,7 @@ impl<'a, 'c> Run<'a, 'c> {
                  on two devices is not supported yet (KOB-18)",
                 self.email
             ),
-            None => {
-                let token = Map::from_iter([("tokenIdentifier".to_owned(), Value::String(self.token.clone()))]);
-                self.w.patch(Table::Users, me, token)?;
-                Ok(())
-            }
+            None => sign_in::bind(self.w, &self.token, me, Via::Import),
         }
     }
 
@@ -711,10 +730,20 @@ impl<'a, 'c> Run<'a, 'c> {
     }
 }
 
+/// A core table an export may name. Device-local bindings never come from a file.
+fn table_of(table: &str) -> Result<Option<Table>> {
+    let found = Table::ALL.into_iter().find(|t| t.name() == table);
+    ensure!(
+        found.is_none_or(|t| !t.is_local() || t == Table::ScheduledFunctions),
+        "{table} is a device-local table, which an export never carries"
+    );
+    Ok(found)
+}
+
 /// Where a row of `table` goes: into the core's own table, or kept aside as it came.
-fn place(table: &str, doc: &Map<String, Value>) -> Place {
-    let Some(t) = Table::ALL.into_iter().find(|t| t.name() == table) else { return Place::Kept };
-    match t {
+fn place(table: &str, doc: &Map<String, Value>) -> Result<Place> {
+    let Some(t) = table_of(table)? else { return Ok(Place::Kept) };
+    Ok(match t {
         // Its secret stayed with the hosted app: a key here could never be used.
         Table::ApiKeys => Place::Kept,
         // Not ended: an agent here could claim it and do its work a second time.
@@ -723,7 +752,7 @@ fn place(table: &str, doc: &Map<String, Value>) -> Place {
         // never carries one, so a file that does is kept aside rather than trusted.
         Table::ScheduledFunctions => Place::Kept,
         t => Place::Store(t),
-    }
+    })
 }
 
 /// A run that has ended: done, failed or cancelled, and saying when.

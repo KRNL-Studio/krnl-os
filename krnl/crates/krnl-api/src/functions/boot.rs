@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -89,6 +90,7 @@ pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let email = Some(id.email.clone()).filter(|e| !e.is_empty()).or(hint.email);
     let avatar = hint.avatar_url.filter(|u| u.starts_with("https://"));
     if let Some(existing) = ctx.user(w)? {
+        sign_in::bind(w, &id.token_identifier, str_of(&existing, "_id"), Via::Ensure)?;
         let mut patch = Doc::new();
         if let Some(e) = &email {
             if existing.get("email").and_then(Value::as_str) != Some(e) {
@@ -115,7 +117,9 @@ pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if let Some(a) = avatar {
         doc.insert("avatarUrl".into(), json!(a));
     }
-    Ok(json!(w.insert(Table::Users, doc)?))
+    let user = w.insert(Table::Users, doc)?;
+    sign_in::bind(w, &id.token_identifier, &user, Via::Ensure)?;
+    Ok(json!(user))
 }
 
 /// One's own row.
@@ -404,6 +408,80 @@ pub fn issue_views_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{App, Identity};
+    use krnl_core::new_id;
+    use krnl_store::sign_in::Binding;
+    use krnl_store::Store;
+
+    fn app(name: &str) -> App {
+        let dir =
+            std::env::temp_dir().join(format!("krnl-ensure-{}-{name}-{}", std::process::id(), new_id(Table::Users)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[11u8; 32]).unwrap();
+        let identity = Identity {
+            token_identifier: format!("local|{}", store.device()),
+            name: "Me".into(),
+            email: "me@krnl.test".into(),
+        };
+        App::new(store, identity, None)
+    }
+
+    #[test]
+    fn ensure_keeps_the_users_token_and_binds_the_new_person() {
+        let app = app("new");
+        let ctx = Ctx::new(&app, &app.identity);
+        let me = app.store.write(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap();
+        app.store
+            .read(|r| {
+                let user = r.get(Table::Users, me.as_str().unwrap())?.unwrap();
+                assert_eq!(user["tokenIdentifier"], app.identity.token_identifier);
+                assert_eq!(user["name"], "Me");
+                assert_eq!(user["email"], "me@krnl.test");
+                assert_eq!(
+                    sign_in::bound_user(r, &app.identity.token_identifier)?,
+                    Binding::Bound { user_id: me.as_str().unwrap().into(), via: Via::Ensure }
+                );
+                Ok(())
+            })
+            .unwrap();
+        let again = app.store.write_tracked(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap();
+        assert_eq!(again.0, me);
+        assert!(again.1.is_empty());
+    }
+
+    #[test]
+    fn ensure_binds_a_legacy_person_without_making_another_user() {
+        let app = app("legacy");
+        let ctx = Ctx::new(&app, &app.identity);
+        let me = app
+            .store
+            .write(|w| {
+                w.insert(
+                    Table::Users,
+                    fields(json!({
+                        "tokenIdentifier": app.identity.token_identifier, "name": "Me", "email": "me@krnl.test"
+                    })),
+                )
+            })
+            .unwrap();
+        assert_eq!(app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(), Binding::Empty);
+        let before = app.store.read(|r| r.get(Table::Users, &me)).unwrap();
+        let logged = app.store.ops_since(0, 100).unwrap();
+        let ensured = app.store.write(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap();
+        assert_eq!(ensured, me);
+        app.store
+            .read(|r| {
+                assert_eq!(r.count(Table::Users, &[])?, 1);
+                assert_eq!(r.get(Table::Users, &me)?, before);
+                assert_eq!(
+                    sign_in::bound_user(r, &app.identity.token_identifier)?,
+                    Binding::Bound { user_id: me, via: Via::Ensure }
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(app.store.ops_since(0, 100).unwrap(), logged);
+    }
 
     #[test]
     fn colours_and_keys_match_todays_backend() {

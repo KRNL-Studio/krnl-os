@@ -19,6 +19,7 @@ mod index;
 mod numbers;
 mod ops;
 mod schema;
+pub mod sign_in;
 pub mod track;
 
 use std::cell::RefCell;
