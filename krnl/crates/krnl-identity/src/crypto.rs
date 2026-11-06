@@ -21,17 +21,18 @@ type Kdf = hpke::kdf::HkdfSha256;
 /// device) add their own purposes here, so every label lives in one list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Domain {
-    /// A membership log entry, signed by its author's user key.
+    /// A membership log entry, signed by its author's device key (or, to sign up or recover, the
+    /// person's user key).
     LogEntry,
-    /// The user key, sealed to one of that person's devices.
-    UserKeyTransfer,
+    /// A scope key, sealed to one member device.
+    ScopeKey,
 }
 
 impl Domain {
     fn label(self) -> &'static [u8] {
         match self {
             Domain::LogEntry => b"krnl v1 log entry",
-            Domain::UserKeyTransfer => b"krnl v1 user key transfer",
+            Domain::ScopeKey => b"krnl v1 scope key",
         }
     }
 }
@@ -181,7 +182,7 @@ mod tests {
         let sk = SignSecret::from_seed(&[1; 32]);
         let sig = sk.sign(Domain::LogEntry, b"hello");
         sk.public().verify(Domain::LogEntry, b"hello", &sig).unwrap();
-        assert!(sk.public().verify(Domain::UserKeyTransfer, b"hello", &sig).is_err());
+        assert!(sk.public().verify(Domain::ScopeKey, b"hello", &sig).is_err());
         assert!(sk.public().verify(Domain::LogEntry, b"hellp", &sig).is_err());
         assert!(SignSecret::from_seed(&[2; 32]).public().verify(Domain::LogEntry, b"hello", &sig).is_err());
     }
@@ -224,13 +225,10 @@ mod tests {
     fn a_sealed_secret_opens_only_for_its_key_its_purpose_and_its_place() {
         let (sk, pk) = KemSecret::from_seed(&[2; 32]);
         let (other, _) = KemSecret::from_seed(&[3; 32]);
-        let s = seal_to(&pk, Domain::UserKeyTransfer, b"for Rohit's laptop", b"a secret").unwrap();
-        assert_eq!(
-            open_sealed(&sk, Domain::UserKeyTransfer, b"for Rohit's laptop", &s).unwrap().as_slice(),
-            b"a secret"
-        );
-        assert!(open_sealed(&other, Domain::UserKeyTransfer, b"for Rohit's laptop", &s).is_err());
-        assert!(open_sealed(&sk, Domain::UserKeyTransfer, b"for Alex's laptop", &s).is_err());
+        let s = seal_to(&pk, Domain::ScopeKey, b"for Rohit's laptop", b"a secret").unwrap();
+        assert_eq!(open_sealed(&sk, Domain::ScopeKey, b"for Rohit's laptop", &s).unwrap().as_slice(), b"a secret");
+        assert!(open_sealed(&other, Domain::ScopeKey, b"for Rohit's laptop", &s).is_err());
+        assert!(open_sealed(&sk, Domain::ScopeKey, b"for Alex's laptop", &s).is_err());
         assert!(open_sealed(&sk, Domain::LogEntry, b"for Rohit's laptop", &s).is_err());
     }
 

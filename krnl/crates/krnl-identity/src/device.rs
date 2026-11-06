@@ -13,7 +13,7 @@ use crate::crypto::{derive, open_sealed, random32, Domain, KemPub, KemSecret, Se
 /// The device signing key: signs what this device writes, such as sealed change batches. Its public
 /// half is the device's id.
 const SIGN: &str = "krnl device sign v1";
-/// The device HPKE key: what a person's other device seals the user key to.
+/// The device HPKE key: what scope keys are sealed to for this device.
 const KEM: &str = "krnl device kem v1";
 /// The iroh endpoint key: the id others dial, and the QUIC TLS identity.
 const ENDPOINT: &str = "krnl device iroh v1";
