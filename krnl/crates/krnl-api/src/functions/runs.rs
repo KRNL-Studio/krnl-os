@@ -1620,10 +1620,10 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_never_started_ends_and_tells_who_asked() {
+    fn a_run_that_never_started_is_failed_and_its_asker_told_before_tell_left() {
         let x = World::new("fail-queued");
         let run = x.run(json!({ "requestedBy": x.person, "starterId": x.person }));
-        // Up to tellLeft, read inside the transaction it rolls back.
+        // What fail_queued writes before it reaches the unported tellLeft, read in the same transaction.
         let (row, inbox) = x
             .app
             .store
@@ -1921,7 +1921,7 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_up_waits_for_the_run_before_it() {
+    fn a_follow_up_names_the_run_before_it_and_comes_after_it() {
         let x = World::new("after");
         let first = x.run(json!({ "order": now_ms() + 60_000.0 }));
         let mut a = x.ask(&x.agent, "Next");
