@@ -43,6 +43,7 @@ macro_rules! key {
 }
 
 mod access;
+mod agent_api;
 mod client_errors;
 mod inbox;
 mod issue_views;
@@ -75,6 +76,7 @@ impl Schema {
 pub static SCHEMAS: &[&Schema] = &[
     &slice::SCHEMA,
     &access::SCHEMA,
+    &agent_api::SCHEMA,
     &scheduler::SCHEMA,
     &inbox::SCHEMA,
     &client_errors::SCHEMA,

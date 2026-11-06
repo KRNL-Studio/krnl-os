@@ -331,6 +331,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
+        .merge(functions::agent_router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .with_state(app)
