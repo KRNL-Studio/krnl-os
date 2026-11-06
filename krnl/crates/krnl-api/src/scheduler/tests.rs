@@ -41,10 +41,23 @@ fn act(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+/// Whether the actions of `waiting` may end.
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An action that runs until the test lets it end.
+fn wait(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
+    while !RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    ctx.write(|w| leave_a_row(w, &key(&args)))?;
+    Ok(Value::Null)
+}
+
 pub(super) const JOBS: Jobs = &[
     ("schedulerTest:act", Job::Action(act)),
     ("schedulerTest:count", Job::Mutation(count)),
     ("schedulerTest:fail", Job::Mutation(fail)),
+    ("schedulerTest:wait", Job::Action(wait)),
 ];
 
 fn later(_: &Ctx, w: &Write, args: Value) -> AppResult<Value> {
@@ -210,28 +223,41 @@ fn an_action_runs_outside_a_transaction_and_one_a_stop_cut_short_is_failed_not_r
         settled["state"],
         json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." })
     );
-    assert_eq!(settled["interrupted"], 1);
     due(&app, now_ms() + 1_000.0);
     assert!(!ACTED.lock().unwrap().iter().any(|k| k == "cut short"));
 }
 
 #[test]
-fn a_mutation_cut_short_runs_again_until_it_has_been_cut_short_three_times() {
-    let app = app("again");
-    let id = schedule(&app, now_ms(), "schedulerTest:count", "again");
+fn a_job_left_running_is_failed_whatever_its_path_names_now() {
+    // Marked running by a build in which this path was an action; now it names a mutation.
+    let app = app("renamed");
+    let id = schedule(&app, now_ms(), "schedulerTest:count", "renamed");
     set(&app, &id, json!({ "state": { "kind": "inProgress" } }));
-    recover(&app).unwrap();
-    assert_eq!(kind(&job(&app, &id)), "pending");
-    assert_eq!(job(&app, &id)["interrupted"], 1);
-    due(&app, now_ms() + 1.0);
-    assert_eq!(runs(&app, "again"), 1);
+    assert_eq!(recover(&app).unwrap(), 1);
+    assert_eq!(kind(&job(&app, &id)), "failed");
+    due(&app, now_ms() + 1_000.0);
+    assert_eq!(runs(&app, "renamed"), 0);
+}
 
-    let worn = schedule(&app, now_ms(), "schedulerTest:count", "worn");
-    set(&app, &worn, json!({ "state": { "kind": "inProgress" }, "interrupted": 2 }));
-    recover(&app).unwrap();
-    assert_eq!(kind(&job(&app, &worn)), "failed");
-    due(&app, now_ms() + 1.0);
-    assert_eq!(runs(&app, "worn"), 0);
+#[test]
+fn at_most_twenty_actions_run_at_once_and_the_rest_wait_their_turn() {
+    let app = app("busy");
+    let now = now_ms();
+    let ids: Vec<String> =
+        (0..21).map(|i| schedule(&app, now - 100.0 + i as f64, "schedulerTest:wait", &format!("busy-{i}"))).collect();
+    let pass = run_due(&app, now).unwrap();
+    assert_eq!(pass.actions.len(), 20);
+    assert_eq!(pass.next, None, "the loop waits for an action to end, not for a time");
+    assert_eq!(kind(&job(&app, &ids[20])), "pending");
+    // A second pass meanwhile starts nothing.
+    assert_eq!(run_due(&app, now).unwrap().actions.len(), 0);
+
+    RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    for action in pass.actions {
+        action.join().unwrap();
+    }
+    due(&app, now);
+    assert!(ids.iter().all(|id| kind(&job(&app, id)) == "success"));
 }
 
 #[test]

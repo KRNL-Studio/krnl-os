@@ -76,9 +76,11 @@ impl<'a> ActionCtx<'a> {
         self.write(|w| f(&ctx, w))
     }
 
-    /// `ctx.runMutation` of an internal mutation, which runs as no one.
+    /// `ctx.runMutation` of an internal mutation, which runs as no one. Open windows hear of what
+    /// it wrote as soon as it commits, as with any mutation, whatever the action does next.
     pub fn write<T>(&self, f: impl FnOnce(&Write) -> AppResult<T>) -> AppResult<T> {
         let (v, writes) = self.app.store.write_tracked(|w| f(w).map_err(anyhow::Error::from)).map_err(app_error)?;
+        crate::scheduler::announce(self.app, &writes);
         self.writes.borrow_mut().merge(writes);
         Ok(v)
     }
@@ -119,6 +121,8 @@ pub(crate) fn app_error(e: anyhow::Error) -> AppError {
 enum Done {
     Query(Value, Scopes),
     Mutation(Value, Scopes),
+    /// An action's answer and what its mutations wrote, each announced already as it committed.
+    Action(Value, Scopes),
     Failed(Value),
 }
 
@@ -173,11 +177,8 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
         // Answered as a mutation is: its value, and what its mutations wrote. TS: server/handler.ts:117
         Run::Action(a) => {
             let actx = ActionCtx::new(app, Some(caller));
-            let ran = a(&actx, args);
-            let writes = actx.writes();
-            app.scheduler.wrote(&writes);
-            match ran {
-                Ok(v) => Done::Mutation(v, writes),
+            match a(&actx, args) {
+                Ok(v) => Done::Action(v, actx.writes()),
                 Err(e) => Done::Failed(result_of_error(path, &e)),
             }
         }
@@ -279,6 +280,9 @@ fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
                     app.hub.changed(&topics);
                     json!({ "status": "success", "value": v, "writes": topics })
                 }
+                Done::Action(v, writes) => {
+                    json!({ "status": "success", "value": v, "writes": app.topics.deps(r, writes, None)? })
+                }
                 Done::Failed(e) => e.clone(),
             });
         }
@@ -289,7 +293,7 @@ fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
         // A mutation has committed by now, so it still succeeded; only its topics are unknown.
         done.iter()
             .map(|d| match d {
-                Done::Mutation(v, _) => json!({ "status": "success", "value": v, "writes": [] }),
+                Done::Mutation(v, _) | Done::Action(v, _) => json!({ "status": "success", "value": v, "writes": [] }),
                 Done::Failed(e) => e.clone(),
                 Done::Query(..) => json!({ "status": "error", "errorMessage": "Server Error" }),
             })
