@@ -183,8 +183,8 @@ pub fn sees_project(p: &Perms) -> bool {
     [Feature::Chat, Feature::Issues, Feature::Docs, Feature::Boards].iter().any(|f| p.get(*f) != Level::None)
 }
 
-/// A folder the member can see, in `project_id` when one is named, or `not_found`. Until the
-/// folders module is ported it lives here, beside the access it checks. TS: folders.ts:68
+/// A folder the member can see, in `project_id` when one is named, or `not_found`. It lives here,
+/// beside the access it checks, for every module that files things in folders. TS: folders.ts:68
 pub fn visible_folder(ac: &Access, folder_id: &str, project_id: Option<&str>) -> AppResult<Doc> {
     let folders = ac.folders()?;
     if let Some(f) = folders.get(folder_id) {
