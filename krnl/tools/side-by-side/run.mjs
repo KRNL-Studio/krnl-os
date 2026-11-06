@@ -19,7 +19,8 @@
    earlier run's person began with. Left out, it is random and new each run.
 
    Each other `.mjs` file in this folder is one module's script, named after the module in hub/convex
-   (`issues.mjs` for convex/issues.ts). setup.mjs runs first, then the modules asked for (all of them
+   (`issues.mjs` for convex/issues.ts), or one moment of the app's that crosses modules
+   (`firstLaunch.mjs`). setup.mjs runs first, then the modules asked for (all of them
    by default), in name order. A call is counted under the module of the function it calls, so the
    setup's calls count for theirs. The exit code is 0 when every call matched, 1 when any differed. */
 
