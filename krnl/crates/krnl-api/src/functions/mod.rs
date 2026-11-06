@@ -26,6 +26,8 @@ mod inbox;
 mod issues;
 mod presence;
 #[cfg(test)]
+mod threads;
+#[cfg(test)]
 pub(crate) mod world;
 
 use krnl_core::{AppResult, Table};
