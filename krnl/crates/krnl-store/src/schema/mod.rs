@@ -87,13 +87,17 @@ mod history;
 mod import;
 mod inbox;
 mod issue_views;
+mod keys;
 mod live_sessions;
+mod projects;
+mod rooms;
 mod run_limits;
 mod run_refusals;
 mod scheduler;
 #[cfg(test)]
 mod search_test;
 mod slice;
+mod storage;
 
 /// One migration: its name, `<owner>/<nnn>-<what>`, and its SQL.
 pub struct Migration {
@@ -131,6 +135,10 @@ pub static SCHEMAS: &[&Schema] = &[
     &run_limits::SCHEMA,
     &issue_views::SCHEMA,
     &history::SCHEMA,
+    &projects::SCHEMA,
+    &keys::SCHEMA,
+    &rooms::SCHEMA,
+    &storage::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

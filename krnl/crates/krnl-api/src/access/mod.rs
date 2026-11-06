@@ -192,7 +192,7 @@ fn once<T: Clone>(
 
 /// Up to `n` rows of a walk that `keep` keeps, checked as it walks (TS `.filter(...).take(n)`). For
 /// the access model's own decisions, never a reply.
-fn take(walk: Walk<impl Iterator<Item = Doc>>, n: usize, keep: impl Fn(&Doc) -> bool) -> Vec<Doc> {
+pub(crate) fn take(walk: Walk<impl Iterator<Item = Doc>>, n: usize, keep: impl Fn(&Doc) -> bool) -> Vec<Doc> {
     let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
     walk.visible_take(&decides, &|_: &Viewer, d: &Doc| keep(d), n).into_iter().map(Visible::into_inner).collect()
 }
