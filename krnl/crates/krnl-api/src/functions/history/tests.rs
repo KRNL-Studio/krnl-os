@@ -2,9 +2,6 @@
 //! them, a few tests of what today's code does that its own tests do not ask.
 //!
 //! What cannot be asked here is left out, each where it was:
-//! - search with words in it (`history:search` with a query of two letters or more) stops at
-//!   `unported!("withSearchIndex")`, so the assertions on what it finds are left out; the one test that is
-//!   all about search checks that it stops there, and the rest of that test is kept.
 //! - /api/history is not ported: its bodies go straight to `history:ingestWithKey` and `history:labelOp`,
 //!   as the route passes them, and a refusal is checked by its code where the test checks a status.
 //! - the agent API's history actions (`internal.agentApi.call`, /api/agent) are T5's; the two tests made of
@@ -160,12 +157,6 @@ impl Hist {
     fn messages(&self, who: &Identity, session_id: &Value, from: i64) -> Value {
         self.query(who, "history:messages", json!({ "sessionId": session_id, "from": from }))
     }
-
-    /// A session of Rohit's by where it came from, helper threads included.
-    fn session_id(&self, source_id: &str) -> Value {
-        let all = self.list(&self.rohit, json!({ "automated": true }));
-        all.iter().find(|s| s["sourceId"] == source_id).unwrap()["_id"].clone()
-    }
 }
 
 fn texts(v: &Value, field: &str) -> Vec<String> {
@@ -225,7 +216,7 @@ fn a_branch_that_changed_since_its_import_is_reported_and_left_alone_and_does_no
     assert_has(list.iter().find(|row| row["sourceId"] == "s1").unwrap(), json!({ "messageCount": 3 }));
 }
 
-/// What search finds is not asked: it stops at the store's full-text search. The session still opens.
+// TS: hub/convex/history.test.ts:64
 #[test]
 fn search_finds_the_passage_and_the_session_opens_at_it() {
     let h = world("history-search");
@@ -233,14 +224,27 @@ fn search_finds_the_passage_and_the_session_opens_at_it() {
         json!({ "id": "s2", "title": "Other", "cwd": "/home/dev/site", "messages": [msg("user", "make the footer blue")] }),
     );
     h.send(json!([session(json!({})), site]));
-    for a in [json!({ "q": "rounding" }), json!({ "q": "footer", "project": "billing" })] {
-        assert!(matches!(h.w.call(&h.rohit, "history:search", a), Err(AppError::Unported("withSearchIndex"))));
-    }
+    // TS: hub/convex/history.test.ts:67
+    let found = h.query(&h.rohit, "history:search", json!({ "q": "rounding" }));
+    let hits = &found["messages"];
+    assert_has(&hits[0], json!({ "seq": 1, "role": "assistant", "project": "billing" }));
+    assert!(hits[0]["text"].as_str().unwrap().contains("rounding"));
+    assert_eq!(
+        h.query(&h.rohit, "history:search", json!({ "q": "footer", "project": "billing" }))["messages"],
+        json!([])
+    );
+    assert_eq!(
+        h.query(&h.rohit, "history:search", json!({ "q": "footer", "project": "site" }))["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let w = h.messages(&h.rohit, &hits[0]["sessionId"], 0);
+    assert_eq!(w["messages"].as_array().unwrap().iter().map(|m| m["seq"].clone()).collect::<Vec<_>>(), [0, 1]);
     // A query too short to search for is answered without one.
     let short = h.query(&h.rohit, "history:search", json!({ "q": " r " }));
     assert_eq!(short, json!({ "messages": [], "sessions": [], "items": [] }));
-    let w = h.messages(&h.rohit, &h.session_id("s1"), 0);
-    assert_eq!(w["messages"].as_array().unwrap().iter().map(|m| m["seq"].clone()).collect::<Vec<_>>(), [0, 1]);
 }
 
 #[test]
@@ -251,20 +255,23 @@ fn history_is_private_to_its_owner_not_to_workspace_members_not_to_other_keys() 
 
     // Priya shares Rohit's workspace and still sees nothing of his.
     assert_eq!(h.list(&h.priya, json!({})), Vec::<Value>::new());
+    // TS: hub/convex/history.test.ts:83
+    assert_eq!(h.query(&h.priya, "history:search", json!({ "q": "invoice" }))["messages"], json!([]));
     assert_eq!(h.messages(&h.priya, &mine["_id"], 0), Value::Null);
     assert_eq!(h.query(&h.priya, "history:projects", json!({})), json!([]));
     // Signed out sees nothing either (and cannot ask).
     let refused = h.w.refused(&person("nobody"), "history:search", json!({ "q": "invoice" }));
     assert!(refused.contains("Sign in"), "{refused}");
 
-    // A key made by Priya stores into Priya's history (the test reads it back by searching; here by listing).
+    // A key made by Priya stores into Priya's history.
     let hers = token(&h.name, "priya-laptop");
     put_key(&h.w, &h.priya_member, &hers, json!({ "label": "Priya laptop" }));
     let zebras =
         session(json!({ "id": "p1", "title": "Priya only", "messages": [msg("user", "secret plan about zebras")] }));
     h.ingest(&hers, json!([zebras])).unwrap();
-    assert_eq!(texts(&json!(h.list(&h.rohit, json!({}))), "sourceId"), ["s1"]);
-    assert_eq!(texts(&json!(h.list(&h.priya, json!({}))), "sourceId"), ["p1"]);
+    // TS: hub/convex/history.test.ts:94
+    assert_eq!(h.query(&h.rohit, "history:search", json!({ "q": "zebras" }))["messages"], json!([]));
+    assert_eq!(h.query(&h.priya, "history:search", json!({ "q": "zebras" }))["messages"].as_array().unwrap().len(), 1);
     // An unknown key imports nothing.
     let unknown = h.ingest("nope", json!([])).unwrap_err().to_string();
     assert!(unknown.contains("not valid"), "{unknown}");
@@ -351,6 +358,8 @@ fn clearing_removes_everything_of_yours_and_nothing_of_anyone_else() {
         crate::scheduler::run_due(&h.w.app, now_ms() + 1.0).unwrap();
     }
     assert_eq!(h.list(&h.rohit, json!({})), Vec::<Value>::new());
+    // TS: hub/convex/history.test.ts:170
+    assert_eq!(h.query(&h.rohit, "history:search", json!({ "q": "invoice" }))["messages"], json!([]));
     assert_eq!(h.query(&h.rohit, "history:map", json!({})), json!([])); // the map rows go too
     assert_eq!(h.query(&h.rohit, "history:mapItems", json!({ "project": "billing" })), json!([]));
     for table in [Table::HistorySessions, Table::HistoryMessages, Table::HistoryItems, Table::HistoryNodes] {
@@ -410,7 +419,25 @@ fn labels_written_judged_and_cross_checked_results_are_searchable_and_filterable
     h.op("judged", json!({ "judged": judged }));
     assert_eq!(h.op("pending_judge", json!({}))["sessions"], json!([]));
 
-    // (Search reaching summaries, labels and decisions is not asked: it needs `withSearchIndex`.)
+    // Search reaches summaries, labels and decisions, and facets narrow it.
+    // TS: hub/convex/history.test.ts:210
+    let found = h.query(&h.rohit, "history:search", json!({ "q": "regression" }));
+    assert_eq!(texts(&found["sessions"], "title"), ["Later billing work"]);
+    assert_eq!(sorted(texts(&found["items"], "type")), ["open"]);
+    assert_eq!(
+        texts(
+            &h.query(&h.rohit, "history:search", json!({ "q": "shipped", "outcome": "shipped" }))["sessions"],
+            "title"
+        ),
+        ["Fix the invoice export"]
+    );
+    assert_eq!(
+        texts(
+            &h.query(&h.rohit, "history:search", json!({ "q": "regression", "outcome": "unclear" }))["sessions"],
+            "title"
+        ),
+        ["Later billing work"]
+    );
     let facets = h.query(&h.rohit, "history:facets", json!({ "project": "billing" }));
     assert_eq!(facets["kinds"], json!(["bug fix"]));
     assert_eq!(sorted(strs(&facets["outcomes"])), ["shipped", "unclear"]);
@@ -438,6 +465,8 @@ fn labels_written_judged_and_cross_checked_results_are_searchable_and_filterable
     assert_eq!(h.query(&h.priya, "history:mapItems", json!({ "project": "billing" })), json!([]));
 
     // None of it is visible to another member of the workspace, or reachable with their key.
+    // TS: hub/convex/history.test.ts:236
+    assert_eq!(h.query(&h.priya, "history:search", json!({ "q": "regression" }))["sessions"], json!([]));
     assert_eq!(h.query(&h.priya, "history:facets", json!({})), json!({ "kinds": [], "outcomes": [], "topics": [] }));
     let hers = token(&h.name, "priya-laptop");
     put_key(&h.w, &h.priya_member, &hers, json!({ "label": "Priya laptop" }));
@@ -473,6 +502,11 @@ fn without_jev_your_claude_labels_kind_and_outcome_the_filters_find_them_and_jev
     );
     let filtered = h.list(&h.rohit, json!({ "kind": "bug fix", "outcome": "shipped" }));
     assert_eq!(texts(&json!(filtered), "sourceId"), ["s1"]);
+    // TS: hub/convex/history.test.ts:268
+    assert_eq!(
+        texts(&h.query(&h.rohit, "history:search", json!({ "q": "rounding", "kind": "bug fix" }))["sessions"], "title"),
+        ["Fix the invoice export"]
+    );
 
     // A key added later: the session is still waiting for Jev, and Jev's answers win.
     let waiting = h.op("pending_judge", json!({}))["sessions"].clone();
@@ -487,9 +521,15 @@ fn without_jev_your_claude_labels_kind_and_outcome_the_filters_find_them_and_jev
     );
     assert_eq!(h.op("pending_judge", json!({}))["sessions"], json!([]));
 
-    // Written again with Jev there, the writer sends no kind: Jev's labels stay until Jev judges again.
+    // Written again with Jev there, the writer sends no kind: Jev's labels stay until Jev judges again,
+    // and search still finds them.
     claude(json!({ "summary": "Rounded after tax." }));
     assert_has(&s1(), json!({ "summary": "Rounded after tax.", "kind": "feature build", "labelledBy": "jev" }));
+    // TS: hub/convex/history.test.ts:281
+    assert_eq!(
+        texts(&h.query(&h.rohit, "history:search", json!({ "q": "ongoing" }))["sessions"], "title"),
+        ["Fix the invoice export"]
+    );
     // A device with no key, or a writer that answers late, never replaces Jev's answers: the summary
     // changes, the labels don't.
     claude(json!({ "summary": "Rounded after tax, again.", "kind": "bug fix", "outcome": "shipped" }));
@@ -555,11 +595,13 @@ fn helper_threads_are_kept_and_searchable_but_stay_out_of_the_list_map_and_filte
     assert_eq!(texts(&h.query(&h.rohit, "history:map", json!({})), "title"), ["Fix the invoice export"]);
     let projects = h.query(&h.rohit, "history:projects", json!({}));
     assert_eq!(projects.as_array().unwrap().iter().map(|p| p["sessions"].as_i64().unwrap()).sum::<i64>(), 1);
-    // (The test finds the helper thread by searching for "zebra"; here it is found by its id.)
+    // TS: hub/convex/history.test.ts:332
+    let hit = h.query(&h.rohit, "history:search", json!({ "q": "zebra" }))["messages"][0].clone();
+    assert_has(&hit, json!({ "automated": true, "title": "Find the callers" }));
     let parent = h.list(&h.rohit, json!({}))[0].clone();
     let w = h.messages(&h.rohit, &parent["_id"], 0);
     assert_eq!(texts(&w["children"], "title"), ["Find the callers"]);
-    let helper = h.messages(&h.rohit, &h.session_id("h1"), 0);
+    let helper = h.messages(&h.rohit, &hit["sessionId"], 0);
     assert_has(&helper["parent"], json!({ "title": "Fix the invoice export" }));
 }
 
@@ -575,10 +617,18 @@ fn reprojecting_moves_a_session_its_messages_items_and_map_row_and_nobody_elses(
     let move_it = json!({ "reproject": { "source": "claude", "id": "s1", "project": "billing", "fromSeq": 0 } });
     assert_eq!(h.op("reproject", move_it.clone()), json!({ "next": null, "changed": true }));
     assert_eq!(texts(&h.query(&h.rohit, "history:projects", json!({})), "name"), ["billing"]);
-    // (Search by project is not asked; the messages are read back instead.)
-    for m in rows(&h.w, Table::HistoryMessages) {
-        assert_eq!(m["project"], "billing");
-    }
+    // TS: hub/convex/history.test.ts:350
+    assert_eq!(
+        h.query(&h.rohit, "history:search", json!({ "q": "rounding", "project": "billing" }))["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        h.query(&h.rohit, "history:search", json!({ "q": "rounding", "project": "billing-fix" }))["messages"],
+        json!([])
+    );
     assert_eq!(h.query(&h.rohit, "history:mapItems", json!({ "project": "billing" })).as_array().unwrap().len(), 1);
     assert_eq!(h.query(&h.rohit, "history:map", json!({}))[0]["project"], "billing");
     // Again is a no-op; a stranger's key finds nothing to move.
@@ -641,6 +691,11 @@ fn clustering_regroups_a_project_gives_headings_and_sends_the_sessions_back_to_t
     rows.sort();
     let want = [("Fixed the invoice tax line", "Billing Fixes"), ("Second", "Topic s2")];
     assert_eq!(rows, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    // TS: hub/convex/history.test.ts:372
+    assert_eq!(
+        texts(&h.query(&h.rohit, "history:search", json!({ "q": "tax line" }))["sessions"], "title"),
+        ["Fixed the invoice tax line"]
+    );
 }
 
 #[test]
@@ -738,6 +793,8 @@ fn an_invited_agent_key_is_refused_on_every_history_route_and_a_device_key_is_no
         &list[0],
         json!({ "summary": "Fixed invoice rounding.", "topic": "Invoice Export", "project": "billing" }),
     );
+    // TS: hub/convex/history.test.ts:433
+    assert_eq!(h.query(&h.rohit, "history:search", json!({ "q": "zebra" }))["messages"], json!([]));
     let item = rows(&h.w, Table::HistoryItems).into_iter().find(|i| i["_id"] == item_id).unwrap();
     assert!(item.get("state").is_none());
 
@@ -750,9 +807,9 @@ fn an_invited_agent_key_is_refused_on_every_history_route_and_a_device_key_is_no
             done.unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
-    // (The test finds the planted session by searching for "zebra"; here it is found in the list.)
+    // TS: hub/convex/history.test.ts:440
+    assert_eq!(h.query(&h.rohit, "history:search", json!({ "q": "zebra" }))["messages"].as_array().unwrap().len(), 1);
     let list = h.list(&h.rohit, json!({}));
-    assert!(list.iter().any(|s| s["title"] == "Planted by an outsider"));
     assert_has(
         list.iter().find(|s| s["title"] == open["title"]).unwrap(),
         json!({ "summary": "Planted summary", "project": "planted" }),

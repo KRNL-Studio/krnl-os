@@ -1,10 +1,10 @@
 //! History (hub/convex/history.ts and historyWeb.ts): a person's own transcripts, their messages, the
 //! decisions and open work found in them, and the slim row the map draws for each. Private to the
-//! `userId` each row names. The tables and the indexes the functions walk; the text search indexes
-//! (`search_text`, `search_labels`, `search_items`) come with the store's search.
+//! `userId` each row names. The tables, the indexes the functions walk, and the text search indexes
+//! (`search_text`, `search_labels`, `search_items`).
 
 use super::{Migration, Schema};
-use crate::Index;
+use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
 pub(super) static SCHEMA: Schema = Schema {
@@ -47,6 +47,21 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index historyItems_by_userId_and_project_and_at on historyItems",
             " (ix_userId_t, ix_userId_v, ix_project_t, ix_project_v, ix_at_t, ix_at_v, created, id)",
         ),
+    },
+    // TS: hub/convex/schema.ts:1672
+    Migration {
+        name: "history/002-search-text",
+        sql: search!("historyMessages", "search_text", "text"),
+    },
+    // TS: hub/convex/schema.ts:1634
+    Migration {
+        name: "history/003-search-labels",
+        sql: search!("historySessions", "search_labels", "searchText"),
+    },
+    // TS: hub/convex/schema.ts:1690
+    Migration {
+        name: "history/004-search-items",
+        sql: search!("historyItems", "search_items", "text"),
     }],
     indexes: &[
         Index::new(Table::HistorySessions, "by_userId_and_source_and_sourceId", &["userId", "source", "sourceId"]),
@@ -60,3 +75,19 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::HistoryItems, "by_userId_and_project_and_at", &["userId", "project", "at"]),
     ],
 };
+
+// TS: hub/convex/schema.ts:1672
+pub(super) static TEXT: SearchIndex =
+    SearchIndex::new(Table::HistoryMessages, "search_text", "text", &["userId", "project", "source"]);
+
+// TS: hub/convex/schema.ts:1634
+pub(super) static LABELS: SearchIndex = SearchIndex::new(
+    Table::HistorySessions,
+    "search_labels",
+    "searchText",
+    &["userId", "project", "kind", "outcome", "topic"],
+);
+
+// TS: hub/convex/schema.ts:1690
+pub(super) static ITEMS: SearchIndex =
+    SearchIndex::new(Table::HistoryItems, "search_items", "text", &["userId", "type", "project"]);
