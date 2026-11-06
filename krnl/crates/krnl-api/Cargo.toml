@@ -25,6 +25,8 @@ hex.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = "2.4"
 p256 = { version = "0.13", features = ["ecdsa"] }
 subtle = "2"
 # Link previews (functions/link_preview/fetch.rs): HTTP/1.1 as undici speaks it, TLS with ring and
