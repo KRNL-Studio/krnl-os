@@ -53,10 +53,15 @@ fn wait(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+fn panic(_: &ActionCtx, _: Value) -> AppResult<Value> {
+    panic!("an action that panics");
+}
+
 pub(super) const JOBS: Jobs = &[
     ("schedulerTest:act", Job::Action(act)),
     ("schedulerTest:count", Job::Mutation(count)),
     ("schedulerTest:fail", Job::Mutation(fail)),
+    ("schedulerTest:panic", Job::Action(panic)),
     ("schedulerTest:wait", Job::Action(wait)),
 ];
 
@@ -225,6 +230,15 @@ fn an_action_runs_outside_a_transaction_and_one_a_stop_cut_short_is_failed_not_r
     );
     due(&app, now_ms() + 1_000.0);
     assert!(!ACTED.lock().unwrap().iter().any(|k| k == "cut short"));
+}
+
+#[test]
+fn an_action_that_panics_is_failed_and_gives_its_place_back() {
+    let app = app("panics");
+    let id = schedule(&app, now_ms(), "schedulerTest:panic", "panics");
+    due(&app, now_ms() + 1.0);
+    assert_eq!(job(&app, &id)["state"], json!({ "kind": "failed", "error": "the action panicked" }));
+    assert_eq!(app.scheduler.running.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]
