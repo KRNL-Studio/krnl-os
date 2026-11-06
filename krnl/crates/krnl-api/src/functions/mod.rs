@@ -37,6 +37,8 @@ mod run_policy;
 mod scan;
 mod session_route;
 mod users;
+mod work_queue;
+mod work_queue_state;
 mod workspaces;
 
 /// `/api/agent` and the local MCP server.
@@ -110,6 +112,7 @@ const MODULES: &[Functions] = &[
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     users::FUNCTIONS,
+    work_queue::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
