@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::{unported, AppError, AppResult, Table};
-use krnl_store::{Doc, Order, Read, Write};
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -585,12 +585,11 @@ pub(crate) fn channel_within(
     preferred: Option<&str>,
 ) -> AppResult<Option<String>> {
     let all = folders_of(ctx, r, workspace_id)?;
-    let pid = project_id.map_or(Value::Null, |p| json!(p));
-    let rows = rows_for_change(
-        r.scan(Table::Channels, &[("workspaceId", json!(workspace_id)), ("projectId", pid)], Order::Asc, None)?,
-        200,
-        |_| true,
-    );
+    // An absent project is null to the index, as Convex's `eq('projectId', undefined)`.
+    let channels = Index::get(Table::Channels, "by_workspaceId_and_projectId")?
+        .eq("workspaceId", workspace_id)
+        .eq("projectId", project_id.map_or(Value::Null, |p| json!(p)));
+    let rows = rows_for_change(r.walk(&channels, Order::Asc, None)?, 200, |_| true);
     let fits =
         |c: &&Doc| !truthy(c.get("archivedAt")) && folder_ids.iter().all(|f| !widens(&all, *f, opt(c, "folderId")));
     let preferred = rows.iter().find(|c| preferred.is_some_and(|p| id(c) == p));
