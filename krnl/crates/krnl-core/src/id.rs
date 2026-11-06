@@ -52,6 +52,7 @@ tables! {
     Pairings = 10021 => "pairings",
     Projects = 10012 => "projects",
     RetiredKeys = 10290 => "retiredKeys",
+    RoomCodes = 10013 => "roomCodes",
     Runs = 10014 => "runs",
     Users = 10016 => "users",
     Workspaces = 10017 => "workspaces",

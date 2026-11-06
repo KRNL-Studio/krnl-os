@@ -40,7 +40,9 @@ pub(crate) use chat::is_deleted;
 mod inbox;
 mod issues;
 mod keys;
+mod members;
 mod presence;
+mod rooms;
 #[cfg(test)]
 mod threads;
 #[cfg(test)]
@@ -88,8 +90,10 @@ const MODULES: &[Functions] = &[
     inbox::FUNCTIONS,
     issues::FUNCTIONS,
     keys::FUNCTIONS,
+    members::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
+    rooms::FUNCTIONS,
     users::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,

@@ -49,6 +49,7 @@ mod inbox;
 mod keys;
 mod live_sessions;
 mod projects;
+mod rooms;
 mod scheduler;
 mod slice;
 
@@ -85,6 +86,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &client_errors::SCHEMA,
     &projects::SCHEMA,
     &keys::SCHEMA,
+    &rooms::SCHEMA,
 ];
 
 /// Every Convex index any module declares.
