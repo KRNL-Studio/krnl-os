@@ -36,6 +36,7 @@ tables! {
     AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
+    ClientErrors = 10200 => "clientErrors",
     DocEdits = 10160 => "docEdits",
     DocLinks = 10104 => "docLinks",
     DocRevisions = 10103 => "docRevisions",
@@ -43,6 +44,7 @@ tables! {
     // numbers from 40000 are for tables only the core has, so none is ever a number the hub gives.
     DocUpdates = 40001 => "docUpdates",
     Docs = 10005 => "docs",
+    ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
     Grants = 10006 => "grants",
     IssueActivity = 10007 => "issueActivity",
@@ -66,10 +68,11 @@ impl Table {
         !matches!(
             self,
             Table::ScheduledFunctions
-                | Table::Users
-                | Table::Workspaces
+                | Table::ErrorDigests
                 | Table::IssueActivity
                 | Table::IssueDescriptions
+                | Table::Users
+                | Table::Workspaces
         )
     }
 
