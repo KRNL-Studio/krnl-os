@@ -9,8 +9,8 @@
 //! shape.
 //!
 //! The agent API makes and changes issues through the same member-level helpers as the app (`create_issue`,
-//! `update_issue`, `move_issue_for`, `check_item`, `comment_on`, and `lands_in`, `triage_is_on` and `valid_priority`
-//! to check first), each taking the acting member, so an agent gets exactly the rules a person gets.
+//! `update_issue`, `move_issue_for`, `check_item`, `comment_on`, and `lands_in`, `triage_is_on`, `valid_priority_of`
+//! and `shown` to check first), each taking the acting member, so an agent gets exactly the rules a person gets.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -1060,19 +1060,54 @@ pub(crate) fn lands_in<'a>(me: &Doc, asked: &'a str, assigned: bool, parent: Opt
     }
 }
 
-/// 0 (none) to 4 (low), whole numbers. Anything else is refused: bending 9 to 4 files an issue under a priority
-/// nobody chose. Today's takes any value and refuses one that is not a number the same way; here the caller has a
-/// number, as both mutations' validators let only numbers through.
-// TS: hub/convex/issues.ts:644 (validPriority)
+/// `validPriority`: 0 (none) to 4 (low), whole numbers. Anything else is refused: bending 9 to 4 or 2.5 to 3
+/// files an issue under a priority nobody chose. TS: issues.ts:644
 pub(crate) fn valid_priority(p: f64) -> AppResult<i64> {
     if p.fract() != 0.0 || !(0.0..=4.0).contains(&p) {
-        let shown = js_number_text(p);
-        return Err(bad(format!(
-            "priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got {}",
-            js_slice(&shown, 40)
-        )));
+        return Err(priority_refused(&js_number(p)));
     }
     Ok(p as i64)
+}
+
+/// `validPriority` of a value the agent API was sent, which may not be a number at all.
+/// TS: issues.ts:644
+pub(crate) fn valid_priority_of(p: &Value) -> AppResult<i64> {
+    match p.as_f64() {
+        Some(n) => valid_priority(n),
+        None => Err(priority_refused(p)),
+    }
+}
+
+fn priority_refused(p: &Value) -> AppError {
+    bad(format!(
+        "priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got {}",
+        shown(p)
+    ))
+}
+
+/// `shown`: a refused value, short enough to quote back in an error. A string is cut to 40 characters and
+/// then written as JSON; anything else is written as `JSON.stringify` writes it and then cut to 40.
+/// TS: issues.ts:640
+pub(crate) fn shown(x: &Value) -> String {
+    match x {
+        Value::String(s) => Value::String(js_slice(s, 40).to_owned()).to_string(),
+        other => js_slice(&js_json(other), 40).to_owned(),
+    }
+}
+
+/// `JSON.stringify` of a value sent as an argument, with numbers as JavaScript writes them. An object's
+/// fields come in name order, as serde_json keeps them, where JavaScript keeps the order they were sent in.
+fn js_json(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n.as_f64().map_or_else(|| n.to_string(), js_number_text),
+        Value::Array(items) => format!("[{}]", items.iter().map(js_json).collect::<Vec<_>>().join(",")),
+        Value::Object(o) => {
+            let fields: Vec<String> =
+                o.iter().map(|(k, x)| format!("{}:{}", Value::String(k.clone()), js_json(x))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        other => other.to_string(),
+    }
 }
 
 fn valid_date(d: Option<&str>) -> AppResult<Option<&str>> {
@@ -2104,6 +2139,26 @@ pub fn issue_pins(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `validPriority` and `shown` say of values the agent API may send, as today's code says it.
+    #[test]
+    fn a_priority_that_is_not_a_whole_number_from_0_to_4_is_refused_quoting_it() {
+        let refused = |p: Value| match valid_priority_of(&p) {
+            Err(AppError::App { code: "bad_request", message }) => message.rsplit("; got ").next().unwrap().to_owned(),
+            other => panic!("{p}: {other:?}"),
+        };
+        assert_eq!(valid_priority_of(&json!(3)).unwrap(), 3);
+        assert_eq!(valid_priority_of(&json!(0.0)).unwrap(), 0);
+        assert_eq!(refused(json!(2.5)), "2.5");
+        assert_eq!(refused(json!(9)), "9");
+        assert_eq!(refused(json!("high")), r#""high""#);
+        assert_eq!(refused(json!("x".repeat(50))), format!("\"{}\"", "x".repeat(40)));
+        assert_eq!(refused(json!(true)), "true");
+        assert_eq!(refused(Value::Null), "null");
+        assert_eq!(refused(json!([1.0, "a"])), r#"[1,"a"]"#);
+        assert_eq!(refused(json!({ "p": 2 })), r#"{"p":2}"#);
+        assert_eq!(refused(json!(["y".repeat(50)])), format!("[\"{}", "y".repeat(38)));
+    }
 
     #[test]
     fn labels_order_as_locale_compare() {
