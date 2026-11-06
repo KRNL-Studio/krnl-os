@@ -132,6 +132,9 @@ jobs:
   check:
     name: run (${{ matrix.target }}, ${{ matrix.os }})
     needs: build
+    # Each target's runs go ahead once the builds have ended, whichever failed: a target whose build
+    # failed has no archive, and its runs fail on that. Publishing still needs every one to pass.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
