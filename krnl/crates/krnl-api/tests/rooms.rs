@@ -246,6 +246,16 @@ async fn dead_codes_all_fail_the_same_way() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_code_whose_expiry_overflows_is_as_dead_or_as_open_as_ts_makes_it() {
+    let Krnl { w, ws, .. } = krnl("overflow").await;
+    // -1e308 days is minus infinity in TS, so long past; 1e308 days is infinity, so never.
+    let (_, past) = w.code(json!({ "workspaceId": ws, "expiresInDays": -1e308 })).await;
+    let (_, never) = w.code(json!({ "workspaceId": ws, "expiresInDays": 1e308 })).await;
+    assert_eq!(w.enter("A", &past).await, json!({ "error": BAD, "ok": false }));
+    assert_eq!(w.enter("B", &never).await["ok"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn guessing_codes_is_rate_limited() {
     let Krnl { w, .. } = krnl("guessing").await;
     for i in 0..10 {
