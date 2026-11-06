@@ -29,6 +29,11 @@
 //! who saw the offer gets one try, at one-in-a-million odds of a matching code, and the person must
 //! still approve it.
 //!
+//! The app keeps two promises this module cannot. The new device asks once per offer it reads: each
+//! `Asking` answers one challenge, and a second `Asking` from the same offer would give a relay
+//! holding the existing device's challenge another guess, so to try again the person makes a new
+//! offer. And `Pending::approve` trusts the time it is given, so the app passes its own clock.
+//!
 //! Recovery needs no other device of the person's: the words make the user key
 //! (`UserKeys::from_words`), and the new device signs its own enrol entry with it (`recover`), on the
 //! log a member's device passed it. `recover` checks first that the words make a current member, so
