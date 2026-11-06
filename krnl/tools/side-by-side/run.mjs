@@ -22,11 +22,17 @@
    (`issues.mjs` for convex/issues.ts), or one moment of the app's that crosses modules
    (`firstLaunch.mjs`). setup.mjs runs first, then the modules asked for (all of them
    by default), in name order. A call is counted under the module of the function it calls, so the
-   setup's calls count for theirs. The exit code is 0 when every call matched, 1 when any differed. */
+   setup's calls count for theirs. The exit code is 0 when every call matched, 1 when any differed.
+
+   A script's `jobs()` step waits for both sides' scheduled jobs. Today's backend's are read from the
+   verify skill's Postgres schema, or --ts-schema NAME in --ts-db URL (the verify skill's database by
+   default), which a run with --ts needs. The core shows its jobs to nothing outside it, so its side
+   is a fixed pause (CORE_JOBS_MS), long enough for the jobs a step starts at once. */
 
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -84,6 +90,46 @@ function tsUrl() {
   const info = JSON.parse(execFileSync('node', [verify, 'info'], { encoding: 'utf8' }));
   if (!info.url) usage('the verify skill has no instance running: start it with `node .claude/skills/verify/atlas-verify.mjs up`, or give --ts');
   return info.url;
+}
+
+/** How long `jobs()` gives the core's jobs. Its scheduler runs a job that is due as soon as the write
+ *  that scheduled it commits (krnl-api scheduler.rs `Scheduler::wrote`), so this covers a job that
+ *  runs in well under that. */
+const CORE_JOBS_MS = 500;
+/** How often `jobs()` looks at today's backend's jobs, and how long it waits for them at most. */
+const JOBS_POLL_MS = 25;
+const JOBS_TIMEOUT_MS = 60_000;
+
+/** `jobs()` for today's backend: waits until none of the scheduled functions made since `since` is
+ *  running (`inProgress`) or due and not yet started (`pending`, its time come), as the engine marks
+ *  them (hub/server/engine/runtime.ts:1290 runJob). Jobs from before this run are left out, so one an
+ *  earlier server stopped mid-run cannot hold this one up. Resolves with how long it waited. */
+function tsJobs(since) {
+  const schema = arg('--ts-schema') ?? (arg('--ts') ? undefined : verifySchema());
+  if (!schema) usage('jobs() reads the scheduled functions of today\'s backend: with --ts, give --ts-schema (and --ts-db)');
+  if (!/^[a-z_][a-z0-9_]*$/.test(schema)) usage(`--ts-schema takes a Postgres schema name, not ${schema}`);
+  const db = arg('--ts-db', process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres');
+  const postgres = createRequire(path.resolve(HERE, '../../../hub/package.json'))('postgres');
+  const sql = postgres(db, { max: 1, onnotice: () => {} });
+  const busy = `select doc->>'name' as name, doc->'state'->>'kind' as kind from ${schema}.documents
+    where tbl = '_scheduled_functions' and creation_time >= $1
+      and (doc->'state'->>'kind' = 'inProgress' or (doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $2))`;
+  const wait = async () => {
+    const started = Date.now();
+    for (;;) {
+      const rows = await sql.unsafe(busy, [since, Date.now()]);
+      if (!rows.length) return Date.now() - started;
+      if (Date.now() - started > JOBS_TIMEOUT_MS) throw new Error(`jobs(): today's backend still has ${rows.map((r) => `${r.name} (${r.kind})`).join(', ')} after ${JOBS_TIMEOUT_MS / 1000}s`);
+      await new Promise((r) => setTimeout(r, JOBS_POLL_MS));
+    }
+  };
+  return { wait, end: () => sql.end() };
+}
+
+/** The verify skill's Postgres schema for this checkout's instance. */
+function verifySchema() {
+  const verify = path.resolve(HERE, '../../../.claude/skills/verify/atlas-verify.mjs');
+  return JSON.parse(execFileSync('node', [verify, 'info'], { encoding: 'utf8' })).schema;
 }
 
 /** Starts krnl-serve on a new database as PERSON, and resolves with its address and token. Its
@@ -186,6 +232,11 @@ for (const w of wanted) scripts.push([w, (await import(`./${w}.mjs`)).default]);
 
 // Every person the scripts name, checked before a core is started for them.
 for (const [, steps] of scripts) for (const s of steps) if (s[5] !== undefined) personOf(s[5]);
+// And where today's backend's jobs are, if a script waits for them.
+const RUN_STARTED = Date.now();
+const waits = scripts.some(([, steps]) => steps.some((s) => s[0] === 'jobs')) ? tsJobs(RUN_STARTED) : null;
+let jobWaits = 0;
+let longestJobWait = 0;
 
 const core = CORE ? await startCore() : { url: arg('--rust'), token: arg('--rust-token'), stop: () => {} };
 const sides = {
@@ -215,6 +266,12 @@ const tablesDiffer = new Map();
 try {
   for (const [script, steps] of scripts) {
     for (const [kind, fn, makeArgs, keep, pick, who] of steps) {
+      if (kind === 'jobs') {
+        const [waited] = await Promise.all([waits.wait(), new Promise((r) => setTimeout(r, CORE_JOBS_MS))]);
+        jobWaits++;
+        longestJobWait = Math.max(longestJobWait, waited);
+        continue;
+      }
       const answers = {};
       const envelopes = {};
       const tables = {};
@@ -255,6 +312,7 @@ try {
   }
 } finally {
   core.stop();
+  await waits?.end();
 }
 
 const total = report.length;
@@ -266,6 +324,7 @@ for (const [module, t] of [...modules].sort(([a], [b]) => a.localeCompare(b))) {
 }
 console.log(`${'all'.padEnd(width)}  ${String(total).padStart(5)}  ${String(same).padStart(5)}`);
 console.log(`\n${same} of ${total} calls answered the same, as ${[PERSON, ...[...people.values()].map((p) => p.letters)].join(' and ')}.`);
+if (jobWaits) console.log(`Waited for scheduled jobs ${jobWaits} times, today's backend's for ${longestJobWait} ms at most.`);
 if (envelopeOrder) console.log(`The envelope's keys came in another order in ${envelopeOrder} calls (rpc.rs writes them sorted).`);
 if (tablesDiffer.size) {
   console.log(`Live-update tables differed in ${[...tablesDiffer.values()].reduce((a, b) => a + b, 0)} calls:`);
