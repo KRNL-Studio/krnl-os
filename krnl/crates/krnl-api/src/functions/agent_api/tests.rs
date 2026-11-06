@@ -70,6 +70,8 @@ impl World {
             Run::Query(q) => {
                 self.app.store.read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from)).unwrap()
             }
+            // Only a mutation or a query is looked for above.
+            Run::Action(_) => unreachable!("{path} is an action"),
         }
     }
 
