@@ -1323,7 +1323,7 @@ pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let issue = w.get(Table::Issues, &a.issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    update_issue(ctx, w, &me, &a, None)?;
+    update_issue(ctx, w, &me, &a, false, None)?;
     Ok(Value::Null)
 }
 
@@ -1339,13 +1339,15 @@ fn status_change(issue_id: &str, status: &str, close_with_open_children: bool) -
 
 /// Changes an issue as a member (issues.ts updateIssue), from the app or by an agent over the API. Each visible
 /// change is a line on its activity; `status_note` says what the line for a status change says instead of "moved it
-/// from … to …".
+/// from … to …". `from_queue` is the work queue's own move (workQueue.ts): it may move a queued issue, and close one
+/// whatever its sub-issues say.
 // TS: hub/convex/issues.ts:687
 pub(crate) fn update_issue(
     ctx: &Ctx,
     w: &Write,
     me: &Doc,
     a: &UpdateIssueArgs,
+    from_queue: bool,
     status_note: Option<String>,
 ) -> AppResult<()> {
     let to_status = a.status.as_deref().map(status_arg).transpose()?;
@@ -1361,7 +1363,7 @@ pub(crate) fn update_issue(
 
     let new_status = to_status.filter(|s| *s != was);
     let reassigns = a.assignee_id.as_ref().is_some_and(|to| to.as_deref() != opt_str(&issue, "assigneeId"));
-    if open_queue_job(&issue) && (new_status.is_some() || reassigns) {
+    if open_queue_job(&issue) && !from_queue && (new_status.is_some() || reassigns) {
         return Err(conflict("Use Work queue to claim, review or cancel this issue"));
     }
     // A live claim lets only its holder or a person move the issue (lib/claims.ts assertMayMoveClaimed). A person
@@ -1399,7 +1401,12 @@ pub(crate) fn update_issue(
     }
     // An agent may not close an issue whose latest review round left blocking findings (reviews.ts
     // assertNoBlockingFindings). Review rounds come with the reviews module's port. TS: hub/convex/issues.ts:717
-    if new_status.is_some_and(is_closed) && !is_closed(was) && !a.close_with_open_children.unwrap_or(false) {
+    // The work queue closes what its review accepted, whatever the sub-issues say.
+    if new_status.is_some_and(is_closed)
+        && !is_closed(was)
+        && !from_queue
+        && !a.close_with_open_children.unwrap_or(false)
+    {
         assert_may_close(w, &issue, &key)?;
     }
 
@@ -1629,7 +1636,7 @@ pub(crate) fn move_issue_for(
     let below = after.map(|id| beside(w, issue, id, status)).transpose()?;
     let stays = status == str_of(issue, "status");
     if !stays {
-        update_issue(ctx, w, me, &status_change(issue_id, status, false), None)?;
+        update_issue(ctx, w, me, &status_change(issue_id, status, false), false, None)?;
     }
     // A filtered board shows only some cards, so the cards dropped between may have hidden ones between them. The card
     // goes right after the one above (or right before the one below), between it and its real neighbour, so it never
@@ -1946,9 +1953,16 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         ("accept", _) => {
             let note = format!("accepted it into {} with {key}", status_label(accept_into));
             for c in &waiting {
-                update_issue(ctx, w, &me, &status_change(str_of(c, "_id"), accept_into, false), Some(note.clone()))?;
+                update_issue(
+                    ctx,
+                    w,
+                    &me,
+                    &status_change(str_of(c, "_id"), accept_into, false),
+                    false,
+                    Some(note.clone()),
+                )?;
             }
-            update_issue(ctx, w, &me, &status_change(issue_id, accept_into, false), None)?;
+            update_issue(ctx, w, &me, &status_change(issue_id, accept_into, false), false, None)?;
         }
         ("decline", _) => {
             let reason = js_slice(js_trim(a.reason.as_deref().unwrap_or_default()), 500);
@@ -1961,11 +1975,12 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                     w,
                     &me,
                     &status_change(str_of(c, "_id"), "canceled", false),
+                    false,
                     Some(format!("declined it with {key}: {reason}")),
                 )?;
             }
             let note = Some(format!("declined it: {reason}"));
-            update_issue(ctx, w, &me, &status_change(issue_id, "canceled", true), note)?;
+            update_issue(ctx, w, &me, &status_change(issue_id, "canceled", true), false, note)?;
         }
         (_, duplicate_of) => {
             let found = w
@@ -1990,6 +2005,7 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                 w,
                 &me,
                 &status_change(issue_id, "canceled", true),
+                false,
                 Some(format!("closed it as a duplicate of {original_key}")),
             )?;
             w.patch(Table::Issues, issue_id, fields(json!({ "duplicateOf": original_id })))?;
@@ -2158,6 +2174,44 @@ mod tests {
         assert_eq!(refused(json!([1.0, "a"])), r#"[1,"a"]"#);
         assert_eq!(refused(json!({ "p": 2 })), r#"{"p":2}"#);
         assert_eq!(refused(json!(["y".repeat(50)])), format!("[\"{}", "y".repeat(38)));
+    }
+
+    /// The work queue's own moves (`fromQueue`, issues.ts:692): only they move a queued issue, and they close one
+    /// whatever its sub-issues say.
+    #[test]
+    fn only_the_work_queue_moves_a_queued_issue_and_closes_it_with_open_sub_issues() {
+        let w = crate::functions::world::World::new("from-queue");
+        let p = w.put(
+            Table::Projects,
+            json!({ "workspaceId": w.ws, "name": "Launch", "key": "LAU", "color": "#111", "status": "active",
+                    "nextIssueNumber": 3, "order": 1 }),
+        );
+        let issue = |number: i64, extra: Value| {
+            let mut row = json!({ "workspaceId": w.ws, "projectId": p, "number": number, "title": "Fix login",
+                                  "status": "todo", "priority": 0, "creatorId": w.me, "labels": [], "rank": 1024 * number });
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            w.put(Table::Issues, row)
+        };
+        let queued = issue(1, json!({ "workQueue": { "state": "queued" } }));
+        issue(2, json!({ "parentId": queued }));
+        let me = w.app.store.read(|r| r.get(Table::Members, &w.me)).unwrap().unwrap();
+        let ctx = Ctx::new(&w.app, &w.owner);
+        let change = |status: &str, from_queue: bool| {
+            let a = status_change(&queued, status, false);
+            w.app.store.write(|t| Ok(update_issue(&ctx, t, &me, &a, from_queue, None))).unwrap()
+        };
+        let refused = |r: AppResult<()>| match r {
+            Err(AppError::App { code: "conflict", message }) => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(change("in_progress", false)), "Use Work queue to claim, review or cancel this issue");
+        change("in_progress", true).unwrap();
+        change("done", true).unwrap();
+        let row = w.app.store.read(|r| r.get(Table::Issues, &queued)).unwrap().unwrap();
+        assert_eq!(row["status"], json!("done"));
+        // Anyone else is held to the open sub-issue.
+        w.patch(Table::Issues, &queued, json!({ "status": "in_progress", "workQueue": null }));
+        assert!(refused(change("done", false)).contains("1 open sub-issue"));
     }
 
     #[test]
