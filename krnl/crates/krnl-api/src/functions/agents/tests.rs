@@ -105,6 +105,22 @@ impl Mac {
         Value::Object(self.w.app.store.read(|r| r.get(table, id)).unwrap().unwrap())
     }
 
+    /// A run's stored row that the store's queries still match (SQLite reads JSON5's trailing comma)
+    /// but cannot load, as a row damaged on disk would be.
+    fn damage(&self, run: &str) {
+        let mut doc = self.doc(Table::Runs, run);
+        let doc = doc.as_object_mut().unwrap();
+        doc.remove("_id");
+        doc.remove("_creationTime");
+        let text = Value::Object(doc.clone()).to_string();
+        let text = format!("{},}}", &text[..text.len() - 1]);
+        self.w
+            .app
+            .store
+            .write(|w| Ok(w.conn().execute("update runs set doc = ?1 where id = ?2", [text.as_str(), run])?))
+            .unwrap();
+    }
+
     fn queued(&self, agent: &str) -> usize {
         let eq = [("agentId", json!(agent)), ("status", json!("queued"))];
         let all = |_: &Viewer, _: &Doc| true;
@@ -331,6 +347,39 @@ fn an_agent_with_more_runs_than_can_be_checked_is_not_archived() {
         refusal(m.archive(&m.host)),
         "claude-code@mac's device holds more runs than KRNL OS can check at once, so it cannot tell that none of claude-code@mac's is still going. Try again once some have ended."
     );
+}
+
+// Terra's review of #271: the store ends a walk at a row it cannot read and only logs it, so a
+// damaged run before a held one must fail the call, not read as "no run holds the device".
+#[test]
+fn a_run_the_store_cannot_read_fails_the_archive_and_the_move_rather_than_letting_them_through() {
+    let m = mac();
+    let damaged = m.run(&m.scout, json!({ "status": "done", "endedAt": now_ms() }));
+    m.run(&m.scout, json!({ "status": "done", "endedAt": now_ms(), "releaseHash": "h" }));
+    let queued = m.run(&m.scout, json!({}));
+    let studio = m.elsewhere();
+    m.damage(&damaged);
+    assert!(matches!(m.archive(&m.scout), Err(AppError::Internal(_))));
+    assert!(m.doc(Table::Members, &m.scout).get("archivedAt").is_none());
+    assert_eq!(m.doc(Table::Runs, &queued)["status"], "queued");
+    let moved = m.try_as(None, "agents:updateAgent", json!({ "memberId": m.scout, "hostId": studio }));
+    assert!(matches!(moved, Err(AppError::Internal(_))));
+    assert_eq!(m.doc(Table::Members, &m.scout)["agent"]["hostId"], json!(m.host));
+}
+
+// Terra's review of #271: a batch of queued runs cut short by a row the store cannot read fails
+// the archive, rolled back, rather than cancelling part of them and archiving the agent.
+#[test]
+fn a_queued_run_the_store_cannot_read_fails_the_archive_with_nothing_cancelled() {
+    let m = mac();
+    let first = m.run(&m.scout, json!({}));
+    // Let go of already, so the hold check does not read it; only the queued batch does.
+    let damaged = m.run(&m.scout, json!({ "releasedAt": now_ms() }));
+    m.run(&m.scout, json!({}));
+    m.damage(&damaged);
+    assert!(matches!(m.archive(&m.scout), Err(AppError::Internal(_))));
+    assert!(m.doc(Table::Members, &m.scout).get("archivedAt").is_none());
+    assert_eq!(m.doc(Table::Runs, &first)["status"], "queued");
 }
 
 // TS: agentArchive.test.ts:322

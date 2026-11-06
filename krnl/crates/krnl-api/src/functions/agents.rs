@@ -119,10 +119,14 @@ fn holds_run(r: &Read, agent: &Doc) -> AppResult<Hold> {
     }
     let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
     for (eq, released_with_hash) in reads {
-        let read = Cell::new(0usize);
+        let (scanned, read) = (Cell::new(0u64), Cell::new(0usize));
         // `q.gt('releaseHash', undefined)`: a release secret is set.
         let walk = r
             .scan(Table::Runs, &eq, Order::Asc, None)?
+            .take_while(|_| {
+                scanned.set(scanned.get() + 1);
+                true
+            })
             .filter(|run| !released_with_hash || run.get("releaseHash").is_some_and(|h| !h.is_null()))
             .take_while(|_| {
                 read.set(read.get() + 1);
@@ -134,18 +138,32 @@ fn holds_run(r: &Read, agent: &Doc) -> AppResult<Hold> {
         if read.get() > HOLD_SCAN {
             return Ok(Hold::Unknown);
         }
+        read_all(r, &eq, scanned.get())?;
     }
     Ok(Hold::Free)
+}
+
+/// Fails the call when a walk of runs ended before its last row. The store ends a walk at a row it
+/// cannot read and only logs it, so a walk that found nothing could otherwise say "free" or "all of
+/// them" without having read every row; failing rolls the whole call back instead.
+fn read_all(r: &Read, eq: &[(&str, Value)], scanned: u64) -> AppResult<()> {
+    let matching = r.count(Table::Runs, eq)?;
+    if scanned != matching {
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "read {scanned} of an agent's {matching} runs: the store stopped early, so this call changes nothing"
+        )));
+    }
+    Ok(())
 }
 
 /// Cancels a batch of an archived agent's queued runs. TS: agents.ts:52 retireQueued
 fn retire_queued(w: &Write, agent_id: &str) -> AppResult<()> {
     let now = js_number(now_ms());
-    let batch = rows(
-        w.scan(Table::Runs, &[("agentId", json!(agent_id)), ("status", json!("queued"))], Order::Asc, None)?,
-        RETIRE_BATCH,
-        |_| true,
-    );
+    let queued = [("agentId", json!(agent_id)), ("status", json!("queued"))];
+    let batch = rows(w.scan(Table::Runs, &queued, Order::Asc, None)?, RETIRE_BATCH, |_| true);
+    if batch.len() < RETIRE_BATCH {
+        read_all(w, &queued, batch.len() as u64)?;
+    }
     for run in &batch {
         w.patch(Table::Runs, id(run), fields(json!({ "status": "cancelled", "endedAt": now })))?;
     }
