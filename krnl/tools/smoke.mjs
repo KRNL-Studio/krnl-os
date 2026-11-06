@@ -18,7 +18,16 @@
    keychain entry afterwards.
 
    --keep leaves the temporary folder (the database, and on Linux the keyring) for a look, and on a
-   Mac the run's keychain entry, printing how to delete it. */
+   Mac the run's keychain entry, printing how to delete it.
+
+     node krnl/tools/smoke.mjs --installed --bin PATH [--shot FILE] [--timeout 120] [--out FILE]
+
+   --installed checks an installed package instead: a release build, which has no `smoke` feature. It
+   launches the app once on a new database, passes once the window has loaded and had its first
+   answer, and with --shot saves a picture of the window (on Linux from the app's own virtual
+   display, on a Mac with screencapture). A release build keeps its key under the keychain's
+   "default" profile; on Linux that is the throwaway keyring, and on a Mac the login keychain, where
+   an existing key is read and never replaced (krnl-keys makes one only when there is none). */
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -27,7 +36,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 function usage(why) {
-  console.error(`${why}\nusage: smoke.mjs --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
+  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE]] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
   process.exit(2);
 }
 
@@ -38,12 +47,15 @@ const opt = (name) => {
   if (argv[i + 1] === undefined || argv[i + 1].startsWith('--')) usage(`${name} needs a value`);
   return argv[i + 1];
 };
-const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out']);
+const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a)) usage(`unknown option ${a}`);
 const BIN = opt('--bin');
 const TIMEOUT = Number(opt('--timeout') ?? 120) * 1000;
 const KEEP = argv.includes('--keep');
 const OUT = opt('--out');
+const INSTALLED = argv.includes('--installed');
+const SHOT = opt('--shot');
+if (SHOT && !INSTALLED) usage('--shot goes with --installed');
 if (!BIN) usage('--bin is required');
 if (!fs.existsSync(BIN)) usage(`no app at ${BIN}`);
 if (!(TIMEOUT > 0)) usage('--timeout must be a number of seconds');
@@ -113,18 +125,20 @@ function busConfig() {
 
 /** The command that runs the app: on a Mac as it is, on Linux inside a private bus with a throwaway keyring and a virtual display. */
 function command() {
-  const app = [BIN, '--db', DB, '--smoke', PROFILE];
+  const app = INSTALLED ? [BIN, '--db', DB] : [BIN, '--db', DB, '--smoke', PROFILE];
   if (!ISOLATED) return app;
   // gnome-keyring-daemon --unlock makes the login keyring on the first launch, with this password,
   // and unlocks it on the second. It can return before it has taken its name on the bus, and this
   // bus starts nothing on demand, so the app waits for the name. The daemon leaves with the bus.
+  // The virtual screen is a laptop's size in full colour (xvfb-run's own is 8-bit), so --shot shows
+  // the window as a person sees it.
   const inside = `echo -n smoke | gnome-keyring-daemon --components=secrets --daemonize --unlock >/dev/null || exit 1
 i=0
 until dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true'; do
   i=$((i + 1)); if [ $i -ge 100 ]; then echo 'the keyring did not come up on the bus' >&2; exit 1; fi; sleep 0.1
 done
 dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets | awk '/uint32/ { print $2 }' > "$SMOKE_KEYRING_PID"
-exec xvfb-run -a "$@"`;
+exec xvfb-run -a -s '-screen 0 1440x900x24' "$@"`;
   return ['dbus-run-session', `--config-file=${busConfig()}`, '--', 'sh', '-c', inside, 'sh', ...app];
 }
 
@@ -149,10 +163,10 @@ function launch(label) {
     }
     function check() {
       // The address line comes before any window opens, so by the first answer it is there or never will be.
-      if (!settled && run.marks.firstAnswer !== undefined && !run.url) {
+      if (!settled && !INSTALLED && run.marks.firstAnswer !== undefined && !run.url) {
         return fail(new Error('the app printed no address and token: build it with `--features smoke`'));
       }
-      if (settled || !run.url || run.marks.window === undefined || run.marks.firstAnswer === undefined) return;
+      if (settled || (!INSTALLED && !run.url) || run.marks.window === undefined || run.marks.firstAnswer === undefined) return;
       settled = true;
       clearTimeout(timer);
       resolve(run);
@@ -227,7 +241,31 @@ async function quit(run) {
   if (running === run) running = null;
 }
 
-const MAC_KEY = ['-s', 'KRNL OS', '-a', `database-key:${PROFILE}`];
+/** A picture of the screen the app's window is on: on Linux its own virtual display, on a Mac the screen. */
+function screenshot(run, file) {
+  if (process.platform === 'darwin') {
+    execFileSync('screencapture', ['-x', file]);
+    return;
+  }
+  // xvfb-run hands the display and its key only to the app, so they are read from the app's environment.
+  const pids = execFileSync('pgrep', ['-g', String(run.child.pid)], { encoding: 'utf8' }).split('\n').filter(Boolean);
+  for (const pid of pids) {
+    let vars;
+    try {
+      vars = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+    } catch {
+      continue;
+    }
+    const get = (name) => vars.find((v) => v.startsWith(`${name}=`))?.slice(name.length + 1);
+    if (!get('DISPLAY')) continue;
+    execFileSync('import', ['-display', get('DISPLAY'), '-window', 'root', file], { env: { ...process.env, XAUTHORITY: get('XAUTHORITY') ?? '' } });
+    return;
+  }
+  throw new Error('no process of the app has a display to take a picture of');
+}
+
+// The key the run made on a Mac. An --installed run uses the "default" profile, which is never deleted.
+const MAC_KEY = INSTALLED ? null : ['-s', 'KRNL OS', '-a', `database-key:${PROFILE}`];
 
 /** What a run leaves, however it ends: the app's processes, waited for; then, unless --keep, the Mac
     keychain entry and the folder. With --keep both stay, since the database is no use without its
@@ -244,10 +282,10 @@ async function cleanUpOnce() {
   }
   if (KEEP) {
     console.log(`kept ${dir}`);
-    if (!ISOLATED) console.log(`its database key is in the login keychain; delete it with: security delete-generic-password ${MAC_KEY.map((a) => `'${a}'`).join(' ')}`);
+    if (!ISOLATED && MAC_KEY) console.log(`its database key is in the login keychain; delete it with: security delete-generic-password ${MAC_KEY.map((a) => `'${a}'`).join(' ')}`);
     return;
   }
-  if (!ISOLATED) {
+  if (!ISOLATED && MAC_KEY) {
     try {
       execFileSync('security', ['delete-generic-password', ...MAC_KEY], { stdio: 'ignore' });
     } catch {
@@ -307,10 +345,28 @@ async function readBack(run, wrote) {
 }
 
 const marksOf = (run) => MARKS.map(([name]) => `${name} ${run.marks[name] ?? '?'} ms`).join(', ');
-const report = { bin: BIN, platform: process.platform, isolated: ISOLATED, launches: [], wrote: null, before: null, after: null, passed: false };
+const report = { bin: BIN, platform: process.platform, isolated: ISOLATED, installed: INSTALLED, launches: [], wrote: null, before: null, after: null, passed: false };
 let failure = null;
 
-try {
+/** --installed: the package opens on a new database, and its window gets a first answer. */
+async function openInstalled() {
+  const run = await launch('installed');
+  report.launches.push({ marks: run.marks });
+  console.log(`launch (new database): ${marksOf(run)}`);
+  if (SHOT) {
+    // The UI paints what its first answer brought a moment after it arrives.
+    await pause(2000);
+    screenshot(run, SHOT);
+    report.shot = SHOT;
+    console.log(`saved a picture of the window: ${SHOT}`);
+  }
+  await quit(run);
+  report.passed = true;
+  console.log('the installed app opened');
+}
+
+/** The smoke test: write, restart, read back. */
+async function writeRestartReadBack() {
   const first = await launch('first');
   report.launches.push({ url: first.url, marks: first.marks });
   console.log(`launch 1 (new database): ${marksOf(first)}`);
@@ -347,6 +403,10 @@ try {
   if (problems.length) throw new Error(problems.join('; '));
   report.passed = true;
   console.log('smoke test passed');
+}
+
+try {
+  await (INSTALLED ? openInstalled() : writeRestartReadBack());
 } catch (e) {
   // Interrupted: the calls in flight fail as the app goes, which is no finding.
   if (interrupted) await new Promise(() => {});
