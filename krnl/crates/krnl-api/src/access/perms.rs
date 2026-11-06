@@ -63,7 +63,6 @@ pub(crate) fn current_members<'r, 'c>(
 /// without removed ones. TS: lib/access.ts:107. Today's backend reads them by `agent.keyId`, an
 /// index on a nested field this store does not have; the workspace's members are the same rows in
 /// the same order, as both walk in the order they were made.
-#[allow(dead_code, reason = "T4's runs, runLimits and workQueue ports are its first callers")]
 pub(crate) fn key_agents<'r, 'c>(
     r: &'r Read<'c>,
     key_id: &str,

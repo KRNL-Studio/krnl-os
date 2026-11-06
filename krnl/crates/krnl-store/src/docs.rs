@@ -211,8 +211,8 @@ impl<'c> Read<'c> {
     }
 }
 
-/// A walk (`Read::scan`, `Read::walk`) that notes each row it gives as read when the walk was not
-/// pinned to one id.
+/// A walk (`Read::scan`, `Read::walk`, `Read::search`) that notes each row it gives as read when the
+/// walk was not pinned to one id.
 pub struct Tracked<'r, 'c> {
     rows: Rows<'r, 'c>,
     read: &'r Read<'c>,
@@ -223,6 +223,8 @@ pub struct Tracked<'r, 'c> {
 pub(crate) enum Rows<'r, 'c> {
     Scan(Scan<'r, 'c>),
     Index(IndexScan<'r, 'c>),
+    /// A search's rows, all found before the first is given (search.rs).
+    Search(std::vec::IntoIter<Doc>),
 }
 
 impl<'r, 'c> Tracked<'r, 'c> {
@@ -240,6 +242,7 @@ impl Iterator for Tracked<'_, '_> {
         let next = match &mut self.rows {
             Rows::Scan(s) => s.next(),
             Rows::Index(s) => s.next(),
+            Rows::Search(s) => s.next().map(Ok),
         };
         match next? {
             Ok(d) => {
