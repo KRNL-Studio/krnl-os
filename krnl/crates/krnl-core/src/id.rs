@@ -177,7 +177,9 @@ mod tests {
     fn ids_round_trip_their_table() {
         for t in Table::ALL {
             let id = new_id(t);
-            assert_eq!(id.len(), 32, "{id}");
+            // A table number past 16383 takes a third varint byte, so a system table's ids
+            // (`_scheduled_functions`, 20002) are two letters longer, as today's engine makes them.
+            assert_eq!(id.len(), if t.number() < 1 << 14 { 32 } else { 34 }, "{id}");
             assert_eq!(table_number_of(&id), Some(t.number()));
         }
     }
