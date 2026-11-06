@@ -144,3 +144,18 @@ fn markdown_text_tags_and_links_are_todays() {
         assert_eq!(result(internal_doc_targets(md, blocks.as_ref())), expected(case), "internalDocTargets({md:.40})");
     }
 }
+
+// TS: hub/convex/knowledge.test.ts:1266
+#[test]
+fn formatting_inside_a_word_does_not_split_it_its_runs_read_as_one_word_and_blocks_stay_apart() {
+    let blocks = JsValue::parse(
+        r#"[
+          { "id": "a", "type": "paragraph", "content": [{ "type": "text", "text": "download", "styles": {} }] },
+          { "id": "b", "type": "paragraph", "content": [{ "type": "text", "text": "down", "styles": { "bold": true } }, { "type": "text", "text": "load", "styles": {} }] },
+          { "id": "c", "type": "table", "content": { "type": "tableContent", "rows": [{ "cells": [[{ "type": "text", "text": "Up", "styles": {} }], [{ "type": "text", "text": "load", "styles": {} }]] }] } }
+        ]"#,
+    )
+    .unwrap();
+    let text = rich_text(&blocks).unwrap();
+    assert_eq!(text.split('\n').collect::<Vec<_>>(), ["download", "download", "Up", "load"]);
+}
