@@ -12,6 +12,13 @@ const written = JSON.parse(readFileSync(process.argv[2], 'utf8')) as Record<
   string,
   { update: string; pm: string; ydump: unknown; markdown: string }
 >;
+/** JSON with each object's keys sorted: the Rust side writes its dump with sorted keys. */
+const canonical = (v: unknown): string =>
+  JSON.stringify(v, (_, x) =>
+    x && typeof x === 'object' && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : x,
+  );
 const schema = documentSchema();
 let failed = 0;
 for (const [name, { update, pm, ydump, markdown }] of Object.entries(written)) {
@@ -20,7 +27,7 @@ for (const [name, { update, pm, ydump, markdown }] of Object.entries(written)) {
   const fragment = doc.getXmlFragment('document-store');
   const node = yXmlFragmentToProseMirrorRootNode(fragment, schema);
   const read = JSON.stringify(node.toJSON());
-  const layout = JSON.stringify(dumpFragment(fragment)) === JSON.stringify(ydump);
+  const layout = canonical(dumpFragment(fragment)) === canonical(ydump);
   const same = read === pm;
   const md = documentMarkdown(node) === markdown;
   const ok = same && layout && md;
