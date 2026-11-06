@@ -221,6 +221,9 @@ function normalise(value, name, key) {
  *  the names given to those ids, which both sides gave in the same order. */
 const BY_RAW_ID = new Set(['workspaces:mine']);
 
+/** The number in a name given to an id (`<projects#4>` is 4), for ordering by those names. */
+const nameNumber = (n) => Number(/#(\d+)>$/.exec(String(n))?.[1] ?? 0);
+
 /** Calls whose whole answer is a clock reading: the stamp inbox:restoreDone takes to undo a move. */
 const TIME_VALUE = new Set(['inbox:markManyDone']);
 
@@ -235,6 +238,12 @@ export function answerOf(result, name, path) {
     out[k] = normalise(result[k], name, k);
   }
   if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
+  // workspaces:get sorts the sidebar's folders by `order` alone (workspaces.ts:41), so two projects'
+  // folders with the same order stay in their projects' raw id order, random in today's backend. Those
+  // ties go in the order of the names given to the projects; folders of one project keep their order.
+  if (path === 'workspaces:get' && Array.isArray(out.value?.folders)) {
+    out.value.folders = [...out.value.folders].sort((a, b) => a.order - b.order || (a.projectId === b.projectId ? 0 : nameNumber(a.projectId) - nameNumber(b.projectId)));
+  }
   if (TIME_VALUE.has(path) && typeof out.value === 'number') out.value = '<time>';
   return out;
 }

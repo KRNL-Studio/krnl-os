@@ -25,6 +25,7 @@ mod channels;
 mod chat;
 pub(crate) mod client_errors;
 mod colors;
+mod folders;
 mod history;
 mod history_web;
 mod many;
@@ -94,6 +95,7 @@ const MODULES: &[Functions] = &[
     agents::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    folders::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,
     inbox::FUNCTIONS,
