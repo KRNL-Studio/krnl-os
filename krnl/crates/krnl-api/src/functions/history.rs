@@ -22,6 +22,7 @@ mod reading;
 mod redact;
 mod rescrub;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible, Walk};
@@ -31,13 +32,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, no_args};
-use super::js::{js_slice, truthy};
+use super::js::{js_len, js_number, js_slice, truthy};
 use super::{str_of, Functions, Job, Jobs, Run};
 use crate::access::require_user;
 use crate::rpc::Ctx;
 use crate::App;
 
-pub(super) use ingest::{ingest, MessageIn, SessionIn};
+pub(super) use ingest::{ingest, MessageIn, SessionIn, SESSIONS};
 pub(super) use reading::map_item;
 
 pub const FUNCTIONS: Functions = &[
@@ -60,6 +61,96 @@ pub(crate) const JOBS: Jobs = &[
     ("history:rescrub", Job::Mutation(rescrub::rescrub)),
     ("history:clearBatch", Job::Mutation(clear_batch)),
 ];
+
+/// `text.slice(0, n)` as today's code cuts what it stores: in UTF-16 units, so a cut can fall between the
+/// two units of a character written as two (an emoji, say), and JavaScript then keeps the first of them
+/// alone. A lone half reaches Postgres as U+FFFD in a lookup's parameter, and cannot be stored at all:
+/// Postgres jsonb refuses it, so the call fails as "Server Error" and nothing is written.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cut<'a> {
+    /// The whole characters before the cut.
+    whole: &'a str,
+    /// Whether the cut kept the first half of the character after them.
+    split: bool,
+}
+
+pub(super) fn cut(text: &str, n: usize) -> Cut<'_> {
+    let whole = js_slice(text, n);
+    Cut { whole, split: whole.len() < text.len() && js_len(whole) < n }
+}
+
+impl<'a> Cut<'a> {
+    /// `!cut`: an empty string is false to JavaScript, a lone half is not.
+    pub(super) fn is_empty(self) -> bool {
+        self.whole.is_empty() && !self.split
+    }
+
+    /// `cut === text`, for a `text` that was stored, and so holds no lone half.
+    pub(super) fn is(self, text: &str) -> bool {
+        !self.split && self.whole == text
+    }
+
+    /// The value as Postgres reads it in a lookup: a lone half as U+FFFD.
+    pub(super) fn lookup(self) -> Cow<'a, str> {
+        if self.split {
+            Cow::Owned(format!("{}\u{FFFD}", self.whole))
+        } else {
+            Cow::Borrowed(self.whole)
+        }
+    }
+
+    /// The value to store, or the failure that storing a lone half is. `field` names it, for the log.
+    pub(super) fn stored(self, field: &str) -> AppResult<&'a str> {
+        if self.split {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "{field} was cut through a character of two UTF-16 units, and Postgres jsonb refuses the lone half"
+            )));
+        }
+        Ok(self.whole)
+    }
+}
+
+/// Where a function's argument validator nests a `v.object`: in a field, or in each item of an array.
+pub(super) enum Nested {
+    Object(&'static [(&'static str, Nested)]),
+    Each(&'static Nested),
+}
+
+/// Refuses, as today's validator does (hub/server/engine/validate.ts:95), anything but an object where
+/// the validator nests `v.object`, before serde reads the arguments: serde takes an array for a struct.
+/// The arguments themselves are checked by `args`, so `shape` describes their fields.
+pub(super) fn objects_where(a: &Value, shape: &'static [(&'static str, Nested)]) -> AppResult<()> {
+    fn walk(v: &Value, nested: &Nested, path: &str) -> AppResult<()> {
+        match nested {
+            Nested::Object(fields) => {
+                let Value::Object(o) = v else {
+                    let shown = js_json(v).to_string();
+                    let shown = js_slice(&shown, 200);
+                    return Err(AppError::BadArgs(format!("Validator error at {path}: expected object, got {shown}")));
+                };
+                fields.iter().try_for_each(|(k, n)| o.get(*k).map_or(Ok(()), |x| walk(x, n, &format!("{path}.{k}"))))
+            }
+            Nested::Each(item) => match v {
+                Value::Array(items) => {
+                    items.iter().enumerate().try_for_each(|(i, x)| walk(x, item, &format!("{path}[{i}]")))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+    let Value::Object(o) = a else { return Ok(()) };
+    shape.iter().try_for_each(|(k, n)| o.get(*k).map_or(Ok(()), |x| walk(x, n, &format!(".{k}"))))
+}
+
+/// A value as `JSON.stringify` writes it: a whole number without a fraction.
+fn js_json(v: &Value) -> Value {
+    match v {
+        Value::Number(n) => n.as_f64().map_or(v.clone(), js_number),
+        Value::Array(items) => Value::Array(items.iter().map(js_json).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), js_json(x))).collect()),
+        _ => v.clone(),
+    }
+}
 
 fn bad_request(message: impl Into<String>) -> AppError {
     AppError::app("bad_request", message)
@@ -220,7 +311,7 @@ fn sync_node(w: &Write, id: &str) -> AppResult<()> {
     let mut row = Doc::new();
     copy(&s, &mut row, "userId");
     row.insert("sessionId".into(), json!(id));
-    row.insert("title".into(), json!(js_slice(name_of(&s), 80)));
+    row.insert("title".into(), json!(cut(name_of(&s), 80).stored("historyNodes.title")?));
     for f in ["project", "source", "topic", "kind", "outcome", "flagged", "endedAt"] {
         copy(&s, &mut row, f);
     }

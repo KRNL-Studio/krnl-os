@@ -1,4 +1,5 @@
-//! hub/convex/history.test.ts, test for test, through `World`. Each test keeps the name it has there.
+//! hub/convex/history.test.ts, test for test, through `World`. Each test keeps the name it has there. After
+//! them, a few tests of what today's code does that its own tests do not ask.
 //!
 //! What cannot be asked here is left out, each where it was:
 //! - search with words in it (`history:search` with a query of two letters or more) stops at
@@ -827,4 +828,138 @@ fn an_importer_that_sent_the_secrets_again_does_not_look_like_a_changed_conversa
     let mut more = with_secrets(json!({}));
     more["messages"].as_array_mut().unwrap().push(msg("user", "Ship it"));
     assert_eq!(h.send(json!([more])), json!([{ "id": "s1", "count": 3 }]));
+}
+
+// Beyond history.test.ts: what today's code does with a cut through a two-unit character, with a page
+// that stops before rows its filter leaves out, and with an array where its validator wants an object.
+
+/// A failure the caller sees as "Server Error", with what the log says.
+#[track_caller]
+fn server_error(e: AppError) -> String {
+    match e {
+        AppError::Internal(e) => e.to_string(),
+        other => panic!("not a plain failure: {other:?}"),
+    }
+}
+
+/// An argument refused by its validator, with today's message.
+#[track_caller]
+fn refused(e: AppError) -> String {
+    match e {
+        AppError::BadArgs(m) => m,
+        other => panic!("not refused by the validator: {other:?}"),
+    }
+}
+
+#[test]
+fn a_session_id_cut_through_an_emoji_finds_its_replacement_form_and_cannot_be_stored() {
+    let h = world("history-cut-id");
+    let id = "a".repeat(79);
+    let emoji = format!("{id}\u{1F600}");
+    assert_eq!(h.send(json!([session(json!({ "id": id }))])), json!([{ "id": id, "count": 2 }]));
+    let (sessions, messages) = (rows(&h.w, Table::HistorySessions), rows(&h.w, Table::HistoryMessages));
+    // Cut to 80 units, the emoji leaves its first half, which no stored id ends in: a new session, which
+    // cannot be stored. The call fails, and the first session is as it was.
+    let e = h.ingest(&h.key, json!([session(json!({ "id": emoji, "messages": [msg("user", "Another one")] }))]));
+    assert!(server_error(e.unwrap_err()).contains("historySessions.sourceId"));
+    assert_eq!(rows(&h.w, Table::HistorySessions), sessions);
+    assert_eq!(rows(&h.w, Table::HistoryMessages), messages);
+
+    // The lookup reads the half as U+FFFD, so it finds a session stored under that.
+    let replaced = format!("{id}\u{FFFD}");
+    h.send(json!([session(json!({ "id": replaced }))]));
+    let again = session(json!({ "id": emoji, "messages": [msg("user", "The invoice export drops the tax line"),
+                                                         msg("assistant", ROUNDING), msg("user", "Ship it")] }));
+    assert_eq!(h.send(json!([again])), json!([{ "id": emoji, "count": 3 }]));
+    assert_eq!(rows(&h.w, Table::HistorySessions).len(), 2);
+}
+
+#[test]
+fn a_title_cut_through_an_emoji_fails_the_import() {
+    let h = world("history-cut-title");
+    let long = format!("{}\u{1F600} and more", "t".repeat(159));
+    let e = h.ingest(&h.key, json!([session(json!({ "title": long }))])).unwrap_err();
+    assert!(server_error(e).contains("historySessions.title"));
+    // The map's cut, at 80, fails it too, though the session's own cut keeps the emoji whole.
+    let short = format!("{}\u{1F600}", "t".repeat(79));
+    let e = h.ingest(&h.key, json!([session(json!({ "title": short }))])).unwrap_err();
+    assert!(server_error(e).contains("historyNodes.title"));
+    assert_eq!(rows(&h.w, Table::HistorySessions), Vec::<Value>::new());
+    assert_eq!(rows(&h.w, Table::HistoryMessages), Vec::<Value>::new());
+    // Whole, it goes in.
+    let whole = format!("{}\u{1F600}", "t".repeat(158));
+    assert_eq!(h.send(json!([session(json!({ "id": "s2", "title": whole }))])), json!([{ "id": "s2", "count": 2 }]));
+}
+
+#[test]
+fn a_label_cut_through_an_emoji_fails_the_call_and_changes_nothing() {
+    let h = world("history-cut-label");
+    h.send(json!([session(json!({}))]));
+    let before = rows(&h.w, Table::HistorySessions);
+    let summary = format!("{}\u{1F600}", "s".repeat(599));
+    let written = json!([{ "source": "claude", "id": "s1", "count": 2, "summary": summary, "topic": "Invoice",
+                           "items": [] }]);
+    let e = h.try_op(&h.key, "written", json!({ "written": written })).unwrap_err();
+    assert!(server_error(e).contains("historySessions.summary"));
+    assert_eq!(rows(&h.w, Table::HistorySessions), before);
+}
+
+#[test]
+fn a_page_that_stops_before_a_helper_thread_says_more_may_follow_and_the_next_page_is_empty() {
+    let h = world("history-page-helper");
+    h.send(json!([
+        session(json!({ "id": "h1", "automated": true, "parent": "s1" })),
+        session(json!({ "startedAt": AT + 1000, "messages": [msg_at("user", "The invoice export drops the tax line", AT + 1000)] })),
+    ]));
+    let page = |cursor: Value| {
+        h.w.ok(&h.rohit, "history:list", json!({ "paginationOpts": { "numItems": 1, "cursor": cursor } }))
+    };
+    let first = page(Value::Null);
+    assert_eq!(texts(&first["page"], "sourceId"), ["s1"]);
+    assert_eq!(first["isDone"], false);
+    assert_ne!(first["continueCursor"], "_end_cursor");
+    let next = page(first["continueCursor"].clone());
+    assert_has(&next, json!({ "page": [], "isDone": true, "continueCursor": "_end_cursor" }));
+}
+
+#[test]
+fn a_page_is_read_in_batches_with_no_cap_and_a_page_of_none_stops_at_the_first_row() {
+    let h = world("history-page-batches");
+    // Ten helper threads, newer than the two sessions: more than the first batch of 2 * 4 + 1 rows.
+    let empty =
+        |id: String, at: i64| json!({ "source": "claude", "id": id, "startedAt": at, "from": 0, "messages": [] });
+    let mut sent: Vec<Value> =
+        (0..10).map(|i| merge(empty(format!("h{i}"), AT + 100 + i), json!({ "automated": true }))).collect();
+    sent.extend((0..2).map(|i| empty(format!("s{i}"), AT + i)));
+    h.send(json!(sent));
+    let list = |opts: Value| h.w.call(&h.rohit, "history:list", json!({ "paginationOpts": opts }));
+    let two = list(json!({ "numItems": 2, "cursor": null })).unwrap();
+    assert_eq!(texts(&two["page"], "sourceId"), ["s1", "s0"]);
+    assert_has(&two, json!({ "isDone": true, "continueCursor": "_end_cursor" }));
+    // A page of none still reads a row, and stops there.
+    let none = list(json!({ "numItems": 0, "cursor": null })).unwrap();
+    assert_has(&none, json!({ "page": [], "isDone": false }));
+    let e = list(json!({ "numItems": -1, "cursor": null })).unwrap_err();
+    assert_eq!(server_error(e), "`options.numItems` must be a positive number. Received `-1`.");
+
+    // No cap: a page holds as many as it asks for.
+    let h = world("history-page-no-cap");
+    h.send(json!((0..1001).map(|i| empty(format!("s{i}"), AT + i)).collect::<Vec<_>>()));
+    let all = h.w.ok(&h.rohit, "history:list", json!({ "paginationOpts": { "numItems": 1001, "cursor": null } }));
+    assert_eq!(all["page"].as_array().unwrap().len(), 1001);
+    assert_eq!(all["isDone"], true);
+}
+
+#[test]
+fn an_array_where_the_validator_wants_an_object_is_refused_with_todays_message() {
+    let h = world("history-not-objects");
+    let e = h.ingest(&h.key, json!([session(json!({ "messages": [["user", 1, "hello"]] }))])).unwrap_err();
+    assert_eq!(refused(e), r#"Validator error at .sessions[0].messages[0]: expected object, got ["user",1,"hello"]"#);
+    let e = h.try_op(&h.key, "reproject", json!({ "reproject": ["claude", "s1", "billing", 0] })).unwrap_err();
+    assert_eq!(refused(e), r#"Validator error at .reproject: expected object, got ["claude","s1","billing",0]"#);
+    let e = h.w.call(&h.rohit, "historyWeb:ingestMine", json!({ "sessions": [["claude.ai", "c1"]] })).unwrap_err();
+    assert_eq!(refused(e), r#"Validator error at .sessions[0]: expected object, got ["claude.ai","c1"]"#);
+    let e = h.w.call(&h.rohit, "history:list", json!({ "paginationOpts": [10, null] })).unwrap_err();
+    assert_eq!(refused(e), "Validator error at .paginationOpts: expected object, got [10,null]");
+    assert_eq!(rows(&h.w, Table::HistorySessions), Vec::<Value>::new());
 }

@@ -9,8 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::args::{args, no_args, optional};
-use super::history::{index, ingest, map_item, owner, walk_own, MessageIn, SessionIn};
-use super::js::js_slice;
+use super::history::{cut, index, ingest, map_item, objects_where, owner, walk_own, MessageIn, SessionIn, SESSIONS};
 use super::{str_of, Functions, Run};
 use crate::access::require_user;
 use crate::rpc::{Ctx, Reply};
@@ -69,7 +68,7 @@ fn imported_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let viewer = owner(str_of(&user, "_id"));
     let range = index(Table::HistorySessions, "by_userId_and_source_and_sourceId")?
         .eq("userId", viewer.user_id.as_str())
-        .eq("source", js_slice(&source, 20));
+        .eq("source", cut(&source, 20).lookup().as_ref());
     let rows = walk_own(r, &viewer, &range, Order::Asc, 8000)?;
     Ok(Visible::from_rows(rows).flatten().map(|rows| {
         let counts = rows.iter().map(|s| {
@@ -109,6 +108,7 @@ struct IngestArgs {
 /// The same as the CLI's upload, as the signed-in user. Idempotent: what the server holds is skipped.
 /// TS: historyWeb.ts:54 ingestMine
 fn ingest_mine(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    objects_where(&a, SESSIONS)?;
     let IngestArgs { sessions } = args(a)?;
     let user = require_user(ctx, w)?;
     let sessions = sessions

@@ -6,10 +6,17 @@ use krnl_store::{Doc, Order, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{bad_request, index, number, owner, plain, project_of, scrub, session_by, sync_node, take_count, walk_own};
+use super::{
+    bad_request, cut, index, number, owner, plain, project_of, scrub, session_by, sync_node, take_count, walk_own, Cut,
+    Nested,
+};
 use crate::functions::args::optional;
-use crate::functions::js::{js_number, js_slice};
+use crate::functions::js::js_number;
 use crate::functions::{fields, str_of};
+
+/// Where `sessions: v.array(sessionIn)` nests objects: each session, and each of its messages.
+pub(crate) const SESSIONS: &[(&str, Nested)] =
+    &[("sessions", Nested::Each(&Nested::Object(&[("messages", Nested::Each(&Nested::Object(&[])))])))];
 
 /// Largest message, in UTF-8 bytes. TS: history.ts:23
 const TEXT_MAX: usize = 1024 * 1024;
@@ -90,11 +97,12 @@ pub fn ingest(w: &Write, user_id: &str, received: Vec<SessionIn>) -> AppResult<V
     let viewer = owner(user_id);
     let mut out = Vec::with_capacity(sessions.len());
     for s in &sessions {
-        let (source, source_id) = (js_slice(&s.source, 20), js_slice(&s.id, 80));
-        let row = match session_by(w, &viewer, source, source_id)? {
+        // A cut through a two-unit character looks up its U+FFFD form, and fails the call when stored.
+        let (source, source_id) = (cut(&s.source, 20), cut(&s.id, 80));
+        let row = match session_by(w, &viewer, &source.lookup(), &source_id.lookup())? {
             Some(row) => row.into_inner(),
             None => {
-                let id = w.insert(Table::HistorySessions, new_session(user_id, s, source, source_id))?;
+                let id = w.insert(Table::HistorySessions, new_session(user_id, s, source, source_id)?)?;
                 w.get(Table::HistorySessions, &id)?.ok_or_else(|| anyhow::anyhow!("historySessions {id} is gone"))?
             }
         };
@@ -155,28 +163,31 @@ pub fn ingest(w: &Write, user_id: &str, received: Vec<SessionIn>) -> AppResult<V
     Ok(Value::Array(out))
 }
 
-/// The row a session the server has not seen starts as. TS: history.ts:86
-fn new_session(user_id: &str, s: &SessionIn, source: &str, source_id: &str) -> Doc {
-    let project = match s.project.as_deref().map(|p| js_slice(p, 60)) {
-        Some(p) if !p.is_empty() => p.to_owned(),
+/// The row a session the server has not seen starts as. Each field today cuts to length is cut as it
+/// cuts it, and one cut through a two-unit character cannot be stored. TS: history.ts:86
+fn new_session(user_id: &str, s: &SessionIn, source: Cut, source_id: Cut) -> AppResult<Doc> {
+    let project = match s.project.as_deref().map(|p| cut(p, 60)) {
+        Some(p) if !p.is_empty() => p.stored("historySessions.project")?.to_owned(),
         _ => project_of(s.cwd.as_deref()),
     };
-    let title = js_slice(s.title.as_deref().filter(|t| !t.is_empty()).unwrap_or("Untitled"), 160);
+    let title = cut(s.title.as_deref().filter(|t| !t.is_empty()).unwrap_or("Untitled"), 160);
+    let title = title.stored("historySessions.title")?;
     let mut row = fields(json!({
-        "userId": user_id, "source": source, "sourceId": source_id, "title": title, "project": project,
+        "userId": user_id, "source": source.stored("historySessions.source")?,
+        "sourceId": source_id.stored("historySessions.sourceId")?, "title": title, "project": project,
         "startedAt": js_number(s.started_at), "endedAt": js_number(s.started_at), "messageCount": 0, "searchText": title,
     }));
     if let Some(cwd) = &s.cwd {
-        row.insert("cwd".into(), json!(js_slice(cwd, 300)));
+        row.insert("cwd".into(), json!(cut(cwd, 300).stored("historySessions.cwd")?));
     }
     if let Some(branch) = &s.branch {
-        row.insert("branch".into(), json!(js_slice(branch, 100)));
+        row.insert("branch".into(), json!(cut(branch, 100).stored("historySessions.branch")?));
     }
     if s.automated == Some(true) {
         row.insert("automated".into(), json!(true));
         if let Some(parent) = &s.parent {
-            row.insert("parent".into(), json!(js_slice(parent, 80)));
+            row.insert("parent".into(), json!(cut(parent, 80).stored("historySessions.parent")?));
         }
     }
-    row
+    Ok(row)
 }

@@ -14,10 +14,13 @@ use krnl_store::{Cursor, Doc, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{copy, index, items_of, name_of, number, opt_str, own, owner, session_by, take, take_count, walk_own};
+use super::{
+    copy, index, items_of, name_of, number, objects_where, opt_str, own, owner, session_by, take, take_count, walk_own,
+    Nested,
+};
 use crate::access::require_user;
 use crate::functions::args::{args, id_arg, no_args, optional};
-use crate::functions::js::{js_len, js_number, js_slice, js_trim};
+use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_trim};
 use crate::functions::paging::{paginated, PageOpts};
 use crate::functions::str_of;
 use crate::rpc::{Ctx, Reply};
@@ -235,9 +238,6 @@ pub fn search(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         .map(|((messages, sessions), items)| json!({ "messages": messages, "sessions": sessions, "items": items })))
 }
 
-/// The most rows one page holds, whatever `numItems` asks for, as paging.rs has it.
-const PAGE_MAX: usize = 1000;
-
 /// Where a cursor points: None, "" and "_end_cursor" point nowhere, as in the engine.
 fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
     match cursor {
@@ -264,9 +264,13 @@ struct ListArgs {
     topic: Option<String>,
 }
 
-/// My sessions, latest first, a page at a time, without helper threads unless asked for.
-/// TS: history.ts:669 list
+/// My sessions, latest first, a page at a time, without helper threads unless asked for. The page is read
+/// as today's engine reads a page (hub/server/engine/runtime.ts:902 queryPage), with no cap on its size: in
+/// batches, each its own `limit`, of four rows for each row the page still needs and one more (the query
+/// has a filter), until the page is full or a batch comes back short. Up to an end cursor, batches of 500
+/// and no size at all. TS: history.ts:669 list
 pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    objects_where(&a, &[("paginationOpts", Nested::Object(&[]))])?;
     let ListArgs { pagination_opts: opts, automated, project, kind, outcome, topic } = args(a)?;
     let user = require_user(ctx, r)?;
     let viewer = owner(str_of(&user, "_id"));
@@ -286,29 +290,79 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             && wanted(&outcome, s, "outcome")
             && wanted(&topic, s, "topic")
     };
+    // Convex's `paginate` checks this before it asks the engine, with a plain error: "Server Error".
     if opts.num_items < 0.0 {
-        return Err(AppError::BadArgs(format!("numItems must be a positive number, not {}", opts.num_items)));
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "`options.numItems` must be a positive number. Received `{}`.",
+            js_number_text(opts.num_items)
+        )));
     }
     if opts.cursor.as_deref() == Some("_end_cursor") {
         return Ok(Visible::empty().map(|_: Value| paginated(Vec::new(), true, "_end_cursor".into())));
     }
-    let after = place(opts.cursor.as_deref())?;
+    let mut last = place(opts.cursor.as_deref())?;
     let end = place(opts.end_cursor.as_deref())?;
     let ix = range.index();
-    let walk = r.walk(&range, Order::Desc, after.as_ref())?.filter(|s| keep(s));
-    let (rows, more) = match &end {
-        Some(end) => walk.visible_until(&viewer, &own, usize::MAX, |d: &Doc| ix.is_past(d, end, Order::Desc)),
-        None => walk.visible_page(&viewer, &own, (opts.num_items.ceil() as usize).clamp(1, PAGE_MAX)),
-    };
-    let cursor = match rows.last() {
-        Some(last) if more || end.is_some() => ix.cursor(last.get()).encode(),
-        _ => "_end_cursor".into(),
-    };
-    let done = !more && end.is_none();
-    let cursor = if end.is_some() { opts.end_cursor.clone().unwrap_or_default() } else { cursor };
-    Ok(Visible::from_rows(rows)
+    let (mut page, mut cursor, mut done) = (Vec::new(), String::from("_end_cursor"), false);
+    loop {
+        let batch = match end {
+            Some(_) => 500.0,
+            None => (opts.num_items - page.len() as f64).max(1.0) * 4.0 + 1.0,
+        };
+        let walk = r.walk(&range, Order::Desc, last.as_ref())?;
+        let docs = match &end {
+            Some(end) => {
+                walk.take_while(|d| !ix.is_past(d, end, Order::Desc)).visible_take(&viewer, &own, limit(batch)?)
+            }
+            None => walk.visible_take(&viewer, &own, limit(batch)?),
+        };
+        let read = docs.len();
+        // The size is checked after every row read, kept or not: a page of 0 stops at the first row.
+        let mut stopped = None;
+        for (i, d) in docs.into_iter().enumerate() {
+            last = Some(ix.cursor(d.get()));
+            if keep(d.get()) {
+                page.push(d);
+            }
+            if end.is_none() && page.len() as f64 >= opts.num_items {
+                stopped = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = stopped {
+            // More may follow: a row after the last one read, or a batch that came back full. The rows
+            // after it are not read, so the next page may be empty.
+            if i + 1 < read || read as f64 == batch {
+                cursor = last.as_ref().map(Cursor::encode).unwrap_or_default();
+            } else {
+                done = true;
+            }
+            break;
+        }
+        if (read as f64) < batch {
+            if end.is_some() {
+                cursor = opts.end_cursor.clone().unwrap_or_default();
+            }
+            done = end.is_none();
+            break;
+        }
+    }
+    if cursor == "_end_cursor" {
+        done = true;
+    }
+    Ok(Visible::from_rows(page)
         .flatten()
         .map(|page| paginated(page.into_iter().map(Value::Object).collect(), done, cursor)))
+}
+
+/// The `limit` of one batch's SQL, `limit ${batch}`: Postgres rounds a fraction to the nearest whole row
+/// (half away from zero), and fails a number too large for a bigint.
+fn limit(batch: f64) -> AppResult<usize> {
+    let rows = batch.round();
+    if rows >= i64::MAX as f64 {
+        return Err(AppError::Internal(anyhow::anyhow!("bigint out of range")));
+    }
+    Ok(rows as usize)
 }
 
 /// A person's map rows, newest first, the first 4000. TS: history.ts:211

@@ -10,9 +10,9 @@ use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::ingest::{ingest, SessionIn};
+use super::ingest::{ingest, SessionIn, SESSIONS};
 use super::labels::{self, ItemState, JudgedIn, ReprojectIn, RetopicIn, StateIn, WrittenIn};
-use super::owner;
+use super::{objects_where, owner, Nested};
 use crate::access::{assert_open, deletion_day, foreign_starters, unique, HISTORY_CLOSED};
 use crate::functions::args::{args, id_arg, optional};
 use crate::functions::js::truthy;
@@ -136,6 +136,7 @@ struct IngestArgs {
 
 /// The CLI's upload. TS: history.ts:163 ingestWithKey
 pub(super) fn ingest_with_key(app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    objects_where(&a, SESSIONS)?;
     let IngestArgs { token_hash, sessions } = args(a)?;
     let user_id = owner_of_key(app, w, &token_hash)?;
     if let Err(retry_after) = take_upload(&token_hash, now_ms()) {
@@ -174,8 +175,22 @@ struct LabelOpArgs {
     states: Option<Vec<StateIn>>,
 }
 
+/// Where labelOp's validator nests objects: each result, its items and Jev's confidence, the move to
+/// another project, and each item state. TS: history.ts:355
+const LABEL_OP: &[(&str, Nested)] = &[
+    ("written", Nested::Each(&Nested::Object(&[("items", Nested::Each(&Nested::Object(&[])))]))),
+    (
+        "judged",
+        Nested::Each(&Nested::Object(&[("conf", Nested::Object(&[])), ("items", Nested::Each(&Nested::Object(&[])))])),
+    ),
+    ("retopic", Nested::Each(&Nested::Object(&[]))),
+    ("reproject", Nested::Object(&[])),
+    ("states", Nested::Each(&Nested::Object(&[]))),
+];
+
 /// The CLI's calls beyond importing, all under the device key. TS: history.ts:354 labelOp
 pub(super) fn label_op(app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    objects_where(&a, LABEL_OP)?;
     let a: LabelOpArgs = args(a)?;
     // `v.id('historyItems')`, checked with the rest of the arguments before anything runs.
     for item in a.judged.iter().flatten().flat_map(|j| &j.items) {

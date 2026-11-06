@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::{
-    copy, index, items_of, label_text, name_of, number, opt_num, opt_str, plain, scrub, session_by, slice_end,
+    copy, cut, index, items_of, label_text, name_of, number, opt_num, opt_str, plain, scrub, session_by, slice_end,
     sync_node, unique_of, walk_own,
 };
 use crate::functions::args::optional;
@@ -178,6 +178,11 @@ impl<T> JsObject<T> {
 }
 
 /// Topic names by project, with how many sessions have each. TS: history.ts:227 topicCounts
+///
+/// A name that a plain JavaScript object inherits (`toString`, `constructor`, `valueOf` and the like) is
+/// an ordinary name here. Today's code reads the inherited member first: a topic `toString` after another
+/// topic of its project counts from the function, as "function toString() { [native code] }1", and a
+/// project `constructor` starts from `Object`, so its topic `keys` counts as "function keys() ...1".
 fn topic_counts(rows: &[Doc]) -> Vec<(String, Vec<(String, f64)>)> {
     let mut topics: JsObject<JsObject<f64>> = JsObject::new();
     for s in rows {
@@ -304,15 +309,17 @@ pub fn apply_written(w: &Write, viewer: &Viewer, results: &[WrittenIn]) -> AppRe
         let Some(s) = session_by(w, viewer, &r.source, &r.id)? else { continue };
         let s = s.into_inner();
         let id = str_of(&s, "_id").to_owned();
-        let summary = js_slice(&scrub(&r.summary), 600).to_owned();
-        let topic = js_slice(&scrub(&r.topic), 60).to_owned();
+        // A label cut through a two-unit character cannot be stored, and fails the call. See `Cut`.
+        let summary = cut(&scrub(&r.summary), 600).stored("historySessions.summary")?.to_owned();
+        let topic = cut(&scrub(&r.topic), 60).stored("historySessions.topic")?.to_owned();
         // Claude's kind and outcome stand until Jev judges the session, and never replace Jev's. A session
         // labelled before KOB-57 has no labelledBy, and then only Jev could have set its kind.
         let jevs =
             s.get("labelledBy") == Some(&json!("jev")) || (!truthy(s.get("labelledBy")) && s.contains_key("kind"));
         let label = match (&r.kind, &r.outcome) {
             (Some(kind), Some(outcome)) if !jevs && !kind.is_empty() && !outcome.is_empty() => {
-                Some((js_slice(&scrub(kind), 40).to_owned(), js_slice(&scrub(outcome), 40).to_owned()))
+                let kind = cut(&scrub(kind), 40).stored("historySessions.kind")?.to_owned();
+                Some((kind, cut(&scrub(outcome), 40).stored("historySessions.outcome")?.to_owned()))
             }
             _ => None,
         };
@@ -341,11 +348,13 @@ pub fn apply_written(w: &Write, viewer: &Viewer, results: &[WrittenIn]) -> AppRe
             let range = messages.eq("sessionId", id.as_str()).eq("seq", js_number(i.seq));
             let m = unique_of(Table::HistoryMessages, walk_own(w, viewer, &range, Order::Asc, 2)?)?;
             let at = m.as_ref().map_or_else(|| s["startedAt"].clone(), |m| m.get()["at"].clone());
+            let text = scrub(&i.text);
+            let text = cut(&text, 400).stored("historyItems.text")?;
             w.insert(
                 Table::HistoryItems,
                 fields(json!({ "userId": viewer.user_id, "sessionId": id, "type": i.kind.name(),
                                "seq": if m.is_some() { js_number(i.seq) } else { json!(0) },
-                               "text": js_slice(&scrub(&i.text), 400), "project": s["project"], "topic": topic, "at": at })),
+                               "text": text, "project": s["project"], "topic": topic, "at": at })),
             )?;
         }
     }
@@ -360,7 +369,7 @@ pub fn apply_judged(w: &Write, viewer: &Viewer, results: &[JudgedIn]) -> AppResu
         let id = str_of(&s, "_id").to_owned();
         let flagged = r.conf.kind.min(r.conf.outcome).min(r.conf.topic) < LOW;
         let (kind, outcome) = (scrub(&r.kind), scrub(&r.outcome));
-        let topic = js_slice(&scrub(&r.topic), 60).to_owned();
+        let topic = cut(&scrub(&r.topic), 60).stored("historySessions.topic")?.to_owned();
         let mut seen = s.clone();
         for (k, v) in [("kind", &kind), ("outcome", &outcome), ("topic", &topic)] {
             seen.insert(k.into(), json!(v));
@@ -433,10 +442,13 @@ pub fn apply_retopic(w: &Write, viewer: &Viewer, results: &[RetopicIn]) -> AppRe
         let Some(s) = session_by(w, viewer, &r.source, &r.id)? else { continue };
         let s = s.into_inner();
         let id = str_of(&s, "_id").to_owned();
-        let topic = js_slice(&scrub(&r.topic), 60).to_owned();
-        // `(r.heading && scrub(r.heading).slice(0, 90)) || s.heading`
-        let cleaned = r.heading.as_deref().filter(|h| !h.is_empty()).map(|h| js_slice(&scrub(h), 90).to_owned());
-        let heading = cleaned.filter(|h| !h.is_empty()).map(Value::String).or_else(|| s.get("heading").cloned());
+        let topic = cut(&scrub(&r.topic), 60).stored("historySessions.topic")?.to_owned();
+        // `(r.heading && scrub(r.heading).slice(0, 90)) || s.heading`: a lone half is true, and then fails.
+        let scrubbed = r.heading.as_deref().filter(|h| !h.is_empty()).map(scrub);
+        let heading = match scrubbed.as_deref().map(|h| cut(h, 90)).filter(|h| !h.is_empty()) {
+            Some(h) => Some(json!(h.stored("historySessions.heading")?)),
+            None => s.get("heading").cloned(),
+        };
         let mut seen = s.clone();
         seen.insert("topic".into(), json!(topic));
         match &heading {
@@ -499,10 +511,12 @@ pub fn apply_item_states(w: &Write, viewer: &Viewer, states: &[(String, ItemStat
 /// call. TS: history.ts:334 reprojectSession
 pub fn reproject_session(w: &Write, viewer: &Viewer, r: &ReprojectIn) -> AppResult<Value> {
     let s = session_by(w, viewer, &r.source, &r.id)?.map(|s| s.into_inner());
-    let project = js_slice(&r.project, 60);
-    let Some(s) = s.filter(|s| str_of(s, "project") != project) else {
+    let project = cut(&r.project, 60);
+    let Some(s) = s.filter(|s| !project.is(str_of(s, "project"))) else {
         return Ok(json!({ "next": null, "changed": false }));
     };
+    // Every path from here stores the project, so one cut through a two-unit character fails the call.
+    let project = project.stored("historySessions.project")?;
     let id = str_of(&s, "_id");
     let range =
         index(Table::HistoryMessages, "by_sessionId_and_seq")?.eq("sessionId", id).gte("seq", js_number(r.from_seq));
