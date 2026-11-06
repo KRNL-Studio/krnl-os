@@ -2,7 +2,10 @@
 //! starts the core on 127.0.0.1 at a free port, and opens a window on it. The window is the same
 //! React UI as the hosted app, given the core's launch token before any page script runs.
 //!
-//!   krnl-desktop [--windows N] [--db PATH]
+//!   krnl-desktop [--windows N] [--db PATH] [--import FILE --as EMAIL]
+//!
+//! `--import` moves a workspace exported from os.krnl.studio into the database before the window
+//! opens (krnl-import), as the person with that email, and prints what went where.
 //!
 //! The UI talks to the core the way it talks to today's backend; it has no Tauri commands, so a
 //! page in the window can do nothing a page in a browser holding the token could not. The updater
@@ -192,6 +195,12 @@ fn main() -> Result<()> {
             tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
             let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
             tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
+            if let Some(file) = arg("--import") {
+                let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
+                let report = krnl_import::import(&store, Path::new(&file), &email)?;
+                print!("{report}");
+                tracing::info!(target: "krnl::import", "moved in {} rows and {} files from {file}", report.rows(), report.files);
+            }
             let ui = handle.path().resource_dir().map(|d| d.join("ui")).ok().filter(|d| d.join("index.html").is_file()).or_else(|| {
                 // Run from the source tree: the UI built next door.
                 let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../hub/dist-desktop");

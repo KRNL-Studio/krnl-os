@@ -1,0 +1,1076 @@
+//! Convex's `withSearchIndex`, as today's backend runs it (hub/server/engine/runtime.ts openStream
+//! and fillStream, sql.ts tsvExpr, tsQuery and compare): the rows whose searched field matches the
+//! search text, each of its words as a prefix, among the rows equal to the filters, best first.
+//!
+//! - The searched text is the field as `left(coalesce(doc->>'field', ''), 100000)` gives it, and
+//!   the words, the match and the rank are krnl-core's `text_search`, which agrees with Postgres 17.
+//! - A filter is sql.ts `compare(p, k, '=', v)`: `undefined` (a null here, as in `IndexRange::eq`)
+//!   matches a row without the field, null (`eq_null`) only a row whose field holds null, and any
+//!   other value a field of equal JSON, compared as jsonb compares (numbers by value, objects by
+//!   their fields in any order).
+//! - Rows come best first: `ts_rank` descending, then creation time descending. Postgres leaves the
+//!   order of rows equal in both open; here the greater id comes first.
+//! - At most 1024 rows (`SEARCH_LIMIT`). A `.filter()` or `.take(n)` after the search applies to
+//!   those alone: fillStream fetches `min(filters ? 1024 : take ?? 1024, 1024)` rows, which are the
+//!   first of these 1024. There is no cursor: today's backend refuses to paginate a search
+//!   (runtime.ts:905).
+//!
+//! Why it is fast enough to search as you type. Each search index has a words table,
+//! `<table>_<name>`, with one row per lexeme of each row's field, keyed by lexeme. A search looks up
+//! each word of its query there as one range of that key (every lexeme the word is a prefix of), so
+//! it reads only rows that hold such a lexeme, and of those only the ones equal to the filters'
+//! strings, which SQLite checks before a row leaves it. Only these rows' fields are parsed, and on
+//! each text_search's own `matches` and `rank` decide: the words table only narrows which rows are
+//! parsed, so it never changes an answer, and it misses none, as a query is ORs, ANDs and phrases of
+//! prefix words and so matches only a row that has a lexeme one of its words begins. Today's GIN
+//! index works the same way: Postgres finds the rows by it, then re-parses each one to rank it.
+//!
+//! The words table is derived data: triggers on the row's table keep it (schema/mod.rs `search!`),
+//! so it is in step with every write however it arrives (an insert, a patch, a delete, a change
+//! applied from another device), and the migration that makes it fills it from the rows already
+//! there. Its lexemes are computed from the row on this device, by `krnl_search_lexemes`
+//! (`register`); it is not one of krnl-core's tables, so nothing in it enters the change log.
+//!
+//! The lexemes are read from `TsVector`'s Display, Postgres's text form, which text_search's own
+//! tests check against Postgres. A change to text_search that gives some text other lexemes needs a
+//! migration that refills every words table, or rows indexed before it can be missed.
+
+use std::cmp::Ordering;
+
+use anyhow::{anyhow, bail, Result};
+use krnl_core::access::Walk;
+use krnl_core::text_search::{engine_query, matches, rank, to_tsvector, TsQuery, SEARCH_INDEX_CHARS};
+use krnl_core::Table;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::Value as Sql;
+use rusqlite::Connection;
+use serde_json::Value;
+
+use crate::docs::{row_to_doc, Rows, Tracked};
+use crate::{track, Doc, Read};
+
+/// The most rows a search gives (runtime.ts fillStream).
+pub const SEARCH_LIMIT: usize = 1024;
+
+/// A search index as hub/convex/schema.ts declares it: `.searchIndex(name, { searchField,
+/// filterFields })`. Its words table and triggers are made by `search!` in a migration of the
+/// module that declares it (schema/mod.rs).
+#[derive(Debug, PartialEq, Eq)]
+pub struct SearchIndex {
+    table: Table,
+    name: &'static str,
+    search_field: &'static str,
+    filter_fields: &'static [&'static str],
+}
+
+impl SearchIndex {
+    /// A search index as a module declares it (`schema::SEARCH_INDEXES`).
+    // Only the store's tests declare one so far; each module adds its own (schema/mod.rs).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn new(
+        table: Table,
+        name: &'static str,
+        search_field: &'static str,
+        filter_fields: &'static [&'static str],
+    ) -> SearchIndex {
+        SearchIndex { table, name, search_field, filter_fields }
+    }
+
+    /// The search index `name` on `table`, named as in hub/convex/schema.ts.
+    pub fn get(table: Table, name: &str) -> Result<&'static SearchIndex> {
+        // TS: hub/server/engine/runtime.ts:799
+        crate::schema::search_indexes()
+            .find(|i| i.table == table && i.name == name)
+            .ok_or_else(|| anyhow!("Search index \"{name}\" is not declared on \"{}\"", table.name()))
+    }
+
+    pub fn table(&self) -> Table {
+        self.table
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn search_field(&self) -> &'static str {
+        self.search_field
+    }
+
+    pub fn filter_fields(&self) -> &'static [&'static str] {
+        self.filter_fields
+    }
+
+    /// `q.search(field, text)`, where `field` is the index's search field.
+    pub fn search(&'static self, field: &str, text: impl Into<String>) -> SearchQuery {
+        let mut query = SearchQuery { index: self, text: text.into(), eq: Vec::new(), mistake: None };
+        if field != self.search_field {
+            query.fail(format!("search on {field} where the index searches {}", self.search_field));
+        }
+        query
+    }
+
+    /// Its words table (schema/mod.rs, `search!`).
+    pub(crate) fn sql_name(&self) -> String {
+        format!("{}_{}", self.table.name(), self.name)
+    }
+}
+
+/// What a filter asks of a field (sql.ts compare, `=`).
+#[derive(Clone, Debug, PartialEq)]
+enum Want {
+    /// `undefined`: `doc->'field' is null`, a row without the field.
+    Absent,
+    /// `doc->'field' = value::jsonb`, null included.
+    Equal(Value),
+}
+
+impl Want {
+    /// Whether a row whose field has this JSON (None when it has no such field) passes.
+    fn admits(&self, json: Option<&str>) -> Result<bool> {
+        Ok(match (self, json) {
+            (Want::Absent, found) => found.is_none(),
+            (Want::Equal(_), None) => false,
+            (Want::Equal(want), Some(found)) => jsonb_eq(want, &serde_json::from_str(found)?),
+        })
+    }
+}
+
+/// A search on a search index, as Convex's `withSearchIndex` builds it: the search text, then
+/// equal values for some of the index's filter fields. A mistake (a field the index does not
+/// search or filter on) is reported by `Read::search`, as `IndexRange`'s are by `Read::walk`.
+#[derive(Clone, Debug)]
+pub struct SearchQuery {
+    index: &'static SearchIndex,
+    text: String,
+    eq: Vec<(&'static str, Want)>,
+    mistake: Option<String>,
+}
+
+impl SearchQuery {
+    pub fn index(&self) -> &'static SearchIndex {
+        self.index
+    }
+
+    /// `.eq(field, value)` on one of the index's filter fields. Null means `undefined`, a row
+    /// without the field, as in `IndexRange::eq`; for a field that holds null use `eq_null`.
+    pub fn eq(self, field: &str, value: impl Into<Value>) -> SearchQuery {
+        let want = match value.into() {
+            Value::Null => Want::Absent,
+            v => Want::Equal(v),
+        };
+        self.filter(field, want)
+    }
+
+    /// `.eq(field, null)`: rows whose field holds null, not those without it.
+    pub fn eq_null(self, field: &str) -> SearchQuery {
+        self.filter(field, Want::Equal(Value::Null))
+    }
+
+    fn filter(mut self, field: &str, want: Want) -> SearchQuery {
+        let Some(field) = self.index.filter_fields.iter().copied().find(|f| *f == field) else {
+            self.fail(format!("{field} is not one of the index's filter fields"));
+            return self;
+        };
+        // TS: runtime.ts:802, the filters are a Map: a second eq on a field replaces the first, in its place.
+        match self.eq.iter_mut().find(|(f, _)| *f == field) {
+            Some(slot) => slot.1 = want,
+            None => self.eq.push((field, want)),
+        }
+        self
+    }
+
+    fn fail(&mut self, mistake: String) {
+        self.mistake.get_or_insert(mistake);
+    }
+}
+
+/// A row a search found by its words table and the filters, with the text it searches.
+struct Found {
+    id: String,
+    created: f64,
+    text: String,
+}
+
+/// A row a search matched, before it is read out.
+struct Hit {
+    rank: f32,
+    created: f64,
+    id: String,
+}
+
+/// Best first: rank, then creation time, both descending (runtime.ts fillStream), then the id.
+fn best_first(a: &Hit, b: &Hit) -> Ordering {
+    b.rank.total_cmp(&a.rank).then_with(|| b.created.total_cmp(&a.created)).then_with(|| b.id.cmp(&a.id))
+}
+
+impl<'c> Read<'c> {
+    /// The rows `query` finds, best first, at most `SEARCH_LIMIT`. Like `walk`, it is a `Walk`, and
+    /// it notes its read as today's backend notes a search's (runtime.ts streamNext,
+    /// noteRangeRead): pinned on the first filter that is an id, otherwise row by row, and as a
+    /// global read when it is pinned to nothing and finds nothing.
+    pub fn search<'r>(&'r self, query: &SearchQuery) -> Result<Walk<Tracked<'r, 'c>>> {
+        let index = query.index;
+        if let Some(m) = &query.mistake {
+            bail!("{}.{}: {m}", index.table.name(), index.name);
+        }
+        let eq: Vec<(String, Value)> = query
+            .eq
+            .iter()
+            .map(|(f, want)| {
+                let v = match want {
+                    Want::Absent => Value::Null,
+                    Want::Equal(v) => v.clone(),
+                };
+                ((*f).to_owned(), v)
+            })
+            .collect();
+        let pinned = track::note_range_read(self, index.table, &eq)?;
+        let docs =
+            self.hits(query)?.into_iter().map(|h| self.search_row(index.table, h)).collect::<Result<Vec<_>>>()?;
+        // Today's read is also global when rows were found but a `.filter()` left them all out. Here,
+        // as in every walk, `Tracked` notes each row as it gives it, before a `.filter()` sees it.
+        if docs.is_empty() && !pinned {
+            self.reads.borrow_mut().add("global", index.table.name());
+        }
+        Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Search(docs.into_iter()))))
+    }
+
+    /// The rows that match, best first, at most `SEARCH_LIMIT`.
+    fn hits(&self, query: &SearchQuery) -> Result<Vec<Hit>> {
+        // TS: runtime.ts:826, no words means no rows.
+        let Some(tsquery) = engine_query(&query.text) else { return Ok(Vec::new()) };
+        let probes = probes(&tsquery);
+        if probes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (sql, params) = candidates(query, &probes);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+        let mut found = Vec::new();
+        'rows: while let Some(row) = rows.next()? {
+            for (i, (_, want)) in query.eq.iter().enumerate() {
+                if !want.admits(row.get_ref(3 + i)?.as_str_or_null()?)? {
+                    continue 'rows;
+                }
+            }
+            let text = indexed_text(row.get_ref(2)?.as_str_or_null()?)?;
+            found.push(Found { id: row.get(0)?, created: row.get(1)?, text });
+        }
+        let mut hits = rank_all(found, &tsquery);
+        hits.sort_by(best_first);
+        hits.truncate(SEARCH_LIMIT);
+        Ok(hits)
+    }
+
+    fn search_row(&self, table: Table, hit: Hit) -> Result<Doc> {
+        let body: String = self
+            .conn
+            .prepare_cached(&format!("select doc from {} where id = ?1", table.name()))?
+            .query_row([&hit.id], |r| r.get(0))?;
+        row_to_doc(hit.id, hit.created, &body)
+    }
+}
+
+/// How many rows a search parses before it spreads them over threads. Parsing is most of a
+/// search's time, and the first letters typed can find most rows of a workspace; for fewer rows,
+/// starting the threads costs more than it saves.
+const PARALLEL_FROM: usize = 2048;
+
+/// The rows that match, ranked, parsed on as many threads as the machine has (up to 8) when there
+/// are many. Each row's answer is its own, so the threads change nothing but the time.
+fn rank_all(found: Vec<Found>, query: &TsQuery) -> Vec<Hit> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if found.len() < PARALLEL_FROM || threads == 1 {
+        return rank_some(found, query);
+    }
+    let size = found.len().div_ceil(threads);
+    let mut parts = Vec::with_capacity(threads);
+    let mut rest = found;
+    while rest.len() > size {
+        let tail = rest.split_off(size);
+        parts.push(std::mem::replace(&mut rest, tail));
+    }
+    parts.push(rest);
+    std::thread::scope(|s| {
+        let running: Vec<_> = parts.into_iter().map(|part| s.spawn(move || rank_some(part, query))).collect();
+        running.into_iter().flat_map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    })
+}
+
+fn rank_some(found: Vec<Found>, query: &TsQuery) -> Vec<Hit> {
+    found
+        .into_iter()
+        .filter_map(|f| {
+            let vector = to_tsvector(&f.text);
+            // `+ 0.0` makes a negative zero positive, as Postgres orders the two as equal.
+            matches(&vector, query).then(|| Hit { rank: rank(&vector, query) + 0.0, created: f.created, id: f.id })
+        })
+        .collect()
+}
+
+/// The rows that have a lexeme one of `probes` begins, among those equal to the query's string
+/// filters, with their id, creation time, searched field and filter fields as JSON.
+fn candidates(query: &SearchQuery, probes: &[String]) -> (String, Vec<Sql>) {
+    let index = query.index;
+    let mut params = Vec::new();
+    let mut words = Vec::new();
+    for p in probes {
+        params.push(Sql::Text(p.clone()));
+        let mut range = format!("lexeme >= ?{}", params.len());
+        if let Some(end) = successor(p) {
+            params.push(Sql::Text(end));
+            range += &format!(" and lexeme < ?{}", params.len());
+        }
+        words.push(format!("select id from {} where {range}", index.sql_name()));
+    }
+    let mut sql = format!("select id, created, doc -> '$.{}'", index.search_field);
+    for (f, _) in &query.eq {
+        sql += &format!(", doc -> '$.{f}'");
+    }
+    sql += &format!(" from {} where id in ({})", index.table.name(), words.join(" union all "));
+    // A string filter is asked of SQLite too, so rows of other workspaces never leave it. The JSON
+    // is the field when it is a string (json_type 'text'), so this only drops rows `admits` would.
+    // The unary `+` changes nothing in the value; it keeps SQLite from answering the filter with an
+    // index on the same field (messages_by_channel), which would read the whole channel instead of
+    // only the rows the words name.
+    for (f, want) in &query.eq {
+        if let Want::Equal(Value::String(s)) = want {
+            params.push(Sql::Text(s.clone()));
+            sql += &format!(" and json_type(doc, '$.{f}') = 'text' and +(doc ->> '$.{f}') = ?{}", params.len());
+        }
+    }
+    (sql, params)
+}
+
+/// The words to look up: the query's operands (all prefixes), leaving out any that another of them
+/// begins, as every lexeme the longer finds the shorter finds too.
+fn probes(query: &TsQuery) -> Vec<String> {
+    let mut words = quoted(&query.to_string());
+    words.sort();
+    words.dedup();
+    let mut out: Vec<String> = Vec::new();
+    for w in words {
+        // Sorted, a word another begins comes after it, with only words it also begins between.
+        if !out.last().is_some_and(|p| w.starts_with(p.as_str())) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// The least string above every string `prefix` begins, in byte order (which is code point order),
+/// or None when there is none: so `prefix <= s < successor(prefix)` is `s.starts_with(prefix)`.
+fn successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let next = match c {
+            '\u{d7ff}' => Some('\u{e000}'),
+            c => char::from_u32(c as u32 + 1),
+        };
+        if let Some(n) = next {
+            chars.push(n);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// The quoted strings of Postgres's text form of a tsvector or tsquery (`'a':1 'b':2,3`,
+/// `'a':* | 'b':*`), with the `''` and `\\` it writes for a quote and a backslash undone (PG:
+/// tsvector.c tsvectorout, tsquery.c infix; text_search.rs `quote`).
+fn quoted(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => word.extend(chars.next()),
+                '\'' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    word.push('\'');
+                }
+                '\'' => break,
+                c => word.push(c),
+            }
+        }
+        out.push(word);
+    }
+    out
+}
+
+/// The text a search index holds for a field, from the field's JSON (None when the row has no such
+/// field): sql.ts textExpr and tsvExpr, `left(coalesce(doc->>'field', ''), 100000)`, which cuts by
+/// characters. For a value other than a string, null or nothing Postgres gives its jsonb text;
+/// today's backend never stores one, as schema.ts declares every search field a string and every
+/// write is checked against the schema (runtime.ts:676), so here it is the JSON's own text.
+fn indexed_text(json: Option<&str>) -> Result<String> {
+    let mut text = match json.map(serde_json::from_str::<Value>).transpose()? {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s,
+        Some(other) => other.to_string(),
+    };
+    if let Some((cut, _)) = text.char_indices().nth(SEARCH_INDEX_CHARS) {
+        text.truncate(cut);
+    }
+    Ok(text)
+}
+
+/// The lexemes of a field, from its JSON (None when the row has no such field).
+fn lexemes(json: Option<&str>) -> Result<Vec<String>> {
+    Ok(quoted(&to_tsvector(&indexed_text(json)?).to_string()))
+}
+
+/// Equality as Postgres's jsonb `=` has it: numbers by value (1 is 1.0), objects by their fields in
+/// any order, strings by their bytes.
+fn jsonb_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            let whole = |n: &serde_json::Number| n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from));
+            match (whole(x), whole(y)) {
+                (Some(p), Some(q)) => p == q,
+                _ => x.as_f64() == y.as_f64(),
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| jsonb_eq(p, q)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| jsonb_eq(p, q)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Gives `conn` the function the words tables' triggers call, `krnl_search_lexemes(json)`: the
+/// lexemes of a field from its JSON (`doc -> '$.field'`, null when the row has no such field), as a
+/// JSON array. Every connection has it, so every write keeps the words tables (`search!`).
+pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("krnl_search_lexemes", 1, flags, |ctx| {
+        let json = ctx.get_raw(0).as_str_or_null().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+        let words = lexemes(json).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+        Ok(Value::from(words).to_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{SCHEMAS, SEARCH_INDEXES};
+    use crate::{temp_db, Op, Store};
+    use krnl_core::access::{Viewer, Visible};
+    use krnl_core::Clock;
+    use serde_json::json;
+
+    fn obj(v: Value) -> Doc {
+        v.as_object().unwrap().clone()
+    }
+
+    fn anyone() -> Viewer {
+        Viewer { user_id: "u".into(), memberships: Default::default() }
+    }
+
+    fn all(_: &Viewer, _: &Doc) -> bool {
+        true
+    }
+
+    /// The test schema's index: messages' bodies, filtered by workspace and channel.
+    fn index() -> &'static SearchIndex {
+        SearchIndex::get(Table::Messages, "search_test_body").unwrap()
+    }
+
+    fn in_w(text: &str) -> SearchQuery {
+        index().search("body", text).eq("workspaceId", "w")
+    }
+
+    /// The ids a search gives, best first.
+    fn found(store: &Store, query: &SearchQuery) -> Vec<String> {
+        store
+            .read(|r| {
+                let (rows, _) = r.search(query)?.visible_page(&anyone(), &all, usize::MAX);
+                Ok(rows.iter().map(|d| d.get()["_id"].as_str().unwrap().to_owned()).collect())
+            })
+            .unwrap()
+    }
+
+    /// The lexemes the words table holds for a row.
+    fn words(store: &Store, id: &str) -> Vec<String> {
+        store
+            .read(|r| {
+                let sql = format!("select lexeme from {} where id = ?1 order by lexeme", index().sql_name());
+                Ok(r.conn().prepare(&sql)?.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    }
+
+    fn sync(from: &Store, to: &Store) {
+        let (ops, _) = from.ops_since(0, 100_000).unwrap();
+        to.write(|w| w.apply(&ops)).unwrap();
+    }
+
+    #[test]
+    fn every_declared_search_index_is_built_by_its_module() {
+        let store = Store::open(&temp_db("search-plan"), &[20u8; 32]).unwrap();
+        let mut declared = 0;
+        for &(schema, index) in SEARCH_INDEXES {
+            declared += 1;
+            assert!(
+                SCHEMAS.iter().any(|s| std::ptr::eq(*s, schema)),
+                "{}'s schema is not in SCHEMAS",
+                index.sql_name()
+            );
+            let words = index.sql_name();
+            assert!(
+                schema.migrations.iter().any(|m| m.sql.contains(&format!("create table {words} ("))),
+                "{words} has no migration in {}'s schema",
+                schema.owner()
+            );
+            let triggers: Vec<(String, String)> = store
+                .read(|r| {
+                    let mut stmt = r.conn().prepare(
+                        "select name, sql from sqlite_master where type = 'trigger' and tbl_name = ?1
+                         and name glob ?2 || '_*' order by name",
+                    )?;
+                    let rows = stmt.query_map((index.table.name(), &words), |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            let names: Vec<&str> = triggers.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, [format!("{words}_delete"), format!("{words}_insert"), format!("{words}_update")]);
+            for (name, sql) in &triggers {
+                assert!(
+                    sql.contains(&format!("doc -> '$.{}'", index.search_field)),
+                    "{name} reads another field: {sql}"
+                );
+            }
+            // The plan: each word a range of the words table's key, then each row it names by id, and
+            // never a pass over the whole table.
+            let mut query = index.search(index.search_field, "ship monday");
+            for f in index.filter_fields {
+                query = query.eq(f, "x");
+            }
+            let probes = probes(&engine_query(&query.text).unwrap());
+            let (sql, params) = candidates(&query, &probes);
+            let plan: Vec<String> = store
+                .read(|r| {
+                    let mut stmt = r.conn().prepare(&format!("explain query plan {sql}"))?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| row.get(3))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            let plan = plan.join("; ");
+            let table = index.table.name();
+            assert!(plan.contains(&format!("SEARCH {table} USING PRIMARY KEY (id=?)")), "{plan}");
+            assert_eq!(
+                plan.matches(&format!("SEARCH {words} USING PRIMARY KEY (lexeme>? AND lexeme<?)")).count(),
+                2,
+                "{plan}"
+            );
+            assert!(!plan.contains("SCAN"), "{plan}");
+        }
+        assert!(declared > 0);
+    }
+
+    /// Insert, patch and delete each keep the words, and none of it is in the change log.
+    #[test]
+    fn the_words_follow_every_write() {
+        let store = Store::open(&temp_db("search-writes"), &[21u8; 32]).unwrap();
+        let (a, b) = store
+            .write(|w| {
+                let a = w.insert(
+                    Table::Messages,
+                    obj(json!({"workspaceId": "w", "channelId": "c", "body": "Ship the release on Friday"})),
+                )?;
+                let b =
+                    w.insert(Table::Messages, obj(json!({"workspaceId": "w", "channelId": "c", "body": "lunch?"})))?;
+                Ok((a, b))
+            })
+            .unwrap();
+        assert_eq!(found(&store, &in_w("ship")), [a.as_str()]);
+        assert_eq!(found(&store, &in_w("fri")), [a.as_str()]);
+        assert_eq!(found(&store, &in_w("lunch")), [b.as_str()]);
+
+        store.write(|w| w.patch(Table::Messages, &a, obj(json!({"body": "Release moved to Monday"})))).unwrap();
+        assert!(found(&store, &in_w("ship")).is_empty());
+        assert_eq!(found(&store, &in_w("monday")), [a.as_str()]);
+        assert_eq!(words(&store, &a), ["monday", "moved", "release", "to"]);
+
+        // A patch of another field leaves the words as they were; one that removes the body takes them.
+        store.write(|w| w.patch(Table::Messages, &a, obj(json!({"channelId": "d"})))).unwrap();
+        assert_eq!(words(&store, &a), ["monday", "moved", "release", "to"]);
+        store.write(|w| w.patch(Table::Messages, &b, obj(json!({"body": null})))).unwrap();
+        assert!(words(&store, &b).is_empty());
+        assert!(found(&store, &in_w("lunch")).is_empty());
+
+        assert!(store.write(|w| w.delete(Table::Messages, &a)).unwrap().is_some());
+        assert!(found(&store, &in_w("monday")).is_empty());
+        assert!(words(&store, &a).is_empty());
+
+        // The log holds the rows' fields and nothing of their words: two inserts of a creation time and
+        // three fields each, three patches and a tombstone.
+        let (ops, _) = store.ops_since(0, 1000).unwrap();
+        assert_eq!(ops.len(), 12);
+        let fields = ["_creationTime", "workspaceId", "channelId", "body", "_deleted"];
+        assert!(ops.iter().all(|op| op.table == Table::Messages.number() && fields.contains(&op.field.as_str())));
+    }
+
+    /// Changes applied from another device keep the words as that device's own writes do.
+    #[test]
+    fn a_change_from_another_device_is_found() {
+        let a = Store::open(&temp_db("search-sync-a"), &[22u8; 32]).unwrap();
+        let b = Store::open(&temp_db("search-sync-b"), &[23u8; 32]).unwrap();
+        let id = a
+            .write(|w| w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": "Ship it on Friday"}))))
+            .unwrap();
+        sync(&a, &b);
+        assert_eq!(found(&b, &in_w("friday")), [id.as_str()]);
+        a.write(|w| w.patch(Table::Messages, &id, obj(json!({"body": "Ship it on Monday"})))).unwrap();
+        sync(&a, &b);
+        assert!(found(&b, &in_w("friday")).is_empty());
+        assert_eq!(found(&b, &in_w("monday")), [id.as_str()]);
+        a.write(|w| w.delete(Table::Messages, &id)).unwrap();
+        sync(&a, &b);
+        assert!(found(&b, &in_w("monday")).is_empty());
+        assert!(words(&b, &id).is_empty());
+        assert_eq!(b.ops_since(0, 1000).unwrap().0, a.ops_since(0, 1000).unwrap().0);
+    }
+
+    /// The migration fills the words table from the rows already there.
+    #[test]
+    fn rows_from_before_the_index_are_found() {
+        let path = temp_db("search-backfill");
+        let key = [24u8; 32];
+        let (old, older) = {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .write(|w| {
+                    // As a database from before the index: no words table, no triggers, no record of it.
+                    w.conn().execute_batch(
+                        "drop trigger messages_search_test_body_insert;
+                         drop trigger messages_search_test_body_update;
+                         drop trigger messages_search_test_body_delete;
+                         drop table messages_search_test_body;
+                         delete from migrations where name = 'search_test/001-message-bodies';",
+                    )?;
+                    let old =
+                        w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": "Older than the index"})))?;
+                    let older = w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": "older still"})))?;
+                    w.insert(Table::Messages, obj(json!({"workspaceId": "w"})))?;
+                    Ok((old, older))
+                })
+                .unwrap()
+        };
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(found(&store, &in_w("older")), [older, old.clone()]);
+        assert_eq!(words(&store, &old), ["index", "older", "than", "the"]);
+    }
+
+    /// Filters as sql.ts compare: undefined is a missing field, null only a null one, numbers by value.
+    #[test]
+    fn filters_as_todays_compare() {
+        let store = Store::open(&temp_db("search-filters"), &[25u8; 32]).unwrap();
+        let rows = [
+            json!({"workspaceId": "w", "channelId": "c", "body": "alpha"}),
+            json!({"workspaceId": "w", "body": "alpha"}),
+            json!({"workspaceId": "w", "channelId": null, "body": "alpha"}),
+            json!({"workspaceId": "v", "channelId": "c", "body": "alpha"}),
+            json!({"channelId": 1, "body": "alpha"}),
+            json!({"workspaceId": null, "channelId": {"y": [1, 2], "x": 1.5}, "body": "alpha"}),
+            json!({"workspaceId": "w", "channelId": "C", "body": "alpha"}),
+        ];
+        let ids: Vec<String> =
+            store.write(|w| rows.iter().map(|r| w.insert(Table::Messages, obj(r.clone()))).collect()).unwrap();
+        let of = |picked: &[usize]| picked.iter().map(|&i| ids[i].clone()).collect::<Vec<_>>();
+        let alpha = || index().search("body", "alpha");
+        assert_eq!(found(&store, &alpha()), of(&[6, 5, 4, 3, 2, 1, 0]));
+        assert_eq!(found(&store, &alpha().eq("workspaceId", "w")), of(&[6, 2, 1, 0]));
+        assert_eq!(found(&store, &alpha().eq("workspaceId", "w").eq("channelId", "c")), of(&[0]));
+        assert_eq!(found(&store, &alpha().eq("workspaceId", "w").eq("channelId", Value::Null)), of(&[1]));
+        assert_eq!(found(&store, &alpha().eq("workspaceId", "w").eq_null("channelId")), of(&[2]));
+        assert_eq!(found(&store, &alpha().eq("workspaceId", Value::Null)), of(&[4]));
+        assert_eq!(found(&store, &alpha().eq_null("workspaceId")), of(&[5]));
+        assert_eq!(found(&store, &alpha().eq("channelId", 1.0)), of(&[4]));
+        assert_eq!(found(&store, &alpha().eq("channelId", json!({"x": 1.5, "y": [1.0, 2]}))), of(&[5]));
+        assert_eq!(found(&store, &alpha().eq("channelId", json!({"x": 1.5}))), of(&[]));
+        // A second eq on a field replaces the first.
+        assert_eq!(found(&store, &alpha().eq("workspaceId", "v").eq("workspaceId", "w")), of(&[6, 2, 1, 0]));
+
+        let mistake = |q: SearchQuery| store.read(|r| r.search(&q).map(|_| ())).unwrap_err().to_string();
+        assert_eq!(
+            mistake(alpha().eq("body", "x")),
+            "messages.search_test_body: body is not one of the index's filter fields"
+        );
+        assert_eq!(
+            mistake(index().search("title", "alpha")),
+            "messages.search_test_body: search on title where the index searches body"
+        );
+        assert_eq!(
+            SearchIndex::get(Table::Messages, "search_title").unwrap_err().to_string(),
+            "Search index \"search_title\" is not declared on \"messages\""
+        );
+    }
+
+    /// At most 1024 rows, and a `.filter()` after the search sees only those.
+    #[test]
+    fn at_most_1024_rows_and_a_filter_sees_only_those() {
+        let store = Store::open(&temp_db("search-limit"), &[26u8; 32]).unwrap();
+        let ids: Vec<String> = store
+            .write(|w| {
+                (0..1100)
+                    .map(|n| {
+                        w.insert(Table::Messages, obj(json!({"workspaceId": "w", "n": n, "body": "status update"})))
+                    })
+                    .collect()
+            })
+            .unwrap();
+        let newest: Vec<String> = ids.iter().rev().cloned().collect();
+        assert_eq!(found(&store, &in_w("status")), newest[..SEARCH_LIMIT]);
+        let (early, take) = store
+            .read(|r| {
+                let early = r
+                    .search(&in_w("status"))?
+                    .filter(|d| d["n"].as_i64().unwrap() < 100)
+                    .visible_page(&anyone(), &all, usize::MAX)
+                    .0;
+                let take = r.search(&in_w("update"))?.visible_take(&anyone(), &all, 3);
+                Ok((early.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), take))
+            })
+            .unwrap();
+        let early: Vec<i64> = early.iter().map(|d| d["n"].as_i64().unwrap()).collect();
+        assert_eq!(early, (76..100).rev().collect::<Vec<_>>());
+        assert_eq!(
+            take.iter().map(|d| d.get()["n"].clone()).collect::<Vec<_>>(),
+            [json!(1099), json!(1098), json!(1097)]
+        );
+    }
+
+    /// No words, or only words the parser drops, find nothing, and the read is still noted.
+    #[test]
+    fn a_search_without_words_finds_nothing() {
+        let store = Store::open(&temp_db("search-empty"), &[27u8; 32]).unwrap();
+        let ws = store
+            .write(|w| {
+                let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
+                w.insert(Table::Messages, obj(json!({"workspaceId": ws, "body": "_ !!! — anything"})))?;
+                Ok(ws)
+            })
+            .unwrap();
+        for text in ["", "  ", "!!!", "—", "_", "__ _"] {
+            let (n, reads) = store
+                .read_tracked(|r| {
+                    Ok(r.search(&index().search("body", text))?.visible_page(&anyone(), &all, 10).0.len())
+                })
+                .unwrap();
+            assert_eq!(n, 0, "{text:?}");
+            assert_eq!(reads.0.keys().collect::<Vec<_>>(), ["global"], "{text:?}");
+            let (_, pinned) = store
+                .read_tracked(|r| {
+                    Ok(r.search(&index().search("body", text).eq("workspaceId", ws.as_str()))?
+                        .visible_page(&anyone(), &all, 10)
+                        .0
+                        .len())
+                })
+                .unwrap();
+            assert_eq!(pinned.0.keys().collect::<Vec<_>>(), [&format!("ws:{ws}")], "{text:?}");
+        }
+    }
+
+    /// Each word of the search is a prefix of a word in the row, in any case; any word will do.
+    #[test]
+    fn words_match_as_prefixes() {
+        let store = Store::open(&temp_db("search-prefix"), &[28u8; 32]).unwrap();
+        let bodies = [
+            "shipping the new release",
+            "Relationship goals",
+            "Café au lait",
+            "foo-bar baz",
+            "mail rohit@example.com today",
+            "Москва зимой",
+        ];
+        let ids: Vec<String> = store
+            .write(|w| {
+                bodies.iter().map(|b| w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": b})))).collect()
+            })
+            .unwrap();
+        let of = |picked: &[usize]| picked.iter().map(|&i| ids[i].clone()).collect::<Vec<_>>();
+        assert_eq!(found(&store, &in_w("ship")), of(&[0]));
+        assert_eq!(found(&store, &in_w("SHIP")), of(&[0]));
+        assert_eq!(found(&store, &in_w("hip")), of(&[]));
+        assert_eq!(found(&store, &in_w("rel")), of(&[1, 0]));
+        assert_eq!(found(&store, &in_w("ship zebra")), of(&[0]));
+        assert_eq!(found(&store, &in_w("lait, rel")), of(&[2, 1, 0]));
+        assert_eq!(found(&store, &in_w("CAF")), of(&[2]));
+        assert_eq!(found(&store, &in_w("bar")), of(&[3]));
+        assert_eq!(found(&store, &in_w("rohit")), of(&[4]));
+        assert_eq!(found(&store, &in_w("моск")), of(&[5]));
+        assert_eq!(found(&store, &in_w("zebra")), of(&[]));
+    }
+
+    /// Best match first, then the newest, then (where Postgres leaves it open) the greater id.
+    #[test]
+    fn best_first_then_newest() {
+        let store = Store::open(&temp_db("search-order"), &[29u8; 32]).unwrap();
+        let ids: Vec<String> = store
+            .write(|w| {
+                ["ship ship ship", "ship", "ship", "ship it", "shipping ships"]
+                    .iter()
+                    .map(|b| w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": b}))))
+                    .collect()
+            })
+            .unwrap();
+        let q = engine_query("ship").unwrap();
+        let ranks: Vec<f32> =
+            ["ship ship ship", "ship", "shipping ships"].iter().map(|b| rank(&to_tsvector(b), &q)).collect();
+        assert!(ranks[2] > ranks[0] && ranks[0] > ranks[1], "{ranks:?}");
+        let order: Vec<String> = [4, 0, 3, 2, 1].iter().map(|&i| ids[i].clone()).collect();
+        assert_eq!(found(&store, &in_w("ship")), order);
+
+        // Two rows from another device made at the same moment, equal in rank.
+        let mut clock = Clock::new(7);
+        let mut ops = Vec::new();
+        for id in ["tie-a", "tie-b"] {
+            for (field, value) in [("_creationTime", json!(5.5)), ("workspaceId", json!("t")), ("body", json!("ship"))]
+            {
+                let hlc = clock.now().encode();
+                ops.push(Op {
+                    hlc,
+                    table: Table::Messages.number(),
+                    id: id.into(),
+                    field: field.into(),
+                    value: Some(value),
+                });
+            }
+        }
+        store.write(|w| w.apply(&ops)).unwrap();
+        assert_eq!(found(&store, &index().search("body", "ship").eq("workspaceId", "t")), ["tie-b", "tie-a"]);
+    }
+
+    /// Only the first 100 000 characters of a field are searched, counted as characters, not bytes.
+    #[test]
+    fn only_the_first_100000_characters_are_searched() {
+        let store = Store::open(&temp_db("search-cut"), &[30u8; 32]).unwrap();
+        let id = store
+            .write(|w| {
+                let body = format!("{}zebra", "aé ".repeat(33_332));
+                w.insert(Table::Messages, obj(json!({"workspaceId": "w", "body": body})))
+            })
+            .unwrap();
+        assert_eq!(found(&store, &in_w("zebr")), [id.as_str()]);
+        assert!(found(&store, &in_w("zebra")).is_empty());
+        assert_eq!(words(&store, &id), ["aé", "zebr"]);
+    }
+
+    /// A search pinned to a workspace is woken by a write to a row in it, and only by such a write.
+    #[test]
+    fn a_write_in_the_range_wakes_the_search() {
+        let store = Store::open(&temp_db("search-track"), &[31u8; 32]).unwrap();
+        let (ws, other) = store
+            .write(|w| {
+                Ok((
+                    w.insert(Table::Workspaces, obj(json!({"name": "S"})))?,
+                    w.insert(Table::Workspaces, obj(json!({"name": "T"})))?,
+                ))
+            })
+            .unwrap();
+        let search = index().search("body", "ship").eq("workspaceId", ws.as_str());
+        let (n, reads) =
+            store.read_tracked(|r| Ok(r.search(&search)?.visible_page(&anyone(), &all, 10).0.len())).unwrap();
+        assert_eq!(n, 0);
+        let scope = format!("ws:{ws}");
+        assert_eq!(reads.0.keys().collect::<Vec<_>>(), [&scope]);
+        assert!(reads.0[&scope].contains("messages"));
+
+        let (_, here) = store
+            .write_tracked(|w| w.insert(Table::Messages, obj(json!({"workspaceId": ws, "body": "Ship it"}))))
+            .unwrap();
+        assert!(here.0.get(&scope).is_some_and(|t| t.contains("messages")));
+        let (_, elsewhere) = store
+            .write_tracked(|w| w.insert(Table::Messages, obj(json!({"workspaceId": other, "body": "Ship it"}))))
+            .unwrap();
+        assert!(!elsewhere.0.contains_key(&scope));
+
+        // Pinned to nothing, it notes the rows it gives, each by its workspace.
+        let (n, reads) = store
+            .read_tracked(|r| Ok(r.search(&index().search("body", "ship"))?.visible_page(&anyone(), &all, 10).0.len()))
+            .unwrap();
+        assert_eq!(n, 2);
+        let mut both = [scope, format!("ws:{other}")];
+        both.sort();
+        assert_eq!(reads.0.keys().collect::<Vec<_>>(), [&both[0], &both[1]]);
+    }
+
+    #[test]
+    fn the_text_form_reads_back() {
+        assert_eq!(quoted(r"'a''b':1 'c\\d':2,3 'é':4"), ["a'b", r"c\d", "é"]);
+        assert_eq!(quoted("'''':* | ( 'x':* & 'y' )"), ["'", "x", "y"]);
+        assert_eq!(successor("ab").as_deref(), Some("ac"));
+        assert_eq!(successor("a\u{10ffff}").as_deref(), Some("b"));
+        assert_eq!(successor("\u{d7ff}").as_deref(), Some("\u{e000}"));
+        assert_eq!(successor("\u{10ffff}"), None);
+        assert_eq!(probes(&engine_query("ship shipping SHIRT shi ab-c").unwrap()), ["ab", "c", "shi"]);
+        assert_eq!(indexed_text(None).unwrap(), "");
+        assert_eq!(indexed_text(Some("null")).unwrap(), "");
+        assert_eq!(indexed_text(Some(r#""a\nb""#)).unwrap(), "a\nb");
+    }
+
+    /// On every text search case Postgres answered (krnl-core), the lexemes read back are Postgres's,
+    /// and each document Postgres matched has a lexeme a probe of the query begins: the words table
+    /// misses none of them.
+    #[test]
+    fn the_words_table_misses_no_match() {
+        const CASES: &str = include_str!("../../krnl-core/src/text_search_cases.json");
+        let cases: Vec<Value> = serde_json::from_str(CASES).unwrap();
+        let mut matched = 0;
+        for case in &cases {
+            let (doc, text, vector) = (case[0].as_str().unwrap(), case[1].as_str().unwrap(), case[2].as_str().unwrap());
+            let theirs = quoted(vector);
+            // Postgres made each case's vector without the cut at 100 000 characters.
+            if doc.chars().count() <= SEARCH_INDEX_CHARS {
+                assert_eq!(lexemes(Some(&Value::from(doc).to_string())).unwrap(), theirs, "{doc:?}");
+            }
+            if case[4] == json!(true) {
+                matched += 1;
+                let probes = probes(&engine_query(text).unwrap());
+                assert!(theirs.iter().any(|l| probes.iter().any(|p| l.starts_with(p.as_str()))), "{doc:?} {text:?}");
+            }
+        }
+        assert!(matched > 100, "{matched}");
+    }
+
+    /// The same documents and searches as Postgres running today's engine's SQL
+    /// (krnl/tools/search-index-cases.mjs): the same ids in the same order.
+    #[test]
+    fn answers_as_postgres() {
+        const CASES: &str = include_str!("search_cases.json");
+        let cases: Value = serde_json::from_str(CASES).unwrap();
+        let store = Store::open(&temp_db("search-oracle"), &[32u8; 32]).unwrap();
+        let mut clock = Clock::new(9);
+        let mut ops = Vec::new();
+        for doc in cases["docs"].as_array().unwrap() {
+            let id = doc[0].as_str().unwrap();
+            let mut fields = vec![("_creationTime".to_owned(), doc[1].clone())];
+            fields.extend(doc[2].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())));
+            for (field, value) in fields {
+                let hlc = clock.now().encode();
+                ops.push(Op { hlc, table: Table::Messages.number(), id: id.into(), field, value: Some(value) });
+            }
+        }
+        store.write(|w| w.apply(&ops)).unwrap();
+        let searches = cases["searches"].as_array().unwrap();
+        let mut rows = 0;
+        for case in searches {
+            let mut query = index().search("body", case[0].as_str().unwrap());
+            for f in case[1].as_array().unwrap() {
+                let (field, value) = (f[0].as_str().unwrap(), &f[1]);
+                query = match value {
+                    Value::Object(o) if o.contains_key("$undefined") => query.eq(field, Value::Null),
+                    Value::Null => query.eq_null(field),
+                    v => query.eq(field, v.clone()),
+                };
+            }
+            let even = case[3] == json!("even");
+            let got: Vec<String> = store
+                .read(|r| {
+                    let walk = r.search(&query)?.filter(|d| !even || d["n"].as_i64().unwrap() % 2 == 0);
+                    let rows = match case[2].as_u64() {
+                        Some(n) => walk.visible_take(&anyone(), &all, n as usize),
+                        None => walk.visible_page(&anyone(), &all, usize::MAX).0,
+                    };
+                    Ok(rows.iter().map(|d| d.get()["_id"].as_str().unwrap().to_owned()).collect())
+                })
+                .unwrap();
+            let want: Vec<String> = serde_json::from_value(case[4].clone()).unwrap();
+            assert_eq!(got, want, "{case}");
+            rows += want.len();
+        }
+        assert!(searches.len() >= 300 && rows > 3000, "{} searches, {rows} rows", searches.len());
+    }
+
+    /// Search as you type over 50 000 messages in one workspace. Run it built for release:
+    /// `cargo test --release -p krnl-store search_as_you_type -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn search_as_you_type_over_50000_messages() {
+        const COMMON: &[&str] = &[
+            "the", "a", "to", "and", "is", "it", "we", "on", "for", "this", "that", "in", "of", "you", "i", "be",
+            "with", "at", "can", "will", "ship", "release", "friday", "monday", "review", "merge", "build", "test",
+            "deploy", "issue", "board", "doc", "search", "index", "fix", "bug", "update", "status", "meeting", "today",
+            "tomorrow", "please", "thanks", "done", "shipping", "shipped", "shirt", "she", "show", "should",
+        ];
+        const SYLLABLES: &[&str] =
+            &["ka", "ro", "shi", "ta", "ne", "mo", "ri", "su", "lo", "pe", "an", "ex", "qu", "zi", "ve", "da"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let vocabulary: Vec<String> =
+            (0..5000).map(|_| (0..2 + next(3)).map(|_| SYLLABLES[next(SYLLABLES.len())]).collect()).collect();
+        let bodies: Vec<String> = (0..50_000)
+            .map(|_| {
+                let words: Vec<&str> = (0..3 + next(25))
+                    .map(|_| match next(2) {
+                        // Common words, the first ones most often.
+                        0 => {
+                            let upto = next(COMMON.len()) + 1;
+                            COMMON[next(upto)]
+                        }
+                        _ => vocabulary[next(vocabulary.len())].as_str(),
+                    })
+                    .collect();
+                words.join(" ")
+            })
+            .collect();
+        let chars: usize = bodies.iter().map(|b| b.chars().count()).sum();
+        let store = Store::open(&temp_db("search-speed"), &[33u8; 32]).unwrap();
+        let start = std::time::Instant::now();
+        store
+            .write(|w| {
+                for b in &bodies {
+                    w.insert(Table::Messages, obj(json!({"workspaceId": "w", "channelId": "c", "body": b})))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        println!("50 000 messages ({} characters on average) written in {:?}", chars / 50_000, start.elapsed());
+        for text in ["sh", "shi", "ship", "th", "the", "re", "rel", "release fr", "kashi", "zz", "s"] {
+            let start = std::time::Instant::now();
+            let n = store.read(|r| Ok(r.search(&in_w(text))?.visible_take(&anyone(), &all, 10).len())).unwrap();
+            let took = start.elapsed();
+            let probes = probes(&engine_query(text).unwrap());
+            let read: i64 = store
+                .read(|r| {
+                    let mut rows = 0;
+                    for p in &probes {
+                        let sql = format!(
+                            "select count(distinct id) from {} where lexeme >= ?1 and lexeme < ?2",
+                            index().sql_name()
+                        );
+                        rows += r.conn().query_row(&sql, (p, successor(p)), |row| row.get::<_, i64>(0))?;
+                    }
+                    Ok(rows)
+                })
+                .unwrap();
+            let texts: Vec<String> = store
+                .read(|r| {
+                    let (sql, params) = candidates(&in_w(text), &probes);
+                    let mut stmt = r.conn().prepare(&sql)?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| row.get::<_, String>(2))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            let start = std::time::Instant::now();
+            let tsquery = engine_query(text).unwrap();
+            let matched =
+                texts.iter().filter(|t| matches(&to_tsvector(&indexed_text(Some(t)).unwrap()), &tsquery)).count();
+            println!(
+                "{text:>12}: {read} rows read, {matched} match, first {n} in {took:?}; their parse alone, on one thread, {:?}",
+                start.elapsed()
+            );
+        }
+    }
+}

@@ -303,7 +303,7 @@ impl Owned {
 }
 
 /// keys.ts `sha256`: the hex digest of the text's UTF-8.
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
