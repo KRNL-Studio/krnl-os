@@ -20,14 +20,16 @@
    --keep leaves the temporary folder (the database, and on Linux the keyring) for a look, and on a
    Mac the run's keychain entry, printing how to delete it.
 
-     node krnl/tools/smoke.mjs --installed --bin PATH [--shot FILE] [--timeout 120] [--out FILE]
+     node krnl/tools/smoke.mjs --installed --bin PATH [--shot FILE] [--expect TEXT]... [--timeout 120] [--out FILE]
 
    --installed checks an installed package instead: a release build, which has no `smoke` feature. It
    launches the app once on a new database, passes once the window has loaded and had its first
    answer, and with --shot saves a picture of the window (on Linux from the app's own virtual
    display, on a Mac with screencapture). A release build keeps its key under the keychain's
    "default" profile; on Linux that is the throwaway keyring, and on a Mac the login keychain, where
-   an existing key is read and never replaced (krnl-keys makes one only when there is none). */
+   an existing key is read and never replaced (krnl-keys makes one only when there is none).
+   --expect waits, after the first answer, until the app prints a line holding TEXT (the updater's
+   "update: 0.0.2 installed", say), and fails if none comes within the timeout. It can be repeated. */
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -36,7 +38,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 function usage(why) {
-  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE]] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
+  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE] [--expect TEXT]...] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
   process.exit(2);
 }
 
@@ -47,7 +49,7 @@ const opt = (name) => {
   if (argv[i + 1] === undefined || argv[i + 1].startsWith('--')) usage(`${name} needs a value`);
   return argv[i + 1];
 };
-const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot']);
+const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot', '--expect']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a)) usage(`unknown option ${a}`);
 const BIN = opt('--bin');
 const TIMEOUT = Number(opt('--timeout') ?? 120) * 1000;
@@ -56,6 +58,9 @@ const OUT = opt('--out');
 const INSTALLED = argv.includes('--installed');
 const SHOT = opt('--shot');
 if (SHOT && !INSTALLED) usage('--shot goes with --installed');
+const EXPECT = argv.flatMap((a, i) => (a === '--expect' ? [argv[i + 1]] : []));
+if (EXPECT.some((t) => t === undefined || t.startsWith('--'))) usage('--expect needs a value');
+if (EXPECT.length && !INSTALLED) usage('--expect goes with --installed');
 if (!BIN) usage('--bin is required');
 if (!fs.existsSync(BIN)) usage(`no app at ${BIN}`);
 if (!(TIMEOUT > 0)) usage('--timeout must be a number of seconds');
@@ -348,18 +353,48 @@ const marksOf = (run) => MARKS.map(([name]) => `${name} ${run.marks[name] ?? '?'
 const report = { bin: BIN, platform: process.platform, isolated: ISOLATED, installed: INSTALLED, launches: [], wrote: null, before: null, after: null, passed: false };
 let failure = null;
 
+/** Fail if the UI crashed: an error boundary in the window caught an error, which the core logs
+    (krnl-api's /api/client-error). The core answering is not enough; the page has to work too.
+    Only --installed checks it for now: a first launch crashes about one time in six until KOB-236
+    is fixed, and the write-restart run is on every pull request. */
+function uiCaught(run) {
+  const crash = run.lines.find((l) => l.includes('krnl::client'));
+  if (!crash) return;
+  const e = new Error(`the window's page crashed: ${crash.slice(crash.indexOf('krnl::client'))}`);
+  e.run = run;
+  throw e;
+}
+
+/** The first line the app prints that holds `text`, waiting for it up to the timeout. */
+async function printed(run, text) {
+  for (let waited = 0; waited < TIMEOUT; waited += 100) {
+    const line = run.lines.find((l) => l.includes(text));
+    if (line) return line;
+    if (run.exited) break;
+    await pause(100);
+  }
+  const e = new Error(`the app printed no line holding ${JSON.stringify(text)}${run.exited ? ' before it quit' : ` within ${TIMEOUT / 1000} s`}`);
+  e.run = run;
+  throw e;
+}
+
 /** --installed: the package opens on a new database, and its window gets a first answer. */
 async function openInstalled() {
   const run = await launch('installed');
   report.launches.push({ marks: run.marks });
   console.log(`launch (new database): ${marksOf(run)}`);
+  for (const text of EXPECT) {
+    const line = await printed(run, text);
+    console.log(`the app printed: ${line}`);
+  }
+  // The UI paints what its first answer brought, or reports a crash, a moment after it arrives.
+  await pause(2000);
   if (SHOT) {
-    // The UI paints what its first answer brought a moment after it arrives.
-    await pause(2000);
     screenshot(run, SHOT);
     report.shot = SHOT;
     console.log(`saved a picture of the window: ${SHOT}`);
   }
+  uiCaught(run);
   await quit(run);
   report.passed = true;
   console.log('the installed app opened');
