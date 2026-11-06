@@ -124,7 +124,7 @@ export const NO_MESSAGE = missing(10010);
 /* ------------------------------------------------------------------ normalising */
 
 // Clock readings: each backend stamps its own.
-const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen']);
+const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen', 'lastUsedAt']);
 const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
 const ID_IN_TEXT = /(?<![0-9a-z])[0-9a-hjkmnp-tv-z]{32}(?![0-9a-z])/g;
 const AGENT_KEY = /^atlas_[A-Za-z0-9_-]{43}$/;
