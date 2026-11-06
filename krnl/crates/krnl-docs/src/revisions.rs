@@ -128,6 +128,35 @@ mod tests {
         }
     }
 
+    // TS: hub/tests/revision-compaction.test.ts:11
+    #[test]
+    fn hourly_thinning_protects_first_latest_authors_restore_events_sources_and_status_checkpoints() {
+        let mut rows: Vec<RevisionMetadata> = (0..15)
+            .map(|i| RevisionMetadata {
+                reason: Some("edit".into()),
+                ..row(i + 1, if i % 2 == 1 { "b" } else { "a" }, i as f64 * 60_000.0)
+            })
+            .collect();
+        rows[5].kind = Some(RevisionKind::Restore);
+        rows[5].reason = Some("Restore revision 3".into());
+        rows[7].kind = Some(RevisionKind::Restore);
+        rows[7].reason = Some("Archive content restore".into());
+        rows[9].kind = Some(RevisionKind::Restore);
+        rows[9].restored_from = Some(4.0);
+        rows[10].kind = Some(RevisionKind::Status);
+        assert_eq!(retained_revisions(&rows), BTreeSet::from([1, 3, 4, 6, 8, 10, 11, 14, 15]));
+        assert!(retained_revisions(&[]).is_empty());
+        assert_eq!(retained_revisions(&rows[..1]), BTreeSet::from([1]));
+        // UTC-hour buckets use the original session start, not its last edit.
+        let first = &rows[0];
+        let rows = [
+            RevisionMetadata { updated_at: Some(3_599_999.0), ..first.clone() },
+            RevisionMetadata { revision: 2, created_at: 3_590_000.0, updated_at: Some(3_600_000.0), ..first.clone() },
+            RevisionMetadata { revision: 3, created_at: 3_600_001.0, ..first.clone() },
+        ];
+        assert_eq!(retained_revisions(&rows), BTreeSet::from([1, 2, 3]));
+    }
+
     #[test]
     fn the_last_revision_of_each_author_hour_is_kept_with_the_first_and_last() {
         let h = 3_600_000.0;
