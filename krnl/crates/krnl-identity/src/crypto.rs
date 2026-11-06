@@ -161,6 +161,18 @@ impl std::fmt::Debug for KemPub {
     }
 }
 
+impl KemPub {
+    /// The key a seal to this one comes down to. X25519 ignores a key's top bit and its small-order
+    /// part, so keys in other bytes (u and 1/u, for one) seal to the same secret and open with the
+    /// same secret key: such keys share this value. None for a key of small order, whose seals
+    /// anyone can open.
+    pub fn effective(&self) -> Option<[u8; 32]> {
+        // Any fixed scalar does: X25519 clears its low three bits, which drops the small-order part.
+        let out = x25519_dalek::x25519(*b"krnl: one sealing key per device", self.0);
+        (out != [0; 32]).then_some(out)
+    }
+}
+
 /// An X25519 secret key, derived from a seed (RFC 9180 DeriveKeyPair), so it can be made again.
 pub struct KemSecret(<Kem as hpke::Kem>::PrivateKey);
 

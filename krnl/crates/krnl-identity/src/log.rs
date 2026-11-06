@@ -23,9 +23,12 @@
 //!    made admin first. "First" is read from the entries, never from times written in them, since
 //!    anyone can write any time: a role held since an entry that another grant follows is the
 //!    longer-held. Two grants neither of which follows the other stand equal, and so do two devices
-//!    of one person, whatever each had seen. Two entries of equal standing that take each other's
-//!    rights away are a pair, and both take effect (both people, or both devices, go), unless
-//!    together they would leave no owner, when neither does. Entries that may take rights away are
+//!    of one person, whatever each had seen (the person a device is in the log as, not whom its
+//!    cards name). Two entries of equal standing that take each other's rights away are a pair, and
+//!    both take effect (both people, or both devices, go), unless together they would leave no
+//!    owner, when neither does. A person's removal of one of their devices is no pair with what that
+//!    device did at once (its leaving, say): that goes with the device, so a stolen laptop cannot
+//!    take its person, and the phone that removed it, out. Entries that may take rights away are
 //!    settled highest first, each checked against the log without what the ones before it voided
 //!    and without the lower ones its author had not seen, so a lower one never gets in first. In a
 //!    tangle this cannot settle (one standing entry undoing what let a higher one act), the entry
@@ -47,7 +50,8 @@
 //!
 //! Every device card carries the device's own signature, so no one can claim another person's
 //! device, or bind a device id to a key that is not its own. No two cards share a sealing key, even
-//! with a removed device, and no device key is a person's key.
+//! with a removed device, nor name keys that come down to the same one (`KemPub::effective`); a key
+//! of small order is refused. No device key is a person's key.
 //!
 //! Formats. Every entry carries a format number, and its body is a byte string of its own. A later
 //! version may only add: fields appended to the end of an entry or of a body, which this one skips,
@@ -645,10 +649,11 @@ pub fn replay_opened(workspace: &WorkspaceId, opened: &BTreeMap<Hash32, Entry>) 
     }
 }
 
-/// How an entry's author stood where they wrote it, in the log as they had seen it: their role,
-/// and the entry they have held it since (None if they were not in).
+/// How an entry's author stood where they wrote it, in the log as they had seen it: the person they
+/// were in it as, their role, and the entry they have held it since (None if they were not in).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Standing {
+    user: Option<UserId>,
     role: Role,
     since: Option<Hash32>,
 }
@@ -700,6 +705,8 @@ struct Graph<'a> {
     takes: BTreeSet<Hash32>,
     /// For each of them, the other halves of its pairs (see `pair`).
     partners: BTreeMap<Hash32, BTreeSet<Hash32>>,
+    /// What each sound card's sealing key comes down to (`KemPub::effective`), worked out once.
+    sealing: BTreeMap<[u8; 32], Option<[u8; 32]>>,
 }
 
 impl<'a> Graph<'a> {
@@ -745,6 +752,7 @@ impl<'a> Graph<'a> {
         }
         let mut sound = BTreeMap::new();
         let mut owner_of = BTreeMap::new();
+        let mut sealing = BTreeMap::new();
         for h in &order {
             let card = match &opened[h].body {
                 Body::Genesis { device, .. } | Body::EnrolDevice { device } => device.check().map(|_| device),
@@ -753,6 +761,7 @@ impl<'a> Graph<'a> {
             };
             if let Ok(card) = &card {
                 owner_of.entry(card.card.device).or_insert_with(BTreeSet::new).insert(card.card.user);
+                sealing.entry(card.card.kem.0).or_insert_with(|| card.card.kem.effective());
             }
             sound.insert(*h, card.map(|_| ()).map_err(|e| e.to_string()));
         }
@@ -770,6 +779,7 @@ impl<'a> Graph<'a> {
             standing: BTreeMap::new(),
             takes: BTreeSet::new(),
             partners: BTreeMap::new(),
+            sealing,
         }
     }
 
@@ -802,6 +812,18 @@ impl<'a> Graph<'a> {
         };
         let mut sorted = candidates;
         sorted.sort_by_key(key);
+        // A person's removal of one of their devices is checked before what it cuts off, so that
+        // device's own leaving cannot take its person, and so the removal, out first.
+        let mut i = 0;
+        while i < sorted.len() {
+            match (i + 1..sorted.len()).find(|&j| self.cuts_off(&sorted[j], &sorted[i])) {
+                Some(j) => {
+                    let r = sorted.remove(j);
+                    sorted.insert(i, r);
+                }
+                None => i += 1,
+            }
+        }
         self.candidates = sorted;
     }
 
@@ -810,9 +832,10 @@ impl<'a> Graph<'a> {
     fn standing_of(&self, h: &Hash32) -> (Standing, bool) {
         let past = &self.ancestors[h];
         let run = self.run(|e| !past.contains(e));
-        let standing = match run.state.author(&self.opened[h].signer).and_then(|u| run.state.member(&u)) {
-            Some(m) => Standing { role: m.role, since: Some(m.since()) },
-            None => Standing { role: Role::Guest, since: None },
+        let user = run.state.author(&self.opened[h].signer);
+        let standing = match user.and_then(|u| run.state.member(&u)) {
+            Some(m) => Standing { user, role: m.role, since: Some(m.since()) },
+            None => Standing { user: None, role: Role::Guest, since: None },
         };
         let takes = match &self.opened[h].body {
             Body::SetRole { user, role } => run.state.member(user).is_some_and(|m| *role > m.role),
@@ -827,7 +850,7 @@ impl<'a> Graph<'a> {
     /// the same person, whatever each of their devices had seen.
     fn higher(&self, a: &Hash32, b: &Hash32) -> bool {
         let (Some(sa), Some(sb)) = (self.standing.get(a), self.standing.get(b)) else { return false };
-        if !self.people(a).is_disjoint(&self.people(b)) {
+        if self.same_person(a, b) {
             return false;
         }
         match sa.role.cmp(&sb.role) {
@@ -841,12 +864,26 @@ impl<'a> Graph<'a> {
         }
     }
 
-    /// The people `h`'s signer acts for: a person, or everyone a device's sound cards name.
-    fn people(&self, h: &Hash32) -> BTreeSet<UserId> {
-        match self.opened[h].signer {
-            Signer::Person(u) => BTreeSet::from([u]),
-            Signer::Device(d) => self.owner_of.get(&d).cloned().unwrap_or_default(),
-        }
+    /// Whether the authors of `a` and `b` were in the log as the same person where each wrote. Only
+    /// what the log let in counts: a card it refused makes no one the same person as anyone.
+    fn same_person(&self, a: &Hash32, b: &Hash32) -> bool {
+        let (Some(sa), Some(sb)) = (self.standing.get(a), self.standing.get(b)) else { return false };
+        sa.user.is_some() && sa.user == sb.user
+    }
+
+    /// Whether `r`, a person's removal of one of their devices, cuts off `e`, a removal or role change
+    /// that device made at once (anything but a device removal, which pairs instead). `e` goes with
+    /// the device: a stolen laptop's leaving would take its person, and the phone that removed it,
+    /// with it.
+    fn cuts_off(&self, r: &Hash32, e: &Hash32) -> bool {
+        let (Body::RemoveDevice { device, .. }, Signer::Device(signer)) = (&self.opened[r].body, self.opened[e].signer)
+        else {
+            return false;
+        };
+        *device == signer
+            && !matches!(self.opened[e].body, Body::RemoveDevice { .. })
+            && self.same_person(r, e)
+            && self.concurrent(r, e)
     }
 
     /// Whether `target` losing rights voids entry `e` when the two are concurrent.
@@ -866,10 +903,12 @@ impl<'a> Graph<'a> {
     /// Whether `a` and `b` take each other's rights away at once from equal standing: two of a
     /// person's devices removing each other, or two people of equal standing removing or lowering
     /// each other. Both take effect, so neither the times they claim nor which is checked first
-    /// picks one.
+    /// picks one. A device's removal and what it cuts off are no pair (see `cuts_off`).
     fn pair(&self, a: &Hash32, b: &Hash32) -> bool {
         let (Some(ta), Some(tb)) = (self.target(a), self.target(b)) else { return false };
-        self.takes.contains(a)
+        !self.cuts_off(a, b)
+            && !self.cuts_off(b, a)
+            && self.takes.contains(a)
             && self.takes.contains(b)
             && self.concurrent(a, b)
             && !self.higher(a, b)
@@ -979,11 +1018,14 @@ impl Run {
     /// The state with what `hash`'s partners took away from its author put back, and those
     /// partners; None if no partner has taken effect.
     fn undo_partners(&self, graph: &Graph, hash: &Hash32) -> Option<(State, Vec<Hash32>)> {
-        let undid: Vec<Hash32> =
+        let mut undid: Vec<Hash32> =
             graph.partners.get(hash)?.iter().filter(|p| self.before.contains_key(p)).copied().collect();
         if undid.is_empty() {
             return None;
         }
+        // The latest first, so where two partners changed the same person, the record from before
+        // both is the one left.
+        undid.sort_by_key(|p| std::cmp::Reverse(graph.place[p]));
         let mut state = self.state.clone();
         for p in &undid {
             let taken = &self.before[p];
@@ -1013,7 +1055,7 @@ impl Run {
                 owner_since: Some(*hash),
             };
             state.members.insert(owner.user, member);
-            return enrol(state, &device.card, *hash, false);
+            return enrol(graph, state, &device.card, *hash, false);
         }
         let (user, author, enrolled_by, undid) = {
             let undone = self.undo_partners(graph, hash);
@@ -1051,7 +1093,7 @@ impl Run {
                 if device.card.user != user {
                     return Err(anyhow!("a device enrolled by someone other than its owner"));
                 }
-                enrol(state, &device.card, *hash, matches!(entry.signer, Signer::Person(_)))?;
+                enrol(graph, state, &device.card, *hash, matches!(entry.signer, Signer::Person(_)))?;
             }
             Body::Invite { key, role: invited, expires_ms, license } => {
                 if !admin {
@@ -1105,7 +1147,7 @@ impl Run {
                     None => {}
                 }
                 let invited = invite.role;
-                enrol(state, &join.device.card, *hash, false)?;
+                enrol(graph, state, &join.device.card, *hash, false)?;
                 state.invites.get_mut(&join.invite).expect("checked above").used_by = Some(join.user.user);
                 let member = Member {
                     card: join.user.clone(),
@@ -1230,7 +1272,7 @@ impl Run {
     }
 }
 
-fn enrol(state: &mut State, card: &DeviceCard, by: Hash32, by_words: bool) -> Result<()> {
+fn enrol(graph: &Graph, state: &mut State, card: &DeviceCard, by: Hash32, by_words: bool) -> Result<()> {
     if let Some(existing) = state.devices.get(&card.device) {
         return Err(if existing.removed {
             anyhow!("a device once removed cannot come back")
@@ -1241,9 +1283,14 @@ fn enrol(state: &mut State, card: &DeviceCard, by: Hash32, by_words: bool) -> Re
     if state.devices.values().any(|d| d.card.clock == card.clock || d.card.endpoint == card.endpoint) {
         return Err(anyhow!("a device whose clock number or endpoint another device has"));
     }
-    // A sealing key is one device's alone: a card naming another device's, even a removed one's,
-    // would let that device open what is sealed to this one.
-    if state.devices.values().any(|d| d.card.kem == card.kem) {
+    // A sealing key is one device's alone: a card naming another device's, even a removed one's, or
+    // a key that comes down to the same, would let that device open what is sealed to this one.
+    let effective = |kem: &KemPub| graph.sealing.get(&kem.0).copied().unwrap_or_else(|| kem.effective());
+    let key = effective(&card.kem);
+    if key.is_none() {
+        return Err(anyhow!("a sealing key of small order, whose seals anyone could open"));
+    }
+    if state.devices.values().any(|d| effective(&d.card.kem) == key) {
         return Err(anyhow!("a device whose sealing key another device has"));
     }
     // A device key is never a person's key, so nothing a person signs passes for a device's act.
@@ -2075,5 +2122,190 @@ mod tests {
         let s = same_in_any_order(&log);
         assert!(!refused(&s, &gone) && s.live_device(&alex.device.id()).is_none(), "{:?}", s.refused);
         assert_eq!(s.member(&alex.keys.id()).unwrap().role, Role::Member);
+    }
+
+    /// review-268 fix-check N1. Alex's phone removes the stolen laptop while the laptop has Alex
+    /// leave, with cuts that would drop the phone's work. The leaving is the laptop's own act, so
+    /// it goes with the laptop, whatever times the two claim: Alex stays, with the phone and its work.
+    #[test]
+    fn a_stolen_devices_leaving_goes_with_it() {
+        let cut = |d: &DeviceKeys| Cut { device: d.id(), stream: b"chat".to_vec(), seq: 0, head: Hash32::of(b"start") };
+        for laptop_first in [true, false] {
+            let (owner, alex) = (person("Rohit"), person("Alex"));
+            let mut log = Log::new(&owner);
+            log.admit(&owner, &alex, Role::Admin);
+            let phone = new_device();
+            log.add(&alex, Body::EnrolDevice { device: SignedCard::new(&phone, alex.keys.id(), "Alex's phone") });
+            let heads = log.state().heads;
+            let (a, b) = if laptop_first { (1, 900) } else { (900, 1) };
+            let leave = Body::Remove { user: alex.keys.id(), cuts: vec![cut(&phone), cut(&alex.device)] };
+            let left = log.write(&alex, heads.clone(), a, leave);
+            let gone = log.write_with(&phone, heads, b, Body::RemoveDevice { device: alex.device.id(), cuts: vec![] });
+            let s = same_in_any_order(&log);
+            assert!(is_in(&s, &alex) && refused(&s, &left) && !refused(&s, &gone), "laptop first: {laptop_first}");
+            assert!(s.live_device(&alex.device.id()).is_none() && s.live_device(&phone.id()).is_some());
+            assert!(s.cuts.is_empty(), "the laptop's cut for the phone is not kept");
+        }
+    }
+
+    /// review-268 fix-check N2. Mallory, made admin after Alex, signs a card for her own laptop
+    /// naming Alex; the log refuses it. Then Alex and Mallory remove each other. A refused card
+    /// makes no one the same person as anyone, so Alex, admin first, stays, whatever times they claim.
+    #[test]
+    fn a_refused_card_makes_no_one_the_same_person() {
+        for mallory_first in [true, false] {
+            let (owner, alex, mallory) = (person("Rohit"), person("Alex"), person("Mallory"));
+            let mut log = Log::new(&owner);
+            log.admit(&owner, &alex, Role::Admin);
+            log.admit(&owner, &mallory, Role::Admin);
+            let claim = SignedCard::new(&mallory.device, alex.keys.id(), "Alex's laptop");
+            let claim = log.add(&mallory, Body::EnrolDevice { device: claim });
+            assert!(refused(&log.state(), &claim));
+            let heads = log.state().heads;
+            let (a, m) = if mallory_first { (900, 1) } else { (1, 900) };
+            let by_alex = log.write(&alex, heads.clone(), a, removal(&mallory));
+            let by_mallory = log.write(&mallory, heads, m, removal(&alex));
+            let s = same_in_any_order(&log);
+            assert!(is_in(&s, &alex) && !is_in(&s, &mallory), "mallory first: {mallory_first}");
+            assert!(!refused(&s, &by_alex) && refused(&s, &by_mallory));
+        }
+    }
+
+    /// review-268 fix-check N3. A and B, made admins at once, act against each other at once: A
+    /// removes B, while B's laptop lowers A and B's phone removes A. A's removal is judged with both
+    /// of B's acts undone, the later first, so A is judged as the admin A was: all three stand and
+    /// both go, whichever of B's two entries has the lower hash.
+    #[test]
+    fn several_partners_are_undone_latest_first() {
+        let mut seen = BTreeSet::new();
+        for _ in 0..64 {
+            let (owner, a, b) = (person("Rohit"), person("A"), person("B"));
+            let mut log = Log::new(&owner);
+            let heads = log.state().heads;
+            let made_a = log.admit_after(heads.clone(), 10, &owner, &a, Role::Admin);
+            let made_b = log.admit_after(heads, 10, &owner, &b, Role::Admin);
+            let phone = new_device();
+            let enrol = Body::EnrolDevice { device: SignedCard::new(&phone, b.keys.id(), "B's phone") };
+            log.write(&b, vec![made_a, made_b], 20, enrol);
+            let heads = log.state().heads;
+            let lowered = log.write(&b, heads.clone(), 30, Body::SetRole { user: a.keys.id(), role: Role::Member });
+            let removed_a = log.write_with(&phone, heads.clone(), 31, removal(&a));
+            log.write(&a, heads, 32, removal(&b));
+            if !seen.insert(lowered < removed_a) {
+                continue;
+            }
+            let s = same_in_any_order(&log);
+            assert!(!is_in(&s, &a) && !is_in(&s, &b) && is_in(&s, &owner), "{:?}", s.refused);
+            if seen.len() == 2 {
+                return;
+            }
+        }
+        panic!("did not see both hash orders");
+    }
+
+    /// 1/u modulo 2^255 - 19 (u to the p - 2, by Fermat), to write a sealing key in other bytes.
+    fn invert(u: [u8; 32]) -> [u8; 32] {
+        const P: [u64; 4] = [0xffff_ffff_ffff_ffed, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff];
+        const P_MINUS_2: [u64; 4] = [0xffff_ffff_ffff_ffeb, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff];
+        // Products below 2^256, folding with 2^256 = 38 modulo p.
+        fn mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+            let mut w = [0u64; 8];
+            for (i, &x) in a.iter().enumerate() {
+                let mut carry = 0u128;
+                for (j, &y) in b.iter().enumerate() {
+                    let t = w[i + j] as u128 + x as u128 * y as u128 + carry;
+                    w[i + j] = t as u64;
+                    carry = t >> 64;
+                }
+                w[i + 4] = carry as u64;
+            }
+            let mut r = [0u64; 4];
+            let mut carry = 0u128;
+            for (i, limb) in r.iter_mut().enumerate() {
+                let t = w[i] as u128 + w[i + 4] as u128 * 38 + carry;
+                *limb = t as u64;
+                carry = t >> 64;
+            }
+            while carry > 0 {
+                let mut c = carry * 38;
+                for limb in r.iter_mut() {
+                    let t = *limb as u128 + c;
+                    *limb = t as u64;
+                    c = t >> 64;
+                }
+                carry = c;
+            }
+            r
+        }
+        let mut bytes = u;
+        bytes[31] &= 0x7f;
+        let mut x = [0u64; 4];
+        for (limb, chunk) in x.iter_mut().zip(bytes.chunks(8)) {
+            *limb = u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        let mut r = [1u64, 0, 0, 0];
+        for bit in (0..255).rev() {
+            r = mul(&r, &r);
+            if (P_MINUS_2[bit / 64] >> (bit % 64)) & 1 == 1 {
+                r = mul(&r, &x);
+            }
+        }
+        // Below 2^256 = 2p + 38: at most two subtractions of p.
+        for _ in 0..2 {
+            let at_least_p = match (0..4).rev().find(|&i| r[i] != P[i]) {
+                Some(i) => r[i] > P[i],
+                None => true,
+            };
+            if at_least_p {
+                let mut borrow = false;
+                for (limb, p) in r.iter_mut().zip(P) {
+                    let (d, b1) = limb.overflowing_sub(p);
+                    let (d, b2) = d.overflowing_sub(borrow as u64);
+                    *limb = d;
+                    borrow = b1 || b2;
+                }
+            }
+        }
+        let mut out = [0u8; 32];
+        for (chunk, limb) in out.chunks_mut(8).zip(r) {
+            chunk.copy_from_slice(&limb.to_le_bytes());
+        }
+        out
+    }
+
+    /// review-268 fix-check N4. X25519 ignores a key's top bit, and reads 1/u as u (the two differ by
+    /// a point of order two, which it drops), so a card can name another device's sealing key in
+    /// other bytes, which opens with that device's secret key. Such a card is refused like a copy,
+    /// and so is a key of small order, whose seals anyone opens.
+    #[test]
+    fn no_card_names_another_devices_sealing_key_in_other_bytes() {
+        let (owner, alex) = (person("Rohit"), person("Alex"));
+        let mut log = Log::new(&owner);
+        log.admit(&owner, &alex, Role::Member);
+        let laptop = alex.device.kem_pub().0;
+        let mut high = laptop;
+        high[31] ^= 0x80;
+        let inverse = invert(laptop);
+        let secret = *random32();
+        for alias in [high, inverse] {
+            assert_ne!(alias, laptop);
+            let same = x25519_dalek::x25519(secret, alias) == x25519_dalek::x25519(secret, laptop);
+            assert!(same, "an alias seals to the same secret");
+        }
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        let mut tried = vec![];
+        for kem in [high, inverse, [0u8; 32], one] {
+            let other = new_device();
+            let mut card = DeviceCard::new(&other, alex.keys.id(), "alias");
+            card.kem = KemPub(kem);
+            let sig = other.sign(Domain::DeviceCard, &postcard::to_stdvec(&card).unwrap());
+            tried.push((other.id(), log.add(&alex, Body::EnrolDevice { device: SignedCard { card, sig } })));
+        }
+        let s = same_in_any_order(&log);
+        for (device, entry) in tried {
+            assert!(refused(&s, &entry) && !s.devices.contains_key(&device), "{:?}", s.refused);
+        }
+        assert_eq!(s.devices.len(), 2);
     }
 }
