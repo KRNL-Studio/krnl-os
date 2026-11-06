@@ -148,3 +148,13 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   The app keeps its key under the usual `default` profile, which on Linux is the throwaway keyring.
 - `tools/memory.mjs` sums the memory of a process and everything it started (the core and its
   WebKit processes), counting shared pages once.
+- `tools/export/export.mts` exports one workspace from a KRNL OS Postgres database (the hosted backend)
+  to a file the desktop app imports (KOB-190, moving in). It only reads, in one read-only snapshot.
+  From `hub/`: `KRNL_EXPORT_DATABASE_URL=... node --import tsx ../krnl/tools/export/export.mts
+  --workspace ID --out FILE [--schema atlas]`. A database not on this machine also needs `--remote`.
+  It carries every row the cascade map (`hub/convex/lib/purge.ts`) puts in a workspace export, found
+  along every link and not read under anyone's access, without the fields the map never exports; the
+  members' names, emails and avatars; each page's editor copy; and the stored files with their bytes.
+  The file is gzipped JSON Lines, and its footer counts every table in the database, here and there.
+  `tools/export/test.sh DIR` is its test: on the verify instance it seeds two workspaces, exports
+  both, and checks every row and byte against the database.

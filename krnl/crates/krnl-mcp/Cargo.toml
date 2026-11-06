@@ -1,0 +1,17 @@
+[package]
+name = "krnl-mcp"
+description = "KRNL OS's MCP server on this device: the protocol of hub/server/mcp.ts and the device kit's tool catalog, handed the agent API it serves."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+base64.workspace = true
+http-body-util = "0.1"
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -110,17 +110,48 @@ impl<T, I: Iterator<Item = T>> Walk<I> {
         Walk { rows }
     }
 
-    /// Up to `n` rows the viewer may see, checking each as it walks, and whether more may follow.
+    /// Only the rows `keep` says yes to, still a walk, as a query's `.filter` reads: a page's size
+    /// never counts the rows it leaves out.
+    pub fn filter(self, keep: impl FnMut(&T) -> bool) -> Walk<impl Iterator<Item = T>> {
+        Walk { rows: self.rows.filter(keep) }
+    }
+
+    /// The rows up to the first that `go` says no to, still a walk: a walk that ends early.
+    pub fn take_while(self, go: impl FnMut(&T) -> bool) -> Walk<impl Iterator<Item = T>> {
+        Walk { rows: self.rows.take_while(go) }
+    }
+
+    /// Up to `n` rows the viewer may see, stopping at the `n`th, as a query's `.take(n)` reads: it
+    /// never looks past the page, so it cannot say whether more follow.
+    pub fn visible_take(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize) -> Vec<Visible<T>> {
+        let mut page = Vec::new();
+        if n == 0 {
+            return page;
+        }
+        for row in self.rows {
+            if policy.may_view(viewer, &row) {
+                page.push(Visible { value: row });
+                if page.len() == n {
+                    break;
+                }
+            }
+        }
+        page
+    }
+
+    /// Up to `n` rows the viewer may see, checking each as it walks, and whether another the viewer
+    /// may see follows. As today's `takeVisible`, the page is only cut short by a row that passed
+    /// its check, so one more row is checked once the page is full.
     pub fn visible_page(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize) -> (Vec<Visible<T>>, bool) {
         let mut page = Vec::with_capacity(n.min(256));
-        let mut rows = self.rows;
-        for row in rows.by_ref() {
+        for row in self.rows {
+            if !policy.may_view(viewer, &row) {
+                continue;
+            }
             if page.len() == n {
                 return (page, true);
             }
-            if policy.may_view(viewer, &row) {
-                page.push(Visible { value: row });
-            }
+            page.push(Visible { value: row });
         }
         (page, false)
     }
@@ -164,6 +195,34 @@ mod tests {
         let (page, more) = Walk::new(1..=10u32).visible_page(&viewer(), &even, 3);
         assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![2, 4, 6]);
         assert!(more);
+    }
+
+    #[test]
+    fn a_filtered_walk_fills_its_page_from_the_rows_it_keeps() {
+        let all = |_: &Viewer, _: &u32| true;
+        let (page, more) = Walk::new(1..=10u32).filter(|n| n % 3 == 0).visible_page(&viewer(), &all, 2);
+        assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![3, 6]);
+        assert!(more);
+    }
+
+    #[test]
+    fn a_full_page_followed_only_by_refused_rows_is_the_end() {
+        let small = |_: &Viewer, n: &u32| *n <= 3;
+        let (page, more) = Walk::new(1..=10u32).visible_page(&viewer(), &small, 3);
+        assert_eq!(page.len(), 3);
+        assert!(!more);
+    }
+
+    #[test]
+    fn a_take_stops_at_its_last_row() {
+        let seen = std::cell::Cell::new(0);
+        let counted = |_: &Viewer, n: &u32| {
+            seen.set(seen.get() + 1);
+            n.is_multiple_of(2)
+        };
+        let page = Walk::new(1..=100u32).visible_take(&viewer(), &counted, 2);
+        assert_eq!(page.into_iter().map(Visible::into_inner).collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(seen.get(), 4);
     }
 
     #[test]

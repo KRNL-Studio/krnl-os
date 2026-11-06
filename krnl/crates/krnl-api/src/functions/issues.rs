@@ -3,9 +3,10 @@
 //! lib/issueActivity.ts, lib/subIssues.ts, lib/scan.ts and shared/checklist.ts, plus the empty answers the issue pages
 //! need from GitHub, reviews and dev mode.
 //!
-//! This slice has one person, who owns the workspace. What only happens with other people or agents (telling them,
-//! starting runs, claims, agents' triage, review rounds) keeps its place in the code as a comment, and the answers
-//! keep their full shape.
+//! Who may read and change an issue is the access model's answer (crate::access): the project's perms, and nothing
+//! at all inside a folder that shuts the caller out. What only happens with other people or agents (telling them,
+//! starting runs, claims, review rounds) keeps its place in the code as a comment, and the answers keep their full
+//! shape.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -17,12 +18,15 @@ use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::access::{in_workspace, member_of, perms_for, write_member, Level};
 use super::args::{args, id_arg, nullable, optional};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::{fields, now_ms, str_of, Functions, Run};
+use crate::access::{
+    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, is_admin, perms_at, require_member,
+    seen_member, visible_folder, Access, Feature, Level, Perms, Place,
+};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -169,49 +173,48 @@ fn key_of_issue(r: &Read, issue: &Doc) -> AppResult<String> {
 
 /* ------------------------------------------------------------------ who may do what */
 
-/// What a member may do with issues in a project (access.ts perms): nothing in a project that is gone or being
-/// deleted, otherwise their level. Per-project grants for guests and agents come with the access module's port.
-fn issues_level(member: &Doc, project: Option<&Doc>) -> Level {
-    match project {
-        Some(p) if !p.contains_key("deletingAt") && !removed(member) => perms_for(member).issues,
-        _ => Level::None,
-    }
+/// `assertCanAt(ctx, me, issue, 'issues', need, noun)`: refused below `need` where the issue is filed, and not
+/// there at all inside a folder that shuts the member out.
+fn need_at(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, need: Level, noun: &str) -> AppResult<()> {
+    assert_can_at(ctx, r, me, &Place::of(issue), Feature::Issues, need, noun)
 }
 
-/// assertCanAt for issues: refused below `level`. Folders always let owners and admins in; folders restricted to
-/// other members, and a workspace waiting to be deleted (assertOpen), come with the access module's port.
-fn need(member: &Doc, project: Option<&Doc>, level: Level) -> AppResult<()> {
-    if issues_level(member, project) >= level {
-        Ok(())
-    } else {
-        Err(AppError::app("forbidden", format!("You need {} access to issues here", level.name())))
-    }
-}
-
-/// A project the caller may read issues in, with their membership and level (issues.ts readableProject).
-struct Readable {
+/// A project the caller may read issues in, with their membership, their perms there and their access
+/// (issues.ts readableProject).
+struct Readable<'a> {
     viewer: Viewer,
     me: Visible<Doc>,
     project: Visible<Doc>,
-    level: Level,
+    perms: Perms,
+    ac: Access<'a>,
 }
 
-fn readable_project(ctx: &Ctx, r: &Read, project_id: &str) -> AppResult<Option<Readable>> {
+// TS: hub/convex/issues.ts:53
+fn readable_project<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, project_id: &str) -> AppResult<Option<Readable<'a>>> {
     let Some(project) = r.get(Table::Projects, project_id)? else { return Ok(None) };
-    let workspace = str_of(&project, "workspaceId").to_owned();
-    let Some((viewer, me)) = member_of(ctx, r, &workspace)? else { return Ok(None) };
-    let level = issues_level(me.get(), Some(&project));
-    if level < Level::View {
+    let Some((viewer, me)) = seen_member(ctx, r, str_of(&project, "workspaceId"))? else { return Ok(None) };
+    let ac = access(ctx, r, me.get());
+    let perms = ac.perms(Some(project_id))?;
+    if perms.issues < Level::View {
         return Ok(None);
     }
     let Some(project) = check(&viewer, project, &in_workspace) else { return Ok(None) };
-    Ok(Some(Readable { viewer, me, project, level }))
+    Ok(Some(Readable { viewer, me, project, perms, ac }))
 }
 
-/// An issue the caller may see: its project is readable and its folder lets them in.
-fn readable_issue(ctx: &Ctx, r: &Read, issue_id: &str) -> AppResult<Option<(Readable, Visible<Doc>)>> {
+/// An issue the caller may see: its project is readable and its folder lets them in (`readableProject`, then
+/// `r.ac.open(issue.folderId)`, as get, children and the rest ask it).
+// TS: hub/convex/issues.ts:250
+fn readable_issue<'a>(
+    ctx: &'a Ctx<'a>,
+    r: &'a Read<'a>,
+    issue_id: &str,
+) -> AppResult<Option<(Readable<'a>, Visible<Doc>)>> {
     let Some(issue) = r.get(Table::Issues, issue_id)? else { return Ok(None) };
     let Some(p) = readable_project(ctx, r, str_of(&issue, "projectId"))? else { return Ok(None) };
+    if !p.ac.open(opt_str(&issue, "folderId"))? {
+        return Ok(None);
+    }
     let Some(issue) = check(&p.viewer, issue, &in_workspace) else { return Ok(None) };
     Ok(Some((p, issue)))
 }
@@ -449,7 +452,12 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let mut truncated = false;
     let mut columns = json!({ "canceled": { "shown": 0, "total": 0 }, "done": { "shown": 0, "total": 0 } });
     let mut triage = 0;
-    let here = |v: &Viewer, issue: &Doc| in_workspace(v, issue) && str_of(issue, "projectId") == project_id;
+    // Issues in a folder that shuts me out are passed over as the walk goes, before anything else is asked of them.
+    // TS: hub/convex/issues.ts:156 and 167
+    let opens = p.ac.opens()?;
+    let here = |v: &Viewer, issue: &Doc| {
+        in_workspace(v, issue) && str_of(issue, "projectId") == project_id && opens.open(opt_str(issue, "folderId"))
+    };
     for status in STATUSES {
         let range = column(&project_id, status)?;
         if status == "triage" && !filter.statuses.contains(&"triage") {
@@ -520,7 +528,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     labels.truncate(LABEL_CHOICES);
     let labels: Vec<Value> =
         labels.into_iter().map(|(label, count)| json!({ "count": count, "label": label })).collect();
-    let level = p.level;
+    let level = p.perms.issues;
     Ok(Visible::from_rows(rows).flatten().zip(p.project).map(|(rows, _)| {
         json!({
             "canComment": level >= Level::Comment,
@@ -544,42 +552,33 @@ struct MineArgs {
     workspace_id: String,
 }
 
-/// The open issues given to the caller in a workspace, oldest first, in projects they may read issues in
+/// The open issues given to the caller in a workspace, oldest first, that they can see where each is filed
 /// (issues.ts mine): My issues in the sidebar.
+// TS: hub/convex/issues.ts:201
 pub fn mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let MineArgs { workspace_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
-    let Some((viewer, me)) = member_of(ctx, r, &workspace_id)? else { return Ok(no_rows()) };
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return Ok(no_rows()) };
+    let ac = access(ctx, r, me.get());
     let range = index(Table::Issues, "by_workspaceId_and_assigneeId")?
         .eq("workspaceId", workspace_id.as_str())
         .eq("assigneeId", str_of(me.get(), "_id"));
-    // Each project is read once. A failed read stops the walk and is answered as an error after it.
+    // Each project is read once.
     let projects: RefCell<HashMap<String, Option<Doc>>> = RefCell::default();
-    let failed: RefCell<Option<AppError>> = RefCell::default();
-    let keep = |v: &Viewer, issue: &Doc| {
-        if failed.borrow().is_some() || !in_workspace(v, issue) || is_closed(str_of(issue, "status")) {
-            return false;
+    let keep = |issue: &Doc| -> AppResult<bool> {
+        if is_closed(str_of(issue, "status")) {
+            return Ok(false);
         }
         let pid = str_of(issue, "projectId");
         if !projects.borrow().contains_key(pid) {
-            match r.get(Table::Projects, pid) {
-                Ok(p) => {
-                    projects.borrow_mut().insert(pid.to_owned(), p);
-                }
-                Err(e) => {
-                    *failed.borrow_mut() = Some(e.into());
-                    return false;
-                }
-            }
+            let p = r.get(Table::Projects, pid)?;
+            projects.borrow_mut().insert(pid.to_owned(), p);
         }
-        let projects = projects.borrow();
-        let project = projects.get(pid).and_then(Option::as_ref);
-        project.is_some() && issues_level(me.get(), project) >= Level::View
+        let known = projects.borrow().get(pid).is_some_and(Option::is_some);
+        // TS: hub/convex/issues.ts:215, `ac.can(issue, 'issues', 'view')`: its project's perms, inside its folder.
+        Ok(known && ac.can(&Place::of(issue), Feature::Issues, Level::View)?)
     };
-    let (rows, _) = r.walk(&range, Order::Asc, None)?.visible_page(&viewer, &keep, MINE_MAX);
-    if let Some(e) = failed.into_inner() {
-        return Err(e);
-    }
+    let (rows, _) = ask_page(r.walk(&range, Order::Asc, None)?, &viewer, keep, MINE_MAX)?;
     let projects = projects.into_inner();
     let out = rows
         .into_iter()
@@ -611,19 +610,26 @@ fn issue_args(a: Value) -> AppResult<String> {
     Ok(issue_id)
 }
 
+// TS: hub/convex/issues.ts:227
 pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
     let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(Visible::empty()) };
     let project = p.project.get();
-    let parent: Visible<Option<Value>> = match opt_str(issue.get(), "parentId") {
-        Some(id) => {
-            match r.get(Table::Issues, id)?.and_then(|d| check(&p.viewer, d, &in_workspace)) {
-                Some(parent) => {
-                    let key = key_of(project, parent.get());
-                    parent.map(|d| Some(json!({ "_id": d.get("_id"), "key": key, "status": d.get("status"), "title": d.get("title") })))
-                }
-                None => Visible::empty(),
-            }
+    let parent = match opt_str(issue.get(), "parentId") {
+        Some(id) => r.get(Table::Issues, id)?,
+        None => None,
+    };
+    // The parent is named only when the reader can open its folder too. TS: hub/convex/issues.ts:256
+    let parent = match parent {
+        Some(d) if p.ac.open(opt_str(&d, "folderId"))? => check(&p.viewer, d, &in_workspace),
+        _ => None,
+    };
+    let parent: Visible<Option<Value>> = match parent {
+        Some(parent) => {
+            let key = key_of(project, parent.get());
+            parent.map(|d| {
+                Some(json!({ "_id": d.get("_id"), "key": key, "status": d.get("status"), "title": d.get("title") }))
+            })
         }
         None => Visible::empty(),
     };
@@ -640,7 +646,7 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let assignee = people.person(opt_str(issue.get(), "assigneeId"))?;
     let creator = people.person(opt_str(issue.get(), "creatorId"))?;
     let key = key_of(project, issue.get());
-    let level = p.level;
+    let level = p.perms.issues;
     Ok(issue.zip(p.me).zip(parent).map(|((issue, _), parent)| {
         let mut o = Doc::new();
         if let Some(a) = assignee {
@@ -663,11 +669,15 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// An issue's sub-issues the reader can see, in the order they were made.
+// TS: hub/convex/issues.ts:269
 pub fn children(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
     let Some((p, _)) = readable_issue(ctx, r, &issue_id)? else { return Ok(no_rows()) };
     let range = index(Table::Issues, "by_parentId")?.eq("parentId", issue_id.as_str());
-    let (rows, _) = r.walk(&range, Order::Asc, None)?.visible_page(&p.viewer, &in_workspace, CHILDREN_MAX);
+    // Sub-issues in a folder that shuts the reader out are passed over without using up the page.
+    let opens = p.ac.opens()?;
+    let child = |v: &Viewer, c: &Doc| in_workspace(v, c) && opens.open(opt_str(c, "folderId"));
+    let (rows, _) = r.walk(&range, Order::Asc, None)?.visible_page(&p.viewer, &child, CHILDREN_MAX);
     let mut people = People::new(r);
     let mut out = Vec::with_capacity(rows.len());
     for c in rows {
@@ -686,15 +696,18 @@ pub fn children(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 /// The open issues of its project an issue could become a sub-issue of: not sub-issues themselves, and not itself.
 /// Newest first.
+// TS: hub/convex/issues.ts:292
 pub fn parent_choices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
     let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(no_rows()) };
     let range = index(Table::Issues, "by_projectId_and_number")?.eq("projectId", str_of(issue.get(), "projectId"));
+    let opens = p.ac.opens()?;
     let choice = |v: &Viewer, c: &Doc| {
         in_workspace(v, c)
             && str_of(c, "_id") != issue_id
             && !truthy(c.get("parentId"))
             && !is_closed(str_of(c, "status"))
+            && opens.open(opt_str(c, "folderId"))
     };
     let found = collect_visible(r.walk(&range, Order::Desc, None)?, &p.viewer, PARENT_CHOICES, &choice, None, READ_MAX);
     let rows = found.rows.into_iter().map(|c| {
@@ -713,6 +726,7 @@ struct AssignableArgs {
 }
 
 /// Who an issue filed here can be given to: the people, then the agents, who can see it (valid_assignee's rule).
+// TS: hub/convex/issues.ts:426
 pub fn assignable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let AssignableArgs { project_id, folder_id } = args(a)?;
     id_arg(&project_id, Table::Projects, "projectId")?;
@@ -720,24 +734,28 @@ pub fn assignable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         id_arg(f, Table::Folders, "folderId")?;
     }
     let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(no_rows()) };
-    // Folders that let only some members in come with the access module's port, as does narrowing a guest's choice to
-    // the members the directory shows them (lib/directory.ts). Until then every folder is open to every member.
+    let folder = folder_id.as_deref();
+    if !p.ac.open(folder)? {
+        return Ok(no_rows());
+    }
+    // A guest is told only of whom the directory shows them (lib/directory.ts).
+    let sees = directory_of(ctx, r, p.me.get())?;
     let project = p.project.get();
-    let can_see = |v: &Viewer, m: &Doc| {
-        in_workspace(v, m)
-            && !removed(m)
-            && !m.contains_key("archivedAt")
-            && issues_level(m, Some(project)) >= Level::View
+    // Whoever the caller may not see, and whoever cannot see issues filed here, is passed over without using up the
+    // page, as `currentMembers` passes over removed and archived members.
+    let can_see = |m: &Doc| -> AppResult<bool> {
+        if let Some(sees) = &sees {
+            if !sees.sees(ctx, r, m)? {
+                return Ok(false);
+            }
+        }
+        let theirs = access(ctx, r, m);
+        Ok(theirs.perms(Some(&project_id))?.issues >= Level::View && theirs.open(folder)?)
     };
     let mut ids = Vec::new();
     for kind in ["human", "agent"] {
-        let current = r.scan(
-            Table::Members,
-            &[("workspaceId", json!(str_of(project, "workspaceId"))), ("kind", json!(kind))],
-            Order::Asc,
-            None,
-        )?;
-        let (rows, _) = current.visible_page(&p.viewer, &can_see, ASSIGNABLE_READ);
+        let current = current_members(r, str_of(project, "workspaceId"), kind, false)?;
+        let (rows, _) = ask_page(current, &p.viewer, can_see, ASSIGNABLE_READ)?;
         ids.extend(rows.into_iter().map(|m| m.map(|m| m.get("_id").cloned().unwrap_or_default())));
     }
     Ok(Visible::from_rows(ids).flatten().map(Value::Array))
@@ -923,10 +941,11 @@ fn assert_parent(r: &Read, parent: &Doc, child: Option<&Doc>, project_id: &str) 
 
 /// The issue a new or changed one is to sit under, checked: the member can edit it, and the family stays one level
 /// deep inside one project.
-fn parent_for(r: &Read, me: &Doc, parent_id: &str, child: Option<&Doc>, project_id: &str) -> AppResult<Doc> {
+// TS: hub/convex/issues.ts:555
+fn parent_for(ctx: &Ctx, r: &Read, me: &Doc, parent_id: &str, child: Option<&Doc>, project_id: &str) -> AppResult<Doc> {
     let parent = r.get(Table::Issues, parent_id)?.filter(|p| str_of(p, "workspaceId") == str_of(me, "workspaceId"));
     let parent = parent.ok_or_else(|| AppError::app("not_found", "No such parent issue"))?;
-    need(me, r.get(Table::Projects, str_of(&parent, "projectId"))?.as_ref(), Level::Edit)?;
+    need_at(ctx, r, me, &parent, Level::Edit, "parent issue")?;
     assert_parent(r, &parent, child, project_id)?;
     Ok(parent)
 }
@@ -950,39 +969,34 @@ fn assert_may_close(r: &Read, issue: &Doc, key: &str) -> AppResult<()> {
     )))
 }
 
-/// Someone an issue can be given to: in the workspace, and able to see the issue where it is filed.
-fn valid_assignee(r: &Read, project: &Doc, folder: Option<&str>, id: Option<&str>) -> AppResult<Option<Doc>> {
+/// Someone an issue can be given to: in the workspace, and able to see the issue where it is filed. Their own access
+/// is asked, an agent's cut to its device's owner and its runs' starters (`permsFor`, `open`).
+// TS: hub/convex/issues.ts:412
+fn valid_assignee(
+    ctx: &Ctx,
+    r: &Read,
+    project: &Doc,
+    folder: Option<&str>,
+    id: Option<&str>,
+) -> AppResult<Option<Doc>> {
     let Some(id) = id.filter(|id| !id.is_empty()) else { return Ok(None) };
     let found = r
         .get(Table::Members, id)?
         .filter(|m| str_of(m, "workspaceId") == str_of(project, "workspaceId") && !removed(m));
     let m = found.ok_or_else(|| bad("That person is not in this workspace"))?;
     let name = str_of(&m, "name");
-    if is_set(&m, "archivedAt") {
+    if truthy(m.get("archivedAt")) {
         return Err(bad(format!("{name} is archived. Restore it on the Agents page to give it work.")));
     }
-    // Whether their folders let them in comes with the access module's port, with per-project grants.
-    if issues_level(&m, Some(project)) < Level::View {
-        let place = if folder.is_some() { " in that folder" } else { "" };
+    let theirs = access(ctx, r, &m);
+    if theirs.perms(Some(str_of(project, "_id")))?.issues < Level::View || !theirs.open(folder)? {
+        let place = if folder.is_some_and(|f| !f.is_empty()) { " in that folder" } else { "" };
         return Err(bad(format!(
             "{name} cannot see issues in {}{place}. Give them access first.",
             str_of(project, "name")
         )));
     }
     Ok(Some(m))
-}
-
-/// A folder in this project (folders.ts visibleFolder). Restricted folders come with the access module's port.
-fn visible_folder(r: &Read, folder_id: &str, project: &Doc) -> AppResult<()> {
-    match r.get(Table::Folders, folder_id)? {
-        Some(f)
-            if str_of(&f, "workspaceId") == str_of(project, "workspaceId")
-                && str_of(&f, "projectId") == str_of(project, "_id") =>
-        {
-            Ok(())
-        }
-        _ => Err(AppError::app("not_found", "No such folder")),
-    }
 }
 
 /// Whether agents' issues wait for a person in this workspace: off unless an owner or admin turned it on
@@ -1101,18 +1115,21 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         w.get(Table::Projects, &a.project_id)?.ok_or_else(|| AppError::app("not_found", "No such project"))?;
     let workspace_id = str_of(&project, "workspaceId").to_owned();
     let project_id = str_of(&project, "_id").to_owned();
-    let me = write_member(ctx, w, &workspace_id)?;
+    let me = require_member(ctx, w, &workspace_id)?;
+    // TS: hub/convex/issues.ts:582. A folder named must be one the caller can see, in this project, before the
+    // caller's edit access is asked where the issue would go.
     if let Some(f) = &a.folder_id {
-        visible_folder(w, f, &project)?;
+        visible_folder(&access(ctx, w, &me), f, Some(&project_id))?;
     }
-    need(&me, Some(&project), Level::Edit)?;
+    let place = Place { project_id: Some(project_id.clone()), folder_id: a.folder_id.clone() };
+    assert_can_at(ctx, w, &me, &place, Feature::Issues, Level::Edit, "item")?;
     let title = js_slice(js_trim(&a.title), 300);
     if title.is_empty() {
         return Err(bad("Give the issue a title"));
     }
-    let assignee = valid_assignee(w, &project, a.folder_id.as_deref(), a.assignee_id.as_deref())?;
+    let assignee = valid_assignee(ctx, w, &project, a.folder_id.as_deref(), a.assignee_id.as_deref())?;
     let parent = match &a.parent_id {
-        Some(id) => Some(parent_for(w, &me, id, None, &project_id)?),
+        Some(id) => Some(parent_for(ctx, w, &me, id, None, &project_id)?),
         None => None,
     };
     let status =
@@ -1205,8 +1222,8 @@ pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         status_arg(s)?;
     }
     let issue = w.get(Table::Issues, &a.issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
-    let me = write_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    update_issue(w, &me, &a, None)?;
+    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    update_issue(ctx, w, &me, &a, None)?;
     Ok(Value::Null)
 }
 
@@ -1222,14 +1239,14 @@ fn status_change(issue_id: &str, status: &str, close_with_open_children: bool) -
 
 /// Changes an issue (issues.ts updateIssue). Each visible change is a line on its activity; `status_note` says what
 /// the line for a status change says instead of "moved it from … to …".
-fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>) -> AppResult<()> {
+// TS: hub/convex/issues.ts:687
+fn update_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>) -> AppResult<()> {
     let to_status = a.status.as_deref().map(status_arg).transpose()?;
     let found = w.get(Table::Issues, &a.issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
     let issue = found.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
-    let project = w.get(Table::Projects, str_of(&issue, "projectId"))?;
-    need(me, project.as_ref(), Level::Edit)?;
-    // need() refuses an issue whose project is gone, so it is here.
-    let project = project.unwrap_or_default();
+    need_at(ctx, w, me, &issue, Level::Edit, "issue")?;
+    // The access model gives no perms in a project that is gone, so it is here.
+    let project = w.get(Table::Projects, str_of(&issue, "projectId"))?.unwrap_or_default();
     let project_id = str_of(&project, "_id");
     let issue_id = str_of(&issue, "_id");
     let me_id = str_of(me, "_id");
@@ -1240,7 +1257,9 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
     if open_queue_job(&issue) && (new_status.is_some() || reassigns) {
         return Err(conflict("Use Work queue to claim, review or cancel this issue"));
     }
-    // A live claim lets only its holder or a person move the issue (assertMayMoveClaimed); the caller here is a person.
+    // A live claim lets only its holder or a person move the issue (lib/claims.ts assertMayMoveClaimed). A person
+    // always may. For an agent it asks when the claim lapses, which needs the liveSessions and agentStatus tables this
+    // store does not have yet, so an agent is let through as before. TS: hub/convex/issues.ts:701
     let rescopes = a.title.as_ref().is_some_and(|t| t != str_of(&issue, "title"))
         || a.description.as_ref().is_some_and(|d| d != str_of(&issue, "description"));
     if (open_queue_job(&issue) || queue_state(&issue) == Some("accepted")) && rescopes {
@@ -1251,8 +1270,28 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
         }));
     }
     let key = key_of(&project, &issue);
-    // Agents may not accept their findings out of Triage, nor close an issue whose latest review round blocks it
-    // (assertNoBlockingFindings); both come with the full port, as the caller here is a person.
+    // A finding leaves Triage by a person's decision (KOB-126). The agent that filed it may start work on it or
+    // withdraw it, but not accept it; other agents wait. With Triage off, what waits there is anyone's to take.
+    // TS: hub/convex/issues.ts:709
+    if was == "triage"
+        && str_of(me, "kind") == "agent"
+        && to_status.is_some_and(|s| s != "triage")
+        && triage_is_on(w, str_of(me, "workspaceId"))?
+    {
+        let accepting = matches!(to_status, Some("backlog" | "todo"));
+        if str_of(&issue, "creatorId") != me_id || accepting {
+            let own = if accepting {
+                ""
+            } else {
+                " To file work you will do yourself, assign it to yourself as you file it."
+            };
+            return Err(conflict(format!(
+                "{key} is waiting for triage: a person accepts it, closes it as a duplicate or declines it first.{own}"
+            )));
+        }
+    }
+    // An agent may not close an issue whose latest review round left blocking findings (reviews.ts
+    // assertNoBlockingFindings). Review rounds come with the reviews module's port. TS: hub/convex/issues.ts:717
     if new_status.is_some_and(is_closed) && !is_closed(was) && !a.close_with_open_children.unwrap_or(false) {
         assert_may_close(w, &issue, &key)?;
     }
@@ -1314,7 +1353,7 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
     }
     if reassigns {
         let to = a.assignee_id.as_ref().and_then(|to| to.as_deref());
-        let assignee = valid_assignee(w, &project, opt_str(&issue, "folderId"), to)?;
+        let assignee = valid_assignee(ctx, w, &project, opt_str(&issue, "folderId"), to)?;
         patch.insert("assigneeId".into(), assignee.as_ref().map(|m| json!(str_of(m, "_id"))).unwrap_or(Value::Null));
         changes.push(match &assignee {
             Some(m) => format!("assigned it to {}", str_of(m, "name")),
@@ -1351,7 +1390,7 @@ fn update_issue(w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>
     let reparents = a.parent_id.as_ref().is_some_and(|to| to.as_deref() != opt_str(&issue, "parentId"));
     if reparents {
         new_parent = match a.parent_id.as_ref().and_then(|to| to.as_deref()).filter(|id| !id.is_empty()) {
-            Some(id) => Some(parent_for(w, me, id, Some(&issue), project_id)?),
+            Some(id) => Some(parent_for(ctx, w, me, id, Some(&issue), project_id)?),
             None => None,
         };
         patch.insert("parentId".into(), new_parent.as_ref().map(|p| json!(str_of(p, "_id"))).unwrap_or(Value::Null));
@@ -1460,13 +1499,14 @@ pub fn move_issue(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         }
     }
     let issue = w.get(Table::Issues, &issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
-    let me = write_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    need(&me, w.get(Table::Projects, str_of(&issue, "projectId"))?.as_ref(), Level::Edit)?;
+    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    // TS: hub/convex/issues.ts:1097
+    need_at(ctx, w, &me, &issue, Level::Edit, "issue")?;
     let above = before.as_deref().map(|id| beside(w, &issue, id, status)).transpose()?;
     let below = after.as_deref().map(|id| beside(w, &issue, id, status)).transpose()?;
     let stays = status == str_of(&issue, "status");
     if !stays {
-        update_issue(w, &me, &status_change(&issue_id, status, false), None)?;
+        update_issue(ctx, w, &me, &status_change(&issue_id, status, false), None)?;
     }
     // A filtered board shows only some cards, so the cards dropped between may have hidden ones between them. The card
     // goes right after the one above (or right before the one below), between it and its real neighbour, so it never
@@ -1655,8 +1695,9 @@ pub fn check_item(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: CheckArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
     let issue = w.get(Table::Issues, &a.issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
-    let me = write_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    need(&me, w.get(Table::Projects, str_of(&issue, "projectId"))?.as_ref(), Level::Edit)?;
+    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    // TS: hub/convex/issues.ts:320
+    need_at(ctx, w, &me, &issue, Level::Edit, "issue")?;
     let items = checklist_of(opt_str(&issue, "description"));
     if items.is_empty() {
         return Err(bad("This issue has no \"Done when\" list to tick"));
@@ -1740,11 +1781,12 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         id_arg(id, Table::Issues, "duplicateOf")?;
     }
     let issue = w.get(Table::Issues, &a.issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
-    let me = write_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
     if a.decision == "duplicate" && a.duplicate_of.is_none() {
         return Err(bad("Name the issue it duplicates"));
     }
-    need(&me, w.get(Table::Projects, str_of(&issue, "projectId"))?.as_ref(), Level::Edit)?;
+    // TS: hub/convex/issues.ts:978
+    need_at(ctx, w, &me, &issue, Level::Edit, "issue")?;
     let key = key_of_issue(w, &issue)?;
     if str_of(&me, "kind") == "agent" {
         return Err(AppError::app(
@@ -1762,9 +1804,9 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         ("accept", _) => {
             let note = format!("accepted it into {} with {key}", status_label(accept_into));
             for c in &waiting {
-                update_issue(w, &me, &status_change(str_of(c, "_id"), accept_into, false), Some(note.clone()))?;
+                update_issue(ctx, w, &me, &status_change(str_of(c, "_id"), accept_into, false), Some(note.clone()))?;
             }
-            update_issue(w, &me, &status_change(issue_id, accept_into, false), None)?;
+            update_issue(ctx, w, &me, &status_change(issue_id, accept_into, false), None)?;
         }
         ("decline", _) => {
             let reason = js_slice(js_trim(a.reason.as_deref().unwrap_or_default()), 500);
@@ -1773,13 +1815,15 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             }
             for c in &waiting {
                 update_issue(
+                    ctx,
                     w,
                     &me,
                     &status_change(str_of(c, "_id"), "canceled", false),
                     Some(format!("declined it with {key}: {reason}")),
                 )?;
             }
-            update_issue(w, &me, &status_change(issue_id, "canceled", true), Some(format!("declined it: {reason}")))?;
+            let note = Some(format!("declined it: {reason}"));
+            update_issue(ctx, w, &me, &status_change(issue_id, "canceled", true), note)?;
         }
         (_, duplicate_of) => {
             let found = w
@@ -1787,7 +1831,8 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                 .filter(|o| str_of(o, "workspaceId") == str_of(&me, "workspaceId"));
             let original =
                 found.ok_or_else(|| AppError::app("not_found", "No such issue to close it as a duplicate of"))?;
-            need(&me, w.get(Table::Projects, str_of(&original, "projectId"))?.as_ref(), Level::View)?;
+            // TS: hub/convex/issues.ts:998
+            need_at(ctx, w, &me, &original, Level::View, "issue")?;
             let original_id = str_of(&original, "_id");
             if original_id == issue_id {
                 return Err(bad("An issue cannot be a duplicate of itself"));
@@ -1799,6 +1844,7 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                 )));
             }
             update_issue(
+                ctx,
                 w,
                 &me,
                 &status_change(issue_id, "canceled", true),
@@ -1831,8 +1877,9 @@ pub fn comment(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let CommentArgs { issue_id, body } = args(a)?;
     id_arg(&issue_id, Table::Issues, "issueId")?;
     let issue = w.get(Table::Issues, &issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
-    let me = write_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    need(&me, w.get(Table::Projects, str_of(&issue, "projectId"))?.as_ref(), Level::Comment)?;
+    let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
+    // TS: hub/convex/issues.ts:1122
+    need_at(ctx, w, &me, &issue, Level::Comment, "issue")?;
     let text = js_slice(js_trim(&body), 20000);
     if text.is_empty() {
         return Err(bad("Write something first"));
@@ -1859,11 +1906,13 @@ fn project_args(a: Value) -> AppResult<String> {
 }
 
 /// github:forProject. The GitHub App is not set up on a device, so nothing is installed or connected; the github
-/// module's port fills these in.
+/// module's port fills these in. Who may read it is github.ts `readable`, which asks what readableProject asks.
+// TS: hub/convex/github.ts:120 (forProjectFor)
 pub fn github_for_project(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let project_id = project_args(a)?;
     let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(Visible::empty()) };
-    let manages = matches!(str_of(p.me.get(), "role"), "owner" | "admin");
+    // The browser's call has no `as`, so the caller decides for themself.
+    let manages = is_admin(p.me.get());
     Ok(p.project.zip(p.me).map(|(project, _)| {
         json!({
             "canManage": manages,
@@ -1878,14 +1927,17 @@ pub fn github_for_project(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// github:proposals: merged pull requests that would finish issues here, which only a connected repository makes.
+/// Each would be shown only if `r.ac.can(issue, 'issues', 'view')`.
+// TS: hub/convex/github.ts:572 (proposalsFor)
 pub fn github_proposals(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let project_id = project_args(a)?;
     let Some(p) = readable_project(ctx, r, &project_id)? else { return Ok(Visible::empty()) };
-    let level = p.level;
+    let level = p.perms.issues;
     Ok(p.project.map(|_| json!({ "canAccept": level >= Level::Edit, "rows": [] })))
 }
 
 /// github:issueLinks: an issue's pull requests, which only a connected repository makes.
+// TS: hub/convex/github.ts:1352
 pub fn empty_for_issue(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
     let Some((_, issue)) = readable_issue(ctx, r, &issue_id)? else {
@@ -1896,12 +1948,19 @@ pub fn empty_for_issue(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 /// reviews:list: an issue's review rounds and the rules they run under. The rounds live in a reviews table, and a
 /// project's own rules in workingRules, which this store does not have yet: there are no rounds, and the defaults hold.
+// TS: hub/convex/reviews.ts:182
 pub fn reviews_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
-    let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(Visible::empty()) };
-    let person = str_of(p.me.get(), "kind") == "human";
-    let level = p.level;
-    Ok(issue.zip(p.me).map(|(issue, _)| {
+    let Some(issue) = r.get(Table::Issues, &issue_id)? else { return Ok(Visible::empty()) };
+    let Some((viewer, me)) = seen_member(ctx, r, str_of(&issue, "workspaceId"))? else { return Ok(Visible::empty()) };
+    // Its perms where it is filed: none inside a folder that shuts the reader out.
+    let level = perms_at(ctx, r, me.get(), &Place::of(&issue))?.issues;
+    if level < Level::View {
+        return Ok(Visible::empty());
+    }
+    let Some(issue) = check(&viewer, issue, &in_workspace) else { return Ok(Visible::empty()) };
+    let person = str_of(me.get(), "kind") == "human";
+    Ok(issue.zip(me).map(|(issue, _)| {
         json!({
             "blocking": REVIEW_BLOCKING,
             "canDecide": person && level >= Level::Edit,
@@ -1914,11 +1973,16 @@ pub fn reviews_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// devmode:issuePins: where an issue was pinned on a site, and its screenshots, which dev mode's port brings.
+// TS: hub/convex/devmode.ts:598
 pub fn issue_pins(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue_id = issue_args(a)?;
-    let Some((_, issue)) = readable_issue(ctx, r, &issue_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!({ "pins": [], "shots": [] })));
-    };
+    let none = || Ok(Visible::empty().map(|_: Value| json!({ "pins": [], "shots": [] })));
+    let Some(issue) = r.get(Table::Issues, &issue_id)? else { return none() };
+    let Some((viewer, me)) = seen_member(ctx, r, str_of(&issue, "workspaceId"))? else { return none() };
+    if !access(ctx, r, me.get()).can(&Place::of(&issue), Feature::Issues, Level::View)? {
+        return none();
+    }
+    let Some(issue) = check(&viewer, issue, &in_workspace) else { return none() };
     Ok(issue.map(|_| json!({ "pins": [], "shots": [] })))
 }
 
