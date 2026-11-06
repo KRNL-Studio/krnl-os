@@ -1184,7 +1184,7 @@ pub fn create(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct UpdateArgs {
+struct UpdateArgs {
     issue_id: String,
     #[serde(default, deserialize_with = "optional")]
     title: Option<String>,
@@ -1240,13 +1240,7 @@ fn status_change(issue_id: &str, status: &str, close_with_open_children: bool) -
 /// Changes an issue (issues.ts updateIssue). Each visible change is a line on its activity; `status_note` says what
 /// the line for a status change says instead of "moved it from … to …".
 // TS: hub/convex/issues.ts:687
-pub(crate) fn update_issue(
-    ctx: &Ctx,
-    w: &Write,
-    me: &Doc,
-    a: &UpdateArgs,
-    status_note: Option<String>,
-) -> AppResult<()> {
+fn update_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &UpdateArgs, status_note: Option<String>) -> AppResult<()> {
     let to_status = a.status.as_deref().map(status_arg).transpose()?;
     let found = w.get(Table::Issues, &a.issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
     let issue = found.ok_or_else(|| AppError::app("not_found", "No such issue"))?;

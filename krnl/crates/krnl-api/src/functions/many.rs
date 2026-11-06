@@ -76,7 +76,13 @@ mod tests {
 
     #[test]
     fn an_error_that_is_not_a_refusal_stops_the_change() {
-        let e = each_once(&ids(&["a", "b"]), "runs", |_| Err(AppError::Unported("x"))).unwrap_err();
+        let mut acted = Vec::new();
+        let e = each_once(&ids(&["a", "b"]), "runs", |id| {
+            acted.push(id.to_string());
+            Err(AppError::Unported("x"))
+        })
+        .unwrap_err();
         assert!(matches!(e, AppError::Unported("x")));
+        assert_eq!(acted, ["a"], "nothing after it is done");
     }
 }

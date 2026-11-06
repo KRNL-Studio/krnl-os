@@ -139,8 +139,9 @@ pub(crate) mod tests {
             self.0.read(|r| Ok(f(r))).unwrap().unwrap()
         }
 
+        /// Runs `f` as one change, rolled back if it fails, as a mutation's is.
         pub(crate) fn write<T>(&self, f: impl FnOnce(&Write) -> AppResult<T>) -> T {
-            self.0.write(|w| Ok(f(w))).unwrap().unwrap()
+            self.0.write(|w| f(w).map_err(anyhow::Error::from)).unwrap()
         }
 
         pub(crate) fn rows(&self, table: Table, field: &str, value: &str) -> Vec<Doc> {
