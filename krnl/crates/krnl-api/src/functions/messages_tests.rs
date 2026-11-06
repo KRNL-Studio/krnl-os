@@ -1,0 +1,475 @@
+//! hub/convex/messages.test.ts and messagesDeleteMany.test.ts, using the shared test world.
+//! The two setAccess tests wait for members:setAccess. The agent delete test waits for its agent actions.
+//! Room-code joins use the same membership and grant rows as World::join.
+
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::Doc;
+use serde_json::{json, Value};
+
+use super::world::{person, World};
+use crate::access::{unique, Perms};
+use crate::Identity;
+
+fn messages_world(name: &str) -> (World, String, String) {
+    let w = World::new(name);
+    let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+    let workspace = w.ok(&w.owner, "workspaces:get", json!({ "workspaceId": w.ws }));
+    let channel = workspace["channels"].as_array().unwrap().iter().find(|c| c["projectId"] == project).unwrap()["_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (w, project.as_str().unwrap().to_owned(), channel)
+}
+
+fn add_person(w: &World, letters: &str, role: &str) -> (Identity, String) {
+    let who = person(letters);
+    let user = w.ok(&who, "users:ensure", json!({}));
+    let id = w.put(
+        Table::Members,
+        json!({ "workspaceId": w.ws, "kind": "human", "userId": user, "name": who.name, "role": role }),
+    );
+    (who, id)
+}
+
+fn row(w: &World, table: Table, id: &str) -> Option<Doc> {
+    w.app.store.read(|r| r.get(table, id)).unwrap()
+}
+
+fn body(w: &World, id: &Value) -> Value {
+    row(w, Table::Messages, id.as_str().unwrap()).and_then(|m| m.get("body").cloned()).unwrap_or(Value::Null)
+}
+
+fn inbox(w: &World, who: &Identity) -> Vec<Value> {
+    w.ok(who, "inbox:list", json!({ "workspaceId": w.ws })).as_array().unwrap().clone()
+}
+
+fn kinds(items: &[Value]) -> Vec<&str> {
+    items.iter().map(|i| i["n"]["kind"].as_str().unwrap()).collect()
+}
+
+fn refusal<T>(answer: AppResult<T>, code: &str, text: &str) {
+    match answer {
+        Err(AppError::App { code: got_code, message }) => {
+            assert_eq!(got_code, code);
+            assert_eq!(message, text);
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("expected {code}: {text}"),
+    }
+}
+
+fn grant(w: &World, member: &str, project: &str) -> Option<Doc> {
+    w.app
+        .store
+        .read(|r| {
+            unique(r, Table::Grants, &[("memberId", json!(member)), ("projectId", json!(project))])
+                .map_err(anyhow::Error::from)
+        })
+        .unwrap()
+}
+
+// TS: messages.test.ts:24
+#[test]
+fn mentions_land_in_the_inbox_replies_reach_everyone_in_the_thread() {
+    let (w, _, _) = messages_world("mentions-and-replies");
+    let (priya, priya_id) = w.join("priya");
+    let root = w.ok(
+        &w.owner,
+        "messages:send",
+        json!({ "channelId": w.general, "body": format!("Can you look, <@{priya_id}>?") }),
+    );
+
+    let items = inbox(&w, &priya);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["n"]["kind"], "mention");
+    assert_eq!(items[0]["n"]["preview"], "Can you look, @Priya?");
+    assert_eq!(w.ok(&priya, "inbox:unreadCount", json!({ "workspaceId": w.ws })), 1);
+
+    w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "On it", "parentId": root }));
+    assert_eq!(kinds(&inbox(&w, &w.owner)), ["reply"]);
+
+    let thread = w.ok(&w.owner, "messages:thread", json!({ "rootId": root }));
+    assert_eq!(thread["root"]["message"]["replyCount"], 1);
+    assert_eq!(thread["root"]["names"][&priya_id], "Priya");
+    let page = w.ok(
+        &w.owner,
+        "messages:list",
+        json!({ "channelId": w.general, "paginationOpts": { "numItems": 10, "cursor": null } }),
+    );
+    assert_eq!(page["page"].as_array().unwrap().len(), 1);
+}
+
+// TS: messages.test.ts:46
+#[test]
+fn a_mention_of_someone_outside_the_workspace_is_ignored() {
+    let (w, _, _) = messages_world("outside-mention");
+    let other = person("stranger");
+    w.ok(&other, "users:ensure", json!({}));
+    let ws2 = w.ok(&other, "workspaces:create", json!({ "name": "Elsewhere" }));
+    let theirs = w.ok(&other, "workspaces:get", json!({ "workspaceId": ws2 }))["me"]["_id"].clone();
+    let id = w.ok(
+        &w.owner,
+        "messages:send",
+        json!({ "channelId": w.general, "body": format!("hi <@{}>", theirs.as_str().unwrap()) }),
+    );
+    let thread = w.ok(&w.owner, "messages:thread", json!({ "rootId": id }));
+    assert_eq!(thread["root"]["message"]["mentions"], json!([]));
+    assert_eq!(w.ok(&other, "inbox:list", json!({ "workspaceId": ws2 })), json!([]));
+}
+
+// TS: messages.test.ts:57
+#[test]
+fn view_only_guests_read_but_cannot_post_guests_cannot_see_other_rooms() {
+    let (w, vale, vale_chat) = messages_world("view-only-guest");
+    let (guest, guest_id) = add_person(&w, "client", "guest");
+    w.put(
+        Table::Grants,
+        json!({ "workspaceId": w.ws, "memberId": guest_id, "projectId": vale,
+                "perms": { "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" } }),
+    );
+    w.ok(&w.owner, "messages:send", json!({ "channelId": vale_chat, "body": "Welcome" }));
+    let page = w.ok(
+        &guest,
+        "messages:list",
+        json!({ "channelId": vale_chat, "paginationOpts": { "numItems": 10, "cursor": null } }),
+    );
+    assert_eq!(page["page"].as_array().unwrap().len(), 1);
+    assert_eq!(w.ok(&guest, "messages:channel", json!({ "channelId": vale_chat }))["canPost"], false);
+    assert!(w
+        .refused(&guest, "messages:send", json!({ "channelId": vale_chat, "body": "hi" }))
+        .contains("comment access to chat"));
+    assert_eq!(
+        w.ok(
+            &guest,
+            "messages:list",
+            json!({ "channelId": w.general, "paginationOpts": { "numItems": 10, "cursor": null } }),
+        )["page"],
+        json!([])
+    );
+    assert!(w.call(&guest, "messages:send", json!({ "channelId": w.general, "body": "hi" })).is_err());
+}
+
+// TS: messages.test.ts:70
+#[test]
+fn only_the_author_edits_admins_can_delete_a_root_with_replies_keeps_its_thread() {
+    let (w, _, _) = messages_world("author-and-admin");
+    let (priya, _) = w.join("priya");
+    let root = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "first" }));
+    w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "reply", "parentId": root }));
+    assert!(w.refused(&w.owner, "messages:edit", json!({ "id": root, "body": "x" })).contains("your own"));
+    w.ok(&priya, "messages:edit", json!({ "id": root, "body": "first, edited" }));
+    w.ok(&w.owner, "messages:remove", json!({ "id": root }));
+    let thread = w.ok(&w.owner, "messages:thread", json!({ "rootId": root }));
+    assert!(thread["root"]["message"]["body"].as_str().unwrap().contains("deleted"));
+    assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
+}
+
+// TS: messagesDeleteMany.test.ts:23
+#[test]
+fn a_person_deletes_several_of_their_own_messages_and_anyone_elses_are_skipped_saying_why_kob_148() {
+    let w = World::new("remove-many-own");
+    let (priya, _) = w.join("priya");
+    let mine = [
+        w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "one" })),
+        w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "two" })),
+    ];
+    let rohits = w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "not hers" }));
+    let gone = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "deleted already" }));
+    w.ok(&priya, "messages:remove", json!({ "id": gone }));
+
+    let r =
+        w.ok(&priya, "messages:removeMany", json!({ "workspaceId": w.ws, "ids": [mine[0], mine[1], rohits, gone] }));
+    assert_eq!(
+        r,
+        json!({ "deleted": 2, "skipped": [{ "id": rohits, "reason": "not yours" }, { "id": gone, "reason": "gone" }] })
+    );
+    assert_eq!(body(&w, &mine[0]), Value::Null);
+    assert_eq!(body(&w, &mine[1]), Value::Null);
+    assert_eq!(body(&w, &rohits), "not hers");
+
+    assert!(w
+        .refused(&priya, "messages:removeMany", json!({ "workspaceId": w.ws, "ids": vec![rohits; 101] }))
+        .contains("ids: delete at most 100"));
+}
+
+// TS: messagesDeleteMany.test.ts:42
+#[test]
+fn an_owner_deletes_anyones_and_a_root_with_replies_keeps_its_thread_unless_its_replies_go_too_kob_148() {
+    let w = World::new("remove-many-roots");
+    let (priya, _) = w.join("priya");
+    let hers = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "hers" }));
+    let root = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "a question" }));
+    w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "an answer", "parentId": root }));
+    let lone = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "another question" }));
+    let reply =
+        w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "its answer", "parentId": lone }));
+
+    assert_eq!(
+        w.ok(&w.owner, "messages:removeMany", json!({ "workspaceId": w.ws, "ids": [hers, root, lone, reply] })),
+        json!({ "deleted": 4, "skipped": [] })
+    );
+    assert_eq!(body(&w, &hers), Value::Null);
+    assert!(body(&w, &root).as_str().unwrap().contains("deleted"));
+    assert_eq!(w.ok(&w.owner, "messages:thread", json!({ "rootId": root }))["replies"].as_array().unwrap().len(), 1);
+    assert_eq!(body(&w, &lone), Value::Null);
+    assert_eq!(
+        w.ok(&w.owner, "messages:removeMany", json!({ "workspaceId": w.ws, "ids": [root] })),
+        json!({ "deleted": 0, "skipped": [{ "id": root, "reason": "already deleted" }] })
+    );
+}
+
+#[test]
+fn share_mention_is_refused_for_a_non_admin() {
+    let (w, _, channel) = messages_world("share-non-admin");
+    let (priya, _) = w.join("priya");
+    let (_, client) = add_person(&w, "client", "guest");
+    let id = w.ok(&priya, "messages:send", json!({ "channelId": channel, "body": format!("Hi <@{client}>") }));
+    refusal(
+        w.call(&priya, "messages:shareMention", json!({ "messageId": id, "memberId": client })),
+        "forbidden",
+        "Only an owner or admin can choose who sees a channel",
+    );
+}
+
+#[test]
+fn share_mention_is_refused_when_the_message_does_not_mention_them() {
+    let (w, _, channel) = messages_world("share-unmentioned");
+    let (_, client) = add_person(&w, "client", "guest");
+    let id = w.ok(&w.owner, "messages:send", json!({ "channelId": channel, "body": "Hello" }));
+    refusal(
+        w.call(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client })),
+        "bad_request",
+        "That message does not mention them",
+    );
+}
+
+#[test]
+fn share_mention_grants_chat_and_an_inbox_item_to_a_person_outside_the_projects_chat() {
+    let (w, project, channel) = messages_world("share-new-grant");
+    let (client, client_id) = add_person(&w, "client", "guest");
+    let sent = w.ok(
+        &w.owner,
+        "messages:deliver",
+        json!({ "channelId": channel, "body": format!("<@{client_id}> please look"), "needsReply": true }),
+    );
+    assert_eq!(sent["notTold"], json!([{ "id": client_id, "name": "Client", "canShare": true }]));
+    assert_eq!(sent["nobodyTold"], true);
+    assert!(inbox(&w, &client).is_empty());
+    assert!(grant(&w, &client_id, &project).is_none());
+
+    assert_eq!(
+        w.ok(&w.owner, "messages:shareMention", json!({ "messageId": sent["id"], "memberId": client_id })),
+        Value::Null
+    );
+    let g = grant(&w, &client_id, &project).unwrap();
+    assert_eq!(g["workspaceId"], w.ws);
+    assert_eq!(g["memberId"], client_id);
+    assert_eq!(g["projectId"], project);
+    assert_eq!(
+        g["perms"],
+        json!({ "chat": "comment", "issues": "none", "docs": "none", "boards": "none", "agents": "none" })
+    );
+    assert!(!row(&w, Table::Messages, sent["id"].as_str().unwrap()).unwrap().contains_key("noOneAsked"));
+    let items = inbox(&w, &client);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["n"]["kind"], "question");
+    assert_eq!(items[0]["n"]["actorId"], w.me);
+    assert_eq!(items[0]["n"]["title"], "Rohit mentioned you in Vale");
+    assert_eq!(items[0]["n"]["preview"], "@Client please look");
+    assert_eq!(items[0]["n"]["messageId"], sent["id"]);
+    assert_eq!(items[0]["n"]["channelId"], channel);
+    assert_eq!(w.ok(&client, "messages:channel", json!({ "channelId": channel }))["canPost"], true);
+}
+
+#[test]
+fn share_mention_keeps_other_grant_levels_and_opens_each_restricted_folder() {
+    let (w, project, channel) = messages_world("share-existing-grant");
+    let (client, client_id) = add_person(&w, "client", "guest");
+    let perms = json!({ "chat": "none", "issues": "edit", "docs": "view", "boards": "comment", "agents": "none" });
+    let g = w.put(
+        Table::Grants,
+        json!({ "workspaceId": w.ws, "memberId": client_id, "projectId": project, "perms": perms }),
+    );
+    let outer = w.put(
+        Table::Folders,
+        json!({ "workspaceId": w.ws, "projectId": project, "name": "Outer", "order": 1, "restrictedTo": [w.me] }),
+    );
+    let inner = w.put(Table::Folders, json!({ "workspaceId": w.ws, "projectId": project, "parentId": outer, "name": "Inner", "order": 2, "restrictedTo": [w.me] }));
+    w.patch(Table::Channels, &channel, json!({ "folderId": inner }));
+    let id = w.ok(&w.owner, "messages:send", json!({ "channelId": channel, "body": format!("Hi <@{client_id}>") }));
+    w.ok(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client_id }));
+    let mut expected = perms;
+    expected["chat"] = json!("comment");
+    assert_eq!(grant(&w, &client_id, &project).unwrap()["_id"], g);
+    assert_eq!(row(&w, Table::Grants, &g).unwrap()["perms"], expected);
+    for folder in [&inner, &outer] {
+        assert_eq!(row(&w, Table::Folders, folder).unwrap()["restrictedTo"], json!([w.me, client_id]));
+    }
+    assert_eq!(inbox(&w, &client)[0]["n"]["preview"], "Hi @Client");
+    let mut view = expected;
+    view["chat"] = json!("view");
+    w.patch(Table::Grants, &g, json!({ "perms": view }));
+    w.ok(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client_id }));
+    assert_eq!(row(&w, Table::Grants, &g).unwrap()["perms"], view);
+    assert_eq!(row(&w, Table::Folders, &inner).unwrap()["restrictedTo"], json!([w.me, client_id]));
+}
+
+#[test]
+fn share_mention_waits_for_moves_only_when_a_folder_needs_opening_and_rolls_back_the_grant() {
+    let (w, project, channel) = messages_world("share-moving-folder");
+    let (client, client_id) = add_person(&w, "client", "guest");
+    let folder = w.put(
+        Table::Folders,
+        json!({ "workspaceId": w.ws, "projectId": project, "name": "Private", "order": 1, "restrictedTo": [w.me] }),
+    );
+    w.patch(Table::Channels, &channel, json!({ "folderId": folder }));
+    let id = w.ok(&w.owner, "messages:send", json!({ "channelId": channel, "body": format!("Hi <@{client_id}>") }));
+    for moving in ["moving", "movingIn"] {
+        w.patch(Table::Projects, &project, json!({ "moving": null, "movingIn": null }));
+        w.patch(Table::Projects, &project, json!({ moving: {} }));
+        refusal(
+            w.call(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client_id })),
+            "conflict",
+            "Docs, databases and boards are moving between projects here. Change its folders once they are there.",
+        );
+        assert!(grant(&w, &client_id, &project).is_none());
+        assert_eq!(row(&w, Table::Folders, &folder).unwrap()["restrictedTo"], json!([w.me]));
+        assert!(inbox(&w, &client).is_empty());
+    }
+    w.patch(Table::Folders, &folder, json!({ "restrictedTo": [w.me, client_id] }));
+    w.ok(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client_id }));
+    assert!(grant(&w, &client_id, &project).is_some());
+    assert_eq!(inbox(&w, &client).len(), 1);
+}
+
+#[test]
+fn share_mention_keeps_the_typescript_refusal_order_and_text() {
+    let (w, _, channel) = messages_world("share-refusals");
+    let (_, client) = add_person(&w, "client", "guest");
+    let id = w.ok(&w.owner, "messages:send", json!({ "channelId": channel, "body": format!("Hi <@{client}>") }));
+    w.patch(Table::Channels, &channel, json!({ "archivedAt": 1 }));
+    w.patch(Table::Messages, id.as_str().unwrap(), json!({ "mentions": [] }));
+    refusal(
+        w.call(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client })),
+        "bad_request",
+        "#general is archived. An owner or admin can restore it.",
+    );
+    w.patch(Table::Channels, &channel, json!({ "archivedAt": null }));
+    w.patch(Table::Messages, id.as_str().unwrap(), json!({ "mentions": [client], "deletedAt": 1 }));
+    refusal(
+        w.call(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client })),
+        "bad_request",
+        "That message does not mention them",
+    );
+    w.patch(Table::Messages, id.as_str().unwrap(), json!({ "deletedAt": null }));
+    w.patch(Table::Members, &client, json!({ "removed": true }));
+    refusal(
+        w.call(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client })),
+        "not_found",
+        "That person is not in this workspace",
+    );
+    w.patch(Table::Members, &client, json!({ "removed": null }));
+    let general = w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": format!("Hi <@{client}>") }));
+    refusal(
+        w.call(&w.owner, "messages:shareMention", json!({ "messageId": general, "memberId": client })),
+        "bad_request",
+        "Only a person can be let into a project’s channel from here. Change their access in Settings instead.",
+    );
+    let missing = krnl_core::id::new_id(Table::Folders);
+    w.patch(Table::Channels, &channel, json!({ "folderId": missing }));
+    refusal(
+        w.call(&w.owner, "messages:shareMention", json!({ "messageId": id, "memberId": client })),
+        "not_found",
+        "That channel’s folder is gone",
+    );
+}
+
+#[test]
+fn an_edit_tells_only_fresh_mentions_and_clears_no_one_asked() {
+    let w = World::new("edit-fresh-mentions");
+    let (priya, priya_id) = w.join("priya");
+    let sent =
+        w.ok(&w.owner, "messages:deliver", json!({ "channelId": w.general, "body": "Anyone?", "needsReply": true }));
+    assert_eq!(sent["nobodyTold"], true);
+    let clean = format!("Please <@{priya_id}> and <@{priya_id}>");
+    let reach = w.ok(&w.owner, "messages:edit", json!({ "id": sent["id"], "body": format!("  {clean}  ") }));
+    assert_eq!(reach, json!({ "notTold": [], "nobodyTold": false }));
+    let message = row(&w, Table::Messages, sent["id"].as_str().unwrap()).unwrap();
+    assert!(!message.contains_key("noOneAsked"));
+    assert_eq!(message["body"], clean);
+    assert_eq!(message["mentions"], json!([priya_id]));
+    let items = inbox(&w, &priya);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["n"]["kind"], "question");
+    assert_eq!(items[0]["n"]["preview"], "Please @Priya and @Priya");
+    assert_eq!(items[0]["n"]["title"], "Rohit mentioned you in #general");
+    w.ok(&w.owner, "messages:edit", json!({ "id": sent["id"], "body": clean }));
+    assert_eq!(inbox(&w, &priya).len(), 1);
+}
+
+#[test]
+fn mentions_and_questions_take_precedence_over_thread_reply_notices() {
+    let w = World::new("mention-question-reply-order");
+    let (priya, priya_id) = w.join("priya");
+    let root = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "Root" }));
+    w.ok(
+        &w.owner,
+        "messages:send",
+        json!({ "channelId": w.general, "parentId": root, "body": format!("<@{priya_id}> <@{priya_id}>") }),
+    );
+    assert_eq!(kinds(&inbox(&w, &priya)), ["mention"]);
+    w.ok(
+        &w.owner,
+        "messages:send",
+        json!({ "channelId": w.general, "parentId": root, "body": "A question?", "needsReply": true }),
+    );
+    let items = inbox(&w, &priya);
+    assert_eq!(kinds(&items), ["question", "mention"]);
+    assert_eq!(items[0]["n"]["title"], "Rohit asked a question in #general");
+    assert_eq!(items[0]["n"]["preview"], "A question?");
+    assert!(inbox(&w, &w.owner).is_empty());
+}
+
+#[test]
+fn an_agents_mention_can_reach_a_sibling_session_but_never_its_own() {
+    let w = World::new("mention-sibling-session");
+    let agent = w.add_agent("codex@mac");
+    let key = w.put(Table::ApiKeys, json!({ "workspaceId": w.ws, "label": "mac", "tokenHash": "test-hash", "hint": "x", "perms": Perms::ALL_EDIT, "createdBy": w.me, "revoked": false }));
+    w.patch(Table::Members, &agent, json!({ "agent": { "runtime": "local", "createdBy": w.me, "keyId": key } }));
+    w.put(Table::Grants, json!({ "workspaceId": w.ws, "memberId": agent, "perms": Perms::ALL_EDIT }));
+    let one = w.put(
+        Table::LiveSessions,
+        json!({ "workspaceId": w.ws, "agentId": agent, "handle": "aaaa", "lastSeenAt": super::now_ms() }),
+    );
+    let two = w.put(
+        Table::LiveSessions,
+        json!({ "workspaceId": w.ws, "agentId": agent, "handle": "bbbb", "lastSeenAt": super::now_ms() }),
+    );
+    let member = row(&w, Table::Members, &agent).unwrap();
+    let ctx = crate::rpc::Ctx::new(&w.app, &w.owner);
+    for handle in ["aaaa", "bbbb", "bbbbx", "bbbb_"] {
+        w.app
+            .store
+            .write(|db| {
+                super::chat::post_message(
+                    &ctx,
+                    db,
+                    &member,
+                    super::chat::PostArgs {
+                        channel_id: w.general.clone(),
+                        body: format!("<@{agent}>#{handle}"),
+                        session_id: Some(one.clone()),
+                        ..Default::default()
+                    },
+                )
+                .map(|_| ())
+                .map_err(anyhow::Error::from)
+            })
+            .unwrap();
+    }
+    let n = w.app.store.read(|r| r.first(Table::Notifications, &[("recipientId", json!(agent))])).unwrap().unwrap();
+    assert_eq!(n["sessionId"], two);
+    assert_eq!(n["kind"], "mention");
+    assert_eq!(n["preview"], "@codex@mac#bbbb");
+    assert_eq!(w.app.store.read(|r| r.count(Table::Notifications, &[("recipientId", json!(agent))])).unwrap(), 1);
+}

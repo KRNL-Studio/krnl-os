@@ -36,6 +36,9 @@ mod duplicates;
 mod inbox;
 mod issues;
 mod presence;
+
+#[cfg(test)]
+mod messages_tests;
 #[cfg(test)]
 mod threads;
 #[cfg(test)]
