@@ -181,7 +181,7 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
         a.store.read(|r| {
             let ctx = rpc::Ctx::new(&a, &caller);
             let Some(user) = ctx.user(r).map_err(|e| anyhow::anyhow!("{e}"))? else { return Ok(None) };
-            let viewer = functions::access::viewer_of(r, &user).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let viewer = crate::access::viewer_of(r, &user).map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(Some((viewer.user_id.clone(), viewer.memberships.keys().cloned().collect::<Vec<_>>())))
         })
     })

@@ -25,11 +25,16 @@ const PASS_SECONDS: u64 = 600;
 pub struct Claims {
     pub user: Option<String>,
     pub workspaces: BTreeMap<String, bool>,
+    /// When the pass runs out, in seconds. An open socket hears nothing on it after that, so someone
+    /// removed, or whose account is waiting to be deleted, stops hearing a workspace once the pass
+    /// they had runs out. The app asks for a new pass before then (hub/src/backend/client.ts).
+    pub exp: u64,
 }
 
 impl Claims {
     fn may_hear(&self, topic: &str) -> bool {
-        home_of_topic(topic).is_some_and(|home| may_hear(home, self.user.as_deref(), &self.workspaces))
+        self.exp > now()
+            && home_of_topic(topic).is_some_and(|home| may_hear(home, self.user.as_deref(), &self.workspaces))
     }
 
     /// Only presence topics take broadcasts from windows.
@@ -75,14 +80,15 @@ pub fn verify(secret: &[u8], token: &str) -> Option<Claims> {
         return None;
     }
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()?;
-    if claims["atlas"] != "1" || claims["exp"].as_u64()? <= now() {
+    let exp = claims["exp"].as_u64()?;
+    if claims["atlas"] != "1" || exp <= now() {
         return None;
     }
     let workspaces = claims["atlas_workspaces"]
         .as_object()
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_bool() == Some(true))).collect())
         .unwrap_or_default();
-    Some(Claims { user: claims["atlas_user"].as_str().map(str::to_owned), workspaces })
+    Some(Claims { user: claims["atlas_user"].as_str().map(str::to_owned), workspaces, exp })
 }
 
 static SOCKETS: AtomicU64 = AtomicU64::new(1);
@@ -309,6 +315,10 @@ mod tests {
         assert!(!c.may_send("atlas-ww1-abc"));
         assert!(!c.may_hear("atlas-ww2-abc"));
         assert!(verify(&[4u8; 32], token).is_none());
+        // On a socket that keeps it past its time, the pass hears and sends nothing.
+        let ran_out = Claims { exp: now() - 1, ..c };
+        assert!(!ran_out.may_hear("atlas-ww1-abc"));
+        assert!(!ran_out.may_send("atlas-pw1-abc"));
         let mut forged = token.to_string();
         forged.push('x');
         assert!(verify(&secret, &forged).is_none());

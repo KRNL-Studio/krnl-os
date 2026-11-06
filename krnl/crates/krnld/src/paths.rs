@@ -44,6 +44,20 @@ impl Dirs {
     }
 }
 
+/// Opens `file` (made if need be, this user's alone) and waits until this process holds its
+/// lock, which lasts until the file is closed.
+#[cfg(unix)]
+pub fn lock(file: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let held = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(file)?;
+    // SAFETY: flock(2) on a descriptor we own; the lock goes when `held` is closed.
+    if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(held)
+}
+
 #[cfg(unix)]
 pub fn uid() -> u32 {
     // SAFETY: getuid(2) cannot fail and touches no memory.

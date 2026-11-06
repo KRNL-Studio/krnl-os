@@ -32,6 +32,36 @@ pub fn remove_soon(dir: &std::path::Path) {
     }
 }
 
+/// Whether this machine's service manager takes a service from this user, so the service tests
+/// can run, saying why not when it does not. A CI Mac has to: it is where launchd is proven.
+pub fn service_manager_here() -> bool {
+    match krnld::service::manager() {
+        Ok(()) => true,
+        Err(e) => {
+            let must = cfg!(target_os = "macos") && std::env::var_os("CI").is_some();
+            assert!(!must, "the Mac runner has to prove the launchd service, but launchd does not answer: {e:#}");
+            eprintln!("this machine's service manager does not answer, so the service tests do not run: {e:#}");
+            false
+        }
+    }
+}
+
+/// Uninstalls the service named `.0` when the test ends, pass or fail.
+pub struct Uninstall(pub String);
+
+impl Drop for Uninstall {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_krnld"))
+            .args(["service", "uninstall", "--name", &self.0])
+            .output();
+    }
+}
+
+/// A service name of a test's own, which no service already on the machine has.
+pub fn service_name(what: &str) -> String {
+    format!("krnld-test-{what}-{}-{:x}", std::process::id(), rand_u64() & 0xffff_ffff)
+}
+
 /// A new folder name under the system's temporary folder.
 pub fn temp_dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("krnld-{name}-{}-{:x}", std::process::id(), rand_u64()))

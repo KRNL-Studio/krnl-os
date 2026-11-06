@@ -54,6 +54,20 @@ The desktop app, with two windows on one database (build the UI first):
 cargo run -p krnl-desktop -- --windows 2
 ```
 
+The packages, as the Desktop release workflow builds them (`.github/workflows/krnl-release.yml`):
+a `.deb` and an AppImage on Ubuntu 22.04, and one `.dmg` holding the Apple silicon and Intel builds.
+Each is then installed on a clean runner and opened with `tools/smoke.mjs --installed`, and the
+pictures of its window are kept with the run. A tag `desktop-v*` runs it, as does a pull request that
+changes `tauri.conf.json`, the icons or the workflow, or Actions, Desktop release, Run workflow. The
+`.dmg` is signed ad hoc and not notarised until there is an Apple Developer account, so a Mac that
+downloaded it refuses the first launch: open it once, then System Settings, Privacy & Security,
+Open Anyway. Locally, on Linux:
+
+```bash
+(cd ../hub && npm run build:desktop)
+(cd crates/krnl-desktop && npx --yes @tauri-apps/cli@2.12.4 build --bundles deb,appimage)
+```
+
 The core alone, for a browser or the tools below. It prints its address and token; open
 `<url>/#krnl=<token>` in a browser:
 
@@ -116,5 +130,19 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   On the Mac runner it runs on main, from Actions on demand, on every pull request that changes
   `crates/krnl-desktop/` or `crates/krnl-keys/` (the shell and the keychain, where a Mac breaks
   first), and on pull requests labelled `mac smoke`.
+
+  `--installed` checks a package instead, a release build without the feature: it opens the app once
+  on a new database, waits for the first answer, and with `--shot FILE` saves a picture of the window.
+  The app keeps its key under the usual `default` profile, which on Linux is the throwaway keyring.
 - `tools/memory.mjs` sums the memory of a process and everything it started (the core and its
   WebKit processes), counting shared pages once.
+- `tools/export/export.mts` exports one workspace from a KRNL OS Postgres database (the hosted backend)
+  to a file the desktop app imports (KOB-190, moving in). It only reads, in one read-only snapshot.
+  From `hub/`: `KRNL_EXPORT_DATABASE_URL=... node --import tsx ../krnl/tools/export/export.mts
+  --workspace ID --out FILE [--schema atlas]`. A database not on this machine also needs `--remote`.
+  It carries every row the cascade map (`hub/convex/lib/purge.ts`) puts in a workspace export, found
+  along every link and not read under anyone's access, without the fields the map never exports; the
+  members' names, emails and avatars; each page's editor copy; and the stored files with their bytes.
+  The file is gzipped JSON Lines, and its footer counts every table in the database, here and there.
+  `tools/export/test.sh DIR` is its test: on the verify instance it seeds two workspaces, exports
+  both, and checks every row and byte against the database.
