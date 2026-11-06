@@ -27,8 +27,10 @@ mod many;
 mod notify;
 mod run_limits;
 mod run_policy;
+mod runs;
 mod scan;
 mod session_route;
+mod sessions;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
@@ -86,10 +88,11 @@ const MODULES: &[Functions] = &[
     issues::FUNCTIONS,
     presence::FUNCTIONS,
     run_limits::FUNCTIONS,
+    runs::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] = &[agents::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[agents::JOBS, inbox::JOBS, runs::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.
