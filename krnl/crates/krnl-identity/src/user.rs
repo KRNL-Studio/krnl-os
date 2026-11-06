@@ -40,6 +40,8 @@ impl UserKeys {
         (UserKeys::from_words(&words), words)
     }
 
+    /// The user key the words make. The caller signs what it needs (a first entry, a join, a
+    /// recovery) and drops it at once; nothing may store it.
     pub fn from_words(words: &RecoveryWords) -> UserKeys {
         UserKeys { sign: SignSecret::from_seed(&derive(words.entropy().as_ref(), SIGN)) }
     }

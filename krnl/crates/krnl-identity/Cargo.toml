@@ -1,6 +1,6 @@
 [package]
 name = "krnl-identity"
-description = "Who a device and a person are in KRNL OS, with no KRNL server: device keys from a root the OS keychain holds, a person's user key from 24 recovery words, and the user key wrapped to that person's devices."
+description = "Who a device and a person are in KRNL OS, with no KRNL server: device keys from a root the OS keychain holds, and a person's user key from 24 recovery words, which no device keeps."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
