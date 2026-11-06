@@ -1,0 +1,108 @@
+//! The order an object's keys came in. JavaScript keeps it, and a refusal that names several
+//! arguments names them in that order (`unknownArguments`); the core reads JSON into sorted maps.
+
+use std::fmt;
+
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+/// The keys of the object at `path` in the JSON text `raw`, in the order they were sent, or None when
+/// there is no object there (or the text is not JSON). A key sent twice is kept where JSON.parse keeps
+/// it: at its first place, as JavaScript's objects keep a key where it was first set.
+pub fn keys_in_order(raw: &[u8], path: &[&str]) -> Option<Vec<String>> {
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let found = Seek { path }.deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    found
+}
+
+struct Seek<'p> {
+    path: &'p [&'p str],
+}
+
+impl<'de> DeserializeSeed<'de> for Seek<'_> {
+    type Value = Option<Vec<String>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Seek<'_> {
+    type Value = Option<Vec<String>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut keys: Vec<String> = Vec::new();
+        // JSON.parse keeps the last value of a key sent twice; so does the descent here.
+        let mut found = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match self.path.split_first() {
+                Some((first, rest)) if *first == key => found = map.next_value_seed(Seek { path: rest })?,
+                Some(_) => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        Ok(if self.path.is_empty() { Some(keys) } else { found })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_come_in_the_order_they_were_sent() {
+        let raw = br#"{"params":{"name":"issues","arguments":{"label":"x","folderz":"y","sort":"z","a":1}}}"#;
+        assert_eq!(keys_in_order(raw, &["params", "arguments"]).unwrap(), ["label", "folderz", "sort", "a"]);
+        assert_eq!(keys_in_order(raw, &[]).unwrap(), ["params"]);
+    }
+
+    #[test]
+    fn no_object_there_is_none() {
+        assert_eq!(keys_in_order(br#"{"params":{"arguments":[1,{"a":1}]}}"#, &["params", "arguments"]), None);
+        assert_eq!(keys_in_order(br#"{"params":{}}"#, &["params", "arguments"]), None);
+        assert_eq!(keys_in_order(br#"{"params":{"arguments":{}}"#, &["params", "arguments"]), None);
+        assert_eq!(keys_in_order(b"[]", &[]), None);
+    }
+
+    #[test]
+    fn a_key_sent_twice_keeps_its_first_place_and_its_last_value() {
+        assert_eq!(keys_in_order(br#"{"b":1,"a":2,"b":3}"#, &[]).unwrap(), ["b", "a"]);
+        let raw = br#"{"args":{"x":1},"args":{"z":1,"y":2}}"#;
+        assert_eq!(keys_in_order(raw, &["args"]).unwrap(), ["z", "y"]);
+    }
+}
