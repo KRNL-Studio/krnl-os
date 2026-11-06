@@ -12,18 +12,19 @@ mod checklist;
 mod names;
 mod reads;
 mod runner;
-mod shapes;
+pub(crate) mod shapes;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
 use krnl_store::{Doc, Read, Write};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 pub use args::Args;
 use caller::{agent_for, caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
-pub(crate) use caller::{agent_key_label, read_only};
+pub(crate) use caller::{agent_key_label, existing_agent, read_only};
 pub(crate) use shapes::template;
 
+use super::js::{js_number, js_number_text};
 use crate::access::{in_workspace, viewer_for};
 use crate::rpc::Ctx;
 
@@ -228,6 +229,28 @@ pub fn handle_call(
         Action::Write(f) => f(ctx, w, &me, &args, &verified),
         Action::Unported(what) => Err(AppError::Unported(what)),
     }
+}
+
+/// What the live feed asks `messages` for (TS feedMessages's `a`).
+pub(crate) struct Feed<'a> {
+    pub project: Option<&'a str>,
+    pub since: f64,
+    pub limit: f64,
+    pub max_text: f64,
+}
+
+/// Board messages for the live feed (agentLive.ts), with the same access rules as `messages`.
+/// TS: agentApi.ts:3137 feedMessages
+pub(crate) fn feed_messages(ctx: &Ctx, r: &Read, me: &Doc, a: &Feed) -> AppResult<Visible<Value>> {
+    let mut args = Args::new();
+    if let Some(p) = a.project {
+        args.insert("project".into(), json!(p));
+    }
+    // `String(a.since)`, which `messages` reads back as a time.
+    args.insert("since".into(), json!(js_number_text(a.since)));
+    args.insert("limit".into(), js_number(a.limit));
+    args.insert("max_text".into(), js_number(a.max_text));
+    reads::messages(ctx, r, me, &args)
 }
 
 /// The viewer an agent's answers are shown to, and the agent itself as the first thing it may see.
