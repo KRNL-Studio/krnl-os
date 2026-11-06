@@ -34,8 +34,17 @@ fn blocks_become_todays_document_or_todays_refusal() {
         match blocks_node(&case["blocks"]) {
             Ok(doc) => {
                 assert!(case["error"].is_null(), "{name}: today refuses with {}", case["error"]);
-                assert_eq!(doc.to_json_string(), case["pmString"].as_str().unwrap(), "{name}: document");
-                let blocks = Value::Array(document_blocks(&doc).unwrap());
+                let mut pm = doc.to_json_string();
+                let mut blocks = Value::Array(document_blocks(&doc).unwrap());
+                if case["blocks"] == json!([]) {
+                    // An empty document gets one paragraph with a fresh random id, here as today.
+                    let ours = blocks[0]["id"].as_str().unwrap().to_owned();
+                    let theirs = case["blocksOut"][0]["id"].as_str().unwrap();
+                    assert_eq!(uuid::Uuid::parse_str(&ours).unwrap().get_version_num(), 4, "{name}: id");
+                    pm = pm.replace(&ours, theirs);
+                    blocks[0]["id"] = json!(theirs);
+                }
+                assert_eq!(pm, case["pmString"].as_str().unwrap(), "{name}: document");
                 assert_eq!(blocks, case["blocksOut"], "{name}: blocks read back");
             }
             Err(e) => assert_eq!(Some(message(e).as_str()), case["error"].as_str(), "{name}: refusal"),
@@ -70,7 +79,8 @@ fn documents_round_trip_through_yjs_in_y_prosemirrors_layout() {
         }
         let name = case["name"].as_str().unwrap();
         let pm = case["pmString"].as_str().unwrap();
-        let doc = blocks_node(&case["blocks"]).unwrap();
+        // Today's document itself, so a fresh random id (the empty document's) is today's too.
+        let doc = parse_document(pm).unwrap();
 
         let ours = YDoc::new(1);
         ours.write(&doc, &mut Mapping::default());
