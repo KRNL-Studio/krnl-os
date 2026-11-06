@@ -2870,6 +2870,7 @@ dependencies = [
  "hmac 0.12.1",
  "krnl-core",
  "krnl-keys",
+ "krnl-mcp",
  "krnl-store",
  "p256 0.13.2",
  "rand 0.8.8",
@@ -2935,6 +2936,18 @@ dependencies = [
  "hex",
  "keyring",
  "rand 0.8.8",
+]
+
+[[package]]
+name = "krnl-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

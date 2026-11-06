@@ -21,6 +21,19 @@ export const by = (person, s) => [...s.slice(0, 5), person];
 export const signIn = (person) =>
   by(person, m('users:ensure', (s) => ({ name: s.caller.name, email: s.caller.email }), `signedIn:${person}`));
 
+/** One call to the agent API as an agent makes it: POST /api/agent { agent, action, args }, with the
+ *  key `args(state)` names as a bearer. `args(s)` gives { key, agent, args }; with no key, none is
+ *  sent. Counted under agentApi, and compared as { status, body }. */
+export const agent = (action, args, keep, pick) => step('agent', `agentApi:${action}`, args, keep, pick);
+/** One JSON-RPC request to the MCP server (POST /api/mcp), without a handshake, as a current client
+ *  sends it: `params(s)` gives { key, agent, params }, `agent` going as X-Atlas-Agent. Counted under
+ *  mcp, and compared as { status, body }, with a tool's JSON text compared as JSON. */
+export const mcp = (method, params, keep, pick) => step('mcp', `mcp:${method}`, params, keep, pick);
+/** A kept step that one side may fail: its answers are compared like any other instead of stopping the
+ *  run, and its value is kept only where it succeeded. Later steps then send what they have, and the
+ *  differences say where a side fell short (an agent key the core cannot make yet, say). */
+export const mayFail = (s) => [s[0], s[1], s[2], `?${s[3]}`, ...s.slice(4)];
+
 /** The TypeScript module a function belongs to: `issues` for `issues:create`. */
 export const moduleOf = (path) => path.split(':')[0];
 
@@ -114,6 +127,9 @@ export const NO_MESSAGE = missing(10010);
 const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt']);
 const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
 const ID_IN_TEXT = /(?<![0-9a-z])[0-9a-hjkmnp-tv-z]{32}(?![0-9a-z])/g;
+const AGENT_KEY = /^atlas_[A-Za-z0-9_-]{43}$/;
+// A time an agent's answer gives as text (`toISOString`).
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 
 /** Ids in the order this side first gave them, per table number. */
 export function namer() {
@@ -163,6 +179,8 @@ function normalise(value, name, key) {
   if (key === 'tokenIdentifier' && typeof value === 'string') return '<sign-in>';
   // A cursor is opaque and made of ids and times.
   if (key === 'continueCursor' && typeof value === 'string' && value !== '_end_cursor' && value !== '') return '<cursor>';
+  // An agent key (keys.ts `newSecret`), made at random.
+  if (typeof value === 'string' && AGENT_KEY.test(value)) return '<agent key>';
   if (isId(value)) return name(value);
   // Ids inside text: a mention (`<@id>`) in a body or a preview. Only a whole word naming a table
   // listed above counts, so a run of 32 letters in a body stays as it is.
@@ -187,6 +205,35 @@ export function answerOf(result, name, path) {
   }
   if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
   return out;
+}
+
+/** An agent's view of a value: times given as text put aside, and keys sorted. Today's backend writes an
+ *  answer's keys in the order the code set them and the core writes them sorted (serde_json), which an
+ *  agent reading JSON cannot tell apart, so their order is not compared. */
+function agentView(value) {
+  if (Array.isArray(value)) return value.map(agentView);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value).sort()) out[k] = agentView(value[k]);
+    return out;
+  }
+  if (typeof value === 'string' && ISO_TIME.test(value)) return '<time>';
+  return value;
+}
+
+/** An agent step's answer ({ status, body }), normalised as `answerOf` does a call's. An MCP tool's
+ *  answer is JSON written as text, which is compared as the JSON it says. */
+export function agentAnswerOf(result, name, path) {
+  const body = structuredClone(result.body);
+  for (const c of body?.result?.content ?? []) {
+    if (c?.type !== 'text' || typeof c.text !== 'string') continue;
+    try {
+      c.text = JSON.parse(c.text);
+    } catch {
+      // Plain text: compared as it is.
+    }
+  }
+  return answerOf({ status: result.status, body: agentView(body) }, name, path);
 }
 
 /** The tables a call's live-update topics name, which should match even though the topics cannot. */
