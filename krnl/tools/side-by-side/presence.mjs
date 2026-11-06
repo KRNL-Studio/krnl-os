@@ -1,11 +1,15 @@
-/* presence: a room's ticket, and a room that is not a workspace. */
+/* presence: a room's ticket, and the rooms a caller gets none for. A board's room waits for boards
+   (T7): the core answers presence:boardRoom with "not in the desktop app yet". */
 
-import { by, q, signIn } from './lib.mjs';
+import { by, missing, NO_PROJECT, q, signIn } from './lib.mjs';
 
 export default [
   q('presence:room', (s) => ({ roomId: s.ws })),
   q('presence:room', () => ({ roomId: 'nonsense' })),
-  // Someone in no workspace gets no ticket to its room.
-  signIn('out'),
-  by('out', q('presence:room', (s) => ({ roomId: s.ws }))),
+  q('presence:room', () => ({ roomId: NO_PROJECT })),
+  q('presence:room', () => ({ roomId: missing(10017) })),
+  q('presence:room', () => ({ roomId: 7 })),
+  q('presence:room', () => ({})),
+  signIn('pia'),
+  by('pia', q('presence:room', (s) => ({ roomId: s.ws }))),
 ];
