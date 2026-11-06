@@ -21,6 +21,10 @@ mod agent_limits;
 mod agents;
 mod boot;
 mod chat;
+mod many;
+mod notify;
+mod scan;
+mod session_route;
 
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
