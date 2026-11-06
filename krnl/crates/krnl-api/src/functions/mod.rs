@@ -25,6 +25,7 @@ mod channels;
 mod chat;
 pub(crate) mod client_errors;
 mod many;
+mod mcp_oauth;
 mod notify;
 mod scan;
 mod session_route;

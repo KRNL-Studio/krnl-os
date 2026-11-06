@@ -47,6 +47,7 @@ mod agent_api;
 mod client_errors;
 mod inbox;
 mod live_sessions;
+mod mcp_oauth;
 mod scheduler;
 mod slice;
 
@@ -81,6 +82,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &live_sessions::SCHEMA,
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
+    &mcp_oauth::SCHEMA,
 ];
 
 /// Every Convex index any module declares.

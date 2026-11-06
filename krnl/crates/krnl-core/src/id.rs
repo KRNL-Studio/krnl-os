@@ -46,6 +46,8 @@ tables! {
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",
+    McpGrants = 10106 => "mcpGrants",
+    McpTokens = 10108 => "mcpTokens",
     Members = 10009 => "members",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
