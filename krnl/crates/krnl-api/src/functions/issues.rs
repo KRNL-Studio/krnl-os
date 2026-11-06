@@ -985,7 +985,7 @@ fn valid_assignee(
         .filter(|m| str_of(m, "workspaceId") == str_of(project, "workspaceId") && !removed(m));
     let m = found.ok_or_else(|| bad("That person is not in this workspace"))?;
     let name = str_of(&m, "name");
-    if is_set(&m, "archivedAt") {
+    if truthy(m.get("archivedAt")) {
         return Err(bad(format!("{name} is archived. Restore it on the Agents page to give it work.")));
     }
     let theirs = access(ctx, r, &m);

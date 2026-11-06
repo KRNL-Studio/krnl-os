@@ -11,7 +11,7 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Order, Read};
 use serde_json::json;
 
-use super::{id, member_of, removed, take, text};
+use super::{id, member_of, removed, take, text, truthy};
 use crate::rpc::Ctx;
 
 fn role_of(m: &Doc) -> Role {
@@ -28,9 +28,13 @@ fn membership(m: &Doc) -> (String, Membership) {
     (workspace, Membership { member_id: id(m).to_owned(), role: role_of(m) })
 }
 
-/// A user and every workspace they are in (not removed), for the live topics they may hear.
+/// A user and every workspace they are in (not removed), for the live topics they may hear. An
+/// account waiting to be deleted is in none, as `member_of` lets it into none.
 pub fn viewer_of(r: &Read, user: &Doc) -> AppResult<Viewer> {
     let user_id = id(user).to_owned();
+    if truthy(user, "deletion") {
+        return Ok(Viewer { user_id, memberships: HashMap::new() });
+    }
     // Every membership of one person: the walk is bounded by how many workspaces they are in.
     let rows = take(r.scan(Table::Members, &[("userId", json!(user_id))], Order::Asc, None)?, 1000, |m| !removed(m));
     Ok(Viewer { user_id, memberships: rows.iter().map(membership).collect() })
