@@ -18,6 +18,7 @@ pub mod people;
 mod agent_api;
 mod agent_dispatch;
 mod agent_limits;
+mod agent_live;
 mod agents;
 mod boot;
 mod channels;
@@ -82,6 +83,7 @@ pub type Functions = &'static [(&'static str, Run)];
 pub type Jobs = &'static [(&'static str, Job)];
 
 const MODULES: &[Functions] = &[
+    agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     boot::FUNCTIONS,
     channels::FUNCTIONS,
@@ -110,6 +112,11 @@ pub const PERIODIC: &[&str] = &[];
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {
     MODULE_JOBS.iter().flat_map(|m| m.iter()).find(|(p, _)| *p == path).map(|(_, j)| *j)
+}
+
+/// The paths of the jobs that are mutations, for the scheduler.
+pub fn mutation_jobs() -> impl Iterator<Item = &'static str> {
+    MODULE_JOBS.iter().flat_map(|m| m.iter()).filter(|(_, j)| matches!(j, Job::Mutation(_))).map(|(p, _)| *p)
 }
 
 fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
