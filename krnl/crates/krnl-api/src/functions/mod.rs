@@ -18,13 +18,18 @@ pub mod people;
 mod agent_api;
 mod agent_dispatch;
 mod agent_limits;
+mod agent_live;
 mod agents;
 mod boot;
 mod channels;
 mod chat;
 pub(crate) mod client_errors;
+mod history;
+mod history_web;
 mod many;
 mod notify;
+mod run_limits;
+mod run_policy;
 mod scan;
 mod session_route;
 
@@ -34,7 +39,9 @@ pub use agent_dispatch::router as agent_router;
 pub(crate) use chat::is_deleted;
 mod duplicates;
 mod inbox;
+mod issue_views;
 mod issues;
+mod link_preview;
 mod presence;
 #[cfg(test)]
 mod threads;
@@ -76,25 +83,38 @@ pub type Functions = &'static [(&'static str, Run)];
 pub type Jobs = &'static [(&'static str, Job)];
 
 const MODULES: &[Functions] = &[
+    agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     boot::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    history::FUNCTIONS,
+    history_web::FUNCTIONS,
     inbox::FUNCTIONS,
+    issue_views::FUNCTIONS,
     issues::FUNCTIONS,
+    link_preview::FUNCTIONS,
     presence::FUNCTIONS,
+    run_limits::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] = &[agents::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] =
+    &[agents::JOBS, client_errors::JOBS, history::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
-/// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.
-pub const PERIODIC: &[&str] = &[];
+/// (hub/server/handler.ts:415), by path, in its order. Each is in a module's `JOBS`, added by that
+/// module's owner. Still to come: `releaseFeeds:sweep` before the digest, `issueAging:digest` after.
+pub const PERIODIC: &[&str] = &["clientErrors:digest"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {
     MODULE_JOBS.iter().flat_map(|m| m.iter()).find(|(p, _)| *p == path).map(|(_, j)| *j)
+}
+
+/// The paths of the jobs that are mutations, for the scheduler.
+pub fn mutation_jobs() -> impl Iterator<Item = &'static str> {
+    MODULE_JOBS.iter().flat_map(|m| m.iter()).filter(|(_, j)| matches!(j, Job::Mutation(_))).map(|(p, _)| *p)
 }
 
 fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
