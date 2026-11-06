@@ -2984,6 +2984,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
+ "icu_normalizer",
+ "icu_properties",
  "krnl-core",
  "krnl-keys",
  "krnl-mcp",

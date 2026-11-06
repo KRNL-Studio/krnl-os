@@ -34,6 +34,7 @@ mod session_route;
 pub use agent_dispatch::router as agent_router;
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
+mod duplicates;
 mod inbox;
 mod issues;
 mod presence;
