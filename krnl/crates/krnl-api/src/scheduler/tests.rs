@@ -139,12 +139,12 @@ fn jobs_run_earliest_first_and_a_pass_runs_at_most_twenty() {
     let now = now_ms();
     let late = schedule(&app, now - 1_000.0, "schedulerTest:count", "late");
     let early = schedule(&app, now - 5_000.0, "schedulerTest:count", "early");
-    for i in 0..20 {
+    for i in 0..19 {
         schedule(&app, now - 2_000.0, "schedulerTest:count", &format!("middle-{i}"));
     }
     let pass = run_due(&app, now).unwrap();
     assert_eq!(kind(&job(&app, &early)), "success");
-    assert_eq!(kind(&job(&app, &late)), "pending", "the twenty-second job waits for the next pass");
+    assert_eq!(kind(&job(&app, &late)), "pending", "the twenty-first job waits for the next pass");
     assert_eq!(pass.next, Some(now - 1_000.0));
     due(&app, now);
     assert_eq!(kind(&job(&app, &late)), "success");
@@ -160,7 +160,7 @@ fn a_job_scheduled_by_a_write_that_fails_is_never_stored() {
         app.identity.clone(),
         body,
     ));
-    assert_eq!(answer["results"][0]["errorMessage"], "changed my mind");
+    assert_eq!(answer["results"][0]["errorData"]["message"], "changed my mind", "{answer}");
     assert_eq!(jobs(&app), 0);
     due(&app, now_ms() + 1_000.0);
     assert_eq!(runs(&app, "never"), 0);

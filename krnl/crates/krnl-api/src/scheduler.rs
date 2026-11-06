@@ -148,7 +148,7 @@ async fn run(app: Arc<App>) {
     let mut periodic = tokio::time::Instant::now();
     loop {
         if tokio::time::Instant::now() >= periodic {
-            blocking(&app, |app| run_periodic(app)).await;
+            blocking(&app, run_periodic).await;
             periodic = tokio::time::Instant::now() + PERIODIC_EVERY;
         }
         let next = match blocking(&app, |app| run_due(app, now_ms())).await {
