@@ -1,6 +1,6 @@
 [package]
 name = "krnl-keys"
-description = "KRNL OS's device keys: the database key, kept in the OS keychain."
+description = "KRNL OS's device keys: the database key, kept in the OS keychain (on Linux with no Secret Service, a systemd credential)."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

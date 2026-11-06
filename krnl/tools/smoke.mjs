@@ -20,6 +20,10 @@
    --keep leaves the temporary folder (the database, and on Linux the keyring) for a look, and on a
    Mac the run's keychain entry, printing how to delete it.
 
+   --no-keyring (Linux) starts no keyring on the private bus, as on a machine with no Secret Service,
+   so the app keeps its key as a systemd credential (krnl-keys' fallback, systemd 256 or newer). The
+   test checks the credential is there after the first launch, and the restart proves it opens.
+
      node krnl/tools/smoke.mjs --installed --bin PATH [--shot FILE] [--expect TEXT]... [--timeout 120] [--out FILE]
 
    --installed checks an installed package instead: a release build, which has no `smoke` feature. It
@@ -38,7 +42,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 function usage(why) {
-  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE] [--expect TEXT]...] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
+  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE] [--expect TEXT]...] [--no-keyring] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
   process.exit(2);
 }
 
@@ -49,7 +53,7 @@ const opt = (name) => {
   if (argv[i + 1] === undefined || argv[i + 1].startsWith('--')) usage(`${name} needs a value`);
   return argv[i + 1];
 };
-const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot', '--expect']);
+const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot', '--expect', '--no-keyring']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a)) usage(`unknown option ${a}`);
 const BIN = opt('--bin');
 const TIMEOUT = Number(opt('--timeout') ?? 120) * 1000;
@@ -66,6 +70,8 @@ if (!fs.existsSync(BIN)) usage(`no app at ${BIN}`);
 if (!(TIMEOUT > 0)) usage('--timeout must be a number of seconds');
 if (!['linux', 'darwin'].includes(process.platform)) usage('the smoke test runs on Linux and macOS');
 const ISOLATED = process.platform === 'linux';
+const NO_KEYRING = argv.includes('--no-keyring');
+if (NO_KEYRING && !ISOLATED) usage('--no-keyring is for Linux, where the test runs its own keyring');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-'));
 const DB = path.join(dir, 'krnl.db');
@@ -137,6 +143,7 @@ function command() {
   // bus starts nothing on demand, so the app waits for the name. The daemon leaves with the bus.
   // The virtual screen is a laptop's size in full colour (xvfb-run's own is 8-bit), so --shot shows
   // the window as a person sees it.
+  if (NO_KEYRING) return ['dbus-run-session', `--config-file=${busConfig()}`, '--', 'xvfb-run', '-a', '-s', '-screen 0 1440x900x24', ...app];
   const inside = `echo -n smoke | gnome-keyring-daemon --components=secrets --daemonize --unlock >/dev/null || exit 1
 i=0
 until dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true'; do
@@ -365,6 +372,13 @@ function uiCaught(run) {
   throw e;
 }
 
+/** --no-keyring: the app kept its key as a systemd credential, in the run's own data folder. */
+function credentialMade(profile) {
+  const file = path.join(dir, 'data', 'krnl-os', 'keys', `database-key-${profile}.cred`);
+  if (!fs.existsSync(file)) throw new Error(`there is no Secret Service, yet the app made no systemd credential at ${file}`);
+  console.log(`the key is a systemd credential: ${path.relative(dir, file)}`);
+}
+
 /** The first line the app prints that holds `text`, waiting for it up to the timeout. */
 async function printed(run, text) {
   for (let waited = 0; waited < TIMEOUT; waited += 100) {
@@ -383,6 +397,7 @@ async function openInstalled() {
   const run = await launch('installed');
   report.launches.push({ marks: run.marks });
   console.log(`launch (new database): ${marksOf(run)}`);
+  if (NO_KEYRING) credentialMade('default');
   for (const text of EXPECT) {
     const line = await printed(run, text);
     console.log(`the app printed: ${line}`);
@@ -405,6 +420,7 @@ async function writeRestartReadBack() {
   const first = await launch('first');
   report.launches.push({ url: first.url, marks: first.marks });
   console.log(`launch 1 (new database): ${marksOf(first)}`);
+  if (NO_KEYRING) credentialMade(PROFILE);
 
   await m(first, 'users:ensure');
   const workspace = await m(first, 'workspaces:create', { name: 'Smoke' });
