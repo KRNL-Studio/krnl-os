@@ -22,6 +22,8 @@ mod boot;
 mod chat;
 mod many;
 mod notify;
+mod run_limits;
+mod run_policy;
 mod scan;
 mod session_route;
 
@@ -65,7 +67,8 @@ pub type Functions = &'static [(&'static str, Run)];
 /// A module's jobs, by path.
 pub type Jobs = &'static [(&'static str, Job)];
 
-const MODULES: &[Functions] = &[boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS, crate::scheduler::TEST_FUNCTIONS];
+const MODULES: &[Functions] =
+    &[boot::FUNCTIONS, chat::FUNCTIONS, issues::FUNCTIONS, run_limits::FUNCTIONS, crate::scheduler::TEST_FUNCTIONS];
 
 const MODULE_JOBS: &[Jobs] = &[crate::scheduler::TEST_JOBS];
 
