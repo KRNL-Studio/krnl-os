@@ -33,6 +33,7 @@ macro_rules! tables {
 // In alphabetical order of the name, so tracks adding tables in parallel touch different lines.
 tables! {
     ScheduledFunctions = 20002 => "_scheduled_functions",
+    Storage = 540 => "_storage",
     AgentSessions = 10102 => "agentSessions",
     AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
