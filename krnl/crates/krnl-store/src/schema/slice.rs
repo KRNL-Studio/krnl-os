@@ -122,4 +122,5 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::Folders, "by_workspaceId_and_projectId_and_order", &["workspaceId", "projectId", "order"]),
         Index::new(Table::Grants, "by_memberId_and_projectId", &["memberId", "projectId"]),
     ],
+    search_indexes: &[],
 };

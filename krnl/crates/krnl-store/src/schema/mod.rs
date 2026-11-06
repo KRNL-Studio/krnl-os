@@ -13,8 +13,12 @@
 //! by `key!`: computed from the row's JSON when an index needs them, never stored in the row. To
 //! add one, declare it in your module's `indexes` and add its columns and index in a migration of
 //! the same module; a test fails until the two agree.
+//!
+//! A search index (`search.rs`) is declared in the module's `search_indexes`, and its words table
+//! and triggers are made by `search!` in a migration of the same module, which also fills the table
+//! from the rows already there. Here too a test fails until the two agree.
 
-use crate::Index;
+use crate::{Index, SearchIndex};
 
 /// The columns an index keeps for a field of the row: `ix_<field>_t`, the kind of value in Convex's
 /// order (absent, null, number, boolean, string, array, object), and `ix_<field>_v`, the value
@@ -42,8 +46,45 @@ macro_rules! key {
     };
 }
 
+/// The words table of a search index on `$table` that searches `$field`, and the triggers that keep
+/// it in step with every write to the table, then the words of the rows already there (`search.rs`).
+/// The triggers call `krnl_search_lexemes`, which every connection has (`search::register`). An update
+/// that leaves the field's JSON as it was leaves its words alone: the same JSON is the same text.
+// Laid out by hand, a statement to a few lines: rustfmt would put each piece on a line of its own.
+// Only the store's tests use it so far; each module that declares a search index will.
+#[rustfmt::skip]
+#[cfg_attr(not(test), allow(unused_macros))]
+macro_rules! search {
+    ($table:literal, $name:literal, $field:literal) => {
+        concat!(
+            "create table ", $table, "_", $name,
+            " (lexeme text not null, id text not null, primary key (lexeme, id)) without rowid;\n",
+
+            "create trigger ", $table, "_", $name, "_insert after insert on ", $table, " begin",
+            " insert or ignore into ", $table, "_", $name, " (lexeme, id)",
+            " select value, new.id from json_each(krnl_search_lexemes(new.doc -> '$.", $field, "')); end;\n",
+
+            "create trigger ", $table, "_", $name, "_update after update of doc on ", $table,
+            " when old.doc -> '$.", $field, "' is not new.doc -> '$.", $field, "' begin",
+            " delete from ", $table, "_", $name, " where id = old.id and lexeme in",
+            " (select value from json_each(krnl_search_lexemes(old.doc -> '$.", $field, "')));",
+            " insert or ignore into ", $table, "_", $name, " (lexeme, id)",
+            " select value, new.id from json_each(krnl_search_lexemes(new.doc -> '$.", $field, "')); end;\n",
+
+            "create trigger ", $table, "_", $name, "_delete after delete on ", $table, " begin",
+            " delete from ", $table, "_", $name, " where id = old.id and lexeme in",
+            " (select value from json_each(krnl_search_lexemes(old.doc -> '$.", $field, "'))); end;\n",
+
+            "insert or ignore into ", $table, "_", $name, " (lexeme, id)",
+            " select w.value, t.id from ", $table, " t, json_each(krnl_search_lexemes(t.doc -> '$.", $field, "')) w;\n"
+        )
+    };
+}
+
 mod access;
 mod agent_api;
+#[cfg(test)]
+mod search_test;
 mod slice;
 
 /// One migration: its name, `<owner>/<nnn>-<what>`, and its SQL.
@@ -53,10 +94,11 @@ pub struct Migration {
 }
 
 /// One module's part of the schema: the migrations it owns, each named `<module>/<nnn>-<what>`,
-/// and the Convex indexes it declares.
+/// and the Convex indexes and search indexes it declares.
 pub struct Schema {
     pub migrations: &'static [Migration],
     pub indexes: &'static [Index],
+    pub search_indexes: &'static [SearchIndex],
 }
 
 #[cfg(test)]
@@ -69,11 +111,22 @@ impl Schema {
 
 /// Every module's schema, in the order their migrations run. A module adds one line, after the
 /// modules whose tables its migrations touch.
-pub static SCHEMAS: &[&Schema] = &[&slice::SCHEMA, &access::SCHEMA, &agent_api::SCHEMA];
+pub static SCHEMAS: &[&Schema] = &[
+    &slice::SCHEMA,
+    &access::SCHEMA,
+    &agent_api::SCHEMA,
+    #[cfg(test)]
+    &search_test::SCHEMA,
+];
 
 /// Every Convex index any module declares.
 pub fn indexes() -> impl Iterator<Item = &'static Index> {
     SCHEMAS.iter().flat_map(|s| s.indexes)
+}
+
+/// Every search index any module declares.
+pub fn search_indexes() -> impl Iterator<Item = &'static SearchIndex> {
+    SCHEMAS.iter().flat_map(|s| s.search_indexes)
 }
 
 /// Every migration, in the order they run.
@@ -111,6 +164,10 @@ mod tests {
     fn each_index_is_declared_by_one_module() {
         let mut seen = std::collections::HashSet::new();
         for index in indexes() {
+            assert!(seen.insert((index.table(), index.name())), "{} is declared twice", index.sql_name());
+        }
+        // Convex keeps one namespace of index names per table, search indexes included.
+        for index in search_indexes() {
             assert!(seen.insert((index.table(), index.name())), "{} is declared twice", index.sql_name());
         }
     }

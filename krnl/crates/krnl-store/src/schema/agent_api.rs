@@ -12,4 +12,5 @@ pub(super) static SCHEMA: Schema = Schema {
      create index agentStatus_by_workspace on agentStatus (doc ->> '$.workspaceId', created, id)",
     }],
     indexes: &[] as &[Index],
+    search_indexes: &[],
 };
