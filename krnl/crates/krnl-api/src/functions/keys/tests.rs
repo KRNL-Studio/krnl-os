@@ -305,7 +305,7 @@ fn a_live_key_is_found_by_its_hash() {
     assert_eq!(w.agent_key("atlas_mac"), None);
 }
 
-// TS: workspaceKeys.test.ts:172, through keyFor, which the agent API refuses an expired or revoked key by.
+// TS: workspaceKeys.test.ts:117, through keyFor, which the agent API refuses an expired or revoked key by.
 #[test]
 fn an_expired_key_is_refused_with_the_day_it_expired_and_a_revoked_one_stops_at_once() {
     let w = World::new("expired");

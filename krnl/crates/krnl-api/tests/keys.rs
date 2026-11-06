@@ -158,7 +158,7 @@ async fn a_device_key_is_shown_once_and_listed_by_its_hint() {
     assert_eq!(w.list().await[1]["lastUsedAt"], 1_793_892_400_000i64);
 }
 
-// TS: workspaceKeys.test.ts:116, "they are not device keys".
+// TS: workspaceKeys.test.ts:59, "they are not device keys".
 #[tokio::test(flavor = "multi_thread")]
 async fn workspace_api_keys_are_not_listed_with_device_keys() {
     let w = world("scoped").await;
@@ -313,7 +313,7 @@ fn now() -> i64 {
 
 const DAY: i64 = 24 * 60 * 60_000;
 
-// TS: workspaceKeys.test.ts:88. Priya's refusals are the caller's own, with the caller's role set to hers.
+// TS: workspaceKeys.test.ts:33. Priya's refusals are the caller's own, with the caller's role set to hers.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_an_owner_makes_a_workspace_key_for_chosen_projects_and_a_year_at_most() {
     let w = world("workspace-key").await;
