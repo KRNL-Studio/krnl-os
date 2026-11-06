@@ -249,6 +249,23 @@ impl Service {
         Ok(Status { file, installed, pid, linger })
     }
 
+    /// The pid of the krnld the service manager runs for this service, or None when it runs none.
+    /// Unlike `status`, a service manager that does not answer is an error, not a stopped service.
+    pub fn main_pid(&self) -> anyhow::Result<Option<u32>> {
+        if cfg!(target_os = "macos") {
+            let Some((_, said)) = self.loaded() else { return Ok(None) };
+            if !said.contains("state = running") {
+                return Ok(None);
+            }
+            launchd_value(&said, "pid").map(Some).context("launchd says the service is running but gives no pid")
+        } else {
+            let said = run("systemctl", &["--user", "show", "-p", "MainPID", "--value", &self.unit_name()])?;
+            let pid: u32 =
+                said.trim().parse().with_context(|| format!("systemd gave {:?} as the service's pid", said.trim()))?;
+            Ok((pid != 0).then_some(pid))
+        }
+    }
+
     /// The launchd domain the job is loaded in, and what `launchctl print` says of it.
     fn loaded(&self) -> Option<(String, String)> {
         launchd_domains().into_iter().find_map(|domain| {

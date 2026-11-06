@@ -269,21 +269,13 @@ mod unix {
             }
             None => None,
         };
-        // The service's krnld is held before anything is fetched, and must be the process the
-        // service manager runs: the definition on disk may not be the one loaded (a drop-in, or a
-        // change not reloaded yet), and the restart would end the sessions of the krnld it does run.
+        // The service's krnld is held, and checked to be the one the service manager runs, before
+        // anything is fetched. `service install` checks it again just before it restarts it.
         let _held = match &restart {
             Some((socket, _)) => {
                 let held = hold(&[PathBuf::from(socket)], force).await?;
-                if let Some(main) = service.status()?.pid {
-                    let at = pid_at(Path::new(socket)).await;
-                    if at != Some(main) {
-                        let at = at.map_or("no krnld".to_string(), |p| format!("pid {p}"));
-                        bail!(
-                            "the {name} service runs pid {main}, but at {socket} there is {at}, so its definition on disk \
-                             is not the one it runs. Nothing has changed; run krnld service install --name {name} first"
-                        );
-                    }
+                if !force {
+                    runs_at(&service, name, Path::new(socket)).await?;
                 }
                 held
             }
@@ -341,8 +333,12 @@ mod unix {
                 // The krnld the service runs now, and any at the new folder, stop starting
                 // sessions until this ends: it has replaced them, or failed and left them be.
                 let mut sockets = vec![dirs.socket.clone()];
-                sockets.extend(serving(&s)?);
+                let serves = serving(&s)?;
+                sockets.extend(serves.clone());
                 let _held = hold(&sockets, force).await?;
+                if let (Some(socket), false) = (&serves, force) {
+                    runs_at(&s, name, socket).await?;
+                }
                 let s = s.with_terminal_path();
                 for note in s.install()? {
                     eprintln!("krnld: {note}");
@@ -409,6 +405,27 @@ mod unix {
         krnld::paths::lock(&file).with_context(|| format!("could not lock {}", file.display()))
     }
 
+    /// Checks that the krnld the service manager runs for `s` is the one at `socket`, its
+    /// definition's: the definition on disk may not be the one loaded (a drop-in, or a change not
+    /// reloaded yet), and restarting the service would then end the sessions of a krnld nobody
+    /// has held.
+    async fn runs_at(s: &krnld::service::Service, name: &str, socket: &Path) -> anyhow::Result<()> {
+        let Some(main) = s.main_pid().context("could not ask the service manager which krnld it runs")? else {
+            return Ok(());
+        };
+        let at = pid_at(socket).await;
+        if at != Some(main) {
+            let at = at.map_or("no krnld".to_string(), |p| format!("pid {p}"));
+            bail!(
+                "the {name} service runs pid {main}, but at {} there is {at}, so its definition on disk is not \
+                 the one it runs. Nothing has changed; run systemctl --user daemon-reload, or remove what overrides \
+                 it, and try again",
+                socket.display()
+            );
+        }
+        Ok(())
+    }
+
     /// The process listening at `socket`, if one is.
     async fn pid_at(socket: &Path) -> Option<u32> {
         let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
@@ -436,8 +453,15 @@ mod unix {
                 Ok(c) => c.request(json!({ "t": "retire", "force": force })).await.map(|_| c).map_err(Into::into),
                 Err(e) => Err(e),
             };
+            // A krnld putting a new release of itself in place is about to exit; holding it, or
+            // going on without holding it, would be holding nothing.
+            let itself = |e: &anyhow::Error| {
+                matches!(e.downcast_ref::<krnld::client::ClientError>(),
+                    Some(krnld::client::ClientError::Refused(p)) if p.message.contains("new release of itself"))
+            };
             match asked {
                 Ok(c) => held.push(c),
+                Err(e) if itself(&e) => bail!("{e:#} Run this again once it has restarted."),
                 Err(_) if force => {}
                 Err(e) => match e.downcast_ref::<krnld::client::ClientError>() {
                     Some(krnld::client::ClientError::Refused(p)) if p.code == krnld::protocol::Code::Busy => {

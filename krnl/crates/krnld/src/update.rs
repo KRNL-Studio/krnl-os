@@ -65,22 +65,27 @@ impl Source {
     /// public addresses over https, so a manifest someone changed, which nothing signs, cannot
     /// make krnld ask anything on this machine or its network.
     fn private(&self) -> bool {
-        reqwest::Url::parse(&self.manifest).is_ok_and(|u| !public(&u))
+        reqwest::Url::parse(&self.manifest).is_ok_and(|u| local(&u))
+    }
+}
+
+/// Whether `url` names this machine or its own network, by its address or as `localhost`,
+/// whatever its scheme.
+fn local(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        Ok(ip) => !global(ip),
+        Err(_) => {
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
     }
 }
 
 /// Whether `url` is https at a public address, as far as its name says: a name's addresses are
 /// checked when it is looked up (`PublicOnly`).
 fn public(url: &reqwest::Url) -> bool {
-    let Some(host) = url.host_str() else { return false };
-    url.scheme() == "https"
-        && match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-            Ok(ip) => global(ip),
-            Err(_) => {
-                let name = host.trim_end_matches('.').to_ascii_lowercase();
-                name != "localhost" && !name.ends_with(".localhost")
-            }
-        }
+    url.scheme() == "https" && url.host_str().is_some() && !local(url)
 }
 
 /// Whether `ip` is reachable on the internet: not this machine, a private or shared network
@@ -111,6 +116,7 @@ fn global(ip: IpAddr) -> bool {
             || ip.is_multicast()
             || s[0] & 0xfe00 == 0xfc00
             || s[0] & 0xffc0 == 0xfe80
+            || s[0] & 0xffc0 == 0xfec0
             || (s[0] == 0x2001 && s[1] == 0x0db8)
             || (s[0] == 0x64 && s[1] == 0xff9b))
     }
@@ -220,7 +226,8 @@ async fn get(url: &str, max: usize, private: bool) -> anyhow::Result<Vec<u8>> {
         if !public(&parsed) {
             bail!("{url} is not a public https address, so krnld does not fetch it for a public release source");
         }
-        client = client.dns_resolver(PublicOnly).redirect(reqwest::redirect::Policy::custom(|attempt| {
+        // No proxy either: a proxy looks names up itself, past `PublicOnly`.
+        client = client.no_proxy().dns_resolver(PublicOnly).redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 attempt.error("it redirected more than 10 times")
             } else if public(attempt.url()) {
@@ -320,6 +327,7 @@ fn unpack_within(archive: &[u8], max: u64) -> anyhow::Result<Vec<u8>> {
 /// it, checked to run here and to say it is `version`, then renamed over it.
 pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
     let dir = exe.parent().context("krnld's folder")?;
+    only_mine(dir)?;
     let new = dir.join(format!(".krnld-new-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     let done = (|| {
         // Only this account may open it, from the start: the folder may be one others write in.
@@ -336,11 +344,7 @@ pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
         let out = run_version(&new)?;
         let said = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || said.trim() != format!("krnld {version}") {
-            bail!(
-                "the new krnld does not run here as krnld {version}: it said {:?} {:?}",
-                said.trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            bail!("the new krnld does not run here as krnld {version}: it said {:?} and {}", said.trim(), out.status);
         }
         std::fs::rename(&new, exe).with_context(|| format!("could not put the new krnld at {}", exe.display()))?;
         // The new krnld is in place now, so a folder that cannot be synced is not a failed update.
@@ -355,17 +359,49 @@ pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
     done
 }
 
-/// Runs `krnld version` with the file just written, giving it `VERSION_WAIT` to answer. Another
+/// What `krnld version` said, and how it exited.
+struct Said {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+}
+
+/// Refuses a folder another account could change: one it owns, or one others may write in
+/// without the sticky bit. There they could rename a file of their own over the new krnld
+/// between its check and its rename.
+fn only_mine(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(dir).with_context(|| format!("could not read {}", dir.display()))?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let theirs = m.uid() != me && m.uid() != 0;
+    let shared = m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0;
+    if theirs || shared {
+        bail!(
+            "krnld is in {}, which other accounts can change, so it does not update itself there; \
+             put krnld in a folder only you can write in",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Runs `krnld version` with the file just written, giving it `VERSION_WAIT` to exit. Another
 /// thread's fork in this process may still hold the file open for writing for a moment, which
-/// Linux refuses to run (ETXTBSY), so it tries again briefly.
-fn run_version(exe: &Path) -> anyhow::Result<std::process::Output> {
+/// Linux refuses to run (ETXTBSY), so it tries again briefly. What it says goes to a file, not a
+/// pipe, since something it starts could hold a pipe open for ever.
+fn run_version(exe: &Path) -> anyhow::Result<Said> {
+    use std::io::{Seek, SeekFrom};
     use std::process::Stdio;
+    let said = exe.with_extension("said");
+    let out = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&said);
+    let _ = std::fs::remove_file(&said);
+    let mut out = out.with_context(|| format!("could not write beside {}", exe.display()))?;
     for _ in 0..50 {
         let started = std::process::Command::new(exe)
             .arg("version")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(out.try_clone()?)
+            .stderr(Stdio::null())
             .spawn();
         let mut child = match started {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
@@ -383,7 +419,11 @@ fn run_version(exe: &Path) -> anyhow::Result<std::process::Output> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        return child.wait_with_output().context("could not run the new krnld");
+        let status = child.wait()?;
+        let mut stdout = Vec::new();
+        out.seek(SeekFrom::Start(0))?;
+        (&mut out).take(64 << 10).read_to_end(&mut stdout)?;
+        return Ok(Said { status, stdout });
     }
     bail!("could not run the new krnld: it stayed busy")
 }
@@ -470,12 +510,16 @@ mod tests {
             "https://[::ffff:127.0.0.1]/x",
             "https://[fd7a:115c:a1e0::1]/x",
             "https://[fe80::1]/x",
+            "https://[fec0::1]/x",
             "file:///etc/passwd",
         ] {
             assert!(!public(&url(no)), "{no}");
         }
         assert!(!Source::krnl().private());
-        assert!(Source { manifest: "http://127.0.0.1:9/krnld.json".into(), key: String::new() }.private());
+        let source = |manifest: &str| Source { manifest: manifest.into(), key: String::new() };
+        assert!(source("http://127.0.0.1:9/krnld.json").private());
+        assert!(source("http://localhost:9/krnld.json").private());
+        assert!(!source("http://releases.example.com/krnld.json").private());
     }
 
     #[tokio::test]
@@ -486,8 +530,28 @@ mod tests {
             url: "http://127.0.0.1:1/admin/reset".into(),
             signature: String::new(),
         };
-        let e = release.fetch(&Source::krnl()).await.unwrap_err();
-        assert!(e.to_string().contains("not a public https address"), "{e}");
+        for source in
+            [Source::krnl(), Source { manifest: "http://releases.example.com/krnld.json".into(), key: String::new() }]
+        {
+            let e = release.fetch(&source).await.unwrap_err();
+            assert!(e.to_string().contains("not a public https address"), "{e}");
+        }
+    }
+
+    #[test]
+    fn krnld_updates_itself_only_in_a_folder_no_other_account_can_change() {
+        let dir = std::env::temp_dir().join(format!("krnld-update-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        for (m, ok) in [(0o700, true), (0o755, true), (0o1777, true), (0o775, false), (0o777, false)] {
+            mode(m);
+            assert_eq!(only_mine(&dir).is_ok(), ok, "{m:o}");
+        }
+        mode(0o777);
+        let e = put(&dir.join("krnld"), b"anything", &Version::new(9, 0, 0)).unwrap_err();
+        assert!(e.to_string().contains("other accounts can change"), "{e}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     fn archive(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {

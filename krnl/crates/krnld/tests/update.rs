@@ -141,6 +141,8 @@ impl Installed {
     fn new() -> Installed {
         let dir = common::temp_dir("update");
         std::fs::create_dir(&dir).unwrap();
+        // Whatever the umask: krnld updates itself only in a folder no other account can change.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let exe = dir.join("krnld");
         std::fs::write(&exe, b"the old krnld").unwrap();
         Installed { dir, exe }
@@ -301,6 +303,40 @@ async fn a_krnld_is_idle_only_once_its_last_sessions_end_is_saved() {
     .unwrap();
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(m.dir.join("sessions").join(&id).join("session.json")).unwrap()).unwrap();
+    assert_eq!(saved["state"], "ended", "{saved}");
+    assert_eq!(saved["exit"]["code"], 7, "{saved}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_krnld_whose_last_sessions_end_could_not_be_saved_stays_busy_until_it_is() {
+    // SAFETY: geteuid has no preconditions. Root writes in any folder, so nothing would fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let id = common::shell(&c, "sleep 2; exit 7").await;
+    let dir = m.dir.join("sessions").join(&id);
+    let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let session = m.daemon.session(&id).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while serde_json::to_value(session.view()).unwrap()["state"] != "ended" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let mut refused = 0;
+    for _ in 0..5 {
+        refused += m.daemon.hold_idle().is_err() as usize;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    mode(0o755);
+    ended.unwrap();
+    assert_eq!(refused, 5, "a krnld was taken as idle while its session's end was not saved");
+    let held = m.daemon.hold_idle().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("session.json")).unwrap()).unwrap();
     assert_eq!(saved["state"], "ended", "{saved}");
     assert_eq!(saved["exit"]["code"], 7, "{saved}");
     drop(held);

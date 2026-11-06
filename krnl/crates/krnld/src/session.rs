@@ -303,9 +303,25 @@ impl Session {
         lock(&self.inner).view.clone()
     }
 
-    /// Whether the session has ended and its end is saved (`settled`).
+    /// Whether the session has ended and its end is saved (`settled`). An end that could not be
+    /// saved when it came (a full disk, say) is tried again here.
     pub fn settled(&self) -> bool {
-        self.settled.load(Ordering::SeqCst)
+        if self.settled.load(Ordering::SeqCst) {
+            return true;
+        }
+        if !self.ended() {
+            return false;
+        }
+        match self.persist() {
+            Ok(()) => {
+                self.settled.store(true, Ordering::SeqCst);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(session = %self.id, "could not save the session's end: {e}");
+                false
+            }
+        }
     }
 
     /// Writes the session as it is now to `session.json`, atomically. Saves are serialised and
@@ -353,8 +369,12 @@ impl Session {
             inner.view.ended_at = Some(now_ms());
             let _ = self.events.send(Event::Exited(exit));
         }
-        self.save();
-        self.settled.store(true, Ordering::SeqCst);
+        match self.persist() {
+            Ok(()) => self.settled.store(true, Ordering::SeqCst),
+            Err(e) => {
+                tracing::warn!(session = %self.id, "could not save the session's end, so it counts as running until it is: {e}")
+            }
+        }
         *lock(&self.pty) = None;
         let _ = self.changes.send(self.view());
     }
