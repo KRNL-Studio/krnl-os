@@ -46,7 +46,7 @@ const arg = (name, fallback) => {
   return i > 0 ? process.argv[i + 1] : fallback;
 };
 const usage = (why) => {
-  console.error(`${why}\nusage: run.mjs (--core PATH | --rust URL --rust-token TOKEN --person letters) [--ts URL] [--module a,b] [--out FILE]`);
+  console.error(`${why}\nusage: run.mjs (--core PATH | --rust URL --rust-token TOKEN --person letters) [--ts URL [--ts-schema NAME] [--ts-db URL]] [--module a,b] [--out FILE]`);
   process.exit(2);
 };
 
@@ -109,7 +109,13 @@ function tsJobs(since) {
   if (!schema) usage('jobs() reads the scheduled functions of today\'s backend: with --ts, give --ts-schema (and --ts-db)');
   if (!/^[a-z_][a-z0-9_]*$/.test(schema)) usage(`--ts-schema takes a Postgres schema name, not ${schema}`);
   const db = arg('--ts-db', process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres');
-  const postgres = createRequire(path.resolve(HERE, '../../../hub/package.json'))('postgres');
+  let postgres;
+  try {
+    postgres = createRequire(path.resolve(HERE, '../../../hub/package.json'))('postgres');
+  } catch (e) {
+    if (e?.code !== 'MODULE_NOT_FOUND') throw e;
+    usage("jobs() reads the scheduled functions of today's backend with hub's postgres package: run npm ci in hub/ first");
+  }
   const sql = postgres(db, { max: 1, onnotice: () => {} });
   const busy = `select doc->>'name' as name, doc->'state'->>'kind' as kind from ${schema}.documents
     where tbl = '_scheduled_functions' and creation_time >= $1
