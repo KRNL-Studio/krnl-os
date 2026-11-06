@@ -256,6 +256,13 @@ pub enum Request {
     End {
         session: String,
     },
+    /// Stops this krnld starting sessions for as long as the asking connection stays open, so it
+    /// can be replaced without ending a session that started after it was checked. Refused with
+    /// `Busy` while it runs sessions, unless `force`. The reply says how many it runs.
+    Retire {
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
