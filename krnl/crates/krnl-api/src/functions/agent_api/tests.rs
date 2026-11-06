@@ -17,52 +17,53 @@ use crate::functions::{self as f, fields, Run};
 use crate::rpc::Ctx;
 use crate::{App, Identity};
 
-struct World {
-    app: App,
+/// The app on a new database, for tests here and in the modules beside this one (agents.rs).
+pub(crate) struct World {
+    pub(crate) app: Arc<App>,
 }
 
 /// A workspace the app's person owns, with their member row.
-struct Studio {
-    ws: String,
-    owner: String,
+pub(crate) struct Studio {
+    pub(crate) ws: String,
+    pub(crate) owner: String,
 }
 
 fn perms(chat: &str, issues: &str, docs: &str, boards: &str, agents: &str) -> Value {
     json!({ "chat": chat, "issues": issues, "docs": docs, "boards": boards, "agents": agents })
 }
 
-fn sha256(key: &str) -> String {
+pub(crate) fn sha256(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
 impl World {
-    fn new(name: &str) -> World {
+    pub(crate) fn new(name: &str) -> World {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("krnl-agent-{}-{name}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("krnl.db"), &[5u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
-        World { app: App::new(store, me, None) }
+        World { app: Arc::new(App::new(store, me, None)) }
     }
 
-    fn put(&self, table: Table, v: Value) -> String {
+    pub(crate) fn put(&self, table: Table, v: Value) -> String {
         self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
     }
 
-    fn patch(&self, table: Table, id: &str, v: Value) {
+    pub(crate) fn patch(&self, table: Table, id: &str, v: Value) {
         self.app.store.write(|w| w.patch(table, id, fields(v)).map(|_| ())).unwrap();
     }
 
-    fn first(&self, table: Table, eq: &[(&str, Value)]) -> Option<Doc> {
+    pub(crate) fn first(&self, table: Table, eq: &[(&str, Value)]) -> Option<Doc> {
         self.app.store.read(|r| r.first(table, eq)).unwrap()
     }
 
-    fn id_of(&self, table: Table, eq: &[(&str, Value)]) -> String {
+    pub(crate) fn id_of(&self, table: Table, eq: &[(&str, Value)]) -> String {
         self.first(table, eq).unwrap()["_id"].as_str().unwrap().to_owned()
     }
 
     /// A function the UI calls, as the app's own person.
-    fn ui(&self, path: &str, args: Value) -> Value {
+    pub(crate) fn ui(&self, path: &str, args: Value) -> Value {
         let ctx = Ctx::new(&self.app, &self.app.identity);
         match f::find(path, "mutation").or_else(|| f::find(path, "query")).expect(path) {
             Run::Mutation(m) => self.app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)).unwrap(),
@@ -74,24 +75,24 @@ impl World {
         }
     }
 
-    fn studio(&self, name: &str) -> Studio {
+    pub(crate) fn studio(&self, name: &str) -> Studio {
         self.ui("users:ensure", json!({}));
         let ws = self.ui("workspaces:create", json!({ "name": name })).as_str().unwrap().to_owned();
         let owner = self.id_of(Table::Members, &[("workspaceId", json!(ws)), ("role", json!("owner"))]);
         Studio { ws, owner }
     }
 
-    fn project(&self, s: &Studio, name: &str) -> String {
+    pub(crate) fn project(&self, s: &Studio, name: &str) -> String {
         self.ui("projects:create", json!({ "workspaceId": s.ws, "name": name })).as_str().unwrap().to_owned()
     }
 
     /// The secret `key` makes for a label.
-    fn raw_key(&self, label: &str) -> String {
+    pub(crate) fn raw_key(&self, label: &str) -> String {
         format!("atlas_{}", sha256(&format!("{label}{}", self.app.token)))
     }
 
     /// keys.ts `create`: a device key with every level, as its hash.
-    fn key(&self, s: &Studio, label: &str) -> (String, String) {
+    pub(crate) fn key(&self, s: &Studio, label: &str) -> (String, String) {
         let key = self.raw_key(label);
         let id = self.put(
             Table::ApiKeys,
@@ -102,7 +103,7 @@ impl World {
     }
 
     /// `internal.agentApi.call`.
-    fn call(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
+    pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
         let ctx = Ctx::new(&self.app, &nobody);
         let call = Call { token_hash, agent, action, args: &args, session_id: None };
@@ -110,20 +111,20 @@ impl World {
         ran.unwrap()
     }
 
-    fn ok(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Value {
+    pub(crate) fn ok(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Value {
         self.call(token_hash, agent, action, args).unwrap_or_else(|e| panic!("{action}: {e}"))
     }
 
-    fn member(&self, s: &Studio, name: &str) -> String {
+    pub(crate) fn member(&self, s: &Studio, name: &str) -> String {
         self.id_of(Table::Members, &[("workspaceId", json!(s.ws)), ("name", json!(name))])
     }
 
-    fn channel(&self, s: &Studio, project: Option<&str>) -> String {
+    pub(crate) fn channel(&self, s: &Studio, project: Option<&str>) -> String {
         self.id_of(Table::Channels, &[("workspaceId", json!(s.ws)), ("projectId", json!(project))])
     }
 
     /// members.ts `setAccessFor`, without the decider check: the member's grant there, set or removed.
-    fn set_access(&self, member: &str, project: Option<&str>, perms: Value) {
+    pub(crate) fn set_access(&self, member: &str, project: Option<&str>, perms: Value) {
         let grant = self.first(Table::Grants, &[("memberId", json!(member)), ("projectId", json!(project))]);
         let ws = self.app.store.read(|r| r.get(Table::Members, member)).unwrap().unwrap()["workspaceId"].clone();
         self.app
@@ -151,7 +152,7 @@ impl World {
     }
 
     /// messages.ts `send`, then `tellMentioned` for each member named, as the inbox port will.
-    fn send(&self, s: &Studio, channel: &str, body: &str, told: &[&str]) -> String {
+    pub(crate) fn send(&self, s: &Studio, channel: &str, body: &str, told: &[&str]) -> String {
         let id = self.ui("messages:send", json!({ "channelId": channel, "body": body })).as_str().unwrap().to_owned();
         for to in told {
             self.put(
@@ -165,7 +166,7 @@ impl World {
     }
 
     /// issues.ts `create`, then `tellAssignee`, as the inbox port will.
-    fn issue(&self, s: &Studio, args: Value) -> Value {
+    pub(crate) fn issue(&self, s: &Studio, args: Value) -> Value {
         let made = self.ui("issues:create", args.clone());
         if let Some(to) = args["assigneeId"].as_str() {
             self.put(
@@ -178,7 +179,7 @@ impl World {
         made
     }
 
-    fn dispatch(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Reply {
+    pub(crate) fn dispatch(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> Reply {
         let arg_keys = args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default();
         dispatch(
             &self.app,
@@ -187,7 +188,7 @@ impl World {
     }
 }
 
-fn message(e: AppError) -> String {
+pub(crate) fn message(e: AppError) -> String {
     match e {
         AppError::App { message, .. } => message,
         other => panic!("not an app error: {other:?}"),
@@ -594,7 +595,7 @@ async fn served(name: &str) -> (u16, String, tokio::task::JoinHandle<()>) {
     w.key(&s, "Test device");
     let key = w.raw_key("Test device");
     let World { app } = w;
-    let (port, task) = crate::serve(Arc::new(app), 0).await.unwrap();
+    let (port, task) = crate::serve(app, 0).await.unwrap();
     (port, key, task)
 }
 

@@ -105,6 +105,13 @@ jobs:
         run: cargo build -p krnl-desktop --features smoke --locked
       - name: Smoke test
         run: node tools/smoke.mjs --bin target/debug/krnl-desktop
+      # A machine with no Secret Service: the app keeps its database key as a systemd credential
+      # (krnl-keys' Linux fallback), then opens the database with it after a restart. Ubuntu 26.04's
+      # systemd is new enough (256 or newer), so these run here rather than being skipped.
+      - name: The keychain fallback, for real
+        run: cargo test -p krnl-keys --locked -- --ignored
+      - name: Smoke test with no Secret Service
+        run: node tools/smoke.mjs --bin target/debug/krnl-desktop --no-keyring
 
   # Mac minutes cost ten Linux minutes, so this runs on main, on demand, on every pull request that
   # changes krnl-desktop or krnl-keys, and on one labelled "mac smoke" (when the label is added, and on
