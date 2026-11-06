@@ -1,0 +1,352 @@
+//! The runner's config, claims and loop against a stand-in for KRNL OS's agent API, served over
+//! HTTP on this machine: a world-readable config is refused, a claim whose answer is lost is asked
+//! again with the same nonce and a refused one is not, a cycle claims no more runs than it may run
+//! and only its own agents', and a rejected key stops the loop.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use krnld::runner::{
+    load_config, Active, ApiError, Claim, Hub, Launch, Launcher, Run, Runner, Started, Stop, Unported,
+};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const KEY: &str = "atlas_test_0123456789abcdef";
+
+/// What the stand-in hub does with a call.
+enum Answer {
+    /// Reads the call and closes the connection without a word.
+    Drop,
+    Reply(u16, Value),
+}
+
+type Answers = dyn Fn(&Value, usize) -> Answer + Send + Sync;
+
+/// A call the stand-in hub was sent: its Authorization header and its JSON body.
+#[derive(Clone)]
+struct Call {
+    auth: String,
+    body: Value,
+}
+
+/// KRNL OS's `/api/agent`, answering each call with `answer(body, how many calls to the same
+/// action came before it)`.
+struct FakeHub {
+    url: String,
+    calls: Arc<Mutex<Vec<Call>>>,
+}
+
+impl FakeHub {
+    async fn start(answer: impl Fn(&Value, usize) -> Answer + Send + Sync + 'static) -> FakeHub {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls: Arc<Mutex<Vec<Call>>> = Arc::default();
+        let answer: Arc<Answers> = Arc::new(answer);
+        let seen = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                tokio::spawn(async move {
+                    let Some((head, body)) = read_request(&mut conn).await else { return };
+                    assert!(head.starts_with("POST /api/agent HTTP/1.1\r\n"), "{head}");
+                    let auth = header(&head, "authorization").unwrap_or_default();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        let n = seen.iter().filter(|c| c.body["action"] == body["action"]).count();
+                        seen.push(Call { auth, body: body.clone() });
+                        n
+                    };
+                    let (status, reply) = match answer(&body, n) {
+                        Answer::Drop => return,
+                        Answer::Reply(status, reply) => (status, reply.to_string()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = conn.write_all(head.as_bytes()).await;
+                    let _ = conn.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        FakeHub { url, calls }
+    }
+
+    /// The arguments of each call to `action`, in order.
+    fn args(&self, action: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.body["action"] == action)
+            .map(|c| c.body["args"].clone())
+            .collect()
+    }
+}
+
+async fn read_request(conn: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let end = loop {
+        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match conn.read(&mut buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&got[..end]).into_owned();
+    let len: usize = header(&head, "content-length").and_then(|l| l.parse().ok()).unwrap_or(0);
+    while got.len() < end + len {
+        match conn.read(&mut buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    Some((head, got[end..end + len].to_vec()))
+}
+
+fn header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+    })
+}
+
+/// A device's kit folder of the test's own, with agent.json in it, removed when the test ends.
+struct Device {
+    dir: PathBuf,
+    config: PathBuf,
+}
+
+impl Device {
+    fn new(url: &str, max_concurrent: u32) -> Device {
+        let dir = std::env::temp_dir().join(format!("krnld-test-runner-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.join("agent.json");
+        // Written out, not with json!, whose objects sort their keys: the first agent is the one the runner speaks as.
+        let c = format!(
+            r#"{{"url": "{url}", "key": "{KEY}", "device": "dev", "maxConcurrent": {max_concurrent},
+                "agents": {{"my-tool": {{"cmd": ["my-tool", "{{prompt}}"]}}, "helper": {{"cmd": ["helper"]}}}}}}"#
+        );
+        std::fs::write(&config, c).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Device { dir, config }
+    }
+
+    fn claims(&self) -> PathBuf {
+        self.dir.join("claims.json")
+    }
+
+    fn runner(&self, launcher: Arc<dyn Launcher>) -> Arc<Runner> {
+        let mut r = Runner::new(load_config(&self.config).unwrap(), launcher).unwrap();
+        r.timing.claim_retry = Duration::from_millis(10);
+        Arc::new(r)
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A launcher whose runs keep going until the test ends, noting each run started and stopped.
+#[derive(Default)]
+struct Keeps {
+    started: Mutex<Vec<String>>,
+    stopped: Arc<Mutex<Vec<(String, Stop)>>>,
+}
+
+struct Going {
+    id: String,
+    stopped: Arc<Mutex<Vec<(String, Stop)>>>,
+}
+
+impl Active for Going {
+    fn terminate(&self, why: Stop) {
+        self.stopped.lock().unwrap().push((self.id.clone(), why));
+    }
+}
+
+impl Launcher for Keeps {
+    fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
+        self.started.lock().unwrap().push(run.id.clone());
+        let going = Going { id: run.id, stopped: self.stopped.clone() };
+        Box::pin(async move { Ok(Started { run: Arc::new(going), ended: Box::pin(std::future::pending()) }) })
+    }
+}
+
+/// Waits up to 10 s for `done`.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+fn won() -> Answer {
+    Answer::Reply(200, json!({ "result": { "won": true, "token": "atlasrun_t", "level": "edit" } }))
+}
+
+#[test]
+fn a_config_other_accounts_can_read_is_refused() {
+    let device = Device::new("https://os.example", 1);
+    std::fs::set_permissions(&device.config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let e = load_config(&device.config).unwrap_err().to_string();
+    let shown = device.config.display();
+    assert_eq!(e, format!("{shown} can be read by other accounts. Run: chmod 600 {shown}"));
+    std::fs::set_permissions(&device.config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(load_config(&device.config).unwrap().device, "dev");
+}
+
+#[tokio::test]
+async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
+    let seen: Arc<Mutex<Option<(Value, u32)>>> = Arc::default();
+    let (hold, slot) = (Arc::new(Mutex::new(PathBuf::new())), seen.clone());
+    let path = hold.clone();
+    let hub = FakeHub::start(move |_, n| {
+        if n > 0 {
+            return won();
+        }
+        // While the first try is out, claims.json holds it, this account's alone.
+        let claims = path.lock().unwrap().clone();
+        let text = std::fs::read_to_string(&claims).unwrap();
+        let mode = std::fs::metadata(&claims).unwrap().permissions().mode() & 0o777;
+        *slot.lock().unwrap() = Some((serde_json::from_str(&text).unwrap(), mode));
+        Answer::Drop
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    *hold.lock().unwrap() = device.claims();
+    // A claim left by a runner that stopped is forgotten when the next one starts.
+    std::fs::write(device.claims(), r#"{"id":"old","nonce":"x","at":1}"#).unwrap();
+    let runner = device.runner(Arc::new(Unported));
+    assert!(!device.claims().exists());
+
+    let claim = runner.claim_run("r1").await.unwrap();
+    assert!(claim.won);
+    assert_eq!(claim.token.as_deref(), Some("atlasrun_t"));
+    let asked = hub.args("run_claim");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0], asked[1]);
+    let nonce = asked[0]["nonce"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(nonce).unwrap().get_version_num(), 4);
+    assert_eq!(asked[0]["id"], "r1");
+    assert_eq!(asked[0]["device"], "dev");
+    assert_eq!((&asked[0]["hold"], &asked[0]["levels"]), (&json!(true), &json!(true)));
+    let (file, mode) = seen.lock().unwrap().clone().unwrap();
+    assert_eq!((&file["id"], &file["nonce"], mode), (&json!("r1"), &json!(nonce), 0o600));
+    assert!(file["at"].as_u64().is_some());
+    assert!(!device.claims().exists());
+    assert!(!device.dir.join("claims.json.tmp").exists());
+}
+
+#[tokio::test]
+async fn a_refused_claim_is_not_asked_again() {
+    let hub = FakeHub::start(|_, _| {
+        Answer::Reply(403, json!({ "error": { "code": "forbidden", "message": "This run is not yours" } }))
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner(Arc::new(Unported));
+    let e = runner.claim_run("r1").await.unwrap_err();
+    let e = e.downcast_ref::<ApiError>().unwrap();
+    assert_eq!((e.status, e.message.as_str()), (Some(403), "This run is not yours"));
+    assert_eq!(hub.args("run_claim").len(), 1);
+    assert!(!device.claims().exists());
+}
+
+#[tokio::test]
+async fn a_cycle_claims_only_its_own_agents_runs_and_no_more_than_it_may_run() {
+    let hub = FakeHub::start(|body, n| match body["action"].as_str().unwrap() {
+        "runner_poll" => {
+            let runs = json!([
+                { "id": "r1", "agent": "stranger@dev", "prompt": "p" },
+                { "id": "r2", "agent": "my-tool@dev", "prompt": "p" },
+                { "id": "r3", "agent": "my-tool@laptop", "prompt": "p" },
+                { "id": "r4", "agent": "scout", "via": "helper@dev", "prompt": "p" },
+                { "id": "r5", "agent": "my-tool@dev", "prompt": "p" },
+            ]);
+            let cancelled = if n == 0 { json!([]) } else { json!(["r2"]) };
+            Answer::Reply(200, json!({ "result": { "runs": runs, "cancelled": cancelled, "update": null } }))
+        }
+        "run_claim" => won(),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 2);
+    let keeps = Arc::new(Keeps::default());
+    let runner = device.runner(keeps.clone());
+
+    runner.cycle().await.unwrap();
+    let claimed: Vec<Value> = hub.args("run_claim").iter().map(|a| a["id"].clone()).collect();
+    assert_eq!(claimed, [json!("r2"), json!("r4")]);
+    eventually("both runs are going", || runner.active() == 2).await;
+    assert_eq!(*keeps.started.lock().unwrap(), ["r2", "r4"]);
+
+    let poll = &hub.args("runner_poll")[0];
+    let platform = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
+    let expected = json!({
+        "device": "dev", "agents": ["my-tool@dev", "helper@dev"], "platform": platform,
+        "sealed": true, "levels": true, "projects": false,
+    });
+    assert_eq!(*poll, expected);
+    let call = hub.calls.lock().unwrap()[0].clone();
+    assert_eq!(call.body["agent"], "my-tool@dev");
+    assert_eq!(call.auth, format!("Bearer {KEY}"));
+
+    // Full: the next cycle ends the run that was cancelled and claims nothing.
+    runner.cycle().await.unwrap();
+    assert_eq!(hub.args("run_claim").len(), 2);
+    assert_eq!(*keeps.stopped.lock().unwrap(), [("r2".to_string(), Stop::Cancelled)]);
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_start_is_reported_failed_and_let_go_of() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "runner_poll" => Answer::Reply(
+            200,
+            json!({ "result": { "runs": [{ "id": "r9", "agent": "my-tool@dev", "prompt": "p" }], "cancelled": [] } }),
+        ),
+        "run_claim" => Answer::Reply(
+            200,
+            json!({ "result": { "won": true, "token": "atlasrun_t", "level": "chat", "release": "atlasrel_s" } }),
+        ),
+        "run_update" => Answer::Reply(200, json!({ "result": { "status": "failed" } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner(Arc::new(Unported));
+    runner.cycle().await.unwrap();
+    eventually("the run is reported", || !hub.args("run_update").is_empty()).await;
+    let expected = json!({
+        "id": "r9", "status": "failed",
+        "tail": "[atlas-runner] atlas-runner.mjs launch is not ported to krnld yet", "release": "atlasrel_s",
+    });
+    assert_eq!(hub.args("run_update"), [expected]);
+    assert_eq!(runner.active(), 0);
+}
+
+#[tokio::test]
+async fn a_rejected_key_stops_the_loop() {
+    let hub =
+        FakeHub::start(|_, _| Answer::Reply(401, json!({ "error": { "code": "unauthorized", "message": "Bad key" } })))
+            .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner(Arc::new(Unported));
+    let ended = tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.expect("the loop went on");
+    assert_eq!(ended.unwrap_err().to_string(), "the key was rejected; make a new one in Settings → Agents");
+    assert_eq!(hub.args("runner_poll").len(), 1);
+}
