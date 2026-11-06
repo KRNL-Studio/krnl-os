@@ -350,7 +350,7 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
         .filter_map(|i| allowed(&viewer, i, true))
         .map(|i| try_map(i, |i| if full { issue_out(r, &i, &ac) } else { Ok(issue_summary(&i)) }))
         .collect::<AppResult<_>>()?;
-    let waiting = list(inbox.into_iter().map(|n| try_map(n, &waiting_of)).collect::<AppResult<Vec<_>>>()?);
+    let waiting = list(inbox.into_iter().map(|n| try_map(n, waiting_of)).collect::<AppResult<Vec<_>>>()?);
     let names: Vec<String> = {
         let mut out: Vec<String> = Vec::new();
         for s in &starters {
@@ -526,7 +526,7 @@ fn number_or(n: f64, otherwise: f64) -> f64 {
 /// TS: agentApi.ts:1532
 pub fn messages(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let project = project_for(ctx, r, me, str(a, "project", TEXT_MAX)?)?;
-    let limit = number_or(js_to_number(a.get("limit")), 30.0).max(1.0).min(100.0);
+    let limit = number_or(js_to_number(a.get("limit")), 30.0).clamp(1.0, 100.0);
     let since = match str(a, "since", TEXT_MAX)? {
         Some(s) => number_or(number_or(date_parse(s), js_to_number(a.get("since"))), 0.0),
         None => 0.0,

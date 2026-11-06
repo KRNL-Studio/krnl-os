@@ -776,9 +776,8 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
             // An agent acts with its own key and needs the reason (check in first, a stale revision…).
             // Anyone else is told only why their own input was refused, which says nothing about what
             // they cannot see (KOB-63).
-            let text = if agent && !e.message.is_empty() {
-                e.message
-            } else if e.code.as_deref() == Some("bad_request") && !e.message.is_empty() {
+            let told = agent || e.code.as_deref() == Some("bad_request");
+            let text = if told && !e.message.is_empty() {
                 e.message
             } else {
                 "KRNL OS denied or could not complete this request.".to_owned()

@@ -495,30 +495,19 @@ impl krnl_mcp::Backend for Agents {
         }
     }
 
-    fn call(
-        &self,
-        principal: &Principal,
-        action: &str,
-        args: Map<String, Value>,
-    ) -> impl std::future::Future<Output = Result<Value, CallError>> + Send {
-        async move {
-            // The agent API decides everything an agent may do, with its own limits.
-            if action == "search" || action == "fetch" {
-                self.knowledge_pair(principal, action, &args).await
-            } else {
-                self.dispatch(principal, action, args).await
-            }
+    async fn call(&self, principal: &Principal, action: &str, args: Map<String, Value>) -> Result<Value, CallError> {
+        // The agent API decides everything an agent may do, with its own limits.
+        if action == "search" || action == "fetch" {
+            self.knowledge_pair(principal, action, &args).await
+        } else {
+            self.dispatch(principal, action, args).await
         }
     }
 
-    fn oauth(
-        &self,
-        _operation: OAuthOperation,
-        _args: Map<String, Value>,
-    ) -> impl std::future::Future<Output = Result<Value, ()>> + Send {
+    async fn oauth(&self, _operation: OAuthOperation, _args: Map<String, Value>) -> Result<Value, ()> {
         // People connect over OAuth to the hosted app; this device's MCP server serves agent keys only
         // until mcpOAuth is ported, so registering or exchanging is refused.
-        async { Err(()) }
+        Err(())
     }
 }
 
