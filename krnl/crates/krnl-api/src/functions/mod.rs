@@ -45,6 +45,7 @@ pub(crate) use chat::is_deleted;
 mod inbox;
 mod issue_views;
 mod issues;
+mod keys;
 mod link_preview;
 mod presence;
 #[cfg(test)]
@@ -97,6 +98,7 @@ const MODULES: &[Functions] = &[
     inbox::FUNCTIONS,
     issue_views::FUNCTIONS,
     issues::FUNCTIONS,
+    keys::FUNCTIONS,
     link_preview::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
