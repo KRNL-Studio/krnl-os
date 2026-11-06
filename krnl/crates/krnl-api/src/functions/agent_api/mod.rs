@@ -11,7 +11,7 @@ mod caller;
 mod checklist;
 mod names;
 mod reads;
-mod shapes;
+pub(crate) mod shapes;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};

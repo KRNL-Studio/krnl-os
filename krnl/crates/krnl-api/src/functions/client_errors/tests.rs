@@ -1,18 +1,19 @@
-//! hub/convex/clientErrors.test.ts and hub/server/client-errors.test.ts, ported. Not here: the three
-//! tests of the daily digest's runs, which wait for `digest` (it writes through lib/notify.ts), and
-//! the one that runs docs/go-live.md's SQL against Postgres.
+//! hub/convex/clientErrors.test.ts and hub/server/client-errors.test.ts, ported. Not here: the one
+//! that runs docs/go-live.md's SQL against Postgres.
 
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use krnl_core::access::Visible;
 use krnl_core::{AppError, Table};
 use krnl_store::{Doc, Order, Store};
 use serde_json::{json, Value};
 
-use super::digest::{digest_item, DIGEST_NAMED, PREVIEW_MAX};
+use super::digest::{digest, digest_item, DIGEST_BATCH, DIGEST_NAMED, PREVIEW_MAX};
 use super::report::{answer, report_at, CLIENT_ERRORS_PER_MINUTE, SERVER_REPORTS_PER_MINUTE};
 use super::scrub::MESSAGE_LIMIT;
 use super::{clean_message, clean_route, fingerprint_of, record, rows, Report, MAX_CLIENT_ERRORS};
+use crate::functions::agent_api::shapes::iso;
 use crate::functions::{fields, find, now_ms, str_of, Run};
 use crate::rpc::Ctx;
 use crate::{App, Identity};
@@ -165,9 +166,8 @@ fn old(i: usize) -> String {
     format!("old {}{}{}", letter(i / 676), letter(i / 26), letter(i))
 }
 
-/// As clientErrors.test.ts's, with the old rows ones a digest has told owners of: until the digest
-/// is ported, a row nobody has been told of is never pushed out (the next test). Its rows carry the
-/// fingerprints `record` makes, so the one seen again is that row and not a new one.
+/// Its rows carry the fingerprints `record` makes, so the one seen again is that row and not a new
+/// one. None has been told of, so the oldest row of all is the one to go.
 #[test]
 fn only_the_newest_1000_rows_are_kept() {
     let app = app("newest");
@@ -175,7 +175,7 @@ fn only_the_newest_1000_rows_are_kept() {
         &app,
         (1..=MAX_CLIENT_ERRORS).map(|i| {
             json!({ "source": "browser", "fingerprint": fingerprint_of("browser", None, &old(i), "/"), "message": old(i),
-                    "route": "/", "firstSeen": i, "lastSeen": i, "count": 1, "told": true })
+                    "route": "/", "firstSeen": i, "lastSeen": i, "count": 1 })
         }),
     );
     report(&app, json!({ "message": "brand new" }));
@@ -193,22 +193,6 @@ fn only_the_newest_1000_rows_are_kept() {
     assert_eq!(seen.len(), 1);
     assert_eq!((seen[0]["count"].as_f64(), &seen[0]["told"]), (Some(2.0), &json!(false)));
     assert!(!after.iter().any(|r| str_of(r, "message") == old(3)));
-}
-
-#[test]
-fn until_the_digest_is_ported_no_error_nobody_has_heard_of_is_pushed_out() {
-    let app = app("untold");
-    put_rows(
-        &app,
-        (1..=MAX_CLIENT_ERRORS).map(|i| {
-            json!({ "source": "browser", "fingerprint": format!("old-{i}"), "message": format!("old {i}"),
-                    "route": "/", "firstSeen": i, "lastSeen": i, "count": 1, "told": false })
-        }),
-    );
-    report(&app, json!({ "message": "brand new" }));
-    let kept = messages(&app);
-    assert_eq!(kept.len(), MAX_CLIENT_ERRORS + 1);
-    assert!(kept.iter().any(|m| m == "old 1") && kept.iter().any(|m| m == "brand new"));
 }
 
 #[test]
@@ -330,6 +314,216 @@ fn a_new_error_pushes_out_the_oldest_one_owners_have_heard_of_however_many_untol
     assert!(!kept.iter().any(|m| m == "told-100"));
     assert!(kept.iter().any(|m| m == "told-101"));
     assert!(kept.iter().any(|m| m == "brand new"));
+}
+
+/// Milliseconds at `when` (`2030-03-01T03:04:00Z`), as `vi.setSystemTime(new Date(when))` sets the
+/// clock. Howard Hinnant's `days_from_civil`, checked against `iso`, its inverse.
+fn at(when: &str) -> f64 {
+    let n = |range: std::ops::Range<usize>| when[range].parse::<i64>().unwrap();
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let ms = ((days * 24 + n(11..13)) * 60 + n(14..16)) * 60_000 + n(17..19) * 1000;
+    assert_eq!(iso(ms as f64).unwrap(), when.replace('Z', ".000Z"));
+    ms as f64
+}
+
+/// One run of the digest at `now`, with ATLAS_ERRORS_WORKSPACE set to `errors_workspace`.
+fn run_digest(app: &App, now: f64, errors_workspace: Option<&str>) -> Value {
+    app.store.write(|w| digest(w, now, errors_workspace).map_err(anyhow::Error::from)).unwrap()
+}
+
+/// As clientErrors.test.ts `digestWorld`: a workspace with its owner, and an admin, a member, an
+/// agent and a removed owner who never hear about errors.
+fn digest_world(app: &App, name: &str) -> (Identity, String) {
+    let owner = person(&name.to_lowercase());
+    let ws = owner_of(app, &owner, name);
+    put_members(
+        app,
+        &ws,
+        &[
+            json!({ "kind": "human", "name": format!("{name} Admin"), "role": "admin" }),
+            json!({ "kind": "human", "name": format!("{name} Member"), "role": "member" }),
+            json!({ "kind": "human", "name": format!("{name} Gone"), "role": "owner", "removed": true }),
+            json!({ "kind": "agent", "name": format!("{}-bot@rog", name.to_lowercase()), "role": "owner" }),
+        ],
+    );
+    (owner, ws)
+}
+
+fn put_members(app: &App, ws: &str, members: &[Value]) {
+    app.store
+        .write(|w| {
+            for m in members {
+                let mut row = fields(m.clone());
+                row.insert("workspaceId".into(), json!(ws));
+                w.insert(Table::Members, row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// As `digestsIn`: every digest item in a workspace, as (who it went to, title, preview).
+fn digests_in(app: &App, ws: &str) -> Vec<(String, String, Value)> {
+    app.store
+        .read(|r| {
+            let items = rows(r.scan(Table::Notifications, &[], Order::Asc, None)?, usize::MAX);
+            let mut out = Vec::new();
+            for n in items.iter().filter(|n| n["kind"] == "errors" && n["workspaceId"] == ws) {
+                let to = r.get(Table::Members, str_of(n, "recipientId"))?.unwrap();
+                out.push((
+                    str_of(&to, "name").to_owned(),
+                    str_of(n, "title").to_owned(),
+                    n.get("preview").cloned().unwrap_or(Value::Null),
+                ));
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+fn titles(app: &App, ws: &str) -> Vec<String> {
+    digests_in(app, ws).into_iter().map(|(_, title, _)| title).collect()
+}
+
+/// A browser's report by `who`, naming workspace `ws`, as clientErrors.test.ts `fault`.
+fn fault(app: &App, who: &Identity, ws: &str, route: &str, message: &str, count: u64) {
+    let a = json!({ "source": "browser", "message": message, "route": route, "workspaceId": ws, "count": count });
+    report_as(app, Some(who), &a);
+}
+
+#[test]
+fn owners_get_one_inbox_item_a_day_about_their_workspaces_new_errors_most_frequent_first_and_nothing_on_a_day_without_any(
+) {
+    let app = app("daily");
+    let (owner, ws) = digest_world(&app, "Build");
+    fault(&app, &owner, &ws, "/w/x/chat", "Chat broke", 1);
+    fault(&app, &owner, &ws, "/w/x/docs", "Docs broke", 3);
+    fault(&app, &owner, &ws, "/w/x/docs", "Docs broke", 1);
+
+    // Before the hour nothing is sent; after it, one item, and a second run that day sends nothing more.
+    assert_eq!(run_digest(&app, at("2030-03-01T02:59:00Z"), None), Value::Null);
+    assert_eq!(digests_in(&app, &ws), vec![]);
+    let first = run_digest(&app, at("2030-03-01T03:04:00Z"), None);
+    assert_eq!(first, json!({ "errors": 2, "recipients": 1, "finished": true }));
+    assert_eq!(
+        digests_in(&app, &ws),
+        vec![(
+            "Build".to_owned(),
+            "The app hit 2 errors, 5 times in all".to_owned(),
+            json!("/w/x/docs (4 times): Docs broke · /w/x/chat (once): Chat broke"),
+        )]
+    );
+    let Some(Run::Query(list)) = find("inbox:list", "query") else { panic!("inbox:list") };
+    let ctx = Ctx::new(&app, &owner);
+    let listed = app
+        .store
+        .read(|r| list(&ctx, r, json!({ "workspaceId": ws })).map(Visible::into_inner).map_err(anyhow::Error::from))
+        .unwrap();
+    let kinds: Vec<&Value> = listed.as_array().unwrap().iter().map(|i| &i["n"]["kind"]).collect();
+    assert_eq!(kinds, vec![&json!("errors")]);
+
+    // Errors after today's digest are tomorrow's, counted from where today's left off.
+    fault(&app, &owner, &ws, "/w/x/docs", "Docs broke", 2);
+    assert_eq!(run_digest(&app, at("2030-03-01T23:00:00Z"), None), Value::Null);
+    let next = run_digest(&app, at("2030-03-02T03:00:00Z"), None);
+    assert_eq!(next, json!({ "errors": 1, "recipients": 1, "finished": true }));
+    assert_eq!(titles(&app, &ws), ["The app hit 2 errors, 5 times in all", "The app hit an error 2 times"]);
+
+    // A day without new errors sends nothing.
+    let quiet = run_digest(&app, at("2030-03-03T03:00:00Z"), None);
+    assert_eq!(quiet, json!({ "errors": 0, "recipients": 0, "finished": true }));
+    assert_eq!(digests_in(&app, &ws).len(), 2);
+}
+
+#[test]
+fn errors_that_name_no_workspace_go_to_the_owners_of_atlas_errors_workspace_and_to_nobody_when_it_is_not_set() {
+    let app = app("unowned");
+    let (_, ops) = digest_world(&app, "Ops");
+    let (other_owner, other) = digest_world(&app, "Other");
+    let server = |route: &str| {
+        report_as(&app, None, &json!({ "source": "server", "message": "TypeError: x is undefined", "route": route }));
+    };
+    server("issues:create");
+    fault(&app, &other_owner, &other, "/w/x/boards", "Board broke", 1);
+
+    // Not set: the server error is counted as told, and no one hears of it.
+    let unset = run_digest(&app, at("2030-03-01T03:00:00Z"), None);
+    assert_eq!(unset, json!({ "errors": 2, "recipients": 1, "finished": true }));
+    assert_eq!(digests_in(&app, &ops), vec![]);
+    assert_eq!(
+        digests_in(&app, &other),
+        vec![("Other".to_owned(), "The app hit an error once".to_owned(), json!("/w/x/boards (once): Board broke"))]
+    );
+
+    // Set: the owners of that workspace hear of server errors, by function only, and the other workspace does not.
+    server("issues:create");
+    server("docs:save");
+    let set = run_digest(&app, at("2030-03-02T03:00:00Z"), Some(&ops));
+    assert_eq!(set, json!({ "errors": 2, "recipients": 1, "finished": true }));
+    let told = digests_in(&app, &ops);
+    assert_eq!(told.len(), 1);
+    assert_eq!((told[0].0.as_str(), told[0].1.as_str()), ("Ops", "The app hit 2 errors, 2 times in all"));
+    let preview = told[0].2.as_str().unwrap();
+    assert!(
+        ["issues:create (once) · docs:save (once)", "docs:save (once) · issues:create (once)"].contains(&preview),
+        "{preview}"
+    );
+    assert_eq!(digests_in(&app, &other).len(), 1);
+
+    // An address that is not a workspace sends nothing anywhere.
+    server("issues:create");
+    let wrong = run_digest(&app, at("2030-03-03T03:00:00Z"), Some("not-a-workspace"));
+    assert_eq!(wrong, json!({ "errors": 1, "recipients": 0, "finished": true }));
+}
+
+#[test]
+fn every_owner_hears_and_a_day_with_more_workspaces_than_one_run_tells_the_rest_in_the_next_runs_once_each() {
+    let app = app("batches");
+    let big = digest_world(&app, "Big");
+    let mut owners: Vec<Value> =
+        (0..59).map(|i| json!({ "kind": "human", "name": format!("Owner {i}"), "role": "owner" })).collect();
+    // Let back in with a room code after leaving: still an owner, and hears.
+    owners.push(json!({ "kind": "human", "name": "Back", "role": "owner", "removed": false }));
+    put_members(&app, &big.1, &owners);
+    let mut spaces = vec![big.clone()];
+    for i in 1..=DIGEST_BATCH + 4 {
+        let owner = person(&format!("person{i}"));
+        let ws = owner_of(&app, &owner, &format!("Space {i}"));
+        spaces.push((owner, ws));
+    }
+    for (owner, ws) in &spaces {
+        fault(&app, owner, ws, "/", "Broke", 1);
+    }
+    let told = |app: &App| {
+        let n: Vec<usize> = spaces.iter().map(|(_, ws)| digests_in(app, ws).len()).collect();
+        (n.iter().filter(|n| **n > 0).count(), n.iter().sum::<usize>())
+    };
+
+    let first = run_digest(&app, at("2030-03-01T03:00:00Z"), None);
+    assert_eq!((&first["errors"], &first["finished"]), (&json!(DIGEST_BATCH), &json!(false)));
+    assert_eq!(told(&app).0, DIGEST_BATCH);
+    // An error seen after today's digest began, in a workspace it has told, waits for tomorrow. In one
+    // it has not told yet, it is told with the rest, however late in the day it comes.
+    let heard = spaces.iter().find(|(_, ws)| !digests_in(&app, ws).is_empty()).unwrap().clone();
+    let waiting = spaces.iter().find(|(_, ws)| digests_in(&app, ws).is_empty()).unwrap().clone();
+    fault(&app, &heard.0, &heard.1, "/", "Broke again", 1);
+    fault(&app, &waiting.0, &waiting.1, "/", "Broke", 1);
+
+    let second = run_digest(&app, at("2030-03-01T03:05:00Z"), None);
+    assert_eq!((&second["errors"], &second["finished"]), (&json!(spaces.len() - DIGEST_BATCH), &json!(true)));
+    assert_eq!(told(&app), (spaces.len(), spaces.len() + 60));
+    assert_eq!(digests_in(&app, &big.1).len(), 61);
+    assert_eq!(titles(&app, &waiting.1), ["The app hit an error 2 times"]);
+    assert_eq!(run_digest(&app, at("2030-03-01T03:10:00Z"), None), Value::Null);
+
+    let tomorrow = run_digest(&app, at("2030-03-02T03:00:00Z"), None);
+    assert_eq!((&tomorrow["errors"], &tomorrow["finished"]), (&json!(1), &json!(true)));
+    assert_eq!(titles(&app, &heard.1).last().map(String::as_str), Some("The app hit an error once"));
 }
 
 // hub/server/client-errors.test.ts: the endpoint and the server-error hook.
