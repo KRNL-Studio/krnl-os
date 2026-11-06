@@ -9,7 +9,8 @@ license.workspace = true
 [dependencies]
 krnl-core.workspace = true
 anyhow.workspace = true
-rusqlite.workspace = true
+# `functions`: the search indexes' triggers call a function of the store's (search.rs).
+rusqlite = { workspace = true, features = ["functions"] }
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true

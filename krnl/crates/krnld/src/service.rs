@@ -27,6 +27,20 @@ pub struct Service {
 }
 
 /// What the service manager says of a service.
+/// What an installed definition runs: a krnld, and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl Definition {
+    /// The value it gives `flag`, as `--socket` in `serve --socket S`.
+    pub fn arg(&self, flag: &str) -> Option<&str> {
+        self.args.iter().position(|a| a == flag).and_then(|i| self.args.get(i + 1)).map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub file: PathBuf,
@@ -48,6 +62,8 @@ impl Service {
         }
         let args = vec![
             "serve".into(),
+            "--name".into(),
+            name.into(),
             "--socket".into(),
             plain_path(&dirs.socket)?,
             "--state".into(),
@@ -124,9 +140,9 @@ impl Service {
         )
     }
 
-    /// The arguments the installed definition runs krnld with, if one is installed. Refuses a
-    /// file at that place that krnld did not write.
-    pub fn installed(&self) -> anyhow::Result<Option<Vec<String>>> {
+    /// What the installed definition runs, if one is installed. Refuses a file at that place that
+    /// krnld did not write.
+    pub fn installed(&self) -> anyhow::Result<Option<Definition>> {
         let file = self.file()?;
         let text = match std::fs::read_to_string(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -141,7 +157,10 @@ impl Service {
             text.lines().find_map(|l| l.strip_prefix("ExecStart=")).and_then(systemd_words)
         };
         match words {
-            Some(words) if !words.is_empty() => Ok(Some(words[1..].to_vec())),
+            Some(mut words) if !words.is_empty() => {
+                let program = words.remove(0).into();
+                Ok(Some(Definition { program, args: words }))
+            }
             _ => bail!("could not read what {} runs", file.display()),
         }
     }
@@ -222,12 +241,26 @@ impl Service {
         let installed = file.exists();
         let (pid, linger) = if cfg!(target_os = "macos") {
             let said = self.loaded().map(|(_, said)| said).unwrap_or_default();
-            (said.contains("state = running").then(|| launchd_value(&said, "pid")).flatten(), None)
+            (launchd_pid(&said).ok().flatten(), None)
         } else {
             let said = run("systemctl", &["--user", "show", "-p", "MainPID", "--value", &self.unit_name()]);
             (said.ok().and_then(|s| s.trim().parse().ok()).filter(|&p| p != 0), linger())
         };
         Ok(Status { file, installed, pid, linger })
+    }
+
+    /// The pid of the krnld the service manager runs for this service, or None when it runs none.
+    /// Unlike `status`, a service manager that does not answer is an error, not a stopped service.
+    pub fn main_pid(&self) -> anyhow::Result<Option<u32>> {
+        if cfg!(target_os = "macos") {
+            let Some((_, said)) = self.printed()? else { return Ok(None) };
+            launchd_pid(&said)
+        } else {
+            let said = run("systemctl", &["--user", "show", "-p", "MainPID", "--value", &self.unit_name()])?;
+            let pid: u32 =
+                said.trim().parse().with_context(|| format!("systemd gave {:?} as the service's pid", said.trim()))?;
+            Ok((pid != 0).then_some(pid))
+        }
     }
 
     /// The launchd domain the job is loaded in, and what `launchctl print` says of it.
@@ -236,6 +269,27 @@ impl Service {
             let said = run("launchctl", &["print", &format!("{domain}/{}", self.label())]).ok()?;
             Some((domain, said))
         })
+    }
+
+    /// As `loaded`, but a launchctl that fails for any reason other than not having the job in a
+    /// domain is an error, so a launchd that does not answer never reads as a job not loaded.
+    fn printed(&self) -> anyhow::Result<Option<(String, String)>> {
+        // What launchctl print exits with for a job the domain does not have.
+        const NOT_IN_DOMAIN: i32 = 113;
+        for domain in launchd_domains() {
+            let job = format!("{domain}/{}", self.label());
+            let out = Command::new("launchctl")
+                .args(["print", &job])
+                .stdin(Stdio::null())
+                .output()
+                .context("could not run launchctl")?;
+            match out.status.code() {
+                Some(0) => return Ok(Some((domain, String::from_utf8_lossy(&out.stdout).into_owned()))),
+                Some(NOT_IN_DOMAIN) => {}
+                _ => bail!("launchctl print {job} failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            }
+        }
+        Ok(None)
     }
 
     /// Takes the launchd job out of whichever domain has it and waits until launchd has let it
@@ -274,9 +328,24 @@ fn launchd_domains() -> [String; 2] {
     [format!("gui/{uid}"), format!("user/{uid}")]
 }
 
-/// A `key = value` line of `launchctl print`.
-fn launchd_value<T: std::str::FromStr>(said: &str, key: &str) -> Option<T> {
-    said.lines().find_map(|l| l.trim().strip_prefix(key)?.trim().strip_prefix('=')?.trim().parse().ok())
+/// A `key = value` field of the job itself in `launchctl print`'s output: a line one tab in. The
+/// sections inside it have fields of their own one tab further in (a coalition's `state = active`).
+fn launchd_field<'a>(said: &'a str, key: &str) -> Option<&'a str> {
+    said.lines()
+        .filter_map(|l| l.strip_prefix('\t').filter(|l| !l.starts_with('\t')))
+        .find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('=').map(str::trim))
+}
+
+/// The pid of a job from `launchctl print`'s output: None while it is not running, and an error
+/// when the output gives no state, or says the job runs and gives no pid that can be read.
+fn launchd_pid(said: &str) -> anyhow::Result<Option<u32>> {
+    match launchd_field(said, "state") {
+        Some("running") => {}
+        Some(_) => return Ok(None),
+        None => bail!("launchctl print gave no state for the service"),
+    }
+    let pid = launchd_field(said, "pid").context("launchd says the service is running but gives no pid")?;
+    pid.parse().map(Some).with_context(|| format!("launchd gave {pid:?} as the service's pid"))
 }
 
 /// Linux: whether systemd keeps this user's services running while they are logged out.
@@ -503,7 +572,7 @@ mod tests {
     #[test]
     fn a_service_serves_the_folders_chosen_when_it_was_installed() {
         let s = Service::new("krnld-2", "/opt/krnld".into(), &dirs("/srv/k")).unwrap();
-        assert_eq!(s.args, ["serve", "--socket", "/srv/k/krnld.sock", "--state", "/srv/k/state"]);
+        assert_eq!(s.args, ["serve", "--name", "krnld-2", "--socket", "/srv/k/krnld.sock", "--state", "/srv/k/state"]);
         assert_eq!(s.label(), "studio.krnl.krnld-2");
     }
 
@@ -560,11 +629,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What `launchctl print gui/501/com.apple.Finder` said on macOS 26.7.1 (6 Nov 2026), with the
+    /// name of the ssh agent's socket masked: a loaded LaunchAgent that is running.
+    const RUNNING: &str = include_str!("../tests/fixtures/launchctl-print-running.txt");
+
     #[test]
-    fn launchctl_print_is_read_for_its_values() {
-        let said = "gui/501/studio.krnl.krnld = {\n\tstate = running\n\tpid = 4242\n\tprogram = /x\n}\n";
-        assert_eq!(launchd_value::<u32>(said, "pid"), Some(4242));
-        assert_eq!(launchd_value::<String>(said, "state").as_deref(), Some("running"));
-        assert_eq!(launchd_value::<u32>(said, "missing"), None);
+    fn launchd_gives_the_pid_of_a_running_job_from_its_own_fields() {
+        assert_eq!(launchd_pid(RUNNING).unwrap(), Some(1322));
+        // The coalitions' `state = active` and the `job state` line are not the job's state.
+        let stopped = RUNNING.replace("\n\tstate = running\n", "\n\tstate = not running\n");
+        assert_ne!(stopped, RUNNING);
+        assert_eq!(launchd_pid(&stopped).unwrap(), None);
+    }
+
+    #[test]
+    fn a_launchd_job_said_to_run_with_no_readable_pid_is_an_error() {
+        let no_pid = RUNNING.replace("\n\tpid = 1322\n", "\n");
+        let bad_pid = RUNNING.replace("\n\tpid = 1322\n", "\n\tpid = (unknown)\n");
+        let no_state = RUNNING.replace("\n\tstate = running\n", "\n");
+        for said in [no_pid.as_str(), bad_pid.as_str(), no_state.as_str(), "Bad request.\n", ""] {
+            assert_ne!(said, RUNNING);
+            assert!(launchd_pid(said).is_err(), "{said:.80}");
+        }
     }
 }
