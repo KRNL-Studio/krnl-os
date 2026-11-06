@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::schema::{schema, Attr, MarkTypeId, NodeTypeId, Schema};
+use super::replace::{replace, Slice};
+use super::resolvedpos::ResolvedPos;
+use super::schema::{schema, Attr, MarkTypeId, MatchId, NodeTypeId, Schema};
 
 /// What `nodes_between` and `descendants` call: node, position, parent, index in the parent;
 /// false skips the node's children.
@@ -28,13 +30,21 @@ fn err<T>(message: impl Into<String>) -> PmResult<T> {
 /// `undefined`, which JSON leaves out.
 pub type Attrs = Arc<[Option<Value>]>;
 
-/// A JSON value as JavaScript holds it: whole numbers are integers, so `1` and `1.0` are equal.
+/// A JSON value as JavaScript holds it: every number is a double, so `1` and `1.0` are equal and an
+/// integer past 2^53 is rounded as `JSON.parse` rounds it. Whole numbers below 2^53 are kept as
+/// integers.
 pub fn js_value(value: Value) -> Value {
     match value {
-        Value::Number(n) => match n.as_f64() {
-            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => Value::from(f as i64),
-            _ => Value::Number(n),
-        },
+        Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(f64::NAN);
+            if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 {
+                Value::from(f as i64)
+            } else if n.is_f64() {
+                Value::Number(n)
+            } else {
+                serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+            }
+        }
         Value::Array(items) => Value::Array(items.into_iter().map(js_value).collect()),
         Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, js_value(v))).collect()),
         other => other,
@@ -49,6 +59,45 @@ pub fn truthy(value: Option<&Value>) -> bool {
         Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
         Some(Value::String(s)) => !s.is_empty(),
         Some(_) => true,
+    }
+}
+
+/// JavaScript's `Number.prototype.toString()` for a finite number, which is how `JSON.stringify`
+/// writes one: `1e+21`, `1.5e-7`, `0.000001`, `123456789012345680000`. TS: ECMA-262 Number::toString.
+pub fn js_number(f: f64) -> String {
+    if f == 0.0 {
+        return "0".into();
+    }
+    if f < 0.0 {
+        return format!("-{}", js_number(-f));
+    }
+    // Rust writes the shortest digits that read back as the same double, as JavaScript does.
+    let exp = format!("{f:e}");
+    let (mantissa, e) = exp.split_once('e').expect("an exponent");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let k = digits.len() as i64;
+    let n = e.parse::<i64>().expect("a whole exponent") + 1;
+    if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let rest = if k > 1 { format!(".{}", &digits[1..]) } else { String::new() };
+        format!("{}{rest}e{}{}", &digits[..1], if n > 0 { "+" } else { "-" }, (n - 1).abs())
+    }
+}
+
+/// A JSON number used as a position or an open depth. Today takes any number there, and a fraction
+/// or a number past 2^53 can still make a document (see `tests/steps.rs`); only whole numbers are
+/// taken here.
+pub fn whole_number(n: &serde_json::Number) -> PmResult<i64> {
+    let f = n.as_f64().unwrap_or(f64::NAN);
+    if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
+        Ok(f as i64)
+    } else {
+        err(format!("{f} is not a whole number"))
     }
 }
 
@@ -237,13 +286,22 @@ pub fn same_set(a: &[Mark], b: &[Mark]) -> bool {
     a == b
 }
 
-/// How JavaScript turns a value into a property name, for the error messages that name one.
-fn js_string(value: Option<&Value>) -> String {
+/// JavaScript's `String(value)`, which is how a value becomes a property name: today looks a step,
+/// node or mark type up as `stepsByID[json.stepType]`, so `["replace"]` names `replace`.
+pub fn js_string(value: Option<&Value>) -> String {
     match value {
         None => "undefined".into(),
-        Some(Value::String(s)) => s.clone(),
         Some(Value::Null) => "null".into(),
-        Some(other) => other.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => js_number(n.as_f64().unwrap_or(0.0)),
+        Some(Value::String(s)) => s.clone(),
+        // Array.prototype.join: `null` items are empty.
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| if item.is_null() { String::new() } else { js_string(Some(item)) })
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Object(_)) => "[object Object]".into(),
     }
 }
 
@@ -253,6 +311,8 @@ fn js_string(value: Option<&Value>) -> String {
 pub struct Fragment {
     nodes: Arc<Vec<Node>>,
     size: usize,
+    /// The most `Node::nesting` of its nodes. Not today's: kept so a page's nesting needs no walk.
+    nesting: usize,
 }
 
 impl PartialEq for Fragment {
@@ -270,7 +330,18 @@ impl Fragment {
     /// A fragment of exactly these nodes, without joining text (`new Fragment(content)`).
     pub fn new(nodes: Vec<Node>) -> Fragment {
         let size = nodes.iter().map(Node::node_size).sum();
-        Fragment { nodes: Arc::new(nodes), size }
+        Fragment::sized(nodes, size)
+    }
+
+    /// `new Fragment(content, size)`.
+    fn sized(nodes: Vec<Node>, size: usize) -> Fragment {
+        let nesting = nodes.iter().map(Node::nesting).max().unwrap_or(0);
+        Fragment { nodes: Arc::new(nodes), size, nesting }
+    }
+
+    /// `Fragment.from(node)`: a fragment of one node.
+    pub fn from_node(node: Node) -> Fragment {
+        Fragment::new(vec![node])
     }
 
     /// TS: fragment.ts Fragment.fromArray: adjacent text nodes with the same marks are joined.
@@ -331,7 +402,7 @@ impl Fragment {
             rest.next();
         }
         content.extend(rest.cloned());
-        Fragment { nodes: Arc::new(content), size: self.size + other.size }
+        Fragment::sized(content, self.size + other.size)
     }
 
     /// TS: fragment.ts Fragment.cut.
@@ -382,7 +453,7 @@ impl Fragment {
         let mut copy = self.nodes.to_vec();
         let size = self.size + node.node_size() - copy[index].node_size();
         copy[index] = node;
-        Fragment { nodes: Arc::new(copy), size }
+        Fragment::sized(copy, size)
     }
 
     pub fn add_to_start(&self, node: Node) -> Fragment {
@@ -390,14 +461,14 @@ impl Fragment {
         let mut copy = Vec::with_capacity(self.nodes.len() + 1);
         copy.push(node);
         copy.extend(self.nodes.iter().cloned());
-        Fragment { nodes: Arc::new(copy), size }
+        Fragment::sized(copy, size)
     }
 
     pub fn add_to_end(&self, node: Node) -> Fragment {
         let size = self.size + node.node_size();
         let mut copy = self.nodes.to_vec();
         copy.push(node);
-        Fragment { nodes: Arc::new(copy), size }
+        Fragment::sized(copy, size)
     }
 
     /// TS: fragment.ts Fragment.findIndex: the child at `pos` and its start, or the end.
@@ -550,6 +621,29 @@ impl Node {
         Ok(Node::new(ty, compute_attrs(&t.attrs, attrs)?, content, Mark::set_from(marks)))
     }
 
+    /// `NodeType.create(attrs)` with an attribute object a step built from a node's own, one value
+    /// for each attribute of the type: an `undefined` one takes the type's default.
+    pub fn create_from_attrs(
+        ty: NodeTypeId,
+        attrs: &[Option<Value>],
+        content: Fragment,
+        marks: Vec<Mark>,
+    ) -> PmResult<Node> {
+        let t = schema().node(ty);
+        if t.is_text {
+            return err("NodeType.create can't construct text nodes");
+        }
+        let mut built = Vec::with_capacity(t.attrs.len());
+        for (spec, value) in t.attrs.iter().zip(attrs) {
+            match value {
+                Some(v) => built.push(Some(v.clone())),
+                None if spec.has_default => built.push(spec.default.clone()),
+                None => return err(format!("No value supplied for attribute {}", spec.name)),
+            }
+        }
+        Ok(Node::new(ty, built.into(), content, Mark::set_from(marks)))
+    }
+
     /// JavaScript's `===` on nodes: the same object, not an equal one. Clones share every part, so
     /// a node a step leaves alone stays the same object, as it does in ProseMirror.
     pub fn same_object(&self, other: &Node) -> bool {
@@ -675,6 +769,94 @@ impl Node {
         Ok(self.with_text(slice16(self.text().unwrap(), from, to)?.to_string()))
     }
 
+    /// `cut(from, to)` of any node: a text node cuts its text (`TextNode.cut`), others their content.
+    pub fn cut_node(&self, from: usize, to: Option<usize>) -> PmResult<Node> {
+        match to {
+            _ if self.is_text() => self.cut_text(from, to.unwrap_or(self.size)),
+            to => self.cut(from, to),
+        }
+    }
+
+    /// `maybeChild(index)`.
+    pub fn maybe_child(&self, index: usize) -> Option<&Node> {
+        self.content.maybe_child(index)
+    }
+
+    /// TS: node.ts:211 resolve (uncached: the cache only saves time).
+    pub fn resolve(&self, pos: i64) -> PmResult<ResolvedPos> {
+        ResolvedPos::resolve(self, pos)
+    }
+
+    /// TS: node.ts:159 Node.slice, without `includeParents`.
+    pub fn slice(&self, from: i64, to: i64) -> PmResult<Slice> {
+        if from == to {
+            return Ok(Slice::empty());
+        }
+        let (rfrom, rto) = (self.resolve(from)?, self.resolve(to)?);
+        let depth = rfrom.shared_depth(to)?;
+        let (start, node) = (rfrom.start(depth)?, rfrom.node(depth)?);
+        let content = node.content.cut(rfrom.pos - start, Some(rto.pos - start))?;
+        Ok(Slice::new(content, rfrom.depth as i64 - depth as i64, rto.depth as i64 - depth as i64))
+    }
+
+    /// TS: node.ts:175 Node.replace.
+    pub fn replace(&self, from: i64, to: i64, slice: &Slice) -> PmResult<Node> {
+        replace(&self.resolve(from)?, &self.resolve(to)?, slice)
+    }
+
+    /// TS: node.ts:180 Node.nodeAt: the node directly after `pos`, or the text node around it.
+    pub fn node_at(&self, pos: i64) -> PmResult<Option<Node>> {
+        let (mut node, mut pos) = (self, pos);
+        loop {
+            if pos < 0 {
+                return err(format!("Position {pos} outside of fragment"));
+            }
+            let (index, offset) = node.content.find_index(pos as usize)?;
+            let Some(child) = node.maybe_child(index) else { return Ok(None) };
+            if offset as i64 == pos || child.is_text() {
+                return Ok(Some(child.clone()));
+            }
+            pos -= offset as i64 + 1;
+            node = child;
+        }
+    }
+
+    /// TS: node.ts:265 Node.contentMatchAt.
+    pub fn content_match_at(&self, index: usize) -> PmResult<MatchId> {
+        match match_fragment(self.node_type().content, &self.content, 0, index) {
+            Some(m) => Ok(m),
+            None => err("Called contentMatchAt on a node with invalid content"),
+        }
+    }
+
+    /// TS: node.ts:276 Node.canReplace.
+    pub fn can_replace(
+        &self,
+        from: usize,
+        to: usize,
+        replacement: &Fragment,
+        start: usize,
+        end: usize,
+    ) -> PmResult<bool> {
+        let s = schema();
+        let one = match_fragment(self.content_match_at(from)?, replacement, start, end);
+        let two = one.and_then(|m| match_fragment(m, &self.content, to, self.child_count()));
+        if !two.is_some_and(|m| s.valid_end(m)) {
+            return Ok(false);
+        }
+        let t = self.node_type();
+        Ok((start..end).all(|i| replacement.child(i).marks.iter().all(|m| t.allows_mark_type(m.ty))))
+    }
+
+    /// How many levels of nodes with content this node is, itself included: none for a leaf.
+    pub fn nesting(&self) -> usize {
+        if self.is_leaf() {
+            0
+        } else {
+            self.content.nesting + 1
+        }
+    }
+
     /// TS: node.ts Node.check.
     pub fn check(&self) -> PmResult<()> {
         check_content(self.ty, &self.content)?;
@@ -796,9 +978,43 @@ fn write_attrs(out: &mut String, specs: &[Attr], attrs: &[Option<Value>]) {
         first = false;
         write_str(out, &spec.name);
         out.push(':');
-        let _ = write!(out, "{}", serde_json::to_string(value).expect("a value serialises"));
+        write_value(out, value);
     }
     out.push('}');
+}
+
+/// `JSON.stringify` of an attribute's value. An object's keys come out sorted, where JavaScript
+/// keeps the order they were written in (see `tests/steps.rs`).
+fn write_value(out: &mut String, value: &Value) {
+    match value {
+        Value::Number(n) => out.push_str(&js_number(n.as_f64().unwrap_or(0.0))),
+        Value::String(s) => write_str(out, s),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_str(out, key);
+                out.push(':');
+                write_value(out, item);
+            }
+            out.push('}');
+        }
+        Value::Null | Value::Bool(_) => {
+            let _ = write!(out, "{value}");
+        }
+    }
 }
 
 /// `NodeType.validContent`.
@@ -819,6 +1035,18 @@ pub fn check_content(ty: NodeTypeId, content: &Fragment) -> PmResult<()> {
     } else {
         err(format!("Invalid content for node {}", schema().node(ty).name))
     }
+}
+
+/// TS: content.ts ContentMatch.matchFragment over `frag`'s children from `start` to `end`.
+pub fn match_fragment(m: MatchId, frag: &Fragment, start: usize, end: usize) -> Option<MatchId> {
+    let s = schema();
+    (start..end).try_fold(m, |cur, i| s.match_type(cur, frag.child(i).ty))
+}
+
+/// `NodeType.compatibleContent`.
+pub fn compatible_content(a: NodeTypeId, b: NodeTypeId) -> bool {
+    let s = schema();
+    a == b || s.compatible(s.node(a).content, s.node(b).content)
 }
 
 /// `NodeType.allowedMarks`.
@@ -849,6 +1077,31 @@ mod tests {
         let link = Mark::named("link", Some(&json!({"href": "x"}))).unwrap();
         let text = Node::text_node("x", vec![code, link]).unwrap();
         assert!(text.check().unwrap_err().0.starts_with("Invalid collection of marks"));
+    }
+
+    #[test]
+    fn numbers_are_written_as_javascript_writes_them() {
+        for (n, js) in [
+            (1e21, "1e+21"),
+            (1.5, "1.5"),
+            (0.1, "0.1"),
+            (1e-7, "1e-7"),
+            (0.000001, "0.000001"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (5e-324, "5e-324"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (-1.5e-7, "-1.5e-7"),
+            (100.0, "100"),
+            (-0.0, "0"),
+            (2.5e21, "2.5e+21"),
+            (123.456, "123.456"),
+        ] {
+            assert_eq!(js_number(n), js, "{n:e}");
+        }
+        assert_eq!(js_string(Some(&serde_json::json!([["replace"]]))), "replace");
+        assert_eq!(js_string(Some(&serde_json::json!(["a", null, 1e21]))), "a,,1e+21");
+        let big: Value = serde_json::from_str("12345678901234567890").unwrap();
+        assert_eq!(js_value(big), serde_json::json!(12345678901234567000.0));
     }
 
     #[test]
