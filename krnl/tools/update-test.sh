@@ -64,7 +64,7 @@ if [ "$step" = build ]; then
   tauri signer generate --ci -f -p '' -w "$dir/keys/other.key" > /dev/null
   pinned=$(cat "$dir/keys/pinned.key.pub")
   overlay() {
-    printf '{"version":"%s","bundle":{"createUpdaterArtifacts":%s},"plugins":{"updater":{"pubkey":"%s","endpoints":["http://127.0.0.1:%s/latest.json"],"dangerousInsecureTransportProtocol":true}}}' \
+    printf '{"version":"%s","bundle":{"createUpdaterArtifacts":%s},"plugins":{"updater":{"pubkey":"%s","endpoints":["http://127.0.0.1:%s/app.json"],"dangerousInsecureTransportProtocol":true}}}' \
       "$1" "$2" "$pinned" "$port" > "$dir/$1.json"
   }
   overlay "$old" false
@@ -111,7 +111,7 @@ mkdir -p "$dir/shots" "$dir/installed"
 # A release channel offering $new, signed by the key in $1.sig.
 offer() {
   printf '{"version":"%s","notes":"The update test.","pub_date":"2026-11-06T00:00:00Z","platforms":{"%s":{"url":"http://127.0.0.1:%s/%s","signature":"%s"}}}' \
-    "$new" "$platform" "$port" "$package" "$(cat "$dir/$1.sig")" > "$dir/serve/latest.json"
+    "$new" "$platform" "$port" "$package" "$(cat "$dir/$1.sig")" > "$dir/serve/app.json"
 }
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir/serve" > "$dir/server.log" 2>&1 &
 server=$!

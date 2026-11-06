@@ -7,10 +7,17 @@ name: Desktop release
 # notarised: that waits for an Apple Developer account (GATE-APPLE). The update jobs check that an
 # installed app updates itself from a signed release and refuses one signed with another key
 # (krnl/tools/update-test.sh).
+#
+# A tag app-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: its builds also sign the
+# update packages with the release key, and once every check has passed, the publish job puts the
+# packages, their signatures and app.json on a release of that tag (krnl/tools/release-assets.mjs).
+# krnld's releases are tagged krnld-vX.Y.Z. While the release key is the throwaway (krnl-desktop's
+# update.rs), a release is a test build: always a prerelease, and the rolling `updates` release the
+# installed apps read is never pointed at it. That, and where releases are hosted, wait on
+# GATE-RELEASES.
 on:
-  # A tag such as desktop-v0.2.0 is a release.
   push:
-    tags: ['desktop-v*']
+    tags: ['app-v*']
   # A pull request that changes how the app is packaged or opened. Not every pull request: the Mac
   # build costs ten Linux minutes a minute, and the debug app is already checked by Desktop smoke.
   pull_request:
@@ -22,6 +29,7 @@ on:
       - 'krnl/crates/krnl-desktop/src/update.rs'
       - 'krnl/tools/smoke.mjs'
       - 'krnl/tools/update-test.sh'
+      - 'krnl/tools/release-assets.mjs'
   # Actions, Desktop release, Run workflow: the packages of any branch.
   workflow_dispatch:
 
@@ -96,18 +104,37 @@ jobs:
         with:
           name: ui
           path: hub/dist-desktop
+      - name: Check the tag names this version
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # path+file:///.../krnl-desktop#0.1.0, or ...#krnl-desktop@0.1.0
+          id=$(cargo pkgid -p krnl-desktop)
+          version=${id##*[#@]}
+          [ "$TAG" = "app-v$version" ] || { echo "the tag $TAG is not app-v$version, the version in krnl/Cargo.toml"; exit 1; }
+      # A release's build also signs its update packages (a .sig beside each), with the release key.
+      # Only a tag's run is given the key.
       - name: Build the .deb and the AppImage
         working-directory: krnl/crates/krnl-desktop
         env:
           # The AppImage tools are AppImages themselves, and a runner has no FUSE to mount them.
           APPIMAGE_EXTRACT_AND_RUN: '1'
-        run: npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage -- --locked
+          RELEASE: ${{ startsWith(github.ref, 'refs/tags/app-v') }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          sign=()
+          [ "$RELEASE" = true ] && sign=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage "${sign[@]}" -- --locked
       - uses: actions/upload-artifact@v4
         with:
           name: linux-packages
           path: |
             krnl/target/release/bundle/deb/*.deb
+            krnl/target/release/bundle/deb/*.deb.sig
             krnl/target/release/bundle/appimage/*.AppImage
+            krnl/target/release/bundle/appimage/*.AppImage.sig
           if-no-files-found: error
           retention-days: 30
       # Two more builds for the update test (the update-linux job): 0.0.1, and 0.0.2 signed with a key
@@ -152,14 +179,25 @@ jobs:
         with:
           name: ui
           path: hub/dist-desktop
-      # One app holding both builds, so one download works on any Mac.
+      # One app holding both builds, so one download works on any Mac. A release's build also makes
+      # the update package (the .app as a .app.tar.gz) and signs it, as on Linux.
       - name: Build the .dmg, for Apple silicon and Intel
         working-directory: krnl/crates/krnl-desktop
-        run: npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg -- --locked
+        env:
+          RELEASE: ${{ startsWith(github.ref, 'refs/tags/app-v') }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          sign=()
+          [ "$RELEASE" = true ] && sign=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg "${sign[@]}" -- --locked
       - uses: actions/upload-artifact@v4
         with:
           name: mac-packages
-          path: krnl/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          path: |
+            krnl/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            krnl/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+            krnl/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
           retention-days: 30
       # The update test's two builds for Apple silicon, as on Linux (the update-mac job).
@@ -174,7 +212,8 @@ jobs:
 
   # Each Linux package on a clean runner. The test installs only what it runs the app in (a private
   # D-Bus session, a throwaway keyring, Xvfb and ImageMagick for the picture); the .deb brings the
-  # app's own libraries, and the AppImage carries them.
+  # app's own libraries, and the AppImage carries them. Blacksmith's runners, as GitHub's own Linux
+  # runners are refused while the organisation's billing is stuck (6 Nov 2026).
   open-linux:
     name: open (${{ matrix.package }}, ${{ matrix.os }})
     needs: linux
@@ -182,10 +221,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { package: deb, os: ubuntu-22.04 }
-          - { package: deb, os: ubuntu-24.04 }
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2204 }
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2404 }
           - { package: deb, os: blacksmith-2vcpu-ubuntu-2604 }
-          - { package: appimage, os: ubuntu-24.04 }
+          - { package: appimage, os: blacksmith-2vcpu-ubuntu-2404 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -285,9 +324,9 @@ jobs:
   # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
   # runner, mounted with FUSE as on a desktop, and a .app on a clean Mac.
   update-linux:
-    name: update (appimage, ubuntu-24.04)
+    name: update (appimage, blacksmith-2vcpu-ubuntu-2404)
     needs: linux
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
         with:
@@ -337,3 +376,44 @@ jobs:
           name: shot-update-mac
           path: ${{ runner.temp }}/update-test/shots/
           if-no-files-found: warn
+
+  # A tag's release, once every package has been built, opened and updated above: the packages under
+  # names with no spaces, the update packages' signatures (each checked against the pinned key, this
+  # file and this version) and app.json, on a prerelease of the tag. Never the `updates` release.
+  publish:
+    name: publish (prerelease)
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: [linux, mac, open-linux, open-mac, update-linux, update-mac]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: packages/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-packages
+          path: packages/mac
+      - name: Lay out the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node krnl/tools/release-assets.mjs --version "${TAG#app-v}" --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out release packages
+      - name: Publish it as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "KRNL OS ${TAG#app-v} (test build)" \
+            --notes "A test build, signed with the throwaway update key. Installed apps are not offered it."

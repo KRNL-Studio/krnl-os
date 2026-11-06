@@ -22,8 +22,8 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBGRDYzNDAzRkY3QzJGN0IKUldSN0wzei9BelRXRDI5d2dOVzZmeGVGYnNFS25BOGRCZnUwYmtSdFl6YXlTTXdZSXl0VXFLS2sK",
-      "endpoints": ["https://github.com/KRNL-Studio/krnl-os/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFENTAxM0M4NTEyMDI1QzQKUldURUpTQlJ5Qk5RcmRmTlFvTVZxa0hFeVhqMldNUUdRbEtVWDRXQVFLSDUyOG5Gd0xYcUxmNE4K",
+      "endpoints": ["https://github.com/KRNL-Studio/krnl-releases/releases/download/updates/app.json"],
       "requireSignedVersion": true
     }
   }

@@ -1,8 +1,16 @@
-//! The app updates itself from signed releases (KOB-190), with Tauri's updater: the release's
-//! latest.json names a package and its minisign signature for each platform, and a package is
-//! installed only when it carries a signature by the key pinned in tauri.conf.json
-//! (`plugins.updater.pubkey`), bound to the version it announces (`requireSignedVersion`), so an old
-//! release can't be passed off as a new one.
+//! The app updates itself from signed releases (KOB-190), with Tauri's updater. Its one address
+//! (`plugins.updater.endpoints` in tauri.conf.json) is `app.json` on the rolling `updates` release,
+//! beside krnld's `krnld.json`: one release channel for both. app.json names a package and its
+//! minisign signature for each platform, and a package is installed only when it carries a signature
+//! by the key pinned in tauri.conf.json (`plugins.updater.pubkey`, the same key krnld pins), bound to
+//! the version it announces (`requireSignedVersion`), so an old release can't be passed off as a new
+//! one.
+//!
+//! THE PINNED KEY IS A THROWAWAY (minisign key AD5013C8512025C4). Its private half is the repository
+//! secret TAURI_SIGNING_PRIVATE_KEY and the vault key KRNL_RELEASES_THROWAWAY_SIGNING_KEY. Everything
+//! signed with it is a test build, published only as a prerelease, and the `updates` release is never
+//! pointed at one. The real key, and where the `updates` release is hosted, wait on GATE-RELEASES;
+//! swapping the key is that one line of tauri.conf.json, with krnld's PUBLIC_KEY.
 //!
 //! Only release builds check. A Mac's .app and a Linux AppImage replace themselves quietly, and the
 //! new version starts at the next launch, or at once if the person says so. A .deb goes through the

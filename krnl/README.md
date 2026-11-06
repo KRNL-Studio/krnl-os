@@ -56,8 +56,10 @@ cargo run -p krnl-desktop -- --windows 2
 The packages, as the Desktop release workflow builds them (`.github/workflows/krnl-release.yml`):
 a `.deb` and an AppImage on Ubuntu 22.04, and one `.dmg` holding the Apple silicon and Intel builds.
 Each is then installed on a clean runner and opened with `tools/smoke.mjs --installed`, and the
-pictures of its window are kept with the run. A tag `desktop-v*` runs it, as does a pull request that
-changes `tauri.conf.json`, the icons or the workflow, or Actions, Desktop release, Run workflow. The
+pictures of its window are kept with the run. A tag `app-v*` runs it and publishes the packages as a
+prerelease (test builds, while the update key is a throwaway), as does a pull request that changes
+`tauri.conf.json`, the icons or the workflow (without publishing), or Actions, Desktop release, Run
+workflow. The
 `.dmg` is signed ad hoc and not notarised until there is an Apple Developer account, so a Mac that
 downloaded it refuses the first launch: open it once, then System Settings, Privacy & Security,
 Open Anyway. Locally, on Linux:
