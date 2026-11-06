@@ -576,6 +576,7 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
 /// given. The preferred channel, else one filed in one of those folders, else the project's general
 /// (or its first channel); None when none is narrow enough. T4's reportChannel and T5's agent API
 /// call this. TS: folders.ts:280 `channelWithin`
+#[allow(dead_code, reason = "T4's reportChannel and T5's agent API are its first callers")]
 pub(crate) fn channel_within(
     ctx: &Ctx,
     r: &Read,
