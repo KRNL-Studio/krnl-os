@@ -45,6 +45,7 @@ tables! {
     IssueDescriptions = 10171 => "issueDescriptions",
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
+    LiveSessions = 10280 => "liveSessions",
     Members = 10009 => "members",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
