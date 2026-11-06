@@ -158,7 +158,9 @@ fn create_code_for(ctx: &Ctx, w: &Write, me: &Doc, a: CreateCodeArgs) -> AppResu
         row.insert("maxUses".into(), js_number(n));
     }
     if let Some(days) = a.expires_in_days.filter(|d| *d != 0.0 && !d.is_nan()) {
-        row.insert("expiresAt".into(), js_number(now_ms() + days * DAY_MS));
+        // A huge number of days makes TS store an infinite time, which the store cannot hold: the
+        // nearest finite one keeps the same answer, long expired or never.
+        row.insert("expiresAt".into(), js_number((now_ms() + days * DAY_MS).clamp(f64::MIN, f64::MAX)));
     }
     let id = w.insert(Table::RoomCodes, row)?;
     Ok(json!({ "display": display, "id": id }))
