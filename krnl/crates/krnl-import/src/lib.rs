@@ -7,8 +7,10 @@
 //! - Every row's id is new here, except a person already here (the same person in another workspace),
 //!   whose row is left as it is.
 //! - A row of a table that names a workspace names this one, and nothing in any row points at a row
-//!   this database already has, other than a person. So a file can add a workspace, and never add to,
-//!   change or reach into another.
+//!   this database already has, other than a person. A link to a member, project, folder, channel,
+//!   grant or workspace, and a person a text mentions (`<@memberId>`), must be to a row of the file
+//!   itself, so nothing arriving later (by sync) can complete it. So a file can add a workspace, and
+//!   never add to, change or reach into another.
 //!
 //! Where the rows go:
 //! - Rows of the tables the core has go into them through the change log (`Write::apply`), with their
@@ -23,10 +25,11 @@
 //!   secrets stayed with the hosted app (the export leaves them out), so they could never be used here;
 //!   runs that had not ended, which an agent here could otherwise claim and run a second time; and an
 //!   issue's work queue job that was still open, for the same reason (the issue moves in without it).
-//! - The person running the app is one of the workspace's people, named by their email: their account
-//!   becomes this device's (`tokenIdentifier` `local|<device>`), written on this device's own clock
-//!   after the rows. An account the app made for them at an earlier launch is replaced only when
-//!   nothing names it.
+//! - The person running the app is one of the workspace's people (a member not removed), named by
+//!   their email: their account becomes this device's (`tokenIdentifier` `local|<device>`), written
+//!   on this device's own clock after the rows. An account the app made for them at an earlier launch
+//!   is replaced only when nothing names it. An account that was here already becomes this device's
+//!   only if it was already: an email in a file proves nothing.
 //!
 //! The file is checked from its header to its footer: its format, version and time, each row once,
 //! no field the export never carries, each table's count against the footer's, each file's bytes. Then
@@ -35,7 +38,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,36 +94,61 @@ pub struct Count {
 pub fn import(store: &Store, file: &Path, email: &str) -> Result<Report> {
     let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     let token = format!("local|{}", store.device());
-    let device = device_of(file)?;
-    let opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
-    let lines = BufReader::new(flate2::read::MultiGzDecoder::new(opened)).lines();
+    let mut opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    // The file is read twice: first for the device id of its clock readings, then to import it. The
+    // second reading is hashed too and must match, so what moves in is what the id was made from.
+    let digest = digest_of(&mut opened).with_context(|| format!("reading {}", file.display()))?;
+    opened.seek(SeekFrom::Start(0))?;
+    let device = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
     store.write(|w| {
+        let mut reader = BufReader::new(flate2::read::MultiGzDecoder::new(Hashing::new(opened)));
         let mut run = Run::new(w, token, email, device, now);
-        for (n, line) in lines.enumerate() {
+        for (n, line) in (&mut reader).lines().enumerate() {
             let at = || format!("line {} of {}", n + 1, file.display());
             let line = line.with_context(at)?;
             let value: Value = serde_json::from_str(&line).with_context(at)?;
             run.take(value).with_context(at)?;
         }
-        run.finish().with_context(|| format!("importing {}", file.display()))
+        let report = run.finish().with_context(|| format!("importing {}", file.display()))?;
+        let mut rest = reader.into_inner().into_inner();
+        io::copy(&mut rest, &mut io::sink()).with_context(|| format!("reading {}", file.display()))?;
+        ensure!(rest.finish() == digest, "{} changed while it was being imported", file.display());
+        Ok(report)
     })
 }
 
-/// The device id of the import's clock readings, from the file's own bytes: the same file always
-/// writes the same changes, wherever it is imported, and two different files never share a reading.
-fn device_of(file: &Path) -> Result<u64> {
-    let mut opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
-    let mut hash = Sha256::new();
-    hash.update(b"krnl-import\0");
-    let mut buf = vec![0; 1 << 16];
-    loop {
-        let n = opened.read(&mut buf).with_context(|| format!("reading {}", file.display()))?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
+/// A reader that hashes what it reads, under the import's own tag. The first eight bytes of the
+/// file's hash are the device id of the import's clock readings: the same file always writes the
+/// same changes, wherever it is imported, and two different files never share a reading.
+struct Hashing<R> {
+    inner: R,
+    hash: Sha256,
+}
+
+impl<R> Hashing<R> {
+    fn new(inner: R) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"krnl-import\0");
+        Hashing { inner, hash }
     }
-    Ok(u64::from_be_bytes(hash.finalize()[..8].try_into().expect("8 bytes")))
+
+    fn finish(self) -> [u8; 32] {
+        self.hash.finalize().into()
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn digest_of(file: &mut File) -> io::Result<[u8; 32]> {
+    let mut hashing = Hashing::new(file);
+    io::copy(&mut hashing, &mut io::sink())?;
+    Ok(hashing.finish())
 }
 
 /// Where a row goes.
@@ -160,8 +188,13 @@ struct Run<'a, 'c> {
     ids: HashSet<String>,
     placed: Vec<(Place, String, String)>,
     counts: BTreeMap<String, Count>,
-    members: HashSet<String>,
+    /// Each member's person, and whether they are still a member.
+    members: HashMap<String, bool>,
     me: Option<String>,
+    /// Whether `me` was here before the import.
+    me_here: bool,
+    /// Ids rows point at that must be among the file's own rows by its end: (which row, the id).
+    needed: Vec<(String, String)>,
     people_here: u64,
     queue_jobs: u64,
     /// `_storage` rows: their size and SHA-256, for their bytes to match.
@@ -186,8 +219,10 @@ impl<'a, 'c> Run<'a, 'c> {
             ids: HashSet::new(),
             placed: Vec::new(),
             counts: BTreeMap::new(),
-            members: HashSet::new(),
+            members: HashMap::new(),
             me: None,
+            me_here: false,
+            needed: Vec::new(),
             people_here: 0,
             queue_jobs: 0,
             storage: BTreeMap::new(),
@@ -230,8 +265,10 @@ impl<'a, 'c> Run<'a, 'c> {
         );
         let exported = text(h, "exportedAt")?;
         let millis = millis_of(exported).with_context(|| format!("exportedAt {exported} is not a time"))?;
-        // The rows' clock readings start there, and this device's clock never goes back behind a
-        // reading it has seen: a time far ahead would stamp every change made here after with it.
+        // A time that can't be right is refused. One a little ahead (another computer's clock running
+        // fast) is taken, but the rows' clock readings start no later than this computer's clock: this
+        // device's clock never goes back behind a reading it has seen, even from an import that is
+        // then refused, so a reading ahead would stamp every change made here after with it.
         ensure!(
             (EARLIEST..=self.now + AHEAD).contains(&millis),
             "the export says it was made at {exported}, which is not a time it could have been made \
@@ -241,15 +278,23 @@ impl<'a, 'c> Run<'a, 'c> {
         let workspace = text(&h["workspace"], "id")?.to_owned();
         let name = text(&h["workspace"], "name")?.to_owned();
         ensure!(table_number_of(&workspace) == Some(Table::Workspaces.number()), "{workspace} is not a workspace id");
+        // Anything of it here, its own row or a row that names it, arrived by sync or not.
+        let as_value = Value::String(workspace.clone()).to_string();
+        let mut checks = vec![
+            ("select 1 from ops where id = ?1 limit 1".to_owned(), &workspace),
+            ("select 1 from ops where field = 'workspaceId' and value = ?1 limit 1".to_owned(), &as_value),
+            ("select 1 from workspaces where id = ?1".to_owned(), &workspace),
+            ("select 1 from importedRows where workspaceId = ?1 limit 1".to_owned(), &workspace),
+            ("select 1 from importedFiles where workspaceId = ?1 limit 1".to_owned(), &workspace),
+        ];
+        for t in Table::ALL.into_iter().filter(|t| t.in_workspace()) {
+            let sql = format!("select 1 from {} where doc ->> '$.workspaceId' = ?1 limit 1", t.name());
+            checks.push((sql, &workspace));
+        }
         let conn = self.w.conn();
         let mut before = false;
-        for sql in [
-            "select 1 from ops where id = ?1 limit 1",
-            "select 1 from workspaces where id = ?1",
-            "select 1 from importedRows where workspaceId = ?1 limit 1",
-            "select 1 from importedFiles where workspaceId = ?1 limit 1",
-        ] {
-            before |= conn.prepare_cached(sql)?.query_row([&workspace], |_| Ok(())).optional()?.is_some();
+        for (sql, param) in &checks {
+            before |= conn.prepare_cached(sql)?.query_row([param], |_| Ok(())).optional()?.is_some();
         }
         ensure!(
             !before,
@@ -267,7 +312,7 @@ impl<'a, 'c> Run<'a, 'c> {
             workspace,
             tables: tables.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             removed: removed.collect(),
-            millis,
+            millis: millis.min(self.now),
         });
         Ok(())
     }
@@ -310,7 +355,8 @@ impl<'a, 'c> Run<'a, 'c> {
         match table.as_str() {
             "members" => {
                 if let Some(user) = doc.get("userId").and_then(Value::as_str) {
-                    self.members.insert(user.to_owned());
+                    let active = doc.get("removed").and_then(Value::as_bool) != Some(true);
+                    *self.members.entry(user.to_owned()).or_default() |= active;
                 }
             }
             "users" => {
@@ -318,6 +364,7 @@ impl<'a, 'c> Run<'a, 'c> {
                 if email.as_deref() == Some(self.email.as_str()) {
                     ensure!(self.me.is_none(), "two people in the export have the email {}", self.email);
                     self.me = Some(id.clone());
+                    self.me_here = person_here;
                 }
             }
             "issues" if open_queue_job(&doc) => {
@@ -335,13 +382,16 @@ impl<'a, 'c> Run<'a, 'c> {
         match place {
             Place::Store(t) => {
                 ensure!(table_number_of(&id) == Some(t.number()), "{table} {id} is not an id of that table");
+                // A person here already keeps their row, but their fields still take their clock
+                // readings: every device importing the file gives each reading to the same change,
+                // whoever it had already.
+                let mut ops = vec![self.op(t, &id, "_creationTime", Value::from(created))];
+                for (field, value) in doc {
+                    ops.push(self.op(t, &id, &field, value));
+                }
                 if person_here {
                     self.people_here += 1;
                 } else {
-                    let mut ops = vec![self.op(t, &id, "_creationTime", Value::from(created))];
-                    for (field, value) in doc {
-                        ops.push(self.op(t, &id, &field, value));
-                    }
                     self.w.apply(&ops)?;
                 }
             }
@@ -388,15 +438,22 @@ impl<'a, 'c> Run<'a, 'c> {
         Ok(true)
     }
 
-    /// Nothing in a row points at a row this database already has, other than a person: an id in it is
-    /// either one of the file's rows, or not here at all (a row the hosted app had deleted).
-    fn ensure_points_inside(&self, table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
+    /// Nothing in a row points at a row this database already has, other than a person. A row may
+    /// point at one that is not here at all (the hosted app had deleted it), except a row that lets
+    /// someone in (a member, a project, a folder, a channel, a grant, a workspace), or a person a text
+    /// mentions (`<@memberId>`): those must be among the file's own rows by its end, so the import
+    /// never makes a link into a workspace that only another device has.
+    fn ensure_points_inside(&mut self, table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
         let mut named = Vec::new();
         for v in doc.values() {
             ids_in(v, &mut named);
         }
-        for other in named {
-            if self.ids.contains(other) || table_number_of(other) == Some(Table::Users.number()) {
+        for (other, mentioned) in named {
+            if self.ids.contains(other) {
+                continue;
+            }
+            let of = table_number_of(other).and_then(Table::from_number);
+            if !mentioned && of == Some(Table::Users) {
                 continue;
             }
             ensure!(
@@ -404,6 +461,9 @@ impl<'a, 'c> Run<'a, 'c> {
                 "{table} {id} points at {other}, which is in this database already and not in the file: \
                  an import only adds a workspace of its own"
             );
+            if mentioned || of.is_some_and(lets_in) {
+                self.needed.push((format!("{table} {id}"), other.to_owned()));
+            }
         }
         Ok(())
     }
@@ -515,8 +575,23 @@ impl<'a, 'c> Run<'a, 'c> {
             header.workspace
         );
 
+        let outside: Vec<&(String, String)> =
+            self.needed.iter().filter(|(_, other)| !self.ids.contains(other)).collect();
+        if let Some((row, other)) = outside.first() {
+            bail!(
+                "{row} points at {other}, which is not in the export of {}: an import only adds a workspace \
+                 of its own ({} such links)",
+                header.name,
+                outside.len()
+            );
+        }
+
         let me = self.me.clone().with_context(|| format!("no one in the export has the email {}", self.email))?;
-        ensure!(self.members.contains(&me), "{} is not a member of {}", self.email, header.name);
+        match self.members.get(&me) {
+            None => bail!("{} is not a member of {}", self.email, header.name),
+            Some(false) => bail!("{} was removed from {}", self.email, header.name),
+            Some(true) => {}
+        }
         let replaced = self.replace_earlier_account(&me)?;
         self.check_landed()?;
         self.sign_in(&me)?;
@@ -575,6 +650,13 @@ impl<'a, 'c> Run<'a, 'c> {
             .query_row([me], |r| r.get(0))?;
         match signs_in {
             Some(t) if t == self.token => Ok(()),
+            // An email in a file proves nothing: a person this database had already (from another
+            // workspace, or by sync) becomes this device's only if they were already.
+            None if self.me_here => bail!(
+                "{} is in this database already, and this device does not sign in as them: an import \
+                 never makes an account that came from elsewhere this device's",
+                self.email
+            ),
             Some(_) => bail!(
                 "{} signs in on another device already (their account came here by sync), and one person \
                  on two devices is not supported yet (KOB-18)",
@@ -660,14 +742,36 @@ fn never_carried(table: &str, field: &str) -> bool {
         "apiKeys" => matches!(field, "tokenHash" | "hint"),
         "projects" => matches!(field, "whatChanged" | "whatChangedLease" | "whatChangedOpen" | "whatsTrueLease"),
         "runs" => matches!(field, "tokenHash" | "releaseHash" | "claimNonceHash" | "heldOn" | "audience" | "resume"),
+        "roomCodes" => matches!(field, "code" | "display"),
+        "whatsTrueLinks" => matches!(field, "credential" | "tokenId"),
+        "databaseForms" => matches!(field, "token" | "tokenHash"),
         _ => false,
     }
 }
 
-/// The ids in a field's value, at any depth.
-fn ids_in<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
+/// Tables whose rows let someone in, or say where something is.
+fn lets_in(t: Table) -> bool {
+    matches!(t, Table::Members | Table::Projects | Table::Folders | Table::Channels | Table::Grants | Table::Workspaces)
+}
+
+/// The ids in a field's value, at any depth: a value that is an id, and each id a text mentions
+/// (`<@memberId>`, as krnl-api's `mention_ids` reads them), marked as mentioned.
+fn ids_in<'v>(v: &'v Value, out: &mut Vec<(&'v str, bool)>) {
     match v {
-        Value::String(s) if table_number_of(s).is_some() => out.push(s),
+        Value::String(s) => {
+            if table_number_of(s).is_some() {
+                out.push((s, false));
+            }
+            let mut rest = s.as_str();
+            while let Some(at) = rest.find("<@") {
+                let after = &rest[at + 2..];
+                let n = after.bytes().take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit()).count();
+                if after.as_bytes().get(n) == Some(&b'>') && table_number_of(&after[..n]).is_some() {
+                    out.push((&after[..n], true));
+                }
+                rest = after;
+            }
+        }
         Value::Array(a) => a.iter().for_each(|v| ids_in(v, out)),
         Value::Object(o) => o.values().for_each(|v| ids_in(v, out)),
         _ => {}

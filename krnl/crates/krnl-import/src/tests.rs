@@ -66,6 +66,7 @@ struct Sample {
 
 /// Line numbers in `Sample::lines`.
 const WORKSPACE: usize = 1;
+const ME_MEMBER: usize = 3;
 const BEA_MEMBER: usize = 4;
 const PROJECT: usize = 5;
 const ISSUE: usize = 6;
@@ -191,6 +192,37 @@ fn sql_count(store: &Store, sql: &str) -> i64 {
 
 fn ops(store: &Store) -> usize {
     store.ops_since(0, 10_000_000).unwrap().0.len()
+}
+
+/// A row that came here by sync from another device, field by field.
+fn arrived_by_sync(store: &Store, table: Table, id: &str, fields: Value) {
+    let from = Hlc { millis: 1_793_927_000_000, counter: 0, device: 42 };
+    let mut ops = vec![Op {
+        hlc: from.encode(),
+        table: table.number(),
+        id: id.to_owned(),
+        field: "_creationTime".to_owned(),
+        value: Some(json!(1793927000000.0)),
+    }];
+    for (n, (field, value)) in fields.as_object().unwrap().iter().enumerate() {
+        ops.push(Op {
+            hlc: Hlc { counter: n as u32 + 1, ..from }.encode(),
+            table: table.number(),
+            id: id.to_owned(),
+            field: field.clone(),
+            value: Some(value.clone()),
+        });
+    }
+    store.write(|w| w.apply(&ops)).unwrap();
+}
+
+fn millis_now() -> u64 {
+    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
+}
+
+/// A member's id in a sample, by its line.
+fn member_of(s: &Sample, line: usize) -> String {
+    s.lines[line]["id"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -324,6 +356,13 @@ fn another_workspaces_rows_are_out_of_reach() {
             b.edited(|l| l[BOARD_ROW]["doc"]["workspaceId"] = json!(a.ws)),
             "is not of workspace",
         ),
+        (
+            "a mention of A's member",
+            b.edited(|l| {
+                l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{}> about the venue", member_of(&a, BEA_MEMBER)))
+            }),
+            "which is in this database already and not in the file",
+        ),
         ("A itself, under B's rows", b.edited(|l| l[WORKSPACE]["id"] = json!(a.ws)), "a second workspace"),
         ("A's export again", a.lines.clone(), "a workspace moves in once"),
     ];
@@ -431,6 +470,20 @@ fn a_file_that_does_not_add_up_changes_nothing() {
                 l.remove(BEA_MEMBER);
             }),
             "is not a member of Verify",
+        ),
+        ("removed from it", edit(&|l| l[ME_MEMBER]["doc"]["removed"] = json!(true)), "was removed from Verify"),
+        (
+            "a room's code",
+            s.edited(|l| {
+                l[0]["tables"].as_array_mut().unwrap().push(json!("roomCodes"));
+                l.push(row(
+                    "roomCodes",
+                    &other_id("rc1"),
+                    1793927224400.0,
+                    json!({ "workspaceId": s.ws, "code": "4821" }),
+                ));
+            }),
+            "has code, which an export never carries",
         ),
         (
             "a sign-in in the file",
@@ -557,23 +610,8 @@ fn a_person_who_signs_in_on_another_device_is_refused() {
     let s = sample();
     let store = t.store();
     // Their account came here by sync from the device they sign in on.
-    let other = Hlc { millis: 1_793_927_000_000, counter: 0, device: 42 };
-    let field = |n: u32, field: &str, value: Value| Op {
-        hlc: Hlc { counter: n, ..other }.encode(),
-        table: Table::Users.number(),
-        id: s.me.clone(),
-        field: field.to_owned(),
-        value: Some(value),
-    };
-    store
-        .write(|w| {
-            w.apply(&[
-                field(0, "_creationTime", json!(1793927223250.0)),
-                field(1, "email", json!("verify@atlas.test")),
-                field(2, "tokenIdentifier", json!("local|someone-elses-device")),
-            ])
-        })
-        .unwrap();
+    let fields = json!({ "email": "verify@atlas.test", "tokenIdentifier": "local|someone-elses-device" });
+    arrived_by_sync(&store, Table::Users, &s.me, fields);
     let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
     assert!(format!("{e:#}").contains("signs in on another device already"), "{e:#}");
     assert_eq!(sql_count(&store, "select count(*) from workspaces"), 0);
@@ -652,4 +690,140 @@ fn times_are_read_as_javascript_writes_them() {
     for bad in ["2026-11-06T01:07:28Z", "2026-13-06T01:07:28.299Z", "2026-11-06 01:07:28.299Z", "x"] {
         assert_eq!(millis_of(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn an_account_here_that_this_device_does_not_sign_in_as_is_never_taken() {
+    let t = Temp::new("unbound");
+    let s = sample();
+    let store = t.store();
+    // The same person came here by sync, from a workspace of theirs this device has, signing in on no
+    // device: an email in a file is no reason for this device to become them.
+    arrived_by_sync(&store, Table::Users, &s.me, json!({ "email": "verify@atlas.test", "name": "Verify Owner" }));
+    let before = ops(&store);
+    let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+    assert!(format!("{e:#}").contains("this device does not sign in as them"), "{e:#}");
+    assert_eq!((sql_count(&store, "select count(*) from workspaces"), ops(&store)), (0, before));
+    let me = store.read(|r| Ok(r.get(Table::Users, &s.me)?.unwrap())).unwrap();
+    assert!(me.get("tokenIdentifier").is_none());
+}
+
+#[test]
+fn a_workspace_partly_here_by_sync_is_refused() {
+    let s = sample();
+    // A project of the workspace synced here, and one synced here and deleted since: either way the
+    // workspace has been here, and moving it in again could undo what changed.
+    for deleted in [false, true] {
+        let t = Temp::new("partly");
+        let store = t.store();
+        store
+            .write(|w| {
+                let fields = json!({ "workspaceId": s.ws, "name": "Synced", "key": "SYN" });
+                let project = w.insert(Table::Projects, fields.as_object().unwrap().clone())?;
+                if deleted {
+                    w.delete(Table::Projects, &project)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let before = ops(&store);
+        let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{e:#}").contains("has been in this database before"), "deleted {deleted}: {e:#}");
+        assert_eq!((sql_count(&store, "select count(*) from workspaces"), ops(&store)), (0, before));
+    }
+}
+
+#[test]
+fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
+    let s = sample();
+    let with_grant = |grant: Value, at: usize| {
+        s.edited(|l| {
+            l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
+            l.insert(at, grant);
+        })
+    };
+    let grant = |member: &str| {
+        let fields = json!({ "workspaceId": s.ws, "memberId": member, "projectId": s.project, "role": "write" });
+        row("grants", &new_id(Table::Grants), 1793927224300.0, fields)
+    };
+    // Rows the hosted app had deleted, or that another device has: here they could let someone into
+    // this workspace, or put its rows into another.
+    let stranger = new_id(Table::Members);
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("a grant to a member it does not hold", with_grant(grant(&stranger), ISSUE)),
+        (
+            "an issue in a project it does not hold",
+            s.edited(|l| l[ISSUE]["doc"]["projectId"] = json!(new_id(Table::Projects))),
+        ),
+        (
+            "a mention of a member it does not hold",
+            s.edited(|l| l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{stranger}> about the venue"))),
+        ),
+    ];
+    for (what, lines) in cases {
+        let t = Temp::new("links");
+        let store = t.store();
+        let e = import(&store, &t.file(&lines), "verify@atlas.test").expect_err(what);
+        assert!(format!("{e:#}").contains("which is not in the export of Verify"), "{what}: {e:#}");
+        assert_eq!(ops(&store), 0, "{what}");
+    }
+    // The same links to rows it holds, before them in the file, move in; and a link to a person or a
+    // run the hosted app no longer had lets no one in.
+    let bea = member_of(&s, BEA_MEMBER);
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
+        l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{bea}> about the venue"));
+        l[ISSUE]["doc"]["assigneeId"] = json!(new_id(Table::Users));
+        l[ISSUE]["doc"]["lastRunId"] = json!(new_id(Table::Runs));
+        l.insert(WORKSPACE + 1, grant(&bea));
+    });
+    let t = Temp::new("links-ok");
+    let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["grants"], count(1, 1, 0));
+}
+
+#[test]
+fn a_person_here_already_leaves_the_other_rows_readings_as_they_are() {
+    let s = sample();
+    // Bea's row comes before most of the others.
+    let lines = s.edited(|l| {
+        let bea = l.remove(BEA_USER);
+        l.insert(WORKSPACE + 1, bea);
+    });
+    let (one, two) = (Temp::new("seq-1"), Temp::new("seq-2"));
+    let file = one.file(&lines);
+    let mut changes = Vec::new();
+    for (t, bea_here) in [(&one, false), (&two, true)] {
+        let store = t.store();
+        if bea_here {
+            // Bea came here by sync, from a workspace of hers this file is not.
+            arrived_by_sync(&store, Table::Users, &s.bea, json!({ "email": "bea@atlas.test", "name": "Bea" }));
+        }
+        let report = import(&store, &file, "verify@atlas.test").unwrap();
+        assert_eq!(report.people_here, u64::from(bea_here));
+        let all = store.ops_since(0, 10_000).unwrap().0;
+        let rows = all.into_iter().filter(|o| o.id != s.bea && o.field != "tokenIdentifier");
+        changes.push(rows.map(|o| (o.hlc, o.id, o.field, o.value)).collect::<Vec<_>>());
+    }
+    assert!(!changes[0].is_empty());
+    assert_eq!(changes[0], changes[1]);
+}
+
+#[test]
+fn an_export_from_a_clock_running_fast_never_moves_this_clock_ahead() {
+    let s = sample();
+    let now = millis_now();
+    let ahead = now + 2 * 60 * 1000;
+    let lines = s.edited(|l| l[0]["exportedAt"] = json!(iso_of(ahead)));
+    let t = Temp::new("fast");
+    let store = t.store();
+    // Refused, then taken: neither stamps what this device does next with the export's time.
+    import(&store, &t.file(&lines), "nobody@atlas.test").unwrap_err();
+    import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    store
+        .write(|w| w.patch(Table::Issues, &s.issue, json!({ "title": "Venue (booked)" }).as_object().unwrap().clone()))
+        .unwrap();
+    let readings = store.ops_since(0, 10_000).unwrap().0;
+    let latest = readings.iter().map(|o| o.hlc[..13].parse::<u64>().unwrap()).max().unwrap();
+    assert!(latest < ahead, "a reading at {latest}, the export's time {ahead}");
 }
