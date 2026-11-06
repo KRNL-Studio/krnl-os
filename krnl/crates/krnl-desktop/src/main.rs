@@ -179,7 +179,7 @@ fn main() -> Result<()> {
             // The lock comes first: two launches at once must not both make a key.
             let lock = DbLock::take(&db)?;
             // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
-            if krnl_keys::real_path(&lock_file(&given))? != lock_file(&db) {
+            if krnl_keys::real_path(&lock_file(&given))? != krnl_keys::real_path(&lock_file(&db))? {
                 tauri_app.manage(LinkLock(DbLock::take(&given)?));
             }
             let key = krnl_keys::database_key_for(&KeySource::Keychain { profile }, &db)?;

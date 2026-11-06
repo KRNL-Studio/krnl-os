@@ -196,10 +196,15 @@ impl OsKeychain {
 
 impl Store for OsKeychain {
     fn get(&self) -> Result<Option<String>, Fault> {
+        // The bus first: with none to reach, there is no Secret Service and keyring is not asked. Once
+        // there is one, keyring's errors are answers from the bus or the provider, never "no bus".
+        if let Some(e) = no_session_bus() {
+            return Err(Fault::Unreachable(e));
+        }
         match self.0.get_password() {
             Ok(hex) => Ok(Some(hex)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) if no_secret_service(&e, session_bus_missing()) => Err(Fault::Unreachable(anyhow!(e))),
+            Err(e) if no_secret_service(&e) => Err(Fault::Unreachable(anyhow!(e))),
             Err(e) => Err(Fault::Failed(anyhow!(e))),
         }
     }
@@ -213,48 +218,53 @@ impl Store for OsKeychain {
     }
 }
 
-/// Whether a keychain error means there is no Secret Service at all: a bus on which nothing owns the
-/// Secret Service's name or can be started for it, or, when there is no session bus to reach
-/// (`session_bus_missing`), libdbus's errors for finding none. keyring reports a refusal
+/// Whether a keychain error, from a session bus that was there, means there is no Secret Service on
+/// it: nothing owns the Secret Service's name or can be started for it. keyring reports a refusal
 /// (`AccessDenied`), a timeout (`NoReply`) and a provider that failed to start as the same
 /// `PlatformFailure`, and its text leaves out the D-Bus error's name, so the name is read from the
-/// backend's own error. Anything else is not an absence, and neither are those bus errors while a bus
-/// can be reached: a running Secret Service can answer `NotSupported` itself. A locked keyring or a
-/// dismissed prompt is `NoStorageAccess`, and never counts.
+/// backend's own error. Anything else is not an absence: a running Secret Service can even answer
+/// `NotSupported` itself. A locked keyring or a dismissed prompt is `NoStorageAccess`, and never counts.
 #[cfg(target_os = "linux")]
-fn no_secret_service(e: &keyring::Error, bus_missing: bool) -> bool {
+fn no_secret_service(e: &keyring::Error) -> bool {
     let keyring::Error::PlatformFailure(inner) = e else { return false };
     let Some(dbus_secret_service::Error::Dbus(d)) = inner.downcast_ref::<dbus_secret_service::Error>() else {
         return false;
     };
-    match d.name() {
-        Some("org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => true,
+    matches!(d.name(), Some("org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_secret_service(_: &keyring::Error) -> bool {
+    false
+}
+
+/// Why there is no session bus, when there is none: libdbus, asked for one as keyring asks, finds none
+/// and can start none (by its address, its socket, or X11). Only errors that say no bus is there count;
+/// a bus that refuses the connection is not an absent one.
+#[cfg(target_os = "linux")]
+fn no_session_bus() -> Option<anyhow::Error> {
+    let e = dbus::blocking::Connection::new_session().err()?;
+    no_bus(e.name()).then(|| anyhow!("no session bus: {}", e.message().unwrap_or("libdbus found none")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_session_bus() -> Option<anyhow::Error> {
+    None
+}
+
+/// The D-Bus errors for connecting to no bus at all.
+#[cfg(target_os = "linux")]
+fn no_bus(name: Option<&str>) -> bool {
+    matches!(
+        name,
         Some(
             "org.freedesktop.DBus.Error.NotSupported"
-            | "org.freedesktop.DBus.Error.NoServer"
-            | "org.freedesktop.DBus.Error.FileNotFound"
-            | "org.freedesktop.DBus.Error.BadAddress"
-            | "org.freedesktop.DBus.Error.Spawn.ExecFailed",
-        ) => bus_missing,
-        _ => false,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn no_secret_service(_: &keyring::Error, _: bool) -> bool {
-    false
-}
-
-/// No session bus can be reached: libdbus, asked for one as keyring asks, finds none and can start
-/// none (by its address, its socket, or X11).
-#[cfg(target_os = "linux")]
-fn session_bus_missing() -> bool {
-    dbus::blocking::Connection::new_session().is_err()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn session_bus_missing() -> bool {
-    false
+                | "org.freedesktop.DBus.Error.NoServer"
+                | "org.freedesktop.DBus.Error.FileNotFound"
+                | "org.freedesktop.DBus.Error.BadAddress"
+                | "org.freedesktop.DBus.Error.Spawn.ExecFailed"
+        )
+    )
 }
 
 fn decode(hex: &str) -> Result<[u8; 32]> {
@@ -448,54 +458,60 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     mod secret_service {
-        use super::super::no_secret_service;
+        use super::super::{no_bus, no_secret_service};
 
         fn dbus(name: &str) -> keyring::Error {
             let e = dbus::Error::new_custom(name, "from the bus");
             keyring::Error::PlatformFailure(Box::new(dbus_secret_service::Error::Dbus(e)))
         }
 
+        const NO_BUS: [&str; 5] = [
+            "org.freedesktop.DBus.Error.NotSupported",
+            "org.freedesktop.DBus.Error.NoServer",
+            "org.freedesktop.DBus.Error.FileNotFound",
+            "org.freedesktop.DBus.Error.BadAddress",
+            "org.freedesktop.DBus.Error.Spawn.ExecFailed",
+        ];
+
+        const REFUSING: [&str; 4] = [
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.Spawn.ChildExited",
+        ];
+
         #[test]
         fn nothing_on_the_bus_providing_it_is_no_secret_service() {
-            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.ServiceUnknown"), false));
-            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.NameHasNoOwner"), false));
+            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.ServiceUnknown")));
+            assert!(no_secret_service(&dbus("org.freedesktop.DBus.Error.NameHasNoOwner")));
         }
 
         #[test]
-        fn no_session_bus_to_find_is_no_secret_service() {
-            for name in [
-                "org.freedesktop.DBus.Error.NotSupported",
-                "org.freedesktop.DBus.Error.NoServer",
-                "org.freedesktop.DBus.Error.FileNotFound",
-                "org.freedesktop.DBus.Error.Spawn.ExecFailed",
-            ] {
-                assert!(no_secret_service(&dbus(name), true), "{name}");
-                // With a bus configured, the same failure is a broken bus, not a missing one.
-                assert!(!no_secret_service(&dbus(name), false), "{name}");
+        fn the_errors_for_no_bus_count_only_when_connecting_to_one() {
+            for name in NO_BUS {
+                assert!(no_bus(Some(name)), "{name}");
+                // From keyring, after the bus was found, the same name is an answer: a Secret Service
+                // that takes only plain sessions answers NotSupported itself.
+                assert!(!no_secret_service(&dbus(name)), "{name}");
             }
+            assert!(!no_bus(None));
         }
 
         #[test]
-        fn a_refusing_slow_or_broken_secret_service_is_not_absent() {
-            for name in [
-                "org.freedesktop.DBus.Error.AccessDenied",
-                "org.freedesktop.DBus.Error.NoReply",
-                "org.freedesktop.DBus.Error.Timeout",
-                "org.freedesktop.DBus.Error.Spawn.ChildExited",
-            ] {
-                // Even with no way to a bus: an answer like these can only come from one.
-                for bus_missing in [false, true] {
-                    assert!(!no_secret_service(&dbus(name), bus_missing), "{name}, bus missing: {bus_missing}");
-                }
+        fn a_refusing_slow_or_broken_bus_or_secret_service_is_not_absent() {
+            for name in REFUSING {
+                assert!(!no_secret_service(&dbus(name)), "{name}");
+                assert!(!no_bus(Some(name)), "{name}");
             }
+            assert!(!no_bus(Some("org.freedesktop.DBus.Error.ServiceUnknown")));
             let other = keyring::Error::PlatformFailure("not from the bus".into());
-            assert!(!no_secret_service(&other, true));
+            assert!(!no_secret_service(&other));
         }
 
         #[test]
-        fn a_locked_keyring_is_never_absent_even_with_no_bus() {
+        fn a_locked_keyring_is_never_absent() {
             let locked = keyring::Error::NoStorageAccess(Box::new(dbus_secret_service::Error::Locked));
-            assert!(!no_secret_service(&locked, true));
+            assert!(!no_secret_service(&locked));
         }
     }
 }
