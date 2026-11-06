@@ -30,7 +30,6 @@ pub const FUNCTIONS: Functions = &[
     ("members:mentionable", Run::Query(members_mentionable)),
     // Lists that are empty in a local workspace: run limits, and the issue pages' saved views.
     ("runLimits:availability", Run::Query(run_limits_availability)),
-    ("issueViews:list", Run::Query(issue_views_list)),
 ];
 
 const COLORS: [&str; 8] = ["#4f46e5", "#0e7490", "#15803d", "#b45309", "#be123c", "#7e22ce", "#1d4ed8", "#9f1239"];
@@ -400,22 +399,6 @@ pub fn run_limits_availability(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let AvailabilityArgs { workspace_id, .. } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     nothing_listed(ctx, r, &workspace_id)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProjectArgs {
-    project_id: String,
-}
-
-/// issueViews:list: my saved views of a project's issues, which this store has no table for yet.
-pub fn issue_views_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let ProjectArgs { project_id } = args(a)?;
-    id_arg(&project_id, Table::Projects, "projectId")?;
-    let Some(project) = r.get(Table::Projects, &project_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!([])));
-    };
-    nothing_listed(ctx, r, str_of(&project, "workspaceId"))
 }
 
 #[cfg(test)]

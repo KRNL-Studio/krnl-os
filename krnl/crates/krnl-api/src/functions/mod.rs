@@ -23,7 +23,9 @@ pub(crate) mod client_errors;
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
 mod inbox;
+mod issue_views;
 mod issues;
+mod link_preview;
 mod presence;
 #[cfg(test)]
 mod threads;
@@ -69,7 +71,9 @@ const MODULES: &[Functions] = &[
     channels::FUNCTIONS,
     chat::FUNCTIONS,
     inbox::FUNCTIONS,
+    issue_views::FUNCTIONS,
     issues::FUNCTIONS,
+    link_preview::FUNCTIONS,
     presence::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];

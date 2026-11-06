@@ -26,6 +26,18 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 p256 = { version = "0.13", features = ["ecdsa"] }
 subtle = "2"
+# Link previews (functions/link_preview/fetch.rs): HTTP/1.1 as undici speaks it, TLS with ring and
+# Mozilla's roots, and the content codings undici decodes.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+brotli-decompressor = "6"
+regex = "1"
+url = "2"
 
 [features]
 # Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
