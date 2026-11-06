@@ -32,6 +32,8 @@ macro_rules! tables {
 
 // In alphabetical order of the name, so tracks adding tables in parallel touch different lines.
 tables! {
+    ScheduledFunctions = 20002 => "_scheduled_functions",
+    AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
     Docs = 10005 => "docs",
@@ -55,7 +57,21 @@ impl Table {
     /// Whether its rows name a workspace (`workspaceId`). Rows other rows point at in such a table
     /// (a channel, an issue) get their own live-update scope.
     pub fn in_workspace(self) -> bool {
-        !matches!(self, Table::Users | Table::Workspaces | Table::IssueActivity | Table::IssueDescriptions)
+        !matches!(
+            self,
+            Table::ScheduledFunctions
+                | Table::Users
+                | Table::Workspaces
+                | Table::IssueActivity
+                | Table::IssueDescriptions
+        )
+    }
+
+    /// Whether its rows stay on this device: never in the change log, so never sent to another
+    /// device, and never taken from one. The functions this device has scheduled are its own to run:
+    /// a copy on a second device would run each of them twice.
+    pub fn is_local(self) -> bool {
+        matches!(self, Table::ScheduledFunctions)
     }
 
     pub fn number(self) -> u32 {
@@ -163,7 +179,9 @@ mod tests {
     fn ids_round_trip_their_table() {
         for t in Table::ALL {
             let id = new_id(t);
-            assert_eq!(id.len(), 32, "{id}");
+            // A table number past 16383 takes a third varint byte, so a system table's ids
+            // (`_scheduled_functions`, 20002) are two letters longer, as today's engine makes them.
+            assert_eq!(id.len(), if t.number() < 1 << 14 { 32 } else { 34 }, "{id}");
             assert_eq!(table_number_of(&id), Some(t.number()));
         }
     }
