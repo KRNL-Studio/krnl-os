@@ -33,20 +33,32 @@ macro_rules! tables {
 // In alphabetical order of the name, so tracks adding tables in parallel touch different lines.
 tables! {
     ScheduledFunctions = 20002 => "_scheduled_functions",
+    Storage = 540 => "_storage",
     AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
+    ClientErrors = 10200 => "clientErrors",
     Docs = 10005 => "docs",
+    ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
     Grants = 10006 => "grants",
+    HistoryItems = 10030 => "historyItems",
+    HistoryMessages = 10028 => "historyMessages",
+    HistoryNodes = 10031 => "historyNodes",
+    HistorySessions = 10029 => "historySessions",
     IssueActivity = 10007 => "issueActivity",
     IssueDescriptions = 10171 => "issueDescriptions",
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
+    LiveSessions = 10280 => "liveSessions",
     Members = 10009 => "members",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
+    Pairings = 10021 => "pairings",
     Projects = 10012 => "projects",
+    RetiredKeys = 10290 => "retiredKeys",
+    RoomCodes = 10013 => "roomCodes",
+    RunRefusals = 10101 => "runRefusals",
     Runs = 10014 => "runs",
     Users = 10016 => "users",
     Workspaces = 10017 => "workspaces",
@@ -59,10 +71,15 @@ impl Table {
         !matches!(
             self,
             Table::ScheduledFunctions
-                | Table::Users
-                | Table::Workspaces
+                | Table::ErrorDigests
+                | Table::HistoryItems
+                | Table::HistoryMessages
+                | Table::HistoryNodes
+                | Table::HistorySessions
                 | Table::IssueActivity
                 | Table::IssueDescriptions
+                | Table::Users
+                | Table::Workspaces
         )
     }
 
