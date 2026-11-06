@@ -34,7 +34,7 @@ const listed = (v, s) => {
   for (const k of v) {
     const hint = typeof k.hint === 'string' && k.hint.length === 4 ? k.hint : null;
     const whose = hint ? Object.entries(s.keys ?? {}).filter(([, key]) => key.endsWith(hint)) : [];
-    k.hint = whose.length === 1 ? `<hint of ${whose[0][0]}>` : `not one key's hint: ${k.hint}`;
+    k.hint = whose.length === 1 ? `<hint of ${whose[0][0]}>` : `not one key's hint (${typeof k.hint}, ${String(k.hint).length} characters)`;
     if (typeof k.createdAt === 'number') k.createdAt = '<time>';
   }
   return v.length;
