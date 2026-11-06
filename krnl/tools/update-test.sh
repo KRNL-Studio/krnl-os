@@ -15,19 +15,21 @@
 # Applications folder), serves a release channel from DIR/serve, and opens the app with
 # krnl/tools/smoke.mjs --installed three times:
 #   1. the channel offers 0.0.2, but the package is 0.0.1's, signed with the pinned key for 0.0.1 as a
-#      real release of it would be: the app refuses it (the signature covers the version), and its
-#      files are unchanged;
-#   2. it offers 0.0.2 signed with the other key: refused, and unchanged;
-#   3. it offers 0.0.2 signed with the pinned key: the app installs it;
-#   4. the app now starts as 0.0.2 and finds itself up to date.
+#      real release of it would be: the app refuses it, and its files are unchanged;
+#   2. it offers 0.0.2 signed with the pinned key but for no version: refused, and unchanged (this
+#      one fails if `requireSignedVersion` is off, which step 1 alone would not show);
+#   3. it offers 0.0.2 signed with the other key: refused, and unchanged;
+#   4. it offers 0.0.2 signed with the pinned key: the app installs it;
+#   5. the app now starts as 0.0.2 and finds itself up to date.
 # Pictures of each go to DIR/shots.
 #
 # On a Mac each launch reads its key from the login keychain, under the "default" profile. The test's
 # 0.0.2 is signed ad hoc like 0.0.1, but each build's signature differs, so macOS would ask before
 # letting 0.0.2 read the key 0.0.1 made, and on a runner no one answers. A .dmg signed with a Developer
-# ID (GATE-APPLE) keeps one signature across versions and is not asked. So before step 4 the test
-# deletes that key, if it made it, and never one it found there. That entry is the one a KRNL OS app
-# installed on the Mac uses too, so `run` refuses a Mac that is not a CI runner.
+# ID (GATE-APPLE) keeps one signature across versions and is not asked. So before step 5 the test
+# deletes that key, if it made it, and never one it found there. That entry is the one any KRNL OS app
+# on the Mac uses too, so on a Mac `run` runs only on a GitHub-hosted runner: a new machine for each
+# job, with no other KRNL OS on it.
 set -euo pipefail
 
 usage() { echo "usage: update-test.sh build|run DIR" >&2; exit 2; }
@@ -109,6 +111,11 @@ if [ "$step" = build ]; then
   cp "$dir/$old_package" "$dir/serve/replay-$package"
   tauri signer sign --private-key-path "$dir/keys/pinned.key" --password '' --app-version "$old" "$dir/serve/replay-$package" > /dev/null
   mv "$dir/serve/replay-$package.sig" "$dir/replay.sig"
+  # $new's package signed with the pinned key, but for no version.
+  cp "$update" "$dir/unversioned-signed"
+  tauri signer sign --private-key-path "$dir/keys/pinned.key" --password '' "$dir/unversioned-signed" > /dev/null
+  mv "$dir/unversioned-signed.sig" "$dir/unversioned.sig"
+  rm "$dir/unversioned-signed"
   # The private keys stay on this machine: `run` needs only the signatures.
   rm -r "$dir/keys"
   echo "built $old and $new for $platform in $dir"
@@ -116,8 +123,8 @@ if [ "$step" = build ]; then
 fi
 
 [ "$step" = run ] || usage
-if [ "$bundle" = app ] && [ -z "${CI:-}" ]; then
-  echo "on a Mac the update test opens the app with the login keychain's KRNL OS entry, which a KRNL OS app installed here uses too: run it on a CI runner" >&2
+if [ "$bundle" = app ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+  echo "on a Mac the update test opens the app with the login keychain's KRNL OS entry, which any KRNL OS app here uses too: it runs only on a GitHub-hosted runner" >&2
   exit 2
 fi
 mkdir -p "$dir/shots" "$dir/installed"
@@ -172,14 +179,19 @@ offer replay "replay-$package"
 opens --expect "update: this is KRNL OS $old" --expect "update: $new refused" --shot "$dir/shots/1-replayed.png"
 unchanged
 
-echo "== 2. $new signed with another key: refused"
-offer other
-opens --expect "update: this is KRNL OS $old" --expect "update: $new refused" --shot "$dir/shots/2-refused.png"
+echo "== 2. $new signed with the pinned key for no version: refused"
+offer unversioned
+opens --expect "update: this is KRNL OS $old" --expect "update: $new refused" --shot "$dir/shots/2-unversioned.png"
 unchanged
 
-echo "== 3. $new signed with the pinned key: installed"
+echo "== 3. $new signed with another key: refused"
+offer other
+opens --expect "update: this is KRNL OS $old" --expect "update: $new refused" --shot "$dir/shots/3-refused.png"
+unchanged
+
+echo "== 4. $new signed with the pinned key: installed"
 offer pinned
-opens --expect "update: $new installed" --shot "$dir/shots/3-installed.png"
+opens --expect "update: $new installed" --shot "$dir/shots/4-installed.png"
 if [ "$(fingerprint)" = "$before" ]; then
   echo "the app says it installed $new, but its files are unchanged" >&2
   exit 1
@@ -190,7 +202,7 @@ if [ "$bundle" = appimage ] && ! cmp -s "$bin" "$dir/serve/$package"; then
 fi
 echo "the installed app changed: $(version)"
 
-echo "== 4. it starts as $new, up to date"
+echo "== 5. it starts as $new, up to date"
 if [ "$bundle" = app ]; then
   if [ "$made_key" = yes ]; then
     forget_key
@@ -199,5 +211,5 @@ if [ "$bundle" = app ]; then
     echo "this Mac had a KRNL OS key before the test, so macOS will ask whether $new may read it" >&2
   fi
 fi
-opens --expect "update: this is KRNL OS $new" --expect "update: up to date" --shot "$dir/shots/4-new.png"
+opens --expect "update: this is KRNL OS $new" --expect "update: up to date" --shot "$dir/shots/5-new.png"
 echo "the update test passed"

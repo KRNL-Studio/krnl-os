@@ -65,23 +65,27 @@ const keyId = pinned.subarray(2, 10);
 const idOf = (bytes) => Buffer.from(bytes).reverse().toString('hex').toUpperCase();
 const publicKey = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pinned.subarray(10)]), format: 'der', type: 'spki' });
 
+/** Base64 as the app reads it: padded, nothing else in it. Node's own decoder skips what it can't read. */
+const strict = (b64, what) => {
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || Buffer.from(b64, 'base64').toString('base64') !== b64) throw new Error(`${what} is not base64`);
+  return Buffer.from(b64, 'base64');
+};
+
 /** The signature beside `file`, checked as the app's updater checks it. Returns its text (base64). */
 function signatureOf(file) {
   const text = readFileSync(`${file}.sig`, 'utf8').trim();
-  const lines = Buffer.from(text, 'base64').toString('utf8').split('\n');
+  const lines = strict(text, `${basename(file)}.sig`).toString('utf8').split('\n');
   const name = basename(file);
   // The four lines minisign writes, each as the app's parser (minisign-verify) requires.
   const shaped =
     lines.length >= 4 &&
     lines[0].startsWith('untrusted comment: ') &&
-    /^[A-Za-z0-9+/]+=*$/.test(lines[1]) &&
     lines[2].startsWith('trusted comment: ') &&
-    /^[A-Za-z0-9+/]+=*$/.test(lines[3]) &&
     lines.slice(4).every((l) => l === '');
   if (!shaped) throw new Error(`${name}.sig is not a minisign signature`);
-  const sig = Buffer.from(lines[1], 'base64');
+  const sig = strict(lines[1], `${name}.sig's signature`);
   const comment = lines[2].slice('trusted comment: '.length);
-  const global = Buffer.from(lines[3], 'base64');
+  const global = strict(lines[3], `${name}.sig's global signature`);
   if (sig.length !== 74 || global.length !== 64) throw new Error(`${name}.sig is not a minisign signature`);
   if (!sig.subarray(2, 10).equals(keyId)) throw new Error(`${name} is signed by key ${idOf(sig.subarray(2, 10))}, not the pinned ${idOf(keyId)}`);
   const data = readFileSync(file);
