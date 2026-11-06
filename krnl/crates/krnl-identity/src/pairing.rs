@@ -22,8 +22,19 @@
 //!    offline until its code matched: the Terra review of PR 279.)
 //! 4. The existing device signs the new device's enrol entry with its own device key, in each of the
 //!    person's workspaces. It signs only the card the code was made from, once, and not after the
-//!    offer ends. No key moves between devices: scope keys reach the new device sealed to its own
-//!    key, as they reach every device.
+//!    offer ends, and it signs the approval for this exchange's commitment, so the new device takes
+//!    no approval made for another. No key moves between devices: scope keys reach the new device
+//!    sealed to its own key, as they reach every device.
+//! 5. The new device fetches each workspace's log and says it joined only once its card is live
+//!    there (`Asking::joined`): a device that was removed never comes back, so an approval to add it
+//!    again changes nothing.
+//!
+//! The QR code and the link hold the offer's secret, so they are secret while the offer is open:
+//! shown to the person's own eyes, never logged, sent or kept. `PairingOffer::encode` is the only
+//! way to write an offer out, into a buffer wiped when dropped; the app wipes what it reads one
+//! into. The keyed hashes over the secret wipe their key and state when done (blake3's and sha2's
+//! `zeroize`). What neither library can wipe is the copies their compression functions make on the
+//! stack while they run, which last until that stack is used again.
 //!
 //! An offer takes one request: the first with a correct tag uses it up, approved or not, so someone
 //! who saw the offer gets one try, at one-in-a-million odds of a matching code, and the person must
@@ -45,13 +56,14 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::crypto::{derive, random32};
+use crate::crypto::{derive, random32, Domain, Hash32, Sig, SignPub};
 use crate::device::{DeviceId, DeviceKeys};
-use crate::log::{Body, SignedCard, SignedEntry, Signer, State, WorkspaceId};
+use crate::log::{Body, SignedCard, SignedEntry, Signer, Signs, State, WorkspaceId};
 use crate::user::{UserId, UserKeys};
 
-/// What the existing device shows. It holds the secret, so only the person's own eyes should see it.
-#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+/// What the existing device shows. It holds the secret, so only the person's own eyes should see
+/// it. It is written out only by `encode`.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct PairingOffer {
     secret: [u8; 32],
     #[zeroize(skip)]
@@ -67,32 +79,60 @@ impl std::fmt::Debug for PairingOffer {
     }
 }
 
+/// How long an encoded offer is: the secret, the person, the device and when it ends. A later
+/// version may only append.
+const OFFER_LEN: usize = 32 + 32 + 32 + 8;
+
 impl PairingOffer {
-    fn keyed(&self, label: &str, msg: &[u8]) -> blake3::Hash {
-        blake3::keyed_hash(&derive(&self.secret, label), msg)
+    /// The offer as the QR code or the link carries it, in a buffer wiped when dropped. It holds
+    /// the secret, so the QR code and the link are secret while the offer is open.
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(OFFER_LEN));
+        out.extend_from_slice(&self.secret);
+        out.extend_from_slice(&self.user.0 .0);
+        out.extend_from_slice(&self.device.0 .0);
+        out.extend_from_slice(&self.expires_ms.to_le_bytes());
+        out
     }
 
-    fn placed(&self, card: &SignedCard, extra: &[&[u8; 32]]) -> Vec<u8> {
-        let mut placed = postcard::to_stdvec(&(self.user, self.device, card)).expect("serialises");
+    /// An offer read from a QR code or a link. Bytes a later version appended are skipped.
+    pub fn decode(bytes: &[u8]) -> Result<PairingOffer> {
+        let b = bytes.get(..OFFER_LEN).ok_or_else(|| anyhow!("not a pairing offer"))?;
+        let key = |at: usize| SignPub(b[at..at + 32].try_into().expect("32 bytes"));
+        let expires_ms = u64::from_le_bytes(b[96..].try_into().expect("8 bytes"));
+        let mut offer = PairingOffer { secret: [0; 32], user: UserId(key(32)), device: DeviceId(key(64)), expires_ms };
+        offer.secret.copy_from_slice(&b[..32]);
+        Ok(offer)
+    }
+
+    /// A keyed hash, under a key the secret makes for `label`, of the person, the offer's device,
+    /// `card`, then `extra`. The nonce goes straight into the hasher, never through a buffer
+    /// nothing wipes, and the hasher is wiped when done.
+    fn keyed(&self, label: &str, card: &SignedCard, extra: &[&[u8; 32]]) -> blake3::Hash {
+        let placed = postcard::to_stdvec(&(self.user, self.device, card)).expect("serialises");
+        let mut hasher = blake3::Hasher::new_keyed(&derive(&self.secret, label));
+        hasher.update(&placed);
         for e in extra {
-            placed.extend_from_slice(&e[..]);
+            hasher.update(&e[..]);
         }
-        placed
+        let hash = hasher.finalize();
+        hasher.zeroize();
+        hash
     }
 
     /// The new device's commitment to `nonce`, for `card`.
     fn commitment(&self, card: &SignedCard, nonce: &[u8; 32]) -> blake3::Hash {
-        self.keyed("krnl pairing commitment v1", &self.placed(card, &[nonce]))
+        self.keyed("krnl pairing commitment v1", card, &[nonce])
     }
 
     /// The tag that shows a request was made by someone who read the offer.
     fn tag(&self, card: &SignedCard, commitment: &[u8; 32]) -> blake3::Hash {
-        self.keyed("krnl pairing request v2", &self.placed(card, &[commitment]))
+        self.keyed("krnl pairing request v2", card, &[commitment])
     }
 
     /// The 6 digits both devices show.
     fn code(&self, card: &SignedCard, challenge: &[u8; 32], nonce: &[u8; 32]) -> String {
-        let h = self.keyed("krnl pairing code v2", &self.placed(card, &[challenge, nonce]));
+        let h = self.keyed("krnl pairing code v2", card, &[challenge, nonce]);
         let n = u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"));
         format!("{:06}", n % 1_000_000)
     }
@@ -117,6 +157,8 @@ pub struct Asking {
     offer: PairingOffer,
     card: SignedCard,
     nonce: Zeroizing<[u8; 32]>,
+    /// Names this exchange: the approval must be signed for it.
+    commitment: [u8; 32],
     answered: bool,
 }
 
@@ -127,7 +169,7 @@ impl Asking {
         let commitment = *offer.commitment(&card, &nonce).as_bytes();
         let tag = *offer.tag(&card, &commitment).as_bytes();
         let request = PairRequest { card: card.clone(), commitment, tag };
-        (Asking { offer, card, nonce, answered: false }, request)
+        (Asking { offer, card, nonce, commitment, answered: false }, request)
     }
 
     /// The existing device's challenge in: the answer to send back, and the code to show. Once
@@ -141,9 +183,18 @@ impl Asking {
         Ok((PairAnswer { nonce: *self.nonce }, code))
     }
 
-    /// The workspaces the approval added this device to, if every entry adds exactly the card this
-    /// device sent and the device the offer named signed it.
+    /// The workspaces whose logs to fetch, if the approval answers this exchange: after this device
+    /// answered the challenge, signed for this exchange by the device the offer named, and adding
+    /// exactly the card this device sent in each. Whether the device joined is the log's to say
+    /// (`joined`), once fetched.
     pub fn check(&self, approval: &PairApproval) -> Result<Vec<WorkspaceId>> {
+        if !self.answered {
+            return Err(anyhow!("an approval before this device answered the challenge"));
+        }
+        let signed = approved(&self.commitment, &approval.enrols);
+        if self.offer.device.0.verify(Domain::PairApproval, &signed, &approval.sig).is_err() {
+            return Err(anyhow!("an approval not made for this exchange by the device that made the offer"));
+        }
         let check = |signed: &SignedEntry| {
             let entry = signed.open()?;
             if entry.signer != Signer::Device(self.offer.device) {
@@ -156,6 +207,14 @@ impl Asking {
             entry.workspace.ok_or_else(|| anyhow!("an approval without a workspace"))
         };
         approval.enrols.iter().map(check).collect()
+    }
+
+    /// Whether this device joined the workspace whose log, as this device replays it, is `state`:
+    /// it is live there with exactly the card it sent, as the offer's person.
+    pub fn joined(&self, state: &State) -> bool {
+        state
+            .live_device(&self.card.card.device)
+            .is_some_and(|(device, member)| device.card == self.card.card && member.card.user == self.offer.user)
     }
 }
 
@@ -225,6 +284,7 @@ impl Challenged {
         }
         Ok(Pending {
             code: self.offer.code(&self.card, &self.challenge, &answer.nonce),
+            exchange: self.commitment,
             by: self.offer.device,
             expires_ms: self.offer.expires_ms,
             approved: false,
@@ -238,6 +298,8 @@ impl Challenged {
 #[derive(Debug)]
 pub struct Pending {
     code: String,
+    /// The request's commitment, which names this exchange.
+    exchange: [u8; 32],
     card: SignedCard,
     by: DeviceId,
     expires_ms: u64,
@@ -278,17 +340,28 @@ impl Pending {
                 return Err(anyhow!("update the app before adding a device to {}", state.name));
             }
             let body = Body::EnrolDevice { device: self.card.clone() };
-            enrols.push(SignedEntry::sign(Some(state.workspace), state.heads.clone(), at_ms, &body, device));
+            let parents = state.parents_for(&device.signer(), &body);
+            enrols.push(SignedEntry::sign(Some(state.workspace), parents, at_ms, &body, device));
         }
         self.approved = true;
-        Ok(PairApproval { enrols })
+        let sig = device.sign(Domain::PairApproval, &approved(&self.exchange, &enrols));
+        Ok(PairApproval { enrols, sig })
     }
+}
+
+/// What the existing device signs to approve: the exchange's commitment and the entries, so an
+/// approval answers one exchange and no other.
+fn approved(exchange: &[u8; 32], enrols: &[SignedEntry]) -> Vec<u8> {
+    let hashes: Vec<Hash32> = enrols.iter().map(SignedEntry::hash).collect();
+    postcard::to_stdvec(&(exchange, hashes)).expect("serialises")
 }
 
 /// What the existing device sends back once the person approves.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct PairApproval {
     pub enrols: Vec<SignedEntry>,
+    /// The offer's device's signature over the exchange's commitment and the entries.
+    sig: Sig,
 }
 
 /// Recovery: the entry adding `card` to the workspace whose log is `state`, signed with the user key
@@ -306,7 +379,8 @@ pub fn recover(state: &State, keys: &UserKeys, card: SignedCard, at_ms: u64) -> 
     }
     card.check()?;
     let body = Body::EnrolDevice { device: card };
-    Ok(SignedEntry::sign(Some(state.workspace), state.heads.clone(), at_ms, &body, keys))
+    let parents = state.parents_for(&keys.signer(), &body);
+    Ok(SignedEntry::sign(Some(state.workspace), parents, at_ms, &body, keys))
 }
 
 #[cfg(test)]
@@ -412,20 +486,49 @@ mod tests {
         // what it sends adds only the card approved.
         let (mut pairing, offer) = offer_from(&owner);
         let (laptop, laptop_card) = phone_for(offer.user);
-        let (mut asking, request) = Asking::new(offer.clone(), laptop_card);
+        let (mut asking, request) = Asking::new(offer, laptop_card);
         let (mut pending, _) = exchange(&mut pairing, &mut asking, &request, 5);
         assert!(pending.approve(&laptop, &[&log.state()], 6).is_err(), "only the device that made the offer");
         assert!(pending.approve(&owner.device, &[&Log::new(&person("Kim")).state()], 6).is_err());
         let approval = pending.approve(&owner.device, &[&log.state()], 6).unwrap();
         assert!(pending.approve(&owner.device, &[&log.state()], 7).is_err(), "approved once");
-        let (thief_asks, _) = Asking::new(offer.clone(), SignedCard::new(&thief, offer.user, "phone"));
-        assert!(thief_asks.check(&approval).is_err(), "it adds only the device approved");
-        let (older, _) = Asking::new(offer.clone(), SignedCard::new(&laptop, offer.user, "an older card"));
-        assert!(older.check(&approval).is_err(), "nor another card of the same device");
         let body = Body::EnrolDevice { device: pending.card().clone() };
-        let forged =
-            PairApproval { enrols: vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &laptop)] };
-        assert!(asking.check(&forged).is_err(), "an approval signed by another device");
+
+        let (mut pairing, offer) = offer_from(&owner);
+        let (mut thief_asks, request) = Asking::new(offer, SignedCard::new(&thief, owner.keys.id(), "phone"));
+        exchange(&mut pairing, &mut thief_asks, &request, 5);
+        let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &owner.device)];
+        let wrong_card = PairApproval {
+            sig: owner.device.sign(Domain::PairApproval, &approved(&thief_asks.commitment, &enrols)),
+            enrols,
+        };
+        let refused = thief_asks.check(&wrong_card).unwrap_err();
+        assert!(refused.to_string().contains("does not add the card"), "it adds only the device approved: {refused}");
+
+        let (mut pairing, offer) = offer_from(&owner);
+        let (mut older, request) = Asking::new(offer, SignedCard::new(&laptop, owner.keys.id(), "an older card"));
+        exchange(&mut pairing, &mut older, &request, 5);
+        let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &owner.device)];
+        let wrong_card = PairApproval {
+            sig: owner.device.sign(Domain::PairApproval, &approved(&older.commitment, &enrols)),
+            enrols,
+        };
+        let refused = older.check(&wrong_card).unwrap_err();
+        assert!(
+            refused.to_string().contains("does not add the card"),
+            "nor another card of the same device: {refused}"
+        );
+
+        let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &laptop)];
+        let forged = PairApproval {
+            sig: owner.device.sign(Domain::PairApproval, &approved(&asking.commitment, &enrols)),
+            enrols,
+        };
+        let refused = asking.check(&forged).unwrap_err();
+        assert!(
+            refused.to_string().contains("not from the device that made the offer"),
+            "an approval signed by another device: {refused}"
+        );
         assert_eq!(asking.check(&approval).unwrap(), vec![log.ws]);
     }
 
@@ -550,5 +653,66 @@ mod tests {
             assert!(s.live_device(&laptop.id()).is_some() && s.live_device(&alex.device.id()).is_none());
             assert_eq!(s.sealing_to().filter(|(d, _)| **d != laptop.id()).count(), others, "{}", s.name);
         }
+    }
+
+    /// An approval belongs to one answered exchange, and only a live card in the log has joined.
+    #[test]
+    fn an_approval_answers_one_exchange_and_joined_reads_the_log() {
+        let owner = person("Rohit");
+        let mut log = Log::new(&owner);
+        let (phone, phone_card) = phone_for(owner.keys.id());
+        let (mut pairing, offer) = offer_from(&owner);
+        let (mut asking, request) = Asking::new(offer, phone_card.clone());
+        let body = Body::EnrolDevice { device: phone_card.clone() };
+        let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 2_000, &body, &owner.device)];
+        let before_answer = PairApproval {
+            sig: owner.device.sign(Domain::PairApproval, &approved(&asking.commitment, &enrols)),
+            enrols,
+        };
+        let refused = asking.check(&before_answer).unwrap_err();
+        assert!(refused.to_string().contains("before this device answered"), "{refused}");
+
+        let (mut pending, _) = exchange(&mut pairing, &mut asking, &request, 1_000);
+        let first_approval = pending.approve(&owner.device, &[&log.state()], 2_000).unwrap();
+        assert_eq!(asking.check(&first_approval).unwrap(), vec![log.ws]);
+        log.entries.push(first_approval.enrols[0].clone());
+        assert!(asking.joined(&log.state()));
+
+        log.add(&owner, Body::RemoveDevice { device: phone.id(), cuts: vec![] });
+        assert!(!asking.joined(&log.state()));
+
+        let (mut pairing, offer) = offer_from(&owner);
+        let (mut second, request) = Asking::new(offer, phone_card);
+        let (mut pending, _) = exchange(&mut pairing, &mut second, &request, 3_000);
+        let refused = second.check(&first_approval).unwrap_err();
+        assert!(refused.to_string().contains("not made for this exchange"), "{refused}");
+        let second_approval = pending.approve(&owner.device, &[&log.state()], 4_000).unwrap();
+        assert_eq!(second.check(&second_approval).unwrap(), vec![log.ws]);
+        let entry = second_approval.enrols.into_iter().next().unwrap();
+        let hash = entry.hash();
+        log.entries.push(entry);
+        let s = log.state();
+        assert!(!second.joined(&s));
+        assert!(s.refused.iter().any(|(h, _)| h == &hash), "{:?}", s.refused);
+        assert!(!second.joined(&Log::new(&person("Kim")).state()));
+    }
+
+    /// An encoded offer keeps its secret and fields, needs every byte, and skips appended fields.
+    #[test]
+    fn an_offer_reads_back_from_its_encoding_and_only_from_it() {
+        let owner = person("Rohit");
+        let (mut pairing, offer) = offer_from(&owner);
+        let bytes = offer.encode();
+        assert_eq!(bytes.len(), 104);
+        let decoded = PairingOffer::decode(&bytes).unwrap();
+        assert_eq!(decoded.encode(), bytes);
+        let (_, phone_card) = phone_for(owner.keys.id());
+        let (_, request) = Asking::new(decoded, phone_card);
+        assert!(pairing.receive(&request, 1_000).is_ok());
+
+        assert!(PairingOffer::decode(&bytes[..103]).is_err());
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(PairingOffer::decode(&longer).unwrap().encode(), bytes);
     }
 }

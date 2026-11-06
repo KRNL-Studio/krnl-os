@@ -34,6 +34,8 @@ pub enum Domain {
     DeviceCard,
     /// A KRNL license's terms, signed by a license key.
     License,
+    /// The existing device's approval of one pairing exchange.
+    PairApproval,
 }
 
 impl Domain {
@@ -45,6 +47,7 @@ impl Domain {
             Domain::JoinStatement => b"krnl v1 join statement",
             Domain::DeviceCard => b"krnl v1 device card",
             Domain::License => b"krnl v1 license",
+            Domain::PairApproval => b"krnl v1 pairing approval",
         }
     }
 }
