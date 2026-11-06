@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use krnl_core::{AppError, AppResult};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::nodes::{block_to_node, blocknote, node_to_block};
@@ -315,8 +316,13 @@ pub fn check_document(doc: Node) -> Result<Node, CheckError> {
     if let Some(message) = problem {
         return Err(AppError::app("bad_request", message).into());
     }
-    if len16(&doc.to_json_string()) > 2_000_000 {
+    let json = doc.to_json_string();
+    if len16(&json) > 2_000_000 {
         return Err(AppError::app("bad_request", "Document is too large").into());
+    }
+    // Never a page that parse_document would not read back.
+    if !nests_within(&json, MAX_STORED_JSON_DEPTH) {
+        return Err(AppError::app("bad_request", "Invalid document content").into());
     }
     Ok(doc)
 }
@@ -436,13 +442,61 @@ pub fn blocks_node(blocks: &Value) -> AppResult<Node> {
     }
 }
 
-/// TS: lib/document.ts parseDocument: stored JSON as a checked document.
+/// How deep stored JSON may nest. Today's parseDocument has no limit of its own: it reads a page
+/// as deep as V8's stack allows (about 1,100 blocks in Node 22) and calls a deeper one "Invalid
+/// document content". Here the limit is fixed, at 254 blocks of plain paragraphs, so reading any
+/// page fits an ordinary thread's stack. Pages written as blocks stop at 32 anyway. KOB-277.
+pub const MAX_STORED_JSON_DEPTH: usize = 1_024;
+
+/// Whether JSON text nests no deeper than `limit`, counted without parsing it.
+fn nests_within(text: &str, limit: usize) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for b in text.bytes() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    if depth > limit {
+                        return false;
+                    }
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// `JSON.parse` for stored JSON, without serde_json's own nesting limit of 128: a page 31 blocks
+/// deep is 129 levels of ProseMirror JSON.
+fn parse_stored_json(content: &str) -> Result<Value, PmError> {
+    if !nests_within(content, MAX_STORED_JSON_DEPTH) {
+        return Err(PmError(format!("JSON nests deeper than {MAX_STORED_JSON_DEPTH}")));
+    }
+    let mut de = serde_json::Deserializer::from_str(content);
+    de.disable_recursion_limit();
+    Value::deserialize(&mut de).and_then(|v| de.end().map(|()| v)).map_err(|e| PmError(e.to_string()))
+}
+
+/// TS: lib/document.ts:262 parseDocument: stored JSON as a checked document.
 pub fn parse_document(content: &str) -> AppResult<Node> {
     if len16(content) > 2_000_000 {
         return fail("Document is too large");
     }
-    let parsed = serde_json::from_str::<Value>(content).map_err(|e| PmError(e.to_string()));
-    match parsed.and_then(|json| Node::from_json(&json)).map_err(CheckError::Pm).and_then(check_document) {
+    match parse_stored_json(content)
+        .and_then(|json| Node::from_json(&json))
+        .map_err(CheckError::Pm)
+        .and_then(check_document)
+    {
         Ok(doc) => Ok(doc),
         Err(CheckError::App(e)) => Err(e),
         Err(CheckError::Pm(_)) => fail("Invalid document content"),
@@ -472,6 +526,54 @@ mod tests {
         ]);
         let e = blocks_node(&blocks).unwrap_err();
         assert_eq!(e.to_string(), "Invalid document block content in block 2 (paragraph): \"code link\"");
+    }
+
+    /// A page `levels` blocks deep, each block inside the one before, as stored: 4 levels of JSON
+    /// for each block, and 5 more.
+    fn nested_page(levels: usize) -> String {
+        let mut inner = format!(
+            r#"{{"type":"blockContainer","attrs":{{"id":"b{levels}"}},"content":[{{"type":"paragraph","content":[{{"type":"text","text":"deep"}}]}}]}}"#
+        );
+        for i in (1..levels).rev() {
+            inner = format!(
+                r#"{{"type":"blockContainer","attrs":{{"id":"b{i}"}},"content":[{{"type":"paragraph","content":[{{"type":"text","text":"x"}}]}},{{"type":"blockGroup","content":[{inner}]}}]}}"#
+            );
+        }
+        format!(r#"{{"type":"doc","content":[{{"type":"blockGroup","content":[{inner}]}}]}}"#)
+    }
+
+    // TS: lib/document.ts:262 parseDocument reads every one of these today.
+    #[test]
+    fn stored_pages_past_serde_jsons_nesting_limit_are_read_up_to_a_fixed_one() {
+        assert!(serde_json::from_str::<Value>(&nested_page(31)).is_err(), "past serde_json's own limit");
+        // A 2 MiB stack, as a tokio worker has, so the deepest page is read anywhere.
+        let run = std::thread::Builder::new().stack_size(2 << 20).spawn(|| {
+            for levels in [31, 33, 254] {
+                let doc = parse_document(&nested_page(levels)).unwrap();
+                let json = doc.to_json_string();
+                assert_eq!(parse_document(&json).unwrap().to_json_string(), json);
+                assert_eq!(document_blocks(&doc).unwrap().len(), 1);
+                let y = crate::yjs::YDoc::new(1);
+                y.write(&doc, &mut Default::default());
+                assert_eq!(y.read().doc.to_json_string(), json);
+            }
+            assert!(nests_within(&nested_page(254), MAX_STORED_JSON_DEPTH));
+            assert!(!nests_within(&nested_page(255), MAX_STORED_JSON_DEPTH));
+            for refused in [nested_page(255), format!("{}{}", "[".repeat(100_000), "]".repeat(100_000))] {
+                assert_eq!(parse_document(&refused).unwrap_err().to_string(), "Invalid document content");
+            }
+            // Nor is a page that deep checked for storing, however it was made.
+            let mut de = serde_json::Deserializer::from_str(&nested_page(255));
+            de.disable_recursion_limit();
+            let doc = Node::from_json(&Value::deserialize(&mut de).unwrap()).unwrap();
+            match check_document(doc) {
+                Err(CheckError::App(e)) => assert_eq!(e.to_string(), "Invalid document content"),
+                _ => panic!("a page past the limit was checked for storing"),
+            }
+            // Brackets inside strings are text, not nesting.
+            assert!(nests_within(r#"["[[[\"[[[", "{{{"]"#, 1));
+        });
+        run.unwrap().join().unwrap();
     }
 
     #[test]
