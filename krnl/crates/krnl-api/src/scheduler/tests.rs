@@ -245,12 +245,16 @@ fn at_most_twenty_actions_run_at_once_and_the_rest_wait_their_turn() {
     let now = now_ms();
     let ids: Vec<String> =
         (0..21).map(|i| schedule(&app, now - 100.0 + i as f64, "schedulerTest:wait", &format!("busy-{i}"))).collect();
+    // A pass reads twenty: it starts them all, and the twenty-first is due at once.
     let pass = run_due(&app, now).unwrap();
     assert_eq!(pass.actions.len(), 20);
-    assert_eq!(pass.next, None, "the loop waits for an action to end, not for a time");
+    assert_eq!(pass.next, Some(now - 80.0));
+    // The next pass finds no place for it: it stays pending, and the loop waits for an action to
+    // end, not for a time.
+    let waiting = run_due(&app, now).unwrap();
+    assert!(waiting.actions.is_empty());
+    assert_eq!(waiting.next, None);
     assert_eq!(kind(&job(&app, &ids[20])), "pending");
-    // A second pass meanwhile starts nothing.
-    assert_eq!(run_due(&app, now).unwrap().actions.len(), 0);
 
     RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
     for action in pass.actions {
