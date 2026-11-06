@@ -90,6 +90,7 @@ mod import;
 mod inbox;
 mod issue_views;
 mod live_sessions;
+mod projects;
 mod run_limits;
 mod run_refusals;
 mod scheduler;
@@ -133,6 +134,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &run_limits::SCHEMA,
     &issue_views::SCHEMA,
     &history::SCHEMA,
+    &projects::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];
