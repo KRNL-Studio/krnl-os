@@ -46,9 +46,12 @@ mod access;
 mod agent_api;
 mod client_errors;
 mod history;
+mod import;
 mod inbox;
 mod issue_views;
 mod live_sessions;
+mod run_limits;
+mod run_refusals;
 mod scheduler;
 mod slice;
 
@@ -83,6 +86,9 @@ pub static SCHEMAS: &[&Schema] = &[
     &live_sessions::SCHEMA,
     &inbox::SCHEMA,
     &client_errors::SCHEMA,
+    &import::SCHEMA,
+    &run_refusals::SCHEMA,
+    &run_limits::SCHEMA,
     &issue_views::SCHEMA,
     &history::SCHEMA,
 ];

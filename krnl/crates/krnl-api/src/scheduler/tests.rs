@@ -53,6 +53,17 @@ fn wait(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+/// Whether the actions of `hold` may end: `wait`'s, for one test of its own.
+static LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn hold(ctx: &ActionCtx, args: Value) -> AppResult<Value> {
+    while !LET_GO.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    ctx.write(|w| leave_a_row(w, &key(&args)))?;
+    Ok(Value::Null)
+}
+
 fn panic(_: &ActionCtx, _: Value) -> AppResult<Value> {
     panic!("an action that panics");
 }
@@ -61,6 +72,7 @@ pub(super) const JOBS: Jobs = &[
     ("schedulerTest:act", Job::Action(act)),
     ("schedulerTest:count", Job::Mutation(count)),
     ("schedulerTest:fail", Job::Mutation(fail)),
+    ("schedulerTest:hold", Job::Action(hold)),
     ("schedulerTest:panic", Job::Action(panic)),
     ("schedulerTest:wait", Job::Action(wait)),
 ];
@@ -276,6 +288,56 @@ fn at_most_twenty_actions_run_at_once_and_the_rest_wait_their_turn() {
     }
     due(&app, now);
     assert!(ids.iter().all(|id| kind(&job(&app, id)) == "success"));
+}
+
+/// KOB-249: twenty actions run, twenty more are due before a mutation, and the mutation runs anyway.
+#[test]
+fn a_due_mutation_runs_while_every_action_place_is_taken() {
+    let app = app("behind");
+    let now = now_ms();
+    let held: Vec<String> =
+        (0..20).map(|i| schedule(&app, now - 300.0 + i as f64, "schedulerTest:hold", &format!("held-{i}"))).collect();
+    let first = run_due(&app, now).unwrap();
+    assert_eq!(first.actions.len(), 20);
+    let waiting: Vec<String> =
+        (0..20).map(|i| schedule(&app, now - 200.0 + i as f64, "schedulerTest:hold", &format!("queued-{i}"))).collect();
+    let mutation = schedule(&app, now - 100.0, "schedulerTest:count", "behind");
+    // The pass reads the twenty waiting actions first and finds no place for them, and the
+    // mutation behind them still runs.
+    let pass = run_due(&app, now).unwrap();
+    assert!(pass.actions.is_empty());
+    assert_eq!(kind(&job(&app, &mutation)), "success");
+    assert_eq!(runs(&app, "behind"), 1);
+    assert!(waiting.iter().all(|id| kind(&job(&app, id)) == "pending"));
+    assert_eq!(pass.next, None);
+
+    LET_GO.store(true, std::sync::atomic::Ordering::SeqCst);
+    for action in first.actions {
+        action.join().unwrap();
+    }
+    due(&app, now);
+    assert!(held.iter().chain(&waiting).all(|id| kind(&job(&app, id)) == "success"));
+}
+
+/// More due mutations behind the waiting actions than a pass runs: the loop comes straight back.
+#[test]
+fn a_pass_full_of_mutations_behind_waiting_actions_asks_for_another_at_once() {
+    let app = app("behind-many");
+    let now = now_ms();
+    app.scheduler.running.store(20, std::sync::atomic::Ordering::SeqCst);
+    let waiting = schedule(&app, now - 500.0, "schedulerTest:act", "waits");
+    let mutations: Vec<String> =
+        (0..25).map(|i| schedule(&app, now - 400.0 + i as f64, "schedulerTest:count", &format!("m-{i}"))).collect();
+    // The first twenty are the waiting action and nineteen mutations. The pass runs one more
+    // mutation behind them, twenty in all, and asks to come back at once for the rest.
+    let pass = run_due(&app, now).unwrap();
+    assert_eq!(kind(&job(&app, &waiting)), "pending");
+    assert_eq!(mutations.iter().filter(|id| kind(&job(&app, id)) == "success").count(), 20);
+    assert_eq!(pass.next, Some(now));
+    let again = run_due(&app, now).unwrap();
+    assert!(mutations.iter().all(|id| kind(&job(&app, id)) == "success"));
+    assert_eq!(again.next, None);
+    app.scheduler.running.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[test]
