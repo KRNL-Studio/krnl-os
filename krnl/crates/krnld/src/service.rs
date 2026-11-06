@@ -37,18 +37,22 @@ pub struct Status {
 }
 
 impl Service {
-    /// The service running `program serve`, with `--dir dir` when given, and this process's
-    /// PATH (see `with_terminal_path`). Refuses a name that is not `krnld` or `krnld-` and
-    /// letters, digits, `-` and `_`, and a path a definition could not hold as it is.
-    pub fn new(name: &str, program: PathBuf, dir: Option<&Path>) -> anyhow::Result<Service> {
+    /// The service running `program serve` on `dirs`, named in full so the service uses the
+    /// folders chosen here whatever its own environment would choose, with this process's PATH
+    /// (see `with_terminal_path`). Refuses a name that is not `krnld` or `krnld-` and letters,
+    /// digits, `-` and `_`, and a path a definition could not hold as it is.
+    pub fn new(name: &str, program: PathBuf, dirs: &crate::paths::Dirs) -> anyhow::Result<Service> {
         let word = |r: &str| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if name != "krnld" && !name.strip_prefix("krnld-").is_some_and(word) {
             bail!("a service name is krnld, or krnld- followed by letters, digits, - and _");
         }
-        let mut args = vec!["serve".to_string()];
-        if let Some(dir) = dir {
-            args.extend(["--dir".into(), plain_path(dir)?]);
-        }
+        let args = vec![
+            "serve".into(),
+            "--socket".into(),
+            plain_path(&dirs.socket)?,
+            "--state".into(),
+            plain_path(&dirs.state)?,
+        ];
         plain_path(&program)?;
         let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
         Ok(Service { name: name.to_string(), program, args, path_env: merge_paths(None, &path_env) })
@@ -150,9 +154,10 @@ impl Service {
         std::fs::create_dir_all(file.parent().context("no folder for the service file")?)?;
         let mut notes = Vec::new();
         if cfg!(target_os = "macos") {
-            let logs = home()?.join("Library/Logs/KRNL");
-            std::fs::create_dir_all(&logs)?;
-            write_if_changed(&file, &self.plist(&logs.join(format!("{}.log", self.name))))?;
+            let log = home()?.join("Library/Logs/KRNL").join(format!("{}.log", self.name));
+            plain_path(&log)?;
+            std::fs::create_dir_all(log.parent().context("no folder for the log")?)?;
+            write_if_changed(&file, &self.plist(&log))?;
             // Bootstrapping a label that is loaded fails, so the old one is taken out first.
             self.boot_out()?;
             let [gui, user] = launchd_domains();
@@ -197,11 +202,13 @@ impl Service {
     /// definition krnld did not write.
     pub fn uninstall(&self) -> anyhow::Result<()> {
         let file = self.file()?;
-        let installed = self.installed()?.is_some();
+        if self.installed()?.is_none() {
+            return Ok(());
+        }
         if cfg!(target_os = "macos") {
             self.boot_out()?;
             remove(&file)?;
-        } else if installed {
+        } else {
             let _ = run("systemctl", &["--user", "disable", "--now", &self.unit_name()]);
             remove(&file)?;
             run("systemctl", &["--user", "daemon-reload"])?;
@@ -284,10 +291,11 @@ fn linger() -> Option<bool> {
 /// shell prints, not from the end of its output.
 fn login_shell_path() -> Option<String> {
     use std::io::BufRead;
-    const SAID: &str = "KRNLD_PATH=";
+    // A mark of this run's own, so nothing a profile prints can pass for the PATH.
+    let said = format!("KRNLD_PATH_{}=", uuid::Uuid::now_v7().simple());
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/'))?;
     let mut child = Command::new(shell)
-        .args(["-i", "-l", "-c", &format!("printf '\\n{SAID}%s\\n' \"$PATH\"")])
+        .args(["-i", "-l", "-c", &format!("printf '\\n{said}%s\\n' \"$PATH\"")])
         .env("KRNLD_RESOLVING_ENVIRONMENT", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -299,7 +307,7 @@ fn login_shell_path() -> Option<String> {
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines() {
             match line {
-                Ok(line) => match line.strip_prefix(SAID) {
+                Ok(line) => match line.strip_prefix(said.as_str()) {
                     Some(path) => drop(tx.send(path.to_string())),
                     None => continue,
                 },
@@ -488,16 +496,20 @@ mod tests {
         assert!(plist.contains("<key>KeepAlive</key>\n  <true/>"), "{plist}");
     }
 
+    fn dirs(root: &str) -> crate::paths::Dirs {
+        crate::paths::Dirs::under(Path::new(root))
+    }
+
     #[test]
-    fn a_service_for_another_folder_serves_that_folder() {
-        let s = Service::new("krnld-2", "/opt/krnld".into(), Some(Path::new("/srv/k"))).unwrap();
-        assert_eq!(s.args, ["serve", "--dir", "/srv/k"]);
+    fn a_service_serves_the_folders_chosen_when_it_was_installed() {
+        let s = Service::new("krnld-2", "/opt/krnld".into(), &dirs("/srv/k")).unwrap();
+        assert_eq!(s.args, ["serve", "--socket", "/srv/k/krnld.sock", "--state", "/srv/k/state"]);
         assert_eq!(s.label(), "studio.krnl.krnld-2");
     }
 
     #[test]
     fn only_krnlds_own_names_can_be_given() {
-        let named = |name: &str| Service::new(name, "/opt/krnld".into(), None).is_ok();
+        let named = |name: &str| Service::new(name, "/opt/krnld".into(), &dirs("/k")).is_ok();
         assert!(named("krnld") && named("krnld-test-1_a"));
         for name in ["syncthing", "krnldx", "krnld-", "krnld-a.b", "krnld-a/b", "krnld-a b", ""] {
             assert!(!named(name), "{name}");
@@ -506,8 +518,8 @@ mod tests {
 
     #[test]
     fn a_path_a_definition_cannot_hold_is_refused() {
-        assert!(Service::new("krnld", "/opt/krnld".into(), Some(Path::new("/tmp/a\u{1}"))).is_err());
-        assert!(Service::new("krnld", "/opt/kr\nld".into(), None).is_err());
+        assert!(Service::new("krnld", "/opt/krnld".into(), &dirs("/tmp/a\u{1}")).is_err());
+        assert!(Service::new("krnld", "/opt/kr\nld".into(), &dirs("/k")).is_err());
     }
 
     #[test]
@@ -531,8 +543,8 @@ mod tests {
 
     #[test]
     fn a_new_definition_is_written_beside_the_old_one_and_never_through_a_link() {
-        let dir = std::env::temp_dir().join(format!("krnld-unit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!("krnld-unit-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir(&dir).unwrap();
         let file = dir.join("krnld.service");
         let other = dir.join("report");
         std::fs::write(&other, "keep").unwrap();

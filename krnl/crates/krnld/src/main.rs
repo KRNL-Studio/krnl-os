@@ -78,11 +78,22 @@ impl Args {
         self.flags.iter().any(|(n, _)| n == name)
     }
 
+    /// `--dir`'s folders, or the platform's; `--socket` and `--state`, which a service's
+    /// definition gives, name each one instead.
     fn dirs(&self) -> anyhow::Result<Dirs> {
-        match &self.dir {
-            Some(d) => Ok(Dirs::under(d)),
-            None => Dirs::for_user(),
+        let (socket, state) = (self.flag("--socket"), self.flag("--state"));
+        let mut dirs = match (&self.dir, socket, state) {
+            (Some(d), _, _) => Dirs::under(d),
+            (None, Some(socket), Some(state)) => Dirs { socket: socket.into(), state: state.into() },
+            _ => Dirs::for_user()?,
+        };
+        if let Some(socket) = socket {
+            dirs.socket = socket.into();
         }
+        if let Some(state) = state {
+            dirs.state = state.into();
+        }
+        Ok(dirs)
     }
 }
 
@@ -197,9 +208,16 @@ mod unix {
         let name = a.flag("--name").unwrap_or("krnld");
         let program = std::env::current_exe().context("could not tell where this krnld is")?;
         let program = program.canonicalize().unwrap_or(program);
-        let dir = a.dir.as_ref().map(std::path::absolute).transpose()?;
-        let s = krnld::service::Service::new(name, program, dir.as_deref())?;
+        let dirs = Dirs { socket: std::path::absolute(&dirs.socket)?, state: std::path::absolute(&dirs.state)? };
+        let dirs = &dirs;
+        let s = krnld::service::Service::new(name, program, dirs)?;
         let force = a.has("--force");
+        // One install or uninstall of a service at a time, so one cannot replace the krnld another
+        // has just checked and started.
+        let _one = match a.words.get(1).map(String::as_str) {
+            Some("install" | "uninstall") => Some(lock_service()?),
+            _ => None,
+        };
         match a.words.get(1).map(String::as_str) {
             Some("install") => {
                 krnld::service::manager().context("this machine's service manager does not answer")?;
@@ -265,14 +283,23 @@ mod unix {
         }
     }
 
-    /// The socket of the krnld the installed service runs, if one is installed.
+    /// The socket of the krnld the installed service runs, if one is installed, as its definition
+    /// names it (`--socket`), whatever this process's environment would choose.
     fn serving(s: &krnld::service::Service) -> anyhow::Result<Option<PathBuf>> {
         let Some(args) = s.installed()? else { return Ok(None) };
-        let dir = args.iter().position(|a| a == "--dir").and_then(|i| args.get(i + 1));
-        Ok(Some(match dir {
-            Some(dir) => Dirs::under(dir.as_ref()).socket,
-            None => Dirs::for_user()?.socket,
-        }))
+        match args.iter().position(|a| a == "--socket").and_then(|i| args.get(i + 1)) {
+            Some(socket) => Ok(Some(socket.into())),
+            None => bail!("could not tell which socket {} serves", s.file()?.display()),
+        }
+    }
+
+    /// Holds this user's lock for installing or uninstalling a service, beside their own socket.
+    fn lock_service() -> anyhow::Result<std::fs::File> {
+        let mine = Dirs::for_user()?;
+        let dir = mine.socket.parent().context("no folder for krnld's socket")?;
+        krnld::paths::private_dir(dir)?;
+        let file = dir.join("service.lock");
+        krnld::paths::lock(&file).with_context(|| format!("could not lock {}", file.display()))
     }
 
     /// Asks the krnld at each socket to retire: to start no sessions while the returned clients

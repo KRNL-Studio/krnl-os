@@ -69,7 +69,8 @@ async fn krnld_runs_as_a_service_that_comes_back_when_killed_and_goes_when_unins
     let again = krnld(exe, &["service", "install", "--name", name, "--dir", &dir]);
     assert!(!again.status.success(), "a krnld running a session is not replaced: {}", said(&again));
     assert!(said(&again).contains("running 1 session"), "{}", said(&again));
-    let elsewhere = temp_dir("service-elsewhere");
+    // Short, as the folder's socket path has to fit in the 103 bytes macOS allows.
+    let elsewhere = temp_dir("moved");
     let moved = krnld(exe, &["service", "install", "--name", name, "--dir", &elsewhere.display().to_string()]);
     assert!(!moved.status.success(), "nor when the service is to serve another folder: {}", said(&moved));
     assert!(said(&moved).contains("running 1 session"), "{}", said(&moved));

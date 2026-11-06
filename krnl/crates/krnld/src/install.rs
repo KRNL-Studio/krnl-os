@@ -193,8 +193,8 @@ mod tests {
 
     #[test]
     fn the_upload_replaces_a_krnld_and_nothing_else() {
-        let dir = std::env::temp_dir().join(format!("krnld-upload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!("krnld-upload-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir(&dir).unwrap();
         let fake = |said: &str| format!("#!/bin/sh\n# {}\necho '{said}'\n", crate::service::MARK).into_bytes();
         let names = || {
             let mut n: Vec<String> = std::fs::read_dir(&dir)
