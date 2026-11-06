@@ -128,7 +128,13 @@ fn follow_ups(w: &World) -> Vec<Value> {
 }
 
 fn failure(w: &World, page: &str) -> AppError {
-    w.app.store.read(|r| Ok(live_document(r, page).err().expect("rebuilding fails"))).unwrap()
+    w.app
+        .store
+        .read(|r| match live_document(r, page) {
+            Err(error) => Ok(error),
+            Ok(_) => panic!("rebuilding should fail"),
+        })
+        .unwrap()
 }
 
 fn conflict(error: AppError, expected: &str) {
