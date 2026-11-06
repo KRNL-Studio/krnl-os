@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
-use super::js::{js_number, js_slice, truthy};
+use super::js::{js_number, js_slice, js_trim, truthy};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, assert_can_at, decider_for, in_workspace, is_admin, require_member, viewer_for, visible_folder, Decision,
@@ -32,7 +32,7 @@ const GENERAL: &str = "general";
 /// '').replace(/\s+/g, '-').slice(0, 40)`. A space the filtering leaves at either end becomes a dash,
 /// as there. TS: channels.ts:10
 fn clean(name: &str) -> String {
-    let lowered = name.trim().to_lowercase();
+    let lowered = js_trim(name).to_lowercase();
     let lowered = lowered.strip_prefix('#').unwrap_or(&lowered);
     let mut out = String::new();
     let mut gap = false;

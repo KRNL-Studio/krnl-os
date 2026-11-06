@@ -25,7 +25,8 @@ use crate::rpc::Ctx;
 pub(crate) use report::{handle, report_server_error, Reporting};
 pub use scrub::{clean_message, clean_route, fingerprint_of};
 
-/// The most rows the table keeps. Which goes when a new one comes is up to `record`.
+/// The most rows the table keeps, once a digest has told owners of them. Which goes when a new one
+/// comes is up to `record`.
 /// TS: clientErrors.ts:16
 pub const MAX_CLIENT_ERRORS: usize = 1000;
 /// One report: where it came from, what it says, and how many times it happened (more than one when
@@ -92,15 +93,18 @@ pub(crate) fn record(w: &Write, ctx: Option<&Ctx>, report: &Report) -> AppResult
         row.insert("commit".into(), json!(js_slice(commit, 64)));
     }
     w.insert(Table::ClientErrors, row)?;
-    // A new row can only push the table one over, so this is one read of the cap and one delete. The
-    // row to go is the oldest one a digest has told owners all of, so new errors push out ones nobody
-    // has heard of only when every row in the table is waiting for a digest: a thousand new kinds of
-    // error in a day.
+    // A new row can only push the table one over, so this is one read of the cap and at most one
+    // delete. The row to go is the oldest one a digest has told owners all of. When none has been
+    // told, today's code pushes out the oldest row of all; here none goes, and the table passes its
+    // cap. The digest is not here yet (see above), so no row is ever told, and pushing one out would
+    // lose an error nobody has heard of. Once the digest is ported, so is that fallback.
+    // TS: clientErrors.ts:71
     let newest = rows(w.walk(&index("by_lastSeen")?.all(), Order::Desc, None)?, MAX_CLIENT_ERRORS + 1);
     if newest.len() > MAX_CLIENT_ERRORS {
         let told = rows(w.walk(&index("by_told_and_lastSeen")?.eq("told", true), Order::Asc, None)?, 1);
-        let gone = told.first().unwrap_or(&newest[MAX_CLIENT_ERRORS]);
-        w.delete(Table::ClientErrors, str_of(gone, "_id"))?;
+        if let Some(gone) = told.first() {
+            w.delete(Table::ClientErrors, str_of(gone, "_id"))?;
+        }
     }
     Ok(())
 }

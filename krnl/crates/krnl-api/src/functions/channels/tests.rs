@@ -26,6 +26,13 @@ fn a_name_is_cleaned_as_today() {
         ("İstanbul", "istanbul"),
         ("\u{212a}-elvin", "k-elvin"),
         ("-_-", "-_-"),
+        // JavaScript's `trim` takes off U+FEFF and leaves U+0085, as Rust's does not.
+        ("\u{feff} foo", "foo"),
+        ("\u{85} foo", "-foo"),
+        ("\u{a0}bar ", "bar"),
+        ("\u{2028}baz\u{2029}", "baz"),
+        (" \u{3000}qux", "qux"),
+        ("\u{200b}zw ", "zw"),
     ] {
         assert_eq!(clean(name), kept, "{name:?}");
     }

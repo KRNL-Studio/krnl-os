@@ -159,6 +159,8 @@ fn a_report_names_a_workspace_only_when_the_reporter_is_a_member_of_it() {
     );
 }
 
+/// As clientErrors.test.ts's, with the old rows ones a digest has told owners of: until the digest
+/// is ported, a row nobody has been told of is never pushed out (the next test).
 #[test]
 fn only_the_newest_1000_rows_are_kept() {
     let app = app("newest");
@@ -166,7 +168,7 @@ fn only_the_newest_1000_rows_are_kept() {
         &app,
         (1..=MAX_CLIENT_ERRORS).map(|i| {
             json!({ "source": "browser", "fingerprint": format!("old-{i}"), "message": format!("old {i}"),
-                    "route": "/", "firstSeen": i, "lastSeen": i, "count": 1 })
+                    "route": "/", "firstSeen": i, "lastSeen": i, "count": 1, "told": true })
         }),
     );
     report(&app, json!({ "message": "brand new" }));
@@ -181,6 +183,22 @@ fn only_the_newest_1000_rows_are_kept() {
     let after = messages(&app);
     assert_eq!(after.len(), MAX_CLIENT_ERRORS);
     assert!(!after.iter().any(|m| m == "old 3"));
+}
+
+#[test]
+fn until_the_digest_is_ported_no_error_nobody_has_heard_of_is_pushed_out() {
+    let app = app("untold");
+    put_rows(
+        &app,
+        (1..=MAX_CLIENT_ERRORS).map(|i| {
+            json!({ "source": "browser", "fingerprint": format!("old-{i}"), "message": format!("old {i}"),
+                    "route": "/", "firstSeen": i, "lastSeen": i, "count": 1, "told": false })
+        }),
+    );
+    report(&app, json!({ "message": "brand new" }));
+    let kept = messages(&app);
+    assert_eq!(kept.len(), MAX_CLIENT_ERRORS + 1);
+    assert!(kept.iter().any(|m| m == "old 1") && kept.iter().any(|m| m == "brand new"));
 }
 
 #[test]
@@ -324,6 +342,26 @@ fn post_api_client_error_records_a_report_from_the_browser_signed_in_or_not() {
         (str_of(row, "source"), str_of(row, "message"), str_of(row, "route"), &row["count"]),
         ("browser", "TypeError: x is undefined", "/w/:id/docs", &json!(1))
     );
+}
+
+#[test]
+fn only_the_apps_own_page_can_send_a_report_and_without_the_launch_token_nothing_is_kept() {
+    let app = app("token");
+    let body = json!({ "message": "TypeError: x is undefined", "route": "/w/abc/docs" }).to_string();
+    let send = |token: Option<&str>| {
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(t) = token {
+            headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let handled = super::report::handle(axum::extract::State(app.clone()), headers, body.clone().into());
+        runtime.block_on(handled).status()
+    };
+    assert_eq!(send(None), StatusCode::UNAUTHORIZED);
+    assert_eq!(send(Some("not-the-token")), StatusCode::UNAUTHORIZED);
+    assert!(saved(&app).is_empty());
+    assert_eq!(send(Some(&app.token.clone())), StatusCode::NO_CONTENT);
+    assert_eq!(saved(&app).len(), 1);
 }
 
 #[test]

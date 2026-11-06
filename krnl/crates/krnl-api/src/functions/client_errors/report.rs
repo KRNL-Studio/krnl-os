@@ -72,11 +72,15 @@ fn empty(status: StatusCode) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
 }
 
-/// `POST /api/client-error`: `{ message, route, workspaceId? }` from the page. Signed in or not (an
-/// error can happen before anyone is), but held to a small limit either way.
+/// `POST /api/client-error`: `{ message, route, workspaceId? }` from the page, held to a small limit.
+/// Today's endpoint keeps a report from anyone, signed in or not. Here only the app's own page sends
+/// one, with the launch token it sends every call with; a report without the token is refused and
+/// nothing is kept, so no other program on this machine can fill the table or push a row out.
 pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    // Without the launch token a report is an anonymous one, not a refused one.
-    let identity = if crate::authorized(&app, &headers) { crate::caller(&app, &headers) } else { None };
+    if !crate::authorized(&app, &headers) {
+        return empty(StatusCode::UNAUTHORIZED);
+    }
+    let identity = crate::caller(&app, &headers);
     let text = String::from_utf8_lossy(&body).into_owned();
     tokio::task::spawn_blocking(move || answer(&app, identity.as_ref(), &text, now_ms())).await.unwrap_or_else(|e| {
         tracing::error!("[client-errors] could not record a report: {e}");
