@@ -87,11 +87,12 @@ const MODULES: &[Functions] = &[
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] = &[agents::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[agents::JOBS, client_errors::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
-/// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.
-pub const PERIODIC: &[&str] = &[];
+/// (hub/server/handler.ts:415), by path, in its order. Each is in a module's `JOBS`, added by that
+/// module's owner. Still to come: `releaseFeeds:sweep` before the digest, `issueAging:digest` after.
+pub const PERIODIC: &[&str] = &["clientErrors:digest"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {
