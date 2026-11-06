@@ -44,6 +44,8 @@ macro_rules! key {
 
 mod access;
 mod agent_api;
+mod client_errors;
+mod inbox;
 mod live_sessions;
 mod scheduler;
 mod slice;
@@ -71,8 +73,15 @@ impl Schema {
 
 /// Every module's schema, in the order their migrations run. A module adds one line, after the
 /// modules whose tables its migrations touch.
-pub static SCHEMAS: &[&Schema] =
-    &[&slice::SCHEMA, &access::SCHEMA, &agent_api::SCHEMA, &scheduler::SCHEMA, &live_sessions::SCHEMA];
+pub static SCHEMAS: &[&Schema] = &[
+    &slice::SCHEMA,
+    &access::SCHEMA,
+    &agent_api::SCHEMA,
+    &scheduler::SCHEMA,
+    &live_sessions::SCHEMA,
+    &inbox::SCHEMA,
+    &client_errors::SCHEMA,
+];
 
 /// Every Convex index any module declares.
 pub fn indexes() -> impl Iterator<Item = &'static Index> {
