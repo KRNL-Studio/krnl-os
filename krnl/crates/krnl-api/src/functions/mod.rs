@@ -15,6 +15,10 @@ pub mod people;
 
 mod boot;
 mod chat;
+mod many;
+mod notify;
+mod scan;
+mod session_route;
 
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;

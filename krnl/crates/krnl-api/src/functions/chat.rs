@@ -405,6 +405,16 @@ fn post_message(ctx: &Ctx, w: &Write, viewer: &Viewer, me: &Doc, channel: &Doc, 
     Ok(Posted { id, not_told: found.not_told, nobody_told })
 }
 
+/// Post as a member (`post`), a person from the browser or an agent over the API, and return the
+/// message's id. `a` is `PostArgs`. Permission is checked here, so every caller gets the same rules.
+#[allow(dead_code, reason = "T4's runs port is its first caller")]
+pub(crate) fn post(ctx: &Ctx, w: &Write, viewer: &Viewer, me: &Doc, a: Value) -> AppResult<String> {
+    let a: SendArgs = args(a)?;
+    let channel = w.get(Table::Channels, &a.channel_id)?.filter(|c| c.get("workspaceId") == me.get("workspaceId"));
+    let Some(channel) = channel else { return Err(AppError::app("not_found", "No such channel")) };
+    Ok(post_message(ctx, w, viewer, me, &channel, a)?.id)
+}
+
 /// The shared start of `send` and `deliver` (`sendAs`): the caller must be in the channel's workspace,
 /// and a system message is posted as a note.
 fn send_as(ctx: &Ctx, w: &Write, a: SendArgs) -> AppResult<Posted> {
