@@ -1071,6 +1071,8 @@ pub(crate) fn valid_priority(p: f64) -> AppResult<i64> {
 
 /// `validPriority` of a value the agent API was sent, which may not be a number at all.
 /// TS: issues.ts:644
+// The agent API's issue writes (T5) call it; until they land only the tests do.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn valid_priority_of(p: &Value) -> AppResult<i64> {
     match p.as_f64() {
         Some(n) => valid_priority(n),
