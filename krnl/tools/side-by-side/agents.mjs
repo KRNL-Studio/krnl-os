@@ -3,8 +3,8 @@
    The first steps need no device: the archived lists, and the refusals for a host, a name or a
    member that is not an agent. The rest need a device agent, which needs a device key. The core
    has no keys:create yet (T1 ports hub/convex/keys.ts), so on the Rust side there is no key, no
-   device agent and no named agent, and those steps differ until it does. Once both sides archive,
-   agents:archived also needs `archivedAt` among lib.mjs's TIME_FIELDS (asked of T1). */
+   device agent and no named agent, and those steps differ until it does. `archivedAt` is among
+   lib.mjs's TIME_FIELDS, so agents:archived compares once both sides archive. */
 
 import { agent, m, mayFail, q } from './lib.mjs';
 

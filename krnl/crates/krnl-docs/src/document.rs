@@ -515,6 +515,11 @@ pub fn document_blocks(doc: &Node) -> AppResult<Vec<Value>> {
     Ok(without_derived_link_props(&blocks))
 }
 
+/// TS: lib/document.ts:279 documentMarkdown.
+pub fn document_markdown(doc: &Node) -> AppResult<String> {
+    Ok(crate::blocknote::blocks_to_markdown(&document_blocks(doc)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

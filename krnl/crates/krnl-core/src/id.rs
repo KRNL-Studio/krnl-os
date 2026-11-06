@@ -53,6 +53,7 @@ tables! {
     Projects = 10012 => "projects",
     RetiredKeys = 10290 => "retiredKeys",
     RoomCodes = 10013 => "roomCodes",
+    RunRefusals = 10101 => "runRefusals",
     Runs = 10014 => "runs",
     Users = 10016 => "users",
     Workspaces = 10017 => "workspaces",
