@@ -68,10 +68,11 @@ pub fn ask_page(
     n: usize,
 ) -> AppResult<(Vec<Visible<Doc>>, bool)> {
     let failed: RefCell<Option<AppError>> = RefCell::new(None);
-    let page = walk.visible_page(
+    // The walk ends at the first check that fails, as a thrown error ends `takeVisible`.
+    let page = walk.take_while(|_| failed.borrow().is_none()).visible_page(
         viewer,
         &|v: &Viewer, d: &Doc| {
-            if failed.borrow().is_some() || !in_workspace(v, d) {
+            if !in_workspace(v, d) {
                 return false;
             }
             ask(d).unwrap_or_else(|e| {

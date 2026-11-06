@@ -194,7 +194,7 @@ fn once<T: Clone>(
 /// the access model's own decisions, never a reply.
 fn take(walk: Walk<impl Iterator<Item = Doc>>, n: usize, keep: impl Fn(&Doc) -> bool) -> Vec<Doc> {
     let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
-    walk.visible_page(&decides, &|_: &Viewer, d: &Doc| keep(d), n).0.into_iter().map(Visible::into_inner).collect()
+    walk.visible_take(&decides, &|_: &Viewer, d: &Doc| keep(d), n).into_iter().map(Visible::into_inner).collect()
 }
 
 /// The one row whose fields equal `eq`, as Convex's `.unique()` reads it: a second row is an error,

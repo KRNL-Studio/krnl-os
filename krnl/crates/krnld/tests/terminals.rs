@@ -500,3 +500,39 @@ async fn a_spawn_sent_again_with_its_key_starts_nothing_new() {
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
     c.request(json!({ "t": "end", "session": first["session"]["id"] })).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retiring_krnld_starts_no_session_until_the_viewer_that_asked_hangs_up() {
+    let m = machine();
+    let installer = m.viewer("installer").await;
+    let ada = m.viewer("ada").await;
+    let id = shell(&ada, "sleep 30").await;
+    let spawn = json!({ "t": "spawn", "kind": "shell", "args": ["-c", "sleep 30"], "cols": 80, "rows": 24 });
+
+    let busy = installer.request(json!({ "t": "retire" })).await.unwrap_err();
+    assert!(
+        matches!(&busy, ClientError::Refused(p) if p.code == Code::Busy && p.message.contains("running 1 session")),
+        "{busy}"
+    );
+    let second = ada.request(spawn.clone()).await.expect("a refused retire stops nothing");
+    let forced = installer.request(json!({ "t": "retire", "force": true })).await.unwrap();
+    assert_eq!(forced["running"], 2);
+    let refused = ada.request(spawn.clone()).await.unwrap_err();
+    assert!(matches!(&refused, ClientError::Refused(p) if p.code == Code::Busy), "{refused}");
+    assert_eq!(ada.request(json!({ "t": "sessions" })).await.unwrap()["sessions"].as_array().unwrap().len(), 2);
+
+    drop(installer);
+    let third = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(s) = ada.request(spawn.clone()).await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sessions start again once the viewer that asked hangs up");
+    for s in [json!(id), second["session"]["id"].clone(), third["session"]["id"].clone()] {
+        ada.request(json!({ "t": "end", "session": s })).await.unwrap();
+    }
+}

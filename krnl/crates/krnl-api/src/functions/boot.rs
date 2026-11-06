@@ -139,7 +139,8 @@ pub fn users_me(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 pub fn workspaces_mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     no_args(a)?;
-    let Some(user) = ctx.user(r)? else { return Ok(Visible::empty()) };
+    // Before the app has made the account (`users:ensure`), as TS answers: no workspaces, not null.
+    let Some(user) = ctx.user(r)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
     let viewer = viewer_of(r, &user)?;
     let walk = r.scan(Table::Members, &[("userId", json!(viewer.user_id))], Order::Asc, None)?;
     let (rows, _) = walk.visible_page(

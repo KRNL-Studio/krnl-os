@@ -100,16 +100,120 @@ impl Default for Options {
 /// Connects to the krnld on `alias` (a host, `user@host`, or a name from the ssh config) and says
 /// hello as `viewer`. The client keeps the SSH connection open for as long as it lives.
 pub async fn connect(alias: &str, viewer: Viewer, client: &str, o: &Options) -> Result<Client, SshError> {
-    let target = Target::resolve(alias, o.config.as_deref()).await?;
-    let session = open(&target, o).await?;
-    let unanswered = |e: russh::Error| SshError::NoAnswer { host: target.host.clone(), why: e.to_string() };
-    let channel = session.channel_open_session().await.map_err(unanswered)?;
-    channel.exec(true, o.command.as_str()).await.map_err(unanswered)?;
-    let (io, ending) = Ending::watch(channel);
-    match Client::over(io, viewer, client).await {
-        Ok(c) => Ok(c.keeping(session)),
-        Err(e) => Err(ending.why(&target.host, e).await),
+    Machine::open(alias, o).await?.krnld(&o.command, viewer, client).await
+}
+
+/// A machine reached over SSH and signed in to, to run commands on and to reach its krnld.
+pub struct Machine {
+    target: Target,
+    session: Arc<Handle<Checker>>,
+}
+
+/// How a command run on a machine ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ran {
+    /// None when it was ended by a signal or the channel closed without saying.
+    pub code: Option<u32>,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+impl Ran {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
     }
+
+    /// What it printed to standard error, or how it ended if nothing.
+    pub fn why(&self) -> String {
+        let said = String::from_utf8_lossy(&self.err).trim().to_string();
+        match (said.is_empty(), self.code) {
+            (false, _) => said,
+            (true, Some(code)) => format!("it exited with {code}"),
+            (true, None) => "it was stopped".into(),
+        }
+    }
+}
+
+/// How much of a command's output `Machine::run` keeps.
+const OUTPUT_KEPT: usize = 1024 * 1024;
+
+impl Machine {
+    pub async fn open(alias: &str, o: &Options) -> Result<Machine, SshError> {
+        let target = Target::resolve(alias, o.config.as_deref()).await?;
+        let session = Arc::new(open(&target, o).await?);
+        Ok(Machine { target, session })
+    }
+
+    /// The machine's host name, as the ssh config gives it.
+    pub fn host(&self) -> &str {
+        &self.target.host
+    }
+
+    /// Runs `command` there, through the person's login shell as `ssh HOST command` would, with
+    /// `input` as its standard input, and waits for it to end. Up to 1 MiB of what it prints is
+    /// kept. If it ends before taking all of `input`, the rest is not sent.
+    pub async fn run(
+        &self,
+        command: &str,
+        input: Option<&mut (dyn AsyncRead + Unpin + Send)>,
+    ) -> Result<Ran, SshError> {
+        let failed = |e: russh::Error| SshError::Unreachable { host: self.target.host.clone(), why: e.to_string() };
+        let channel = self.session.channel_open_session().await.map_err(failed)?;
+        channel.exec(true, command).await.map_err(failed)?;
+        let (mut read, write) = channel.split();
+        let reading = async move {
+            let mut ran = Ran::default();
+            while let Some(msg) = read.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => keep(&mut ran.out, &data),
+                    ChannelMsg::ExtendedData { data, ext: 1 } => keep(&mut ran.err, &data),
+                    ChannelMsg::ExitStatus { exit_status } => ran.code = Some(exit_status),
+                    // The server would not run it, and need not close the channel.
+                    ChannelMsg::Failure => break,
+                    _ => {}
+                }
+            }
+            ran
+        };
+        let sending = async move {
+            let sent = match input {
+                Some(input) => write.data(input).await,
+                None => Ok(()),
+            };
+            // The input ends even when it could not all be read, so the command is not left
+            // waiting for more.
+            let ended = write.eof().await;
+            sent.and(ended)
+        };
+        tokio::pin!(reading);
+        tokio::select! {
+            sent = sending => {
+                let ran = reading.await;
+                sent.map_err(failed)?;
+                Ok(ran)
+            }
+            ran = &mut reading => Ok(ran),
+        }
+    }
+
+    /// Runs krnld's `pipe` there (`command`, `PIPE` unless a test says otherwise) and says hello
+    /// over it as `viewer`. The client keeps the SSH connection open for as long as it lives.
+    pub async fn krnld(&self, command: &str, viewer: Viewer, client: &str) -> Result<Client, SshError> {
+        let host = &self.target.host;
+        let unanswered = |e: russh::Error| SshError::NoAnswer { host: host.clone(), why: e.to_string() };
+        let channel = self.session.channel_open_session().await.map_err(unanswered)?;
+        channel.exec(true, command).await.map_err(unanswered)?;
+        let (io, ending) = Ending::watch(channel);
+        match Client::over(io, viewer, client).await {
+            Ok(c) => Ok(c.keeping(self.session.clone())),
+            Err(e) => Err(ending.why(host, e).await),
+        }
+    }
+}
+
+fn keep(into: &mut Vec<u8>, data: &[u8]) {
+    let room = OUTPUT_KEPT.saturating_sub(into.len());
+    into.extend_from_slice(&data[..data.len().min(room)]);
 }
 
 /// How the command on the other machine ended, read from its own channel: its exit status and

@@ -767,3 +767,29 @@ fn key_agents_are_the_keys_own_and_hosted_agents_in_one_workspace() {
     let on_key = w.ask(|_, r| Ok(ids_of(key_agents(r, &s.key, &s.ws)?))).unwrap();
     assert_eq!(on_key, vec![s.codex.clone(), hosted]);
 }
+
+#[test]
+fn a_page_whose_check_fails_stops_there_and_fails() {
+    use krnl_core::access::{Membership, Role, Viewer};
+    let viewer = Viewer {
+        user_id: "u".into(),
+        memberships: HashMap::from([("w".to_owned(), Membership { member_id: "m".into(), role: Role::Member })]),
+    };
+    let asked = std::cell::Cell::new(0);
+    let rows = (1..=1000).map(|n| fields(json!({ "_id": format!("r{n}"), "workspaceId": "w" })));
+    let failed = ask_page(
+        Walk::new(rows),
+        &viewer,
+        |d| {
+            asked.set(asked.get() + 1);
+            if d["_id"] == "r2" {
+                Err(AppError::app("conflict", "two grants"))
+            } else {
+                Ok(true)
+            }
+        },
+        500,
+    );
+    assert!(failed.is_err());
+    assert_eq!(asked.get(), 2, "no row after the failed check is asked about");
+}
