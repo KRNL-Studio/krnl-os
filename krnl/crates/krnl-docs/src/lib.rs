@@ -6,11 +6,13 @@
 //! - `nodes`: BlockNote's conversions between blocks and nodes.
 //! - `document`: the port of `hub/convex/lib/document.ts`.
 //! - `yjs`: a document as a Yjs `XmlFragment`, read and written as y-prosemirror does.
+//! - `blocknote`: the port of `hub/convex/lib/blocknote.ts`, Markdown to blocks and back.
 //! - `knowledge`: the port of `hub/convex/lib/knowledge.ts` (search words, ranking, page text).
-//! - `js`: JSON with JavaScript's key order.
+//! - `js`: JSON with JavaScript's key order, and JavaScript's rules for strings and numbers.
 //!
 //! No IO: the store and the API live in `krnl-store` and `krnl-api`.
 
+pub mod blocknote;
 pub mod document;
 pub mod guards;
 pub mod js;

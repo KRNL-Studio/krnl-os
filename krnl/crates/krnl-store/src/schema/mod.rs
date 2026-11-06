@@ -44,6 +44,8 @@ macro_rules! key {
 
 mod access;
 mod agent_api;
+mod client_errors;
+mod inbox;
 mod live_sessions;
 mod run_limits;
 mod run_refusals;
@@ -79,6 +81,8 @@ pub static SCHEMAS: &[&Schema] = &[
     &agent_api::SCHEMA,
     &scheduler::SCHEMA,
     &live_sessions::SCHEMA,
+    &inbox::SCHEMA,
+    &client_errors::SCHEMA,
     &run_refusals::SCHEMA,
     &run_limits::SCHEMA,
 ];

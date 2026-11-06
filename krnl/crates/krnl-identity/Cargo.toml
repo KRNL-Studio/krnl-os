@@ -13,8 +13,11 @@ hex.workspace = true
 rand.workspace = true
 postcard = { version = "1", features = ["use-std"] }
 hpke = { version = "0.15", features = ["aes", "hkdfsha2"] }
+# hpke's own X25519, to tell when two sealing keys come down to the same one.
+x25519-dalek = "3"
 hkdf = "0.13"
 sha2 = "0.11"
 ed25519-dalek = { version = "3", features = ["zeroize"] }
 bip39 = { version = "3", features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
+blake3 = "1.8"

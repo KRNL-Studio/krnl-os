@@ -3,6 +3,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use krnl_core::{AppError, AppResult};
+use serde_json::Value;
+
 /// Fixed from the first write, rather than extended by each append: at most six edit snapshots
 /// per hour for a continuous, single-author session.
 pub const EDIT_SESSION_MS: f64 = 10.0 * 60_000.0;
@@ -57,6 +60,19 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
     (0..=h.len().checked_sub(n.len())?).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n)).map(|i| i + n.len())
+}
+
+/// TS: lib/revisions.ts:23 revisionContent: a snapshot's Markdown. New snapshots keep exact
+/// rich blocks, and their Markdown is made from them; legacy Markdown-only snapshots remain
+/// readable.
+pub fn revision_content(markdown: Option<&str>, blocks: Option<&Value>) -> AppResult<String> {
+    if let Some(markdown) = markdown {
+        return Ok(markdown.to_owned());
+    }
+    match blocks {
+        Some(Value::Array(blocks)) => Ok(crate::blocknote::blocks_to_markdown(blocks)),
+        _ => Err(AppError::app("conflict", "Revision content is missing")),
+    }
 }
 
 pub fn is_restore_revision(snapshot: &RevisionMetadata) -> bool {
