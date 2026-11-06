@@ -108,8 +108,10 @@ const MODULE_JOBS: &[Jobs] = &[
 ];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
-/// (hub/server/handler.ts:415), by path. Each is in a module's `JOBS`, added by that module's owner.
-pub const PERIODIC: &[&str] = &[];
+/// (hub/server/handler.ts:415), by path, and the core's own that run the same way. Each is in a
+/// module's `JOBS`, added by that module's owner.
+/// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
+pub const PERIODIC: &[&str] = &["docContent:moveIn"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {
