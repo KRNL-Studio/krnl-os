@@ -124,7 +124,7 @@ export const NO_MESSAGE = missing(10010);
 /* ------------------------------------------------------------------ normalising */
 
 // Clock readings: each backend stamps its own.
-const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt']);
+const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen']);
 const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
 const ID_IN_TEXT = /(?<![0-9a-z])[0-9a-hjkmnp-tv-z]{32}(?![0-9a-z])/g;
 const AGENT_KEY = /^atlas_[A-Za-z0-9_-]{43}$/;
@@ -193,6 +193,9 @@ function normalise(value, name, key) {
  *  the names given to those ids, which both sides gave in the same order. */
 const BY_RAW_ID = new Set(['workspaces:mine']);
 
+/** Calls whose whole answer is a clock reading: the stamp inbox:restoreDone takes to undo a move. */
+const TIME_VALUE = new Set(['inbox:markManyDone']);
+
 /** A call's answer, normalised. `deps` and `writes` are left out: their topics are keyed hashes made
  *  with each backend's own secret, so they never match. The tables they name are compared on their
  *  own (`tablesOf`). The envelope's keys are compared as a set and their order is counted on its own:
@@ -204,6 +207,7 @@ export function answerOf(result, name, path) {
     out[k] = normalise(result[k], name, k);
   }
   if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
+  if (TIME_VALUE.has(path) && typeof out.value === 'number') out.value = '<time>';
   return out;
 }
 
