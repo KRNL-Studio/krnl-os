@@ -84,25 +84,25 @@ const WIDER: &str = "That issue is in a folder more people can see than this run
 
 /// A reader that lets every row through: for the rows a function counts or decides on, and for the
 /// inbox items it writes, which no reader's view changes.
-fn anyone() -> Viewer {
+pub(crate) fn anyone() -> Viewer {
     Viewer { user_id: String::new(), memberships: HashMap::new() }
 }
 
-fn fail(code: &'static str, message: impl Into<String>) -> AppError {
+pub(crate) fn fail(code: &'static str, message: impl Into<String>) -> AppError {
     AppError::app(code, message)
 }
 
 /// An id field as TS reads an optional one: given, and not empty.
-fn text<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
+pub(crate) fn text<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
     d.get(field).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
 /// A field as `??` reads it: present and not null.
-fn given<'d>(d: &'d Doc, field: &str) -> Option<&'d Value> {
+pub(crate) fn given<'d>(d: &'d Doc, field: &str) -> Option<&'d Value> {
     d.get(field).filter(|v| !v.is_null())
 }
 
-fn id(d: &Doc) -> &str {
+pub(crate) fn id(d: &Doc) -> &str {
     str_of(d, "_id")
 }
 
@@ -111,7 +111,7 @@ fn created(d: &Doc) -> f64 {
 }
 
 /// `ctx.db.get(table, id)` for an id that may not be given.
-fn get(r: &Read, table: Table, id: Option<&str>) -> AppResult<Option<Doc>> {
+pub(crate) fn get(r: &Read, table: Table, id: Option<&str>) -> AppResult<Option<Doc>> {
     match id {
         Some(id) => Ok(r.get(table, id)?),
         None => Ok(None),
@@ -120,12 +120,12 @@ fn get(r: &Read, table: Table, id: Option<&str>) -> AppResult<Option<Doc>> {
 
 /// An object of the fields that are given, as Convex stores an object literal whose other fields are
 /// `undefined`.
-fn present(pairs: Vec<(&str, Option<Value>)>) -> Doc {
+pub(crate) fn present(pairs: Vec<(&str, Option<Value>)>) -> Doc {
     pairs.into_iter().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v))).collect()
 }
 
 /// `slice(-n)`: the last `n` UTF-16 units, never splitting a character.
-fn js_slice_end(s: &str, n: usize) -> &str {
+pub(crate) fn js_slice_end(s: &str, n: usize) -> &str {
     let mut units = 0;
     for (i, c) in s.char_indices().rev() {
         units += c.len_utf16();

@@ -75,7 +75,7 @@ impl Answer {
 }
 
 /// `f` of a visible thing, which may fail.
-fn try_map<T, U>(v: Visible<T>, f: impl FnOnce(T) -> AppResult<U>) -> AppResult<Visible<U>> {
+pub(crate) fn try_map<T, U>(v: Visible<T>, f: impl FnOnce(T) -> AppResult<U>) -> AppResult<Visible<U>> {
     let mut failed = None;
     let out = v.map(|t| match f(t) {
         Ok(u) => Some(u),
@@ -105,7 +105,7 @@ fn allowed(viewer: &Viewer, row: Doc, yes: bool) -> Option<Visible<Doc>> {
 
 /// lib/scan.ts takeVisible across one or more walks: keep the rows `keep` accepts, up to `limit`. A
 /// row past the limit that `keep` accepts, or a read past `budget`, ends it, truncated.
-struct Take<'v> {
+pub(crate) struct Take<'v> {
     viewer: &'v Viewer,
     limit: usize,
     budget: usize,
@@ -115,7 +115,7 @@ struct Take<'v> {
 }
 
 impl<'v> Take<'v> {
-    fn new(viewer: &'v Viewer, limit: usize, budget: usize) -> Self {
+    pub(crate) fn new(viewer: &'v Viewer, limit: usize, budget: usize) -> Self {
         Take { viewer, limit, budget, read: 0, rows: Vec::new(), truncated: None }
     }
 
@@ -124,7 +124,7 @@ impl<'v> Take<'v> {
         self.truncated.is_some()
     }
 
-    fn feed<I: Iterator<Item = Doc>>(
+    pub(crate) fn feed<I: Iterator<Item = Doc>>(
         &mut self,
         walk: Walk<I>,
         keep: &dyn Fn(&Doc) -> AppResult<bool>,
@@ -175,7 +175,7 @@ impl<'v> Take<'v> {
         Ok(())
     }
 
-    fn finish(self) -> (Vec<Visible<Doc>>, bool) {
+    pub(crate) fn finish(self) -> (Vec<Visible<Doc>>, bool) {
         (self.rows, self.truncated.unwrap_or(false))
     }
 }
