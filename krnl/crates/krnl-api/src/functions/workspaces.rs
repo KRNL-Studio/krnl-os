@@ -37,7 +37,10 @@ pub const WORKSPACE_CAP: u64 = 3;
 pub fn workspace_cap(env: Option<&str>) -> u64 {
     let Some(text) = env.map(js_trim).filter(|t| !t.is_empty()) else { return WORKSPACE_CAP };
     let radix = |prefix: &str, radix: u32| {
-        text.strip_prefix(prefix).map(|digits| u64::from_str_radix(digits, radix).ok().map(|n| n as f64))
+        text.strip_prefix(prefix).map(|digits| {
+            let read = |n: f64, c: char| c.to_digit(radix).map(|d| n * f64::from(radix) + f64::from(d));
+            (!digits.is_empty()).then(|| digits.chars().try_fold(0.0, read)).flatten()
+        })
     };
     let n = radix("0x", 16)
         .or_else(|| radix("0X", 16))
@@ -308,6 +311,8 @@ mod tests {
         assert_eq!(workspace_cap(Some(" 7 ")), 7);
         assert_eq!(workspace_cap(Some("0")), 0);
         assert_eq!(workspace_cap(Some("0x10")), 16);
+        assert_eq!(workspace_cap(Some("0x10000000000000000")), u64::MAX, "past u64, still a whole number");
+        assert_eq!(workspace_cap(Some("0x")), 3);
         assert_eq!(workspace_cap(Some("1e1")), 10);
     }
 }

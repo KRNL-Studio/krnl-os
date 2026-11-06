@@ -66,7 +66,8 @@ pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let avatar = hint.avatar_url.filter(|u| u.starts_with("https://"));
     if let Some(existing) = ctx.user(w)? {
         let mut patch = Doc::new();
-        if let Some(e) = &email {
+        // TS: users.ts:46, `if (email && ...)`: an empty hint keeps the email on file.
+        if let Some(e) = email.as_deref().filter(|e| !e.is_empty()) {
             if existing.get("email").and_then(Value::as_str) != Some(e) {
                 patch.insert("email".into(), json!(e));
             }
@@ -137,7 +138,11 @@ fn rename(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let user_id = str_of(&user, "_id");
     w.patch(Table::Users, user_id, fields(json!({ "name": clean })))?;
     // The name people see in every workspace stays in step.
-    let rows = take(w.scan(Table::Members, &[("userId", json!(user_id))], Order::Asc, None)?, 200, |_| true);
+    // TS takes 200 from by_userId_and_workspaceId. The store has no such index, so this reads the
+    // person's memberships and orders them as that index does: by workspace, then by creation.
+    let mut rows = take(w.scan(Table::Members, &[("userId", json!(user_id))], Order::Asc, None)?, usize::MAX, |_| true);
+    rows.sort_by(|a, b| str_of(a, "workspaceId").cmp(str_of(b, "workspaceId")));
+    rows.truncate(200);
     for m in rows {
         w.patch(Table::Members, str_of(&m, "_id"), fields(json!({ "name": clean })))?;
     }

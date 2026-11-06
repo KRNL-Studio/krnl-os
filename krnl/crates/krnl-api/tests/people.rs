@@ -43,11 +43,17 @@ impl Drop for Local {
 }
 
 fn local() -> Local {
+    local_as(Identity {
+        token_identifier: "local|rohit".into(),
+        name: "Rohit".into(),
+        email: "rohit@example.com".into(),
+    })
+}
+
+fn local_as(me: Identity) -> Local {
     let dir = std::env::temp_dir().join(format!("krnl-api-people-{}-{:x}", std::process::id(), rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
-    let me =
-        Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: "rohit@example.com".into() };
     Local { app: Arc::new(App::new(store, me, None)), dir }
 }
 
@@ -282,8 +288,12 @@ async fn a_workspaces_settings_and_triage_are_for_owners_and_admins() {
         &ws,
         json!({ "deletion": { "at": 1762387200000.0_f64, "requestedAt": 1, "by": me, "job": "j" } }),
     );
-    l.refused("workspaces:setAgentTriage", json!({ "workspaceId": ws, "on": false })).await;
-    l.refused("workspaces:update", json!({ "workspaceId": ws, "name": "Closing" })).await;
+    let closing = refusal(
+        "read_only",
+        "This workspace is read-only: it will be deleted on 6 November 2025. An owner can cancel in Settings.",
+    );
+    assert_eq!(l.refused("workspaces:setAgentTriage", json!({ "workspaceId": ws, "on": false })).await, closing);
+    assert_eq!(l.refused("workspaces:update", json!({ "workspaceId": ws, "name": "Closing" })).await, closing);
     assert_eq!(l.row(Table::Workspaces, &ws)["agentTriage"], true);
 }
 
@@ -310,4 +320,14 @@ async fn a_new_name_reaches_every_workspace_and_terms_take_only_the_current_vers
     assert_eq!(first["version"], 1);
     l.mutation("users:acceptTerms", json!({ "version": 1 })).await;
     assert_eq!(l.row(Table::Users, &user)["terms"], first, "accepting again keeps the first time");
+}
+
+#[tokio::test]
+async fn an_empty_email_hint_keeps_the_email_on_file() {
+    let l = local_as(Identity { token_identifier: "local|bea".into(), name: String::new(), email: String::new() });
+    let user = l.mutation("users:ensure", json!({ "email": "bea@example.com" })).await.as_str().unwrap().to_owned();
+    l.mutation("users:ensure", json!({ "email": "" })).await;
+    let row = l.row(Table::Users, &user);
+    assert_eq!(row["email"], "bea@example.com");
+    assert_eq!(row["name"], "bea");
 }
