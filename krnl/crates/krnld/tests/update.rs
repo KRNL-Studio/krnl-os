@@ -251,6 +251,61 @@ async fn a_krnld_takes_a_release_once_no_session_is_running_and_starts_none_mean
     common::shell(&c, "true").await;
 }
 
+#[tokio::test]
+async fn a_krnld_replacing_itself_and_a_hold_from_outside_shut_each_other_out() {
+    let m = common::machine();
+    let retire = |force: bool| json!({ "t": "retire", "force": force });
+    // A `krnld update` or `service install` holds it, so it does not replace itself meanwhile.
+    let outside = m.viewer("krnld service").await;
+    outside.request(retire(false)).await.unwrap();
+    let e = m.daemon.hold_idle().err().expect("it does not replace itself while another holds it");
+    assert!(e.message.contains("being replaced"), "{}", e.message);
+    drop(outside);
+    let held = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(held) = m.daemon.hold_idle() {
+                return held;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("once that hold ends, it may");
+    // While it replaces itself, nobody else holds it, not even with --force: it is about to exit.
+    let c = m.viewer("krnld service").await;
+    for force in [false, true] {
+        let e = c.request(retire(force)).await.unwrap_err();
+        assert!(
+            matches!(&e, ClientError::Refused(p) if p.code == Code::Busy && p.message.contains("new release of itself")),
+            "{e}"
+        );
+    }
+    drop(held);
+    c.request(retire(false)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_krnld_is_idle_only_once_its_last_sessions_end_is_saved() {
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let id = common::shell(&c, "exit 7").await;
+    let held = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(held) = m.daemon.hold_idle() {
+                return held;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(m.dir.join("sessions").join(&id).join("session.json")).unwrap()).unwrap();
+    assert_eq!(saved["state"], "ended", "{saved}");
+    assert_eq!(saved["exit"]["code"], 7, "{saved}");
+    drop(held);
+}
+
 // The krnld it runs reaches this test's server, so the server needs a thread of its own while the
 // test waits for that krnld.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

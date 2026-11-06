@@ -124,6 +124,7 @@ mod unix {
     use krnld::client::Client;
     use krnld::protocol::{Frame, Viewer};
     use serde_json::{json, Value};
+    use std::path::Path;
     use tokio::io::AsyncWriteExt;
 
     pub async fn run(word: &str, a: &Args) -> anyhow::Result<()> {
@@ -254,10 +255,12 @@ mod unix {
         }
         let exe = this_krnld()?;
         let name = a.flag("--name").unwrap_or("krnld");
-        let installed = krnld::service::Service::new(name, exe.clone(), &Dirs::for_user()?)?.installed()?;
-        let binary = release.fetch(&source).await?;
+        let service = krnld::service::Service::new(name, exe.clone(), &Dirs::for_user()?)?;
+        let installed = service.installed()?;
         let force = a.has("--force");
-        let restart = match installed.as_ref().filter(|d| d.program == exe) {
+        // The service runs this krnld when its definition names this file, through a link or not.
+        let ours = installed.as_ref().filter(|d| std::fs::canonicalize(&d.program).is_ok_and(|p| p == exe));
+        let restart = match ours {
             Some(d) => {
                 let what = |flag: &str| {
                     d.arg(flag).map(String::from).with_context(|| format!("the {name} service names no {flag}"))
@@ -266,10 +269,27 @@ mod unix {
             }
             None => None,
         };
+        // The service's krnld is held before anything is fetched, and must be the process the
+        // service manager runs: the definition on disk may not be the one loaded (a drop-in, or a
+        // change not reloaded yet), and the restart would end the sessions of the krnld it does run.
         let _held = match &restart {
-            Some((socket, _)) => hold(&[PathBuf::from(socket)], force).await?,
+            Some((socket, _)) => {
+                let held = hold(&[PathBuf::from(socket)], force).await?;
+                if let Some(main) = service.status()?.pid {
+                    let at = pid_at(Path::new(socket)).await;
+                    if at != Some(main) {
+                        let at = at.map_or("no krnld".to_string(), |p| format!("pid {p}"));
+                        bail!(
+                            "the {name} service runs pid {main}, but at {socket} there is {at}, so its definition on disk \
+                             is not the one it runs. Nothing has changed; run krnld service install --name {name} first"
+                        );
+                    }
+                }
+                held
+            }
             None => Vec::new(),
         };
+        let binary = release.fetch(&source).await?;
         let (to, version) = (exe.clone(), release.version.clone());
         tokio::task::spawn_blocking(move || krnld::update::put(&to, &binary, &version)).await??;
         println!("krnld {} is at {}.", release.version, exe.display());
@@ -387,6 +407,12 @@ mod unix {
         krnld::paths::private_dir(dir)?;
         let file = dir.join("service.lock");
         krnld::paths::lock(&file).with_context(|| format!("could not lock {}", file.display()))
+    }
+
+    /// The process listening at `socket`, if one is.
+    async fn pid_at(socket: &Path) -> Option<u32> {
+        let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+        stream.peer_cred().ok()?.pid().and_then(|p| u32::try_from(p).ok())
     }
 
     /// Asks the krnld at each socket to retire: to start no sessions while the returned clients

@@ -13,6 +13,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -80,6 +81,9 @@ pub struct Session {
     /// Held while `session.json` is written, so saves never interleave and the last one written
     /// is the newest.
     saving: Mutex<()>,
+    /// Whether the session has ended and that is saved: until then it counts as running, so a
+    /// krnld is not replaced between its process exiting and its exit being kept.
+    settled: AtomicBool,
 }
 
 struct Pty {
@@ -179,6 +183,7 @@ impl Session {
             changes,
             pty: Mutex::new(None),
             saving: Mutex::new(()),
+            settled: AtomicBool::new(false),
         });
         // Nothing has started yet, so a session that cannot be saved is refused cleanly.
         session.persist()?;
@@ -280,6 +285,7 @@ impl Session {
             changes,
             pty: Mutex::new(None),
             saving: Mutex::new(()),
+            settled: AtomicBool::new(true),
         });
         if cut_off {
             if let Err(e) = session.persist() {
@@ -295,6 +301,11 @@ impl Session {
 
     pub fn view(&self) -> SessionView {
         lock(&self.inner).view.clone()
+    }
+
+    /// Whether the session has ended and its end is saved (`settled`).
+    pub fn settled(&self) -> bool {
+        self.settled.load(Ordering::SeqCst)
     }
 
     /// Writes the session as it is now to `session.json`, atomically. Saves are serialised and
@@ -343,6 +354,7 @@ impl Session {
             let _ = self.events.send(Event::Exited(exit));
         }
         self.save();
+        self.settled.store(true, Ordering::SeqCst);
         *lock(&self.pty) = None;
         let _ = self.changes.send(self.view());
     }

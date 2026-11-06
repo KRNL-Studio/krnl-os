@@ -10,10 +10,11 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
 use base64::Engine;
@@ -41,6 +42,10 @@ const FIRST: std::ops::Range<u64> = 30..90;
 
 const MANIFEST_MAX: usize = 1 << 20;
 const ARCHIVE_MAX: usize = 256 << 20;
+/// How much an archive may unpack to: one krnld and its tar headers.
+const UNPACKED_MAX: u64 = ARCHIVE_MAX as u64 + (1 << 20);
+/// How long a new krnld has to say its version.
+const VERSION_WAIT: Duration = Duration::from_secs(30);
 
 /// Where releases are announced, and the key they must be signed with.
 #[derive(Debug, Clone)]
@@ -53,6 +58,82 @@ impl Source {
     /// KRNL's own releases.
     pub fn krnl() -> Source {
         Source { manifest: MANIFEST_URL.into(), key: PUBLIC_KEY.into() }
+    }
+
+    /// Whether the manifest is on this machine or its own network: a test's server, or one a
+    /// person gave with `--from`. Such a source may lead anywhere. A public one may lead only to
+    /// public addresses over https, so a manifest someone changed, which nothing signs, cannot
+    /// make krnld ask anything on this machine or its network.
+    fn private(&self) -> bool {
+        reqwest::Url::parse(&self.manifest).is_ok_and(|u| !public(&u))
+    }
+}
+
+/// Whether `url` is https at a public address, as far as its name says: a name's addresses are
+/// checked when it is looked up (`PublicOnly`).
+fn public(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    url.scheme() == "https"
+        && match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+            Ok(ip) => global(ip),
+            Err(_) => {
+                let name = host.trim_end_matches('.').to_ascii_lowercase();
+                name != "localhost" && !name.ends_with(".localhost")
+            }
+        }
+}
+
+/// Whether `ip` is reachable on the internet: not this machine, a private or shared network
+/// (Tailscale's 100.64/10 among them), link-local, multicast, documentation or reserved.
+fn global(ip: IpAddr) -> bool {
+    fn v4(ip: Ipv4Addr) -> bool {
+        let [a, b, c, _] = ip.octets();
+        !(ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_broadcast()
+            || ip.is_documentation()
+            || ip.is_multicast()
+            || a == 0
+            || (a == 100 && b & 0xc0 == 64)
+            || (a == 192 && b == 0 && c == 0)
+            || (a == 198 && b & 0xfe == 18)
+            || a >= 240)
+    }
+    fn v6(ip: Ipv6Addr) -> bool {
+        if let Some(mapped) = ip.to_ipv4_mapped() {
+            return v4(mapped);
+        }
+        let s = ip.segments();
+        !(ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || s[0] & 0xfe00 == 0xfc00
+            || s[0] & 0xffc0 == 0xfe80
+            || (s[0] == 0x2001 && s[1] == 0x0db8)
+            || (s[0] == 0x64 && s[1] == 0xff9b))
+    }
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => v6(ip),
+    }
+}
+
+/// Looks names up as usual, keeping only public addresses (`global`).
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let all: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let kept: Vec<SocketAddr> = all.into_iter().filter(|a| global(a.ip())).collect();
+            if kept.is_empty() {
+                return Err(format!("{host} has no public address").into());
+            }
+            Ok(Box::new(kept.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -100,15 +181,16 @@ pub fn platform() -> anyhow::Result<String> {
 
 /// The release `source` announces for this machine, if it is above `running`.
 pub async fn check(source: &Source, running: &Version) -> anyhow::Result<Option<Release>> {
-    let manifest = get(&source.manifest, MANIFEST_MAX).await?;
+    let manifest = get(&source.manifest, MANIFEST_MAX, source.private()).await?;
     newer(&manifest, running, &platform()?)
 }
 
 fn newer(manifest: &[u8], running: &Version, platform: &str) -> anyhow::Result<Option<Release>> {
     let m: Manifest = serde_json::from_slice(manifest).context("the release manifest is not one krnld can read")?;
-    let version = Version::parse(m.version.trim_start_matches('v'))
+    let version = Version::parse(unprefixed(&m.version))
         .with_context(|| format!("the release manifest's version {:?} is not a version", m.version))?;
-    if version <= *running {
+    // Precedence, so a build of the same version (`0.2.0+other`) is not newer.
+    if version.cmp_precedence(running) != std::cmp::Ordering::Greater {
         return Ok(None);
     }
     let p = m.platforms.get(platform).with_context(|| format!("krnld {version} has no build for {platform}"))?;
@@ -118,20 +200,38 @@ fn newer(manifest: &[u8], running: &Version, platform: &str) -> anyhow::Result<O
 impl Release {
     /// The new krnld: its archive downloaded, the signature checked, and `krnld` read out of it.
     pub async fn fetch(&self, source: &Source) -> anyhow::Result<Vec<u8>> {
-        let archive = get(&self.url, ARCHIVE_MAX).await?;
+        let archive = get(&self.url, ARCHIVE_MAX, source.private()).await?;
         verify(&archive, &self.signature, &source.key, &self.version)?;
         unpack(&archive)
     }
 }
 
-async fn get(url: &str, max: usize) -> anyhow::Result<Vec<u8>> {
+/// `url`'s body, up to `max` bytes. Unless the source is `private`, `url` and every address it
+/// redirects to must be public (`Source::private`).
+async fn get(url: &str, max: usize, private: bool) -> anyhow::Result<Vec<u8>> {
     // reqwest's rustls brings no cryptography of its own here; it uses ring, as russh does.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
+    let mut client = reqwest::Client::builder()
         .user_agent(concat!("krnld/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(300))
-        .build()?;
+        .timeout(Duration::from_secs(300));
+    if !private {
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("{url} is not an address"))?;
+        if !public(&parsed) {
+            bail!("{url} is not a public https address, so krnld does not fetch it for a public release source");
+        }
+        client = client.dns_resolver(PublicOnly).redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("it redirected more than 10 times")
+            } else if public(attempt.url()) {
+                attempt.follow()
+            } else {
+                let to = attempt.url().to_string();
+                attempt.error(format!("it redirected to {to}, which is not a public https address"))
+            }
+        }));
+    }
+    let client = client.build()?;
     let mut r = client.get(url).send().await.with_context(|| format!("could not reach {url}"))?;
     if !r.status().is_success() {
         bail!("{url} answered {}", r.status());
@@ -166,35 +266,54 @@ fn verify(archive: &[u8], signature: &str, key: &str, version: &Version) -> anyh
         .split('\t')
         .find_map(|field| field.strip_prefix("version:"))
         .context("the release's signature does not say which version it is for")?;
-    match Version::parse(signed.trim_start_matches('v')) {
+    match Version::parse(unprefixed(signed)) {
         Ok(v) if v == *version => Ok(()),
         _ => bail!("the release's signature is for version {signed}, not {version}"),
     }
 }
 
+/// A version as a manifest or signature writes it, with or without one `v` before it.
+fn unprefixed(v: &str) -> &str {
+    v.strip_prefix('v').unwrap_or(v)
+}
+
 /// The `krnld` in a release archive: a gzipped tar holding that one file, as
 /// `tar -czf krnld-<version>-<target>.tar.gz -C <folder> krnld` makes it.
 fn unpack(archive: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
-    let mut found = None;
-    for entry in tar.entries().context("the release archive is not a gzipped tar")? {
-        let mut entry = entry.context("the release archive is damaged")?;
-        let kind = entry.header().entry_type();
-        if kind == tar::EntryType::XGlobalHeader {
-            continue;
+    unpack_within(archive, UNPACKED_MAX)
+}
+
+/// `unpack`, reading no more than `max` bytes of unpacked tar. Entries are read raw: a pax or
+/// long-name header is passed over unread and changes nothing, so none is ever held in memory,
+/// and `krnld` is the plain name in the file's own header.
+fn unpack_within(archive: &[u8], max: u64) -> anyhow::Result<Vec<u8>> {
+    let mut unpacked = flate2::read::GzDecoder::new(archive).take(max);
+    let found = (|| {
+        let mut tar = tar::Archive::new(&mut unpacked);
+        let mut found = None;
+        for entry in tar.entries().context("the release archive is not a gzipped tar")?.raw(true) {
+            let mut entry = entry.context("the release archive is damaged")?;
+            let kind = entry.header().entry_type();
+            if matches!(kind, tar::EntryType::XGlobalHeader | tar::EntryType::XHeader) {
+                continue;
+            }
+            let path = entry.path()?.into_owned();
+            if !(path == Path::new("krnld") || path == Path::new("./krnld")) || !kind.is_file() || found.is_some() {
+                bail!("the release archive holds {} as well as krnld", path.display());
+            }
+            let mut binary = Vec::new();
+            (&mut entry).take(ARCHIVE_MAX as u64 + 1).read_to_end(&mut binary)?;
+            if binary.len() > ARCHIVE_MAX {
+                bail!("the krnld in the release archive is larger than {ARCHIVE_MAX} bytes");
+            }
+            found = Some(binary);
         }
-        let path = entry.path()?.into_owned();
-        if !(path == Path::new("krnld") || path == Path::new("./krnld")) || !kind.is_file() || found.is_some() {
-            bail!("the release archive holds {} as well as krnld", path.display());
-        }
-        let mut binary = Vec::new();
-        (&mut entry).take(ARCHIVE_MAX as u64 + 1).read_to_end(&mut binary)?;
-        if binary.len() > ARCHIVE_MAX {
-            bail!("the krnld in the release archive is larger than {ARCHIVE_MAX} bytes");
-        }
-        found = Some(binary);
+        found.context("the release archive has no krnld in it")
+    })();
+    if found.is_err() && unpacked.limit() == 0 {
+        bail!("the release archive unpacks to more than {max} bytes");
     }
-    found.context("the release archive has no krnld in it")
+    found
 }
 
 /// Puts `binary` in place of the krnld at `exe`, as `install` does: written to a new file beside
@@ -203,9 +322,11 @@ pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
     let dir = exe.parent().context("krnld's folder")?;
     let new = dir.join(format!(".krnld-new-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     let done = (|| {
+        // Only this account may open it, from the start: the folder may be one others write in.
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o700)
             .open(&new)
             .with_context(|| format!("could not write beside {}", exe.display()))?;
         f.write_all(binary)?;
@@ -222,7 +343,10 @@ pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
             );
         }
         std::fs::rename(&new, exe).with_context(|| format!("could not put the new krnld at {}", exe.display()))?;
-        std::fs::File::open(dir)?.sync_all()?;
+        // The new krnld is in place now, so a folder that cannot be synced is not a failed update.
+        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!("could not sync {}: {e}", dir.display());
+        }
         Ok(())
     })();
     if done.is_err() {
@@ -231,15 +355,35 @@ pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
     done
 }
 
-/// Runs `krnld version` with the file just written. Another thread's fork in this process may
-/// still hold it open for writing for a moment, which Linux refuses to run (ETXTBSY), so it tries
-/// again briefly.
+/// Runs `krnld version` with the file just written, giving it `VERSION_WAIT` to answer. Another
+/// thread's fork in this process may still hold the file open for writing for a moment, which
+/// Linux refuses to run (ETXTBSY), so it tries again briefly.
 fn run_version(exe: &Path) -> anyhow::Result<std::process::Output> {
+    use std::process::Stdio;
     for _ in 0..50 {
-        match std::process::Command::new(exe).arg("version").output() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => std::thread::sleep(Duration::from_millis(100)),
-            out => return out.context("could not run the new krnld"),
+        let started = std::process::Command::new(exe)
+            .arg("version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match started {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            started => started.context("could not run the new krnld")?,
+        };
+        let deadline = Instant::now() + VERSION_WAIT;
+        while child.try_wait()?.is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("the new krnld did not say its version within {} seconds", VERSION_WAIT.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
+        return child.wait_with_output().context("could not run the new krnld");
     }
     bail!("could not run the new krnld: it stayed busy")
 }
@@ -288,7 +432,7 @@ mod tests {
     #[test]
     fn only_a_version_above_the_running_one_is_taken() {
         let running = Version::parse("0.2.0").unwrap();
-        for old in ["0.1.9", "0.2.0", "v0.2.0", "0.2.0-rc.1"] {
+        for old in ["0.1.9", "0.2.0", "v0.2.0", "0.2.0-rc.1", "0.2.0+older-build"] {
             assert!(newer(&manifest(old), &running, "linux-x86_64").unwrap().is_none(), "{old}");
         }
         let r = newer(&manifest("v0.2.1"), &running, "linux-x86_64").unwrap().unwrap();
@@ -296,6 +440,54 @@ mod tests {
         let e = newer(&manifest("0.3.0"), &running, "darwin-aarch64").unwrap_err();
         assert!(e.to_string().contains("no build for darwin-aarch64"), "{e}");
         assert!(newer(&manifest("latest"), &running, "linux-x86_64").is_err());
+        assert!(newer(&manifest("vv0.2.1"), &running, "linux-x86_64").is_err());
+    }
+
+    #[test]
+    fn a_public_source_leads_only_to_public_https_addresses() {
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        for ok in [
+            MANIFEST_URL,
+            "https://objects.githubusercontent.com/x",
+            "https://1.1.1.1/x",
+            "https://[2606:4700::1111]/x",
+        ] {
+            assert!(public(&url(ok)), "{ok}");
+        }
+        for no in [
+            "http://github.com/x",
+            "https://localhost/x",
+            "https://a.localhost./x",
+            "https://127.0.0.1:8080/admin/reset",
+            "https://2130706433/x",
+            "https://0.0.0.0/x",
+            "https://10.1.2.3/x",
+            "https://172.16.0.1/x",
+            "https://192.168.1.1/x",
+            "https://100.101.102.103/x",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://[fd7a:115c:a1e0::1]/x",
+            "https://[fe80::1]/x",
+            "file:///etc/passwd",
+        ] {
+            assert!(!public(&url(no)), "{no}");
+        }
+        assert!(!Source::krnl().private());
+        assert!(Source { manifest: "http://127.0.0.1:9/krnld.json".into(), key: String::new() }.private());
+    }
+
+    #[tokio::test]
+    async fn a_public_source_never_reaches_an_address_on_this_machine() {
+        let release = Release {
+            version: Version::parse("99.0.0").unwrap(),
+            notes: None,
+            url: "http://127.0.0.1:1/admin/reset".into(),
+            signature: String::new(),
+        };
+        let e = release.fetch(&Source::krnl()).await.unwrap_err();
+        assert!(e.to_string().contains("not a public https address"), "{e}");
     }
 
     fn archive(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
@@ -320,11 +512,31 @@ mod tests {
             archive(&[("krnld", b"new", file), ("krnld", b"again", file)]),
             archive(&[("bin/krnld", b"new", file)]),
             archive(&[("krnld", b"", tar::EntryType::Symlink)]),
+            archive(&[("././@LongLink", b"krnld", tar::EntryType::GNULongName), ("evil", b"new", file)]),
             archive(&[]),
             b"not an archive".to_vec(),
         ] {
             assert!(unpack(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_pax_header_changes_nothing_that_is_taken() {
+        let (file, pax) = (tar::EntryType::Regular, tar::EntryType::XHeader);
+        let renamed = archive(&[("PaxHeaders/krnld", b"17 path=bin/evil\n", pax), ("krnld", b"new", file)]);
+        assert_eq!(unpack(&renamed).unwrap(), b"new");
+        let named = archive(&[("PaxHeaders/evil", b"14 path=krnld\n", pax), ("evil", b"new", file)]);
+        assert!(unpack(&named).is_err());
+    }
+
+    #[test]
+    fn an_archive_that_unpacks_past_its_bound_is_refused_unread() {
+        let file = tar::EntryType::Regular;
+        let huge = vec![b'9'; 2 << 20];
+        let a = archive(&[("PaxHeaders/krnld", &huge, tar::EntryType::XHeader), ("krnld", b"new", file)]);
+        let e = unpack_within(&a, 1 << 20).unwrap_err();
+        assert!(e.to_string().contains("unpacks to more than"), "{e}");
+        assert_eq!(unpack_within(&archive(&[("krnld", b"new", file)]), 1 << 20).unwrap(), b"new");
     }
 
     #[test]
