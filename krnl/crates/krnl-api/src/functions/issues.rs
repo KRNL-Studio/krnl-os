@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, nullable, optional};
+use super::duplicates::{likeliest, words_of};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
@@ -35,6 +36,7 @@ pub const FUNCTIONS: Functions = &[
     ("issues:get", Run::Query(get)),
     ("issues:children", Run::Query(children)),
     ("issues:parentChoices", Run::Query(parent_choices)),
+    ("issues:duplicateChoices", Run::Query(duplicate_choices)),
     ("issues:assignable", Run::Query(assignable)),
     ("issues:activity", Run::Query(activity)),
     ("issues:descriptionHistory", Run::Query(description_history)),
@@ -72,6 +74,8 @@ const CHILDREN_MAX: usize = 100;
 const MINE_MAX: usize = 500;
 /// Issues offered as a parent.
 const PARENT_CHOICES: usize = 200;
+/// Issues offered as the one a finding in Triage duplicates.
+const DUPLICATE_CHOICES: usize = 200;
 /// Members read per kind when offering whom to assign.
 const ASSIGNABLE_READ: usize = 1000;
 /// Earlier descriptions kept per issue.
@@ -713,6 +717,35 @@ pub fn parent_choices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let rows = found.rows.into_iter().map(|c| {
         let key = key_of(p.project.get(), c.get());
         c.map(|c| Value::Object(family(&c, key)))
+    });
+    Ok(Visible::from_rows(rows.collect()).flatten().map(Value::Array))
+}
+
+/// The open issues of its project that a finding in Triage could be a duplicate of, likeliest first by
+/// title: not itself and not its own sub-issues. Each says whether it is likely the same issue.
+// TS: hub/convex/issues.ts:945
+pub fn duplicate_choices(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let issue_id = issue_args(a)?;
+    let Some((p, issue)) = readable_issue(ctx, r, &issue_id)? else { return Ok(no_rows()) };
+    let range = index(Table::Issues, "by_projectId_and_number")?.eq("projectId", str_of(issue.get(), "projectId"));
+    let opens = p.ac.opens()?;
+    let choice = |v: &Viewer, c: &Doc| {
+        in_workspace(v, c)
+            && str_of(c, "_id") != issue_id
+            && opt_str(c, "parentId") != Some(issue_id.as_str())
+            && !is_closed(str_of(c, "status"))
+            && opens.open(opt_str(c, "folderId"))
+    };
+    let found =
+        collect_visible(r.walk(&range, Order::Desc, None)?, &p.viewer, DUPLICATE_CHOICES, &choice, None, READ_MAX);
+    let ranked = likeliest(&words_of(str_of(issue.get(), "title")), found.rows, |c| str_of(c.get(), "title"));
+    let rows = ranked.into_iter().map(|(c, likely)| {
+        let key = key_of(p.project.get(), c.get());
+        c.map(|c| {
+            let mut o = family(&c, key);
+            o.insert("likely".into(), json!(likely));
+            Value::Object(o)
+        })
     });
     Ok(Visible::from_rows(rows.collect()).flatten().map(Value::Array))
 }
