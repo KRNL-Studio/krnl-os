@@ -2,9 +2,8 @@
 //! cancelled, and let go of by the device's owner. Who may start runs on a device, and how many, is
 //! lib/runPolicy.ts (`run_policy`); the agent session a run continues is lib/sessions.ts (`sessions`).
 //!
-//! Two calls belong to modules not ported yet, and stop with `unported!` where they are made:
-//! lib/agentHooks.ts `tellLeft` in `fail_queued`, and folders.ts `channelWithin` in `report_channel`,
-//! which `finish` asks where to report. `finish` posts that report with chat.rs's `post`.
+//! One call belongs to a module not ported yet, and stops with `unported!` where it is made:
+//! lib/agentHooks.ts `tellLeft` in `fail_queued`. `finish` posts a run's report with chat.rs's `post`.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -19,6 +18,7 @@ use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
 use super::chat::{post_message, Kind, PostArgs};
+use super::folders::channel_within;
 use super::js::{js_number, js_number_text, js_slice, js_trim, truthy};
 use super::many::each_once;
 use super::notify::{notify, Notice};
@@ -965,7 +965,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 /// Where a run reports when it ends: where it was asked, if that is no wider than its issue
 /// (folders.ts `reportChannel`). TS: hub/convex/folders.ts:304
-fn report_channel(r: &Read, run: &Doc) -> AppResult<Option<String>> {
+fn report_channel(ctx: &Ctx, r: &Read, run: &Doc) -> AppResult<Option<String>> {
     let issue = get(r, Table::Issues, text(run, "issueId"))?;
     let asked = get(r, Table::Channels, text(run, "channelId"))?;
     // TS: `asked ? asked.projectId : ...`, so a channel in no project names none, whatever the issue's is.
@@ -975,19 +975,7 @@ fn report_channel(r: &Read, run: &Doc) -> AppResult<Option<String>> {
     };
     let folder_ids =
         [issue.as_ref().and_then(|i| text(i, "folderId")), asked.as_ref().and_then(|c| text(c, "folderId"))];
-    channel_within(r, str_of(run, "workspaceId"), project_id, &folder_ids, asked.as_ref().map(id))
-}
-
-/// folders.ts `channelWithin`, which T1 ports with folders: a channel no wider than any of the folders
-/// given, the preferred one first. TS: hub/convex/folders.ts:280
-fn channel_within(
-    _r: &Read,
-    _workspace_id: &str,
-    _project_id: Option<&str>,
-    _folder_ids: &[Option<&str>],
-    _preferred: Option<&str>,
-) -> AppResult<Option<String>> {
-    unported!("folders:channelWithin");
+    channel_within(ctx, r, str_of(run, "workspaceId"), project_id, &folder_ids, asked.as_ref().map(id))
 }
 
 /// A run ended. If the agent said nothing itself, say it for it: a finished run always leaves a trace
@@ -1025,7 +1013,7 @@ pub(crate) fn finish(
         Some(issue_id) => w.get(Table::Issues, issue_id)?.is_none(),
         None => false,
     };
-    let channel_id = if status == "cancelled" || issue_gone { None } else { report_channel(w, run)? };
+    let channel_id = if status == "cancelled" || issue_gone { None } else { report_channel(ctx, w, run)? };
     let channel = get(w, Table::Channels, channel_id.as_deref())?;
     let mut reported = status == "cancelled";
     if let Some(channel) = &channel {
@@ -1806,13 +1794,62 @@ mod tests {
         assert_eq!(x.row(Table::Runs, &again)["tail"], json!("kept"));
     }
 
+    fn reports_in(x: &World, channel: &str) -> Vec<Doc> {
+        let said = x.rows(Table::Messages, "channelId", channel);
+        said.into_iter().filter(|m| str_of(m, "body").contains("posted nothing itself")).collect()
+    }
+
     #[test]
-    fn a_run_that_reports_in_a_channel_waits_for_channel_within() {
+    fn a_run_that_said_nothing_reports_where_it_was_asked_or_in_its_projects_general() {
         let x = World::new("report");
-        let run = x.run(json!({ "status": "running" }));
-        let e = finish_as(&x, &run, "done", Some(0.0), Some("ok")).unwrap_err();
-        assert_eq!(unported(e), "folders:channelWithin");
-        assert_eq!(x.row(Table::Runs, &run)["status"], json!("running"));
+        let general = x.put(Table::Channels, json!({ "workspaceId": x.ws, "projectId": x.project, "name": "general" }));
+        let asked = x.put(Table::Channels, json!({ "workspaceId": x.ws, "projectId": x.project, "name": "copy" }));
+        let run = x.run(json!({ "status": "running", "requestedBy": x.person, "channelId": asked }));
+        finish_as(&x, &run, "failed", Some(2.0), Some("line one\nline two")).unwrap();
+        let said = reports_in(&x, &asked);
+        assert_eq!(said.len(), 1);
+        assert_eq!(
+            str_of(&said[0], "body"),
+            "Run failed (exit 2). It posted nothing itself, so here is the end of its output:\n\n```\nline one\nline two\n```"
+        );
+        assert_eq!((&said[0]["kind"], &said[0]["runId"]), (&json!("result"), &json!(run)));
+        assert_eq!(said[0]["authorId"], json!(x.agent));
+        // Reported in a channel, so the starter's notice quotes the request, not the output.
+        assert_eq!(x.inbox(&x.person)[0]["preview"], json!("Go"));
+
+        let unasked = x.run(json!({ "status": "running", "projectId": x.project }));
+        finish_as(&x, &unasked, "done", Some(0.0), None).unwrap();
+        assert_eq!(reports_in(&x, &general).len(), 1);
+        assert!(str_of(&reports_in(&x, &general)[0], "body").contains("Run finished (exit 0)."));
+    }
+
+    #[test]
+    fn a_run_on_a_restricted_issue_reports_only_somewhere_as_narrow() {
+        let x = World::new("report-narrow");
+        let secret = x.put(
+            Table::Folders,
+            json!({ "workspaceId": x.ws, "projectId": x.project, "name": "Secret", "order": 1,
+                    "restrictedTo": [x.owner, x.agent] }),
+        );
+        let general = x.put(Table::Channels, json!({ "workspaceId": x.ws, "projectId": x.project, "name": "general" }));
+        let issue = x.put(
+            Table::Issues,
+            json!({ "workspaceId": x.ws, "projectId": x.project, "folderId": secret, "title": "Pricing", "number": 1 }),
+        );
+        let run = x.run(json!({ "status": "running", "issueId": issue, "channelId": general }));
+        finish_as(&x, &run, "done", Some(0.0), Some("the secret plan")).unwrap();
+        assert!(reports_in(&x, &general).is_empty());
+        // Nowhere that narrow, so only its starter hears, with the end of its output.
+        assert_eq!(x.inbox(&x.owner)[0]["preview"], json!("the secret plan"));
+
+        let filed = x.put(
+            Table::Channels,
+            json!({ "workspaceId": x.ws, "projectId": x.project, "name": "secret", "folderId": secret }),
+        );
+        let again = x.run(json!({ "status": "running", "issueId": issue, "channelId": general }));
+        finish_as(&x, &again, "done", Some(0.0), Some("the secret plan")).unwrap();
+        assert!(reports_in(&x, &general).is_empty());
+        assert_eq!(reports_in(&x, &filed).len(), 1);
     }
 
     #[test]
