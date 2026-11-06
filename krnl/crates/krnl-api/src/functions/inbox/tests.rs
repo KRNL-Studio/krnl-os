@@ -302,15 +302,34 @@ fn the_scheduled_wake_ends_the_snooze_for_the_item_so_an_open_page_hears_about_i
     w.ok(&w.owner, "inbox:snooze", json!({ "workspaceId": w.ws, "ids": [first], "until": until }));
     w.ok(&w.owner, "inbox:snooze", json!({ "workspaceId": w.ws, "ids": [second], "until": until + DAY }));
 
-    // Not due yet: nothing changes.
+    // Each snooze scheduled its own wake, for its own time.
+    let jobs: Vec<(String, Value)> = w
+        .app
+        .store
+        .read(|r| {
+            let mut stmt =
+                r.conn().prepare("select id, doc from _scheduled_functions order by doc ->> '$.scheduledTime'")?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            Ok(rows
+                .map(|row| row.map(|(id, doc)| (id, serde_json::from_str(&doc).unwrap())))
+                .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    let wakes: Vec<(f64, Value)> =
+        jobs.iter().map(|(_, j)| (j["scheduledTime"].as_f64().unwrap(), j["args"].clone())).collect();
+    assert_eq!(wakes, vec![(until, json!([{ "ids": [first] }])), (until + DAY, json!([{ "ids": [second] }]))]);
+    assert!(jobs.iter().all(|(_, j)| j["name"] == "inbox:wake" && j["state"]["kind"] == "pending"));
+
+    // Not due yet: a wake run early changes nothing.
     let both = vec![first.clone(), second.clone()];
     w.app.store.write(|t| wake(t, &both).map_err(anyhow::Error::from)).unwrap();
     assert_eq!(w.row(&first)["snoozedUntil"].as_f64(), Some(until));
 
-    // Its time comes.
+    // Its time comes, and the scheduler runs the first wake.
     let due = now_ms() - 1.0;
     w.patch(Table::Notifications, &first, json!({ "snoozedUntil": due }));
-    w.app.store.write(|t| wake(t, &both).map_err(anyhow::Error::from)).unwrap();
+    w.patch(Table::ScheduledFunctions, &jobs[0].0, json!({ "scheduledTime": due }));
+    crate::scheduler::run_due(&w.app, now_ms()).unwrap();
     let woken = w.row(&first);
     assert!(!woken.contains_key("snoozedUntil"));
     assert_eq!(woken["returnedAt"].as_f64(), Some(due));

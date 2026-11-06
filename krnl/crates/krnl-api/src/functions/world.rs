@@ -1,6 +1,8 @@
 //! A workspace to test functions in, as today's tests make one with `setup()` and `signIn`: Rohit,
 //! his workspace and its #general, with calls made the way `/api/rpc` makes them.
 
+use std::sync::Arc;
+
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::Store;
@@ -11,7 +13,8 @@ use crate::rpc::Ctx;
 use crate::{App, Identity};
 
 pub(crate) struct World {
-    pub app: App,
+    /// Shared as `serve` shares it, so a test can run the app's due jobs (`scheduler::run_due`).
+    pub app: Arc<App>,
     pub owner: Identity,
     pub ws: String,
     pub general: String,
@@ -34,7 +37,7 @@ impl World {
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
         let owner = person("rohit");
-        let app = App::new(store, owner.clone(), None);
+        let app = Arc::new(App::new(store, owner.clone(), None));
         let mut w = World { app, owner, ws: String::new(), general: String::new(), me: String::new() };
         let me = w.owner.clone();
         w.call(&me, "users:ensure", json!({})).unwrap();

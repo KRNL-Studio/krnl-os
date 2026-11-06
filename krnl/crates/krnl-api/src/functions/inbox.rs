@@ -15,9 +15,10 @@ use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
 use super::js::{js_number, truthy};
-use super::{fields, now_ms, str_of, Functions, Run};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{access, in_workspace, require_member, seen_member, Access};
 use crate::rpc::{Ctx, Reply};
+use crate::App;
 
 pub const FUNCTIONS: Functions = &[
     ("inbox:list", Run::Query(list)),
@@ -549,8 +550,7 @@ pub fn snooze(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         asleep.push(id.to_owned());
     }
     if !asleep.is_empty() {
-        // TS: ctx.scheduler.runAt(until, internal.inbox.wake, { ids: asleep })
-        unported!("scheduler:runAt for inbox:wake");
+        crate::scheduler::run_at(w, until, "inbox:wake", json!({ "ids": asleep }))?;
     }
     Ok(json!(asleep.len()))
 }
@@ -570,9 +570,26 @@ pub fn unsnooze(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+/// The functions only the scheduler runs.
+pub(crate) const JOBS: Jobs = &[("inbox:wake", Job::Mutation(wake_job))];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeArgs {
+    ids: Vec<String>,
+}
+
+/// `inbox:wake` as the scheduler runs it, with the arguments `snooze` gave it. TS: inbox.ts:359
+fn wake_job(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let WakeArgs { ids } = args(a)?;
+    for id in &ids {
+        id_arg(id, Table::Notifications, "ids")?;
+    }
+    wake(w, &ids)
+}
+
 /// End the snooze of items whose time has come (scheduled by `snooze`). An item snoozed again for
 /// later, brought back early or finished meanwhile is left as it is. TS: inbox.ts:359
-#[allow(dead_code)]
 pub(crate) fn wake(w: &Write, ids: &[String]) -> AppResult<Value> {
     let now = now_ms();
     for id in ids {
