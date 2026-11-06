@@ -45,7 +45,7 @@ impl<'a> Ctx<'a> {
     /// The caller with their memberships. Fails for a caller with no `users` row.
     pub fn viewer(&self, r: &Read) -> AppResult<Viewer> {
         let user = self.user(r)?.ok_or(AppError::Unauthenticated)?;
-        functions::access::viewer_of(r, &user)
+        crate::access::viewer_of(r, &user)
     }
 }
 
@@ -208,7 +208,7 @@ pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> V
 fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
     let ctx = Ctx::new(app, caller);
     let out = app.store.read(|r| {
-        let viewer = ctx.user(r).ok().flatten().map(|u| functions::access::viewer_of(r, &u));
+        let viewer = ctx.user(r).ok().flatten().map(|u| crate::access::viewer_of(r, &u));
         let (user, workspaces) = match viewer {
             Some(Ok(v)) => {
                 (Some(v.user_id.clone()), v.memberships.keys().map(|w| (w.clone(), true)).collect::<BTreeMap<_, _>>())
