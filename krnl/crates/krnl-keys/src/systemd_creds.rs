@@ -13,21 +13,29 @@
 //! instead, one per keychain profile as in the keychain (`krnl-os-device-root-PROFILE.cred`, the
 //! profile in hex): a smoke launch there makes its own rather than failing on the person's. Its file
 //! never ends in `.key.cred` as a database's does, and its systemd name is its own, so neither is
-//! ever read as the other.
+//! ever read as the other. Its file counts as missing only while the folder is there: a folder that
+//! is gone (on a volume that isn't mounted, say) says nothing about what it holds. A profile long
+//! enough to make the file's name too long for the file system has none there, and still works with a
+//! keychain.
+//!
+//! Beside it, a marker (`krnl-os-device-root-PROFILE.keychain`, `Marker`) says the root is in the OS
+//! keychain instead. It holds no key, and is written before a root from the keychain is used, so a
+//! launch that can't reach the keychain then fails rather than make a second root here, which would
+//! come first once the keychain is back.
 //!
 //! Why not a key file the person unlocks with a passphrase: the app would ask for it at every
 //! launch, and a headless machine has no one to ask. Why not the kernel keyring: it forgets the key
 //! at reboot, and the database with it.
 
-use std::fs::File;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
-use super::{Fault, Store};
+use super::{Fault, Record, Store};
 
 /// The start of the name systemd binds a database key credential to; the profile follows, in hex. A
 /// credential made for anything else, by KRNL OS or another program, does not decrypt as one.
@@ -36,10 +44,21 @@ const KEY_NAME: &str = "krnl-os-database-key-";
 /// The same for the device root, whose file is named after it (`NAME.cred`).
 const ROOT_NAME: &str = "krnl-os-device-root-";
 
+/// The longest file name Linux file systems take, in bytes (NAME_MAX).
+const NAME_MAX: usize = 255;
+
+/// The device root's credential in `folder` (the app's data folder) for the keychain profile
+/// `profile`, and its marker when it needs one (`Marker::device_root`).
+pub fn device_root(folder: &Path, profile: &str) -> (Credential, Option<Marker>) {
+    (Credential::device_root(folder, profile), Marker::device_root(folder, profile))
+}
+
 /// A key kept as a systemd credential: one database's, beside it, or the device root.
 pub struct Credential {
     path: PathBuf,
     name: String,
+    /// Whether it is the device root's, in the app's data folder, rather than a database's.
+    root: bool,
 }
 
 impl Credential {
@@ -50,7 +69,11 @@ impl Credential {
         let mut name = file.to_owned();
         name.push(".key.cred");
         // Hex, so any profile name makes a valid credential name, and two profiles never share one.
-        Ok(Credential { path: database.with_file_name(name), name: format!("{KEY_NAME}{}", hex::encode(profile)) })
+        Ok(Credential {
+            path: database.with_file_name(name),
+            name: format!("{KEY_NAME}{}", hex::encode(profile)),
+            root: false,
+        })
     }
 
     /// The device root's, in `folder` (the app's data folder), for the keychain profile `profile`:
@@ -58,7 +81,7 @@ impl Credential {
     /// come before `.cred`, never `.key`, so no database's credential (`DATABASE.key.cred`) shares it.
     pub fn device_root(folder: &Path, profile: &str) -> Self {
         let name = format!("{ROOT_NAME}{}", hex::encode(profile));
-        Credential { path: folder.join(format!("{name}.cred")), name }
+        Credential { path: folder.join(format!("{name}.cred")), name, root: true }
     }
 
     /// The name systemd binds it to. Checked only when the credential is used, so a long profile
@@ -69,7 +92,7 @@ impl Credential {
     }
 
     fn folder(&self) -> &Path {
-        self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+        folder_of(&self.path)
     }
 
     /// The credential and its name, on the disk: the database is written with this key straight after.
@@ -105,14 +128,16 @@ impl Credential {
 impl Store for Credential {
     fn get(&self) -> Result<Option<String>, Fault> {
         let failed = |e: anyhow::Error| Fault::Failed(e);
-        match std::fs::symlink_metadata(&self.path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            // A name too long for a file holds nothing: `set` could never have saved one there. The
-            // device root's file is named after its profile, which can be that long and still work
-            // with a keychain.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidFilename => return Ok(None),
-            Err(e) => return Err(failed(anyhow!(e).context(format!("looking for {}", self.path.display())))),
+        // The device root's file is named after its profile, which can make the name too long for any
+        // file while the profile still works with a keychain: no file can be there to read. A path too
+        // long as a whole is another matter, and an error below.
+        if self.root && self.path.file_name().is_some_and(|name| name.len() > NAME_MAX) {
+            return Ok(None);
+        }
+        // A database's folder holds the database, whose own checks run first.
+        let data_folder = self.root.then(|| self.folder());
+        if !found(&self.path, data_folder).map_err(failed)? {
+            return Ok(None);
         }
         let name = self.bound_name().map_err(failed)?;
         // One a launch linked but did not live to sync: on the disk before its key is used.
@@ -156,9 +181,119 @@ impl Store for Credential {
     }
 }
 
+/// The note, beside the device root's credential, that the root is in the OS keychain instead
+/// (`krnl-os-device-root-PROFILE.keychain`). It holds no key, only that fact, in plain words.
+pub struct Marker {
+    path: PathBuf,
+    /// The keychain profile, in hex, for the words in it.
+    profile: String,
+}
+
+impl Marker {
+    /// The device root's, in `folder`, for the keychain profile `profile`. None for a profile too long
+    /// to name the device root's credential (`bound_name`): no root can ever be made there to shadow
+    /// the keychain's, and the marker's own name could be too long for a file.
+    fn device_root(folder: &Path, profile: &str) -> Option<Self> {
+        Credential::device_root(folder, profile).bound_name().ok()?;
+        let profile = hex::encode(profile);
+        Some(Marker { path: folder.join(format!("{ROOT_NAME}{profile}.keychain")), profile })
+    }
+
+    /// Its words, read by anyone who finds the file.
+    fn words(&self) -> String {
+        format!(
+            "KRNL OS keeps this device's root for the keychain profile {} (in hex) in the OS keychain. \
+             This file holds no key: it stops KRNL OS making a second root here when the keychain can't \
+             be reached.\n",
+            self.profile
+        )
+    }
+
+    /// Its words in `temp`, on the disk, and then renamed to its own name.
+    fn write(&self, temp: &Path) -> std::io::Result<()> {
+        let mut written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(temp)?;
+        written.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        written.write_all(self.words().as_bytes())?;
+        written.sync_all()?;
+        std::fs::rename(temp, &self.path)
+    }
+}
+
+impl Record for Marker {
+    fn in_keychain(&self) -> Result<bool> {
+        found(&self.path, Some(folder_of(&self.path)))
+    }
+
+    fn note_keychain(&self) -> Result<()> {
+        let folder = folder_of(&self.path);
+        let file = self.path.file_name().context("the marker has no name")?.to_string_lossy();
+        // Written beside its final name and renamed onto it, so a crash leaves a whole marker or none.
+        let temp = folder.join(format!(".{file}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&temp);
+        let result = self.write(&temp);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result.with_context(|| format!("saving {}", self.path.display()))?;
+        File::open(folder).and_then(|d| d.sync_all()).with_context(|| format!("writing {} to disk", folder.display()))
+    }
+
+    fn name(&self) -> String {
+        self.path.display().to_string()
+    }
+}
+
+/// The folder `path` is in.
+fn folder_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Whether anything is at `path`. With `data_folder` (the app's data folder, which `path` is in), a
+/// missing file counts as missing only while that folder is there, so it is checked first and again
+/// after the file is not found: a folder that is gone (a volume that isn't mounted, say) says
+/// nothing about what it holds.
+fn found(path: &Path, data_folder: Option<&Path>) -> Result<bool> {
+    let folder_is_there = || data_folder.map_or(Ok(()), is_there);
+    folder_is_there()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => folder_is_there().map(|()| false),
+        Err(e) => Err(anyhow!(e).context(format!("looking for {}", path.display()))),
+    }
+}
+
+/// That the app's data folder `folder` is there, and is a folder.
+fn is_there(folder: &Path) -> Result<()> {
+    match std::fs::metadata(folder) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => bail!("the app's data folder {} is not there", folder.display()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            bail!("the app's data folder {} is not there", folder.display())
+        }
+        Err(e) => Err(anyhow!(e).context(format!("looking at {}", folder.display()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a credential that failed says.
+    fn failure(got: Result<Option<String>, Fault>) -> String {
+        match got {
+            Err(Fault::Failed(e)) => format!("{e:#}"),
+            Err(Fault::Unreachable(e)) => panic!("unreachable rather than failed: {e:#}"),
+            Ok(held) => panic!("no error: {held:?}"),
+        }
+    }
+
+    /// A new, empty folder for one test.
+    fn folder(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("krnl-keys-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn a_database_s_credential_is_its_own_and_its_profile_s() {
@@ -219,6 +354,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_device_root_s_name_too_long_for_a_file_holds_none() {
+        // 25 bytes go round the profile's hex: 116 bytes of profile make a name of 257, 115 one of 255.
+        let nowhere = Path::new("/nowhere");
+        let long = Credential::device_root(nowhere, &"p".repeat(116));
+        assert_eq!(long.path.file_name().unwrap().len(), 257);
+        // None, without a look at the disk: not even the missing folder is noticed.
+        assert!(matches!(long.get(), Ok(None)));
+        assert!(long.set(&"11".repeat(32)).is_err());
+        // A name that fits is looked for, so its folder must be there.
+        let fits = Credential::device_root(nowhere, &"p".repeat(115));
+        assert_eq!(fits.path.file_name().unwrap().len(), NAME_MAX);
+        assert_eq!(failure(fits.get()), "the app's data folder /nowhere is not there");
+    }
+
+    #[test]
+    fn a_path_too_long_for_the_file_system_is_an_error_not_a_missing_key() {
+        // A folder whose own path fits, just, but not with a credential's name after it.
+        let base = folder("deep");
+        let mut deep = base.clone();
+        while deep.as_os_str().len() < 4079 {
+            let room = 4080 - deep.as_os_str().len() - 1;
+            deep.push("d".repeat(room.min(200)));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let root = Credential::device_root(&deep, "default");
+        assert!(root.path.as_os_str().len() > 4095);
+        assert!(failure(root.get()).starts_with("looking for "));
+        assert!(Marker::device_root(&deep, "default").unwrap().in_keychain().is_err());
+        // A database's key there is an error too, as it always was: never a reason to use the keychain's.
+        let key = Credential::beside(&deep.join("krnl.db"), "default").unwrap();
+        assert!(key.path.as_os_str().len() > 4095);
+        assert!(failure(key.get()).starts_with("looking for "));
+        // And so is one whose own name is too long for a file.
+        let key = Credential::beside(&base.join("d".repeat(250)), "default").unwrap();
+        assert!(key.path.file_name().unwrap().len() > NAME_MAX);
+        assert!(failure(key.get()).starts_with("looking for "));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_device_root_s_folder_must_be_there_for_anything_in_it_to_be_missing() {
+        let dir = folder("data-folder");
+        let root = Credential::device_root(&dir, "default");
+        let marker = Marker::device_root(&dir, "default").unwrap();
+        assert!(matches!(root.get(), Ok(None)));
+        assert!(!marker.in_keychain().unwrap());
+        // Gone (a volume that isn't mounted, say), or a file in its place.
+        let gone = dir.join("unmounted");
+        let file = dir.join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        for place in [&gone, &file] {
+            let not_there = format!("the app's data folder {} is not there", place.display());
+            assert_eq!(failure(Credential::device_root(place, "default").get()), not_there);
+            let marker = Marker::device_root(place, "default").unwrap();
+            assert_eq!(format!("{:#}", marker.in_keychain().unwrap_err()), not_there);
+        }
+        // A database's credential is as it was: its folder holds the database, whose own checks run first.
+        assert!(matches!(Credential::beside(&gone.join("krnl.db"), "default").unwrap().get(), Ok(None)));
+        assert!(
+            failure(Credential::beside(&file.join("krnl.db"), "default").unwrap().get()).starts_with("looking for ")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_marker_says_the_root_is_in_the_keychain_and_holds_no_key() {
+        let dir = folder("marker");
+        let marker = Marker::device_root(&dir, "default").unwrap();
+        assert_eq!(marker.path, dir.join("krnl-os-device-root-64656661756c74.keychain"));
+        assert!(!marker.in_keychain().unwrap());
+        marker.note_keychain().unwrap();
+        assert!(marker.in_keychain().unwrap());
+        assert_eq!(std::fs::metadata(&marker.path).unwrap().permissions().mode() & 0o777, 0o600);
+        let words = std::fs::read_to_string(&marker.path).unwrap();
+        assert!(words.contains("64656661756c74 (in hex) in the OS keychain"), "{words}");
+        // Written again over itself, whole, with no temporary file left behind.
+        marker.note_keychain().unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["krnl-os-device-root-64656661756c74.keychain"]);
+        // Another profile's is its own.
+        let smoke = Marker::device_root(&dir, "smoke-0af3").unwrap();
+        assert_ne!(smoke.path, marker.path);
+        assert!(!smoke.in_keychain().unwrap());
+        // A profile too long for the root's credential needs none: no root can be kept there.
+        assert!(Marker::device_root(&dir, &"p".repeat(90)).is_some());
+        assert!(Marker::device_root(&dir, &"p".repeat(91)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The real thing: encrypt, decrypt, refuse to replace, refuse another name's credential. It
     /// needs `systemd-creds --user` (systemd 256 or newer), so CI runs it on purpose, on Ubuntu 26.04
     /// (`cargo test -p krnl-keys -- --ignored`), rather than skipping it where it can't run.
@@ -244,7 +469,7 @@ mod tests {
         let smoke = Credential::beside(&dir.join("one.db"), "smoke-0af3").unwrap();
         assert!(matches!(smoke.get(), Err(Fault::Failed(_))));
         // Bound to its name: a credential made under another name does not decrypt as a database key.
-        let other = Credential { path: dir.join("two.db.key.cred"), name: "some-other-credential".into() };
+        let other = Credential { path: dir.join("two.db.key.cred"), name: "some-other-credential".into(), root: false };
         other.set(&"33".repeat(32)).unwrap();
         let two = Credential::beside(&dir.join("two.db"), "default").unwrap();
         assert!(matches!(two.get(), Err(Fault::Failed(_))));

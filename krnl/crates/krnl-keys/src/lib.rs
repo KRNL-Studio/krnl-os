@@ -3,7 +3,9 @@
 //! HPKE and database keys (the KOB-18 design). Each is 32 random bytes made on first launch and kept
 //! only in the OS keychain, in an entry of its own: the macOS Keychain, the Windows Credential Manager,
 //! or the Secret Service (GNOME Keyring, KWallet) on Linux. They never touch the disk in the clear,
-//! and nothing in KRNL OS's servers ever sees them.
+//! and nothing in KRNL OS's servers ever sees them. The device root's entry names its profile in
+//! lowercase hex (`device-root:HEX`): the Windows Credential Manager ignores case, and two profiles
+//! that differ only in case must never share a root.
 //!
 //! A Linux machine with no Secret Service at all (no session bus, or nothing on it that provides
 //! one: a headless box, a desktop without GNOME Keyring or KWallet) keeps a new key as a systemd
@@ -13,6 +15,13 @@
 //! refusing, slow or broken is an error, never a reason to use the fallback. A database's key is kept
 //! beside its one database, and the device root in the app's data folder, one per keychain profile.
 //! A credential is read before the keychain, since its key has been the one in use from the start.
+//!
+//! So the device root's folder must be there for its credential to count as missing: a folder that is
+//! gone (on a volume that isn't mounted, say) is an error, not a reason to use the keychain's root. And
+//! before a root from the keychain is used, a marker in the folder (no key in it) says the root is
+//! there: a launch that can't reach the keychain then fails rather than make a second root in the
+//! credential, which would come first once the keychain is back. A marker beside a credential is two
+//! roots, and an error.
 //!
 //! For now the database key is still made at random for each database; once `krnl-identity` derives
 //! it from the device root, a new device is enrolled once rather than per database.
@@ -71,27 +80,34 @@ pub fn database_key(source: &KeySource, may_create: bool) -> Result<[u8; 32]> {
 
 /// The device root: 32 random bytes from which `krnl-identity` derives the device's other keys. With
 /// `may_create` false (something made from the root already exists, which a new root could never
-/// make again), a missing root is an error, never a new one. On Linux with no Secret Service, a new
-/// root is kept as a systemd credential in `folder` (the app's data folder, where the databases live),
-/// one per profile, and a root kept there is the one used. Call it while holding a lock no other
-/// launch under this profile can take, so two launches never both make a root: the keychain would keep
-/// whichever was written last.
+/// make again), a missing root is an error, never a new one. Its keychain entry is
+/// `device-root:HEX`, the profile in lowercase hex.
+///
+/// On Linux with no Secret Service, a new root is kept as a systemd credential in `folder` (the app's
+/// data folder, where the databases live), one per profile, and a root kept there is the one used.
+/// `folder` must be there and be a folder, or it is an error: a folder that is gone can't say whether
+/// it holds a root. Before a root from the keychain is returned, a marker in `folder` says it is
+/// there (`krnl-os-device-root-HEX.keychain`); with the marker, a keychain that can't be reached is an
+/// error whatever `may_create` says, and a credential as well is two roots, and an error.
+///
+/// Call it while holding a lock no other launch under this profile can take, so two launches never
+/// both make a root: the keychain would keep whichever was written last.
 pub fn device_root(source: &KeySource, folder: &Path, may_create: bool) -> Result<[u8; 32]> {
     match source {
         KeySource::Hex(hex) => Secret::DeviceRoot.decode(hex),
         KeySource::Keychain { profile } => {
             let keychain = OsKeychain::new(Secret::DeviceRoot, profile)?;
             #[cfg(target_os = "linux")]
-            let credential = systemd_creds::Credential::device_root(folder, profile);
+            let (credential, marker) = systemd_creds::device_root(folder, profile);
             #[cfg(target_os = "linux")]
-            let fallback = Some(&credential as &dyn Store);
+            let (fallback, record) = (Some(&credential as &dyn Store), marker.as_ref().map(|m| m as &dyn Record));
             // Only Linux keeps anything in the folder.
             #[cfg(not(target_os = "linux"))]
-            let fallback = {
+            let (fallback, record) = {
                 let _ = folder;
-                None
+                (None, None)
             };
-            secret_from(Secret::DeviceRoot, &keychain, fallback, may_create)
+            secret_from(Secret::DeviceRoot, &keychain, fallback, record, may_create)
         }
     }
 }
@@ -159,6 +175,18 @@ trait Store {
     fn name(&self) -> &'static str;
 }
 
+/// A note, beside the fallback, that the key in use came from the keychain, so the fallback never comes
+/// to hold a second one that would shadow it once the keychain is back. Only the device root keeps
+/// one (on Linux); the database key has none.
+trait Record {
+    /// Whether it says the keychain holds the key.
+    fn in_keychain(&self) -> Result<bool>;
+    /// Say so, durably. Called before a key from the keychain is used, when it does not say so yet.
+    fn note_keychain(&self) -> Result<()>;
+    /// What to call it in a message.
+    fn name(&self) -> String;
+}
+
 /// Which key is kept. Each has its own keychain entry and credential, and its own words in messages
 /// (the database key's are worded as they always were).
 #[derive(Clone, Copy)]
@@ -174,7 +202,9 @@ impl Secret {
     fn account(self, profile: &str) -> String {
         match self {
             Secret::DatabaseKey => format!("database-key:{profile}"),
-            Secret::DeviceRoot => format!("device-root:{profile}"),
+            // In hex, as its systemd credential's name is: the Windows Credential Manager ignores case,
+            // so `smoke-AbC` and `smoke-abc` would otherwise share one root.
+            Secret::DeviceRoot => format!("device-root:{}", hex::encode(profile)),
         }
     }
 
@@ -222,29 +252,73 @@ impl Secret {
 
 /// The database key's rules (`secret_from`).
 fn key_from(keychain: &dyn Store, fallback: Option<&dyn Store>, may_create: bool) -> Result<[u8; 32]> {
-    secret_from(Secret::DatabaseKey, keychain, fallback, may_create)
+    secret_from(Secret::DatabaseKey, keychain, fallback, None, may_create)
 }
 
-/// The rules, apart from where the keys live (tested below with stand-ins).
-fn secret_from(what: Secret, keychain: &dyn Store, fallback: Option<&dyn Store>, may_create: bool) -> Result<[u8; 32]> {
+/// The rules, apart from where the keys live (tested below with stand-ins). Only the device root has
+/// a `record` of which store holds it.
+fn secret_from(
+    what: Secret,
+    keychain: &dyn Store,
+    fallback: Option<&dyn Store>,
+    record: Option<&dyn Record>,
+    may_create: bool,
+) -> Result<[u8; 32]> {
     // A key in the fallback was made there because there was no keychain, and has been the one in use
     // since (opening its database, or under the device's keys), so it comes first even once a keychain
     // appears.
+    let mut in_fallback = None;
     if let Some(fallback) = fallback {
         match fallback.get() {
-            Ok(Some(hex)) => return what.decode(&hex),
-            Ok(None) => {}
+            Ok(held) => in_fallback = held.map(|hex| (fallback, hex)),
             Err(Fault::Unreachable(e) | Fault::Failed(e)) => {
                 return Err(e.context(format!("reading the {} from the {}", what.noun(), fallback.name())))
             }
         }
     }
+    // The record, when it says a key from the keychain has been used: one in the fallback is then a
+    // second, as a new one made there would be.
+    let mut marked = None;
+    if let Some(record) = record {
+        if record.in_keychain().with_context(|| format!("reading {}", record.name()))? {
+            marked = Some(record);
+        }
+    }
+    if let Some((fallback, hex)) = in_fallback {
+        // Either may be the one in use, so neither is picked.
+        if let Some(record) = marked {
+            return Err(anyhow!(
+                "the {} holds a {}, and {} says the {} holds another. KRNL OS won't choose between them",
+                fallback.name(),
+                what.noun(),
+                record.name(),
+                keychain.name()
+            ));
+        }
+        return what.decode(&hex);
+    }
+    // Before a key from the keychain is used, the record says it is there.
+    let noted = |key: [u8; 32]| -> Result<[u8; 32]> {
+        if let Some(record) = record.filter(|_| marked.is_none()) {
+            record.note_keychain().with_context(|| {
+                format!("noting in {} that the {} is in the {}", record.name(), what.noun(), keychain.name())
+            })?;
+        }
+        Ok(key)
+    };
     match keychain.get() {
-        Ok(Some(hex)) => what.decode(&hex),
+        Ok(Some(hex)) => what.decode(&hex).and_then(noted),
         Ok(None) if !may_create => Err(anyhow!(what.missing(keychain.name()))),
-        Ok(None) => create(what, keychain),
-        Err(Fault::Unreachable(e)) => match fallback {
-            Some(fallback) if may_create => create(what, fallback).with_context(|| {
+        Ok(None) => create(what, keychain).and_then(noted),
+        Err(Fault::Unreachable(e)) => match (marked, fallback) {
+            // Whatever `may_create` says: a new one in the fallback would shadow the one in use.
+            (Some(record), _) => Err(e.context(format!(
+                "the {} is in the {}, which can't be reached ({} says so)",
+                what.noun(),
+                keychain.name(),
+                record.name()
+            ))),
+            (None, Some(fallback)) if may_create => create(what, fallback).with_context(|| {
                 format!(
                     "there is no {} ({e:#}), so the {} went to the {}, which failed",
                     keychain.name(),
@@ -252,8 +326,8 @@ fn secret_from(what: Secret, keychain: &dyn Store, fallback: Option<&dyn Store>,
                     fallback.name()
                 )
             }),
-            Some(fallback) => Err(e.context(what.out_of_reach(fallback.name(), keychain.name()))),
-            None => Err(e.context(format!("reading the {} from the {}", what.noun(), keychain.name()))),
+            (None, Some(fallback)) => Err(e.context(what.out_of_reach(fallback.name(), keychain.name()))),
+            (None, None) => Err(e.context(format!("reading the {} from the {}", what.noun(), keychain.name()))),
         },
         Err(Fault::Failed(e)) => Err(e.context(format!("reading the {} from the {}", what.noun(), keychain.name()))),
     }
@@ -367,7 +441,7 @@ fn decode(hex: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// A store that answers as told and remembers what it was given.
     struct Fake {
@@ -516,9 +590,35 @@ mod tests {
         );
     }
 
-    /// The device root under the same rules, with the same stand-ins.
-    fn root(keychain: &Fake, fallback: &Fake, may_create: bool) -> Result<[u8; 32]> {
-        secret_from(Secret::DeviceRoot, keychain, Some(fallback), may_create)
+    /// A record of where the device root is, that says what it was told and can fail to be written.
+    struct Note {
+        in_keychain: Cell<bool>,
+        fails: bool,
+    }
+
+    impl Note {
+        fn new(in_keychain: bool) -> Self {
+            Note { in_keychain: Cell::new(in_keychain), fails: false }
+        }
+    }
+
+    impl Record for Note {
+        fn in_keychain(&self) -> Result<bool> {
+            Ok(self.in_keychain.get())
+        }
+        fn note_keychain(&self) -> Result<()> {
+            ensure!(!self.fails, "the disk is full");
+            self.in_keychain.set(true);
+            Ok(())
+        }
+        fn name(&self) -> String {
+            "the note".into()
+        }
+    }
+
+    /// The device root under the same rules, with the same stand-ins, and a record of where it is.
+    fn root(keychain: &Fake, fallback: &Fake, note: &Note, may_create: bool) -> Result<[u8; 32]> {
+        secret_from(Secret::DeviceRoot, keychain, Some(fallback), Some(note), may_create)
     }
 
     /// A store that keeps something other than what it was given.
@@ -549,32 +649,36 @@ mod tests {
 
     #[test]
     fn a_first_launch_makes_a_device_root_and_reads_it_back() {
-        let (k, f) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up));
-        let made = root(&k, &f, true).unwrap();
+        let (k, f, n) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up), Note::new(false));
+        let made = root(&k, &f, &n, true).unwrap();
         assert_eq!(k.held(), Some(made));
         assert_eq!(f.held(), None);
-        assert_eq!(root(&k, &f, false).unwrap(), made);
+        assert!(n.in_keychain.get());
+        assert_eq!(root(&k, &f, &n, false).unwrap(), made);
     }
 
     #[test]
     fn a_missing_device_root_is_an_error_when_none_may_be_made() {
-        let (k, f) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up));
-        let e = root(&k, &f, false).unwrap_err();
+        let (k, f, n) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up), Note::new(false));
+        let e = root(&k, &f, &n, false).unwrap_err();
         assert_eq!(format!("{e:#}"), "the device root is not in the fake");
         assert_eq!((k.held(), f.held()), (None, None));
+        assert!(!n.in_keychain.get());
     }
 
     #[test]
     fn a_store_that_drops_or_alters_the_device_root_is_caught() {
         let mut k = Fake::new(None, Reach::Up);
         k.drops_writes = true;
-        let e = root(&k, &Fake::new(None, Reach::Up), true).unwrap_err();
+        let n = Note::new(false);
+        let e = root(&k, &Fake::new(None, Reach::Up), &n, true).unwrap_err();
         assert!(format!("{e:#}").contains("the fake lost the device root it was given"), "{e:#}");
-        let e = secret_from(Secret::DeviceRoot, &Altering(RefCell::new(None)), None, true).unwrap_err();
+        assert!(!n.in_keychain.get(), "a root that was never kept is never noted");
+        let e = secret_from(Secret::DeviceRoot, &Altering(RefCell::new(None)), None, None, true).unwrap_err();
         assert!(format!("{e:#}").contains("the altering store returned a different device root"), "{e:#}");
         // The same check when the root goes to the fallback.
         let k = Fake::new(None, Reach::Unreachable);
-        let e = secret_from(Secret::DeviceRoot, &k, Some(&Altering(RefCell::new(None))), true).unwrap_err();
+        let e = secret_from(Secret::DeviceRoot, &k, Some(&Altering(RefCell::new(None))), None, true).unwrap_err();
         assert!(
             format!("{e:#}").starts_with(
                 "there is no fake (not on the bus), so the device root went to the altering store, which failed: \
@@ -586,16 +690,17 @@ mod tests {
 
     #[test]
     fn with_no_secret_service_a_device_root_goes_to_the_fallback_and_stays_there() {
-        let (k, f) = (Fake::new(None, Reach::Unreachable), Fake::new(None, Reach::Up));
-        let made = root(&k, &f, true).unwrap();
+        let (k, f, n) = (Fake::new(None, Reach::Unreachable), Fake::new(None, Reach::Up), Note::new(false));
+        let made = root(&k, &f, &n, true).unwrap();
         assert_eq!(f.held(), Some(made));
-        assert_eq!(root(&k, &f, false).unwrap(), made);
+        assert_eq!(root(&k, &f, &n, false).unwrap(), made);
+        assert!(!n.in_keychain.get());
     }
 
     #[test]
     fn with_no_secret_service_a_device_root_is_never_made_when_none_may_be() {
-        let (k, f) = (Fake::new(None, Reach::Unreachable), Fake::new(None, Reach::Up));
-        let e = root(&k, &f, false).unwrap_err();
+        let (k, f, n) = (Fake::new(None, Reach::Unreachable), Fake::new(None, Reach::Up), Note::new(false));
+        let e = root(&k, &f, &n, false).unwrap_err();
         assert_eq!(
             format!("{e:#}"),
             "the device root is not in the fake, and the fake can't be reached: not on the bus"
@@ -605,34 +710,104 @@ mod tests {
 
     #[test]
     fn a_locked_keychain_or_fallback_is_an_error_for_the_device_root_too() {
-        let (k, f) = (Fake::new(Some(A), Reach::Failing), Fake::new(None, Reach::Up));
-        let e = root(&k, &f, true).unwrap_err();
+        let (k, f, n) = (Fake::new(Some(A), Reach::Failing), Fake::new(None, Reach::Up), Note::new(false));
+        let e = root(&k, &f, &n, true).unwrap_err();
         assert_eq!(format!("{e:#}"), "reading the device root from the fake: locked");
         assert_eq!(f.held(), None);
         let (k, f) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Failing));
-        let e = root(&k, &f, true).unwrap_err();
+        let e = root(&k, &f, &n, true).unwrap_err();
         assert_eq!(format!("{e:#}"), "reading the device root from the fake: locked");
         assert_eq!(k.held(), None);
+        assert!(!n.in_keychain.get());
     }
 
     #[test]
     fn the_fallback_device_root_comes_first_once_a_keychain_appears() {
-        let (k, f) = (Fake::new(Some(B), Reach::Up), Fake::new(Some(A), Reach::Up));
-        assert_eq!(root(&k, &f, false).unwrap(), A);
-        assert_eq!(root(&k, &f, true).unwrap(), A);
+        let (k, f, n) = (Fake::new(Some(B), Reach::Up), Fake::new(Some(A), Reach::Up), Note::new(false));
+        assert_eq!(root(&k, &f, &n, false).unwrap(), A);
+        assert_eq!(root(&k, &f, &n, true).unwrap(), A);
         assert_eq!(k.held(), Some(B));
+        // The keychain's root was never used, so nothing says it was.
+        assert!(!n.in_keychain.get());
+    }
+
+    #[test]
+    fn a_device_root_from_the_keychain_is_noted_before_it_is_used() {
+        // One made there.
+        let (k, f, n) = (Fake::new(None, Reach::Up), Fake::new(None, Reach::Up), Note::new(false));
+        root(&k, &f, &n, true).unwrap();
+        assert!(n.in_keychain.get());
+        // One already there, from before the record was kept.
+        let (k, n) = (Fake::new(Some(A), Reach::Up), Note::new(false));
+        assert_eq!(root(&k, &f, &n, false).unwrap(), A);
+        assert!(n.in_keychain.get());
+    }
+
+    #[test]
+    fn a_device_root_noted_in_the_keychain_is_never_made_again_in_the_fallback() {
+        // Launch 1 used the keychain's root; this one is headless, with no Secret Service.
+        for may_create in [true, false] {
+            let (k, f, n) = (Fake::new(None, Reach::Unreachable), Fake::new(None, Reach::Up), Note::new(true));
+            let e = root(&k, &f, &n, may_create).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                "the device root is in the fake, which can't be reached (the note says so): not on the bus"
+            );
+            assert_eq!((k.held(), f.held()), (None, None));
+        }
+    }
+
+    #[test]
+    fn a_device_root_in_the_fallback_while_noted_in_the_keychain_is_two_roots_and_an_error() {
+        for keychain in [Some(B), None] {
+            let (k, f, n) = (Fake::new(keychain, Reach::Up), Fake::new(Some(A), Reach::Up), Note::new(true));
+            let e = root(&k, &f, &n, true).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                "the fake holds a device root, and the note says the fake holds another. KRNL OS won't choose \
+                 between them"
+            );
+            assert_eq!((k.held(), f.held()), (keychain, Some(A)));
+        }
+    }
+
+    #[test]
+    fn a_device_root_that_cannot_be_noted_is_not_returned() {
+        let note = Note { in_keychain: Cell::new(false), fails: true };
+        // Made in the keychain just now, or there already.
+        for held in [None, Some(A)] {
+            let (k, f) = (Fake::new(held, Reach::Up), Fake::new(None, Reach::Up));
+            let e = root(&k, &f, &note, true).unwrap_err();
+            assert_eq!(format!("{e:#}"), "noting in the note that the device root is in the fake: the disk is full");
+            assert_eq!(f.held(), None);
+        }
     }
 
     #[test]
     fn the_database_key_and_the_device_root_never_share_a_keychain_entry() {
         assert_eq!(Secret::DatabaseKey.account("default"), "database-key:default");
-        assert_eq!(Secret::DeviceRoot.account("default"), "device-root:default");
-        // Not for any two profiles either, even one named like the other's entry.
+        assert_eq!(Secret::DeviceRoot.account("default"), "device-root:64656661756c74");
+        // Not for any two profiles either, even one named like the other's entry, nor where case is
+        // ignored (the Windows Credential Manager).
         let profiles = ["default", "", "smoke-0af3", "device-root:default", "database-key:default", "root:x"];
         for a in profiles {
             for b in profiles {
-                assert_ne!(Secret::DatabaseKey.account(a), Secret::DeviceRoot.account(b), "{a} {b}");
+                let (key, root) = (Secret::DatabaseKey.account(a), Secret::DeviceRoot.account(b));
+                assert!(!key.eq_ignore_ascii_case(&root), "{a} {b}");
             }
+        }
+    }
+
+    #[test]
+    fn profiles_that_differ_only_in_case_never_share_a_device_root() {
+        let (upper, lower) = (Secret::DeviceRoot.account("smoke-AbC"), Secret::DeviceRoot.account("smoke-abc"));
+        assert!(!upper.eq_ignore_ascii_case(&lower), "{upper} {lower}");
+        // Only lowercase hex follows the prefix, whatever the profile holds.
+        for profile in ["default", "smoke-AbC", "SMOKE", "", "work.personal/../x", "Ünïcödé", "device-root:X"] {
+            let account = Secret::DeviceRoot.account(profile);
+            let hex = account.strip_prefix("device-root:").unwrap();
+            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{account}");
+            assert_eq!(hex::decode(hex).unwrap(), profile.as_bytes());
         }
     }
 
@@ -687,6 +862,205 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("nowhere.db"), dir.join("dangling.db")).unwrap();
         assert!(real_path(&dir.join("dangling.db")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The device root's own files in a temporary folder, as `device_root` makes them (its credential
+    /// and its marker), with stand-ins for the keychain. Nothing here runs systemd-creds: no test
+    /// finds a credential or makes one, unless the rules are broken.
+    #[cfg(target_os = "linux")]
+    mod data_folder {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const MARKER: &str = "krnl-os-device-root-64656661756c74.keychain";
+
+        /// A new, empty folder for one test.
+        fn folder(test: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("krnl-keys-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<_> =
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+
+        /// The device root for the profile "default" in `folder`, `fallback` standing in for its
+        /// credential (None: the real one).
+        fn root_in(folder: &Path, keychain: &Fake, fallback: Option<&Fake>, may_create: bool) -> Result<[u8; 32]> {
+            let (credential, marker) = systemd_creds::device_root(folder, "default");
+            let fallback = fallback.map_or(&credential as &dyn Store, |f| f as &dyn Store);
+            let marker = marker.unwrap();
+            secret_from(Secret::DeviceRoot, keychain, Some(fallback), Some(&marker), may_create)
+        }
+
+        #[test]
+        fn a_device_root_made_in_the_keychain_writes_the_marker_first() {
+            let dir = folder("marker-made");
+            let k = Fake::new(None, Reach::Up);
+            let made = root_in(&dir, &k, None, true).unwrap();
+            assert_eq!(k.held(), Some(made));
+            // The marker alone, readable by this user only, with no temporary file left behind.
+            assert_eq!(names(&dir), [MARKER]);
+            let marker = dir.join(MARKER);
+            assert_eq!(std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777, 0o600);
+            let words = std::fs::read_to_string(&marker).unwrap();
+            assert!(words.contains("in the OS keychain"), "{words}");
+            assert!(!words.contains(&hex::encode(made)), "no key in it");
+            // The next launch reads the same root, and the marker stays as it is.
+            assert_eq!(root_in(&dir, &k, None, false).unwrap(), made);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), words);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_device_root_already_in_the_keychain_gets_a_marker() {
+            let dir = folder("marker-late");
+            assert_eq!(root_in(&dir, &Fake::new(Some(A), Reach::Up), None, false).unwrap(), A);
+            assert_eq!(names(&dir), [MARKER]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn with_the_marker_an_unreachable_keychain_is_an_error_and_nothing_is_made() {
+            let dir = folder("marker-unreachable");
+            root_in(&dir, &Fake::new(Some(A), Reach::Up), None, false).unwrap();
+            // Headless now, with no Secret Service: even a launch that may make a root makes none,
+            // in the credential (the real one here) or anywhere else.
+            for may_create in [true, false] {
+                let k = Fake::new(None, Reach::Unreachable);
+                let e = root_in(&dir, &k, None, may_create).unwrap_err();
+                assert_eq!(
+                    format!("{e:#}"),
+                    format!(
+                        "the device root is in the fake, which can't be reached ({} says so): not on the bus",
+                        dir.join(MARKER).display()
+                    )
+                );
+                assert_eq!(k.held(), None);
+                assert_eq!(names(&dir), [MARKER]);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn the_marker_beside_a_root_in_the_fallback_is_an_error() {
+            let dir = folder("marker-two");
+            root_in(&dir, &Fake::new(Some(A), Reach::Up), None, false).unwrap();
+            let (k, f) = (Fake::new(Some(A), Reach::Up), Fake::new(Some(B), Reach::Up));
+            let e = root_in(&dir, &k, Some(&f), true).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                format!(
+                    "the fake holds a device root, and {} says the fake holds another. KRNL OS won't choose \
+                     between them",
+                    dir.join(MARKER).display()
+                )
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_marker_that_cannot_be_written_keeps_the_root_back() {
+            let dir = folder("marker-fails");
+            // Something in the way of the marker's temporary file (its name is this process's).
+            let temp = dir.join(format!(".{MARKER}.{}.tmp", std::process::id()));
+            std::fs::create_dir_all(temp.join("in the way")).unwrap();
+            let k = Fake::new(None, Reach::Up);
+            let e = root_in(&dir, &k, None, true).unwrap_err();
+            let e = format!("{e:#}");
+            assert!(
+                e.starts_with(&format!(
+                    "noting in {} that the device root is in the fake: saving {}",
+                    dir.join(MARKER).display(),
+                    dir.join(MARKER).display()
+                )),
+                "{e}"
+            );
+            // Made in the keychain, but not returned, and no marker says it is there.
+            assert!(k.held().is_some());
+            assert!(!dir.join(MARKER).exists());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_missing_data_folder_is_an_error_and_nothing_is_made() {
+            let dir = folder("gone");
+            // A volume that isn't mounted, say.
+            let gone = dir.join("unmounted");
+            for (held, reach) in [(None, Reach::Up), (None, Reach::Unreachable), (Some(A), Reach::Up)] {
+                let k = Fake::new(held, reach);
+                let e = root_in(&gone, &k, None, true).unwrap_err();
+                assert_eq!(
+                    format!("{e:#}"),
+                    format!(
+                        "reading the device root from the systemd credential: the app's data folder {} is not there",
+                        gone.display()
+                    )
+                );
+                assert_eq!(k.held(), held);
+                assert!(!gone.exists());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_data_folder_that_is_a_file_is_an_error() {
+            let dir = folder("file");
+            let file = dir.join("not-a-folder");
+            std::fs::write(&file, b"").unwrap();
+            let k = Fake::new(Some(A), Reach::Up);
+            let e = root_in(&file, &k, None, true).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                format!(
+                    "reading the device root from the systemd credential: the app's data folder {} is not there",
+                    file.display()
+                )
+            );
+            assert_eq!(names(&dir), ["not-a-folder"]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// The same with the real credential. It needs `systemd-creds --user`, as in `systemd_creds`.
+        #[test]
+        #[ignore = "needs systemd-creds --user (systemd 256+): run with --ignored"]
+        fn a_root_in_the_credential_is_never_noted_and_a_marker_beside_it_is_an_error() {
+            let dir = folder("two-roots");
+            // Made in the credential while there was no Secret Service, and used from there once there is.
+            let made = root_in(&dir, &Fake::new(None, Reach::Unreachable), None, true).unwrap();
+            assert_eq!(root_in(&dir, &Fake::new(Some(A), Reach::Up), None, false).unwrap(), made);
+            assert_eq!(names(&dir), ["krnl-os-device-root-64656661756c74.cred"]);
+            // A marker beside it as well: two roots, and neither is picked.
+            systemd_creds::device_root(&dir, "default").1.unwrap().note_keychain().unwrap();
+            let e = root_in(&dir, &Fake::new(Some(A), Reach::Up), None, false).unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                format!(
+                    "the systemd credential holds a device root, and {} says the fake holds another. KRNL OS \
+                     won't choose between them",
+                    dir.join(MARKER).display()
+                )
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_profile_too_long_for_a_credential_gets_its_root_from_the_keychain_with_no_marker() {
+            let dir = folder("long");
+            // No root can ever be kept in its credential, so none can shadow the keychain's.
+            let (credential, marker) = systemd_creds::device_root(&dir, &"p".repeat(120));
+            assert!(marker.is_none());
+            let k = Fake::new(None, Reach::Up);
+            let made = secret_from(Secret::DeviceRoot, &k, Some(&credential), None, true).unwrap();
+            assert_eq!(k.held(), Some(made));
+            assert!(names(&dir).is_empty());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
