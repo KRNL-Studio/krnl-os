@@ -86,6 +86,7 @@ impl Local {
                 Ok((v, writes)) => (Ok(v), writes),
                 Err(e) => (Err(e.downcast::<AppError>().unwrap_or_else(AppError::Internal)), Scopes::default()),
             },
+            Run::Action(_) => panic!("{path} is an action, and no folders function is one"),
         }
     }
 
