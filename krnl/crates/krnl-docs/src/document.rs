@@ -563,7 +563,8 @@ mod tests {
                 assert_eq!(parse_document(&refused).unwrap_err().to_string(), "Invalid document content");
             }
             // Nor is a page that deep checked for storing, however it was made.
-            let mut de = serde_json::Deserializer::from_str(&nested_page(255));
+            let deep = nested_page(255);
+            let mut de = serde_json::Deserializer::from_str(&deep);
             de.disable_recursion_limit();
             let doc = Node::from_json(&Value::deserialize(&mut de).unwrap()).unwrap();
             match check_document(doc) {
