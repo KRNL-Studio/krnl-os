@@ -24,9 +24,9 @@ use super::args::{args, id_arg, optional, required};
 use super::js::{js_number, js_number_text, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, audience_changes, audience_of, current_members, decider_for, device_for, in_workspace, is_admin,
-    perms_for, require_member, seen_member, sees_project, visible_folder, Access, Audience, Decision, Feature, Folders,
-    Level, Perms, Place, FOLDER_LIMIT,
+    access, ask_page, audience_changes, audience_of, current_members, decider_for, device_for, folders_of,
+    in_workspace, is_admin, perms_for, require_member, seen_member, sees_project, visible_folder, widens, Access,
+    Audience, Decision, Feature, Folders, Level, Perms, Place, FOLDER_LIMIT,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -570,6 +570,34 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
     Ok(moved)
 }
 
+/// Where something about an issue or channel may be said: a channel no wider than any of the folders
+/// given. The preferred channel, else one filed in one of those folders, else the project's general
+/// (or its first channel); None when none is narrow enough. T4's reportChannel and T5's agent API
+/// call this. TS: folders.ts:280 `channelWithin`
+pub(crate) fn channel_within(
+    ctx: &Ctx,
+    r: &Read,
+    workspace_id: &str,
+    project_id: Option<&str>,
+    folder_ids: &[Option<&str>],
+    preferred: Option<&str>,
+) -> AppResult<Option<String>> {
+    let all = folders_of(ctx, r, workspace_id)?;
+    let pid = project_id.map_or(Value::Null, |p| json!(p));
+    let rows = rows_for_change(
+        r.scan(Table::Channels, &[("workspaceId", json!(workspace_id)), ("projectId", pid)], Order::Asc, None)?,
+        200,
+        |_| true,
+    );
+    let fits =
+        |c: &&Doc| !truthy(c.get("archivedAt")) && folder_ids.iter().all(|f| !widens(&all, *f, opt(c, "folderId")));
+    let preferred = rows.iter().find(|c| preferred.is_some_and(|p| id(c) == p));
+    let filed = rows.iter().filter(|c| opt(c, "folderId").is_some_and(|f| folder_ids.contains(&Some(f))));
+    let general = rows.iter().find(|c| str_of(c, "name") == "general");
+    let found = preferred.into_iter().chain(filed).chain(general).chain(rows.first()).find(fits);
+    Ok(found.map(|c| id(c).to_owned()))
+}
+
 /* ------------------------------------------------------------------ filing */
 
 /// Where a kind of thing is kept. TS: folders.ts:312
@@ -936,4 +964,82 @@ pub fn audience(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(folder
         .zip(Visible::from_rows(people).flatten())
         .map(|(folder, people)| json!({ "folder": folder, "inherited": inherited, "people": people })))
+}
+
+#[cfg(test)]
+mod tests {
+    use krnl_store::Store;
+
+    use super::*;
+    use crate::{App, Identity};
+
+    fn put(app: &App, table: Table, v: Value) -> String {
+        app.store.write(|w| w.insert(table, fields(v))).unwrap()
+    }
+
+    /// folders.ts:280 has no test of its own: T4's reportChannel and T5's agent API rely on this order.
+    #[test]
+    fn a_channel_within_is_the_preferred_then_a_filed_then_general_then_the_first_and_never_wider() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("krnl-channel-within-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = Identity { token_identifier: "local|rohit".into(), name: "Rohit".into(), email: String::new() };
+        let app = App::new(Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap(), me, None);
+        let user = put(&app, Table::Users, json!({ "tokenIdentifier": "local|rohit", "name": "Rohit" }));
+        let ws = put(&app, Table::Workspaces, json!({ "name": "Studio", "color": "#000", "createdBy": user }));
+        let owner = put(
+            &app,
+            Table::Members,
+            json!({ "workspaceId": ws, "kind": "human", "userId": user, "name": "Rohit", "role": "owner" }),
+        );
+        let project = put(&app, Table::Projects, json!({ "workspaceId": ws, "name": "Launch", "key": "LAU" }));
+        let quiet = put(&app, Table::Projects, json!({ "workspaceId": ws, "name": "Quiet", "key": "QUI" }));
+        let folder = |name: &str, p: &str, restricted: bool| {
+            let mut f = json!({ "workspaceId": ws, "projectId": p, "name": name, "order": 1 });
+            if restricted {
+                f["restrictedTo"] = json!([owner]);
+            }
+            put(&app, Table::Folders, f)
+        };
+        let secret = folder("Secret", &project, true);
+        let open = folder("Open", &project, false);
+        let channel = |name: &str, p: Option<&str>, folder: Option<&str>, archived: bool| {
+            let mut c = json!({ "workspaceId": ws, "name": name });
+            if let Some(p) = p {
+                c["projectId"] = json!(p);
+            }
+            if let Some(f) = folder {
+                c["folderId"] = json!(f);
+            }
+            if archived {
+                c["archivedAt"] = json!(1);
+            }
+            put(&app, Table::Channels, c)
+        };
+        let first = channel("first", Some(&project), Some(&open), false);
+        let general = channel("general", Some(&project), None, false);
+        let hidden = channel("hidden", Some(&project), Some(&secret), false);
+        let gone = channel("gone", Some(&project), Some(&secret), true);
+        let quiet_general = channel("general", Some(&quiet), None, false);
+        let lobby = channel("lobby", None, None, false);
+
+        let within = |p: Option<&str>, folders: &[Option<&str>], preferred: Option<&str>| {
+            let ctx = Ctx::new(&app, &app.identity);
+            app.store.read(|r| Ok(channel_within(&ctx, r, &ws, p, folders, preferred)?)).unwrap()
+        };
+        let id = |s: &String| Some(s.clone());
+        // Nothing restricted: the preferred channel, else general, else the first.
+        assert_eq!(within(Some(&project), &[None], Some(&first)), id(&first));
+        assert_eq!(within(Some(&project), &[None, None], None), id(&general));
+        assert_eq!(within(Some(&quiet), &[None], None), id(&quiet_general));
+        // An issue in a restricted folder: the open preferred channel and general are wider, so the one
+        // filed there; an archived one never.
+        assert_eq!(within(Some(&project), &[Some(&secret)], Some(&general)), id(&hidden));
+        assert_eq!(within(Some(&project), &[Some(&secret)], Some(&gone)), id(&hidden));
+        // No channel in that project is narrow enough.
+        assert_eq!(within(Some(&quiet), &[Some(&secret)], None), None);
+        // No project: the workspace's own channels.
+        assert_eq!(within(None, &[None], None), id(&lobby));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
