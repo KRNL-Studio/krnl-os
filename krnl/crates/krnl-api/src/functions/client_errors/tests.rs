@@ -407,7 +407,7 @@ fn owners_get_one_inbox_item_a_day_about_their_workspaces_new_errors_most_freque
 
     // Before the hour nothing is sent; after it, one item, and a second run that day sends nothing more.
     assert_eq!(run_digest(&app, at("2030-03-01T02:59:00Z"), None), Value::Null);
-    assert_eq!(digests_in(&app, &ws), vec![]);
+    assert!(digests_in(&app, &ws).is_empty());
     let first = run_digest(&app, at("2030-03-01T03:04:00Z"), None);
     assert_eq!(first, json!({ "errors": 2, "recipients": 1, "finished": true }));
     assert_eq!(
@@ -454,7 +454,7 @@ fn errors_that_name_no_workspace_go_to_the_owners_of_atlas_errors_workspace_and_
     // Not set: the server error is counted as told, and no one hears of it.
     let unset = run_digest(&app, at("2030-03-01T03:00:00Z"), None);
     assert_eq!(unset, json!({ "errors": 2, "recipients": 1, "finished": true }));
-    assert_eq!(digests_in(&app, &ops), vec![]);
+    assert!(digests_in(&app, &ops).is_empty());
     assert_eq!(
         digests_in(&app, &other),
         vec![("Other".to_owned(), "The app hit an error once".to_owned(), json!("/w/x/boards (once): Board broke"))]
@@ -463,7 +463,7 @@ fn errors_that_name_no_workspace_go_to_the_owners_of_atlas_errors_workspace_and_
     // Set: the owners of that workspace hear of server errors, by function only, and the other workspace does not.
     server("issues:create");
     server("docs:save");
-    let set = run_digest(&app, at("2030-03-02T03:00:00Z"), Some(&ops));
+    let set = run_digest(&app, at("2030-03-02T03:00:00Z"), Some(ops.as_str()));
     assert_eq!(set, json!({ "errors": 2, "recipients": 1, "finished": true }));
     let told = digests_in(&app, &ops);
     assert_eq!(told.len(), 1);

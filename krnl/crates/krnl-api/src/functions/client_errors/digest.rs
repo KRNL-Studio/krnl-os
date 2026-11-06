@@ -270,7 +270,9 @@ pub(crate) fn digest(w: &Write, now: f64, errors_workspace: Option<&str>) -> App
         state.insert("finishedAt".into(), js_number(now));
     }
     match &run {
-        Some(run) => w.patch(Table::ErrorDigests, str_of(run, "_id"), state)?,
+        Some(run) => {
+            w.patch(Table::ErrorDigests, str_of(run, "_id"), state)?;
+        }
         None => {
             let mut row = fields(json!({ "day": day, "startedAt": js_number(now) }));
             row.extend(state);
