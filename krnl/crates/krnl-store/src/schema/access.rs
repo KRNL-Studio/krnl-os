@@ -33,5 +33,4 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::Runs, "by_heldOn_and_starterId", &["heldOn", "starterId"]),
         Index::new(Table::Runs, "by_deviceKeyId_and_status_and_starterId", &["deviceKeyId", "status", "starterId"]),
     ],
-    search_indexes: &[],
 };

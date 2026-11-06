@@ -64,7 +64,7 @@ pub struct SearchIndex {
 }
 
 impl SearchIndex {
-    /// A search index as a module's schema declares it (`schema::Schema::search_indexes`).
+    /// A search index as a module declares it (`schema::SEARCH_INDEXES`).
     // Only the store's tests declare one so far; each module adds its own (schema/mod.rs).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn new(
@@ -455,7 +455,7 @@ pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::SCHEMAS;
+    use crate::schema::{SCHEMAS, SEARCH_INDEXES};
     use crate::{temp_db, Op, Store};
     use krnl_core::access::{Viewer, Visible};
     use krnl_core::Clock;
@@ -511,8 +511,13 @@ mod tests {
     fn every_declared_search_index_is_built_by_its_module() {
         let store = Store::open(&temp_db("search-plan"), &[20u8; 32]).unwrap();
         let mut declared = 0;
-        for (schema, index) in SCHEMAS.iter().flat_map(|s| s.search_indexes.iter().map(move |i| (s, i))) {
+        for &(schema, index) in SEARCH_INDEXES {
             declared += 1;
+            assert!(
+                SCHEMAS.iter().any(|s| std::ptr::eq(*s, schema)),
+                "{}'s schema is not in SCHEMAS",
+                index.sql_name()
+            );
             let words = index.sql_name();
             assert!(
                 schema.migrations.iter().any(|m| m.sql.contains(&format!("create table {words} ("))),

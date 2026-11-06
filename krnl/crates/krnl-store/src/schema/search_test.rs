@@ -12,5 +12,7 @@ pub(super) static SCHEMA: Schema = Schema {
         sql: search!("messages", "search_test_body", "body"),
     }],
     indexes: &[] as &[Index],
-    search_indexes: &[SearchIndex::new(Table::Messages, "search_test_body", "body", &["workspaceId", "channelId"])],
 };
+
+pub(super) static BODY: SearchIndex =
+    SearchIndex::new(Table::Messages, "search_test_body", "body", &["workspaceId", "channelId"]);

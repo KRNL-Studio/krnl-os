@@ -14,9 +14,10 @@
 //! add one, declare it in your module's `indexes` and add its columns and index in a migration of
 //! the same module; a test fails until the two agree.
 //!
-//! A search index (`search.rs`) is declared in the module's `search_indexes`, and its words table
-//! and triggers are made by `search!` in a migration of the same module, which also fills the table
-//! from the rows already there. Here too a test fails until the two agree.
+//! A search index (`search.rs`) is declared in `SEARCH_INDEXES` beside the schema of the module
+//! that owns it, and its words table and triggers are made by `search!` in a migration of that
+//! module, which also fills the table from the rows already there. Here too a test fails until the
+//! two agree.
 
 use crate::{Index, SearchIndex};
 
@@ -99,11 +100,10 @@ pub struct Migration {
 }
 
 /// One module's part of the schema: the migrations it owns, each named `<module>/<nnn>-<what>`,
-/// and the Convex indexes and search indexes it declares.
+/// and the Convex indexes it declares.
 pub struct Schema {
     pub migrations: &'static [Migration],
     pub indexes: &'static [Index],
-    pub search_indexes: &'static [SearchIndex],
 }
 
 #[cfg(test)]
@@ -134,9 +134,16 @@ pub fn indexes() -> impl Iterator<Item = &'static Index> {
     SCHEMAS.iter().flat_map(|s| s.indexes)
 }
 
+/// Every search index, each beside the schema of the module that declares it, whose migrations
+/// make its words table with `search!`. A module adds one line.
+pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
+    #[cfg(test)]
+    (&search_test::SCHEMA, &search_test::BODY),
+];
+
 /// Every search index any module declares.
 pub fn search_indexes() -> impl Iterator<Item = &'static SearchIndex> {
-    SCHEMAS.iter().flat_map(|s| s.search_indexes)
+    SEARCH_INDEXES.iter().map(|&(_, index)| index)
 }
 
 /// Every migration, in the order they run.
