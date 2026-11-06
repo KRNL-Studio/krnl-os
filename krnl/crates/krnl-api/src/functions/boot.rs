@@ -398,8 +398,7 @@ pub fn issue_views_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some(project) = r.get(Table::Projects, &project_id)? else {
         return Ok(Visible::empty().map(|_: Value| json!([])));
     };
-    // A planted mismatch, to show the side-by-side job failing (KOB-344). Reverted in the next commit.
-    Ok(nothing_listed(ctx, r, str_of(&project, "workspaceId"))?.map(|_| json!(["planted mismatch"])))
+    nothing_listed(ctx, r, str_of(&project, "workspaceId"))
 }
 
 #[cfg(test)]
