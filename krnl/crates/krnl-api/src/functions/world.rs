@@ -95,7 +95,7 @@ impl World {
             .unwrap();
     }
 
-    /// A second person in the workspace, a member like any other.
+    /// A second person in the workspace, a member like any other, in by a workspace code.
     pub(crate) fn join(&self, letters: &str) -> (Identity, String) {
         let who = person(letters);
         let user = self.put(Table::Users, json!({ "tokenIdentifier": who.token_identifier, "name": who.name }));
@@ -103,6 +103,9 @@ impl World {
             Table::Members,
             json!({ "workspaceId": self.ws, "kind": "human", "userId": user, "name": who.name, "role": "member" }),
         );
+        // What a workspace code grants by default (rooms.ts createCode, ALL_EDIT, and enter).
+        let all_edit = json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "edit" });
+        self.put(Table::Grants, json!({ "workspaceId": self.ws, "memberId": me, "perms": all_edit }));
         (who, me)
     }
 

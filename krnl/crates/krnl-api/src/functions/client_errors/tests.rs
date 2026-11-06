@@ -9,11 +9,10 @@ use krnl_core::{AppError, Table};
 use krnl_store::{Doc, Order, Store};
 use serde_json::{json, Value};
 
+use super::digest::{digest_item, DIGEST_NAMED, PREVIEW_MAX};
 use super::report::{answer, report_at, CLIENT_ERRORS_PER_MINUTE, SERVER_REPORTS_PER_MINUTE};
 use super::scrub::MESSAGE_LIMIT;
-use super::{
-    clean_message, clean_route, digest_item, record, rows, Report, DIGEST_NAMED, MAX_CLIENT_ERRORS, PREVIEW_MAX,
-};
+use super::{clean_message, clean_route, record, rows, Report, MAX_CLIENT_ERRORS};
 use crate::functions::{fields, find, now_ms, str_of, Run};
 use crate::rpc::Ctx;
 use crate::{App, Identity};
