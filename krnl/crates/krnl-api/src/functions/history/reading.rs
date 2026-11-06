@@ -13,8 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    copy, index, items_of, name_of, number, objects_where, opt_str, own, owner, session_by, take, take_count, walk_own,
-    Nested,
+    copy, index, items_of, name_of, number, objects_where, opt_str, own, owner, plain, session_by, take, take_count,
+    walk_own, Nested,
 };
 use crate::access::require_user;
 use crate::functions::args::{args, id_arg, no_args, optional};
@@ -105,7 +105,7 @@ fn search_messages(
     if let Some(source) = source.filter(|s| !s.is_empty()) {
         query = query.eq("source", source);
     }
-    Ok(take(r.search(&query)?, &owner(user_id), n).into_iter().map(Visible::into_inner).collect())
+    Ok(plain(take(r.search(&query)?, &owner(user_id), n)))
 }
 
 /// The `search_labels` index on sessions: `q` in `searchText`, for this user, with the facets.
@@ -126,7 +126,7 @@ fn search_sessions(r: &Read, q: &str, user_id: &str, facets: &Facets, n: usize) 
     if let Some(topic) = facets.topic.as_deref().filter(|t| !t.is_empty()) {
         query = query.eq("topic", topic);
     }
-    Ok(take(r.search(&query)?, &owner(user_id), n).into_iter().map(Visible::into_inner).collect())
+    Ok(plain(take(r.search(&query)?, &owner(user_id), n)))
 }
 
 /// The `search_items` index on decisions and open work: `q` in `text`, for this user, in a project.
@@ -137,7 +137,7 @@ fn search_items(r: &Read, q: &str, user_id: &str, project: Option<&str>, n: usiz
     if let Some(project) = project.filter(|p| !p.is_empty()) {
         query = query.eq("project", project);
     }
-    Ok(take(r.search(&query)?, &owner(user_id), n).into_iter().map(Visible::into_inner).collect())
+    Ok(plain(take(r.search(&query)?, &owner(user_id), n)))
 }
 
 /// Messages of the viewer's that hold the words, with the session each is in.

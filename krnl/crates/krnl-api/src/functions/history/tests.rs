@@ -595,7 +595,7 @@ fn helper_threads_are_kept_and_searchable_but_stay_out_of_the_list_map_and_filte
     assert_eq!(texts(&h.query(&h.rohit, "history:map", json!({})), "title"), ["Fix the invoice export"]);
     let projects = h.query(&h.rohit, "history:projects", json!({}));
     assert_eq!(projects.as_array().unwrap().iter().map(|p| p["sessions"].as_i64().unwrap()).sum::<i64>(), 1);
-    // TS: hub/convex/history.test.ts:332
+    // TS: hub/convex/history.test.ts:333
     let hit = h.query(&h.rohit, "history:search", json!({ "q": "zebra" }))["messages"][0].clone();
     assert_has(&hit, json!({ "automated": true, "title": "Find the callers" }));
     let parent = h.list(&h.rohit, json!({}))[0].clone();
