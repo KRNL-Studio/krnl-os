@@ -270,7 +270,9 @@ fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<Vec<Vec<Option<(usize, usize)
                         grid_row.resize(j + 1, None);
                     }
                     if grid_row[j].is_some() {
-                        return fail(format!("Unable to create occupancy grid for table, cell at {i},{j} is already occupied"));
+                        return fail(format!(
+                            "Unable to create occupancy grid for table, cell at {i},{j} is already occupied"
+                        ));
                     }
                     grid_row[j] = Some((row, col));
                 }
@@ -298,10 +300,8 @@ pub fn table_content_to_nodes(table: &Value) -> PmResult<Vec<Node>> {
     let (header_rows, header_cols) = (count("headerRows"), count("headerCols"));
     let widths: Vec<Value> = table.get("columnWidths").and_then(Value::as_array).cloned().unwrap_or_default();
     let Some(Value::Array(row_values)) = table.get("rows") else { return fail("Invalid table rows") };
-    let rows: Vec<Vec<Value>> = row_values
-        .iter()
-        .map(|r| r.get("cells").and_then(Value::as_array).cloned().unwrap_or_default())
-        .collect();
+    let rows: Vec<Vec<Value>> =
+        row_values.iter().map(|r| r.get("cells").and_then(Value::as_array).cloned().unwrap_or_default()).collect();
     let grid = occupancy_grid(&rows)?;
     let width_at = |i: usize| widths.get(i).cloned().unwrap_or(Value::Null);
     let mut row_nodes = Vec::new();
@@ -309,8 +309,7 @@ pub fn table_content_to_nodes(table: &Value) -> PmResult<Vec<Node>> {
         let mut column_nodes = Vec::new();
         for (cell_index, cell) in cells.iter().enumerate() {
             let abs = absolute_col(&grid, row_index, cell_index)?;
-            let mut colwidth =
-                if truthy(widths.get(abs)) { Value::Array(vec![width_at(abs)]) } else { Value::Null };
+            let mut colwidth = if truthy(widths.get(abs)) { Value::Array(vec![width_at(abs)]) } else { Value::Null };
             let mut content: Vec<Node> = Vec::new();
             if !truthy(Some(cell)) {
             } else if let Value::String(s) = cell {
@@ -610,7 +609,9 @@ fn content_node_to_table(content_node: &Node) -> PmResult<Value> {
                 }
                 let first = part.next();
                 match (merged.last_mut(), first) {
-                    (Some(Inline::Text { text: t, styles: s }), Some(Inline::Text { text, styles })) if *s == styles => {
+                    (Some(Inline::Text { text: t, styles: s }), Some(Inline::Text { text, styles }))
+                        if *s == styles =>
+                    {
                         t.push('\n');
                         t.push_str(&text);
                     }
@@ -709,11 +710,7 @@ pub fn node_to_block(node: &Node) -> PmResult<Value> {
         "table" => Some(content_node_to_table(block_content)?),
         "plain" => {
             let text = block_content.text_content();
-            Some(if text.is_empty() {
-                json!([])
-            } else {
-                json!([{ "type": "text", "text": text, "styles": {} }])
-            })
+            Some(if text.is_empty() { json!([]) } else { json!([{ "type": "text", "text": text, "styles": {} }]) })
         }
         "none" => None,
         other => return fail(format!("Unreachable case: {other}")),

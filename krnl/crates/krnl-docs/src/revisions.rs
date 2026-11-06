@@ -119,13 +119,20 @@ mod tests {
     use super::*;
 
     fn row(revision: i64, by: &str, at: f64) -> RevisionMetadata {
-        RevisionMetadata { revision, created_by: by.into(), created_at: at, kind: Some(RevisionKind::Edit), ..Default::default() }
+        RevisionMetadata {
+            revision,
+            created_by: by.into(),
+            created_at: at,
+            kind: Some(RevisionKind::Edit),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn the_last_revision_of_each_author_hour_is_kept_with_the_first_and_last() {
         let h = 3_600_000.0;
-        let rows = vec![row(1, "a", 0.0), row(2, "a", 10.0), row(3, "b", 20.0), row(4, "a", h + 1.0), row(5, "a", h + 2.0)];
+        let rows =
+            vec![row(1, "a", 0.0), row(2, "a", 10.0), row(3, "b", 20.0), row(4, "a", h + 1.0), row(5, "a", h + 2.0)];
         assert_eq!(retained_revisions(&rows), BTreeSet::from([1, 2, 3, 5]));
         assert!(retained_revisions(&[]).is_empty());
     }
@@ -143,7 +150,17 @@ mod tests {
         zero.kind = Some(RevisionKind::Restore);
         zero.restored_from = Some(0.0);
         zero.reason = Some("restore revision 4".into());
-        let rows = vec![row(1, "a", 0.0), row(2, "a", 0.0), row(3, "a", 0.0), row(4, "a", 0.0), restore, legacy, status, zero, row(11, "a", 4.0)];
+        let rows = vec![
+            row(1, "a", 0.0),
+            row(2, "a", 0.0),
+            row(3, "a", 0.0),
+            row(4, "a", 0.0),
+            restore,
+            legacy,
+            status,
+            zero,
+            row(11, "a", 4.0),
+        ];
         assert!(is_restore_revision(&rows[5]));
         // 4 is named only by a reason on a row whose restoredFrom is 0: not kept.
         assert_eq!(retained_revisions(&rows), BTreeSet::from([1, 2, 3, 6, 8, 9, 10, 11]));

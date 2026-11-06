@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use krnl_core::{AppError, AppResult};
 use serde_json::{json, Map, Value};
 
-use crate::nodes::{blocknote, block_to_node, node_to_block};
+use crate::nodes::{block_to_node, blocknote, node_to_block};
 use crate::pm::model::{js_value, len16, Fragment, Node, PmError};
 use crate::pm::schema::schema;
 
@@ -241,9 +241,9 @@ pub fn validate_blocks(blocks: &Value, ids: &mut HashSet<String>, depth: usize, 
                                 !c.is_string()
                                     && (c.get("type") != Some(&json!("text"))
                                         || !c.is_object()
-                                        || c.get("styles").and_then(Value::as_object).is_some_and(|s| {
-                                            s.values().any(|v| crate::pm::model::truthy(Some(v)))
-                                        }))
+                                        || c.get("styles")
+                                            .and_then(Value::as_object)
+                                            .is_some_and(|s| s.values().any(|v| crate::pm::model::truthy(Some(v)))))
                             });
                             if formatted {
                                 return fail("Plain blocks cannot carry inline formatting");

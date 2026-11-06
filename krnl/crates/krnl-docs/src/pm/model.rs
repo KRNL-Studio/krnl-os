@@ -28,9 +28,7 @@ pub type Attrs = Arc<[Option<Value>]>;
 pub fn js_value(value: Value) -> Value {
     match value {
         Value::Number(n) => match n.as_f64() {
-            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => {
-                Value::from(f as i64)
-            }
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => Value::from(f as i64),
             _ => Value::Number(n),
         },
         Value::Array(items) => Value::Array(items.into_iter().map(js_value).collect()),
@@ -103,9 +101,7 @@ pub fn compute_attrs(specs: &[Attr], value: Option<&Value>) -> PmResult<Attrs> {
 
 /// Attributes as a JSON object, leaving out `undefined` ones, as `JSON.stringify` does.
 pub fn attrs_json(specs: &[Attr], attrs: &[Option<Value>]) -> Value {
-    Value::Object(
-        specs.iter().zip(attrs.iter()).filter_map(|(a, v)| v.clone().map(|v| (a.name.clone(), v))).collect(),
-    )
+    Value::Object(specs.iter().zip(attrs.iter()).filter_map(|(a, v)| v.clone().map(|v| (a.name.clone(), v))).collect())
 }
 
 // ---------------------------------------------------------------- marks

@@ -58,7 +58,12 @@ impl Live {
         blocks: Value,
         now: f64,
     ) -> Result<(i64, i64, Vec<u8>), AppError> {
-        expect_current(self.revision, self.version, expected_revision.map(|r| r as f64), base_version.map(|v| v as f64))?;
+        expect_current(
+            self.revision,
+            self.version,
+            expected_revision.map(|r| r as f64),
+            base_version.map(|v| v as f64),
+        )?;
         let read = self.y.read();
         let update = self.y.write(&blocks_node(&blocks)?, &mut { read.mapping });
         self.version += 1;

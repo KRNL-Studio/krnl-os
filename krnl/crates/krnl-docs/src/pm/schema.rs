@@ -613,7 +613,12 @@ fn null_from(nfa: &Nfa, node: usize) -> Vec<usize> {
 
 fn dfa(nfa: &Nfa, schema: &mut Schema) -> MatchId {
     let mut labeled: HashMap<Vec<usize>, MatchId> = HashMap::new();
-    fn explore(nfa: &Nfa, schema: &mut Schema, labeled: &mut HashMap<Vec<usize>, MatchId>, states: Vec<usize>) -> MatchId {
+    fn explore(
+        nfa: &Nfa,
+        schema: &mut Schema,
+        labeled: &mut HashMap<Vec<usize>, MatchId>,
+        states: Vec<usize>,
+    ) -> MatchId {
         let mut out: Vec<(NodeTypeId, Vec<usize>)> = Vec::new();
         for &node in &states {
             for edge in &nfa.states[node] {

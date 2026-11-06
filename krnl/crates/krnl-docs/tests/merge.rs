@@ -216,7 +216,9 @@ fn children_added_to_one_block_on_two_devices_are_all_kept() {
 
 #[test]
 fn deleting_every_child_from_two_devices_leaves_the_parent_whole() {
-    let s = base(json!([{ "id": "a", "type": "paragraph", "content": "parent", "children": [p("x", "one"), p("y", "two")] }]));
+    let s = base(
+        json!([{ "id": "a", "type": "paragraph", "content": "parent", "children": [p("x", "one"), p("y", "two")] }]),
+    );
     let (a, b) = (device(A, &s), device(B, &s));
     let ua = edit(&a, |bl| {
         bl[0]["children"].as_array_mut().unwrap().remove(0);
