@@ -42,6 +42,10 @@ tables! {
     ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
     Grants = 10006 => "grants",
+    HistoryItems = 10030 => "historyItems",
+    HistoryMessages = 10028 => "historyMessages",
+    HistoryNodes = 10031 => "historyNodes",
+    HistorySessions = 10029 => "historySessions",
     IssueActivity = 10007 => "issueActivity",
     IssueDescriptions = 10171 => "issueDescriptions",
     IssueViews = 10194 => "issueViews",
@@ -50,7 +54,10 @@ tables! {
     Members = 10009 => "members",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
+    Pairings = 10021 => "pairings",
     Projects = 10012 => "projects",
+    RetiredKeys = 10290 => "retiredKeys",
+    RoomCodes = 10013 => "roomCodes",
     RunRefusals = 10101 => "runRefusals",
     Runs = 10014 => "runs",
     Users = 10016 => "users",
@@ -65,6 +72,10 @@ impl Table {
             self,
             Table::ScheduledFunctions
                 | Table::ErrorDigests
+                | Table::HistoryItems
+                | Table::HistoryMessages
+                | Table::HistoryNodes
+                | Table::HistorySessions
                 | Table::IssueActivity
                 | Table::IssueDescriptions
                 | Table::Users
