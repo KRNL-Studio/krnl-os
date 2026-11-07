@@ -25,6 +25,12 @@ mod channels;
 mod chat;
 pub(crate) mod client_errors;
 mod colors;
+#[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_formula;
+#[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_shared;
+#[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_values;
 mod folders;
 mod history;
 mod history_web;
