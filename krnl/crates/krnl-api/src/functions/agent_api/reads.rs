@@ -1,7 +1,8 @@
-//! The actions agents use most (agentApi.ts:1336-1724): heartbeat, checkin, messages, thread,
-//! issues and issue. Each answer is made only of rows the agent may see.
+//! The actions agents use most (agentApi.ts:1336-2181): heartbeat, checkin, messages, thread,
+//! issues, issue, projects, members and folders. Each answer is made only of rows the agent may see.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{hash_map::Entry, HashMap};
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::id::is_id_of;
@@ -1034,6 +1035,49 @@ pub fn members(_: &Ctx, r: &Read, me: &Doc, _: &Args) -> AppResult<Visible<Value
         }
     }
     Ok(list(out))
+}
+
+/// List the folders the agent may see, in one project or every project. TS: agentApi.ts:2169
+pub fn folders(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
+    let project = project_for(ctx, r, me, str(a, "project", TEXT_MAX)?)?;
+    let ac = access(ctx, r, me);
+    let visible = visible_project_ids(ctx, r, me)?;
+    let folders = ac.folders()?;
+    let (viewer, _) = shown_to(me)?;
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut rows = Vec::new();
+    for f in folders.iter() {
+        let project_id = str_of(f, "projectId");
+        if project.as_ref().is_some_and(|p| project_id != id(p)) || !visible.has(project_id) || !ac.open(Some(id(f)))? {
+            continue;
+        }
+        let Some(folder) = check(&viewer, f.clone(), &in_workspace) else { continue };
+        let name = match names.entry(project_id.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry
+                .insert(r.get(Table::Projects, project_id)?.map(|p| str_of(&p, "name").to_owned()).unwrap_or_default()),
+        };
+        let path = crate::access::folder_path(&folders, Some(id(f)));
+        let key = format!("{name} {}", path.as_deref().unwrap_or("undefined"));
+        rows.push((
+            key,
+            folder.map(|f| {
+                let mut o = Map::new();
+                o.insert("id".into(), f["_id"].clone());
+                if let Some(path) = path {
+                    o.insert("path".into(), json!(path));
+                }
+                o.insert("project".into(), json!(name));
+                if truthy(f.get("restrictedTo")) {
+                    o.insert("restricted".into(), json!(true));
+                }
+                Value::Object(o)
+            }),
+        ));
+    }
+    rows.sort_by(|(a, _), (b, _)| krnl_core::collate::locale_compare(a, b));
+    let rows = rows.into_iter().map(|(_, row)| row).collect();
+    Ok(list(rows))
 }
 
 #[cfg(test)]

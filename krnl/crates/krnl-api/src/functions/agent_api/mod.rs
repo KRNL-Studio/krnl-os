@@ -151,6 +151,7 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
+        "folders" => Action::Read(reads::folders),
         "runner_poll" => Action::Write(runner::runner_poll),
         "run_claim" => Action::Write(runner::run_claim),
         "run_update" => Action::Write(runner::run_update),

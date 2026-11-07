@@ -122,6 +122,23 @@ impl World {
         (id, sha256(&key))
     }
 
+    /// A device key made by another person in the workspace.
+    fn key_by(&self, s: &Studio, label: &str, member: &str) -> (String, String) {
+        let (id, key) = self.key(s, label);
+        self.patch(Table::ApiKeys, &id, json!({ "createdBy": member }));
+        (id, key)
+    }
+
+    /// A person with an account and a workspace membership.
+    fn person(&self, s: &Studio, name: &str, role: &str) -> String {
+        let token = format!("local|{}", name.to_lowercase());
+        let user = self.put(Table::Users, json!({ "tokenIdentifier": token, "name": name }));
+        self.put(
+            Table::Members,
+            json!({ "workspaceId": s.ws, "userId": user, "kind": "human", "name": name, "role": role }),
+        )
+    }
+
     /// `internal.agentApi.call`.
     pub(crate) fn call(&self, token_hash: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
         let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
@@ -587,6 +604,180 @@ fn an_agent_change_is_announced_to_open_windows() {
     let mut heard = w.app.hub.subscribe();
     assert!(matches!(w.dispatch(&key, "codex@test", "checkin", json!({})), Reply::Result(_)));
     assert!(heard.try_recv().is_ok(), "no change was announced");
+}
+
+// TS: hub/convex/folders.test.ts:71,122, the agent's folder list before and after opening Admin.
+#[test]
+fn folders_leave_out_a_restricted_folder_until_it_is_opened() {
+    let w = World::new("folders-open");
+    let s = w.studio("Atlas");
+    let resumeguru = w.project(&s, "ResumeGuru");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let priya = w.person(&s, "Priya", "member");
+    let admin = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Admin" }));
+    w.ui("folders:setAccess", json!({ "folderId": admin, "members": [priya] }));
+
+    assert_eq!(w.ok(&key, "codex@test", "folders", json!({})), json!([]));
+
+    w.ui("folders:setAccess", json!({ "folderId": admin, "members": null }));
+    assert_eq!(
+        w.ok(&key, "codex@test", "folders", json!({})),
+        json!([{ "id": admin, "path": "Admin", "project": "ResumeGuru" }])
+    );
+}
+
+// TS: hub/convex/folders.test.ts:178,191, an agent sees the restricted parent but not its child.
+#[test]
+fn folders_show_only_the_parent_when_the_child_shuts_the_agent_out() {
+    let w = World::new("folders-child");
+    let s = w.studio("Atlas");
+    let resumeguru = w.project(&s, "ResumeGuru");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    let priya = w.person(&s, "Priya", "member");
+    let parent = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Leadership" }));
+    let child = w.ui("folders:create", json!({ "projectId": resumeguru, "parentId": parent, "name": "Board pack" }));
+    w.ui("folders:setAccess", json!({ "folderId": parent, "members": [priya, agent] }));
+    w.ui("folders:setAccess", json!({ "folderId": child, "members": [priya] }));
+
+    assert_eq!(
+        w.ok(&key, "codex@test", "folders", json!({})),
+        json!([{ "id": parent, "path": "Leadership", "project": "ResumeGuru", "restricted": true }])
+    );
+}
+
+// TS: hub/convex/folders.test.ts:203,217, the project folder list includes paths through parents.
+#[test]
+fn folders_include_the_parent_in_a_childs_path() {
+    let w = World::new("folders-path");
+    let s = w.studio("Atlas");
+    let resumeguru = w.project(&s, "ResumeGuru");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let parent = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Marketing" }));
+    let child = w.ui("folders:create", json!({ "projectId": resumeguru, "parentId": parent, "name": "Campaigns" }));
+
+    assert_eq!(
+        w.ok(&key, "codex@test", "folders", json!({ "project": "ResumeGuru" })),
+        json!([
+            { "id": parent, "path": "Marketing", "project": "ResumeGuru" },
+            { "id": child, "path": "Marketing / Campaigns", "project": "ResumeGuru" }
+        ])
+    );
+}
+
+// TS: hub/convex/folders.security.test.ts:188,206, an agent reaches no more than its device owner.
+#[test]
+fn folders_let_an_agent_in_only_when_its_device_owner_is_let_in_too() {
+    let w = World::new("folders-device-owner");
+    let s = w.studio("Atlas");
+    let resumeguru = w.project(&s, "ResumeGuru");
+    let sam = w.person(&s, "Sam", "member");
+    let priya = w.person(&s, "Priya", "member");
+    // Sam joined with workspace edit access in the TS world.
+    w.set_access(&sam, None, perms("edit", "edit", "edit", "edit", "edit"));
+    let (_, key) = w.key_by(&s, "Sam box", &sam);
+    w.ok(&key, "sam-bot", "checkin", json!({}));
+    let agent = w.member(&s, "sam-bot");
+    let admin = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Admin" }));
+    let refused = w
+        .ui_as(&w.app.identity, "folders:setAccess", json!({ "folderId": admin, "members": [priya, agent] }))
+        .unwrap_err();
+    assert_eq!(message(refused), "Add Sam first, or pick an agent on a device they own");
+    // folders:setAccess refuses this state without Sam, so patch only this restriction as the TS test does.
+    w.patch(Table::Folders, admin.as_str().unwrap(), json!({ "restrictedTo": [priya, agent] }));
+
+    assert_eq!(w.ok(&key, "sam-bot", "folders", json!({})), json!([]));
+
+    w.ui("folders:setAccess", json!({ "folderId": admin, "members": [priya, agent, sam] }));
+    assert_eq!(
+        w.ok(&key, "sam-bot", "folders", json!({})),
+        json!([{ "id": admin, "path": "Admin", "project": "ResumeGuru", "restricted": true }])
+    );
+}
+
+// TS: hub/convex/folders.security.test.ts:177, its `folders` part: more active runs than can be read
+// leave the agent in no restricted folder.
+#[test]
+fn folders_leave_out_every_restricted_folder_behind_more_active_runs_than_can_be_read() {
+    let w = World::new("folders-runs");
+    let s = w.studio("Atlas");
+    let resumeguru = w.project(&s, "ResumeGuru");
+    let (key_id, key) = w.key(&s, "Test device");
+    w.ok(&key, "scout", "checkin", json!({}));
+    let scout = w.member(&s, "scout");
+    let priya = w.person(&s, "Priya", "member");
+    let admin = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Admin" }));
+    w.ui("folders:setAccess", json!({ "folderId": admin, "members": [priya, scout] }));
+    assert_eq!(
+        w.ok(&key, "scout", "folders", json!({})),
+        json!([{ "id": admin, "path": "Admin", "project": "ResumeGuru", "restricted": true }])
+    );
+
+    let now = crate::functions::now_ms();
+    for _ in 0..50 {
+        w.put(
+            Table::Runs,
+            json!({ "workspaceId": s.ws, "agentId": scout, "requestedBy": priya, "starterId": priya,
+                "deviceKeyId": key_id, "prompt": "x", "status": "running", "heartbeatAt": now,
+                "expiresAt": now + 86_400_000.0 }),
+        );
+    }
+    assert_eq!(w.ok(&key, "scout", "folders", json!({})), json!([]));
+}
+
+// TS: hub/convex/agentApi.ts:2169, visible projects, project filtering and localeCompare order.
+#[test]
+fn folders_follow_project_access_filters_and_locale_order() {
+    let w = World::new("folders-projects");
+    let s = w.studio("Atlas");
+    let resumeguru = w.project(&s, "ResumeGuru");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    let zeta = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Zeta" }));
+    let beta = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "beta" }));
+    w.ui("folders:create", json!({ "projectId": vale, "name": "alpha" }));
+
+    let all = w.ok(&key, "codex@test", "folders", json!({}));
+    let paths: Vec<&str> = all.as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    let projects: Vec<&str> = all.as_array().unwrap().iter().map(|f| f["project"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["beta", "Zeta", "alpha"]);
+    assert_eq!(projects, ["ResumeGuru", "ResumeGuru", "Vale"]);
+    let narrowed = w.ok(&key, "codex@test", "folders", json!({ "project": "ResumeGuru" }));
+    assert_eq!(
+        narrowed,
+        json!([
+            { "id": beta, "path": "beta", "project": "ResumeGuru" },
+            { "id": zeta, "path": "Zeta", "project": "ResumeGuru" }
+        ])
+    );
+
+    w.set_access(&agent, None, perms("none", "none", "none", "none", "none"));
+    w.set_access(&agent, Some(&resumeguru), perms("view", "view", "view", "view", "none"));
+    assert_eq!(w.ok(&key, "codex@test", "folders", json!({})), narrowed);
+}
+
+// TS: hub/convex/agentApi.ts:2169, folders in another workspace are never listed.
+#[test]
+fn folders_never_list_a_folder_in_another_workspace() {
+    let w = World::new("folders-workspace");
+    let s = w.studio("Atlas");
+    let resumeguru = w.project(&s, "ResumeGuru");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let local = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Shared" }));
+    let other = w.studio("Private");
+    let vale = w.project(&other, "Vale");
+    w.ui("folders:create", json!({ "projectId": vale, "name": "Private" }));
+
+    assert_eq!(
+        w.ok(&key, "codex@test", "folders", json!({})),
+        json!([{ "id": local, "path": "Shared", "project": "ResumeGuru" }])
+    );
 }
 
 // The routes, served on a port as the app serves them.
