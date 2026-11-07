@@ -989,7 +989,7 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
     let with = |rows: Vec<Value>| {
         s.edited(|l| {
             let tables = l[0]["tables"].as_array_mut().unwrap();
-            tables.extend([json!("issueDescriptions"), json!("issueActivity"), json!("boardOps")]);
+            tables.extend(["issueDescriptions", "issueActivity", "boardOps", "channels", "messages"].map(|t| json!(t)));
             l.extend(rows);
         })
     };
@@ -999,6 +999,13 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
     };
     let activity = |fields: Value| row("issueActivity", &new_id(Table::IssueActivity), 1793927224450.0, fields);
     let op = |fields: Value| row("boardOps", &other_id("kh3"), 1793927224460.0, fields);
+    let channel = new_id(Table::Channels);
+    let in_channel = row("channels", &channel, 1793927224470.0, json!({ "workspaceId": s.ws, "name": "general" }));
+    let reply = |root: &str| {
+        let fields =
+            json!({ "workspaceId": s.ws, "channelId": channel, "parentId": root, "body": "Booked", "authorId": bea });
+        row("messages", &new_id(Table::Messages), 1793927224480.0, fields)
+    };
     // Another workspace's issue, which this device does not have yet: by sync, these rows would
     // land on it.
     let elsewhere = new_id(Table::Issues);
@@ -1030,6 +1037,16 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
             "which is not in the export of Verify",
         ),
         (
+            "a reply to a thread it does not hold",
+            with(vec![in_channel.clone(), reply(&new_id(Table::Messages))]),
+            "which is not in the export of Verify",
+        ),
+        (
+            "a sub-issue of an issue it does not hold",
+            s.edited(|l| l[ISSUE]["doc"]["parentId"] = json!(elsewhere)),
+            "which is not in the export of Verify",
+        ),
+        (
             "a comment whose issue is a project",
             with(vec![activity(json!({ "issueId": s.project, "kind": "change", "body": "Moved" }))]),
             "which is a row of projects, not of issues",
@@ -1045,6 +1062,13 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
             "its issueId is not an id",
         ),
     ];
+    // A core table an export never carries: a doc's live edits, or someone's inbox.
+    for table in ["docUpdates", "notifications"] {
+        let lines = s.edited(|l| l[0]["tables"].as_array_mut().unwrap().push(json!(table)));
+        let t = Temp::new("not-carried");
+        let e = import(&t.store(), &t.file(&lines), "verify@atlas.test").expect_err(table);
+        assert!(format!("{e:#}").contains("is a table a workspace export never carries"), "{table}: {e:#}");
+    }
     for (what, lines, says) in cases {
         let t = Temp::new("parents");
         let store = t.store();
@@ -1052,17 +1076,21 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
         assert!(format!("{e:#}").contains(says), "{what}: {e:#}");
         assert_eq!((ops(&store), sql_count(&store, "select count(*) from importedRows")), (0, 0), "{what}");
     }
-    // The same rows of the file's own issue and board move in, wherever their parent is in the file.
+    // The same rows of the file's own issue, board and thread move in, wherever their parent is in the file.
+    let root = new_id(Table::Messages);
     let lines = with(vec![
         description(&s.issue),
         activity(json!({ "issueId": s.issue, "authorId": bea, "kind": "comment", "body": "Booked" })),
         op(json!({ "boardId": s.board, "seq": 1 })),
+        reply(&root),
+        in_channel.clone(),
+        row("messages", &root, 1793927224475.0, json!({ "workspaceId": s.ws, "channelId": channel, "body": "Venue?" })),
     ]);
     let t = Temp::new("parents-ok");
     let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
     assert_eq!(
-        (report.tables["issueDescriptions"], report.tables["issueActivity"], report.tables["boardOps"]),
-        (count(1, 1, 0), count(1, 1, 0), count(1, 0, 1))
+        ["issueDescriptions", "issueActivity", "boardOps", "messages"].map(|t| report.tables[t]),
+        [count(1, 1, 0), count(1, 1, 0), count(1, 0, 1), count(2, 2, 0)]
     );
     let early = s.edited(|l| {
         l[0]["tables"].as_array_mut().unwrap().push(json!("issueActivity"));

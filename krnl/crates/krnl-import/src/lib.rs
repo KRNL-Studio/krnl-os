@@ -753,14 +753,48 @@ impl<'a, 'c> Run<'a, 'c> {
     }
 }
 
-/// A core table an export may name. Device-local bindings never come from a file.
+/// A core table an export may name. Device-local bindings never come from a file, and nor does any
+/// other core table a workspace export never carries (a person's own rows, the core's own tables):
+/// a row of one would come from no export, and here it could change what another workspace shows.
 fn table_of(table: &str) -> Result<Option<Table>> {
     let found = Table::ALL.into_iter().find(|t| t.name() == table);
     ensure!(
         found.is_none_or(|t| !t.is_local() || t == Table::ScheduledFunctions),
         "{table} is a device-local table, which an export never carries"
     );
+    ensure!(found.is_none_or(carried), "{table} is a table a workspace export never carries");
     Ok(found)
+}
+
+/// The core's tables a workspace export carries: those of the hosted app's cascade map whose rows go
+/// in a workspace's export (TS: hub/convex/lib/purge.ts:106 `cascade`, `in: ['workspace']`), and the
+/// members' people and stored files (TS: krnl/tools/export/export.mts:276 the header's `tables`). A
+/// scheduled job is never carried either, but one is kept aside rather than refused (`place`). A core
+/// table the export starts to carry goes here too.
+fn carried(t: Table) -> bool {
+    matches!(
+        t,
+        Table::ApiKeys
+            | Table::Channels
+            | Table::DocLinks
+            | Table::DocRevisions
+            | Table::Docs
+            | Table::Folders
+            | Table::Grants
+            | Table::IssueActivity
+            | Table::IssueDescriptions
+            | Table::Issues
+            | Table::Members
+            | Table::Messages
+            | Table::Projects
+            | Table::RetiredKeys
+            | Table::RoomCodes
+            | Table::Runs
+            | Table::ScheduledFunctions
+            | Table::Storage
+            | Table::Users
+            | Table::Workspaces
+    )
 }
 
 /// Where a row of `table` goes: into the core's own table, or kept aside as it came.
@@ -813,7 +847,10 @@ fn never_carried(table: &str, field: &str) -> bool {
 /// workspace export carries, besides a row's workspace and its person, which are checked on their own.
 /// The export finds each row from its parent (TS: krnl/tools/export/export.mts:153 `walk`), and the
 /// hosted app deletes a row's children with it, so a real export holds every parent its rows name.
-/// The editor's copy of a page names the page as `id` (export.mts `EDITOR_TABLES`).
+/// The editor's copy of a page names the page as `id` (export.mts `EDITOR_TABLES`). Three links the map
+/// calls references count too, because the hosted app never leaves them pointing at a row that went,
+/// and the core writes through them: a reply's root, a sub-issue's parent and a sub-item's row (the
+/// map's `references` for messages, issues and databaseRows `parentId`).
 fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
     const PROJECT: (&str, &str) = ("projectId", "projects");
     const FOLDER: (&str, &str) = ("folderId", "folders");
@@ -824,8 +861,9 @@ fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
     match table {
         "roomCodes" | "grants" | "folders" | "retiredKeys" | "sites" | "githubRepos" | "workingRules"
         | "changelogEntries" | "whatsTrueLinks" => &[PROJECT],
-        "channels" | "issues" | "databases" | "boards" => &[PROJECT, FOLDER],
-        "messages" => &[("channelId", "channels")],
+        "channels" | "databases" | "boards" => &[PROJECT, FOLDER],
+        "issues" => &[PROJECT, FOLDER, ("parentId", "issues")],
+        "messages" => &[("channelId", "channels"), ("parentId", "messages")],
         "issueDescriptions" | "issueActivity" | "issueMedia" | "reviews" | "issueMoves" => &[ISSUE],
         "pins" => &[ISSUE, ("siteId", "sites")],
         "githubLinks" => &[ISSUE, PROJECT],
@@ -833,7 +871,8 @@ fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
         "docs" => &[PROJECT, ("parentId", "docs"), FOLDER],
         "docRevisions" | "docMedia" => &[("docId", "docs")],
         "docLinks" => &[("fromId", "docs"), ("toId", "docs")],
-        "databaseRows" | "databaseViews" | "databaseForms" | "databaseTemplates" => &[DATABASE],
+        "databaseRows" => &[DATABASE, ("parentId", "databaseRows")],
+        "databaseViews" | "databaseForms" | "databaseTemplates" => &[DATABASE],
         "databaseComments" => &[ROW],
         "databaseRelationEdges" => &[("sourceId", "databaseRows"), ("targetId", "databaseRows")],
         "databaseChanges" => &[DATABASE, ROW],
