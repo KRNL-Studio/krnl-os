@@ -19,7 +19,7 @@ use super::js::js_slice_end;
 use super::plan::{plan, tail_of, Plan};
 use super::resume::{self, Attempt, SessionEnv};
 use super::tools::Level;
-use super::{Claim, Config, Hub, Preset, Run};
+use super::{ApiError, Claim, Config, Hub, Preset, Run};
 use crate::daemon::Daemon;
 use crate::protocol::{Kind, RunRef, Signal, State};
 use crate::session::Session;
@@ -100,6 +100,11 @@ impl Hub {
     /// TS: atlas-runner.mjs report. A lost report is a run stuck "running" forever, so it is
     /// sent until the hub answers or says no.
     pub async fn report<A: Serialize>(&self, run_id: &str, args: &A) -> Option<Value> {
+        self.send_report(run_id, args).await.ok()
+    }
+
+    /// `report`, with the hub's no when it said one.
+    pub(super) async fn send_report<A: Serialize>(&self, run_id: &str, args: &A) -> Result<Value, ApiError> {
         #[derive(Serialize)]
         struct Update<'a, A> {
             id: &'a str,
@@ -109,10 +114,10 @@ impl Hub {
         let mut delay = Duration::from_secs(2);
         loop {
             match self.api("run_update", &Update { id: run_id, args }).await {
-                Ok(answer) => return Some(answer),
+                Ok(answer) => return Ok(answer),
                 Err(e) if e.refused() => {
                     tracing::info!("could not report run {run_id}: {e}");
-                    return None;
+                    return Err(e);
                 }
                 Err(e) => {
                     tracing::debug!("report failed ({e}); retrying in {}s", delay.as_secs());
@@ -392,7 +397,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
         // stderr echo of the terminal's output.
         let tap = Tap(Arc::new(move |bytes: &[u8]| {
             let mut ring = lock(&soak);
-            ring.push_str(&String::from_utf8_lossy(bytes));
+            push_output(&mut ring, &String::from_utf8_lossy(bytes));
             *ring = js_slice_end(&ring, RING_BYTES);
         }));
         let command = Command {
@@ -412,9 +417,10 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
         };
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let mut active = lock(&owner.active);
-        // A fresh start decided before the runner began stopping is not made after it: the
-        // shutdown would miss it, and it would do the run's work again once it was told to stop.
-        if attempt.fresh && owner.stopping.load(Ordering::SeqCst) {
+        // No attempt is made once the runner has begun stopping, a first one included: the
+        // shutdown would miss it, and it would do the run's work after it was told to stop. The
+        // run is reported as a run stopped then is ("runner stopped").
+        if owner.stopping.load(Ordering::SeqCst) {
             anyhow::bail!("runner stopped");
         }
         let child =
@@ -463,6 +469,17 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             }),
         })
     })
+}
+
+/// Adds a terminal's output to a run's ring. A terminal ends each line its program prints with
+/// "\r\n" where TS's pipes carry the program's own "\n", so that is put back before the ring is
+/// cut to its size: the ring holds as much of the output as TS's does, and the tail reads as
+/// today's does. A "\r" that ends one read and the "\n" that starts the next are one line end.
+fn push_output(ring: &mut String, text: &str) {
+    if ring.ends_with('\r') && text.starts_with('\n') {
+        ring.pop();
+    }
+    ring.push_str(&text.replace("\r\n", "\n"));
 }
 
 // TS: atlas-runner.mjs launch.tailTimer
@@ -696,4 +713,18 @@ async fn finish(owner: &LaunchState, entry: &Arc<Entry>) {
         let _ = request.await;
     }
     entry.processes.finish().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_output;
+
+    #[test]
+    fn a_terminals_line_ends_are_put_back_before_the_ring_is_cut_even_across_reads() {
+        let mut ring = String::new();
+        for read in ["RESULT\r\nnext\r", "\nlast\r\n", "\rprogress\r"] {
+            push_output(&mut ring, read);
+        }
+        assert_eq!(ring, "RESULT\nnext\nlast\n\rprogress\r");
+    }
 }

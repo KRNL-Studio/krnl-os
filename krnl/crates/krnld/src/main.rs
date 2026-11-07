@@ -1,7 +1,7 @@
 //! The `krnld` command: the daemon itself, the bridge SSH runs, and a small terminal client.
 //!
 //! ```text
-//! krnld [serve]                       run the daemon (a service manager starts it)
+//! krnld [serve] [--runner --config FILE]   run the daemon (a service manager starts it)
 //! krnld pipe                          join stdin and stdout to the local daemon (for SSH)
 //! krnld ls                            list sessions
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
@@ -22,6 +22,11 @@
 //! release manifest at another address, still taking only releases signed by KRNL's key. A
 //! service's krnld also updates itself: it looks every 6 hours, and takes a release once no
 //! session is running.
+//! `serve --runner --config FILE` also runs the device runner: it claims KRNL OS runs addressed to
+//! the agents in FILE and runs each in a terminal of this krnld. Only with both: the runner never
+//! starts from `~/.atlas/agent.json` on its own, which the atlas-runner already on a device reads,
+//! and two runners on one config would claim the same runs. A TERM or Ctrl-C stops its runs and
+//! waits for their last reports before krnld exits.
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
 //! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
 //! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
@@ -65,7 +70,7 @@ impl Args {
                     break;
                 }
                 "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
-                "--watch" | "--force" | "--check" => a.flags.push((arg, None)),
+                "--watch" | "--force" | "--check" | "--runner" => a.flags.push((arg, None)),
                 f if f.starts_with("--") => {
                     let value = it.next().with_context(|| format!("{f} needs a value"))?;
                     a.flags.push((arg, Some(value)));
@@ -132,6 +137,7 @@ mod unix {
         match word {
             "serve" => {
                 let daemon = krnld::daemon::Daemon::open(&dirs.state)?;
+                let runner = runner(a, &daemon)?;
                 // A service's krnld keeps itself current (its definition names the service); one
                 // started by hand or by a test does not.
                 let exe = this_krnld();
@@ -143,14 +149,47 @@ mod unix {
                         _ => std::future::pending().await,
                     }
                 };
-                tokio::select! {
+                // Caught before the runner starts anything, so no signal can end krnld without
+                // stopping its runs.
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+                // The runner's loop is a task of its own, so a signal never drops it in the
+                // middle of a claim: the claim is answered and counted while the shutdown below
+                // waits, and a run it won is reported as stopped rather than left claimed.
+                if let Some(r) = runner.clone() {
+                    tokio::spawn(async move {
+                        if let Err(e) = r.run_loop().await {
+                            // A key the hub rejects stops the runner and its runs (TS: the runner
+                            // exits), not the terminals.
+                            tracing::error!("the runner stopped: {e:#}");
+                            r.shutdown().await;
+                        }
+                    });
+                }
+                let stopped = tokio::select! {
                     r = krnld::daemon::listen(daemon.clone(), &dirs.socket) => r,
                     (version, _held) = updates => {
+                        // No run is going: the update waited for every session to end, and the
+                        // runner claims nothing while krnld is being replaced.
+                        if let Some(r) = &runner {
+                            r.shutdown().await;
+                        }
                         tracing::info!("krnld {version} is in place; stopping so the service starts it");
                         std::process::exit(RESTART)
                     }
-                    _ = tokio::signal::ctrl_c() => Ok(()),
+                    _ = int.recv() => Ok(()),
+                    _ = term.recv() => Ok(()),
+                };
+                // krnld is about to exit: a connection still open starts no terminal while the
+                // runner's runs end, and the runs start nothing more either.
+                if let Some(r) = &runner {
+                    r.stop();
                 }
+                daemon.stop_sessions_starting();
+                if let Some(r) = &runner {
+                    r.shutdown().await;
+                }
+                stopped
             }
             "pipe" => {
                 let mut socket = krnld::client::connect_local(&dirs.socket).await?;
@@ -225,6 +264,35 @@ mod unix {
             }
             other => bail!("unknown command {other}"),
         }
+    }
+
+    /// The device runner `serve` runs beside the terminals, with `--runner` and `--config FILE`
+    /// only (see the module's notes).
+    fn runner(
+        a: &Args,
+        daemon: &std::sync::Arc<krnld::daemon::Daemon>,
+    ) -> anyhow::Result<Option<std::sync::Arc<krnld::runner::Runner>>> {
+        use krnld::runner::{load_config, scopes_work, PtyLauncher, Runner};
+        let config = a.flag("--config");
+        if !a.has("--runner") {
+            if config.is_some() {
+                bail!("--config is the runner's config; give --runner too to run it");
+            }
+            return Ok(None);
+        }
+        let Some(config) = config.filter(|c| !c.is_empty()) else {
+            bail!(
+                "--runner needs --config FILE: the runner's config, named here, never ~/.atlas/agent.json by default"
+            );
+        };
+        // Resolved as the TS runner resolves --config.
+        let path = krnld::runner::config_path(Some(config));
+        let cfg = load_config(&path)?;
+        let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
+        let launcher = std::sync::Arc::new(PtyLauncher::new(daemon.clone(), home, scopes_work()));
+        let runner = Runner::new(cfg, launcher)?;
+        tracing::info!("the runner claims runs for {} as {}", path.display(), runner.hub.speaker);
+        Ok(Some(std::sync::Arc::new(runner)))
     }
 
     /// How a service's krnld exits once a new krnld is in place, for its service manager to start

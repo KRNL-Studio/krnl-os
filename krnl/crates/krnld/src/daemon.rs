@@ -211,6 +211,12 @@ impl Daemon {
         Ok(running)
     }
 
+    /// Stops sessions starting for good, for a krnld about to exit.
+    pub fn stop_sessions_starting(&self) {
+        let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        self.retiring.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Stops sessions starting for as long as the returned hold lives, for this krnld to put a
     /// release of itself in place: only when no session is running, and no one else holds it (a
     /// `krnld update` or `service install` replacing it already).
