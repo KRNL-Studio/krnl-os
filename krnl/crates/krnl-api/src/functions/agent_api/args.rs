@@ -49,6 +49,15 @@ pub fn str<'a>(a: &'a Args, k: &str, max: usize) -> AppResult<Option<&'a str>> {
     }
 }
 
+/// TS `optionalRef`: a reference a call may leave out, which must name something when given.
+pub fn optional_ref<'a>(a: &'a Args, k: &str, max: usize) -> AppResult<Option<&'a str>> {
+    match a.get(k) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => fits(k, s, max).map(Some),
+        Some(_) => Err(bad(format!("{k} must name one; leave it out to name none"))),
+    }
+}
+
 /// The default limit of `str`.
 pub const TEXT_MAX: usize = 20000;
 

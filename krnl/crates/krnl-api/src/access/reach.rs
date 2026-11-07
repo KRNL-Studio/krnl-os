@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Read};
 
 use super::{folders_of, is_admin, lets_in, parties_of, perms_for, refuse, removed, text, truthy, workspace};
@@ -156,10 +156,39 @@ impl Access<'_> {
             depth += 1;
         }
         if truthy(&top, "databaseTemplateId") {
-            unported!("docPlace for a database template's page");
+            // The store has no databaseTemplates table until database templates are ported
+            // (KOB-187), so no template is here, and TS's `!template` refuses the page.
+            return Err(AppError::app("not_found", "No such template page"));
         }
         if truthy(&top, "databaseRowId") {
-            unported!("docPlace for a database row's page");
+            // A row's page is filed where its database is. TS: lib/access.ts:576
+            let ws = text(doc, "workspaceId");
+            let row = self.r.get(Table::DatabaseRows, text(&top, "databaseRowId").unwrap_or_default())?;
+            let database = match &row {
+                Some(row) => self.r.get(Table::Databases, text(row, "databaseId").unwrap_or_default())?,
+                None => None,
+            };
+            let placed = match (&row, &database) {
+                (Some(row), Some(db)) => {
+                    !truthy(row, "archived")
+                        && text(row, "pageId") == text(&top, "_id")
+                        && !truthy(db, "archived")
+                        && text(db, "workspaceId") == ws
+                        // Not in TS: a page whose project is not its database's (a project move
+                        // moves pages before databases, moveKnowledge.ts:154) is placed in neither,
+                        // so a caller that checks only the page's project cannot read past the
+                        // database's (review-332).
+                        && text(db, "projectId") == text(doc, "projectId")
+                }
+                _ => false,
+            };
+            let Some(database) = database.filter(|_| placed) else {
+                return Err(AppError::app("not_found", "No such row page"));
+            };
+            return Ok(Place {
+                project_id: text(&database, "projectId").map(str::to_owned),
+                folder_id: text(&database, "folderId").map(str::to_owned),
+            });
         }
         Ok(Place {
             project_id: text(doc, "projectId").map(str::to_owned),
@@ -174,8 +203,6 @@ impl Access<'_> {
             Err(AppError::App { .. }) => {
                 Ok(Place { project_id: text(doc, "projectId").map(str::to_owned), folder_id: Some(UNRESOLVED.into()) })
             }
-            // A database's page is placed by its database, which is not ported yet: guessing would
-            // check it against the wrong project, so the list fails as `doc_place` does.
             other => other,
         }
     }

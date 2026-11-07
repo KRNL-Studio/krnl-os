@@ -1,23 +1,20 @@
 //! refreshLinksFor tests on a real store. knowledge.test.ts has no direct call of the helper.
 //! Lines 774 and 787 supply its link-limit and accepted-link assertions below. Their import, PM,
 //! history and readable-backlink endpoint assertions await the rest of knowledge.ts and docsNode.
-//! The other 27 tests cover search, import/export, files, wrappers, OAuth, review and hierarchy,
-//! none of which refreshLinksFor implements.
+//! Search, fetch, the library list and the agent API's knowledge reads are in search_tests.rs.
 //!
 //! Unported hub tests, identified by their source lines:
-//! - 61 corpus traversal, 112 citation access, 153 live board search, 201 child folder filtering,
-//!   481 title lookup, 749 matching-token snippets, 938 cross-feature ranking, 1005 body snippets,
-//!   1016 filled library pages, 1062 project scope, 1147 hidden-match starvation, 1203 candidate pools,
-//!   1266 formatting within words. These test search and text extraction, outside this port.
+//! - 153 live board search. The store has no boards table until T7 (KOB-187).
 //! - 235 rich import/export, 685 source baselines, 718 concurrent import deduplication,
 //!   760 hidden source collisions, 1243 identical reimport. These need import/export and live PM.
 //! - 300 attached file access. This needs the files endpoint.
-//! - 349 local wrappers, 388 remote OAuth. These need the tool and authentication endpoints.
+//! - 388 remote OAuth. This needs the OAuth knowledge caller (KOB-325).
 //! - 647 final create access. This needs the knowledge creation transaction.
 //! - 1098 stale details save. This needs the details mutation and its revision guard.
 //! - 807 review transitions. This needs the review mutations and revision recording.
 //! - 865 successor cycles, 887 hierarchy reads and moves, 1112 database parents and removed templates.
 //!   These need document metadata, hierarchy and database placement, outside this port.
+//! - 1266 formatting within words is krnl-docs' (knowledge.rs, rich_text).
 
 use super::*;
 use crate::functions::world::World;
