@@ -512,6 +512,53 @@ mod tests {
         assert_eq!(member.card.user, alex.keys.id());
     }
 
+    /// A person let in beside more than `MAX_PARENTS` heads they had not seen pairs a device and
+    /// recovers: each merge names their admission, so none is refused however the heads fall.
+    #[test]
+    fn a_device_paired_or_recovered_by_someone_let_in_after_the_heads_follows_them_all() {
+        let owner = person("Rohit");
+        let mallory = person("Mallory");
+        let (alex_keys, words) = UserKeys::create();
+        let alex = Person { keys: alex_keys, device: new_device(), name: "Alex" };
+        let mut log = Log::new(&owner);
+        log.admit(&owner, &mallory, Role::Admin);
+        let before = log.state().heads;
+        for i in 0..=MAX_PARENTS {
+            let key = SignSecret::from_seed(&random32()).public();
+            let body = Body::Invite { key, role: Role::Member, expires_ms: u64::MAX, license: None };
+            log.write(&mallory, before.clone(), 1_000 + i as u64, body);
+        }
+        // Alex's admission follows none of those, and sorts after all of them.
+        let admitted = log.admit_after(before, 5_000, &owner, &alex, Role::Member);
+        let s = log.state();
+        assert!(s.heads.len() > MAX_PARENTS);
+        assert!(!s.heads[..MAX_PARENTS].contains(&admitted));
+        let mut paired = Log { ws: log.ws, entries: log.entries.clone() };
+        let mut recovered = Log { ws: log.ws, entries: log.entries.clone() };
+
+        let (mut pairing, offer) = offer_from(&alex);
+        let (_, phone_card) = phone_for(alex.keys.id());
+        let (mut asking, request) = Asking::new(offer, phone_card);
+        let (mut pending, _) = exchange(&mut pairing, &mut asking, &request, 6_000);
+        let approval = pending.approve(&alex.device, &[&paired.state()], 7_000).unwrap();
+        assert!(!approval.merges.is_empty());
+        paired.entries.extend(approval.merges);
+        paired.entries.extend(approval.enrols);
+        let s = paired.state();
+        assert!(s.refused.is_empty(), "{:?}", s.refused);
+        assert!(asking.joined(&s));
+
+        let keys = UserKeys::from_words(&RecoveryWords::parse(&words.phrase()).unwrap());
+        let laptop = new_device();
+        let card = SignedCard::new(&laptop, keys.id(), "new laptop");
+        let entries = recover(&recovered.state(), &keys, card, 9_000).unwrap();
+        assert!(entries.len() > 1);
+        recovered.entries.extend(entries);
+        let s = recovered.state();
+        assert!(s.refused.is_empty(), "{:?}", s.refused);
+        assert!(s.live_device(&laptop.id()).is_some());
+    }
+
     /// Someone who read the offer sends their own card. The existing device shows a code from that
     /// card, which differs from the one on the person's new device, and the offer is used up.
     #[test]

@@ -552,14 +552,39 @@ impl State {
     /// the heads, or, when there are more than `MAX_PARENTS`, merge entries signed by `key` that
     /// each follow at most `MAX_PARENTS` of them, as many rounds as it takes. Keep the merges
     /// (they are entries like any other) before the entry that names them.
+    ///
+    /// Each merge also names the entries its signer must have seen for it to count: the entry that
+    /// let its person in, and its device's enrolment. So no merge is refused when those are heads
+    /// that fall in another merge's share (review-295 fix-check).
+    ///
+    /// Entries still waiting for their parents are not followed, and must not be: what they do cannot
+    /// be known until the parents arrive, and someone being removed could sign one naming a parent
+    /// nobody holds, so a removal that followed it would wait on every device for ever and never take
+    /// effect. A waiting entry counts as not seen, as one that has not arrived does. So a removal signed
+    /// while the removed person's entry waits voids that entry once its parents arrive; sync closes
+    /// that case by fetching the missing parents, with a time limit, before a removal is signed, and
+    /// only then calling this (KOB-369, review-295 fix-check).
     pub fn follow_all(&self, key: &impl Signs, at_ms: u64) -> Following {
+        let (device, user) = match key.signer() {
+            Signer::Device(d) => {
+                let device = self.devices.get(&d);
+                (device, device.map(|d| d.card.user))
+            }
+            Signer::Person(u) => (None, Some(u)),
+        };
+        let mut seen: Vec<Hash32> = device.map(|d| d.enrolled_by).into_iter().collect();
+        seen.extend(user.and_then(|u| self.members.get(&u)).map(|m| m.admitted_by));
+        seen.sort();
+        seen.dedup();
+        let room = MAX_PARENTS - seen.len();
         let mut merges = Vec::new();
         let mut parents = self.heads.clone();
         while parents.len() > MAX_PARENTS {
             parents = parents
-                .chunks(MAX_PARENTS)
+                .chunks(room)
                 .map(|chunk| {
-                    let merge = SignedEntry::sign(Some(self.workspace), chunk.to_vec(), at_ms, &Body::Merge, key);
+                    let named = seen.iter().chain(chunk).copied().collect();
+                    let merge = SignedEntry::sign(Some(self.workspace), named, at_ms, &Body::Merge, key);
                     let hash = merge.hash();
                     merges.push(merge);
                     hash
@@ -1472,16 +1497,21 @@ pub(crate) mod testkit {
             self.write(admin, vec![invite], at_ms + 1, Body::Admit { join: Box::new(join) })
         }
 
+        /// An invite and the admit on `admin`'s device, after everything so far (and the merges
+        /// that takes).
         pub fn admit(&mut self, admin: &Person, who: &Person, role: Role) -> Hash32 {
             let at = self.entries.len() as u64 * 10;
-            self.admit_after(self.state().heads, at, admin, who, role)
+            let Following { merges, parents } = self.state().follow_all(&admin.device, at);
+            self.entries.extend(merges);
+            self.admit_after(parents, at, admin, who, role)
         }
 
         /// An entry above this version's format on `by`, after everything so far: every device
         /// stops acting on the log until its author is removed.
         pub fn add_too_new(&mut self, by: &DeviceKeys) -> Hash32 {
             let at_ms = self.entries.len() as u64 * 10;
-            let parents = self.state().heads;
+            let Following { merges, parents } = self.state().follow_all(by, at_ms);
+            self.entries.extend(merges);
             let wire = Wire {
                 format: FORMAT + 1,
                 workspace: Some(self.ws),
@@ -2465,8 +2495,10 @@ mod tests {
         log.admit(&owner, &alex, Role::Member);
         log.admit(&owner, &mallory, Role::Admin);
         let before = log.state().heads;
-        log.write(&owner, before.clone(), 2_000, Body::SetRole { user: alex.keys.id(), role: Role::Admin });
-        log.write(&owner, before.clone(), 2_001, Body::SetRole { user: alex.keys.id(), role: Role::Owner });
+        // After every flood head below, so the first MAX_PARENTS heads leave both grants out.
+        let admin = log.write(&owner, before.clone(), 5_000, Body::SetRole { user: alex.keys.id(), role: Role::Admin });
+        let owner_grant =
+            log.write(&owner, before.clone(), 5_001, Body::SetRole { user: alex.keys.id(), role: Role::Owner });
         let s = log.state();
         let member = s.member(&alex.keys.id()).unwrap();
         assert_eq!(member.role, Role::Owner, "{member:?}");
@@ -2477,11 +2509,49 @@ mod tests {
         for i in 0..=MAX_PARENTS {
             log.write(&mallory, before.clone(), 1_000 + i as u64, invite_body());
         }
-        assert!(log.state().heads.len() > MAX_PARENTS);
+        let s = log.state();
+        assert!(s.heads.len() > MAX_PARENTS);
+        assert!(!s.heads[..MAX_PARENTS].contains(&admin));
+        assert!(!s.heads[..MAX_PARENTS].contains(&owner_grant));
+
+        let mut cut = Log { ws: log.ws, entries: log.entries.clone() };
+        let cut_removal = cut.write(&alex, s.heads[..MAX_PARENTS].to_vec(), 9_000, removal(&mallory));
+        let c = cut.state();
+        assert!(refused(&c, &cut_removal) && is_in(&c, &mallory), "leaving out the grants gets the removal refused");
+
         let removed = log.add(&alex, removal(&mallory));
         let s = log.state();
         assert!(!refused(&s, &removed), "{:?}", s.refused);
         assert!(!is_in(&s, &mallory));
+    }
+
+    /// The test kit's admit and later-format entry follow every head through merges too.
+    #[test]
+    fn the_test_kits_admit_and_later_format_entry_follow_every_head() {
+        let owner = person("Rohit");
+        let mallory = person("Mallory");
+        let bob = person("Bob");
+        let mut log = Log::new(&owner);
+        log.admit(&owner, &mallory, Role::Admin);
+        let before = log.state().heads;
+        for i in 0..=MAX_PARENTS {
+            log.write(&mallory, before.clone(), 1_000 + i as u64, invite_body());
+        }
+        assert!(log.state().heads.len() > MAX_PARENTS);
+        let admitted = log.admit(&owner, &bob, Role::Member);
+        let s = log.state();
+        assert!(s.refused.is_empty() && s.waiting.is_empty(), "{:?} {:?}", s.refused, s.waiting);
+        assert!(is_in(&s, &bob));
+        assert_eq!(s.heads, vec![admitted]);
+
+        for i in 0..=MAX_PARENTS {
+            log.write(&mallory, vec![admitted], 20_000 + i as u64, invite_body());
+        }
+        let too_new = log.add_too_new(&mallory.device);
+        let s = log.state();
+        assert!(s.refused.is_empty() && s.waiting.is_empty(), "{:?} {:?}", s.refused, s.waiting);
+        assert_eq!(s.heads, vec![too_new]);
+        assert_eq!(s.too_new, vec![too_new]);
     }
 
     /// Repeated parents are named once, and merges let a new entry follow every head.
@@ -2511,7 +2581,12 @@ mod tests {
             named.extend(merge.open().unwrap().parents);
         }
         named.retain(|hash| !merge_hashes.contains(hash));
-        assert_eq!(named, s.heads.into_iter().collect());
+        // Every head, and the entries the owner's merges must follow to count: the owner's
+        // admission and their device's enrolment (both the first entry here).
+        let mut expected: BTreeSet<_> = s.heads.iter().copied().collect();
+        expected.insert(s.members[&owner.keys.id()].admitted_by);
+        expected.insert(s.devices[&owner.device.id()].enrolled_by);
+        assert_eq!(named, expected);
 
         log.entries.extend(after.merges);
         let written = log.write(&owner, after.parents, 3_000, invite_body());
