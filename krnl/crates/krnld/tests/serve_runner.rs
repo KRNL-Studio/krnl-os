@@ -122,12 +122,15 @@ impl Drop for Core {
     }
 }
 
-/// A folder of the test's own on /tmp, removed when the test ends.
+/// A folder of the test's own in the temporary folder, removed when the test ends. Its name is
+/// short: krnld's socket is in it, and a socket's path has room for 104 bytes on macOS, whose
+/// temporary folder takes half of them.
 struct Temp(PathBuf);
 
 impl Temp {
-    fn new(what: &str) -> Temp {
-        let dir = std::env::temp_dir().join(format!("krnld-test-{what}-{}", uuid::Uuid::now_v7().simple()));
+    fn new() -> Temp {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("krnld-sr-{}", &id[20..]));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         Temp(std::fs::canonicalize(dir).unwrap())
@@ -215,7 +218,7 @@ fn config(kit: &Path, core: &Core, device: &str, agents: Value) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_with_the_runner_runs_a_started_run_in_a_terminal_and_reports_it() {
-    let t = Temp::new("serve-runner");
+    let t = Temp::new();
     let home = t.0.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let core = Core::start(&t.0, "lab").await;
@@ -257,7 +260,7 @@ async fn serve_with_the_runner_runs_a_started_run_in_a_terminal_and_reports_it()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_the_hub_rejects_stops_the_runs_and_keeps_their_reports_but_not_the_terminals() {
-    let t = Temp::new("serve-rejected");
+    let t = Temp::new();
     let home = t.0.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let core = Core::start(&t.0, "lab").await;
@@ -305,7 +308,7 @@ async fn a_key_the_hub_rejects_stops_the_runs_and_keeps_their_reports_but_not_th
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_without_the_runner_claims_nothing_even_with_a_config_in_dot_atlas() {
-    let t = Temp::new("serve-no-runner");
+    let t = Temp::new();
     let home = t.0.join("home");
     let core = Core::start(&t.0, "lab").await;
     // The config atlas-runner reads on a device, with an agent that would leave a mark.
@@ -324,7 +327,7 @@ async fn serve_without_the_runner_claims_nothing_even_with_a_config_in_dot_atlas
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_runner_needs_its_config_named() {
-    let t = Temp::new("serve-flags");
+    let t = Temp::new();
     for (args, said) in [
         (&["--runner"][..], "--runner needs --config FILE"),
         (&["--config", "/x/agent.json"][..], "--config is the runner's config; give --runner too"),
@@ -347,7 +350,7 @@ async fn the_runner_needs_its_config_named() {
 #[ignore = "runs a real Claude Code or Codex CLI, signed in as the person running it"]
 async fn real_agent_in_a_terminal() {
     let which = std::env::var("KRNLD_REAL_AGENT").expect("KRNLD_REAL_AGENT=claude or codex");
-    let t = Temp::new("serve-real");
+    let t = Temp::new();
     let core = Core::start(&t.0, "lab").await;
     let name = if which == "claude" { "claude-code" } else { "codex" };
     let cfg = config(&t.0.join("kit"), &core, "lab", json!({ name: { "preset": which } }));
