@@ -1,0 +1,555 @@
+//! The editor's sync API and typing batches.
+//!
+//! documentTyping.test.ts: 4 of 4 tests ported. One leaves out an assertion, said at the test:
+//! knowledge.updateMetadata is not ported yet, so the status change guarded by a revision is a
+//! guarded docs:write here.
+//!
+//! The tests docs/tests.rs left for this port:
+//! - documentEditing.test.ts, 4: human steps refresh content and revisions; snapshot uploads;
+//!   steps past the retention window; one person's typing keeps one revision per session.
+//! - documentRevisions.test.ts, 1: a human editor and the human write API share a session. Its
+//!   world reads through agent keys; these read as the person, through docsNode readDocument.
+//!
+//! Also here: who may call each function, the version checks and needs-rebase answers of
+//! submitSteps, and which snapshot getSnapshot gives while typing waits to settle.
+
+use krnl_core::{AppError, AppResult, Table};
+use krnl_docs::document::{blocks_node, document_blocks, parse_document};
+use krnl_docs::pm::model::Node;
+use krnl_docs::pm::step::Step;
+use krnl_docs::pm::transform::Transform;
+use krnl_docs::revisions::EDIT_SESSION_MS;
+use serde_json::{json, Value};
+
+use super::*;
+use crate::functions::docs_node;
+use crate::functions::js::js_number;
+use crate::functions::world::{person, World};
+use crate::rpc::{ActionCtx, Identity};
+
+const DAY: f64 = 24.0 * 3_600_000.0;
+
+fn synced() -> Value {
+    json!({ "status": "synced" })
+}
+
+/// Runs every job due by `at`, as the scheduler does.
+fn due(w: &World, at: f64) {
+    for job in crate::scheduler::run_due(&w.app, at).unwrap().actions {
+        job.join().unwrap();
+    }
+}
+
+/// As `t.finishAllScheduledFunctions`: the typing's settle job, set for SETTLE_MS later, runs too.
+fn finish(w: &World) {
+    due(w, now_ms() + SETTLE_MS + 1.0);
+}
+
+fn create(w: &World, title: &str) -> String {
+    let id = w.ok(&w.owner, "docs:create", json!({ "workspaceId": w.ws, "title": title }));
+    due(w, now_ms() + 1.0);
+    id.as_str().unwrap().to_owned()
+}
+
+/// documentTyping.test.ts:10 world: a page with its seeded first revision.
+fn typing(name: &str) -> (World, String) {
+    let w = World::new(name);
+    let id = create(&w, "Notes");
+    (w, id)
+}
+
+/// documentEditing.test.ts:19 world: the page has a baseline written and its session closed.
+fn editing(name: &str) -> (World, String) {
+    let (w, id) = typing(name);
+    let first = read(&w, &id);
+    write(&w, &id, json!({ "markdown": "Starting text", "expectedRevision": first["revision"] })).unwrap();
+    close_session(&w, &id, EDIT_SESSION_MS);
+    (w, id)
+}
+
+fn close_session(w: &World, id: &str, age: f64) {
+    let latest = history(w, id).remove(0);
+    w.patch(Table::DocRevisions, latest["_id"].as_str().unwrap(), json!({ "createdAt": js_number(now_ms() - age) }));
+}
+
+fn row(w: &World, id: &str) -> Value {
+    w.ok(&w.owner, "docs:get", json!({ "docId": id }))["doc"].clone()
+}
+
+/// docsNode readDocument as the person: it records typing first, so its revision covers it.
+fn read(w: &World, id: &str) -> Value {
+    docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.owner)), json!({ "docId": id })).unwrap()
+}
+
+fn write(w: &World, id: &str, mut a: Value) -> AppResult<Value> {
+    a["docId"] = json!(id);
+    docs_node::write_document(&ActionCtx::new(&w.app, Some(&w.owner)), a)
+}
+
+fn history(w: &World, id: &str) -> Vec<Value> {
+    w.ok(&w.owner, "docs:revisions", json!({ "docId": id })).as_array().unwrap().clone()
+}
+
+fn revision(v: &Value) -> i64 {
+    v["revision"].as_i64().unwrap()
+}
+
+fn assert_error(result: AppResult<Value>, code: &str, message: &str) {
+    match result.unwrap_err() {
+        AppError::App { code: actual, message: text } => assert_eq!((actual, text.as_str()), (code, message)),
+        other => panic!("expected {code}: {message}, got {other}"),
+    }
+}
+
+fn apply(doc: Node, steps: &[Value]) -> Node {
+    let mut transform = Transform::new(doc);
+    for step in steps {
+        let json: Value = serde_json::from_str(step.as_str().unwrap()).unwrap();
+        transform.step(&Step::from_json(&json).unwrap()).unwrap();
+    }
+    transform.doc
+}
+
+/// documentTyping.test.ts:22 live: the page as an editor would hold it, read without recording
+/// anything.
+fn live(w: &World, who: &Identity, id: &str) -> (Node, i64) {
+    let snapshot = w.ok(who, "prosemirror:getSnapshot", json!({ "id": id }));
+    let doc = parse_document(snapshot["content"].as_str().expect("a snapshot")).unwrap();
+    let next = w.ok(who, "prosemirror:getSteps", json!({ "id": id, "version": snapshot["version"] }));
+    let steps = next["steps"].as_array().unwrap();
+    (apply(doc, steps), snapshot["version"].as_i64().unwrap() + steps.len() as i64)
+}
+
+/// The step that makes the page's blocks `blocks` (Transform.replaceWith over the blockGroup).
+fn replacement(doc: &Node, blocks: Value) -> String {
+    replace_step(doc, &blocks_node(&blocks).unwrap(), false).unwrap().0
+}
+
+/// documentTyping.test.ts:30 type: one keystroke batch from `who`; the page's text becomes `text`.
+fn type_as(w: &World, who: &Identity, id: &str, text: &str, more: &[Value]) -> AppResult<Value> {
+    let (doc, version) = live(w, who, id);
+    let mut blocks = vec![json!({ "id": "typed", "type": "paragraph", "content": text })];
+    blocks.extend_from_slice(more);
+    let step = replacement(&doc, json!(blocks));
+    w.call(
+        who,
+        "prosemirror:submitSteps",
+        json!({ "id": id, "version": version, "clientId": "editor", "steps": [step] }),
+    )
+}
+
+/// documentEditing.test.ts:36 replacement: the first block keeps its id and gets `text`.
+fn replace_text(content: &str, text: &str) -> String {
+    let doc = parse_document(content).unwrap();
+    let first = document_blocks(&doc).unwrap()[0]["id"].clone();
+    let blocks =
+        json!([{ "id": first, "type": "paragraph", "content": [{ "type": "text", "text": text, "styles": {} }] }]);
+    replacement(&doc, blocks)
+}
+
+fn snapshot(w: &World, id: &str) -> Value {
+    w.ok(&w.owner, "prosemirror:getSnapshot", json!({ "id": id }))
+}
+
+// TS: documentTyping.test.ts:49. t.notices has no counterpart, so "nothing that lists or opens
+// pages is woken" is checked as the page row staying exactly as it was.
+#[test]
+fn typing_stores_steps_at_once_but_writes_the_page_row_once_it_settles_not_per_batch() {
+    let (w, id) = typing("typing-settles");
+    let before = row(&w, &id);
+    for text in ["H", "He", "Hel", "Hell", "Hello"] {
+        assert_eq!(type_as(&w, &w.owner, &id, text, &[]).unwrap(), synced());
+    }
+    assert_eq!(row(&w, &id), before);
+    // Every batch is stored: another editor loading the page sees it all.
+    let steps = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 }));
+    assert!(!steps["steps"].as_array().unwrap().is_empty());
+    finish(&w);
+    let after = row(&w, &id);
+    assert_eq!(after["markdown"], "Hello\n");
+    assert_eq!(revision(&after), revision(&before) + 1);
+    assert_ne!(after, before);
+    let latest = history(&w, &id).remove(0);
+    assert_eq!(
+        (&latest["revision"], &latest["reason"], &latest["markdown"]),
+        (&after["revision"], &json!("human edit"), &json!("Hello\n"))
+    );
+}
+
+// TS: documentTyping.test.ts:68
+#[test]
+fn a_guard_taken_before_typing_still_fails_while_the_typing_waits_to_settle() {
+    let (w, id) = typing("typing-guard");
+    let before = row(&w, &id);
+    type_as(&w, &w.owner, &id, "Typed by a person", &[]).unwrap();
+    assert_error(
+        write(&w, &id, json!({ "markdown": "Stale agent text", "expectedRevision": before["revision"] })),
+        "conflict",
+        "Document changed; read it again before editing",
+    );
+    // A read records the typing, so its revision covers what it returns.
+    let read = read(&w, &id);
+    assert_eq!(read["markdown"], "Typed by a person\n");
+    assert_eq!(revision(&read), revision(&before) + 1);
+    finish(&w);
+    assert_eq!(revision(&row(&w, &id)), revision(&read));
+}
+
+// TS: documentTyping.test.ts:86. knowledge.updateMetadata is not ported yet: Priya's stale status
+// change is a docs:write with the same guard, and Rohit's own one is left out.
+#[test]
+fn two_people_typing_within_one_window_get_a_revision_each_and_only_the_typist_skips_the_guard() {
+    let (w, id) = typing("typing-two-people");
+    let (priya, _) = w.join("priya");
+    let before = row(&w, &id);
+    type_as(&w, &w.owner, &id, "Rohit wrote this", &[]).unwrap();
+    type_as(&w, &priya, &id, "Priya rewrote this", &[]).unwrap();
+    // Priya's view predates Rohit's recorded typing, so her guarded change is refused.
+    let stale = docs_node::write_document(
+        &ActionCtx::new(&w.app, Some(&priya)),
+        json!({ "docId": id, "markdown": "Stale", "expectedRevision": before["revision"] }),
+    );
+    assert_error(stale, "conflict", "Document changed; read it again before editing");
+    finish(&w);
+    let rows = history(&w, &id);
+    let (latest, previous) = (&rows[0], &rows[1]);
+    assert_eq!((&previous["markdown"], &previous["reason"]), (&json!("Rohit wrote this\n"), &json!("human edit")));
+    assert_eq!((&latest["markdown"], &latest["reason"]), (&json!("Priya rewrote this\n"), &json!("human edit")));
+    assert_ne!(latest["createdBy"], previous["createdBy"]);
+    type_as(&w, &w.owner, &id, "Rohit again", &[]).unwrap();
+    finish(&w);
+    assert_eq!(row(&w, &id)["markdown"], "Rohit again\n");
+}
+
+// TS: documentTyping.test.ts:111. The claims are docMedia rows, as filesAccess's check reads them;
+// the file's bytes play no part in it.
+#[test]
+fn typing_cannot_paste_in_a_file_another_page_holds_only_one_of_its_own() {
+    let (w, id) = typing("typing-files");
+    let other = create(&w, "Other");
+    let claimed = |page: &str| {
+        let storage = krnl_core::new_id(Table::Storage);
+        w.put(
+            Table::DocMedia,
+            json!({ "workspaceId": w.ws, "docId": page, "storageId": storage, "name": "Image", "size": 3,
+                    "contentType": "image/png", "createdBy": w.me }),
+        );
+        storage
+    };
+    let image = |storage: &str| json!({ "id": "pasted", "type": "image", "props": { "url": format!("atlas://file/{storage}") } });
+    let theirs = claimed(&other);
+    assert_error(
+        type_as(&w, &w.owner, &id, "Pasted", &[image(&theirs)]),
+        "forbidden",
+        "That file is attached to another page. Upload it to this page instead.",
+    );
+    let ours = claimed(&id);
+    assert_eq!(type_as(&w, &w.owner, &id, "Pasted", &[image(&ours)]).unwrap(), synced());
+}
+
+// TS: documentEditing.test.ts:44
+#[test]
+fn human_steps_atomically_refresh_content_create_revisions_and_invalidate_stale_agent_writes() {
+    let (w, id) = editing("editing-human-steps");
+    let before = read(&w, &id);
+    let snapshot = snapshot(&w, &id);
+    let human = replace_text(snapshot["content"].as_str().expect("a seeded page"), "Human edited the live page");
+    let sent = w.call(
+        &w.owner,
+        "prosemirror:submitSteps",
+        json!({ "id": id, "version": before["baseVersion"], "clientId": "human-editor", "steps": [human] }),
+    );
+    assert_eq!(sent.unwrap(), synced());
+    let current = read(&w, &id);
+    assert_eq!(revision(&current), revision(&before) + 1);
+    assert_eq!(current["baseVersion"].as_i64().unwrap(), before["baseVersion"].as_i64().unwrap() + 1);
+    assert_eq!(current["markdown"], "Human edited the live page\n");
+    assert_eq!(row(&w, &id)["markdown"], current["markdown"]);
+    let latest = history(&w, &id).remove(0);
+    assert_eq!(
+        (&latest["revision"], &latest["markdown"], &latest["reason"], &latest["blocks"]),
+        (&current["revision"], &current["markdown"], &json!("human edit"), &current["blocks"])
+    );
+    for guard in [json!({ "expectedRevision": before["revision"] }), json!({ "baseVersion": before["baseVersion"] })] {
+        let mut a = json!({ "markdown": "Stale replacement" });
+        a.as_object_mut().unwrap().extend(guard.as_object().unwrap().clone());
+        assert_error(write(&w, &id, a), "conflict", "Document changed; read it again before editing");
+    }
+    assert_eq!(read(&w, &id)["markdown"], current["markdown"]);
+}
+
+// TS: documentEditing.test.ts:213
+#[test]
+fn snapshot_uploads_cannot_replace_accepted_content_or_advance_the_live_version() {
+    let (w, id) = editing("editing-snapshot-upload");
+    let before = read(&w, &id);
+    let unrelated =
+        blocks_node(&json!([{ "id": "unaccepted", "type": "paragraph", "content": "Unaccepted snapshot" }]))
+            .unwrap()
+            .to_json_string();
+    let base = before["baseVersion"].as_i64().unwrap();
+    for version in [base, base + 1] {
+        assert_error(
+            w.call(
+                &w.owner,
+                "prosemirror:submitSnapshot",
+                json!({ "id": id, "version": version, "content": unrelated }),
+            ),
+            "conflict",
+            "Snapshot does not match the live document",
+        );
+    }
+    let after = read(&w, &id);
+    assert_eq!(
+        (&after["revision"], &after["baseVersion"], &after["blocks"]),
+        (&before["revision"], &before["baseVersion"], &before["blocks"])
+    );
+    // The live page itself, at its own version, is accepted and changes nothing.
+    let live = snapshot(&w, &id);
+    let same = json!({ "id": id, "version": live["version"], "content": live["content"] });
+    assert_eq!(w.ok(&w.owner, "prosemirror:submitSnapshot", same), Value::Null);
+    assert_eq!(read(&w, &id), after);
+}
+
+// TS: documentEditing.test.ts:487. Today's test moves the clock 15 days on before the last write;
+// here the page's rows are moved 15 days back, which is the same to the retention rule.
+#[test]
+fn steps_past_the_retention_window_are_dropped_once_a_newer_edit_lands() {
+    let (w, id) = editing("editing-retention");
+    for markdown in ["Edit one", "Edit two"] {
+        let current = read(&w, &id);
+        write(&w, &id, json!({ "markdown": markdown, "expectedRevision": current["revision"] })).unwrap();
+    }
+    let steps = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 }));
+    assert!(steps["steps"].is_array());
+    w.app
+        .store
+        .write(|t| {
+            let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", id.as_str());
+            for update in take_rows(t.walk(&range, Order::Asc, None)?, usize::MAX) {
+                let sql = "update docUpdates set created = created - ?1 where id = ?2";
+                t.conn().execute(sql, krnl_store::rusqlite::params![15.0 * DAY, str_of(&update, "_id")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // Steps are kept until a newer change lands, however old they are.
+    assert!(w.call(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 })).is_ok());
+    let current = read(&w, &id);
+    write(&w, &id, json!({ "markdown": "Much later", "expectedRevision": current["revision"] })).unwrap();
+    let missing = w.call(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 })).unwrap_err();
+    assert!(matches!(&missing, AppError::Internal(e) if e.to_string().starts_with("Missing steps")), "{missing}");
+    assert!(read(&w, &id)["markdown"].as_str().unwrap().contains("Much later"));
+    // The newest change's own steps are still there.
+    let latest = read(&w, &id)["baseVersion"].as_i64().unwrap();
+    let last = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": latest - 1 }));
+    assert_eq!((last["steps"].as_array().unwrap().len(), &last["clientIds"]), (1, &json!(["agent"])));
+}
+
+// TS: documentEditing.test.ts:502
+#[test]
+fn one_person_typing_keeps_one_revision_per_editing_session_while_guards_still_advance() {
+    let (w, id) = editing("editing-typing-session");
+    let before = read(&w, &id);
+    let type_text = |text: &str| {
+        let live = read(&w, &id);
+        let edit = replace_text(snapshot(&w, &id)["content"].as_str().unwrap(), text);
+        let a = json!({ "id": id, "version": live["baseVersion"], "clientId": 4242, "steps": [edit] });
+        w.ok(&w.owner, "prosemirror:submitSteps", a);
+    };
+    let stored = history(&w, &id).len();
+    for text in ["H", "He", "Hel", "Hell", "Hello"] {
+        type_text(text);
+    }
+    let after = read(&w, &id);
+    // Every batch advances the revision, so a stale expectedRevision is still refused.
+    assert_eq!(revision(&after), revision(&before) + 5);
+    let rows = history(&w, &id);
+    assert_eq!(rows.len(), stored + 1);
+    assert_eq!(
+        (&rows[0]["revision"], &rows[0]["markdown"], &rows[0]["reason"]),
+        (&after["revision"], &json!("Hello\n"), &json!("human edit"))
+    );
+    assert_error(
+        write(&w, &id, json!({ "markdown": "Stale", "expectedRevision": revision(&before) + 1 })),
+        "conflict",
+        "Document changed; read it again before editing",
+    );
+    // The write API has the same human caller, so it shares the editor's session.
+    let agent = write(&w, &id, json!({ "markdown": "Agent line", "expectedRevision": after["revision"] })).unwrap();
+    type_text("Person again");
+    assert_eq!(history(&w, &id).len(), stored + 1);
+    // After the session window, the same person's edits are a new snapshot too.
+    close_session(&w, &id, 11.0 * 60_000.0);
+    type_text("Much later");
+    assert_eq!(history(&w, &id).len(), stored + 2);
+    assert_eq!(revision(&read(&w, &id)), revision(&agent) + 2);
+    // A number clientId is kept as one.
+    let version = read(&w, &id)["baseVersion"].as_i64().unwrap();
+    let last = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": version - 1 }));
+    assert_eq!(last["clientIds"], json!([4242]));
+}
+
+// TS: documentRevisions.test.ts:255
+#[test]
+fn a_human_editor_and_human_write_api_share_a_session_and_empty_step_batches_do_not_advance_guards() {
+    let (w, id) = typing("revisions-shared-session");
+    let before = read(&w, &id);
+    let empty = json!({ "id": id, "version": before["baseVersion"], "clientId": "human", "steps": [] });
+    assert_eq!(w.ok(&w.owner, "prosemirror:submitSteps", empty), synced());
+    assert_eq!(revision(&read(&w, &id)), revision(&before));
+    for text in ["H", "He", "Hello"] {
+        let current = read(&w, &id);
+        let live = parse_document(snapshot(&w, &id)["content"].as_str().unwrap()).unwrap();
+        let step = replacement(&live, json!([{ "id": "human", "type": "paragraph", "content": text }]));
+        let a = json!({ "id": id, "version": current["baseVersion"], "clientId": "human", "steps": [step] });
+        w.ok(&w.owner, "prosemirror:submitSteps", a);
+    }
+    let typed = read(&w, &id);
+    w.ok(
+        &w.owner,
+        "docs:write",
+        json!({ "docId": id, "mode": "append", "markdown": "API edit", "expectedRevision": typed["revision"] }),
+    );
+    assert_eq!(history(&w, &id).len(), 2);
+    assert_eq!(revision(&read(&w, &id)), revision(&before) + 4);
+}
+
+fn set_docs_access(w: &World, member: &str, level: &str) {
+    w.app
+        .store
+        .write(|wr| {
+            let eq = [("memberId", json!(member)), ("projectId", Value::Null)];
+            let grant = crate::access::unique(wr, Table::Grants, &eq)?.unwrap();
+            let perms = json!({ "docs": level, "chat": "edit", "issues": "edit", "boards": "edit", "agents": "view" });
+            wr.patch(Table::Grants, str_of(&grant, "_id"), fields(json!({ "perms": perms })))?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+// TS: prosemirror.ts:455 checkRead and checkWrite, and folders.security.test.ts:102. Each refusal
+// is documentAccess's.
+#[test]
+fn reads_need_view_access_and_writes_edit_access_with_documentaccess_refusals() {
+    let (w, id) = typing("sync-access");
+    let (priya, member) = w.join("priya");
+    let sam = person("sam");
+    w.ok(&sam, "users:ensure", json!({}));
+    let (doc, version) = live(&w, &w.owner, &id);
+    let step = replacement(&doc, json!([{ "id": "typed", "type": "paragraph", "content": "Hi" }]));
+    let reads = [
+        ("prosemirror:getSnapshot", json!({ "id": id })),
+        ("prosemirror:latestVersion", json!({ "id": id })),
+        ("prosemirror:getSteps", json!({ "id": id, "version": version })),
+    ];
+    let writes = [
+        ("prosemirror:submitSnapshot", json!({ "id": id, "version": version, "content": doc.to_json_string() })),
+        ("prosemirror:submitSteps", json!({ "id": id, "version": version, "clientId": "p", "steps": [step] })),
+    ];
+    for (path, a) in reads.iter().chain(&writes) {
+        assert_error(w.call(&sam, path, a.clone()), "forbidden", "You are not in this workspace");
+    }
+    set_docs_access(&w, &member, "none");
+    for (path, a) in &reads {
+        assert_error(w.call(&priya, path, a.clone()), "forbidden", "You cannot read this doc");
+    }
+    set_docs_access(&w, &member, "view");
+    for (path, a) in &reads {
+        w.ok(&priya, path, a.clone());
+    }
+    for (path, a) in &writes {
+        assert_error(w.call(&priya, path, a.clone()), "forbidden", "You cannot edit this doc");
+    }
+    set_docs_access(&w, &member, "edit");
+    for (path, a) in &writes {
+        w.ok(&priya, path, a.clone());
+    }
+    // An id of no page, or of another table, names no doc.
+    for missing in [krnl_core::new_id(Table::Docs), w.ws.clone(), "not an id".into()] {
+        let a = json!({ "id": missing });
+        assert_error(w.call(&w.owner, "prosemirror:getSnapshot", a), "not_found", "No such doc");
+    }
+    // An archived page is read but not written.
+    w.ok(&w.owner, "docs:update", json!({ "docId": id, "archived": true }));
+    w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id }));
+    let (doc, version) = live(&w, &w.owner, &id);
+    let a = json!({ "id": id, "version": version, "content": doc.to_json_string() });
+    assert_error(w.call(&w.owner, "prosemirror:submitSnapshot", a), "not_found", "No such doc");
+}
+
+// TS: prosemirror.ts:493-499, and the component's getSteps (lib.ts:219) for the steps it hands out.
+#[test]
+fn submit_steps_checks_its_version_and_hands_back_newer_steps_to_rebase_on() {
+    let (w, id) = typing("sync-versions");
+    let (doc, version) = live(&w, &w.owner, &id);
+    assert_eq!(version, 1);
+    let step = |text: &str| replacement(&doc, json!([{ "id": "typed", "type": "paragraph", "content": text }]));
+    let submit = |version: Value, step: String| {
+        w.call(
+            &w.owner,
+            "prosemirror:submitSteps",
+            json!({ "id": id, "version": version, "clientId": "a", "steps": [step] }),
+        )
+    };
+    for bad in [json!(-1), json!(1.5)] {
+        assert_error(submit(bad, step("x")), "bad_request", "Invalid document revision or version");
+    }
+    for bad in [json!(0), json!(2)] {
+        assert_error(submit(bad, step("x")), "conflict", "Invalid document step version");
+    }
+    let first = step("First");
+    assert_eq!(submit(json!(1), first.clone()).unwrap(), synced());
+    assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id })), json!(2));
+    // A batch built on version 1 gets the step it missed, and is not stored.
+    let rebase = submit(json!(1), step("Second")).unwrap();
+    assert_eq!(rebase, json!({ "status": "needs-rebase", "steps": [first], "clientIds": ["a"] }));
+    assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id })), json!(2));
+    let steps = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 }));
+    assert_eq!(steps, json!({ "steps": [first], "clientIds": ["a"], "version": 2 }));
+    let none = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 2 }));
+    assert_eq!(none, json!({ "steps": [], "clientIds": [], "version": 2 }));
+    // Version 1 is the page's first snapshot, not a step: asking from before it is today's error.
+    let missing = w.call(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 0 })).unwrap_err();
+    assert_eq!(missing.to_string(), "Missing steps 1...1");
+    // Steps that do not apply to the live page are refused and change nothing.
+    let wrong = r#"{"stepType":"replace","from":9999,"to":9999}"#;
+    assert_error(submit(json!(2), wrong.into()), "bad_request", "Invalid document steps");
+    assert_error(submit(json!(2), "not json".into()), "bad_request", "Invalid document steps");
+    assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id })), json!(2));
+    // A block put in at the top, as the side-by-side script types, with only its id among its attrs.
+    let insert = r#"{"stepType":"replace","from":1,"to":1,"slice":{"content":[{"type":"blockContainer","attrs":{"id":"top"},"content":[{"type":"paragraph","content":[{"type":"text","text":"On top"}]}]}]}}"#;
+    assert_eq!(submit(json!(2), insert.into()).unwrap(), synced());
+    let (doc, _) = live(&w, &w.owner, &id);
+    assert_eq!(document_blocks(&doc).unwrap()[0]["id"], "top");
+}
+
+// TS: the component's getSnapshot (lib.ts:124) over the snapshots prosemirror.ts takes: the original,
+// and the newest, which typing that waits to settle has not reached yet.
+#[test]
+fn get_snapshot_gives_the_newest_snapshot_which_waits_for_typing_to_settle() {
+    let (w, id) = typing("sync-snapshots");
+    let original = snapshot(&w, &id);
+    assert_eq!(original["version"], 1);
+    type_as(&w, &w.owner, &id, "Pending", &[]).unwrap();
+    // The typing is stored as steps after the snapshot the page had.
+    assert_eq!(snapshot(&w, &id), original);
+    let (doc, version) = live(&w, &w.owner, &id);
+    assert_eq!((document_blocks(&doc).unwrap()[0]["id"].clone(), version), (json!("typed"), 2));
+    finish(&w);
+    let settled = snapshot(&w, &id);
+    assert_eq!(settled["version"], 2);
+    assert_eq!(parse_document(settled["content"].as_str().unwrap()).unwrap().to_json_string(), doc.to_json_string());
+    let at = |version: Value| w.ok(&w.owner, "prosemirror:getSnapshot", json!({ "id": id, "version": version }));
+    assert_eq!(at(json!(5)), settled);
+    assert_eq!(at(json!(2)), settled);
+    // Older than the newest: today keeps only the original besides it.
+    assert_eq!(at(json!(1.5)), original);
+    assert_eq!(at(json!(1)), original);
+    assert_eq!(at(json!(0)), json!({ "content": null }));
+    // A page with no content yet has no snapshot and no version.
+    let empty = w.ok(&w.owner, "docs:create", json!({ "workspaceId": w.ws, "title": "Not seeded yet" }));
+    let empty = empty.as_str().unwrap();
+    assert_eq!(w.ok(&w.owner, "prosemirror:getSnapshot", json!({ "id": empty })), json!({ "content": null }));
+    assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": empty })), Value::Null);
+}

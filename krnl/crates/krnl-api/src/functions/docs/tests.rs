@@ -1,10 +1,8 @@
 //! Docs API regressions, ported from documentEditing.test.ts where the required APIs are in scope.
 //!
-//! documentEditing.test.ts: 9 of 19 tests ported. Skipped:
-//! - human steps atomically refresh content, create revisions, and invalidate stale agent writes:
-//!   submitSteps and getSnapshot belong to the typing port.
+//! documentEditing.test.ts: 9 of 19 tests ported here, and 4 in prosemirror/tests.rs (human
+//! steps, snapshot uploads, steps past the retention window, one person's typing session). Skipped:
 //! - the final commit rechecks device revocation and rolls back content and revisions: agent keys.
-//! - snapshot uploads cannot replace accepted content or advance the live version: submitSnapshot.
 //! - human edit permission is checked again in the final commit: direct internal commit and access
 //!   administration. An additional test below checks the transaction functions with raw fixtures.
 //! - archived documents remain readable and exportable while edits stay closed: knowledge.exportPage.
@@ -14,12 +12,9 @@
 //!   object prototypes and the pure document library, outside the docs API.
 //! - edits and historical restores reset superseded pages to draft without stale review authority:
 //!   knowledge.updateMetadata. An additional test below checks seeded review metadata.
-//! - steps past the retention window are dropped once a newer edit lands; the page still reads and
-//!   steps behind the window do not: getSteps and component retention.
-//! - one person typing keeps one revision per editing session while guards still advance: submitSteps
-//!   and getSnapshot.
 //!
-//! documentRevisions.test.ts: 0 of 6 whole tests ported. Its world requires agent keys and transport:
+//! documentRevisions.test.ts: 0 of 6 whole tests ported here, and 1 in prosemirror/tests.rs (a
+//! human editor and the human write API share a session). Its world requires agent keys and transport:
 //! - legacy Markdown-only snapshots remain listed and restorable through human and agent APIs:
 //!   agent APIs and knowledge.revisions.
 //! - 51 growing agent appends keep storage bounded while every accepted guard advances: agent APIs.
@@ -29,8 +24,6 @@
 //!   agent keys. Additional human concurrency coverage is below.
 //! - restores, status transitions and the edit after each have separate retained checkpoints:
 //!   agent APIs and knowledge.updateMetadata.
-//! - a human editor and human write API share a session; empty step batches do not advance guards:
-//!   submitSteps and getSnapshot, as well as agent reads.
 
 use std::cell::Cell;
 use std::rc::Rc;

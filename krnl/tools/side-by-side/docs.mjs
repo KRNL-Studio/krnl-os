@@ -1,7 +1,7 @@
 /* docs: making and filing pages, reading content and history, guarded writes and restores, changing
    presentation, archiving subpages, and who may read and write, with the refusals.
    Agent and OAuth callers, databaseView blocks, database row and template pages are left out: the
-   core marks those paths as unported. Editor typing and its sync API come in a later unit.
+   core marks those paths as unported. Editor typing and its sync API are in prosemirror.mjs.
    Every page is read only after jobs(): docs:create schedules docsNode:seed, which each side runs
    in the background after answering, so a read before jobs() would race that side's seed (the core
    usually wins, so docs:get there already shows the seeded markdown, blocks and revision). jobs()
