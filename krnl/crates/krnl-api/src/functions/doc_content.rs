@@ -171,7 +171,7 @@ fn deltas(doc_id: &str, rows: &[Doc], snapshot: f64) -> AppResult<Vec<Delta>> {
         end += steps_of(doc_id, row)?;
         ends.push(end);
     }
-    let newest = rows.iter().zip(&ends).filter(|(_, end)| **end as f64 <= snapshot).map(|(row, _)| created(row)).last();
+    let newest = rows.iter().zip(&ends).rfind(|(_, end)| **end as f64 <= snapshot).map(|(row, _)| created(row));
     let cutoff = newest.map_or(f64::NEG_INFINITY, |at| at - STEP_RETENTION_MS);
     let mut out = Vec::new();
     for (row, end) in rows.iter().zip(ends) {

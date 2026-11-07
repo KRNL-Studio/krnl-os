@@ -384,7 +384,7 @@ fn typing_that_the_yjs_encoding_would_change_is_refused_and_stores_nothing() {
     let refused = w.call(&w.owner, "prosemirror:submitSteps", a).unwrap_err();
     assert!(matches!(refused, AppError::Unported(_)), "{refused}");
     assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id })), json!(version));
-    let edits = w.app.store.read(|r| Ok(r.count(Table::DocEdits, &[("docId", json!(id))])?)).unwrap();
+    let edits = w.app.store.read(|r| r.count(Table::DocEdits, &[("docId", json!(id))])).unwrap();
     assert_eq!(edits, 0);
 }
 
