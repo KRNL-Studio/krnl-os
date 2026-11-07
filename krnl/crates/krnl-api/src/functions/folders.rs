@@ -970,13 +970,23 @@ pub fn audience(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    use krnl_store::sign_in::{self, Via};
     use krnl_store::Store;
 
     use super::*;
     use crate::{App, Identity};
 
     fn put(app: &App, table: Table, v: Value) -> String {
-        app.store.write(|w| w.insert(table, fields(v))).unwrap()
+        app.store
+            .write(|w| {
+                let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                let id = w.insert(table, fields(v))?;
+                if let (Table::Users, Some(token)) = (table, token) {
+                    sign_in::bind(w, &token, &id, Via::Ensure)?;
+                }
+                Ok(id)
+            })
+            .unwrap()
     }
 
     /// folders.ts:280 has no test of its own: T4's reportChannel and T5's agent API rely on this order.

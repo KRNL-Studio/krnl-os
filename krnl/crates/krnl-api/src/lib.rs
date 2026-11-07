@@ -415,7 +415,12 @@ mod tests {
     async fn served(name: &str) -> Served {
         let app = Arc::new(app(name));
         let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
-        app.store.write(|w| w.insert(krnl_core::Table::Users, me)).unwrap();
+        app.store
+            .write(|w| {
+                let user = w.insert(krnl_core::Table::Users, me)?;
+                krnl_store::sign_in::bind(w, "local|me", &user, krnl_store::sign_in::Via::Ensure)
+            })
+            .unwrap();
         let (port, task) = serve(app.clone(), 0).await.unwrap();
         Served { app, port, task }
     }
@@ -476,6 +481,7 @@ mod tests {
                     krnl_core::Table::Users,
                     functions::fields(json!({ "tokenIdentifier": "test|bea", "name": "Bea" })),
                 )?;
+                krnl_store::sign_in::bind(w, "test|bea", &bea, krnl_store::sign_in::Via::Ensure)?;
                 let ws = w.insert(
                     krnl_core::Table::Workspaces,
                     functions::fields(json!({ "name": "Bea's", "color": "#000", "createdBy": bea })),

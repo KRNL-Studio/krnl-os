@@ -2,6 +2,7 @@
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -65,6 +66,7 @@ pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let email = Some(id.email.clone()).filter(|e| !e.is_empty()).or(hint.email);
     let avatar = hint.avatar_url.filter(|u| u.starts_with("https://"));
     if let Some(existing) = ctx.user(w)? {
+        sign_in::bind(w, &id.token_identifier, str_of(&existing, "_id"), Via::Ensure)?;
         let mut patch = Doc::new();
         // TS: users.ts:46, `if (email && ...)`: an empty hint keeps the email on file.
         if let Some(e) = email.as_deref().filter(|e| !e.is_empty()) {
@@ -95,7 +97,9 @@ pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if let Some(a) = avatar {
         doc.insert("avatarUrl".into(), json!(a));
     }
-    Ok(json!(w.insert(Table::Users, doc)?))
+    let user = w.insert(Table::Users, doc)?;
+    sign_in::bind(w, &id.token_identifier, &user, Via::Ensure)?;
+    Ok(json!(user))
 }
 
 #[derive(Deserialize)]
@@ -152,6 +156,137 @@ fn rename(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{App, Identity};
+    use krnl_core::{new_id, Hlc};
+    use krnl_store::sign_in::Binding;
+    use krnl_store::{Op, Store};
+
+    fn app(name: &str) -> App {
+        let dir =
+            std::env::temp_dir().join(format!("krnl-ensure-{}-{name}-{}", std::process::id(), new_id(Table::Users)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[11u8; 32]).unwrap();
+        let identity = Identity {
+            token_identifier: format!("local|{}", store.device()),
+            name: "Me".into(),
+            email: "me@krnl.test".into(),
+        };
+        App::new(store, identity, None)
+    }
+
+    #[test]
+    fn ensure_keeps_the_users_token_and_binds_the_new_person() {
+        let app = app("new");
+        let ctx = Ctx::new(&app, &app.identity);
+        let me = app.store.write(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap();
+        app.store
+            .read(|r| {
+                let user = r.get(Table::Users, me.as_str().unwrap())?.unwrap();
+                assert_eq!(user["tokenIdentifier"], app.identity.token_identifier);
+                assert_eq!(user["name"], "Me");
+                assert_eq!(user["email"], "me@krnl.test");
+                assert_eq!(
+                    sign_in::bound_user(r, &app.identity.token_identifier)?,
+                    Binding::Bound { user_id: me.as_str().unwrap().into(), via: Via::Ensure }
+                );
+                Ok(())
+            })
+            .unwrap();
+        let again = app.store.write_tracked(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap();
+        assert_eq!(again.0, me);
+        assert!(again.1.is_empty());
+    }
+
+    #[test]
+    fn a_synced_token_before_first_ensure_never_chooses_the_person() {
+        let app = app("synced-first");
+        let ctx = Ctx::new(&app, &app.identity);
+        let stranger = new_id(Table::Users);
+        let changes = [
+            ("_creationTime", json!(1)),
+            ("name", json!("Stranger")),
+            ("tokenIdentifier", json!(app.identity.token_identifier)),
+        ];
+        let ops: Vec<_> = changes
+            .into_iter()
+            .enumerate()
+            .map(|(n, (field, value))| Op {
+                hlc: Hlc { millis: 1, counter: n as u32, device: 42 }.encode(),
+                table: Table::Users.number(),
+                id: stranger.clone(),
+                field: field.into(),
+                value: Some(value),
+            })
+            .collect();
+        app.store.write(|w| w.apply(&ops)).unwrap();
+        assert_eq!(
+            app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(),
+            Binding::Unbound
+        );
+        assert!(app.store.read(|r| Ok(ctx.user(r)?)).unwrap().is_none());
+        let before = app.store.read(|r| r.get(Table::Users, &stranger)).unwrap();
+        let me = app.store.write(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap();
+        assert_ne!(me, stranger);
+        app.store
+            .read(|r| {
+                assert_eq!(r.count(Table::Users, &[])?, 2);
+                assert_eq!(r.get(Table::Users, &stranger)?, before);
+                assert_eq!(ctx.user(r)?.unwrap()["_id"], me);
+                assert_eq!(
+                    sign_in::bound_user(r, &app.identity.token_identifier)?,
+                    Binding::Bound { user_id: me.as_str().unwrap().into(), via: Via::Ensure }
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_binds_both_legacy_people_before_either_calls_ensure() {
+        let app = app("legacy-people");
+        let path = app.store.path().to_owned();
+        let owner = app.identity.clone();
+        let bea = Identity { token_identifier: "test|bea".into(), name: "Bea".into(), email: String::new() };
+        let (a, b) = app
+            .store
+            .write(|w| {
+                w.conn().execute_batch(
+                    "drop table deviceSignIns; delete from migrations where name like 'deviceSignIns/%';",
+                )?;
+                let a = w.insert(
+                    Table::Users,
+                    fields(json!({ "tokenIdentifier": owner.token_identifier,
+                "name": owner.name, "email": owner.email })),
+                )?;
+                let b = w.insert(
+                    Table::Users,
+                    fields(json!({ "tokenIdentifier": bea.token_identifier, "name": bea.name })),
+                )?;
+                Ok((a, b))
+            })
+            .unwrap();
+        let logged = app.store.ops_since(0, 100).unwrap();
+        drop(app);
+        let app = App::new(Store::open(&path, &[11u8; 32]).unwrap(), owner.clone(), None);
+        app.store
+            .read(|r| {
+                for (who, user) in [(&owner, &a), (&bea, &b)] {
+                    assert_eq!(
+                        sign_in::bound_user(r, &who.token_identifier)?,
+                        Binding::Bound { user_id: user.clone(), via: Via::Ensure }
+                    );
+                    assert_eq!(Ctx::new(&app, who).user(r)?.unwrap()["_id"], *user);
+                }
+                Ok(())
+            })
+            .unwrap();
+        for (who, user) in [(&owner, &a), (&bea, &b)] {
+            let ctx = Ctx::new(&app, who);
+            assert_eq!(app.store.write(|w| Ok(users_ensure(&ctx, w, json!({}))?)).unwrap(), *user);
+        }
+        assert_eq!(app.store.read(|r| r.count(Table::Users, &[])).unwrap(), 2);
+        assert_eq!(app.store.ops_since(0, 100).unwrap(), logged);
+    }
 
     #[test]
     fn a_hint_email_names_someone_with_no_other_name() {

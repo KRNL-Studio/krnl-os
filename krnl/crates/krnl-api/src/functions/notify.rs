@@ -165,6 +165,7 @@ mod tests {
         tell(&db, &x.rohit, Notice { workspace_id: "elsewhere".into(), ..n(&x.agent) });
         assert!(inbox(&db, &x.rohit).is_empty(), "another workspace");
         tell(&db, "not-a-member", n(&x.rohit));
+        assert!(inbox(&db, "not-a-member").is_empty(), "someone who is not a member");
     }
 
     #[test]

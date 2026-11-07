@@ -1052,6 +1052,7 @@ mod tests {
     //! asked in a run. Rows are put in the store directly, as today's tests set up agents, keys, runs and
     //! folders with `t.run` (folders.security.test.ts, handoffs.test.ts).
 
+    use krnl_store::sign_in::{self, Via};
     use krnl_store::Store;
 
     use super::*;
@@ -1085,7 +1086,17 @@ mod tests {
         }
 
         fn put(&self, table: Table, v: Value) -> String {
-            self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
+            self.app
+                .store
+                .write(|w| {
+                    let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                    let id = w.insert(table, fields(v))?;
+                    if let (Table::Users, Some(token)) = (table, token) {
+                        sign_in::bind(w, &token, &id, Via::Ensure)?;
+                    }
+                    Ok(id)
+                })
+                .unwrap()
         }
 
         fn row(&self, table: Table, id: &str) -> Doc {
