@@ -243,15 +243,29 @@ async function callAgent(side, kind, fn, made) {
   }
 }
 
-/** An `http` step (lib.mjs): one GET, with no sign-in, answered as { status, body }. */
+/** The headers a file served alike must carry alike. */
+const SERVED_HEADERS = ['content-type', 'content-length', 'content-range', 'content-disposition'];
+
+/** An `http` step (lib.mjs): one GET, with no sign-in, answered as { status, body }. A body that is
+ *  not UTF-8 is compared as its bytes, so two different files never decode to the same text, and a
+ *  file served (200 or 206) is compared with the headers that describe it. */
 async function callHttp(side, url) {
   const res = await fetch(`${side.base}${url}`);
-  const text = await res.text();
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  let body;
   try {
-    return { status: res.status, body: JSON.parse(text) };
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = text;
+    }
   } catch {
-    return { status: res.status, body: text };
+    body = { base64: Buffer.from(bytes).toString('base64') };
   }
+  if (res.status !== 200 && res.status !== 206) return { status: res.status, body };
+  const headers = Object.fromEntries(SERVED_HEADERS.map((h) => [h, res.headers.get(h)]));
+  return { status: res.status, body: { headers, body } };
 }
 
 /** Whether an agent step's answer is a success: HTTP 200, and no error in it. */
