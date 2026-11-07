@@ -2,7 +2,6 @@
 //! issues and issue. Each answer is made only of rows the agent may see.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::id::is_id_of;
@@ -203,7 +202,7 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
     // no session (a run, an older kit) sees them all.
     let session = verified.session.as_deref();
     // Whether another session that an item is for is still going (lib/sessionRoute.ts `live`), read once each.
-    let elsewhere: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    let elsewhere: RefCell<std::collections::HashMap<String, bool>> = RefCell::default();
     let held_elsewhere = |id: &str| -> AppResult<bool> {
         if let Some(held) = elsewhere.borrow().get(id) {
             return Ok(*held);
