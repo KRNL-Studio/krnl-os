@@ -243,16 +243,11 @@ fn an_issue_and_a_thread_are_sources_too_and_a_comment_on_an_issue_is_not_a_form
             json!({ "workspaceId": w.ws, "recipientId": w.me, "kind": kind, "actorId": priya_me, "title": title, "issueId": issue_id }),
         );
     }
+    // The replies tell Rohit themselves (messages.ts postMessage).
     let root = w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "Root" }));
     let root_id = root.get("id").cloned().unwrap_or(root.clone());
     for body in ["One", "Two"] {
-        let reply = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": body, "parentId": root_id }));
-        w.put(
-            Table::Notifications,
-            json!({ "workspaceId": w.ws, "recipientId": w.me, "kind": "reply", "actorId": priya_me,
-                    "title": "Priya replied in a thread", "messageId": reply.get("id").cloned().unwrap_or(reply.clone()),
-                    "channelId": w.general }),
-        );
+        w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": body, "parentId": root_id }));
     }
 
     let items = w.list(&w.owner);
