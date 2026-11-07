@@ -173,7 +173,7 @@ impl Runner {
     pub async fn run_loop(self: &Arc<Self>) -> anyhow::Result<()> {
         let mut backoff = Duration::ZERO;
         self.sweep(true);
-        self.resend_reports();
+        self.resend_reports().await;
         let mut swept = tokio::time::Instant::now();
         loop {
             if self.stopping() {

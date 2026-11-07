@@ -127,8 +127,7 @@ struct State {
     /// TS: starting, runs being claimed or started that are not in `active` yet.
     starting: usize,
     /// Runs claimed and handed to the launcher whose last report has not gone yet: those in
-    /// `active`, those refused or ended whose report is still being sent (TS: `reporting`), and
-    /// those a runner that stopped left unreported, being sent again (`resend_reports`).
+    /// `active`, and those refused or ended whose report is still being sent (TS: `reporting`).
     launched: usize,
 }
 
@@ -217,6 +216,21 @@ impl Runner {
     pub fn busy(&self) -> usize {
         self.lock().busy()
     }
+}
+
+/// Writes a file only this account can read, whole or not at all: through a new file of a name
+/// no one else can have made first (so not through a link someone put there), then renamed.
+fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", random_uuid()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let written = f.write_all(text).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// TS: randomUUID, a version 4 UUID.

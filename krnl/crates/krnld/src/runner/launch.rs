@@ -14,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
 use super::boxes::{self, RunBox, KILL_GRACE};
-use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch};
+use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch_scratch};
 use super::js::js_slice_end;
 use super::plan::{plan, tail_of, Plan};
 use super::resume::{self, Attempt, SessionEnv};
@@ -619,7 +619,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         .filter(|id| resumed || preset.is_some_and(|preset| resume::has_session(&owner.home, &owner.env, preset, id)))
         .map(|id| serde_json::json!({ "id": id, "cwd": cwd.to_string_lossy() }));
     if inside(scratch(&hub.cfg), &cwd) {
-        touch(cwd).await;
+        touch_scratch(&hub.cfg, cwd).await;
     }
     let tail = tail_of(&lock(&entry.ring));
     let killed = lock(&entry.state).killed;

@@ -435,10 +435,16 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     let sending = tokio::time::timeout(Duration::from_millis(500), first.final_report(&run, &claim, report, true));
     assert!(sending.await.is_err(), "the hub is down, so the report is still being sent");
     drop(first);
-    let kept = device.dir.join("reports/r_1.json");
+    let reports = device.dir.join("krnld-reports");
+    let kept = reports.join("r_1.json");
     assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
-    assert_eq!(std::fs::metadata(device.dir.join("reports")).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&reports).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(hub.args("run_update").len(), 1);
+    // Beside it: a file of someone else's, and the report of another config in the same folder
+    // (one for another hub). Neither is this runner's to send or remove.
+    std::fs::write(reports.join("notes.json"), "not a report").unwrap();
+    let other = json!({ "config": "/elsewhere/agent.json", "id": "r2", "report": { "status": "done", "tail": "" } });
+    std::fs::write(reports.join("r2.json"), other.to_string()).unwrap();
 
     up.store(true, Ordering::SeqCst);
     let runner = device.runner_once(Arc::new(Unported), true);
@@ -449,7 +455,11 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
         sent[1],
         json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped", "release": "release-secret" })
     );
+    // Sent before the runner asks for runs: an old report never ends a new attempt of its run.
+    let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
+    assert_eq!(order[1..3], [json!("run_update"), json!("runner_poll")]);
     assert!(!kept.exists(), "a report the hub has answered is not kept");
+    assert!(reports.join("notes.json").exists() && reports.join("r2.json").exists());
     // Nothing is sent twice by a runner after that.
     let again = device.runner_once(Arc::new(Unported), true);
     again.run_loop().await.unwrap();

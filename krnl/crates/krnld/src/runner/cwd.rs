@@ -4,9 +4,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +14,7 @@ use anyhow::bail;
 
 use super::config::{self, join, project_dirs, resolve};
 use super::tools::Level;
-use super::{Config, Run};
+use super::{write_private, Config, Run};
 
 // TS: atlas-runner.mjs norm
 pub(super) fn norm(p: &[u8]) -> &[u8] {
@@ -90,7 +89,7 @@ static MADE: Mutex<()> = Mutex::new(());
 
 // A name the runner gives an entry of `runs/`: a run's folder (scratchName) or its prompt file
 // (`<scratchName>.stdin`). A list edited to name anything else (`..`, a path) names nothing.
-fn our_name(name: &str) -> bool {
+pub(super) fn our_name(name: &str) -> bool {
     let stem = name.strip_suffix(".stdin").unwrap_or(name);
     !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
@@ -102,13 +101,7 @@ fn read_made(cfg: &Config) -> BTreeSet<String> {
 }
 
 fn write_made(cfg: &Config, names: &BTreeSet<String>) -> io::Result<()> {
-    let path = made_path(cfg);
-    let tmp = path.with_file_name("scratch.json.tmp");
-    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    f.write_all(serde_json::to_string(names)?.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &path)
+    write_private(&made_path(cfg), serde_json::to_string(names)?.as_bytes())
 }
 
 fn change_made(cfg: &Config, change: impl FnOnce(&mut BTreeSet<String>)) {
@@ -176,6 +169,21 @@ fn busy_names<'a>(root: &Path, active: impl IntoIterator<Item = (&'a str, Option
         }
     }
     busy
+}
+
+/// TS: `touch(dir)` for a folder inside `runs/`. The entry of `runs/` it is in is touched too:
+/// the sweep goes by that entry's time, and a run resumed in a folder below it (a run's
+/// `sub/`) would otherwise leave it looking unused.
+pub(super) async fn touch_scratch(cfg: &Config, dir: PathBuf) -> PathBuf {
+    if let Ok(root) = tokio::fs::canonicalize(scratch(cfg)).await {
+        if let Some(Component::Normal(first)) = dir.strip_prefix(&root).ok().and_then(|p| p.components().next()) {
+            let top = root.join(first);
+            if top != dir {
+                touch(top).await;
+            }
+        }
+    }
+    touch(dir).await
 }
 
 // TS: atlas-runner.mjs sweepScratch, for the entries the runner made (KOB-414). `starting`: no
@@ -268,7 +276,7 @@ pub(super) async fn resume_cwd(cfg: &Config, home: &Path, raw: &str, level: Leve
     let real = tokio::fs::canonicalize(resolve(&expand_home(raw, home))).await.ok()?;
     let scratch = tokio::fs::canonicalize(scratch(cfg)).await.ok();
     if scratch.as_ref().is_some_and(|s| real != *s && inside(s, &real)) {
-        return Some(touch(real).await);
+        return Some(touch_scratch(cfg, real).await);
     }
     if level == Level::Edit && roots_of(&project_dirs(cfg), home).iter().any(|r| inside(&r.real, &real)) {
         return Some(real);
@@ -515,6 +523,15 @@ mod tests {
         assert!(first.exists());
         sweep_scratch(&cfg, [], false);
         assert!(!first.exists());
+
+        // Resumed in a folder below a run's own, that run's folder is kept a week from then.
+        let top = scratch_for(&cfg, &run_of("top")).await.unwrap();
+        let below = top.join("below");
+        fs::create_dir(&below).unwrap();
+        old(&top);
+        assert_eq!(resume_cwd(&cfg, &t.0, &below.to_string_lossy(), Level::Chat).await, Some(below.clone()));
+        sweep_scratch(&cfg, [], false);
+        assert!(below.exists());
 
         // A prompt file left by a krnld that stopped mid-run: kept a week by later sweeps, but
         // the first one, before any run is going, removes it.
