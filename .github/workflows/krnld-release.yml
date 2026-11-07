@@ -61,8 +61,11 @@ jobs:
           # everything since. Each on a machine of its own kind, so the build is native and can run.
           - { target: x86_64-unknown-linux-gnu, os: blacksmith-4vcpu-ubuntu-2204 }
           - { target: aarch64-unknown-linux-gnu, os: blacksmith-4vcpu-ubuntu-2204-arm }
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          # Blacksmith's Macs are all Apple silicon (GitHub's own are refused while the organisation's
+          # billing is stuck, 6 Nov 2026), so the Intel build is cross-compiled there, as the desktop
+          # app's Intel half is.
+          - { target: aarch64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
+          - { target: x86_64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -197,8 +200,10 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2604 }
           - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2204-arm }
           - { target: aarch64-unknown-linux-gnu, os: blacksmith-2vcpu-ubuntu-2404-arm }
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
+          # The Intel build under Rosetta, as Blacksmith has no Intel Mac: the same Intel code an Intel
+          # Mac runs, translated.
+          - { target: x86_64-apple-darwin, os: blacksmith-6vcpu-macos-15 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -212,6 +217,9 @@ jobs:
         with:
           name: krnld-${{ matrix.target }}
           path: archive
+      - name: Install Rosetta, for the Intel build on an Apple silicon Mac
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
       - name: Unpack it and run krnld
         run: |
           archive=$(ls archive/krnld-*-${{ matrix.target }}.tar.gz)
@@ -224,6 +232,12 @@ jobs:
           [ "$(ls -A by-tar)" = krnld ] || { echo "the system's tar unpacks: $(ls -A by-tar)"; exit 1; }
           cmp unpacked/krnld by-tar/krnld
           echo "this machine: $(uname -sm); krnld: $(file unpacked/krnld)"
+          # A Mac runs an archive only of its target's kind (under Rosetta for Intel), so a build of
+          # the wrong kind fails here rather than running natively.
+          if [ "$(uname -s)" = Darwin ]; then
+            want=${{ matrix.target }}; want=${want%%-*}; [ "$want" = aarch64 ] && want=arm64
+            [ "$(lipo -archs unpacked/krnld)" = "$want" ] || { echo "krnld holds $(lipo -archs unpacked/krnld), not $want"; exit 1; }
+          fi
           says=$(unpacked/krnld version)
           [ "$says" = "krnld $version" ] || { echo "krnld says \"$says\", not krnld $version"; exit 1; }
           echo "$says"
