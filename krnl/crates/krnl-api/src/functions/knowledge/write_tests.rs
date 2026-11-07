@@ -151,12 +151,8 @@ fn rich_import_and_export_use_the_live_page_record_atomic_revisions_and_never_sc
     let table = &exported["blocks"][1];
     assert_eq!((&table["id"], &table["type"]), (&json!("table-id"), &json!("table")));
     // toMatchObject: each cell is a tableCell with this content, whatever props it has.
-    let cells: Vec<(&Value, &Value)> = table["content"]["rows"][0]["cells"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| (&c["type"], &c["content"]))
-        .collect();
+    let cells: Vec<(&Value, &Value)> =
+        table["content"]["rows"][0]["cells"].as_array().unwrap().iter().map(|c| (&c["type"], &c["content"])).collect();
     assert_eq!(
         cells,
         [
