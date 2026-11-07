@@ -535,10 +535,8 @@ pub(crate) fn disconnect_key(ctx: &Ctx, w: &Write, key: &Doc) -> AppResult<()> {
     if !truthy(key.get("revoked")) {
         w.patch(Table::ApiKeys, id, fields(json!({ "revoked": true })))?;
     }
-    // TS walks by_deviceKeyId_and_status; this store's index on those two fields orders by starterId next.
-    let queued = Index::get(Table::Runs, "by_deviceKeyId_and_status_and_starterId")?
-        .eq("deviceKeyId", id)
-        .eq("status", "queued");
+    // Oldest first, as TS: tell_left's follow-up for a batch depends on which run ends first.
+    let queued = Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", id).eq("status", "queued");
     // Each batch ends every run in it, so the next read no longer finds them.
     loop {
         let waiting = w.walk(&queued, Order::Asc, None)?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
