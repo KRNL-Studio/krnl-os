@@ -2,15 +2,15 @@
 //! cancelled, and let go of by the device's owner. Who may start runs on a device, and how many, is
 //! lib/runPolicy.ts (`run_policy`); the agent session a run continues is lib/sessions.ts (`sessions`).
 //!
-//! One call belongs to a module not ported yet, and stops with `unported!` where it is made:
-//! lib/agentHooks.ts `tellLeft` in `fail_queued`. `finish` posts a run's report with chat.rs's `post`.
+//! A run that never starts tells its asker, and which other issues of its batch are left with no run
+//! (agent_hooks.rs `tell_left`). `finish` posts a run's report with chat.rs's `post`.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, IndexRange, Order, Read, Write};
 use rand::RngCore;
 use serde::Deserialize;
@@ -610,7 +610,7 @@ pub(crate) const SILENT: &str =
 pub(crate) const EXPIRED: &str = "Not started: it waited in the queue past its time.";
 
 /// End a run that never started, and tell whoever asked for it. TS: hub/convex/runs.ts:252
-pub(crate) fn fail_queued(w: &Write, run: &Doc, why: &str) -> AppResult<()> {
+pub(crate) fn fail_queued(ctx: &Ctx, w: &Write, run: &Doc, why: &str) -> AppResult<()> {
     w.patch(Table::Runs, id(run), fields(json!({ "status": "failed", "endedAt": js_number(now_ms()), "tail": why })))?;
     let agent = w.get(Table::Members, str_of(run, "agentId"))?;
     let name = agent.as_ref().and_then(|a| given(a, "name")).and_then(Value::as_str).unwrap_or("The agent");
@@ -626,10 +626,8 @@ pub(crate) fn fail_queued(w: &Write, run: &Doc, why: &str) -> AppResult<()> {
         ..Notice::default()
     };
     notify(w, &anyone(), str_of(run, "requestedBy"), notice)?;
-    // TS: hub/convex/runs.ts:265. lib/agentHooks.ts `tellLeft` tells whoever asked about the issues a
-    // run given several was left with no run for. It reads `runIssues`, which the store does not have
-    // until lib/agentHooks.ts is ported.
-    unported!("agentHooks:tellLeft");
+    // TS: hub/convex/runs.ts:265
+    super::agent_hooks::tell_left(ctx, w, run)
 }
 
 /// Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone
@@ -667,7 +665,7 @@ fn run_arg(a: Value) -> AppResult<String> {
 
 /// A queued run's check on its device: ended if the device is gone or its time is up, otherwise
 /// checked again later. TS: hub/convex/runs.ts:280
-fn check_queued(_: &App, w: &Write, a: Value) -> AppResult<Value> {
+fn check_queued(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let run_id = run_arg(a)?;
     let Some(run) = w.get(Table::Runs, &run_id)?.filter(|r| str_of(r, "status") == "queued") else {
         return Ok(Value::Null);
@@ -679,7 +677,8 @@ fn check_queued(_: &App, w: &Write, a: Value) -> AppResult<Value> {
         None => (expires <= now).then_some(EXPIRED),
     };
     match why {
-        Some(why) => fail_queued(w, &run, why)?,
+        // A scheduled job runs as nobody; tellLeft reads access as the run's requester.
+        Some(why) => fail_queued(&Ctx::new(app, &app.identity), w, &run, why)?,
         None => {
             run_after(w, QUEUE_CHECK_MS.min(expires - now), "runs:checkQueued", json!({ "runId": run_id }))?;
         }
@@ -1287,13 +1286,6 @@ mod tests {
         (refused.code, refused.message)
     }
 
-    fn unported(e: AppError) -> &'static str {
-        match e {
-            AppError::Unported(what) => what,
-            other => panic!("not unported: {other:?}"),
-        }
-    }
-
     /* ---------------------------------------------------------------- runs.test.ts */
 
     #[test]
@@ -1603,43 +1595,108 @@ mod tests {
         assert_eq!(x.jobs().len(), 2);
     }
 
-    /// lib/agentHooks.ts `tellLeft` is not ported, so a run that would fail here stays queued for now.
     #[test]
-    fn a_queued_run_whose_device_is_gone_or_whose_time_is_up_reaches_tell_left() {
+    fn a_queued_run_whose_device_is_gone_or_whose_time_is_up_is_failed() {
         let x = World::new("fail");
-        let run = x.run(json!({}));
-        let check = |x: &World| x.app.store.write(|w| Ok(check_queued(&x.app, w, json!({ "runId": run }))?));
-        x.patch(Table::Runs, &run, json!({ "expiresAt": now_ms() - 1.0 }));
-        let e = check(&x).unwrap_err().downcast::<AppError>().unwrap();
-        assert_eq!(unported(e), "agentHooks:tellLeft");
+        let check = |run: &str| x.app.store.write(|w| Ok(check_queued(&x.app, w, json!({ "runId": run }))?)).unwrap();
+        let late = x.run(json!({ "expiresAt": now_ms() - 1.0 }));
+        check(&late);
         x.patch(Table::ApiKeys, &x.key, json!({ "revoked": true }));
-        let e = check(&x).unwrap_err().downcast::<AppError>().unwrap();
-        assert_eq!(unported(e), "agentHooks:tellLeft");
-        assert_eq!(x.row(Table::Runs, &run)["status"], json!("queued"));
-        assert!(x.jobs().is_empty() && x.inbox(&x.owner).is_empty());
+        let gone = x.run(json!({}));
+        check(&gone);
+        for (run, why) in [(&late, EXPIRED), (&gone, DISCONNECTED)] {
+            let row = x.row(Table::Runs, run);
+            assert_eq!((&row["status"], &row["tail"]), (&json!("failed"), &json!(why)));
+        }
+        assert!(x.jobs().is_empty());
+        let told: Vec<Value> = x.inbox(&x.owner).iter().map(|n| n["title"].clone()).collect();
+        assert_eq!(told, [json!("codex@rog did not start"), json!("codex@rog did not start")]);
+    }
+
+    /// An issue of Vale numbered `number`, assigned to `assignee`.
+    fn numbered(x: &World, number: u32, assignee: &str, folder: Option<&str>) -> String {
+        let mut issue = json!({ "workspaceId": x.ws, "projectId": x.project, "title": format!("Issue {number}"),
+                                "number": number, "status": "todo", "assigneeId": assignee });
+        if let Some(f) = folder {
+            issue["folderId"] = json!(f);
+        }
+        x.put(Table::Issues, issue)
+    }
+
+    /// A run about several issues, the first of them its own, as cover gives them.
+    fn batch(x: &World, issues: &[&str]) -> String {
+        let run = x.run(json!({ "requestedBy": x.person, "starterId": x.person, "issueId": issues[0] }));
+        let order = x.row(Table::Runs, &run).get("order").cloned().unwrap_or(json!(0));
+        for issue in issues {
+            x.put(
+                Table::RunIssues,
+                json!({ "workspaceId": x.ws, "runId": run, "agentId": x.agent, "issueId": issue, "runOrder": order }),
+            );
+        }
+        run
+    }
+
+    fn fail(x: &World, run: &str) {
+        x.write(&x.rohit, |ctx, w| fail_queued(ctx, w, &w.get(Table::Runs, run)?.unwrap(), EXPIRED)).unwrap();
+    }
+
+    // TS: hub/convex/issueBulk.test.ts:654 and :711, adapted.
+    #[test]
+    fn a_run_that_never_started_is_failed_and_its_asker_told_which_issue_is_left() {
+        let x = World::new("fail-queued");
+        let (first, left) = (numbered(&x, 2, &x.agent, None), numbered(&x, 3, &x.agent, None));
+        let run = batch(&x, &[&first, &left]);
+        fail(&x, &run);
+        let row = x.row(Table::Runs, &run);
+        assert_eq!((&row["status"], &row["tail"]), (&json!("failed"), &json!(EXPIRED)));
+        assert!(row.get("endedAt").is_some());
+        let inbox = x.inbox(&x.person);
+        assert_eq!(inbox.len(), 2);
+        assert_eq!((&inbox[0]["title"], &inbox[0]["preview"]), (&json!("codex@rog did not start"), &json!(EXPIRED)));
+        assert_eq!((&inbox[0]["runId"], &inbox[0]["actorId"]), (&json!(run), &json!(x.agent)));
+        assert_eq!(inbox[1]["title"], json!("codex@rog has no run for VAL-3"));
+        assert_eq!(inbox[1]["preview"], json!("To start one, unassign it and assign it again: VAL-3"));
+        assert_eq!((&inbox[1]["issueId"], &inbox[1]["actorId"]), (&json!(left), &json!(x.agent)));
+        // The run's issue is told about in its own notice, never as left.
+        assert!(inbox[1].get("issueIds").is_none());
+    }
+
+    // TS: hub/convex/issueBulk.test.ts:717, adapted.
+    #[test]
+    fn a_batch_names_only_the_issues_its_asker_sees_that_are_still_the_agents_and_on_no_run() {
+        let x = World::new("tell-left");
+        let private = x.restricted("Private", &[&x.owner]);
+        let first = numbered(&x, 2, &x.agent, None);
+        let (b, c, d) =
+            (numbered(&x, 3, &x.agent, None), numbered(&x, 4, &x.agent, None), numbered(&x, 5, &x.agent, None));
+        let unseen = numbered(&x, 6, &x.agent, Some(&private));
+        let theirs = numbered(&x, 7, &x.other, None);
+        let run = batch(&x, &[&first, &b, &c, &d, &unseen, &theirs]);
+        // C waits on a run of its own.
+        x.run(json!({ "issueId": c }));
+        fail(&x, &run);
+        let inbox = x.inbox(&x.person);
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[1]["title"], json!("codex@rog has no run for 2 issues"));
+        assert_eq!(inbox[1]["preview"], json!("To start one, unassign them and assign them again: VAL-3, VAL-5"));
+        assert_eq!(inbox[1]["issueIds"], json!([b, d]));
+        assert!(inbox[1].get("issueId").is_none());
+        // Its rows are cleared as its issues are checked, since it has ended.
+        assert!(x.rows(Table::RunIssues, "runId", &run).len() < 6);
     }
 
     #[test]
-    fn a_run_that_never_started_is_failed_and_its_asker_told_before_tell_left() {
-        let x = World::new("fail-queued");
-        let run = x.run(json!({ "requestedBy": x.person, "starterId": x.person }));
-        // What fail_queued writes before it reaches the unported tellLeft, read in the same transaction.
-        let (row, inbox) = x
-            .app
-            .store
-            .write(|w| {
-                let e = fail_queued(w, &w.get(Table::Runs, &run)?.unwrap(), EXPIRED).unwrap_err();
-                assert_eq!(unported(e), "agentHooks:tellLeft");
-                let inbox =
-                    rows_of(w.scan(Table::Notifications, &[("recipientId", json!(x.person))], Order::Asc, None)?, 9);
-                Ok((w.get(Table::Runs, &run)?.unwrap(), inbox))
-            })
-            .unwrap();
-        assert_eq!((&row["status"], &row["tail"]), (&json!("failed"), &json!(EXPIRED)));
-        assert!(row.get("endedAt").is_some());
-        assert_eq!(inbox.len(), 1);
-        assert_eq!((&inbox[0]["title"], &inbox[0]["preview"]), (&json!("codex@rog did not start"), &json!(EXPIRED)));
-        assert_eq!((&inbox[0]["runId"], &inbox[0]["actorId"]), (&json!(run), &json!(x.agent)));
+    fn a_run_about_one_issue_or_from_someone_removed_tells_nothing_more() {
+        let x = World::new("tell-nothing");
+        let first = numbered(&x, 2, &x.agent, None);
+        let alone = x.run(json!({ "requestedBy": x.person, "starterId": x.person, "issueId": first }));
+        fail(&x, &alone);
+        assert_eq!(x.inbox(&x.person).len(), 1);
+        let left = numbered(&x, 3, &x.agent, None);
+        let run = batch(&x, &[&first, &left]);
+        x.patch(Table::Members, &x.person, json!({ "removed": true }));
+        fail(&x, &run);
+        assert!(x.inbox(&x.person).iter().all(|n| n["title"] != json!("codex@rog has no run for VAL-3")));
     }
 
     /* ---------------------------------------------------------------- cancelling and releasing */
