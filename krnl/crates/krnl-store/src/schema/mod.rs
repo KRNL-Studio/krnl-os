@@ -82,6 +82,7 @@ macro_rules! search {
 
 mod access;
 mod agent_api;
+mod agent_sessions;
 mod client_errors;
 mod history;
 mod import;
@@ -89,10 +90,12 @@ mod inbox;
 mod issue_views;
 mod keys;
 mod live_sessions;
+mod mcp_oauth;
 mod projects;
 mod rooms;
 mod run_limits;
 mod run_refusals;
+mod runs;
 mod scheduler;
 #[cfg(test)]
 mod search_test;
@@ -139,6 +142,9 @@ pub static SCHEMAS: &[&Schema] = &[
     &keys::SCHEMA,
     &rooms::SCHEMA,
     &storage::SCHEMA,
+    &agent_sessions::SCHEMA,
+    &runs::SCHEMA,
+    &mcp_oauth::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];
