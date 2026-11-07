@@ -7,8 +7,8 @@
 //! into the folders they can see. Only owners and admins restrict a folder, or make a move that
 //! changes who can see something. Who a folder lets in is the access model's (`crate::access`).
 //!
-//! The store has no boards yet (T7's table), and filing a database is not ported yet: each is
-//! `unported!`, and what a folder holds is what the store has, each place saying so.
+//! The store has no boards yet (T7's table): filing one is `unported!`, and what a folder holds is
+//! what the store has, each place saying so.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::{unported, AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{Doc, Index, Order, Read, Tracked, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -190,10 +190,18 @@ fn rows_for_change(walk: Walk<impl Iterator<Item = Doc>>, n: usize, keep: impl F
 }
 
 /// What is filed in a folder, read by the folder's own id, in the order it was made. TS reads each
-/// table's `by_folderId`, which that table's own migration adds (standing order 17; docs' is T6's
-/// docs/001-tables), so until then this is a scan on one field.
+/// table's `by_folderId`, which that table's own migration adds (standing order 17: docs' is T6's
+/// docs/001-tables, databases' is databases/001-tables). A table without one yet is scanned on the
+/// one field.
+fn by_folder<'r, 'c>(r: &'r Read<'c>, table: Table, folder_id: &str) -> AppResult<Walk<Tracked<'r, 'c>>> {
+    Ok(match Index::get(table, "by_folderId") {
+        Ok(index) => r.walk(&index.eq("folderId", folder_id), Order::Asc, None)?,
+        Err(_) => r.scan(table, &[("folderId", json!(folder_id))], Order::Asc, None)?,
+    })
+}
+
 fn filed_in(r: &Read, table: Table, folder_id: &str, n: usize) -> AppResult<Vec<Doc>> {
-    Ok(rows_for_change(r.scan(table, &[("folderId", json!(folder_id))], Order::Asc, None)?, n, |_| true))
+    Ok(rows_for_change(by_folder(r, table, folder_id)?, n, |_| true))
 }
 
 /// lib/issueActivity.ts `touchIssue`: a change its activity has no line for still raises the revision.
@@ -613,7 +621,7 @@ fn table_of(kind: ItemKind) -> AppResult<Table> {
         ItemKind::Issue => Table::Issues,
         ItemKind::Doc => Table::Docs,
         ItemKind::Board => unported!("folders:file for a board (no Boards table yet)"),
-        ItemKind::Database => unported!("folders:file for a database (no Databases table yet)"),
+        ItemKind::Database => Table::Databases,
     })
 }
 
@@ -643,7 +651,7 @@ pub fn file(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-/// File a channel, issue, doc or board in a folder of its project, or with none take it out.
+/// File a channel, issue, doc, board or database in a folder of its project, or with none take it out.
 /// TS: folders.ts:318 `fileItem`
 pub(crate) fn file_item(
     ctx: &Ctx,
@@ -664,6 +672,9 @@ pub(crate) fn file_item(
     }
     if kind == ItemKind::Doc && truthy(item.get("parentId")) {
         return Err(bad("A page goes wherever its parent page is; move the top page"));
+    }
+    if kind == ItemKind::Database && truthy(item.get("archived")) {
+        return Err(not_found("No such database"));
     }
     if kind == ItemKind::Channel && str_of(&item, "name") == "general" {
         return Err(bad("Every project keeps its general channel at the top"));
@@ -785,8 +796,7 @@ struct ContentsArgs {
 /// What is filed in a folder that the reader may list, read by the folder's own id so nothing elsewhere in
 /// the project can crowd it out. The folder is open to them, so every row in it is theirs to see.
 fn listed_in(r: &Read, viewer: &Viewer, table: Table, folder_id: &str) -> AppResult<Vec<Visible<Doc>>> {
-    let walk = r.scan(table, &[("folderId", json!(folder_id))], Order::Asc, None)?;
-    Ok(walk.visible_page(viewer, &in_workspace, FOLDER_CONTENTS).0)
+    Ok(by_folder(r, table, folder_id)?.visible_page(viewer, &in_workspace, FOLDER_CONTENTS).0)
 }
 
 /// shared/knowledgeStatus.ts `shownStatus`: an approval whose review date has passed shows as overdue.

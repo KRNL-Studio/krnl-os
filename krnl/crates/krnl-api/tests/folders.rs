@@ -624,6 +624,40 @@ fn a_database_filed_in_a_folder_is_listed_there_and_moves_up_with_the_folder_whe
     assert!(reads_page());
 }
 
+/// fileItem for a database (folders.ts:318): governed by the docs feature like its pages, and its row pages
+/// go where it goes. Not a case of its own in folders.test.ts (KOB-463).
+#[test]
+fn a_database_is_filed_like_a_page_and_its_row_pages_go_with_it() {
+    let w = world("file-database");
+    let (o, p) = (&w.rohit, &w.priya);
+    let open = w.make(o, &w.res, None, "Pipeline");
+    let closed = w.make(o, &w.res, None, "Owners only");
+    w.set_access(&closed, json!([w.rohit_id]));
+    let database = w.database(&w.priya_id, &w.res, None, "Leads");
+    let page = w.row_page(&w.priya_id, &database, "Acme");
+    let reads_page = || w.l.q(p, "docs:get", json!({ "docId": page })) != Value::Null;
+
+    w.file(p, "database", &database, Some(&open)).unwrap();
+    assert_eq!(w.l.row(Table::Databases, &database)["folderId"], open.as_str());
+    assert!(reads_page());
+    // A member cannot change who sees it; an owner can, and its row page goes with it.
+    match w.file(p, "database", &database, Some(&closed)) {
+        Err(AppError::App { message, .. }) => assert_eq!(message, ASK_AN_ADMIN),
+        other => panic!("not refused: {other:?}"),
+    }
+    w.file(o, "database", &database, Some(&closed)).unwrap();
+    assert!(!reads_page());
+    w.file(o, "database", &database, None).unwrap();
+    assert_eq!(w.l.row(Table::Databases, &database).get("folderId"), None);
+    assert!(reads_page());
+    // An archived one is not there to file.
+    w.l.app.store.write(|tx| tx.patch(Table::Databases, &database, doc(json!({ "archived": true })))).unwrap();
+    match w.file(p, "database", &database, Some(&open)) {
+        Err(AppError::App { code, message }) => assert_eq!((code, message.as_str()), ("not_found", "No such database")),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 #[test]
 fn a_workspace_cannot_take_a_folder_past_the_folder_read_cap_where_it_would_be_invisible() {
     let w = world("cap");
