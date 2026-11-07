@@ -238,7 +238,7 @@ async fn a_key_needs_a_name_and_an_open_workspace() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn revoking_stops_a_key_and_waits_for_its_queued_runs() {
+async fn revoking_stops_a_key_and_ends_its_queued_runs() {
     let w = world("revoke").await;
     let (id, _) = w.make("MacBook").await;
     assert_eq!(mutation(&w.app, "keys:revoke", json!({ "keyId": id })).await, Value::Null);
@@ -247,21 +247,29 @@ async fn revoking_stops_a_key_and_waits_for_its_queued_runs() {
     // Again: nothing more to do.
     assert_eq!(mutation(&w.app, "keys:revoke", json!({ "keyId": id })).await, Value::Null);
 
-    // A key with a run waiting for its device: ending that run is the runs port's (failQueued), so the
-    // revoke is refused as not ported, and nothing of it is kept.
+    // A key with a run going on its device and one waiting for it: the one going is left to stop by
+    // itself (its token no longer works), and the one waiting ends, telling whoever asked.
+    // TS: keys.ts:234, leave.test.ts:188
     let (busy, _) = w.make("ROG").await;
     let agent = w.agent("codex@rog", &busy, json!({}));
     let run =
         json!({ "workspaceId": w.ws, "agentId": agent, "requestedBy": w.me, "status": "running", "deviceKeyId": busy });
     let running = insert(&w.app, Table::Runs, run.clone());
+    let mut waiting = run.clone();
+    waiting["status"] = json!("queued");
+    let queued = insert(&w.app, Table::Runs, waiting);
     assert_eq!(mutation(&w.app, "keys:revoke", json!({ "keyId": busy })).await, Value::Null);
-    patch(&w.app, Table::ApiKeys, &busy, json!({ "revoked": false }));
-    patch(&w.app, Table::Runs, &running, json!({ "status": "queued" }));
+    assert_eq!(row(&w.app, Table::ApiKeys, &busy)["revoked"], true);
+    assert_eq!(row(&w.app, Table::Runs, &running)["status"], "running");
+    let ended = row(&w.app, Table::Runs, &queued);
     assert_eq!(
-        refused(&w.app, "keys:revoke", json!({ "keyId": busy })).await,
-        json!({ "code": "unported", "message": "Not in the desktop app yet" })
+        (&ended["status"], &ended["tail"]),
+        (&json!("failed"), &json!("Not started: its device was disconnected."))
     );
-    assert_eq!(row(&w.app, Table::ApiKeys, &busy)["revoked"], false);
+    assert!(ended["endedAt"].is_number());
+    let inbox = query(&w.app, "inbox:list", json!({ "workspaceId": w.ws })).await;
+    let titles: Vec<_> = inbox.as_array().unwrap().iter().map(|i| i["n"]["title"].clone()).collect();
+    assert_eq!(titles, [json!("codex@rog did not start")]);
 
     let gone = krnl_core::new_id(Table::ApiKeys);
     assert_eq!(
@@ -571,16 +579,18 @@ async fn revoking_many_skips_what_cannot_go() {
         json!({ "code": "bad_request", "message": "ids: change at most 100 keys at once, not 101" })
     );
 
-    // A key with a run waiting for its device: the whole change is refused as not ported.
+    // A key with a run waiting for its device: the run ends with the key.
     let (busy, _) = w.make("ROG").await;
     let (c, _) = w.make("C").await;
-    insert(
+    let agent = w.agent("codex@rog", &busy, json!({}));
+    let queued = insert(
         &w.app,
         Table::Runs,
-        json!({ "workspaceId": w.ws, "agentId": w.me, "requestedBy": w.me, "status": "queued", "deviceKeyId": busy }),
+        json!({ "workspaceId": w.ws, "agentId": agent, "requestedBy": w.me, "status": "queued", "deviceKeyId": busy }),
     );
-    assert_eq!(refused(&w.app, "keys:revokeMany", many(json!([c, busy]))).await["code"], "unported");
-    assert_eq!(row(&w.app, Table::ApiKeys, &c)["revoked"], false);
+    assert_eq!(mutation(&w.app, "keys:revokeMany", many(json!([busy]))).await, json!({ "done": 1, "skipped": [] }));
+    assert_eq!(row(&w.app, Table::ApiKeys, &busy)["revoked"], true);
+    assert_eq!(row(&w.app, Table::Runs, &queued)["status"], "failed");
 
     patch(&w.app, Table::Members, &w.me, json!({ "role": "member" }));
     assert_eq!(

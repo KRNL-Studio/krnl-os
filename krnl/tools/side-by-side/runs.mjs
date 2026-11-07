@@ -44,6 +44,16 @@ export default [
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'lab' }), 'lab'),
   agent('runner_poll', (s) => ({ key: s.lab.key, agent: 'codex@lab', args: { agents: ['codex@lab'], device: 'lab' } })),
   mayFail(q('runLimits:availability', (s) => ({ workspaceId: s.ws, refreshAt: 0 }), 'codex', agentOf)),
+  // A second device, shed, whose run waits at the end of this script. Its agent is found here, before
+  // any run has started: once runs have started, availability gives each agent's allowance with a
+  // reset time taken from its runs, a clock reading lib.mjs does not normalise.
+  m('keys:create', (s) => ({ workspaceId: s.ws, label: 'shed' }), 'shed'),
+  agent('runner_poll', (s) => ({ key: s.shed.key, agent: 'codex@shed', args: { agents: ['codex@shed'], device: 'shed' } })),
+  mayFail(
+    q('runLimits:availability', (s) => ({ workspaceId: s.ws, refreshAt: 0 }), 'shedAgent', (v) =>
+      v.find((a) => a.device === 'shed' && a.runner)?.agentId,
+    ),
+  ),
   mayFail(action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Summarize the plan' }), 'run')),
   mayFail(action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Check the launch list', issueId: s.i1 }), 'issueRun')),
   action('runs:start', (s) => ({ agentId: s.codex, prompt: '   ' })),
@@ -65,4 +75,10 @@ export default [
   by('out', m('runs:cancelMany', (s) => ({ workspaceId: s.ws, runIds: [s.run] }))),
   by('out', m('runs:release', (s) => ({ runId: s.run }))),
   by('out', m('runs:releaseDevice', (s) => ({ keyId: s.lab.id }))),
+
+  // A run waiting for a device whose key is revoked never starts: it ends, and whoever asked hears
+  // why (KOB-199). TS: hub/convex/keys.ts:234
+  mayFail(action('runs:start', (s) => ({ agentId: s.shedAgent, prompt: 'Tidy the notes' }), 'waiting')),
+  m('keys:revoke', (s) => ({ keyId: s.shed.id })),
+  q('inbox:list', (s) => ({ workspaceId: s.ws })),
 ];

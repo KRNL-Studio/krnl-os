@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use krnl_core::access::{check, Membership, Role, Viewer, Visible};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use super::args::{args, id_arg, optional};
 use super::js::{js_number, js_slice, js_trim, truthy};
+use super::runs::{fail_queued, DISCONNECTED};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     ask_page, assert_open, closing_at, current_members, deletion_day, in_workspace, is_admin, key_agents, key_levels,
@@ -468,7 +469,7 @@ pub fn revoke(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if !is_admin(&me) {
         return Err(forbidden("Only an owner or admin can revoke keys"));
     }
-    disconnect_key(w, &k)?;
+    disconnect_key(ctx, w, &k)?;
     Ok(Value::Null)
 }
 
@@ -497,7 +498,7 @@ pub fn revoke_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         if truthy(k.get("revoked")) {
             return Ok(Some("already revoked"));
         }
-        disconnect_key(w, &k)?;
+        disconnect_key(ctx, w, &k)?;
         Ok(None)
     })
 }
@@ -529,21 +530,24 @@ fn each_once(
 /// A device's key stops working. Runs waiting for the device will never start: they end now, and
 /// whoever asked hears. Runs going on it stop too, because a run's token works only while its
 /// device's key does. TS: keys.ts:234
-pub(crate) fn disconnect_key(w: &Write, key: &Doc) -> AppResult<()> {
+pub(crate) fn disconnect_key(ctx: &Ctx, w: &Write, key: &Doc) -> AppResult<()> {
     let id = str_of(key, "_id");
     if !truthy(key.get("revoked")) {
         w.patch(Table::ApiKeys, id, fields(json!({ "revoked": true })))?;
     }
-    // TS walks by_deviceKeyId_and_status; this store's index on those two fields orders by starterId next.
-    let queued = Index::get(Table::Runs, "by_deviceKeyId_and_status_and_starterId")?
-        .eq("deviceKeyId", id)
-        .eq("status", "queued");
-    let waiting = w.walk(&queued, Order::Asc, None)?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 1);
-    if !waiting.is_empty() {
-        // TS: keys.ts:242, `failQueued(ctx, run, DISCONNECTED)` for each.
-        unported!("failQueued (KOB-199)");
+    // Oldest first, as TS: tell_left's follow-up for a batch depends on which run ends first.
+    let queued = Index::get(Table::Runs, "by_deviceKeyId_and_status")?.eq("deviceKeyId", id).eq("status", "queued");
+    // Each batch ends every run in it, so the next read no longer finds them.
+    loop {
+        let waiting = w.walk(&queued, Order::Asc, None)?.visible_take(&deciding(), &|_: &Viewer, _: &Doc| true, 200);
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        // TS: keys.ts:242
+        for run in &waiting {
+            fail_queued(ctx, w, run.get(), DISCONNECTED)?;
+        }
     }
-    Ok(())
 }
 
 /* ------------------------------------------------------------------ bearer tokens */
