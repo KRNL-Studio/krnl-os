@@ -31,10 +31,13 @@
 //!
 //! The QR code and the link hold the offer's secret, so they are secret while the offer is open:
 //! shown to the person's own eyes, never logged, sent or kept. `PairingOffer::encode` is the only
-//! way to write an offer out, into a buffer wiped when dropped; the app wipes what it reads one
-//! into. The keyed hashes over the secret wipe their key and state when done (blake3's and sha2's
-//! `zeroize`). What neither library can wipe is the copies their compression functions make on the
-//! stack while they run, which last until that stack is used again.
+//! way to write an offer out, into a fixed-size array wiped when dropped; the app wipes what it
+//! reads one into. The keyed hashes over the secret wipe their hasher when done, and sha2's
+//! `zeroize` wipes HKDF's hash state. What stays in memory until something overwrites it: the
+//! copies the compression functions make on the stack while they run; the key HKDF extracts and
+//! the HMAC key pads, which hkdf 0.13 keeps in ordinary arrays; and the last block blake3's
+//! `finalize` copies out, which can hold the new device's nonce. Each matters only to someone who
+//! can already read this process's memory while the offer is open (KOB-345: wipe them too).
 //!
 //! An offer takes one request: the first with a correct tag uses it up, approved or not, so someone
 //! who saw the offer gets one try, at one-in-a-million odds of a matching code, and the person must
@@ -58,7 +61,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{derive, random32, Domain, Hash32, Sig, SignPub};
 use crate::device::{DeviceId, DeviceKeys};
-use crate::log::{Body, SignedCard, SignedEntry, Signer, Signs, State, WorkspaceId};
+use crate::log::{Body, SignedCard, SignedEntry, Signer, State, WorkspaceId};
 use crate::user::{UserId, UserKeys};
 
 /// What the existing device shows. It holds the secret, so only the person's own eyes should see
@@ -81,17 +84,18 @@ impl std::fmt::Debug for PairingOffer {
 
 /// How long an encoded offer is: the secret, the person, the device and when it ends. A later
 /// version may only append.
-const OFFER_LEN: usize = 32 + 32 + 32 + 8;
+pub const OFFER_LEN: usize = 32 + 32 + 32 + 8;
 
 impl PairingOffer {
-    /// The offer as the QR code or the link carries it, in a buffer wiped when dropped. It holds
-    /// the secret, so the QR code and the link are secret while the offer is open.
-    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let mut out = Zeroizing::new(Vec::with_capacity(OFFER_LEN));
-        out.extend_from_slice(&self.secret);
-        out.extend_from_slice(&self.user.0 .0);
-        out.extend_from_slice(&self.device.0 .0);
-        out.extend_from_slice(&self.expires_ms.to_le_bytes());
+    /// The offer as the QR code or the link carries it, in a fixed-size array wiped when dropped,
+    /// so no copy is left behind by its growing. It holds the secret, so the QR code and the link
+    /// are secret while the offer is open.
+    pub fn encode(&self) -> Zeroizing<[u8; OFFER_LEN]> {
+        let mut out = Zeroizing::new([0u8; OFFER_LEN]);
+        out[..32].copy_from_slice(&self.secret);
+        out[32..64].copy_from_slice(&self.user.0 .0);
+        out[64..96].copy_from_slice(&self.device.0 .0);
+        out[96..].copy_from_slice(&self.expires_ms.to_le_bytes());
         out
     }
 
@@ -319,7 +323,9 @@ impl Pending {
 
     /// After the person saw the same code on both devices: the new device's enrol entry in each
     /// workspace, signed by `device`, the one that made the offer. Each state is a workspace's log
-    /// as this device replays it; the entry follows its heads. Once, and not after the offer ends.
+    /// as this device replays it; the entry follows everything in it, after the merge entries that
+    /// takes (`State::follow_all`), which the caller keeps in its log before the enrolments. Once,
+    /// and not after the offer ends.
     pub fn approve(&mut self, device: &DeviceKeys, workspaces: &[&State], at_ms: u64) -> Result<PairApproval> {
         if self.approved {
             return Err(anyhow!("this pairing was already approved"));
@@ -330,6 +336,7 @@ impl Pending {
         if device.id() != self.by {
             return Err(anyhow!("only the device that made the offer approves it"));
         }
+        let mut merges = Vec::new();
         let mut enrols = Vec::with_capacity(workspaces.len());
         for state in workspaces {
             match state.live_device(&self.by) {
@@ -340,12 +347,13 @@ impl Pending {
                 return Err(anyhow!("update the app before adding a device to {}", state.name));
             }
             let body = Body::EnrolDevice { device: self.card.clone() };
-            let parents = state.parents_for(&device.signer(), &body);
-            enrols.push(SignedEntry::sign(Some(state.workspace), parents, at_ms, &body, device));
+            let after = state.follow_all(device, at_ms);
+            merges.extend(after.merges);
+            enrols.push(SignedEntry::sign(Some(state.workspace), after.parents, at_ms, &body, device));
         }
         self.approved = true;
         let sig = device.sign(Domain::PairApproval, &approved(&self.exchange, &enrols));
-        Ok(PairApproval { enrols, sig })
+        Ok(PairApproval { merges, enrols, sig })
     }
 }
 
@@ -359,15 +367,19 @@ fn approved(exchange: &[u8; 32], enrols: &[SignedEntry]) -> Vec<u8> {
 /// What the existing device sends back once the person approves.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct PairApproval {
+    /// Merge entries the enrolments follow, kept and passed on like any log entry; none unless a
+    /// log has more than `MAX_PARENTS` heads.
+    pub merges: Vec<SignedEntry>,
     pub enrols: Vec<SignedEntry>,
     /// The offer's device's signature over the exchange's commitment and the entries.
     sig: Sig,
 }
 
 /// Recovery: the entry adding `card` to the workspace whose log is `state`, signed with the user key
-/// the words make, after the log's heads. Refused here unless the words make a current member, and
-/// while the log holds an entry this version must understand and cannot.
-pub fn recover(state: &State, keys: &UserKeys, card: SignedCard, at_ms: u64) -> Result<SignedEntry> {
+/// the words make, after everything in the log: the merge entries that takes first, if any, and
+/// the enrolment last. Refused here unless the words make a current member, and while the log
+/// holds an entry this version must understand and cannot.
+pub fn recover(state: &State, keys: &UserKeys, card: SignedCard, at_ms: u64) -> Result<Vec<SignedEntry>> {
     if !state.up_to_date() {
         return Err(anyhow!("update the app before recovering in {}", state.name));
     }
@@ -379,15 +391,18 @@ pub fn recover(state: &State, keys: &UserKeys, card: SignedCard, at_ms: u64) -> 
     }
     card.check()?;
     let body = Body::EnrolDevice { device: card };
-    let parents = state.parents_for(&keys.signer(), &body);
-    Ok(SignedEntry::sign(Some(state.workspace), parents, at_ms, &body, keys))
+    let after = state.follow_all(keys, at_ms);
+    let mut entries = after.merges;
+    entries.push(SignedEntry::sign(Some(state.workspace), after.parents, at_ms, &body, keys));
+    Ok(entries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::SignSecret;
     use crate::log::testkit::{card, new_device, person, removal, Log, Person};
-    use crate::log::{genesis, replay, Role};
+    use crate::log::{genesis, replay, Role, MAX_PARENTS};
     use crate::user::RecoveryWords;
 
     fn phone_for(user: UserId) -> (DeviceKeys, SignedCard) {
@@ -441,6 +456,60 @@ mod tests {
         let s = log.state();
         assert!(!s.refused.iter().any(|(h, _)| h == &gone));
         assert!(s.live_device(&owner.device.id()).is_none() && s.live_device(&phone.id()).is_some());
+    }
+
+    /// Pairing and recovery each merge every head before enrolling a new device.
+    #[test]
+    fn a_device_paired_or_recovered_after_many_heads_follows_them_all() {
+        let owner = person("Rohit");
+        let mallory = person("Mallory");
+        let (alex_keys, words) = UserKeys::create();
+        let alex = Person { keys: alex_keys, device: new_device(), name: "Alex" };
+        let mut log = Log::new(&owner);
+        log.admit(&owner, &mallory, Role::Admin);
+        log.admit(&owner, &alex, Role::Member);
+        let before = log.state().heads;
+        for i in 0..=MAX_PARENTS {
+            let key = SignSecret::from_seed(&random32()).public();
+            let body = Body::Invite { key, role: Role::Member, expires_ms: u64::MAX, license: None };
+            log.write(&mallory, before.clone(), 1_000 + i as u64, body);
+        }
+        assert!(log.state().heads.len() > MAX_PARENTS);
+        let mut paired = Log { ws: log.ws, entries: log.entries.clone() };
+        let mut recovered = Log { ws: log.ws, entries: log.entries.clone() };
+
+        let (mut pairing, offer) = offer_from(&owner);
+        let (_, phone_card) = phone_for(owner.keys.id());
+        let (mut asking, request) = Asking::new(offer, phone_card);
+        let (mut pending, _) = exchange(&mut pairing, &mut asking, &request, 1_000);
+        let approval = pending.approve(&owner.device, &[&paired.state()], 3_000).unwrap();
+        assert!(!approval.merges.is_empty());
+        assert_eq!(asking.check(&approval).unwrap(), vec![log.ws]);
+        paired.entries.extend(approval.merges);
+        paired.entries.extend(approval.enrols);
+        let s = paired.state();
+        assert!(s.refused.is_empty(), "{:?}", s.refused);
+        assert!(asking.joined(&s));
+
+        let keys = UserKeys::from_words(&RecoveryWords::parse(&words.phrase()).unwrap());
+        assert_eq!(keys.id(), alex.keys.id());
+        let laptop = new_device();
+        let card = SignedCard::new(&laptop, keys.id(), "new laptop");
+        let entries = recover(&recovered.state(), &keys, card, 9_000).unwrap();
+        assert!(entries.len() > 1);
+        let (enrolment, merges) = entries.split_last().unwrap();
+        assert!(matches!(enrolment.open().unwrap().body, Body::EnrolDevice { .. }));
+        for merge in merges {
+            let entry = merge.open().unwrap();
+            assert_eq!(entry.signer, Signer::Person(keys.id()));
+            assert!(matches!(entry.body, Body::Merge));
+        }
+        recovered.entries.extend(entries);
+        let s = recovered.state();
+        assert!(s.refused.is_empty(), "{:?}", s.refused);
+        let (device, member) = s.live_device(&laptop.id()).unwrap();
+        assert!(device.by_words);
+        assert_eq!(member.card.user, alex.keys.id());
     }
 
     /// Someone who read the offer sends their own card. The existing device shows a code from that
@@ -500,6 +569,7 @@ mod tests {
         let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &owner.device)];
         let wrong_card = PairApproval {
             sig: owner.device.sign(Domain::PairApproval, &approved(&thief_asks.commitment, &enrols)),
+            merges: vec![],
             enrols,
         };
         let refused = thief_asks.check(&wrong_card).unwrap_err();
@@ -511,6 +581,7 @@ mod tests {
         let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &owner.device)];
         let wrong_card = PairApproval {
             sig: owner.device.sign(Domain::PairApproval, &approved(&older.commitment, &enrols)),
+            merges: vec![],
             enrols,
         };
         let refused = older.check(&wrong_card).unwrap_err();
@@ -522,6 +593,7 @@ mod tests {
         let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 7, &body, &laptop)];
         let forged = PairApproval {
             sig: owner.device.sign(Domain::PairApproval, &approved(&asking.commitment, &enrols)),
+            merges: vec![],
             enrols,
         };
         let refused = asking.check(&forged).unwrap_err();
@@ -601,8 +673,8 @@ mod tests {
         let keys = typed(&alex_words);
         assert_eq!(keys.id(), alex.keys.id());
         let laptop = new_device();
-        let entry = recover(&state, &keys, SignedCard::new(&laptop, keys.id(), "new laptop"), 9_000).unwrap();
-        let s = replay(&log.ws, &[log.entries.clone(), vec![entry]].concat()).unwrap();
+        let entries = recover(&state, &keys, SignedCard::new(&laptop, keys.id(), "new laptop"), 9_000).unwrap();
+        let s = replay(&log.ws, &[log.entries.clone(), entries].concat()).unwrap();
         assert!(s.refused.is_empty(), "{:?}", s.refused);
         assert_eq!(s.live_device(&laptop.id()).map(|(_, m)| m.card.user), Some(alex.keys.id()));
 
@@ -644,8 +716,7 @@ mod tests {
         let laptop = new_device();
         for (log, others) in [(&mut shared, 1), (&mut alone, 0)] {
             let card = SignedCard::new(&laptop, keys.id(), "new laptop");
-            let entry = recover(&log.state(), &keys, card, 9_000).unwrap();
-            log.entries.push(entry);
+            log.entries.extend(recover(&log.state(), &keys, card, 9_000).unwrap());
             let lost = Body::RemoveDevice { device: alex.device.id(), cuts: vec![] };
             log.write_with(&laptop, log.state().heads, 9_001, lost);
             let s = log.state();
@@ -667,6 +738,7 @@ mod tests {
         let enrols = vec![SignedEntry::sign(Some(log.ws), log.state().heads, 2_000, &body, &owner.device)];
         let before_answer = PairApproval {
             sig: owner.device.sign(Domain::PairApproval, &approved(&asking.commitment, &enrols)),
+            merges: vec![],
             enrols,
         };
         let refused = asking.check(&before_answer).unwrap_err();
@@ -704,15 +776,16 @@ mod tests {
         let (mut pairing, offer) = offer_from(&owner);
         let bytes = offer.encode();
         assert_eq!(bytes.len(), 104);
-        let decoded = PairingOffer::decode(&bytes).unwrap();
+        let decoded = PairingOffer::decode(&bytes[..]).unwrap();
         assert_eq!(decoded.encode(), bytes);
         let (_, phone_card) = phone_for(owner.keys.id());
         let (_, request) = Asking::new(decoded, phone_card);
         assert!(pairing.receive(&request, 1_000).is_ok());
 
         assert!(PairingOffer::decode(&bytes[..103]).is_err());
-        let mut longer = bytes.clone();
-        longer.extend_from_slice(&[1, 2, 3]);
-        assert_eq!(PairingOffer::decode(&longer).unwrap().encode(), bytes);
+        let mut longer = Zeroizing::new([0u8; OFFER_LEN + 3]);
+        longer[..OFFER_LEN].copy_from_slice(&bytes[..]);
+        longer[OFFER_LEN..].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(PairingOffer::decode(&longer[..]).unwrap().encode(), bytes);
     }
 }
