@@ -8,9 +8,11 @@
 //!   whose row is left as it is.
 //! - A row of a table that names a workspace names this one, and nothing in any row points at a row
 //!   this database already has, other than a person. A link to a member, project, folder, channel,
-//!   grant or workspace, and a person a text mentions (`<@memberId>`), must be to a row of the file
-//!   itself, so nothing arriving later (by sync) can complete it. So a file can add a workspace, and
-//!   never add to, change or reach into another.
+//!   grant or workspace, a row's link to its parent (a description's issue, a board op's board: the
+//!   links of the hosted app's cascade map), and a person a text mentions (`<@memberId>`), must be to
+//!   a row of the file itself, so nothing arriving later (by sync) can complete it. A row that names
+//!   no workspace is of its parent's, so it must have one. So a file can add a workspace, and never
+//!   add to, change or reach into another.
 //!
 //! Where the rows go:
 //! - Rows of the tables the core has go into them through the change log (`Write::apply`), with their
@@ -187,7 +189,8 @@ struct Run<'a, 'c> {
     header: Option<Header>,
     footer: Option<Value>,
     seq: u64,
-    ids: HashSet<String>,
+    /// Each row of the file so far, and its table.
+    ids: HashMap<String, String>,
     placed: Vec<(Place, String, String)>,
     counts: BTreeMap<String, Count>,
     /// Each member's person, and whether they are still a member.
@@ -195,8 +198,9 @@ struct Run<'a, 'c> {
     me: Option<String>,
     /// Whether `me` was here before the import.
     me_here: bool,
-    /// Ids rows point at that must be among the file's own rows by its end: (which row, the id).
-    needed: Vec<(String, String)>,
+    /// Ids rows point at that must be among the file's own rows by its end: (which row, the id, and
+    /// the table it must be a row of when it is the row's parent).
+    needed: Vec<(String, String, Option<&'static str>)>,
     people_here: u64,
     queue_jobs: u64,
     /// `_storage` rows: their size and SHA-256, for their bytes to match.
@@ -218,7 +222,7 @@ impl<'a, 'c> Run<'a, 'c> {
             header: None,
             footer: None,
             seq: 0,
-            ids: HashSet::new(),
+            ids: HashMap::new(),
             placed: Vec::new(),
             counts: BTreeMap::new(),
             members: HashMap::new(),
@@ -330,7 +334,7 @@ impl<'a, 'c> Run<'a, 'c> {
         let header = self.header.as_ref().expect("checked in take");
         let workspace = header.workspace.clone();
         ensure!(header.tables.contains(&table), "a row of {table}, which the header does not list");
-        ensure!(self.ids.insert(id.clone()), "{table} {id} is in the file twice");
+        ensure!(self.ids.insert(id.clone(), table.clone()).is_none(), "{table} {id} is in the file twice");
         ensure!(!doc.keys().any(|k| k.starts_with('_')), "{table} {id} has a field whose name starts with _");
         let removed = header.removed.get(&table);
         if let Some(field) = doc.keys().find(|f| never_carried(&table, f) || removed.is_some_and(|r| r.contains(*f))) {
@@ -349,7 +353,19 @@ impl<'a, 'c> Run<'a, 'c> {
                 named.and_then(Value::as_str) == Some(workspace.as_str()),
                 "{table} {id} is not of workspace {workspace}"
             ),
-            _ => ensure!(named.is_none_or(|n| n == &workspace), "{table} {id} is not of workspace {workspace}"),
+            _ => {
+                ensure!(named.is_none_or(|n| n == &workspace), "{table} {id} is not of workspace {workspace}");
+                // A row that names no workspace is of its parent's: without one in the file, it could
+                // be of any workspace's, even one that arrives here later. A person, a file's row (its
+                // bytes are kept under this workspace) and a scheduled job (kept aside, never run) are
+                // no one's children.
+                let parent = || parents(&table).iter().any(|(field, _)| doc.get(*field).is_some_and(|v| !v.is_null()));
+                let unowned = matches!(table.as_str(), "users" | "_storage" | "_scheduled_functions");
+                ensure!(
+                    named.is_some() || unowned || parent(),
+                    "{table} {id} names no workspace and no parent: an import only adds a workspace of its own"
+                );
+            }
         }
         self.ensure_points_inside(&table, &id, &doc)?;
         let person_here = table == "users" && self.person_here(&id, &doc)?;
@@ -445,16 +461,24 @@ impl<'a, 'c> Run<'a, 'c> {
 
     /// Nothing in a row points at a row this database already has, other than a person. A row may
     /// point at one that is not here at all (the hosted app had deleted it), except a row that lets
-    /// someone in (a member, a project, a folder, a channel, a grant, a workspace), or a person a text
-    /// mentions (`<@memberId>`): those must be among the file's own rows by its end, so the import
-    /// never makes a link into a workspace that only another device has.
+    /// someone in (a member, a project, a folder, a channel, a grant, a workspace), the row's parent,
+    /// or a person a text mentions (`<@memberId>`): those must be among the file's own rows by its
+    /// end, so the import never makes a link into a workspace that only another device has. The
+    /// hosted app deletes a row's children with it (lib/purge.ts), so an export has every parent.
     fn ensure_points_inside(&mut self, table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
+        for &(field, parent) in parents(table) {
+            match doc.get(field) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(other)) => self.needed.push((format!("{table} {id}"), other.clone(), Some(parent))),
+                Some(_) => bail!("{table} {id}: its {field} is not an id"),
+            }
+        }
         let mut named = Vec::new();
         for v in doc.values() {
             ids_in(v, &mut named);
         }
         for (other, mentioned) in named {
-            if self.ids.contains(other) {
+            if self.ids.contains_key(other) {
                 continue;
             }
             let of = table_number_of(other).and_then(Table::from_number);
@@ -467,7 +491,7 @@ impl<'a, 'c> Run<'a, 'c> {
                  an import only adds a workspace of its own"
             );
             if mentioned || of.is_some_and(lets_in) {
-                self.needed.push((format!("{table} {id}"), other.to_owned()));
+                self.needed.push((format!("{table} {id}"), other.to_owned(), None));
             }
         }
         Ok(())
@@ -580,15 +604,20 @@ impl<'a, 'c> Run<'a, 'c> {
             header.workspace
         );
 
-        let outside: Vec<&(String, String)> =
-            self.needed.iter().filter(|(_, other)| !self.ids.contains(other)).collect();
-        if let Some((row, other)) = outside.first() {
+        let outside: Vec<_> = self.needed.iter().filter(|(_, other, _)| !self.ids.contains_key(other)).collect();
+        if let Some((row, other, _)) = outside.first() {
             bail!(
                 "{row} points at {other}, which is not in the export of {}: an import only adds a workspace \
                  of its own ({} such links)",
                 header.name,
                 outside.len()
             );
+        }
+        for (row, other, parent) in &self.needed {
+            if let Some(parent) = parent {
+                let of = &self.ids[other];
+                ensure!(of == parent, "{row} has {other} as its parent, which is a row of {of}, not of {parent}");
+            }
         }
 
         let me = self.me.clone().with_context(|| format!("no one in the export has the email {}", self.email))?;
@@ -776,6 +805,42 @@ fn never_carried(table: &str, field: &str) -> bool {
         "whatsTrueLinks" => matches!(field, "credential" | "tokenId"),
         "databaseForms" => matches!(field, "token" | "tokenHash"),
         _ => false,
+    }
+}
+
+/// The fields that link a row of `table` to its parent, with the parent's table: the hosted app's
+/// cascade map (TS: hub/convex/lib/purge.ts:106 `cascade`, each table's `parents`) for the tables a
+/// workspace export carries, besides a row's workspace and its person, which are checked on their own.
+/// The export finds each row from its parent (TS: krnl/tools/export/export.mts:153 `walk`), and the
+/// hosted app deletes a row's children with it, so a real export holds every parent its rows name.
+/// The editor's copy of a page names the page as `id` (export.mts `EDITOR_TABLES`).
+fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
+    const PROJECT: (&str, &str) = ("projectId", "projects");
+    const FOLDER: (&str, &str) = ("folderId", "folders");
+    const ISSUE: (&str, &str) = ("issueId", "issues");
+    const DATABASE: (&str, &str) = ("databaseId", "databases");
+    const ROW: (&str, &str) = ("rowId", "databaseRows");
+    const BOARD: (&str, &str) = ("boardId", "boards");
+    match table {
+        "roomCodes" | "grants" | "folders" | "retiredKeys" | "sites" | "githubRepos" | "workingRules"
+        | "changelogEntries" | "whatsTrueLinks" => &[PROJECT],
+        "channels" | "issues" | "databases" | "boards" => &[PROJECT, FOLDER],
+        "messages" => &[("channelId", "channels")],
+        "issueDescriptions" | "issueActivity" | "issueMedia" | "reviews" | "issueMoves" => &[ISSUE],
+        "pins" => &[ISSUE, ("siteId", "sites")],
+        "githubLinks" => &[ISSUE, PROJECT],
+        "releaseFeeds" => &[PROJECT, ("githubRepoId", "githubRepos")],
+        "docs" => &[PROJECT, ("parentId", "docs"), FOLDER],
+        "docRevisions" | "docMedia" => &[("docId", "docs")],
+        "docLinks" => &[("fromId", "docs"), ("toId", "docs")],
+        "databaseRows" | "databaseViews" | "databaseForms" | "databaseTemplates" => &[DATABASE],
+        "databaseComments" => &[ROW],
+        "databaseRelationEdges" => &[("sourceId", "databaseRows"), ("targetId", "databaseRows")],
+        "databaseChanges" => &[DATABASE, ROW],
+        "boardOps" | "boardComments" | "boardMedia" => &[BOARD],
+        "runs" => &[PROJECT, ISSUE, ("channelId", "channels"), ("threadId", "messages")],
+        "prosemirrorSync/snapshots" | "prosemirrorSync/deltas" => &[("id", "docs")],
+        _ => &[],
     }
 }
 
