@@ -1193,8 +1193,17 @@ fn refresh_time_formulas(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     let later = |_: &krnl_core::access::Viewer, d: &Doc| {
         d.get("_creationTime").and_then(Value::as_f64).is_some_and(|c| c > after)
     };
+    // The walk starts at `after`, so a later page does not walk the earlier ones again; rows made at that very time
+    // are left out by `later`, as .gt does.
+    let start = a.after.map(|after| {
+        let mut at = Doc::new();
+        at.insert("databaseId".into(), json!(a.database_id));
+        at.insert("_creationTime".into(), json!(after));
+        at.insert("_id".into(), json!(""));
+        range.index().cursor(&at)
+    });
     let rows: Vec<Value> = w
-        .walk(&range, krnl_store::Order::Asc, None)?
+        .walk(&range, krnl_store::Order::Asc, start.as_ref())?
         .visible_take(&anyone, &later, 200)
         .into_iter()
         .map(|d| Value::Object(krnl_core::access::Visible::into_inner(d)))
@@ -1222,6 +1231,55 @@ mod tests {
 
     fn rollup(operation: &str) -> Value {
         json!({ "id": "r", "name": "R", "type": "rollup", "settings": { "rollup": { "relationId": "rel", "operation": operation } } })
+    }
+
+    /// A later page of the clock refresh starts after the last row the page before stored, as
+    /// .gt('_creationTime', after) does. TS: hub/convex/databases.ts:1062 refreshTimeFormulas
+    #[test]
+    fn a_clock_refresh_page_starts_after_the_last_one() {
+        let dir = std::env::temp_dir().join(format!("krnl-time-refresh-{}", krnl_core::new_id(Table::Users)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = krnl_store::Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
+        let me = crate::Identity { token_identifier: "test|me".into(), name: "Me".into(), email: String::new() };
+        let app = App::new(store, me, None);
+        let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
+            "settings": { "formula": { "expression": "dateAdd(now(), 1, \"days\")", "resultType": "date", "bindings": {} } } });
+        let (db, rows) = app
+            .store
+            .write(|w| {
+                let ws = w.insert(Table::Workspaces, super::super::fields(json!({ "name": "S" })))?;
+                let db = w.insert(
+                    Table::Databases,
+                    super::super::fields(json!({ "workspaceId": ws, "name": "Clocks", "storedComputed": ["clock"],
+                        "timeRefreshAt": 5, "properties": [{ "id": "title", "name": "Name", "type": "title" }, clock] })),
+                )?;
+                let mut rows = Vec::new();
+                for title in ["one", "two", "three"] {
+                    rows.push(w.insert(
+                        Table::DatabaseRows,
+                        super::super::fields(json!({ "workspaceId": ws, "databaseId": db, "values": { "title": title } })),
+                    )?);
+                }
+                Ok((db, rows))
+            })
+            .unwrap();
+        let second = app.store.read(|r| r.get(Table::DatabaseRows, &rows[1])).unwrap().unwrap();
+        let after = second["_creationTime"].clone();
+        app.store
+            .write(|w| {
+                refresh_time_formulas(&app, w, json!({ "databaseId": db, "at": 5, "after": after }))
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+            })
+            .unwrap();
+        let stored: Vec<bool> = rows
+            .iter()
+            .map(|id| {
+                let row = app.store.read(|r| r.get(Table::DatabaseRows, id)).unwrap().unwrap();
+                row["values"].get("clock").is_some()
+            })
+            .collect();
+        assert_eq!(stored, [false, false, true]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TS: hub/convex/databaseComputed.test.ts:7
