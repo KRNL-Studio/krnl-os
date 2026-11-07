@@ -497,7 +497,8 @@ jobs:
           # Signed with the Developer ID (the apple job had one): notarised, its ticket stapled, and
           # Gatekeeper lets it open, as on a Mac that downloaded it.
           # The signer's chain (Authority=…) shows from verbosity 2.
-          if codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application'; then
+          signer=$(codesign -dvv "$app" 2>&1)
+          if [[ "$signer" == *$'\n'"Authority=Developer ID Application"* ]]; then
             xcrun stapler validate "$app"
             spctl --assess --type execute --verbose=4 "$app"
             echo "Gatekeeper accepts the app: signed with the Developer ID and notarised"
