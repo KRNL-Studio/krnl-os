@@ -34,6 +34,7 @@ macro_rules! tables {
 tables! {
     ScheduledFunctions = 20002 => "_scheduled_functions",
     Storage = 540 => "_storage",
+    AgentSessions = 10102 => "agentSessions",
     AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
@@ -57,6 +58,8 @@ tables! {
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",
+    McpGrants = 10106 => "mcpGrants",
+    McpTokens = 10108 => "mcpTokens",
     Members = 10009 => "members",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",

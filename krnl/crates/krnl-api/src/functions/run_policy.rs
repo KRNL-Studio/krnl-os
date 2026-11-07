@@ -393,7 +393,6 @@ pub(crate) fn refuse_moved_run(w: &Write, viewer: &Viewer, key: &Doc, run: &Doc)
 
 /// Called before returning a refusal, so the receipt and the notification commit together. Writes
 /// go one at a time, so concurrent refusals also tell the owner once. TS: hub/convex/lib/runPolicy.ts:135
-#[allow(dead_code, reason = "T4's runs port (runs:start, mentions) is its first caller")]
 pub(crate) fn notify_refusal(
     w: &Write,
     viewer: &Viewer,
