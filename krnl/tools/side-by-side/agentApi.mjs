@@ -30,7 +30,8 @@ export default [
   m('folders:create', (s) => ({ projectId: s.project, parentId: s.agentFolder, name: 'drafts' }), 'agentChild'),
   m('folders:create', (s) => ({ projectId: s.project2, name: 'Party plans' }), 'agentParty'),
   m('folders:create', (s) => ({ projectId: s.project, name: 'Agent private' }), 'agentPrivate'),
-  m('folders:setAccess', (s) => ({ folderId: s.agentPrivate, members: [s.me] })),
+  // Kept, so the run stops if either side refuses it rather than comparing an open folder.
+  m('folders:setAccess', (s) => ({ folderId: s.agentPrivate, members: [s.me] }), 'agentPrivateShut'),
   call('folders'),
   call('folders', () => ({ project: 'Launch' })),
   call('issues'),

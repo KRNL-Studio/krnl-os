@@ -709,22 +709,27 @@ fn folders_leave_out_every_restricted_folder_behind_more_active_runs_than_can_be
     w.ok(&key, "scout", "checkin", json!({}));
     let scout = w.member(&s, "scout");
     let priya = w.person(&s, "Priya", "member");
+    w.set_access(&priya, None, perms("edit", "edit", "edit", "edit", "edit"));
     let admin = w.ui("folders:create", json!({ "projectId": resumeguru, "name": "Admin" }));
     w.ui("folders:setAccess", json!({ "folderId": admin, "members": [priya, scout] }));
-    assert_eq!(
-        w.ok(&key, "scout", "folders", json!({})),
-        json!([{ "id": admin, "path": "Admin", "project": "ResumeGuru", "restricted": true }])
-    );
+    let listed = json!([{ "id": admin, "path": "Admin", "project": "ResumeGuru", "restricted": true }]);
+    assert_eq!(w.ok(&key, "scout", "folders", json!({})), listed);
 
     let now = crate::functions::now_ms();
-    for _ in 0..50 {
+    let run = || {
         w.put(
             Table::Runs,
             json!({ "workspaceId": s.ws, "agentId": scout, "requestedBy": priya, "starterId": priya,
                 "deviceKeyId": key_id, "prompt": "x", "status": "running", "heartbeatAt": now,
                 "expiresAt": now + 86_400_000.0 }),
-        );
+        )
+    };
+    // Priya is let in, so her runs alone leave the folder open while they can all be read.
+    for _ in 0..crate::access::RUNS_READ - 1 {
+        run();
     }
+    assert_eq!(w.ok(&key, "scout", "folders", json!({})), listed);
+    run();
     assert_eq!(w.ok(&key, "scout", "folders", json!({})), json!([]));
 }
 
