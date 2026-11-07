@@ -371,3 +371,19 @@ fn a_split_block_written_on_two_devices_at_once_shows_twice() {
     assert_eq!(blocks.len(), 3);
     assert_eq!(blocks.iter().map(text).collect::<Vec<_>>(), ["Title", "Title", "Title"]);
 }
+
+/// An update that builds on one this device lacks stays out of the document until that one comes.
+#[test]
+fn an_update_without_the_one_it_builds_on_leaves_the_document_incomplete() {
+    let start = base(json!([p("a", "One")]));
+    let y = device(A, &start);
+    let first = edit(&y, |b| set_text(&mut b[0], "One two"));
+    let second = edit(&y, |b| set_text(&mut b[0], "One two three"));
+    let fresh = YDoc::load(B, &[&start, &second]).unwrap();
+    assert!(!fresh.complete());
+    assert_eq!(text(&document_blocks(&fresh.read().doc).unwrap()[0]), "One");
+    fresh.apply(&first).unwrap();
+    assert!(fresh.complete());
+    assert_eq!(text(&document_blocks(&fresh.read().doc).unwrap()[0]), "One two three");
+    assert!(YDoc::load(B, &[&start, &first, &second]).unwrap().complete());
+}

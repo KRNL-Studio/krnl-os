@@ -132,6 +132,12 @@ impl YDoc {
         self.doc.transact_mut().apply_update(update).map_err(|e| YjsError::Update(e.to_string()))
     }
 
+    /// Whether every update applied so far is part of the document. An update that builds on one
+    /// not yet applied (another device's, still on its way) waits inside Yjs, unread, until it comes.
+    pub fn complete(&self) -> bool {
+        !self.doc.transact().has_missing_updates()
+    }
+
     /// The whole state as one update.
     pub fn state(&self) -> Vec<u8> {
         self.doc.transact().encode_state_as_update_v1(&StateVector::default())
