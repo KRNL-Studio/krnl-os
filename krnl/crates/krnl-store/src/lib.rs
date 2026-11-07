@@ -62,6 +62,22 @@ pub struct Write<'c> {
     read: Read<'c>,
     store: &'c Store,
     writes: RefCell<Scopes>,
+    /// What to put back outside the database if the transaction does not commit (`on_rollback`).
+    undo: RefCell<Vec<Box<dyn FnOnce()>>>,
+    committed: std::cell::Cell<bool>,
+}
+
+impl Drop for Write<'_> {
+    /// A transaction that did not commit (its function failed or panicked, or the commit failed)
+    /// takes back what it changed outside the database.
+    fn drop(&mut self) {
+        if !self.committed.get() {
+            for undo in self.undo.take().into_iter().rev() {
+                // One that panics neither stops the rest nor, while a failed write unwinds, aborts.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo)).ok();
+            }
+        }
+    }
 }
 
 impl<'c> std::ops::Deref for Write<'c> {
@@ -82,6 +98,14 @@ impl<'c> Write<'c> {
     /// What this transaction has written so far, by scope and table.
     pub fn writes(&self) -> Scopes {
         self.writes.borrow().clone()
+    }
+
+    /// Run `undo` if this transaction does not commit, for what a write keeps outside the database
+    /// (a total held in memory, say), so a rolled-back write leaves no trace there either. Each runs
+    /// once, the last one asked for first, while the writer lock is still held: so before any other
+    /// write can see what it puts back, and so it must not write to this store itself.
+    pub fn on_rollback(&self, undo: impl FnOnce() + 'static) {
+        self.undo.borrow_mut().push(Box::new(undo));
     }
 
     fn tick(&self) -> Hlc {
@@ -229,12 +253,21 @@ impl Store {
             conn.execute_batch("rollback").ok();
         }
         conn.execute_batch("begin immediate")?;
-        let w =
-            Write { read: Read { conn: &conn, reads: RefCell::default() }, store: self, writes: RefCell::default() };
+        let w = Write {
+            read: Read { conn: &conn, reads: RefCell::default() },
+            store: self,
+            writes: RefCell::default(),
+            undo: RefCell::default(),
+            committed: std::cell::Cell::new(false),
+        };
         match f(&w) {
             Ok(v) => {
-                let writes = w.writes.into_inner();
+                let writes = w.writes.take();
+                // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back
+                // or leaves the transaction for the next write to roll back. Only a WAL hook could
+                // fail after committing, and the store installs none.
                 conn.execute_batch("commit")?;
+                w.committed.set(true);
                 Ok((v, writes))
             }
             Err(e) => {
@@ -493,5 +526,47 @@ mod tests {
         assert!(r.is_err());
         let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn what_a_write_asks_to_undo_runs_only_when_it_does_not_commit_last_first() {
+        let store = Store::open(&temp_db("on-rollback"), &[1u8; 32]).unwrap();
+        let undone = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let note = |what: &'static str| {
+            let undone = std::sync::Arc::clone(&undone);
+            move || undone.lock().unwrap().push(what)
+        };
+        store
+            .write(|w| {
+                w.on_rollback(note("committed"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(undone.lock().unwrap().is_empty());
+        let failed: Result<()> = store.write(|w| {
+            w.on_rollback(note("first"));
+            w.on_rollback(note("second"));
+            bail!("no")
+        });
+        assert!(failed.is_err());
+        assert_eq!(*undone.lock().unwrap(), ["second", "first"]);
+        // A panic inside the write undoes too, and the next write still runs.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.write(|w| -> Result<()> {
+                w.on_rollback(note("panicked"));
+                panic!("in the write")
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(undone.lock().unwrap().last(), Some(&"panicked"));
+        // An undo that panics does not stop the ones asked for before it.
+        let failed: Result<()> = store.write(|w| {
+            w.on_rollback(note("before a panic"));
+            w.on_rollback(|| panic!("in an undo"));
+            bail!("no")
+        });
+        assert!(failed.is_err());
+        assert_eq!(undone.lock().unwrap().last(), Some(&"before a panic"));
+        store.write(|_| Ok(())).unwrap();
     }
 }

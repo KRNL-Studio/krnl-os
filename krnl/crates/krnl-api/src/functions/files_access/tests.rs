@@ -1,0 +1,752 @@
+//! hub/server/files.test.ts (the cases that need no chunked upload route or boards), the canUpload
+//! case of hub/convex/runLevels.test.ts, and the file calls of hub/server/handler.test.ts. Rows the core
+//! has no function for yet are put in the store as today's functions write them, as the TypeScript
+//! tests do. A file is stored as the small-upload route stores one (`storage::record_upload`).
+//!
+//! Left out until their routes or tables are ported: the chunked attachment routes (round trip,
+//! unfinished and expired sessions, chunk order and size, finish re-checks), board media, and the
+//! sweep.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use krnl_core::{AppError, Table};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::functions::world::{person, World};
+use crate::functions::{self as f, now_ms};
+use crate::rpc::Ctx;
+use crate::storage::{self, StorageContext, StorageCredential, UploadRecord};
+use crate::{App, Identity};
+
+const ALL_EDIT: &str = "edit";
+
+fn hex(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+struct Files {
+    w: World,
+    folder: String,
+    doc: String,
+    other_doc: String,
+    viewer: Identity,
+    viewer_id: String,
+    outsider: Identity,
+    foreign_doc: String,
+}
+
+/// files.test.ts `beforeEach`: an owner and a viewer with every level, a project with a folder and
+/// a page in it, a page outside it, and an outsider with a page in a workspace of their own.
+fn files(name: &str) -> Files {
+    let w = World::new(name);
+    let (viewer, viewer_id) = w.join("viewer");
+    let project = w.put(
+        Table::Projects,
+        json!({ "workspaceId": w.ws, "name": "Project", "key": "P", "color": "blue", "status": "active",
+                "nextIssueNumber": 1, "order": 0 }),
+    );
+    let folder = w.put(
+        Table::Folders,
+        json!({ "workspaceId": w.ws, "projectId": project, "name": "Private folder", "order": 0 }),
+    );
+    let page = |ws: &str, by: &str, title: &str, more: Value| {
+        let mut row = json!({ "workspaceId": ws, "title": title, "markdown": "", "createdBy": by, "updatedBy": by,
+                              "updatedAt": now_ms(), "archived": false });
+        row.as_object_mut().unwrap().extend(fields(more));
+        w.put(Table::Docs, row)
+    };
+    let doc = page(&w.ws, &w.me, "Source PDF", json!({ "projectId": project, "folderId": folder }));
+    let other_doc = page(&w.ws, &w.me, "Other doc", json!({}));
+    let outsider = person("outsider");
+    w.ok(&outsider, "users:ensure", json!({}));
+    let foreign_ws = w.ok(&outsider, "workspaces:create", json!({ "name": "Foreign" })).as_str().unwrap().to_owned();
+    let outsider_id = w.ok(&outsider, "workspaces:get", json!({ "workspaceId": foreign_ws }))["me"]["_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let foreign_doc = page(&foreign_ws, &outsider_id, "Foreign doc", json!({}));
+    Files { folder, doc, other_doc, viewer, viewer_id, outsider, foreign_doc, w }
+}
+
+impl Files {
+    fn app(&self) -> &Arc<App> {
+        &self.w.app
+    }
+
+    /// A file stored as the small-upload route stores one, claimed by nothing yet.
+    fn stored(&self, bytes: &[u8], content_type: &str) -> String {
+        let path = format!("file-{}", hex(&format!("{}{}", now_ms(), rand::random::<u64>())));
+        self.app()
+            .store
+            .write(|w| {
+                storage::put_bytes(w, &path, bytes)?;
+                storage::record_upload(
+                    w,
+                    &UploadRecord {
+                        path: path.clone(),
+                        store: "postgres".into(),
+                        key: path.clone(),
+                        workspace_id: self.w.ws.clone(),
+                        owner: self.w.me.clone(),
+                        size: bytes.len() as u64,
+                        sha256: String::new(),
+                        content_type: Some(content_type.into()),
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap()
+    }
+
+    /// files.test.ts `uploaded`: a file attached to the page in the folder, as `who`.
+    fn uploaded(&self, who: &Identity) -> Value {
+        let id = self.stored(b"private binary attachment", "application/pdf");
+        self.w.ok(who, "filesAccess:attach", json!({ "docId": self.doc, "storageId": id, "name": "private.pdf" }))
+    }
+
+    fn path_of(&self, id: &str) -> String {
+        self.app().store.read(|r| Ok(r.get(Table::Storage, id)?.unwrap()["path"].as_str().unwrap().to_owned())).unwrap()
+    }
+
+    /// A link to the file for a caller, as `ctx.storage.getUrl` mints one.
+    fn link(&self, id: &str, context: StorageContext) -> String {
+        storage::public_url(self.app(), &self.path_of(id), Some(id), Some(&context))
+    }
+
+    fn read(&self, who: &Identity, id: &str) -> Value {
+        self.w.ok(who, "filesAccess:read", json!({ "storageId": id }))
+    }
+
+    fn list(&self, who: &Identity, doc: &str) -> Value {
+        self.w.ok(who, "filesAccess:list", json!({ "docId": doc }))
+    }
+
+    fn restrict(&self, members: Option<Vec<&str>>) {
+        let to = members.map_or(Value::Null, |m| json!(m));
+        self.app()
+            .store
+            .write(|w| {
+                let mut patch = Doc::new();
+                patch.insert("restrictedTo".into(), to.clone());
+                if to.is_null() {
+                    // Convex's `patch` with undefined takes the field off.
+                    w.conn().execute(
+                        "update folders set doc = json_remove(doc, '$.restrictedTo') where id = ?1",
+                        [&self.folder],
+                    )?;
+                    return Ok(());
+                }
+                w.patch(Table::Folders, &self.folder, patch).map(|_| ())
+            })
+            .unwrap();
+    }
+
+    fn count(&self, table: &str) -> i64 {
+        assert!(["fileChunks", "_storage", "docMedia"].contains(&table));
+        self.app()
+            .store
+            .read(|r| Ok(r.conn().query_row(&format!("select count(*) from {table}"), [], |row| row.get(0))?))
+            .unwrap()
+    }
+}
+
+struct Got {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Got {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+/// GET a link, as a browser follows one, with a `range` if given.
+async fn get(app: &Arc<App>, url: &str, range: Option<&str>) -> Got {
+    let at = url.find("/api/").map_or(url, |i| &url[i..]);
+    let mut req = Request::builder().uri(at);
+    if let Some(range) = range {
+        req = req.header(header::RANGE, range);
+    }
+    let answer = storage::serve_file(State(app.clone()), req.body(Body::empty()).unwrap()).await;
+    let status = answer.status();
+    let headers = answer.headers().clone();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap().to_vec();
+    Got { status, headers, body }
+}
+
+async fn download(f: &Files, url: &str) -> Got {
+    get(f.app(), url, None).await
+}
+
+fn me(f: &Files) -> StorageContext {
+    storage::context_for(&f.w.owner)
+}
+
+fn url_of(v: &Value) -> &str {
+    v["url"].as_str().unwrap()
+}
+
+/// The link's query with `key` set to `value`.
+fn with(url: &str, key: &str, value: &str) -> String {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut parts: Vec<String> =
+        query.split('&').filter(|p| !p.is_empty() && p.split_once('=').unwrap().0 != key).map(str::to_owned).collect();
+    parts.push(format!("{key}={value}"));
+    format!("{path}?{}", parts.join("&"))
+}
+
+// TS: files.test.ts:104
+#[tokio::test]
+async fn one_reader_gets_the_same_file_link_within_a_window_so_the_browser_can_reuse_it() {
+    let f = files("same-link");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+    let context = StorageContext {
+        identity: None,
+        credential: Some(StorageCredential { token_hash: "h".into(), agent: "a".into(), mcp: false, grant: None }),
+    };
+    let first = f.link(id, context.clone());
+    assert_eq!(f.link(id, context), first);
+    let token = first.split("token=").nth(1).unwrap();
+    let payload: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').next().unwrap()).unwrap()).unwrap();
+    let exp = payload["exp"].as_f64().unwrap();
+    assert_eq!(exp % (5.0 * 60_000.0), 0.0);
+    assert!(exp - now_ms() > storage::DOWNLOAD_TTL_MS as f64 - 1000.0);
+}
+
+// TS: files.test.ts:86, the download half: the bytes, cached by this browser only and never past
+// the link's expiry, sent as an attachment; and ranges (files-r2.test.ts:397).
+#[tokio::test]
+async fn a_download_sends_the_bytes_privately_and_whole_or_in_a_range() {
+    let f = files("download");
+    let file = f.uploaded(&f.w.owner);
+    let url = url_of(&file);
+    assert_eq!(file["name"], json!("private.pdf"));
+    assert_eq!(file["contentType"], json!("application/pdf"));
+    assert_eq!(file["size"], json!(25));
+    let got = download(&f, url).await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.body, b"private binary attachment");
+    let cache = got.headers[header::CACHE_CONTROL].to_str().unwrap();
+    let age: u64 = cache.strip_prefix("private, max-age=").unwrap().parse().unwrap();
+    assert!(age > 0 && age <= 600, "{cache}");
+    assert_eq!(
+        got.headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"private.pdf\"; filename*=UTF-8''private.pdf"
+    );
+    assert_eq!(got.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(got.headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(got.headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(got.headers[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(got.headers[header::CONTENT_LENGTH], "25");
+
+    let part = get(f.app(), url, Some("bytes=8-13")).await;
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.body, b"binary");
+    assert_eq!(part.headers[header::CONTENT_RANGE], "bytes 8-13/25");
+    assert_eq!(part.headers[header::CONTENT_LENGTH], "6");
+    let tail = get(f.app(), url, Some("bytes=-10")).await;
+    assert_eq!(tail.body, b"attachment");
+    let past = get(f.app(), url, Some("bytes=25-")).await;
+    assert_eq!(past.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(past.headers[header::CONTENT_RANGE], "bytes */25");
+    assert_eq!(past.headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(past.body.is_empty());
+    // A range this parser does not read is the whole file.
+    assert_eq!(get(f.app(), url, Some("bytes=0-1,4-5")).await.status, StatusCode::OK);
+
+    // An image is shown in place; a name with letters outside ASCII is kept in filename*.
+    let image = f.stored(&[1, 2, 3], "image/png");
+    let shown =
+        f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": image, "name": "Café 🎉.png" }));
+    let got = download(&f, url_of(&shown)).await;
+    assert_eq!(got.body, [1, 2, 3]);
+    assert_eq!(
+        got.headers[header::CONTENT_DISPOSITION],
+        "inline; filename=\"Caf_ __.png\"; filename*=UTF-8''Caf%C3%A9%20%F0%9F%8E%89.png"
+    );
+    // An empty file is a 200 with no bytes.
+    let empty = f.stored(&[], "text/plain");
+    let empty = f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": empty, "name": "e" }));
+    let got = download(&f, url_of(&empty)).await;
+    assert_eq!((got.status, got.body.len()), (StatusCode::OK, 0));
+    assert_eq!(got.headers[header::CONTENT_LENGTH], "0");
+}
+
+// TS: files-r2.test.ts:397
+#[test]
+fn byte_ranges_read_as_today() {
+    use storage::{byte_range, ByteRange::*};
+    let part = |start, end| Part { start, end };
+    assert_eq!(byte_range(None, 10), Whole);
+    assert_eq!(byte_range(Some("bytes=0-3"), 10), part(0, 3));
+    assert_eq!(byte_range(Some("bytes=4-"), 10), part(4, 9));
+    assert_eq!(byte_range(Some("bytes=-4"), 10), part(6, 9));
+    assert_eq!(byte_range(Some("bytes=-40"), 10), part(0, 9));
+    assert_eq!(byte_range(Some("bytes=5-100"), 10), part(5, 9));
+    assert_eq!(byte_range(Some("bytes=10-"), 10), Unsatisfiable);
+    assert_eq!(byte_range(Some("bytes=6-2"), 10), Unsatisfiable);
+    assert_eq!(byte_range(Some("bytes=-0"), 10), Unsatisfiable);
+    assert_eq!(byte_range(Some(" bytes=1-2 "), 10), part(1, 2));
+    assert_eq!(byte_range(Some("bytes=-"), 10), Whole);
+    assert_eq!(byte_range(Some("bytes=0-1"), 0), Unsatisfiable);
+    assert_eq!(byte_range(Some("bytes=a-1"), 10), Whole);
+    assert_eq!(byte_range(Some("bytes=0-99999999999999999999999"), 10), part(0, 9));
+}
+
+// TS: files.test.ts:118
+#[tokio::test]
+async fn unsigned_urls_token_alteration_expired_links_and_links_for_another_path_fail_closed() {
+    let f = files("fail-closed");
+    let file = f.uploaded(&f.w.owner);
+    let url = url_of(&file).to_owned();
+    let refused = |got: Got, why: &str| {
+        assert_eq!(got.status, StatusCode::FORBIDDEN);
+        assert_eq!(got.json(), json!({ "error": why }));
+        assert_eq!(got.headers[header::CACHE_CONTROL], "private, no-store");
+    };
+    refused(download(&f, url.split('?').next().unwrap()).await, "Invalid download link");
+    refused(download(&f, &with(&url, "storageId", "some-other-id")).await, "Download link expired");
+    let token = url.split("token=").nth(1).unwrap();
+    let (payload, _) = token.split_once('.').unwrap();
+    refused(download(&f, &with(&url, "token", &format!("{payload}.forged"))).await, "Invalid download link");
+    refused(download(&f, &with(&url, "token", &format!("{payload}.a.b"))).await, "Invalid download link");
+    refused(download(&f, &with(&url, "token", &"x".repeat(8001))).await, "Invalid download link");
+    let mut signed: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    let resign = |signed: &Value| {
+        let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(signed).unwrap());
+        format!("{p}.{}", storage::sign(&f.app().secrets.topic, "download", &p))
+    };
+    signed["exp"] = json!(now_ms() - 1.0);
+    refused(download(&f, &with(&url, "token", &resign(&signed))).await, "Download link expired");
+    signed["exp"] = json!(now_ms() + storage::DOWNLOAD_TTL_MS as f64 * 3.0);
+    refused(download(&f, &with(&url, "token", &resign(&signed))).await, "Download link expired");
+    // Another path with this link's token.
+    let elsewhere = url.replacen(&f.path_of(file["storageId"].as_str().unwrap()), "another-path", 1);
+    refused(download(&f, &elsewhere).await, "Download link expired");
+    // A link signed with another secret.
+    let other = URL_SAFE_NO_PAD.encode(b"{}");
+    let forged = format!("{other}.{}", storage::sign(b"some other secret", "download", &other));
+    refused(download(&f, &with(&url, "token", &forged)).await, "Invalid download link");
+    // The link itself still works.
+    assert_eq!(download(&f, &url).await.status, StatusCode::OK);
+}
+
+// TS: files.test.ts:135
+#[tokio::test]
+async fn a_previously_minted_url_stops_working_after_folder_or_workspace_access_is_revoked() {
+    let f = files("revoked");
+    let file = f.uploaded(&f.viewer);
+    let id = file["storageId"].as_str().unwrap();
+    let url = f.link(id, storage::context_for(&f.viewer));
+    assert_eq!(download(&f, &url).await.status, StatusCode::OK);
+    f.restrict(Some(vec![]));
+    let got = download(&f, &url).await;
+    assert_eq!((got.status, got.json()), (StatusCode::FORBIDDEN, json!({ "error": "No access to that file" })));
+    assert_eq!(f.read(&f.viewer, id), Value::Null);
+    f.restrict(None);
+    assert_eq!(download(&f, &url).await.status, StatusCode::OK);
+    f.w.patch(Table::Members, &f.viewer_id, json!({ "removed": true }));
+    let got = download(&f, &url).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (StatusCode::FORBIDDEN, json!({ "error": "No access to that workspace", "code": "forbidden" }))
+    );
+}
+
+// TS: files.test.ts:145, without the board half (boards are not in the core yet).
+#[tokio::test]
+async fn attachment_bytes_cannot_cross_workspaces_or_be_rebound_to_another_document() {
+    let f = files("rebound");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    assert_eq!(f.read(&f.outsider, id), Value::Null);
+    let steal = |who: &Identity, doc: &str| {
+        f.w.refused(who, "filesAccess:attach", json!({ "docId": doc, "storageId": id, "name": "steal.pdf" }))
+    };
+    assert_eq!(steal(&f.outsider, &f.foreign_doc), "This file belongs to another attachment");
+    assert_eq!(steal(&f.w.owner, &f.other_doc), "This file belongs to another attachment");
+    // The same page again gives the attachment it has, without a second claim.
+    let again = f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": id, "name": "new.pdf" }));
+    assert_eq!(again["name"], json!("private.pdf"));
+    assert_eq!(f.count("docMedia"), 1);
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+    // The outsider's own link to it is refused too.
+    let theirs = f.link(id, storage::context_for(&f.outsider));
+    let got = download(&f, &theirs).await;
+    assert_eq!(got.json(), json!({ "error": "No access to that workspace", "code": "forbidden" }));
+}
+
+// TS: files.test.ts:155
+#[tokio::test]
+async fn an_editor_can_remove_an_attachment_the_page_no_longer_shows_and_its_bytes_go_with_it() {
+    let f = files("detach");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let detach =
+        |who: &Identity, doc: &str| f.w.call(who, "filesAccess:detach", json!({ "docId": doc, "storageId": id }));
+    let refused = |r: Result<Value, AppError>| r.unwrap_err().to_string();
+    // The page still shows the file: removing it would break the page.
+    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
+    assert_eq!(refused(detach(&f.w.owner, &f.doc)), "The page still shows this file. Remove it from the page first.");
+    let block = json!([{ "type": "file", "props": { "url": format!("https://x/api/storage/p?storageId={id}") } }]);
+    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "No file here now", "blocks": block }));
+    assert_eq!(refused(detach(&f.w.owner, &f.doc)), "The page still shows this file. Remove it from the page first.");
+    f.w.patch(Table::Docs, &f.doc, json!({ "blocks": [] }));
+    assert_eq!(refused(detach(&f.outsider, &f.doc)), "No access to that workspace");
+    assert_eq!(refused(detach(&f.w.owner, &f.other_doc)), "That file is not attached to this page");
+    assert_eq!(detach(&f.w.owner, &f.doc).unwrap(), Value::Null);
+    assert_eq!(f.list(&f.w.owner, &f.doc), json!([]));
+    assert_eq!(f.read(&f.w.owner, id), Value::Null);
+    assert_ne!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+    assert_eq!((f.count("fileChunks"), f.count("_storage"), f.count("docMedia")), (0, 0, 0));
+}
+
+// TS: files.test.ts:171
+#[tokio::test]
+async fn a_file_an_older_revision_shows_leaves_the_page_but_stays_readable_so_the_revision_still_opens() {
+    let f = files("revision");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let detach = || f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    f.w.put(
+        Table::DocRevisions,
+        json!({ "docId": f.doc, "workspaceId": f.w.ws, "revision": 1, "markdown": format!("See ![](atlas://file/{id})"),
+                "createdBy": f.w.me, "createdAt": now_ms(), "kind": "edit" }),
+    );
+    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "The image is gone from the page now" }));
+    assert_eq!(detach().unwrap(), Value::Null);
+    // Off the page's attachment list, but the revision's image still loads.
+    assert_eq!(f.list(&f.w.owner, &f.doc), json!([]));
+    assert_eq!(f.read(&f.w.owner, id)["storageId"], json!(id));
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+    // Removing it again says it is not attached.
+    assert_eq!(detach().unwrap_err().to_string(), "That file is not attached to this page");
+}
+
+// TS: filesAccess.ts:159: past 2000 revisions read, the file is kept rather than risk one not read.
+#[test]
+fn a_page_with_more_revisions_than_are_read_keeps_the_file() {
+    let f = files("revision-cap");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    f.app()
+        .store
+        .write(|w| {
+            for revision in 1..=2000 {
+                w.insert(
+                    Table::DocRevisions,
+                    fields(json!({ "docId": f.doc, "workspaceId": f.w.ws, "revision": revision, "markdown": "plain",
+                                   "createdBy": f.w.me, "createdAt": now_ms(), "kind": "edit" })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let uses = |doc: &str| f.app().store.read(|r| Ok(revision_uses(r, doc, id)?)).unwrap();
+    assert!(uses(&f.doc));
+    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 2000", [])?)).unwrap();
+    assert!(!uses(&f.doc));
+    assert!(!uses(&f.other_doc));
+}
+
+// TS: files.test.ts:233, without the upload link half (tests/storage.rs has it).
+#[tokio::test]
+async fn unattached_uploads_stay_private_and_attachment_names_cannot_inject_headers() {
+    let f = files("legacy");
+    let id = f.stored(b"small", "application/octet-stream");
+    let url = f.link(&id, me(&f));
+    let got = download(&f, &url).await;
+    assert_eq!((got.status, got.json()), (StatusCode::FORBIDDEN, json!({ "error": "No access to that file" })));
+    assert_eq!(f.read(&f.w.owner, &id), Value::Null);
+    let file = f.w.ok(
+        &f.w.owner,
+        "filesAccess:attach",
+        json!({ "docId": f.doc, "storageId": id, "name": "../bad\r\n\"name.pdf" }),
+    );
+    assert_eq!(file["name"], json!(".._bad__\"name.pdf"));
+    let got = download(&f, &url).await;
+    assert_eq!(got.status, StatusCode::OK);
+    let disposition = got.headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert_eq!(disposition, "attachment; filename=\".._bad___name.pdf\"; filename*=UTF-8''.._bad__%22name.pdf");
+    // A blank name is "attachment".
+    assert_eq!(attachment_name(" \u{feff} "), "attachment");
+    // A control character is replaced before the name is trimmed, as today's backend does.
+    assert_eq!(attachment_name(" \t"), "_");
+    assert_eq!(attachment_name(&"é".repeat(300)).chars().count(), 240);
+    assert_eq!(attachment_name(&format!("{}🎉", "a".repeat(239))), "a".repeat(239));
+}
+
+// TS: files.test.ts:281 (the rollback half is storage.rs's), and attach's own refusals.
+#[test]
+fn attach_refuses_an_old_large_or_missing_upload_and_an_archived_or_foreign_page() {
+    let f = files("attach");
+    let attach = |who: &Identity, doc: &str, id: &str| {
+        f.w.call(who, "filesAccess:attach", json!({ "docId": doc, "storageId": id, "name": "a.pdf" }))
+            .map_err(|e| e.to_string())
+    };
+    let missing = krnl_core::new_id(Table::Storage);
+    assert_eq!(attach(&f.w.owner, &f.doc, &missing).unwrap_err(), "No valid recent upload");
+    let old = f.stored(b"old", "application/pdf");
+    f.w.backdate(Table::Storage, &old, 60.0 * 60_000.0 + 1000.0);
+    assert_eq!(attach(&f.w.owner, &f.doc, &old).unwrap_err(), "No valid recent upload");
+    let large = f.stored(b"large", "application/pdf");
+    f.app()
+        .store
+        .write(|w| {
+            Ok(w.conn()
+                .execute("update _storage set doc = json_set(doc, '$.size', 104857601) where id = ?1", [&large])?)
+        })
+        .unwrap();
+    assert_eq!(attach(&f.w.owner, &f.doc, &large).unwrap_err(), "No valid recent upload");
+    let id = f.stored(b"fresh", "application/pdf");
+    assert_eq!(attach(&f.outsider, &f.doc, &id).unwrap_err(), "No access to that workspace");
+    assert_eq!(attach(&f.w.owner, &krnl_core::new_id(Table::Docs), &id).unwrap_err(), "No such document");
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "archived": true }));
+    assert_eq!(attach(&f.w.owner, &f.other_doc, &id).unwrap_err(), "No such document");
+    f.restrict(Some(vec![&f.w.me]));
+    assert_eq!(attach(&f.viewer, &f.doc, &id).unwrap_err(), "No edit access to that document");
+    assert_eq!(f.w.refused(&f.viewer, "filesAccess:list", json!({ "docId": f.doc })), "No access to that document");
+    assert_eq!(f.list(&f.outsider, &f.doc), json!([]));
+    assert_eq!(f.list(&f.w.owner, &krnl_core::new_id(Table::Docs)), json!([]));
+    let file = attach(&f.w.owner, &f.doc, &id).unwrap();
+    assert_eq!(f.list(&f.w.owner, &f.doc), json!([file]));
+    // The page was touched by the attachment.
+    let doc = f.w.app.store.read(|r| Ok(r.get(Table::Docs, &f.doc)?.unwrap())).unwrap();
+    assert_eq!(doc["updatedBy"], json!(f.w.me));
+}
+
+// TS: files.test.ts:339, without the export and the upload route.
+#[tokio::test]
+async fn archived_attachment_bytes_stay_readable_under_their_current_document_acl() {
+    let f = files("archived");
+    let file = f.uploaded(&f.viewer);
+    let id = file["storageId"].as_str().unwrap();
+    let url = f.link(id, storage::context_for(&f.viewer));
+    f.w.patch(Table::Docs, &f.doc, json!({ "archived": true }));
+    let got = download(&f, &url).await;
+    assert_eq!((got.status, got.body.as_slice()), (StatusCode::OK, b"private binary attachment".as_slice()));
+    let metadata = f.read(&f.viewer, id);
+    assert_eq!((metadata["storageId"].as_str(), metadata["name"].as_str()), (Some(id), Some("private.pdf")));
+    assert_eq!(f.list(&f.viewer, &f.doc)[0]["storageId"], json!(id));
+    // But no new file is attached to it, nor one taken off.
+    let fresh = f.stored(b"x", "text/plain");
+    let refused =
+        f.w.refused(&f.viewer, "filesAccess:attach", json!({ "docId": f.doc, "storageId": fresh, "name": "n" }));
+    assert_eq!(refused, "No such document");
+    // Archival is not an authorization grant: later folder exclusion revokes the old URL and public
+    // metadata exactly as it does for an active document.
+    f.restrict(Some(vec![]));
+    assert_eq!(download(&f, &url).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(f.read(&f.viewer, id), Value::Null);
+}
+
+/// files.test.ts:292: a device key with an agent on it, holding a running run started by the viewer.
+struct Device {
+    key_hash: String,
+    run_hash: String,
+    agent: String,
+    key: String,
+    run: String,
+}
+
+fn device(f: &Files, level: &str) -> Device {
+    let key_hash = hex("device-secret");
+    let run_hash = hex(&format!("run-secret-{level}"));
+    let key = f.w.put(
+        Table::ApiKeys,
+        json!({ "workspaceId": f.w.ws, "label": "Device", "tokenHash": key_hash, "hint": "test",
+                "perms": crate::access::Perms::ALL_EDIT, "createdBy": f.w.me, "revoked": false }),
+    );
+    let agent = f.w.put(
+        Table::Members,
+        json!({ "workspaceId": f.w.ws, "kind": "agent", "name": "agent@test", "role": "member",
+                "agent": { "runtime": "local", "createdBy": f.w.me, "keyId": key } }),
+    );
+    f.w.put(
+        Table::Grants,
+        json!({ "workspaceId": f.w.ws, "memberId": agent,
+                "perms": { "chat": ALL_EDIT, "issues": ALL_EDIT, "docs": ALL_EDIT, "boards": ALL_EDIT, "agents": ALL_EDIT } }),
+    );
+    let run = f.w.put(
+        Table::Runs,
+        json!({ "workspaceId": f.w.ws, "agentId": agent, "requestedBy": f.viewer_id, "starterId": f.viewer_id,
+                "accountableStarterIds": [f.viewer_id], "deviceKeyId": key, "prompt": "Read source",
+                "status": "running", "heartbeatAt": now_ms(), "tokenHash": run_hash, "releaseHash": hex("release"),
+                "heldOn": key, "foreignHold": true, "expiresAt": now_ms() + 60_000.0, "level": level }),
+    );
+    Device { key_hash, run_hash, agent, key, run }
+}
+
+fn as_agent(token_hash: &str, agent: &str) -> StorageContext {
+    StorageContext {
+        identity: None,
+        credential: Some(StorageCredential {
+            token_hash: token_hash.into(),
+            agent: agent.into(),
+            mcp: false,
+            grant: None,
+        }),
+    }
+}
+
+// TS: files.test.ts:291
+#[tokio::test]
+async fn device_and_run_credentials_revalidate_revoked_keys_and_preserve_the_current_run_seal() {
+    let f = files("credentials");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let d = device(&f, "edit");
+    f.restrict(Some(vec![&f.viewer_id, &d.agent]));
+    let device_url = f.link(id, as_agent(&d.key_hash, "agent@test"));
+    let run_url = f.link(id, as_agent(&d.run_hash, ""));
+    assert_eq!(download(&f, &device_url).await.status, StatusCode::OK);
+    assert_eq!(download(&f, &run_url).await.status, StatusCode::OK);
+    let other = download(&f, &f.link(id, as_agent(&d.run_hash, "other-agent"))).await;
+    assert_eq!(other.status, StatusCode::FORBIDDEN);
+    // Agent remains listed, but its current run starter is excluded: neither key nor run token can
+    // shed that narrowing by following an already-issued URL.
+    f.restrict(Some(vec![&d.agent]));
+    assert_eq!(download(&f, &device_url).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(download(&f, &run_url).await.status, StatusCode::FORBIDDEN);
+    f.restrict(Some(vec![&f.viewer_id, &d.agent]));
+    f.w.patch(Table::Runs, &d.run, json!({ "status": "done", "endedAt": now_ms(), "releasedAt": now_ms() }));
+    assert_eq!(download(&f, &device_url).await.status, StatusCode::OK);
+    let ended = download(&f, &run_url).await;
+    assert_eq!(
+        (ended.status, ended.json()),
+        (
+            StatusCode::FORBIDDEN,
+            json!({ "error": "This run has ended; its token no longer works", "code": "unauthorized" })
+        )
+    );
+    f.w.patch(Table::ApiKeys, &d.key, json!({ "revoked": true }));
+    assert_eq!(download(&f, &device_url).await.status, StatusCode::FORBIDDEN);
+}
+
+// TS: files.test.ts:317. An OAuth connection needs the core's public MCP address, which it does not
+// have yet (KOB-325), so its links fail closed for now.
+#[tokio::test]
+async fn an_oauth_download_link_fails_closed_until_the_core_serves_mcp() {
+    let f = files("oauth");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let user = f.app().store.read(|r| r.get(Table::Members, &f.viewer_id)).unwrap().unwrap()["userId"].clone();
+    let grant = f.w.put(
+        Table::McpGrants,
+        json!({ "clientId": "test-client", "userId": user, "memberId": f.viewer_id, "workspaceId": f.w.ws,
+                "scope": "read", "resource": "https://atlas.test/api/mcp", "createdAt": now_ms() }),
+    );
+    f.w.put(
+        Table::McpTokens,
+        json!({ "tokenHash": hex("oauth-token"), "grantId": grant, "kind": "access",
+                "expiresAt": now_ms() + 60_000.0, "family": "test-family" }),
+    );
+    let context = StorageContext {
+        identity: None,
+        credential: Some(StorageCredential {
+            token_hash: hex("oauth-token"),
+            agent: String::new(),
+            mcp: true,
+            grant: None,
+        }),
+    };
+    let got = download(&f, &f.link(id, context)).await;
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(got.json(), json!({ "error": "Attachment request failed" }));
+    let granted = StorageContext {
+        identity: None,
+        credential: Some(StorageCredential {
+            token_hash: hex("device-secret"),
+            agent: "agent@test".into(),
+            mcp: false,
+            grant: Some(hex("grant")),
+        }),
+    };
+    assert_ne!(download(&f, &f.link(id, granted)).await.status, StatusCode::OK);
+}
+
+// TS: runLevels.test.ts:122
+#[test]
+fn a_chat_run_cannot_upload_files_from_its_device_an_edit_run_can() {
+    let f = files("run-levels");
+    let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+    let can = |hash: &str| {
+        let ctx = Ctx::new(f.app(), &nobody);
+        let credential =
+            StorageCredential { token_hash: hash.into(), agent: "agent@test".into(), mcp: false, grant: None };
+        f.app().store.read(|r| Ok(can_upload(&ctx, r, &f.other_doc, Some(&credential)))).unwrap()
+    };
+    let chat = device(&f, "chat");
+    assert!(
+        matches!(can(&chat.run_hash), Err(AppError::App { code: "forbidden", message }) if message == CHAT_NO_FILES)
+    );
+    f.w.patch(Table::Runs, &chat.run, json!({ "status": "done", "endedAt": now_ms(), "releasedAt": now_ms() }));
+    let run_hash = hex("run-secret-edit");
+    f.w.put(
+        Table::Runs,
+        json!({ "workspaceId": f.w.ws, "agentId": chat.agent, "requestedBy": f.viewer_id, "starterId": f.viewer_id,
+                "accountableStarterIds": [f.viewer_id], "deviceKeyId": chat.key, "prompt": "Attach the chart",
+                "status": "running", "heartbeatAt": now_ms(), "tokenHash": run_hash, "releaseHash": hex("release-2"),
+                "heldOn": chat.key, "foreignHold": true, "level": "edit" }),
+    );
+    assert_eq!(can(&run_hash).unwrap(), (f.w.ws.clone(), chat.agent.clone()));
+    // The device key itself, with no run, may upload where its agent may edit.
+    assert_eq!(can(&chat.key_hash).unwrap(), (f.w.ws.clone(), chat.agent.clone()));
+}
+
+// TS: handler.test.ts:201-223: read and list are the UI's; authorize and canUpload are the server's.
+#[test]
+fn read_and_list_are_public_and_authorize_is_not() {
+    let f = files("public");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    assert_eq!(f.read(&f.w.owner, id), file);
+    assert_eq!(f.list(&f.w.owner, &f.doc), json!([file]));
+    for path in ["filesAccess:authorize", "filesAccess:canUpload"] {
+        assert!(["query", "mutation", "action"].iter().all(|k| f::find(path, k).is_none()), "{path}");
+    }
+    // Someone signed in as no one reads nothing.
+    let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+    assert_eq!(f.read(&nobody, id), Value::Null);
+    // The link a read gives carries who read it, and nothing else.
+    let token = url_of(&file).split("token=").nth(1).unwrap();
+    let payload: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').next().unwrap()).unwrap()).unwrap();
+    assert_eq!(payload["identity"], json!({ "issuer": "test", "subject": "rohit", "tokenIdentifier": "test|rohit" }));
+    assert!(payload.get("credential").is_none());
+}
+
+// TS: lib/media.ts:4. Every media table the core has is read through its by_storageId index; one it
+// lacks fails here once it is added without that index.
+#[test]
+fn every_media_table_the_core_has_is_claimed_through_its_storage_index() {
+    let f = files("media-tables");
+    for name in MEDIA_TABLES {
+        if let Some(table) = Table::ALL.into_iter().find(|t| t.name() == name) {
+            assert!(Index::get(table, "by_storageId").is_ok(), "{name} has no by_storageId index");
+        }
+    }
+    let id = f.uploaded(&f.w.owner)["storageId"].as_str().unwrap().to_owned();
+    let claims = f.app().store.read(|r| Ok(claims_of(r, &id)?)).unwrap();
+    assert_eq!((claims.doc_media.len(), claims.count), (1, 1));
+    // A second claim on the same file makes it no one's: it fails closed.
+    f.w.put(
+        Table::DocMedia,
+        json!({ "docId": f.other_doc, "workspaceId": f.w.ws, "storageId": id, "createdBy": f.w.me, "name": "copy",
+                "size": 1, "contentType": "text/plain" }),
+    );
+    assert_eq!(f.read(&f.w.owner, &id), Value::Null);
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    assert_eq!(f.app().store.read(|r| Ok(authorize(&ctx, r, &id, None)?)).unwrap(), None);
+}

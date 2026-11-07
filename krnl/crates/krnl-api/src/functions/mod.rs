@@ -40,6 +40,7 @@ mod doc_mentions;
 mod doc_move_in;
 mod docs;
 mod docs_node;
+pub(crate) mod files_access;
 mod folders;
 mod history;
 mod history_web;
@@ -122,6 +123,7 @@ const MODULES: &[Functions] = &[
     channels::FUNCTIONS,
     chat::FUNCTIONS,
     docs::FUNCTIONS,
+    files_access::FUNCTIONS,
     folders::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,

@@ -87,6 +87,7 @@ mod client_errors;
 mod databases;
 mod device_sign_ins;
 mod docs;
+mod files_access;
 mod history;
 mod import;
 mod inbox;
@@ -152,6 +153,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &device_sign_ins::SCHEMA,
     &docs::SCHEMA,
     &run_issues::SCHEMA,
+    &files_access::SCHEMA,
     &databases::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
