@@ -640,11 +640,16 @@ fn a_database_is_filed_like_a_page_and_its_row_pages_go_with_it() {
     w.file(p, "database", &database, Some(&open)).unwrap();
     assert_eq!(w.l.row(Table::Databases, &database)["folderId"], open.as_str());
     assert!(reads_page());
-    // A member cannot change who sees it; an owner can, and its row page goes with it.
-    match w.file(p, "database", &database, Some(&closed)) {
-        Err(AppError::App { message, .. }) => assert_eq!(message, ASK_AN_ADMIN),
+    // A member cannot change who sees it, nor file it where she cannot see; an owner can, and its row page
+    // goes with it.
+    let shared = w.make(o, &w.res, None, "Shared");
+    w.set_access(&shared, json!([w.rohit_id, w.priya_id]));
+    let refused = |folder: &str| match w.file(p, "database", &database, Some(folder)) {
+        Err(AppError::App { message, .. }) => message,
         other => panic!("not refused: {other:?}"),
-    }
+    };
+    assert_eq!(refused(&shared), ASK_AN_ADMIN);
+    assert_eq!(refused(&closed), "No such folder");
     w.file(o, "database", &database, Some(&closed)).unwrap();
     assert!(!reads_page());
     w.file(o, "database", &database, None).unwrap();
