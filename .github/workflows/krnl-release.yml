@@ -159,10 +159,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Blacksmith's Mac, as GitHub's own runners are refused while the organisation's billing is stuck
+  # (6 Nov 2026). Its Macs are all Apple silicon: the Intel half of the app is cross-compiled, as it
+  # already was on GitHub's Apple silicon Mac.
   mac:
     name: build (mac)
     needs: ui
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     # By ID, as on Linux.
     outputs:
       packages: ${{ steps.packages.outputs.artifact-id }}
@@ -291,15 +294,17 @@ jobs:
           path: shots/
           if-no-files-found: warn
 
-  # The .dmg on a clean Mac of each kind: Apple silicon, then Intel.
+  # The .dmg on a clean Mac, once for each half of the app: Apple silicon natively, then Intel. Blacksmith
+  # has no Intel Mac, so the Intel half runs under Rosetta on its Apple silicon Mac: the same Intel
+  # code a real Intel Mac runs, translated, which checks the half is there, is built for Intel and opens.
   open-mac:
-    name: open (dmg, ${{ matrix.os }})
+    name: open (dmg, ${{ matrix.arch }})
     needs: mac
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+        arch: [arm64, x86_64]
+    runs-on: blacksmith-6vcpu-macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -324,6 +329,8 @@ jobs:
           merge-multiple: true
       - name: Install the .dmg into Applications
         id: install
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           # The artifact keeps the folders below what its paths share: bundle/dmg/ and bundle/macos/.
           dmg=$(find packages -name '*.dmg')
@@ -356,16 +363,26 @@ jobs:
           echo "this Mac: $(uname -m); the app holds: $(lipo -archs "$app/Contents/MacOS/$exe")"
           codesign --verify --deep --strict "$app"
           codesign -dv "$app" 2>&1
-          echo "bin=$app/Contents/MacOS/$exe" >> "$GITHUB_OUTPUT"
+          bin="$app/Contents/MacOS/$exe"
+          if [ "$ARCH" = x86_64 ]; then
+            # Rosetta, if this Mac lacks it (its license is Apple's usual one for Rosetta).
+            arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+            # The app's Intel half, under Rosetta. exec keeps the app the process smoke.mjs started.
+            printf '#!/bin/sh\nexec arch -x86_64 "%s" "$@"\n' "$bin" > "$RUNNER_TEMP/intel-app"
+            chmod +x "$RUNNER_TEMP/intel-app"
+            bin="$RUNNER_TEMP/intel-app"
+            echo "opening the app's Intel half under Rosetta"
+          fi
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Open the app
         env:
           BIN: ${{ steps.install.outputs.bin }}
-          SHOT: shots/dmg-${{ matrix.os }}.png
+          SHOT: shots/dmg-${{ matrix.arch }}.png
         run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shot-dmg-${{ matrix.os }}
+          name: shot-dmg-${{ matrix.arch }}
           path: shots/
           if-no-files-found: warn
 
@@ -402,9 +419,9 @@ jobs:
           if-no-files-found: warn
 
   update-mac:
-    name: update (app, macos-15)
+    name: update (app, blacksmith-6vcpu-macos-15)
     needs: mac
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -417,7 +434,11 @@ jobs:
         with:
           name: update-test-mac
           path: ${{ runner.temp }}/update-test
+      # Blacksmith's Mac is a CI runner with nothing else on it; the test checks its keychain holds no
+      # KRNL OS entry before it starts.
       - name: Update test
+        env:
+          UPDATE_TEST_CI_MAC: '1'
         run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
       - uses: actions/upload-artifact@v4
         if: always()
