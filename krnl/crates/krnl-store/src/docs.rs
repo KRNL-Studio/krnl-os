@@ -218,6 +218,7 @@ pub struct Tracked<'r, 'c> {
     read: &'r Read<'c>,
     table: Table,
     pinned: bool,
+    stopped: bool,
 }
 
 pub(crate) enum Rows<'r, 'c> {
@@ -229,16 +230,31 @@ pub(crate) enum Rows<'r, 'c> {
 
 impl<'r, 'c> Tracked<'r, 'c> {
     pub(crate) fn new(read: &'r Read<'c>, table: Table, pinned: bool, rows: Rows<'r, 'c>) -> Self {
-        Tracked { rows, read, table, pinned }
+        Tracked { rows, read, table, pinned, stopped: false }
+    }
+
+    /// Ends the walk on an error, kept on the read it belongs to, which then fails with it: the
+    /// caller sees the walk end, and its read or write does not stand (`Store::read_tracked`,
+    /// `Store::write_tracked`).
+    fn stop(&mut self, e: anyhow::Error) -> Option<Doc> {
+        let e = e.context(format!("reading {}", self.table.name()));
+        tracing::error!("{e:#}");
+        self.read.walk_failed(e);
+        self.stopped = true;
+        None
     }
 }
 
 impl Iterator for Tracked<'_, '_> {
     type Item = Doc;
 
-    /// A row that fails to load ends the walk; the error is logged, as a row the store cannot read
-    /// is a bug to fix rather than something to show.
+    /// A row that fails to load ends the walk and fails the read or write the walk is in, as a
+    /// thrown error does in TS: a row the store cannot read is a bug to fix, never a reason to act
+    /// on part of a listing.
     fn next(&mut self) -> Option<Doc> {
+        if self.stopped {
+            return None;
+        }
         let next = match &mut self.rows {
             Rows::Scan(s) => s.next(),
             Rows::Index(s) => s.next(),
@@ -247,14 +263,13 @@ impl Iterator for Tracked<'_, '_> {
         match next? {
             Ok(d) => {
                 if !self.pinned {
-                    track::note_doc_read(self.read, self.table, &d).ok();
+                    if let Err(e) = track::note_doc_read(self.read, self.table, &d) {
+                        return self.stop(e);
+                    }
                 }
                 Some(d)
             }
-            Err(e) => {
-                tracing::error!("reading {}: {e:#}", self.table.name());
-                None
-            }
+            Err(e) => self.stop(e),
         }
     }
 }
@@ -402,5 +417,115 @@ mod tests {
         let store = Store::open(&path, &[3u8; 32]).unwrap();
         let found = store.read(|r| r.first(Table::Users, &[("email", json!("r@example.com"))])).unwrap().unwrap();
         assert_eq!(found["_id"], id.as_str());
+    }
+
+    /// A row whose stored fields SQLite reads (JSON5, with a trailing comma) but the store cannot
+    /// load, placed just after every row already in `table`: a walk's filter matches it, and loading
+    /// it fails. Written straight through SQL, as damage would be.
+    fn damage(store: &Store, table: Table, body: &str) {
+        store
+            .write(|w| {
+                let sql = format!(
+                    "insert into {t} (id, created, doc) select ?1, coalesce(max(created), 0) + 0.0001, ?2 from {t}",
+                    t = table.name()
+                );
+                Ok(w.conn().execute(&sql, rusqlite::params![new_id(table), body])?)
+            })
+            .unwrap();
+    }
+
+    /// 100 messages in channel c, a damaged one, then 20 more.
+    fn channel_with_a_damaged_row(name: &str) -> Store {
+        let store = Store::open(&temp_db(name), &[4u8; 32]).unwrap();
+        let add = |from: usize, to: usize| {
+            store
+                .write(|w| {
+                    for i in from..to {
+                        w.insert(Table::Messages, obj(json!({"channelId": "c", "body": format!("m{i}")})))?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+        };
+        add(0, 100);
+        damage(&store, Table::Messages, r#"{"channelId": "c", "body": "damaged",}"#);
+        add(100, 120);
+        store
+    }
+
+    fn edited(store: &Store) -> u64 {
+        store.read(|r| r.count(Table::Messages, &[("body", json!("edited"))])).unwrap()
+    }
+
+    /// A write that walks past a row it cannot load fails, and none of what it changed before the
+    /// walk stopped is kept, although the write itself returned Ok. Before KOB-411 the walk ended
+    /// there quietly and the write committed the first batch's edits.
+    #[test]
+    fn a_write_that_walks_past_a_damaged_row_fails_and_changes_nothing() {
+        let store = channel_with_a_damaged_row("damaged-write");
+        let undone = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::cell::Cell::new(0);
+        let failed = store
+            .write(|w| {
+                let flag = undone.clone();
+                w.on_rollback(move || flag.set(true));
+                let walk = w.scan(Table::Messages, &[("channelId", json!("c"))], Order::Asc, None)?;
+                for d in walk.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 1000) {
+                    seen.set(seen.get() + 1);
+                    w.patch(Table::Messages, d.get()["_id"].as_str().unwrap(), obj(json!({"body": "edited"})))?;
+                }
+                Ok(())
+            })
+            .expect_err("a write over a damaged row committed");
+        assert!(format!("{failed:#}").contains("reading messages"), "{failed:#}");
+        assert_eq!(seen.get(), BATCH, "the walk ends at the batch that holds the damaged row");
+        assert_eq!(edited(&store), 0, "a failed write kept its edits");
+        assert!(undone.get(), "a failed write did not undo what it kept outside the database");
+        // The store carries on: a write that does not walk there commits.
+        store.write(|w| w.insert(Table::Messages, obj(json!({"channelId": "d", "body": "edited"})))).unwrap();
+        assert_eq!(edited(&store), 1);
+    }
+
+    /// A query that walks past a row it cannot load answers with the error, not with the rows
+    /// before it, along an index as along equal fields.
+    #[test]
+    fn a_read_that_walks_past_a_damaged_row_is_an_error_not_a_partial_answer() {
+        let store = channel_with_a_damaged_row("damaged-read");
+        let failed = store
+            .read(|r| {
+                let walk = r.scan(Table::Messages, &[("channelId", json!("c"))], Order::Asc, None)?;
+                Ok(walk.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 1000).len())
+            })
+            .expect_err("a read over a damaged row answered");
+        assert!(format!("{failed:#}").contains("reading messages"), "{failed:#}");
+
+        store
+            .write(|w| {
+                for status in ["queued", "queued", "running"] {
+                    w.insert(Table::Runs, obj(json!({"deviceKeyId": "k", "status": status})))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        damage(&store, Table::Runs, r#"{"deviceKeyId": "k", "status": "queued",}"#);
+        let queued = crate::Index::get(Table::Runs, "by_deviceKeyId_and_status")
+            .unwrap()
+            .eq("deviceKeyId", "k")
+            .eq("status", "queued");
+        let read = store.read_tracked(|r| {
+            Ok(r.walk(&queued, Order::Asc, None)?.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10).len())
+        });
+        assert!(format!("{:#}", read.expect_err("an index walk over a damaged row answered")).contains("reading runs"));
+        // A read that does not walk there still answers.
+        let running = crate::Index::get(Table::Runs, "by_deviceKeyId_and_status")
+            .unwrap()
+            .eq("deviceKeyId", "k")
+            .eq("status", "running");
+        let n = store
+            .read(|r| {
+                Ok(r.walk(&running, Order::Asc, None)?.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10).len())
+            })
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

@@ -443,6 +443,63 @@ async fn ending_a_membership_fails_the_runs_they_asked_for() {
     assert!(!names(&w.members("Rohit", &ws).await).contains(&"Priya".to_owned()));
 }
 
+/// A row the store cannot load, first in `table`: fields SQLite reads (JSON5, with a trailing
+/// comma) but the store does not. Written straight through SQL, as damage would be.
+fn damage(w: &World, table: Table, body: Value) -> String {
+    let id = new_id(table);
+    let text = body.to_string();
+    let damaged = format!("{},}}", &text[..text.len() - 1]);
+    w.write(|wr| {
+        let sql = format!("insert into {} (id, created, doc) values (?1, 1, ?2)", table.name());
+        Ok(wr.conn().execute(&sql, krnl_store::rusqlite::params![id, damaged])?)
+    });
+    id
+}
+
+fn repair(w: &World, table: Table, id: &str) {
+    w.write(|wr| Ok(wr.conn().execute(&format!("delete from {} where id = ?1", table.name()), [id])?));
+}
+
+/// Ending a membership that cannot read every key or queued run in the workspace changes nothing,
+/// rather than committing with a key of theirs still live (KOB-411). TS: hub/convex/members.ts:375,
+/// where a read that fails throws and the mutation rolls back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_cannot_read_a_row_it_walks_changes_nothing() {
+    let Studio { w, ws, mac, laptop, rohit, priya, sam, .. } = studio("damaged").await;
+    let server_error = json!({ "status": "error", "errorMessage": "Server Error" });
+
+    // A key it cannot read, before Priya's laptop's in the workspace's keys.
+    let key = damage(&w, Table::ApiKeys, json!({ "workspaceId": ws, "label": "damaged", "createdBy": priya }));
+    let r = w.call("Rohit", "mutation", "members:remove", json!({ "memberId": priya })).await;
+    assert_eq!(r, server_error);
+    assert_eq!(w.row(Table::Members, &priya).get("removed"), None);
+    assert_eq!(w.row(Table::ApiKeys, &laptop)["revoked"], false);
+    let agent = w.row(Table::Members, &id_of(&w.members("Rohit", &ws).await, "claude@laptop"));
+    assert_eq!(agent.get("removed"), None);
+    repair(&w, Table::ApiKeys, &key);
+    w.mutation("Rohit", "members:remove", json!({ "memberId": priya })).await;
+    assert_eq!(w.row(Table::ApiKeys, &laptop)["revoked"], true);
+
+    // A queued run it cannot read, before the one Sam asked for.
+    let list = w.members("Rohit", &ws).await;
+    let lead = id_of(&list, "lead@mac");
+    let asked = w.write(|wr| {
+        wr.insert(
+            Table::Runs,
+            doc(json!({ "workspaceId": ws, "agentId": lead, "requestedBy": sam, "starterId": sam,
+                        "status": "queued", "deviceKeyId": mac, "prompt": "Draft the launch note" })),
+        )
+    });
+    let run = damage(&w, Table::Runs, json!({ "workspaceId": ws, "status": "queued", "requestedBy": rohit }));
+    let r = w.call("Rohit", "mutation", "members:remove", json!({ "memberId": sam })).await;
+    assert_eq!(r, server_error);
+    assert_eq!(w.row(Table::Members, &sam).get("removed"), None);
+    assert_eq!(w.row(Table::Runs, &asked)["status"], "queued");
+    repair(&w, Table::Runs, &run);
+    w.mutation("Rohit", "members:remove", json!({ "memberId": sam })).await;
+    assert_eq!(w.row(Table::Runs, &asked)["status"], "failed");
+}
+
 /* ------------------------------------------------------------------ peopleBulk.test.ts */
 
 /// Rohit's KRNL, which Priya, Jev and Sam joined with a workspace code. TS: peopleBulk.test.ts `world`
