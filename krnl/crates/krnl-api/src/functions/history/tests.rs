@@ -316,6 +316,23 @@ fn agents_search_history_through_their_key_scoped_to_the_key_owner() {
     assert_eq!(theirs["page"], json!([]));
     let mine = h.w.ok(&h.rohit, "history:list", json!({ "paginationOpts": { "numItems": 1, "cursor": null } }));
     assert_eq!(mine["page"].as_array().unwrap().len(), 1);
+
+    // Not in TS's test: Priya imports her own session with her own key, and the agent on Rohit's key
+    // neither finds it nor opens it by its id.
+    let hers = token(&h.name, "priya-laptop");
+    put_key(&h.w, &h.priya_member, &hers, json!({ "label": "Priya laptop" }));
+    h.ingest(
+        &hers,
+        json!([session(
+            json!({ "id": "p1", "title": "Priya's payroll", "messages": [msg("user", "the payroll tax line")] })
+        )]),
+    )
+    .unwrap();
+    let her_session = h.list(&h.priya, json!({}))[0]["_id"].clone();
+    let found = call("history_search", json!({ "query": "payroll" })).unwrap();
+    assert_eq!((&found["passages"], &found["sessions"]), (&json!([]), &json!([])));
+    let opened = call("history_session", json!({ "id": her_session })).unwrap_err().to_string();
+    assert!(opened.contains("No such history session"), "{opened}");
 }
 
 #[test]
