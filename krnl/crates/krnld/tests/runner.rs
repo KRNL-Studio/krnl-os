@@ -2,17 +2,18 @@
 //! HTTP on this machine: a world-readable config is refused, a claim whose answer is lost is asked
 //! again with the same nonce and a refused one is not, a cycle claims no more runs than it may run
 //! and only its own agents', and a rejected key stops the loop. `once` and shutdown wait for the
-//! runs still starting and for every last report, and no run is claimed while krnld is replaced.
+//! runs still starting and for every last report, and no run is claimed while krnld is replaced. A
+//! last report the hub never answered is kept on disk and sent when the runner next starts.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use krnld::runner::{
-    load_config, Active, ApiError, Claim, Hub, Launch, Launcher, Run, Runner, Started, Stop, Unported,
+    load_config, Active, ApiError, Claim, Hub, Launch, Launcher, Report, Run, Runner, Started, Stop, Unported,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -407,4 +408,64 @@ async fn shutdown_stops_every_run_and_waits_for_them_to_end() {
     // Stopped: the loop ends, and claims nothing more.
     tokio::time::timeout(Duration::from_secs(5), runner.run_loop()).await.unwrap().unwrap();
     assert_eq!(hub.args("run_claim").len(), 1);
+}
+
+// KOB-415: the hub is down while the runner shuts down, which gives up and exits before the
+// report of a held run, with its release secret, has been answered. The next runner sends it.
+#[tokio::test]
+async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_starts() {
+    let up = Arc::new(AtomicBool::new(false));
+    let on = up.clone();
+    let hub = FakeHub::start(move |body, _| {
+        if !on.load(Ordering::SeqCst) {
+            return Answer::Drop;
+        }
+        match body["action"].as_str().unwrap() {
+            "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [] } })),
+            "run_update" => Answer::Reply(200, json!({ "result": { "status": "failed" } })),
+            other => panic!("unexpected {other}"),
+        }
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let first = Hub::new(load_config(&device.config).unwrap()).unwrap();
+    let run: Run = serde_json::from_value(json!({ "id": "r/1", "agent": "my-tool@dev", "prompt": "p" })).unwrap();
+    let claim = Claim { won: true, release: Some("release-secret".into()), ..Claim::default() };
+    let report = Report { status: "failed".into(), tail: "[atlas-runner] runner stopped".into(), ..Report::default() };
+    let sending = tokio::time::timeout(Duration::from_millis(500), first.final_report(&run, &claim, report, true));
+    assert!(sending.await.is_err(), "the hub is down, so the report is still being sent");
+    drop(first);
+    let reports = device.dir.join(".agent.json.krnld/reports");
+    let kept = reports.join("r_1.json");
+    assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&reports).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(hub.args("run_update").len(), 1);
+    // Beside it: a file that is not a report, one whose report is not an update, and one kept
+    // for another hub, before the config was changed to this one. None is sent or removed.
+    std::fs::write(reports.join("notes.json"), "not a report").unwrap();
+    let bad = json!({ "url": hub.url, "device": "dev", "id": "r3", "report": "bad" });
+    std::fs::write(reports.join("r3.json"), bad.to_string()).unwrap();
+    let other = json!({ "url": "https://elsewhere.example", "device": "dev", "id": "r2", "report": { "status": "done", "tail": "" } });
+    std::fs::write(reports.join("r2.json"), other.to_string()).unwrap();
+
+    up.store(true, Ordering::SeqCst);
+    let runner = device.runner_once(Arc::new(Unported), true);
+    tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.unwrap().unwrap();
+    let sent = hub.args("run_update");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[1],
+        json!({ "id": "r/1", "status": "failed", "tail": "[atlas-runner] runner stopped", "release": "release-secret" })
+    );
+    // Sent before the runner asks for runs: an old report never ends a new attempt of its run.
+    let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
+    assert_eq!(order[1..3], [json!("run_update"), json!("runner_poll")]);
+    assert!(!kept.exists(), "a report the hub has answered is not kept");
+    for left in ["notes.json", "r2.json", "r3.json"] {
+        assert!(reports.join(left).exists(), "{left}");
+    }
+    // Nothing is sent twice by a runner after that.
+    let again = device.runner_once(Arc::new(Unported), true);
+    again.run_loop().await.unwrap();
+    assert_eq!(hub.args("run_update").len(), 2);
 }

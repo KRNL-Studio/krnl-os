@@ -1,19 +1,20 @@
 //! Where a run may work (TS: atlas-runner.mjs).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
 
 use super::config::{self, join, project_dirs, resolve};
 use super::tools::Level;
-use super::{Config, Run};
+use super::{state_dir, state_path, write_private, Config, Run};
 
 // TS: atlas-runner.mjs norm
 pub(super) fn norm(p: &[u8]) -> &[u8] {
@@ -73,12 +74,68 @@ pub(super) fn scratch_name(id: &str) -> String {
         .collect()
 }
 
-// TS: atlas-runner.mjs scratchFor
+// The entries of `runs/` the runner made, by name, in its state folder (`state_dir`, KOB-414).
+// The sweep removes only these: a config given with --config may sit beside a `runs/` folder of
+// someone else's, and a folder there that the TS runner made is the TS runner's to sweep. The
+// list is not inside `runs/`, where the TS runner's sweep would remove it a week after its last
+// change. An entry the runner made but could not list is never swept, which loses nothing.
+fn made_path(cfg: &Config) -> PathBuf {
+    state_path(cfg).join("scratch.json")
+}
+
+// One change to the list at a time in this krnld: a run starting while the sweep writes it.
+static MADE: Mutex<()> = Mutex::new(());
+
+// A name the runner gives an entry of `runs/`: a run's folder (scratchName) or its prompt file
+// (`<scratchName>.stdin`). A list edited to name anything else (`..`, a path) names nothing.
+pub(super) fn our_name(name: &str) -> bool {
+    let stem = name.strip_suffix(".stdin").unwrap_or(name);
+    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn read_made(cfg: &Config) -> BTreeSet<String> {
+    if state_dir(cfg, false).is_none() {
+        return BTreeSet::new();
+    }
+    let Ok(text) = fs::read(made_path(cfg)) else { return BTreeSet::new() };
+    let names: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();
+    names.into_iter().filter(|n| our_name(n)).collect()
+}
+
+fn write_made(cfg: &Config, names: &BTreeSet<String>) -> io::Result<()> {
+    write_private(&made_path(cfg), serde_json::to_string(names)?.as_bytes())
+}
+
+fn change_made(cfg: &Config, change: impl FnOnce(&mut BTreeSet<String>)) {
+    let _one = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if state_dir(cfg, true).is_none() {
+        return;
+    }
+    let mut names = read_made(cfg);
+    change(&mut names);
+    if let Err(e) = write_made(cfg, &names) {
+        tracing::debug!("could not keep the list of run folders in {}: {e}", made_path(cfg).display());
+    }
+}
+
+/// Notes an entry of `runs/` the runner has just made, so its sweep may remove it later.
+pub(super) fn made(cfg: &Config, name: &str) {
+    change_made(cfg, |names| {
+        names.insert(name.to_owned());
+    });
+}
+
+// TS: atlas-runner.mjs scratchFor. The folder goes on the list only when this call made it.
 pub(super) async fn scratch_for(cfg: &Config, run: &Run) -> io::Result<PathBuf> {
     let root = scratch(cfg);
     tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
-    let dir = PathBuf::from(join(&[&root.to_string_lossy(), &scratch_name(&run.id)]));
-    tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).await?;
+    let name = scratch_name(&run.id);
+    let dir = PathBuf::from(join(&[&root.to_string_lossy(), &name]));
+    match tokio::fs::DirBuilder::new().mode(0o700).create(&dir).await {
+        Ok(()) => made(cfg, &name),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tokio::fs::metadata(&dir).await?.is_dir() => {}
+        Err(e) => return Err(e),
+    }
     Ok(touch(tokio::fs::canonicalize(dir).await?).await)
 }
 
@@ -101,37 +158,84 @@ pub(super) async fn touch(dir: PathBuf) -> PathBuf {
     dir
 }
 
-// TS: atlas-runner.mjs sweepScratch
-pub(super) fn sweep_scratch<'a>(cfg: &Config, active: impl IntoIterator<Item = &'a str>) {
+// The names in `runs/` that runs going now use: each one's own folder and prompt file, and the
+// folder it works in when that is in `runs/`, such as a resumed run's, which is the folder of
+// the run that began its conversation.
+fn busy_names<'a>(root: &Path, active: impl IntoIterator<Item = (&'a str, Option<&'a Path>)>) -> HashSet<String> {
+    let root = fs::canonicalize(root).ok();
+    let mut busy = HashSet::new();
+    for (id, cwd) in active {
+        let name = scratch_name(id);
+        busy.insert(format!("{name}.stdin"));
+        busy.insert(name);
+        let first = root.as_ref().zip(cwd).and_then(|(root, cwd)| cwd.strip_prefix(root).ok()?.components().next());
+        if let Some(Component::Normal(first)) = first {
+            busy.insert(first.to_string_lossy().into_owned());
+        }
+    }
+    busy
+}
+
+/// TS: `touch(dir)` for a folder inside `runs/`. The entry of `runs/` it is in is touched too:
+/// the sweep goes by that entry's time, and a run resumed in a folder below it (a run's
+/// `sub/`) would otherwise leave it looking unused.
+pub(super) async fn touch_scratch(cfg: &Config, dir: PathBuf) -> PathBuf {
+    if let Ok(root) = tokio::fs::canonicalize(scratch(cfg)).await {
+        if let Some(Component::Normal(first)) = dir.strip_prefix(&root).ok().and_then(|p| p.components().next()) {
+            let top = root.join(first);
+            if top != dir {
+                touch(top).await;
+            }
+        }
+    }
+    touch(dir).await
+}
+
+// TS: atlas-runner.mjs sweepScratch, for the entries the runner made (KOB-414). `starting`: no
+// run is going yet, so a prompt file left by a krnld that stopped mid-run goes now, not a week
+// later.
+pub(super) fn sweep_scratch<'a>(
+    cfg: &Config,
+    active: impl IntoIterator<Item = (&'a str, Option<&'a Path>)>,
+    starting: bool,
+) {
     let root = scratch(cfg);
-    let Ok(mut names) = fs::read_dir(&root)
-        .and_then(|entries| entries.map(|entry| entry.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>())
-    else {
-        return;
-    };
-    names.sort();
-    let busy: HashSet<_> = active.into_iter().map(scratch_name).collect();
-    for name in names {
-        if busy.contains(name.to_string_lossy().as_ref()) {
+    let busy = busy_names(&root, active);
+    let mut gone = Vec::new();
+    for name in read_made(cfg) {
+        if busy.contains(&name) {
             continue;
         }
-        let dir = root.join(name);
-        let remove = || -> io::Result<()> {
+        let dir = root.join(&name);
+        let remove = || -> io::Result<bool> {
             let now = now_ms();
-            let st = fs::symlink_metadata(&dir)?;
-            if now - mtime_ms(&st) > SCRATCH_KEEP_MS {
-                let result = if st.is_dir() { fs::remove_dir_all(&dir) } else { fs::remove_file(&dir) };
-                if let Err(e) = result {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        return Err(e);
-                    }
-                }
+            let st = match fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+                st => st?,
+            };
+            let prompt = starting && name.ends_with(".stdin") && st.is_file();
+            if !prompt && now - mtime_ms(&st) <= SCRATCH_KEEP_MS {
+                return Ok(false);
             }
-            Ok(())
+            // A link the run put in place of its folder is removed, not what it points at.
+            let result = if st.is_dir() { fs::remove_dir_all(&dir) } else { fs::remove_file(&dir) };
+            match result {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(true),
+            }
         };
-        if let Err(e) = remove() {
-            tracing::debug!("could not remove {}: {e}", dir.display());
+        match remove() {
+            Ok(true) => gone.push(name),
+            Ok(false) => {}
+            Err(e) => tracing::debug!("could not remove {}: {e}", dir.display()),
         }
+    }
+    if !gone.is_empty() {
+        change_made(cfg, |names| {
+            for name in &gone {
+                names.remove(name);
+            }
+        });
     }
 }
 
@@ -177,7 +281,7 @@ pub(super) async fn resume_cwd(cfg: &Config, home: &Path, raw: &str, level: Leve
     let real = tokio::fs::canonicalize(resolve(&expand_home(raw, home))).await.ok()?;
     let scratch = tokio::fs::canonicalize(scratch(cfg)).await.ok();
     if scratch.as_ref().is_some_and(|s| real != *s && inside(s, &real)) {
-        return Some(touch(real).await);
+        return Some(touch_scratch(cfg, real).await);
     }
     if level == Level::Edit && roots_of(&project_dirs(cfg), home).iter().any(|r| inside(&r.real, &real)) {
         return Some(real);
@@ -335,24 +439,13 @@ mod tests {
         assert!(scratch_for(&cfg, &r).await.is_err());
     }
 
-    #[test]
-    fn scratch_sweeping_keeps_busy_recent_and_external_link_targets() {
-        let t = Temp::new();
-        let cfg = t.config(&[]);
-        sweep_scratch(&cfg, []);
-        let stale = t.dir("runs/stale");
-        fs::write(stale.join("output"), "old").unwrap();
-        let busy = t.dir("runs/busy_run");
-        let recent = t.dir("runs/recent");
-        let file = t.0.join("runs/old-file");
-        fs::write(&file, "old").unwrap();
-        let external = t.dir("external");
-        fs::write(external.join("keep"), "kept").unwrap();
-        let link = t.0.join("runs/link");
-        symlink(&external, &link).unwrap();
-        for path in [&stale, &busy, &file] {
-            old(path);
-        }
+    fn run_of(id: &str) -> Run {
+        let mut r = run();
+        r.id = id.into();
+        r
+    }
+
+    fn old_link(link: &Path) {
         let path = CString::new(link.as_os_str().as_bytes()).unwrap();
         let at = ((now_ms() - SCRATCH_KEEP_MS - 60_000.0) / 1000.0) as libc::time_t;
         let times = [libc::timespec { tv_sec: at, tv_nsec: 0 }; 2];
@@ -361,13 +454,125 @@ mod tests {
             unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) },
             0
         );
-        sweep_scratch(&cfg, ["busy/run"]);
+    }
+
+    #[tokio::test]
+    async fn scratch_sweeping_removes_old_entries_it_made_and_keeps_busy_recent_and_link_targets() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        sweep_scratch(&cfg, [], false);
+        let stale = scratch_for(&cfg, &run_of("stale")).await.unwrap();
+        fs::write(stale.join("output"), "old").unwrap();
+        let busy = scratch_for(&cfg, &run_of("busy/run")).await.unwrap();
+        let recent = scratch_for(&cfg, &run_of("recent")).await.unwrap();
+        let file = t.0.join("runs/old-file.stdin");
+        fs::write(&file, "old").unwrap();
+        made(&cfg, "old-file.stdin");
+        let external = t.dir("external");
+        fs::write(external.join("keep"), "kept").unwrap();
+        // A run that put a link where its folder was.
+        let link = scratch_for(&cfg, &run_of("link")).await.unwrap();
+        fs::remove_dir(&link).unwrap();
+        symlink(&external, &link).unwrap();
+        for path in [&stale, &busy, &file] {
+            old(path);
+        }
+        old_link(&link);
+        sweep_scratch(&cfg, [("busy/run", None)], false);
         assert!(!stale.exists());
         assert!(!file.exists());
         assert!(fs::symlink_metadata(link).is_err());
         assert!(busy.exists());
         assert!(recent.exists());
         assert!(external.join("keep").exists());
+        assert_eq!(read_made(&cfg), ["busy_run".to_owned(), "recent".to_owned()].into());
+        assert_eq!(fs::metadata(made_path(&cfg)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // KOB-414: a config beside a `runs/` folder of someone else's, or one the TS runner made.
+    #[tokio::test]
+    async fn scratch_sweeping_never_removes_an_entry_it_did_not_make() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        let theirs = t.dir("runs/experiment-1");
+        fs::write(theirs.join("results.csv"), "1,2,3").unwrap();
+        let their_file = t.0.join("runs/notes.txt");
+        fs::write(&their_file, "mine").unwrap();
+        // A folder there already, named as a run's would be, is not taken as the runner's either.
+        let before = t.dir("runs/earlier");
+        assert_eq!(scratch_for(&cfg, &run_of("earlier")).await.unwrap(), before);
+        // A list edited to name something outside runs/ names nothing.
+        state_dir(&cfg, true).unwrap();
+        fs::write(made_path(&cfg), r#"["../external", "/tmp", "", "ok.stdin"]"#).unwrap();
+        let external = t.dir("external");
+        for path in [&theirs, &their_file, &before, &external] {
+            old(path);
+        }
+        sweep_scratch(&cfg, [], true);
+        assert!(theirs.join("results.csv").exists());
+        assert!(their_file.exists());
+        assert!(before.exists());
+        assert!(external.exists());
+        assert_eq!(read_made(&cfg), BTreeSet::new());
+    }
+
+    #[tokio::test]
+    async fn the_list_is_kept_apart_for_each_config_and_never_in_a_folder_others_can_change() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        // A config named as the list would be is not overwritten by it.
+        let mut named = t.config(&[]);
+        named.path = t.0.join("scratch.json");
+        fs::write(&named.path, "{\"key\": \"kept\"}").unwrap();
+        let theirs = scratch_for(&named, &run_of("theirs")).await.unwrap();
+        assert_eq!(fs::read_to_string(&named.path).unwrap(), "{\"key\": \"kept\"}");
+        let mine = scratch_for(&cfg, &run_of("mine")).await.unwrap();
+        // Each config's runner sweeps only what it made.
+        old(&theirs);
+        old(&mine);
+        sweep_scratch(&cfg, [], false);
+        assert!(theirs.exists() && !mine.exists());
+        // A state folder others may write is not trusted: nothing listed there is removed.
+        fs::set_permissions(state_path(&named), fs::Permissions::from_mode(0o777)).unwrap();
+        sweep_scratch(&named, [], false);
+        assert!(theirs.exists());
+        assert_eq!(read_made(&named), BTreeSet::new());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_runs_folder_is_kept_while_it_goes_and_a_prompt_file_goes_at_the_first_sweep() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        let first = scratch_for(&cfg, &run_of("first")).await.unwrap();
+        old(&first);
+        // A later run of the same conversation works in the first run's folder.
+        sweep_scratch(&cfg, [("later", Some(first.join("sub").as_path()))], false);
+        assert!(first.exists());
+        sweep_scratch(&cfg, [("later", Some(first.as_path()))], false);
+        assert!(first.exists());
+        sweep_scratch(&cfg, [], false);
+        assert!(!first.exists());
+
+        // Resumed in a folder below a run's own, that run's folder is kept a week from then.
+        let top = scratch_for(&cfg, &run_of("top")).await.unwrap();
+        let below = top.join("below");
+        fs::create_dir(&below).unwrap();
+        old(&top);
+        assert_eq!(resume_cwd(&cfg, &t.0, &below.to_string_lossy(), Level::Chat).await, Some(below.clone()));
+        sweep_scratch(&cfg, [], false);
+        assert!(below.exists());
+
+        // A prompt file left by a krnld that stopped mid-run: kept a week by later sweeps, but
+        // the first one, before any run is going, removes it.
+        let prompt = t.0.join("runs/cut.stdin");
+        fs::write(&prompt, "secret prompt").unwrap();
+        made(&cfg, "cut.stdin");
+        sweep_scratch(&cfg, [], false);
+        assert!(prompt.exists());
+        sweep_scratch(&cfg, [("cut", None)], true);
+        assert!(prompt.exists(), "a run going keeps its prompt file");
+        sweep_scratch(&cfg, [], true);
+        assert!(!prompt.exists());
     }
 
     #[tokio::test]
