@@ -714,3 +714,27 @@ async fn an_agent_checks_in_over_mcp_with_its_key() {
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     task.abort();
 }
+
+// TS: agentApi.ts:242 readAgentMember reads the checked-in member without making a new one.
+#[test]
+fn read_agent_member_gives_the_checked_in_agent_and_refuses_a_new_name_a_wrong_key_and_an_ended_run() {
+    let w = World::new("read-agent-member");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let codex = w.member(&s, "codex@test");
+    let ctx = Ctx::new(&w.app, &w.app.identity);
+    let read = |hash: &str, name: &str| w.app.store.read(|r| Ok(read_agent_member(&ctx, r, hash, name))).unwrap();
+    let member = read(&key, "codex@test").unwrap();
+    assert_eq!(member["_id"], json!(codex));
+    assert_eq!(member["name"], json!("codex@test"));
+    assert!(matches!(read(&key, "codex@new"), Err(AppError::App { code: "unauthorized", message })
+        if message == "Check in before reading files"));
+    assert!(w.first(Table::Members, &[("workspaceId", json!(s.ws)), ("name", json!("codex@new"))]).is_none());
+    assert!(matches!(read(&sha256("atlas_wrong"), "codex@test"), Err(AppError::App { code: "unauthorized", message })
+        if message == "That key is not valid"));
+    let run_hash = sha256("atlas_run_token");
+    w.put(Table::Runs, json!({ "workspaceId": s.ws, "agentId": codex, "status": "done", "tokenHash": run_hash }));
+    assert!(matches!(read(&run_hash, "codex@test"), Err(AppError::App { code: "unauthorized", message })
+        if message == "This run has ended; its token no longer works"));
+}

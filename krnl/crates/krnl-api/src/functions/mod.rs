@@ -30,6 +30,7 @@ mod folders;
 mod history;
 mod history_web;
 mod many;
+mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
