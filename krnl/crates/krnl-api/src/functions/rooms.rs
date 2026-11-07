@@ -84,6 +84,23 @@ fn take_try(user_id: &str, now: f64) -> Result<(), f64> {
     Ok(())
 }
 
+/// Takes a try as `take_try` does, and gives it back if the write does not commit: in TS the bucket
+/// is a row, so a mutation that throws rolls its count back too. A wrong code is an answer, which
+/// commits, so guessing stays slow.
+fn take_try_in(w: &Write, user_id: &str, now: f64) -> Result<(), f64> {
+    take_try(user_id, now)?;
+    let user_id = user_id.to_owned();
+    // One try back, not the bucket as it was: the buckets are the process's, so another store's
+    // write may have taken one meanwhile, and that one stays taken.
+    w.on_rollback(move || {
+        let mut tries = TRIES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((value, _)) = tries.get_mut(&user_id) {
+            *value = (*value + 1.0).min(TRIES_CAPACITY);
+        }
+    });
+    Ok(())
+}
+
 /* ------------------------------------------------------------------ making, listing, revoking */
 
 #[derive(Deserialize)]
@@ -259,7 +276,7 @@ pub fn enter(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let EnterArgs { code } = args(a)?;
     let user = require_user(ctx, w)?;
     let user_id = str_of(&user, "_id");
-    if let Err(retry_after) = take_try(user_id, now_ms()) {
+    if let Err(retry_after) = take_try_in(w, user_id, now_ms()) {
         let wait = js_number_text((retry_after / 1000.0).ceil());
         return Ok(not_entered(format!("Too many tries. Wait {wait}s and try again.")));
     }
@@ -385,5 +402,36 @@ mod tests {
         assert!(take_try(&who, 1_010.0).is_err());
         assert_eq!(take_try(&who, 7_009.0), Ok(()));
         assert!(take_try(&who, 7_009.0).is_err());
+    }
+
+    /// A try taken by a write that does not commit (a row it walked could not be read, say) is
+    /// given back, as TS's bucket row rolls back with the mutation. One that commits is kept.
+    #[test]
+    fn a_try_taken_by_a_write_that_fails_is_given_back() {
+        let dir =
+            std::env::temp_dir().join(format!("krnl-rooms-tries-{}-{:x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = krnl_store::Store::open(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+        let who = krnl_core::new_id(Table::Users);
+        for i in 0..20 {
+            let failed: anyhow::Result<()> = store.write(|w| {
+                assert_eq!(take_try_in(w, &who, 1_000.0), Ok(()), "try {i}");
+                anyhow::bail!("the write failed")
+            });
+            assert!(failed.is_err());
+        }
+        for i in 0..9 {
+            assert_eq!(store.write(|w| Ok(take_try_in(w, &who, 1_000.0))).unwrap(), Ok(()), "try {i}");
+        }
+        // After nine kept, one that fails gives back only its own.
+        let failed: anyhow::Result<()> = store.write(|w| {
+            assert_eq!(take_try_in(w, &who, 1_000.0), Ok(()));
+            anyhow::bail!("the write failed")
+        });
+        assert!(failed.is_err());
+        assert_eq!(store.write(|w| Ok(take_try_in(w, &who, 1_000.0))).unwrap(), Ok(()), "the tenth");
+        assert!(store.write(|w| Ok(take_try_in(w, &who, 1_000.0))).unwrap().is_err());
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

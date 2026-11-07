@@ -531,9 +531,13 @@ fn a_page_whose_doc_updates_row_cannot_be_loaded_is_not_converted_again() {
     let page = page(&w);
     let current = parse_document(&content("Converted before")).unwrap();
     w.app.store.write(|t| Ok(doc_content::write_content(t, &page, &w.ws, None, &current, 1)?)).unwrap();
-    // A damaged row: the store's walk stops at it, so the page reads as having no content.
+    // A damaged row: the store's walk stops at it, and the read fails rather than saying the page
+    // has no content (KOB-382).
     w.app.store.write(|t| Ok(t.conn().execute("update docUpdates set created = 'broken'", [])?)).unwrap();
-    assert_eq!(w.app.store.read(|r| Ok(doc_content::latest_version(r, &page)?)).unwrap(), None);
+    let latest = w.app.store.read(|r| Ok(doc_content::latest_version(r, &page)?));
+    assert!(format!("{:#}", latest.expect_err("read as no content")).contains("reading docUpdates"));
+    let live = w.app.store.read(|r| Ok(doc_content::live_content(r, &page)?.is_some()));
+    assert!(format!("{:#}", live.expect_err("read as no content")).contains("reading docUpdates"));
     snapshot(&w, &page, 1, &content("Imported again"));
     let before = (updates(&w, &page), held(&w, &page));
 
