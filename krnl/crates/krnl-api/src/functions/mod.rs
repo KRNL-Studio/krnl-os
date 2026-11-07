@@ -140,6 +140,7 @@ const MODULES: &[Functions] = &[
     issue_views::FUNCTIONS,
     issues::FUNCTIONS,
     keys::FUNCTIONS,
+    knowledge::FUNCTIONS,
     link_preview::FUNCTIONS,
     members::FUNCTIONS,
     presence::FUNCTIONS,

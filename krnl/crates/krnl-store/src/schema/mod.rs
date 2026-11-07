@@ -83,6 +83,7 @@ macro_rules! search {
 mod access;
 mod agent_api;
 mod agent_sessions;
+mod chat;
 mod client_errors;
 mod database_relations;
 mod databases;
@@ -93,6 +94,7 @@ mod history;
 mod import;
 mod inbox;
 mod issue_views;
+mod issues;
 mod keys;
 mod live_sessions;
 mod mcp_oauth;
@@ -157,6 +159,8 @@ pub static SCHEMAS: &[&Schema] = &[
     &files_access::SCHEMA,
     &databases::SCHEMA,
     &database_relations::SCHEMA,
+    &issues::SCHEMA,
+    &chat::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];
@@ -176,6 +180,8 @@ pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
     (&docs::SCHEMA, &docs::TAIL),
     (&docs::SCHEMA, &docs::TITLE),
     (&databases::SCHEMA, &databases::SEARCH_TEXT),
+    (&issues::SCHEMA, &issues::TITLE),
+    (&chat::SCHEMA, &chat::BODY),
     #[cfg(test)]
     (&search_test::SCHEMA, &search_test::BODY),
 ];

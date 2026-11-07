@@ -6,10 +6,10 @@
 //! snapshot and write nothing; everything else runs in one write transaction. The actions not ported
 //! yet stop with `unported!`, by today's name.
 
-mod args;
+pub(crate) mod args;
 mod caller;
 mod checklist;
-mod names;
+pub(crate) mod names;
 mod reads;
 mod runner;
 pub(crate) mod shapes;
