@@ -6,13 +6,37 @@ import * as values from '../../../hub/convex/lib/databaseValues';
 // The hub server uses UTC for datetimes without an offset.
 process.env.TZ = 'UTC';
 const cases: any[] = [];
-const encode = (v: any): any => v === undefined ? { $undefined: true }
+// Values used by many cases are written once, under "fixtures", and named by {"$fixture": name}.
+const fixtures = new Map<any, string>();
+// A long string that repeats a short piece is written as {"$repeat": piece, "times": n} (with an optional
+// "head" before the run and "tail" after it), and a long array of one value as {"$fill": value, "times": n},
+// so the file keeps the long-text cases without their bulk.
+const pack = (s: string): any => {
+  if (s.length < 64) return s;
+  for (let start = 0; start <= 8; start++) for (let size = 1; size <= 8; size++) {
+    const head = s.slice(0, start);
+    const piece = s.slice(start, start + size);
+    let times = 0;
+    while (s.startsWith(piece, start + times * size)) times++;
+    const tail = s.slice(start + times * size);
+    if (times * size >= 64 && tail.length < size && piece.startsWith(tail))
+      return { $repeat: piece, times, ...(head ? { head } : {}), ...(tail ? { tail } : {}) };
+  }
+  return s;
+};
+const fill = (a: any[], each: (v: any) => any): any => a.length >= 16 && a.every((x) => JSON.stringify(x) === JSON.stringify(a[0]))
+  ? { $fill: each(a[0]), times: a.length } : a.map(each);
+const packAll = (v: any): any => typeof v === 'string' ? pack(v) : Array.isArray(v) ? fill(v, packAll)
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, packAll(x)])) : v;
+const encode = (v: any): any => fixtures.has(v) ? { $fixture: fixtures.get(v) }
+  : v === undefined ? { $undefined: true }
+  : typeof v === 'string' ? pack(v)
   : typeof v === 'number' && (!Number.isFinite(v) || Object.is(v, -0)) ? { $number: String(Object.is(v, -0) ? '-0' : v) }
-  : Array.isArray(v) ? v.map(encode)
+  : Array.isArray(v) ? fill(v, encode)
   : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encode(x)])) : v;
 const add = async (fn: string, args: any[], run: () => any) => {
   const c: any = { fn, args: encode(args) };
-  try { c.ok = (await run()) ?? null; } catch (e) { c.error = e instanceof Error ? e.message : String(e); }
+  try { c.ok = packAll((await run()) ?? null); } catch (e) { c.error = pack(e instanceof Error ? e.message : String(e)); }
   cases.push(c);
 };
 const s = async (fn: string, ...args: any[]) => add(fn, args, () => (shared as any)[fn](...args));
@@ -26,6 +50,7 @@ const schema = [title, ...shared.propertyTypes.filter(x => x !== 'title').map(ty
   prop(type, type === 'formula' ? { formula: { expression: '1', resultType: 'text' } }
     : type === 'rollup' ? { rollup: { relationId: 'relation', operation: 'sum' } }
     : type === 'relation' ? { relation: { databaseId: 'db' } } : { options: opts }))];
+fixtures.set(schema, 'schema');
 for (const name of ['propertyTypes', 'rollupOperations', 'filterOps', 'dayFilterOps', 'valuelessFilterOps', 'DATABASE_NAME_MAX', 'DATABASE_DESCRIPTION_MAX', 'ICON_MAX', 'groupLimit', 'groupTextLimit', 'JOIN_MAX'])
   await add(name, [], () => (shared as any)[name]);
 for (const type of [...shared.propertyTypes, 'other', '', 3, null]) {
@@ -68,11 +93,18 @@ for (const [a, b] of [[null, null], [1, 4], [true, false], ['😀', '\ue000'], [
 }
 for (const [a, b] of [[[1, 2], [1, 2, 0]], [[2], [1, 99]], [[1, 2], [1, 1]], [[1], [1]]]) await s('compareKeys', [a, 'r1'], [b, 'r2'], { nested: true, sorts: [{ direction: 'desc' }] });
 for (const x of [null, 0.1 + 0.2, 1e21, 1e-7, { b: 1, a: 2, 10: 'x', 9: 'y', '01': 3, '4294967294': 4, '4294967295': 5 }, { '😀': 1, '\ue000': 2, a: { z: [1, { b: 2, a: 1 }] } }, { missing: undefined, n: null, arr: [undefined, NaN, Infinity] }]) {
-  await s('stableSerialize', x); await s('encodeCursor', 'fp😀', [x]);
+  await s('stableSerialize', x);
+  // The store keeps object keys in byte order (serde_json without preserve_order), and real cursor keys hold no
+  // objects, so the cursor cases use byte-ordered keys. Integer-like keys would jump ahead in JS, so they are left out.
+  const ordered = (v: unknown): unknown => Array.isArray(v) ? v.map(ordered) : v && typeof v === 'object'
+    ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map(([k, w]) => [k, ordered(w)]))
+    : v;
+  if (!(x && typeof x === 'object' && Object.keys(x).some((k) => /^(0|[1-9][0-9]*)$/.test(k)))) await s('encodeCursor', 'fp😀', [ordered(x)]);
 }
 
 await f('formulaLimits'); await f('formulaFunctions');
 const context = { props: { Amount: 12, Name: 'Acme', Paid: true, Date: { start: '2026-10-09' }, Invoices: null }, related: [2, null, 4], now: Date.parse('2026-10-09T12:00:00Z') };
+fixtures.set(context, 'context');
 const evaluate = async (expr: any, ctx: any = context) => add('evaluateFormula', [expr, ctx], () => formula.evaluateFormula(typeof expr === 'string' ? formula.parseFormula(expr) : expr, { prop: name => ctx.props?.[name] ?? null, related: async () => ctx.related ?? [], now: ctx.now, steps: ctx.steps }));
 const good = ['2 + 3 * 4', '-(2 + 3)', '2 ^ 3 ^ 2', '.5e2 + 1.', '+2', '!false', 'not false', 'true && false || true', 'prop("Amount") / 2', 'if(prop("Paid"), "Yes", 1 / 0)', 'false and (1 / 0 > 0)', 'true or (1 / 0 > 0)', 'and(true, not(false))', 'or(false, true)', 'empty(prop("Missing"))', 'empty(false)', 'length(prop("Name"))', 'contains(prop("Name"), "cm")', 'format(prop("Amount"))', 'concat(lower("A"), upper("b"), trim(" c "))', 'replace("abcabc", "ab", "X")', 'substring("abc", 1, 2)', 'abs(-3) + floor(1.8) + ceil(1.2) + round(1.234, 2) + sqrt(4) + pow(2, 3)', 'sum(prop("Invoices").prop("Amount"))', 'average(prop("Invoices").prop("Amount"))', 'min(4, 2)', 'max(4, 2)', 'dateBetween(date("2026-10-10"), prop("Date"), "days")', 'dateAdd(date("2026-01-31"), 1, "months")', 'now()', '"a\\n\\r\\t\\\\\\\""', "'\\u0041\\\''", 'length("😀")', 'substring("😀a", 0, 2)', 'substring("abcdef", -3, -1)', 'substring("abcdef", 3.9)', 'substring("abc", 2, 1)', 'round(-1.5)', 'round(-0.5)', '0.1 + 0.2', 'format(1e21)', 'format(1e-7)', 'sum(null)', 'average(null)', 'min(null)', 'max(null)', 'true = true', '"😀" < "\ue000"', 'empty("")', 'empty(0)', 'not(true)', '1 >= 1', '2 <= 1', '1 != 2', 'and(true,true)', 'or(false,false)'];
 for (const expr of good) { await f('parseFormula', expr); await evaluate(expr); await add('formulaDependencies', [expr], () => formula.formulaDependencies(formula.parseFormula(expr))); }
@@ -96,6 +128,7 @@ for (const expr of ['prop("X") + prop("X")', 'concat(prop("X"),prop("X"))', 'rep
 for (const type of ['select', 'status', 'multi_select', 'number']) for (const x of [undefined, null, 'o0', 'o1', 'o2', 'missing', ['o0', 'o2', 'missing'], 4]) await f('formulaInput', prop(type, { options: opts }), x);
 for (const type of ['number', 'text', 'date', 'checkbox']) for (const x of [null, 4, '4', true, { start: '2026-10-09' }, ['a'], formula.formulaInput(prop('select', { options: opts }), 'o0')]) await f('formulaResult', x, type);
 const choices = { Status: formula.formulaInput(prop('status', { options: opts }), 'o0'), Other: formula.formulaInput(prop('select', { options: opts }), 'o2'), Tags: formula.formulaInput(prop('multi_select', { options: opts }), ['o0','o2']), Ambiguous: formula.formulaInput(prop('select', { options: opts }), 'o3') };
+fixtures.set(choices, 'choices');
 for (const expr of ['prop("Status") == "o0"', 'prop("Status") == "Red"', 'prop("Status") == "red"', '"Red" == prop("Status")', 'prop("Status") != "Blue"', 'prop("Other") == prop("Status")', 'prop("Status") == prop("Status")', 'prop("Ambiguous") == "o2"', 'contains(prop("Tags"),"Red")', 'contains(prop("Tags"),"o2")', 'contains(prop("Tags"),"blue")', 'contains(prop("Status"),"Re")', 'contains(prop("Status"),"o0")', 'format(prop("Tags"))', 'length(prop("Status"))', 'length(prop("Tags"))', 'upper(prop("Status"))', 'prop("Status") + "!"', 'prop("Status") < "o1"', 'prop("Tags") == prop("Tags")', 'prop("Tags") == prop("Status")']) await evaluate(expr, { ...context, props: choices });
 
 for (const email of ['a@b.co', "O'Reilly+tag@例子.公司", 'é.२@abc.co', 'a..b@c.co', '.a@b.co', 'a@b', 'a@-b.co', 'a@b-.co', 'a b@c.co', '<a@b.co>', 'a,b@c.co', '"a"@b.co', 'a@b..co', 'a@' + 'a'.repeat(64) + '.co', 'a'.repeat(246) + '@b.co', 'a'.repeat(250) + '@b.co', '😀@b.co', 'a\n@b.co']) await v('validEmail', email);
@@ -149,7 +182,23 @@ for (const p of [null,1,{}, {...title,name:3},{...title,name:null},{...title,id:
 for (const cfg of [{filters:false},{filters:null},{sorts:false},{sorts:0},{sorts:''},{sorts:[null]},{visibleProperties:'abc'},{visibleProperties:{}},{visibleProperties:true},{visibleProperties:false},{widths:3},{totals:3},{settings:3},{settings:{timelineZoom:'bad',timelineTable:'bad',cardSize:'bad'}},{settings:{timelineTable:'bad',cardSize:'bad'}},{frozen:true}]) await v('validateConfig',schema,cfg);
 for (const cfg of [{frozen:'2'},{frozen:'bad'},{settings:3},{filters:{op:'and'}},{sorts:false},{visibleProperties:'abc'}]) await v('cleanConfig',schema,cfg);
 
+// Review additions: Intl's offset forms and the zone files' non-zone names, ASCII-only case folding, toPrecision's
+// ties, Object.prototype's names as date units, and a formula whose result type is itself a formula.
+for (const zone of ['+0530', '+05', '-00:00', '+24:00', '+05:30:00', 'Factory', 'posixrules', 'localtime', 'posix/Asia/Kolkata', 'right/UTC', 'ASIA/KOLKATA', 'EST5EDT', 'GMT0']) {
+  await v('validTimeZone', zone); await v('validateCell', prop('date'), { start: '2026-10-09', timeZone: zone });
+}
+for (const text of ['CHEC\u212AED', 'TRUE', 'yEs']) await s('parseCell', text, prop('checkbox'));
+for (const n of [100000000000.5, -100000000000.5, 0.000000000012345678901235, 2.5e-300]) await s('displayValue', n, prop('number', { format: 'percent' }));
+for (const unit of ['constructor', '__proto__']) {
+  await evaluate(`dateBetween(date("2026-01-02"),date("2026-01-01"),"${unit}")`);
+  await evaluate(`dateAdd(date("2026-01-01"),1,"${unit}")`);
+}
+const loop = prop('formula', { formula: { expression: '1', resultType: 'formula' } });
+await s('parseCell', '1', loop); await v('validateCell', loop, 1);
+
 const destination = new URL('../../crates/krnl-api/src/functions/database_cases.json', import.meta.url);
-writeFileSync(destination, JSON.stringify(cases, null, 2) + '\n');
+// One case per line, so a change to the TS shows as a readable diff.
+const fixtureEntries = [...fixtures].map(([value, name]) => `    ${JSON.stringify(name)}: ${JSON.stringify(encode(structuredClone(value)))}`);
+writeFileSync(destination, `{\n  "fixtures": {\n${fixtureEntries.join(',\n')}\n  },\n  "cases": [\n${cases.map(c => `    ${JSON.stringify(c)}`).join(',\n')}\n  ]\n}\n`);
 const counts = Object.fromEntries(['shared','formula','values'].map(m => [m,cases.filter(c => m==='shared' ? !(c.fn in formula) && !(c.fn in values) && !['evaluateFormula','formulaDependencies'].includes(c.fn) : m==='formula' ? c.fn in formula : c.fn in values).length]));
 console.log(JSON.stringify({total:cases.length, counts}));

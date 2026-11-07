@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
-use super::database_shared::{field, includes, js_string, number_text, string, stringify, valid_date};
+use super::database_shared::{field, includes, js_string, string, stringify, valid_date};
 use super::js::{civil_date, civil_days, date_parse, js_len, js_number, js_slice, js_trim, to_iso_string};
 
 type FormulaResult<T> = Result<T, String>;
@@ -85,6 +85,14 @@ struct Token {
     at: usize,
 }
 
+static NUMBER_RE: OnceLock<regex::Regex> = OnceLock::new();
+static NAME_RE: OnceLock<regex::Regex> = OnceLock::new();
+static SYMBOL_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+fn token_re(cell: &'static OnceLock<regex::Regex>, pattern: &str) -> &'static regex::Regex {
+    cell.get_or_init(|| regex::Regex::new(pattern).unwrap())
+}
+
 fn tokenize(source: &str) -> FormulaResult<Vec<Token>> {
     let units: Vec<u16> = source.encode_utf16().collect();
     if units.len() > FORMULA_LIMITS.length {
@@ -140,17 +148,10 @@ fn tokenize(source: &str) -> FormulaResult<Vec<Token>> {
             }
             out.push(Token { text: String::from_utf16_lossy(&value), kind: TokenKind::String, at: start });
         } else {
-            static NUMBER: OnceLock<regex::Regex> = OnceLock::new();
-            static NAME: OnceLock<regex::Regex> = OnceLock::new();
-            static SYMBOL: OnceLock<regex::Regex> = OnceLock::new();
             let tail = String::from_utf16_lossy(&units[at..]);
-            let number = NUMBER
-                .get_or_init(|| regex::Regex::new(r"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?").unwrap())
-                .find(&tail);
-            let name = NAME.get_or_init(|| regex::Regex::new(r"^[a-zA-Z_][a-zA-Z0-9_]*").unwrap()).find(&tail);
-            let symbol = SYMBOL
-                .get_or_init(|| regex::Regex::new(r"^(?:==|!=|>=|<=|&&|\|\||[()+\-*/%^<>=!,.])").unwrap())
-                .find(&tail);
+            let number = token_re(&NUMBER_RE, r"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?").find(&tail);
+            let name = token_re(&NAME_RE, r"^[a-zA-Z_][a-zA-Z0-9_]*").find(&tail);
+            let symbol = token_re(&SYMBOL_RE, r"^(?:==|!=|>=|<=|&&|\|\||[()+\-*/%^<>=!,.])").find(&tail);
             let (matched, kind) = if let Some(n) = number {
                 (n, TokenKind::Number)
             } else if let Some(n) = name {
@@ -380,6 +381,9 @@ fn unit_ms(u: &str) -> Option<f64> {
         "hour" => 3600000.0,
         "day" => 86400000.0,
         "week" => 604800000.0,
+        // TS: hub/shared/databaseFormula.ts:468. `u in unitMs` also finds Object.prototype's lowercase names, and
+        // dividing by them gives NaN.
+        "constructor" | "__proto__" => f64::NAN,
         _ => return None,
     })
 }
@@ -714,7 +718,12 @@ impl Evaluator<'_, '_> {
                 let start = date(b)?;
                 let u = unit(c)?;
                 if let Some(ms) = unit_ms(&u) {
-                    return Ok(js_number((end - start) / ms));
+                    // NaN has no JSON form: TS returns it and the formula's result check refuses it.
+                    return if ms.is_nan() {
+                        Err("Math result is not finite".into())
+                    } else {
+                        Ok(js_number((end - start) / ms))
+                    };
                 }
                 if !["month", "year"].contains(&u.as_str()) {
                     return Err("Unknown date unit".into());

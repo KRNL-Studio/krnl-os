@@ -216,15 +216,9 @@ pub fn validate_properties(properties: &Value, before: Option<&Value>) -> AppRes
                     return Err(bad("Invalid option"));
                 }
                 let n = method_text(o.get("name"), "o.name", "trim")?;
-                static COLOUR: OnceLock<regex::Regex> = OnceLock::new();
                 if js_trim(n).is_empty()
                     || js_len(n) > 100
-                    || !COLOUR
-                        .get_or_init(|| {
-                            regex::Regex::new(r"^(#[0-9a-fA-F]{6}|gray|red|orange|yellow|green|blue|purple|pink)$")
-                                .unwrap()
-                        })
-                        .is_match(&js_string(o.get("color")))
+                    || !colour_re().is_match(&js_string(o.get("color")))
                     || (truthy(o.get("group")) && !includes(&["todo", "in_progress", "done"], field(o, "group")))
                 {
                     return Err(bad("Invalid option"));
@@ -253,17 +247,31 @@ pub fn validate_properties(properties: &Value, before: Option<&Value>) -> AppRes
 
 fn intl_zone(zone: &Value) -> bool {
     let name = js_string(Some(zone));
-    // Intl also accepts fixed offsets in date cells, which have no validTimeZone regex gate.
-    let bytes = name.as_bytes();
-    if bytes.len() == 6
-        && (bytes[0] == b'+' || bytes[0] == b'-')
-        && bytes[3] == b':'
-        && bytes[1..3].iter().all(u8::is_ascii_digit)
-        && bytes[4..].iter().all(u8::is_ascii_digit)
+    // Intl also accepts fixed offsets (+05:30, +0530 or +05) in date cells, which have no validTimeZone regex gate.
+    static OFFSET: OnceLock<regex::Regex> = OnceLock::new();
+    if let Some(c) =
+        OFFSET.get_or_init(|| regex::Regex::new(r"^[+-]([0-9]{2})(?::?([0-9]{2}))?$").unwrap()).captures(&name)
     {
-        return name[1..3].parse::<u8>().unwrap() < 24 && name[4..].parse::<u8>().unwrap() < 60;
+        return c[1].parse::<u8>().unwrap() < 24 && c.get(2).is_none_or(|m| m.as_str().parse::<u8>().unwrap() < 60);
     }
-    jiff::tz::TimeZone::get(&name).is_ok()
+    // The system's zone files hold a few names that are not zones, and Intl refuses them.
+    if ["factory", "posixrules", "localtime", "posix", "right"].iter().any(|n| {
+        name.eq_ignore_ascii_case(n)
+            || name.get(..n.len() + 1).is_some_and(|p| p.eq_ignore_ascii_case(&format!("{n}/")))
+    }) {
+        return false;
+    }
+    // Intl knows US/Pacific-New, which the tz database dropped in 2020. jiff answers Etc/Unknown with its own
+    // placeholder zone, which Intl refuses.
+    name.eq_ignore_ascii_case("US/Pacific-New")
+        || (!name.eq_ignore_ascii_case("Etc/Unknown") && tz_db().get(&name).is_ok())
+}
+
+/// The tz database bundled into the binary, so that every device accepts the same names. A system database can lack
+/// the backward links (Asia/Calcutta, EST5EDT) that Intl accepts.
+pub(super) fn tz_db() -> &'static jiff::tz::TimeZoneDatabase {
+    static DB: OnceLock<jiff::tz::TimeZoneDatabase> = OnceLock::new();
+    DB.get_or_init(jiff::tz::TimeZoneDatabase::bundled)
 }
 pub fn valid_time_zone(zone: &Value) -> bool {
     static ZONE: OnceLock<regex::Regex> = OnceLock::new();
@@ -276,8 +284,10 @@ pub fn valid_time_zone(zone: &Value) -> bool {
 }
 
 fn validate_number_cell(p: &Value, n: f64) -> AppResult<Value> {
-    if !n.is_finite() || p.pointer("/settings/min").filter(|v| !v.is_null()).is_some_and(|min| n < coerce_number(min))
-        || p.pointer("/settings/max").filter(|v| !v.is_null()).is_some_and(|max| n > coerce_number(max)) {
+    if !n.is_finite()
+        || p.pointer("/settings/min").filter(|v| !v.is_null()).is_some_and(|min| n < coerce_number(min))
+        || p.pointer("/settings/max").filter(|v| !v.is_null()).is_some_and(|max| n > coerce_number(max))
+    {
         return Err(bad(format!("{} needs a number within its bounds", js_string(p.get("name")))));
     }
     Ok(js_number(if n == 0.0 { 0.0 } else { n }))
@@ -286,6 +296,10 @@ pub fn validate_cell(p: &Value, value: &Value) -> AppResult<Value> {
     if computed(field(p, "type")) {
         let mut p = p.clone();
         p["type"] = result_type(&p);
+        // A formula whose result type is "formula" recurses until JavaScript runs out of stack.
+        if field(&p, "type") == "formula" {
+            return Err(runtime("Maximum call stack size exceeded"));
+        }
         return validate_cell(&p, value);
     }
     let ty = string(field(p, "type"));
@@ -297,7 +311,9 @@ pub fn validate_cell(p: &Value, value: &Value) -> AppResult<Value> {
         return Ok(Value::Null);
     }
     if ty == "number" {
-        let Some(n) = value.as_f64() else { return Err(bad(format!("{name} needs a number within its bounds"))); };
+        let Some(n) = value.as_f64() else {
+            return Err(bad(format!("{name} needs a number within its bounds")));
+        };
         return validate_number_cell(p, n);
     } else if ty == "checkbox" {
         if !value.is_boolean() {
@@ -393,7 +409,7 @@ pub fn validate_values(properties: &Value, values: &Value) -> AppResult<Value> {
     }
     let mut out = Map::new();
     for (id, value) in entries(values) {
-        let p = properties_array(properties)?.iter().find(|p| field(p, "id") == id);
+        let p = properties_array(properties)?.iter().find(|p| field(p, "id").as_str() == Some(id.as_str()));
         let Some(p) = p.filter(|p| !automatic(field(p, "type"))) else {
             return Err(bad("Unknown or automatic property"));
         };
@@ -500,7 +516,11 @@ fn filter(properties: &Value, f: &Value, depth: usize, nodes: &mut usize) -> App
     Ok(())
 }
 fn not_iterable(v: &Value) -> AppError {
-    let description = match v { Value::Bool(_) => format!("boolean {}", js_string(Some(v))), Value::Number(_) => format!("number {}", js_string(Some(v))), _ => "object".into() };
+    let description = match v {
+        Value::Bool(_) => format!("boolean {}", js_string(Some(v))),
+        Value::Number(_) => format!("number {}", js_string(Some(v))),
+        _ => "object".into(),
+    };
     runtime(format!("{description} is not iterable (cannot read property Symbol(Symbol.iterator))"))
 }
 pub fn validate_config(properties: &Value, config: &Value) -> AppResult<()> {
@@ -511,8 +531,7 @@ pub fn validate_config(properties: &Value, config: &Value) -> AppResult<()> {
         filter(properties, field(config, "filters"), 0, &mut 0)?;
     }
     if let Some(today) = config.get("today") {
-        if today.as_str().is_none_or(|s| s.len() != 10) || !valid_date(Some(today))
-        {
+        if today.as_str().is_none_or(|s| s.len() != 10) || !valid_date(Some(today)) {
             return Err(bad("Invalid day"));
         }
     }
@@ -547,7 +566,9 @@ pub fn validate_config(properties: &Value, config: &Value) -> AppResult<()> {
         let Some(list) = v.as_array() else {
             if let Some(s) = v.as_str() {
                 let chars: Vec<_> = s.chars().collect();
-                if chars.iter().enumerate().any(|(i,c)| chars[..i].contains(c)) { return Err(bad("Duplicate visible property")); }
+                if chars.iter().enumerate().any(|(i, c)| chars[..i].contains(c)) {
+                    return Err(bad("Duplicate visible property"));
+                }
                 return Err(runtime("config.visibleProperties.forEach is not a function"));
             }
             return Err(not_iterable(v));
@@ -656,19 +677,19 @@ pub fn clean_config(properties: &Value, config: &Value) -> AppResult<Value> {
                     || (["dateProperty", "endDateProperty"].contains(&k)
                         && props.iter().find(|p| field(p, "id") == v).is_none_or(|p| field(p, "type") != "date")))
             {
-                settings.shift_remove(k);
+                settings.remove(k);
             }
         }
     }
     let mut out: Map<String, Value> = entries(config).into_iter().collect();
-    out.shift_remove("filters");
+    out.remove("filters");
     if truthy(config.get("filters")) {
         if let Some(f) = clean_filter(properties, field(config, "filters"))? {
             out.insert("filters".into(), f);
         }
     }
     for (k, property_ids) in [("sorts", false), ("visibleProperties", true)] {
-        out.shift_remove(k);
+        out.remove(k);
         if let Some(v) = config.get(k).filter(|v| !v.is_null()) {
             let Some(a) = v.as_array() else {
                 return Err(runtime(format!("config.{k}?.filter is not a function")));
@@ -682,7 +703,7 @@ pub fn clean_config(properties: &Value, config: &Value) -> AppResult<Value> {
             );
         }
     }
-    out.shift_remove("groupBy");
+    out.remove("groupBy");
     if truthy(config.get("groupBy")) && known(field(config, "groupBy")) {
         out.insert("groupBy".into(), field(config, "groupBy").clone());
     }
@@ -707,12 +728,19 @@ pub fn clean_config(properties: &Value, config: &Value) -> AppResult<Value> {
         ),
     );
     out.insert("settings".into(), Value::Object(settings));
-    out.shift_remove("frozen");
+    out.remove("frozen");
     if let Some(frozen) = config.get("frozen") {
         let n = coerce_number(frozen);
         out.insert("frozen".into(), js_number(if n.is_nan() { n } else { n.min(props.len() as f64) }));
     }
     Ok(Value::Object(out))
+}
+
+fn colour_re() -> &'static regex::Regex {
+    static COLOUR: OnceLock<regex::Regex> = OnceLock::new();
+    COLOUR.get_or_init(|| {
+        regex::Regex::new(r"^(#[0-9a-fA-F]{6}|gray|red|orange|yellow|green|blue|purple|pink)$").unwrap()
+    })
 }
 
 #[cfg(test)]
@@ -730,7 +758,13 @@ mod tests {
                 "validateProperties" => {
                     validate_properties(&a, oracle::argument(args, 1).as_ref()).map(|()| Value::Null)
                 }
-                "validateCell" => if args[1].get("$number").is_some() { validate_number_cell(&a, oracle::float(&args[1])) } else { validate_cell(&a, &b) },
+                "validateCell" => {
+                    if args[1].get("$number").is_some() {
+                        validate_number_cell(&a, oracle::float(&args[1]))
+                    } else {
+                        validate_cell(&a, &b)
+                    }
+                }
                 "validateValues" => validate_values(&a, &b),
                 "searchText" => search_text(&a, &b).map(Value::String),
                 "validateConfig" => validate_config(&a, &b).map(|()| Value::Null),

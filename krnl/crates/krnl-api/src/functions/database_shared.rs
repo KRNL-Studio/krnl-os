@@ -118,6 +118,8 @@ pub(super) fn number_text(n: f64) -> String {
     let zeros = digits.bytes().take_while(|&b| b == b'0').count();
     let digits = digits[zeros..].trim_end_matches('0');
     let exponent = point + exp - zeros as i32 - 1;
+    let even = even_tie(n.abs(), digits, exponent);
+    let digits = even.as_deref().unwrap_or(digits);
     let sign = if n < 0.0 { "-" } else { "" };
     if !(-6..21).contains(&exponent) {
         let tail = if digits.len() > 1 { format!(".{}", &digits[1..]) } else { String::new() };
@@ -132,6 +134,36 @@ pub(super) fn number_text(n: f64) -> String {
             format!("{sign}{}.{}", &digits[..point], &digits[point..])
         }
     }
+}
+
+/// Number::toString picks the even last digit when two shortest digit strings are equally close to n (ECMA-262
+/// Number::toString step 5). Rust's shortest form does not: 217909303260967.125 prints as ...967.13, JS as ...967.12.
+/// Returns the even digits when n sits exactly halfway between the two and the even one still reads back as n.
+fn even_tie(n: f64, digits: &str, exponent: i32) -> Option<String> {
+    let k = digits.len();
+    if !digits.ends_with(['1', '3', '5', '7', '9']) {
+        return None;
+    }
+    let exact = format!("{n:.1100e}");
+    let (mantissa, exact_exp) = exact.split_once('e')?;
+    if exact_exp.parse::<i32>().ok()? != exponent {
+        return None;
+    }
+    let exact: String = mantissa.chars().filter(|&c| c != '.').collect();
+    if exact.len() <= k || exact[k..].trim_end_matches('0') != "5" {
+        return None;
+    }
+    let floor = &exact[..k];
+    let mut even = floor.to_string();
+    if floor.ends_with(['1', '3', '5', '7']) {
+        let last = floor.as_bytes()[k - 1];
+        even.pop();
+        even.push((last + 1) as char);
+    } else if floor.ends_with('9') {
+        return None;
+    }
+    let back = format!("{}.{}0e{exponent}", &even[..1], &even[1..]).parse::<f64>().ok()?;
+    (back == n && even != digits).then_some(even)
 }
 
 pub(super) fn js_string(value: Option<&Value>) -> String {
@@ -237,13 +269,34 @@ fn intl_number(n: f64, currency: Option<&str>) -> String {
     for (i, c) in whole.chars().enumerate() {
         let remaining = whole.len() - i;
         if i > 0
-            && (remaining == 3 || (remaining > 3 && (remaining - 3) % if currency == Some("$") { 3 } else { 2 } == 0))
+            && (remaining == 3
+                || (remaining > 3 && (remaining - 3).is_multiple_of(if currency == Some("$") { 3 } else { 2 })))
         {
             grouped.push(',');
         }
         grouped.push(c);
     }
     format!("{sign}{symbol}{grouped}{}", if fraction.is_empty() { String::new() } else { format!(".{fraction}") })
+}
+
+/// `Number(n.toPrecision(12))` for a finite n. Rust's formatting is exact, as toPrecision is, but rounds an exact
+/// tie to even, where toPrecision takes the larger digits: (100000000000.5 * 100).toPrecision(12) ends in 1.
+fn to_precision_12(n: f64) -> f64 {
+    // A double has at most 767 significant digits, so this is its exact value.
+    let exact = format!("{:.766e}", n.abs());
+    let (mantissa, exponent) = exact.split_once('e').unwrap();
+    let digits = mantissa.replace('.', "");
+    let (head, rest) = digits.split_at(12);
+    if !(rest.starts_with('5') && rest[1..].bytes().all(|b| b == b'0')) {
+        return format!("{n:.11e}").parse().unwrap();
+    }
+    let up = head.parse::<u64>().unwrap() + 1;
+    let up: f64 = format!("{up}e{}", exponent.parse::<i32>().unwrap() - 11).parse().unwrap();
+    if n < 0.0 {
+        -up
+    } else {
+        up
+    }
 }
 
 pub(super) fn display_number(value: f64, property: Option<&Value>) -> String {
@@ -253,7 +306,7 @@ pub(super) fn display_number(value: f64, property: Option<&Value>) -> String {
             "percent" => {
                 let value = value * 100.0;
                 // TS: hub/shared/databases.ts:234, Number(value.toPrecision(12)).
-                let rounded = if value.is_finite() { format!("{value:.11e}").parse::<f64>().unwrap() } else { value };
+                let rounded = if value.is_finite() { to_precision_12(value) } else { value };
                 return format!("{}%", number_text(rounded));
             }
             "currency" => return intl_number(value, Some(string(field(settings, "currency")))),
@@ -321,6 +374,10 @@ pub fn parse_cell(text: &str, p: &Value, options: &Value) -> Result<Value, Strin
     if computed(field(p, "type")) {
         let mut p = p.clone();
         p["type"] = result_type(&p);
+        // A formula whose result type is "formula" recurses until JavaScript runs out of stack.
+        if field(&p, "type") == "formula" {
+            return Err("Maximum call stack size exceeded".into());
+        }
         return parse_cell(text, &p, options);
     }
     let ty = string(field(p, "type"));
@@ -358,11 +415,13 @@ pub fn parse_cell(text: &str, p: &Value, options: &Value) -> Result<Value, Strin
         return Ok(js_number(if text.contains('%') { n / 100.0 } else { n }));
     }
     if ty == "checkbox" {
-        let s = text.to_lowercase();
-        if !["true", "false", "yes", "no", "1", "0", "checked", "unchecked"].contains(&s.as_str()) {
+        // TS: hub/shared/databases.ts:275. A non-unicode /i regex folds ASCII letters only, so compare that way
+        // (to_lowercase would read the Kelvin sign as k).
+        let is = |words: &[&str]| words.iter().any(|w| text.eq_ignore_ascii_case(w));
+        if !is(&["true", "false", "yes", "no", "1", "0", "checked", "unchecked"]) {
             return Err(format!("{name} needs Yes or No"));
         }
-        return Ok(json!(["true", "yes", "1", "checked"].contains(&s.as_str())));
+        return Ok(json!(is(&["true", "yes", "1", "checked"])));
     }
     if ty == "date" {
         static ARROW: OnceLock<regex::Regex> = OnceLock::new();
@@ -524,8 +583,9 @@ pub fn compare_keys(a: &[Value], b: &[Value], request: &Value) -> f64 {
         if truthy(request.get("nested")) && i + 2 == length {
             if let (Some(left), Some(right)) = (a.as_array(), b.as_array()) {
                 for (a, b) in left.iter().zip(right) {
+                    let (a, b) = (a.as_f64().unwrap_or(f64::NAN), b.as_f64().unwrap_or(f64::NAN));
                     if a != b {
-                        return a.as_f64().unwrap_or(f64::NAN) - b.as_f64().unwrap_or(f64::NAN);
+                        return a - b;
                     }
                 }
                 if left.len() != right.len() {
@@ -577,19 +637,40 @@ pub(super) mod oracle {
     pub fn float(v: &Value) -> f64 {
         v.get("$number").and_then(Value::as_str).map_or_else(|| v.as_f64().unwrap(), |s| s.parse().unwrap_or(f64::NAN))
     }
+    /// Undoes the file's packing (see krnl/tools/database-oracle/cases.mts): shared fixtures, long runs of
+    /// one piece of text, and long arrays of one value.
+    fn unpack(v: &Value, fixtures: &Value) -> Value {
+        if let Some(name) = v.get("$fixture").and_then(Value::as_str) {
+            return unpack(&fixtures[name], fixtures);
+        }
+        if let Some(piece) = v.get("$repeat").and_then(Value::as_str) {
+            let times = v["times"].as_u64().unwrap() as usize;
+            return json!(format!("{}{}{}", string(field(v, "head")), piece.repeat(times), string(field(v, "tail"))));
+        }
+        if let Some(item) = v.get("$fill") {
+            return Value::Array(vec![unpack(item, fixtures); v["times"].as_u64().unwrap() as usize]);
+        }
+        match v {
+            Value::Array(a) => Value::Array(a.iter().map(|v| unpack(v, fixtures)).collect()),
+            Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), unpack(v, fixtures))).collect()),
+            _ => v.clone(),
+        }
+    }
     pub fn check(module: &str, run: impl Fn(&str, &Value) -> Option<Result<Value, String>>) {
-        let cases: Vec<Value> = serde_json::from_str(include_str!("database_cases.json")).unwrap();
+        let file: Value = serde_json::from_str(include_str!("database_cases.json")).unwrap();
+        let fixtures = &file["fixtures"];
+        let cases = file["cases"].as_array().unwrap();
         let mut checked = 0;
         let mut mismatches = 0;
         for (i, case) in cases.iter().enumerate() {
-            let Some(actual) = run(string(field(case, "fn")), field(case, "args")) else {
+            let Some(actual) = run(string(field(case, "fn")), &unpack(field(case, "args"), fixtures)) else {
                 continue;
             };
             checked += 1;
             let expected = if let Some(error) = case.get("error") {
-                Err(string(error).to_owned())
+                Err(string(&unpack(error, fixtures)).to_owned())
             } else {
-                Ok(field(case, "ok").clone())
+                Ok(unpack(field(case, "ok"), fixtures))
             };
             if actual != expected {
                 mismatches += 1;

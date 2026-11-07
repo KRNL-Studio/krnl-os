@@ -53,40 +53,6 @@ pub fn js_number_text(n: f64) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn strings_trim_and_cut_as_javascript_counts() {
-        assert_eq!(js_trim("\u{feff} hi \n"), "hi");
-        assert_eq!(js_trim("\u{85}hi"), "\u{85}hi");
-        assert_eq!(js_slice("héllo", 2), "hé");
-        assert_eq!(js_slice("a😀b", 2), "a");
-        assert_eq!(js_len("😀"), 2);
-    }
-
-    #[test]
-    fn numbers_print_as_javascript_prints_them() {
-        assert_eq!(js_number(2.0).to_string(), "2");
-        assert_eq!(js_number(1.5).to_string(), "1.5");
-        assert_eq!(js_number(1024.0), json!(1024));
-        assert_eq!(js_number_text(2.5), "2.5");
-        assert_eq!(js_number_text(9.0), "9");
-    }
-
-    #[test]
-    fn truth_is_what_javascript_calls_true() {
-        for falsy in [None, Some(json!(null)), Some(json!(false)), Some(json!(0)), Some(json!(""))] {
-            assert!(!truthy(falsy.as_ref()), "{falsy:?}");
-        }
-        for t in [json!(true), json!(1), json!("x"), json!([]), json!({})] {
-            assert!(truthy(Some(&t)), "{t}");
-        }
-    }
-}
-
 /// ECMAScript's ISO date forms. Offset-free datetimes use UTC, as on the hub server.
 /// The calendar conversion deliberately permits days 29 to 31 to roll into the next month;
 /// `valid_date` applies the stricter calendar check used by database cells.
@@ -169,4 +135,38 @@ pub fn to_iso_string(ms: f64) -> Option<String> {
         time / 1000 % 60,
         time % 1000
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn strings_trim_and_cut_as_javascript_counts() {
+        assert_eq!(js_trim("\u{feff} hi \n"), "hi");
+        assert_eq!(js_trim("\u{85}hi"), "\u{85}hi");
+        assert_eq!(js_slice("héllo", 2), "hé");
+        assert_eq!(js_slice("a😀b", 2), "a");
+        assert_eq!(js_len("😀"), 2);
+    }
+
+    #[test]
+    fn numbers_print_as_javascript_prints_them() {
+        assert_eq!(js_number(2.0).to_string(), "2");
+        assert_eq!(js_number(1.5).to_string(), "1.5");
+        assert_eq!(js_number(1024.0), json!(1024));
+        assert_eq!(js_number_text(2.5), "2.5");
+        assert_eq!(js_number_text(9.0), "9");
+    }
+
+    #[test]
+    fn truth_is_what_javascript_calls_true() {
+        for falsy in [None, Some(json!(null)), Some(json!(false)), Some(json!(0)), Some(json!(""))] {
+            assert!(!truthy(falsy.as_ref()), "{falsy:?}");
+        }
+        for t in [json!(true), json!(1), json!("x"), json!([]), json!({})] {
+            assert!(truthy(Some(&t)), "{t}");
+        }
+    }
 }
