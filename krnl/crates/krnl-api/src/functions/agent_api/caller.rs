@@ -205,7 +205,6 @@ pub fn caller_for(ctx: &Ctx, r: &Read, token_hash: &str, name: &str, runner: boo
 
 /// The verified member, read without a heartbeat write; a run's seal stays on it for this call.
 /// TS: agentApi.ts:242 readAgentMember
-#[allow(dead_code, reason = "T1's filesAccess and T6's documentAccess are its first callers")]
 pub fn read_agent_member(ctx: &Ctx, r: &Read, token_hash: &str, name: &str) -> AppResult<Doc> {
     caller_for(ctx, r, token_hash, name, false)?.me.ok_or_else(|| fail("unauthorized", "Check in before reading files"))
 }

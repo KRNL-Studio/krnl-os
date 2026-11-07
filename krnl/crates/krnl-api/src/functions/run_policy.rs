@@ -260,7 +260,6 @@ impl RunLevel {
     }
 }
 
-#[allow(dead_code, reason = "T4's runs and agent API ports are its first callers")]
 pub(crate) const CHAT_NO_FILES: &str =
     "This run is chat only, so it cannot upload files from its device. Ask the device's owner for edit access.";
 
