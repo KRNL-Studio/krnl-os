@@ -27,9 +27,15 @@ mod chat;
 mod claims;
 pub(crate) mod client_errors;
 mod colors;
+mod doc_content;
+mod doc_mentions;
+mod doc_move_in;
+mod docs;
+mod docs_node;
 mod folders;
 mod history;
 mod history_web;
+mod knowledge;
 mod many;
 mod mcp_oauth;
 mod notify;
@@ -60,6 +66,8 @@ mod members;
 #[cfg(test)]
 mod messages_tests;
 mod presence;
+mod prosemirror;
+mod revision_maintenance;
 mod rooms;
 #[cfg(test)]
 mod threads;
@@ -105,6 +113,7 @@ const MODULES: &[Functions] = &[
     agents::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    docs::FUNCTIONS,
     folders::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,
@@ -116,6 +125,7 @@ const MODULES: &[Functions] = &[
     members::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
+    prosemirror::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
@@ -125,13 +135,25 @@ const MODULES: &[Functions] = &[
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] =
-    &[agents::JOBS, client_errors::JOBS, history::JOBS, inbox::JOBS, runs::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[
+    agents::JOBS,
+    client_errors::JOBS,
+    doc_move_in::JOBS,
+    docs_node::JOBS,
+    history::JOBS,
+    inbox::JOBS,
+    prosemirror::JOBS,
+    revision_maintenance::JOBS,
+    runs::JOBS,
+    crate::scheduler::TEST_JOBS,
+];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
-/// (hub/server/handler.ts:415), by path, in its order. Each is in a module's `JOBS`, added by that
-/// module's owner. Still to come: `releaseFeeds:sweep` before the digest, `issueAging:digest` after.
-pub const PERIODIC: &[&str] = &["clientErrors:digest"];
+/// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
+/// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
+/// before the digest, `issueAging:digest` after.
+/// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
+pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

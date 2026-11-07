@@ -85,6 +85,7 @@ mod agent_api;
 mod agent_sessions;
 mod client_errors;
 mod device_sign_ins;
+mod docs;
 mod history;
 mod import;
 mod inbox;
@@ -148,6 +149,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &runs::SCHEMA,
     &mcp_oauth::SCHEMA,
     &device_sign_ins::SCHEMA,
+    &docs::SCHEMA,
     &run_issues::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
@@ -164,6 +166,9 @@ pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
     (&history::SCHEMA, &history::TEXT),
     (&history::SCHEMA, &history::LABELS),
     (&history::SCHEMA, &history::ITEMS),
+    (&docs::SCHEMA, &docs::MARKDOWN),
+    (&docs::SCHEMA, &docs::TAIL),
+    (&docs::SCHEMA, &docs::TITLE),
     #[cfg(test)]
     (&search_test::SCHEMA, &search_test::BODY),
 ];

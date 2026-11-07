@@ -3048,6 +3048,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "krnl-core",
+ "krnl-docs",
  "krnl-keys",
  "krnl-mcp",
  "krnl-store",
