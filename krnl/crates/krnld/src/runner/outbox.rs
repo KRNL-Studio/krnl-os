@@ -1,7 +1,7 @@
 //! Final reports not answered yet (KOB-415). A run's last report, with a held run's release
 //! secret when it lets go, is written to `reports/` in the runner's state folder (`state_dir`,
 //! 0600) before it is sent,
-//! and removed once the hub has answered it or said no. A runner that stops first, because its
+//! and removed once the hub has answered it or said no to it (not to the device's key). A runner that stops first, because its
 //! shutdown gives up after its deadline or because it is killed, sends what is left there when
 //! it next starts. Without it the run would stay running until the hub's sweep, and a held
 //! device would stay narrowed until its owner let go of it on the Agents page.
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::cwd::{our_name, scratch_name};
-use super::{state_dir, write_private, Config, Hub, Report, Runner};
+use super::{state_dir, write_private, ApiError, Config, Hub, Report, Runner};
 
 /// What one file in `reports/` holds: the report, and the hub and device it was for. A config
 /// changed since to another hub does not send it there.
@@ -47,6 +47,11 @@ fn outbox(cfg: &Config, make: bool) -> Option<PathBuf> {
         }
     }
     fs::symlink_metadata(&dir).ok().filter(fs::Metadata::is_dir).map(|_| dir)
+}
+
+/// The hub turned the device's key down (TS: atlas-runner.mjs stops on a 401).
+fn key_rejected(e: &ApiError) -> bool {
+    e.status == Some(401)
 }
 
 /// Removes a kept report once it has gone, unless it has been replaced meanwhile (a later
@@ -85,14 +90,18 @@ impl Hub {
         })
     }
 
-    /// TS: launch's finalReport, sent with `report` and kept until it has been answered.
+    /// TS: launch's finalReport, sent with `report` and kept until it has been answered. A
+    /// report the hub refused for its key stays kept: the key was rejected, not the report, and
+    /// it goes once this config has a key the hub takes.
     pub(super) async fn send_final(&self, run_id: &str, args: &Report) -> Option<Value> {
         let kept = self.keep_report(run_id, args);
-        let answer = self.report(run_id, args).await;
+        let answer = self.send_report(run_id, args).await;
         if let Some((path, text)) = kept {
-            forget(&path, &text);
+            if !answer.as_ref().is_err_and(key_rejected) {
+                forget(&path, &text);
+            }
         }
-        answer
+        answer.ok()
     }
 }
 
@@ -124,13 +133,17 @@ impl Runner {
                 }
             };
             tracing::info!("sending run {}'s last report, left unsent when the runner last stopped", kept.id);
-            let send = self.hub.report(&kept.id, &kept.report);
+            let send = self.hub.send_report(&kept.id, &kept.report);
             tokio::pin!(send);
-            loop {
+            let answer = loop {
                 tokio::select! {
-                    _ = &mut send => break,
+                    answer = &mut send => break answer,
                     _ = tokio::time::sleep(Duration::from_millis(200)) => if self.stopping() { return },
                 }
+            };
+            if answer.as_ref().is_err_and(key_rejected) {
+                // The loop that follows stops on the same answer.
+                return;
             }
             forget(&path, &text);
         }

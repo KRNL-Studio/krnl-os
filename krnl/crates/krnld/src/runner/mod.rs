@@ -151,7 +151,8 @@ pub struct Runner {
     claims_path: PathBuf,
     state: Mutex<State>,
     stopping: AtomicBool,
-    shutting_down: AtomicBool,
+    /// When a shutdown stops waiting, once one has begun.
+    shutdown_by: std::sync::OnceLock<tokio::time::Instant>,
 }
 
 impl Runner {
@@ -168,7 +169,7 @@ impl Runner {
             claims_path,
             state: Mutex::default(),
             stopping: AtomicBool::new(false),
-            shutting_down: AtomicBool::new(false),
+            shutdown_by: std::sync::OnceLock::new(),
         };
         runner.forget_leftover_claim()?;
         Ok(runner)
@@ -182,18 +183,18 @@ impl Runner {
 
     /// TS: atlas-runner.mjs shutdown. Claims nothing more, stops every run going, and waits for
     /// their last reports, for at most twice the kill grace and 5 s more. A report still unsent
-    /// then is on disk, and goes when the runner next starts (outbox.rs, KOB-415).
+    /// then is on disk, and goes when the runner next starts (outbox.rs, KOB-415). A second call
+    /// waits for the same runs, until the same deadline.
     pub async fn shutdown(&self) {
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.stop();
-        let runs: Vec<_> = self.lock().active.values().cloned().collect();
-        tracing::info!("stopping {} run(s)", runs.len());
-        for run in runs {
-            run.terminate(Stop::Stopped);
-        }
-        let deadline = tokio::time::Instant::now() + 2 * boxes::KILL_GRACE + Duration::from_secs(5);
+        let deadline = *self.shutdown_by.get_or_init(|| {
+            self.stop();
+            let runs: Vec<_> = self.lock().active.values().cloned().collect();
+            tracing::info!("stopping {} run(s)", runs.len());
+            for run in runs {
+                run.terminate(Stop::Stopped);
+            }
+            tokio::time::Instant::now() + 2 * boxes::KILL_GRACE + Duration::from_secs(5)
+        });
         while self.lock().busy() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }

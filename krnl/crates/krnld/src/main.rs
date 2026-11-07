@@ -149,19 +149,19 @@ mod unix {
                         _ => std::future::pending().await,
                     }
                 };
-                let looping = async {
-                    match &runner {
-                        Some(r) => match r.run_loop().await {
-                            Ok(()) => std::future::pending().await,
-                            // A key the hub rejects stops the runner, not the terminals.
-                            Err(e) => {
-                                tracing::error!("the runner stopped: {e:#}");
-                                std::future::pending().await
-                            }
-                        },
-                        None => std::future::pending().await,
-                    }
-                };
+                // The runner's loop is a task of its own, so a signal never drops it in the
+                // middle of a claim: the claim is answered and counted while the shutdown below
+                // waits, and a run it won is reported as stopped rather than left claimed.
+                if let Some(r) = runner.clone() {
+                    tokio::spawn(async move {
+                        if let Err(e) = r.run_loop().await {
+                            // A key the hub rejects stops the runner and its runs (TS: the runner
+                            // exits), not the terminals.
+                            tracing::error!("the runner stopped: {e:#}");
+                            r.shutdown().await;
+                        }
+                    });
+                }
                 let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
                 let stopped = tokio::select! {
                     r = krnld::daemon::listen(daemon.clone(), &dirs.socket) => r,
@@ -174,10 +174,15 @@ mod unix {
                         tracing::info!("krnld {version} is in place; stopping so the service starts it");
                         std::process::exit(RESTART)
                     }
-                    () = looping => Ok(()),
                     _ = tokio::signal::ctrl_c() => Ok(()),
                     _ = term.recv() => Ok(()),
                 };
+                // krnld is about to exit: a connection still open starts no terminal while the
+                // runner's runs end, and the runs start nothing more either.
+                if let Some(r) = &runner {
+                    r.stop();
+                }
+                daemon.stop_sessions_starting();
                 if let Some(r) = &runner {
                     r.shutdown().await;
                 }

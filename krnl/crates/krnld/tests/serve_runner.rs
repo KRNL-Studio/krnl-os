@@ -28,6 +28,7 @@ struct Core {
     token: String,
     ws: String,
     key: String,
+    key_id: String,
     client: reqwest::Client,
     task: tokio::task::JoinHandle<()>,
 }
@@ -48,6 +49,7 @@ impl Core {
             token,
             ws: String::new(),
             key: String::new(),
+            key_id: String::new(),
             client,
             task,
         };
@@ -56,6 +58,7 @@ impl Core {
             core.call("mutation", "workspaces:create", json!({ "name": "Runner test" })).await.as_str().unwrap().into();
         let made = core.call("mutation", "keys:create", json!({ "workspaceId": core.ws, "label": device })).await;
         core.key = made["key"].as_str().unwrap().into();
+        core.key_id = made["id"].as_str().unwrap().into();
         core
     }
 
@@ -250,6 +253,54 @@ async fn serve_with_the_runner_runs_a_started_run_in_a_terminal_and_reports_it()
     // Its report went: nothing is left to send when it next starts.
     let reports = t.0.join("kit/.agent.json.krnld/reports");
     assert!(std::fs::read_dir(reports).map_or(true, |mut d| d.next().is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_the_hub_rejects_stops_the_runs_and_keeps_their_reports_but_not_the_terminals() {
+    let t = Temp::new("serve-rejected");
+    let home = t.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let core = Core::start(&t.0, "lab").await;
+    let started = t.0.join("started");
+    let agent = format!("touch {}; exec sleep 120", started.display());
+    let cfg = config(&t.0.join("kit"), &core, "lab", json!({ "fake": { "cmd": ["/bin/sh", "-c", agent] } }));
+    let mut krnld = Krnld::start(&t.0, &home, &["--runner", "--config", cfg.to_str().unwrap()]);
+    let agent_id = core.agent_of("lab").await;
+    let run_id = core.call("action", "runs:start", json!({ "agentId": agent_id, "prompt": "wait" })).await;
+    let run_id = run_id.as_str().unwrap_or_else(|| run_id["runId"].as_str().unwrap()).to_owned();
+    let at = Instant::now();
+    while !started.exists() {
+        assert!(at.elapsed() < Duration::from_secs(60), "the run never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The owner turns the device's key down while its run is going.
+    core.call("mutation", "keys:revoke", json!({ "keyId": core.key_id })).await;
+    // The runner's next poll is refused: it stops the run, whose terminal ends, ...
+    let at = Instant::now();
+    loop {
+        let sessions = krnld.sessions().await;
+        let line = sessions.lines().find(|l| l.contains(&run_id)).unwrap_or_else(|| panic!("{sessions}"));
+        if !line.contains("running") {
+            break;
+        }
+        assert!(at.elapsed() < Duration::from_secs(30), "the run kept going: {line}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // ... and keeps the report the hub refused, to send once the config has a key it takes.
+    let kept = t.0.join("kit/.agent.json.krnld/reports").join(format!("{run_id}.json"));
+    let at = Instant::now();
+    while !kept.exists() {
+        assert!(at.elapsed() < Duration::from_secs(30), "the last report was not kept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let kept: Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    assert_eq!(kept["report"]["status"], "failed", "{kept}");
+    assert_eq!(kept["report"]["tail"], "[atlas-runner] runner stopped", "{kept}");
+    // krnld itself goes on serving terminals.
+    assert!(krnld.child.try_wait().unwrap().is_none(), "krnld exited");
+    krnld.sessions().await;
+    let status = krnld.stop().await;
+    assert!(status.success(), "krnld exited {status}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
