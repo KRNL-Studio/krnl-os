@@ -27,6 +27,12 @@ mod chat;
 mod claims;
 pub(crate) mod client_errors;
 mod colors;
+#[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_formula;
+#[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_shared;
+#[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_values;
 mod doc_content;
 mod doc_mentions;
 mod doc_move_in;

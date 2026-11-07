@@ -53,6 +53,90 @@ pub fn js_number_text(n: f64) -> String {
     }
 }
 
+/// ECMAScript's ISO date forms. Offset-free datetimes use UTC, as on the hub server.
+/// The calendar conversion deliberately permits days 29 to 31 to roll into the next month;
+/// `valid_date` applies the stricter calendar check used by database cells.
+pub fn date_parse(source: &str) -> f64 {
+    use std::sync::OnceLock;
+    static ISO: OnceLock<regex::Regex> = OnceLock::new();
+    let re = ISO.get_or_init(|| regex::Regex::new(
+        r"^([0-9]{4}|[+-][0-9]{6})-([0-9]{2})-([0-9]{2})(?:[Tt]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))?|[Zz])?$"
+    ).unwrap());
+    let Some(c) = re.captures(source) else { return f64::NAN };
+    if &c[1] == "-000000" {
+        return f64::NAN;
+    }
+    let n = |i| c.get(i).map_or(0, |m| m.as_str().parse::<i64>().unwrap());
+    let (year, month, day, hour, minute, second) = (n(1), n(2), n(3), n(4), n(5), n(6));
+    let fraction = c.get(7).map_or("", |m| m.as_str());
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 24
+        || minute > 59
+        || second > 59
+        || (hour == 24 && (minute != 0 || second != 0 || fraction.bytes().any(|b| b != b'0')))
+        || n(10) > 23
+        || n(11) > 59
+    {
+        return f64::NAN;
+    }
+    let milli = fraction.bytes().take(3).enumerate().map(|(i, b)| i64::from(b - b'0') * [100, 10, 1][i]).sum::<i64>();
+    let offset = (n(10) * 60 + n(11)) * if c.get(9).is_some_and(|m| m.as_str() == "-") { -1 } else { 1 };
+    let ms = civil_days(year, month, 1) * 86_400_000
+        + (day - 1) * 86_400_000
+        + hour * 3_600_000
+        + (minute - offset) * 60_000
+        + second * 1000
+        + milli;
+    if ms.abs() > 8_640_000_000_000_000 {
+        f64::NAN
+    } else {
+        ms as f64
+    }
+}
+
+/// Gregorian days since 1970-01-01, including ECMAScript's extended years.
+pub(crate) fn civil_days(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let month = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * month + 2) / 5 + day - 1;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Inverse of `civil_days`, for `toISOString` and UTC calendar arithmetic.
+pub(crate) fn civil_date(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month, day)
+}
+
+/// `new Date(ms).toISOString()`, or `None` when JavaScript throws RangeError.
+pub fn to_iso_string(ms: f64) -> Option<String> {
+    if !ms.is_finite() || ms.abs() > 8_640_000_000_000_000.0 {
+        return None;
+    }
+    let ms = ms.trunc() as i64;
+    let (year, month, day) = civil_date(ms.div_euclid(86_400_000));
+    let time = ms.rem_euclid(86_400_000);
+    let year = if (0..=9999).contains(&year) { format!("{year:04}") } else { format!("{year:+07}") };
+    Some(format!(
+        "{year}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        time / 3_600_000,
+        time / 60_000 % 60,
+        time / 1000 % 60,
+        time % 1000
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
