@@ -3,14 +3,14 @@
 
 use krnl_core::{AppError, Table};
 use krnl_docs::blocknote::markdown_to_blocks;
-use krnl_docs::document::{blocks_node, document_markdown, parse_document};
+use krnl_docs::document::{blocks_node, check_document, document_markdown, parse_document};
 use krnl_docs::pm::model::Node;
 use krnl_docs::pm::step::Step;
 use krnl_docs::pm::transform::Transform;
 use krnl_store::rusqlite::params;
 use serde_json::{json, Value};
 
-use super::{doc_content, get_steps, live_document, move_in, DELTAS, SNAPSHOTS};
+use super::{check_rows, doc_content, get_steps, live_document, move_in, DELTAS, SNAPSHOTS};
 use crate::functions::now_ms;
 use crate::functions::world::World;
 
@@ -472,4 +472,184 @@ fn a_whole_batch_of_skipped_pages_does_not_hold_up_the_pages_after_it() {
     // scheduled: that run found less than a batch.
     assert_eq!(held(&w, "!skipped00").len(), 1);
     assert_eq!(follow_ups(&w), jobs);
+}
+
+#[test]
+fn a_delta_from_another_workspace_keeps_all_the_pages_imported_rows() {
+    let w = World::new("move-in-foreign-workspace");
+    let page = page(&w);
+    let other_workspace = w.put(Table::Workspaces, json!({ "name": "Other" }));
+    let saved = content("Owned page");
+    snapshot(&w, &page, 0, &saved);
+    snapshot(&w, &page, 1, &saved);
+    let row_id = format!("foreign-delta-{page}");
+    w.app
+        .store
+        .write(|t| {
+            Ok(t.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    row_id,
+                    DELTAS,
+                    0.0,
+                    json!({ "id": page, "version": 2, "steps": [insertion(3, "x")], "clientId": "client" }).to_string(),
+                    other_workspace
+                ],
+            )?)
+        })
+        .unwrap();
+    delta(&w, &page, 3, &[insertion(3, "y")], json!("client"));
+    let before = held(&w, &page);
+    let error = w.app.store.read(|r| check_rows(r, &page, &w.ws)).unwrap_err();
+    assert!(error.to_string().contains(&row_id));
+
+    run(&w);
+
+    unconverted(&w, &page);
+    assert_eq!(held(&w, &page), before);
+}
+
+#[test]
+fn overlapping_deltas_at_fetch_boundaries_replay_todays_steps_at_version_104() {
+    let w = World::new("move-in-paged-overlap");
+    let page = page(&w);
+    let saved = content("base");
+    snapshot(&w, &page, 1, &saved);
+    let one = insertion(3, "a");
+    for version in 2..=101 {
+        delta(&w, &page, version, std::slice::from_ref(&one), json!("client"));
+    }
+    let x = insertion(3, "X");
+    let y = insertion(3, "Y");
+    let z = insertion(3, "Z");
+    delta(&w, &page, 102, &[x, y.clone()], json!("client"));
+    delta(&w, &page, 104, std::slice::from_ref(&z), json!("client"));
+
+    // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:169 fetchSteps.
+    // The first fetch returns the 100 steps at versions 2 to 101, reaching version 101.
+    // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:178 fetchSteps.
+    // The second fetch cuts X, then returns Y and Z, reaching version 103.
+    // TS: hub/convex/prosemirror.ts:80 liveDocument. The third fetch returns Z again, reaching 104.
+    let mut expected_steps = vec![one; 100];
+    expected_steps.extend([y, z.clone(), z]);
+    let expected = apply(&saved, &expected_steps);
+
+    run(&w);
+
+    let (doc, version) = live(&w, &page);
+    assert_eq!(doc.to_json(), expected.to_json());
+    assert_eq!(document_markdown(&doc).unwrap(), format!("ZZY{}base\n", "a".repeat(100)));
+    assert_eq!(version, 104);
+    assert!(held(&w, &page).is_empty());
+}
+
+fn invalid_version_keeps_imported_rows(name: &str, table: &str, version: Value) {
+    let w = World::new(name);
+    let page = page(&w);
+    let saved = content("Version");
+    let row = if table == DELTAS {
+        snapshot(&w, &page, 1, &saved);
+        json!({ "id": page, "version": version, "steps": [insertion(3, "x")], "clientId": "client" })
+    } else {
+        json!({ "id": page, "version": version, "content": saved })
+    };
+    imported(&w, table, row);
+    let before = held(&w, &page);
+
+    run(&w);
+
+    unconverted(&w, &page);
+    assert_eq!(held(&w, &page), before);
+}
+
+#[test]
+fn a_boolean_delta_version_keeps_the_pages_imported_rows() {
+    invalid_version_keeps_imported_rows("move-in-boolean-version", DELTAS, json!(true));
+}
+
+#[test]
+fn a_negative_snapshot_version_keeps_the_pages_imported_rows() {
+    invalid_version_keeps_imported_rows("move-in-negative-version", SNAPSHOTS, json!(-1));
+}
+
+#[test]
+fn a_fractional_snapshot_version_keeps_the_pages_imported_rows() {
+    invalid_version_keeps_imported_rows("move-in-fractional-version", SNAPSHOTS, json!(1.5));
+}
+
+#[test]
+fn doc_updates_without_steps_are_kept_and_do_not_stop_another_page() {
+    let w = World::new("move-in-broken-updates");
+    let broken = page(&w);
+    snapshot(&w, &broken, 1, &content("Imported"));
+    w.app
+        .store
+        .write(|t| {
+            Ok(t.conn().execute(
+                "insert into docUpdates (id, created, doc) values (?1, ?2, ?3)",
+                params![
+                    krnl_core::new_id(Table::DocUpdates),
+                    0.0,
+                    json!({ "docId": broken, "workspaceId": w.ws, "update": "" }).to_string()
+                ],
+            )?)
+        })
+        .unwrap();
+    assert!(w.app.store.read(|r| Ok(doc_content::latest_version(r, &broken).is_err())).unwrap());
+    let before = (held(&w, &broken), updates(&w, &broken));
+    let other = page(&w);
+    let saved = content("Healthy");
+    snapshot(&w, &other, 1, &saved);
+
+    run(&w);
+
+    assert_eq!((held(&w, &broken), updates(&w, &broken)), before);
+    let (doc, version) = live(&w, &other);
+    assert_eq!(doc.to_json(), parse_document(&saved).unwrap().to_json());
+    assert_eq!(version, 1);
+    assert!(held(&w, &other).is_empty());
+}
+
+#[test]
+fn an_ordinary_document_round_trips_through_yjs() {
+    let doc = parse_document(&content("An **ordinary** document")).unwrap();
+    assert!(doc_content::round_trips(&doc));
+}
+
+#[test]
+fn a_bold_mention_does_not_round_trip_and_keeps_its_imported_rows() {
+    let w = World::new("move-in-marked-mention");
+    let page = page(&w);
+    let mut value = parse_document(&content("Mention")).unwrap().to_json();
+    value["content"][0]["content"][0]["content"][0]["content"] = json!([
+        { "type": "mention", "attrs": { "memberId": w.me, "name": "Rohit" }, "marks": [{ "type": "bold" }] }
+    ]);
+    let doc = Node::from_json(&value).unwrap();
+    assert!(check_document(doc.clone()).is_ok());
+    assert!(!doc_content::round_trips(&doc));
+    snapshot(&w, &page, 1, &doc.to_json_string());
+    let before = held(&w, &page);
+
+    run(&w);
+
+    unconverted(&w, &page);
+    assert_eq!(held(&w, &page), before);
+}
+
+#[test]
+fn a_null_attribute_does_not_round_trip_and_keeps_its_imported_rows() {
+    let w = World::new("move-in-null-attribute");
+    let page = page(&w);
+    let mut value = parse_document(&content("Aligned")).unwrap().to_json();
+    value["content"][0]["content"][0]["content"][0]["attrs"]["textAlignment"] = Value::Null;
+    let doc = Node::from_json(&value).unwrap();
+    assert!(check_document(doc.clone()).is_ok());
+    assert!(!doc_content::round_trips(&doc));
+    snapshot(&w, &page, 1, &doc.to_json_string());
+    let before = held(&w, &page);
+
+    run(&w);
+
+    unconverted(&w, &page);
+    assert_eq!(held(&w, &page), before);
 }

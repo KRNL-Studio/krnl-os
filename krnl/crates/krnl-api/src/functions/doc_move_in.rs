@@ -2,6 +2,7 @@
 //! `importedRows`, with the reads from @convex-dev/prosemirror-sync's component/lib.ts. A page
 //! moves into `docUpdates` in the same write that removes its imported snapshots and deltas.
 
+use anyhow::Context;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::document::{check_document, parse_document, CheckError};
 use krnl_docs::pm::model::Node;
@@ -20,6 +21,8 @@ pub const JOBS: Jobs = &[("docContent:moveIn", Job::Mutation(move_in))];
 const SNAPSHOTS: &str = "prosemirrorSync/snapshots";
 const DELTAS: &str = "prosemirrorSync/deltas";
 const BATCH: usize = 50;
+// TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:12 MAX_DELTA_FETCH.
+const MAX_DELTA_FETCH: i64 = 100;
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -60,8 +63,20 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             tracing::warn!(page_id, "Imported document has no docs row");
             continue;
         };
-        if doc_content::latest_version(w, page_id)?.is_some() {
-            tracing::warn!(page_id, "Imported document already has docUpdates rows");
+        match doc_content::latest_version(w, page_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                tracing::warn!(page_id, "Imported document already has docUpdates rows");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(page_id, %error, "Could not read existing document version");
+                continue;
+            }
+        }
+        let workspace_id = str_of(&page, "workspaceId");
+        if let Err(error) = check_rows(w, page_id, workspace_id) {
+            tracing::warn!(page_id, %error, "Imported document rows are invalid");
             continue;
         }
         let (doc, latest) = match live_document(w, page_id) {
@@ -71,11 +86,16 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
                 continue;
             }
         };
-        doc_content::write_content(w, page_id, str_of(&page, "workspaceId"), None, &doc, latest)?;
+        if !doc_content::round_trips(&doc) {
+            tracing::warn!(page_id, "Imported document would not read back the same from Yjs");
+            continue;
+        }
+        doc_content::write_content(w, page_id, workspace_id, None, &doc, latest)?;
         w.conn()
             .execute(
-                "delete from importedRows where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3",
-                params![SNAPSHOTS, DELTAS, page_id],
+                "delete from importedRows where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3
+                 and workspaceId = ?4",
+                params![SNAPSHOTS, DELTAS, page_id, workspace_id],
             )
             .map_err(anyhow::Error::from)?;
     }
@@ -83,6 +103,37 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         crate::scheduler::run_after(w, 0.0, "docContent:moveIn", json!({ "after": last }))?;
     }
     Ok(Value::Null)
+}
+
+// TS: hub/convex/prosemirror.ts:69 liveDocument reads component rows that have passed its schema.
+// The import also checks workspace ownership and the core's non-negative integer versions.
+fn check_rows(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<()> {
+    let mut stmt = r.conn().prepare_cached(
+        "select tbl, doc, workspaceId, id from importedRows
+         where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3",
+    )?;
+    let rows = stmt.query_map(params![SNAPSHOTS, DELTAS, page_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+    })?;
+    for row in rows {
+        let (table, text, workspace, row_id) = row?;
+        anyhow::ensure!(workspace == workspace_id, "Imported row {row_id} belongs to a different workspace");
+        let version = if table == SNAPSHOTS {
+            let snapshot: Snapshot =
+                serde_json::from_str(&text).with_context(|| format!("Imported snapshot row {row_id} is invalid"))?;
+            snapshot.version
+        } else {
+            let delta: Delta =
+                serde_json::from_str(&text).with_context(|| format!("Imported delta row {row_id} is invalid"))?;
+            anyhow::ensure!(
+                delta.client_id.is_string() || delta.client_id.is_number(),
+                "Imported delta row {row_id} has an invalid clientId"
+            );
+            delta.version
+        };
+        anyhow::ensure!(version >= 0, "Imported row {row_id} has a negative version");
+    }
+    Ok(())
 }
 
 // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:124 getSnapshot.
@@ -138,11 +189,11 @@ fn steps_and_client_ids(deltas: Vec<Delta>) -> (Vec<String>, Vec<Value>) {
 fn fetch_steps(r: &Read, page_id: &str, after_version: i64) -> anyhow::Result<(Vec<String>, Vec<Value>)> {
     let mut stmt = r.conn().prepare_cached(
         "select doc from importedRows where tbl = ?1 and json_extract(doc, '$.id') = ?2
-         and json_extract(doc, '$.version') > ?3 order by json_extract(doc, '$.version'), created, id",
+         and json_extract(doc, '$.version') > ?3 order by json_extract(doc, '$.version'), created, id limit ?4",
     )?;
     // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:161 fetchSteps.
-    // MAX_DELTA_FETCH only pages live reads. Move every delta here.
-    let rows = stmt.query_map(params![DELTAS, page_id, after_version], |row| row.get::<_, String>(0))?;
+    let rows =
+        stmt.query_map(params![DELTAS, page_id, after_version, MAX_DELTA_FETCH], |row| row.get::<_, String>(0))?;
     let mut deltas: Vec<Delta> = Vec::new();
     for row in rows {
         deltas.push(serde_json::from_str(&row?)?);

@@ -121,3 +121,16 @@ pub(crate) fn write_content(
     )?;
     Ok(version + steps)
 }
+
+/// Whether `doc` reads back unchanged once stored as Yjs data (y-prosemirror's encoding keeps no
+/// marks on nodes other than text, and leaves out attributes set to null).
+pub(crate) fn round_trips(doc: &Node) -> bool {
+    let ydoc = YDoc::new(client_id());
+    let mut mapping = Mapping::default();
+    let _ = ydoc.write(doc, &mut mapping);
+    // TS: hub/convex/prosemirror.ts:82 liveDocument checks the final document.
+    match check_document(ydoc.read().doc) {
+        Ok(read) => read.to_json_string() == doc.to_json_string(),
+        Err(_) => false,
+    }
+}
