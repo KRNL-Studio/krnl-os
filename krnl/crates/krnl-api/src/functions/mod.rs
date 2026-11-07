@@ -79,6 +79,7 @@ mod issues;
 mod issues_tests;
 mod keys;
 mod link_preview;
+mod live_sessions;
 mod members;
 #[cfg(test)]
 mod messages_tests;
@@ -141,6 +142,7 @@ const MODULES: &[Functions] = &[
     issues::FUNCTIONS,
     keys::FUNCTIONS,
     link_preview::FUNCTIONS,
+    live_sessions::FUNCTIONS,
     members::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
