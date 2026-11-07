@@ -26,6 +26,7 @@ const MAX_DELTA_FETCH: i64 = 100;
 
 #[derive(Deserialize)]
 struct Snapshot {
+    #[serde(deserialize_with = "version")]
     version: i64,
     content: String,
 }
@@ -33,9 +34,26 @@ struct Snapshot {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Delta {
+    #[serde(deserialize_with = "version")]
     version: i64,
     client_id: Value,
     steps: Vec<String>,
+}
+
+/// The largest whole number a JavaScript number holds exactly (Number.MAX_SAFE_INTEGER).
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// A row's version: a JSON number with no fraction, so 2 and 2.0 alike, as today's backend reads
+/// either the same. A boolean, a string or a fraction (KOB-366) is refused.
+fn version<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
+    let number = serde_json::Number::deserialize(de)?;
+    if let Some(n) = number.as_i64() {
+        return Ok(n);
+    }
+    match number.as_f64() {
+        Some(n) if n.fract() == 0.0 && n.abs() <= MAX_SAFE_INTEGER => Ok(n as i64),
+        _ => Err(serde::de::Error::custom(format!("version {number} is not a whole number"))),
+    }
 }
 
 /// Moves in up to `BATCH` pages, in page id order, from the page after `after` (from the first when
@@ -63,9 +81,11 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             tracing::warn!(page_id, "Imported document has no docs row");
             continue;
         };
-        match doc_content::latest_version(w, page_id) {
-            Ok(None) => {}
-            Ok(Some(_)) => {
+        // Not doc_content::latest_version: its store walk ends at a row it cannot load, so a damaged
+        // row would read as no content, and the page would be converted a second time.
+        match has_doc_updates(w, page_id) {
+            Ok(false) => {}
+            Ok(true) => {
                 tracing::warn!(page_id, "Imported document already has docUpdates rows");
                 continue;
             }
@@ -79,7 +99,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             tracing::warn!(page_id, %error, "Imported document rows are invalid");
             continue;
         }
-        let (doc, latest) = match live_document(w, page_id) {
+        let (doc, latest) = match live_document(w, page_id, workspace_id) {
             Ok(live) => live,
             Err(error) => {
                 tracing::warn!(page_id, %error, "Could not rebuild imported document");
@@ -105,19 +125,28 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+/// Whether the page has any `docUpdates` row, read from the table's `by_docId` index columns
+/// (krnl-store schema/docs.rs), so a row the store cannot load as a document still counts.
+fn has_doc_updates(r: &Read, page_id: &str) -> anyhow::Result<bool> {
+    Ok(r.conn()
+        .prepare_cached("select exists (select 1 from docUpdates where ix_docId_t = 4 and ix_docId_v = ?1)")?
+        .query_row(params![page_id], |row| row.get(0))?)
+}
+
 // TS: hub/convex/prosemirror.ts:69 liveDocument reads component rows that have passed its schema.
-// The import also checks workspace ownership and the core's non-negative integer versions.
+// Only the page's workspace's rows are read, here and below: rows another workspace's import left
+// under the same page id are never used, changed or deleted. This checks the core's non-negative
+// whole-number versions.
 fn check_rows(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<()> {
     let mut stmt = r.conn().prepare_cached(
-        "select tbl, doc, workspaceId, id from importedRows
-         where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3",
+        "select tbl, doc, id from importedRows
+         where tbl in (?1, ?2) and json_extract(doc, '$.id') = ?3 and workspaceId = ?4",
     )?;
-    let rows = stmt.query_map(params![SNAPSHOTS, DELTAS, page_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+    let rows = stmt.query_map(params![SNAPSHOTS, DELTAS, page_id, workspace_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;
     for row in rows {
-        let (table, text, workspace, row_id) = row?;
-        anyhow::ensure!(workspace == workspace_id, "Imported row {row_id} belongs to a different workspace");
+        let (table, text, row_id) = row?;
         let version = if table == SNAPSHOTS {
             let snapshot: Snapshot =
                 serde_json::from_str(&text).with_context(|| format!("Imported snapshot row {row_id} is invalid"))?;
@@ -138,30 +167,31 @@ fn check_rows(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<()>
 
 // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:124 getSnapshot.
 // TS: hub/convex/prosemirror.ts:69 liveDocument asks for the newest snapshot, without a version.
-fn get_snapshot(r: &Read, page_id: &str) -> anyhow::Result<Option<Snapshot>> {
+fn get_snapshot(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<Option<Snapshot>> {
     let text = r
         .conn()
         .prepare_cached(
-            "select doc from importedRows where tbl = ?1 and json_extract(doc, '$.id') = ?2
+            "select doc from importedRows where tbl = ?1 and json_extract(doc, '$.id') = ?2 and workspaceId = ?3
              order by json_extract(doc, '$.version') desc, created desc, id desc limit 1",
         )?
-        .query_row(params![SNAPSHOTS, page_id], |row| row.get::<_, String>(0))
+        .query_row(params![SNAPSHOTS, page_id, workspace_id], |row| row.get::<_, String>(0))
         .optional()?;
     Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
 }
 
 // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:55 latestVersion.
 // TS: hub/convex/prosemirror.ts:72 liveDocument reads the latest delta, else the latest snapshot.
-fn latest_version(r: &Read, page_id: &str) -> anyhow::Result<Option<i64>> {
+// check_rows has made every version a whole number, so one stored as 2.0 is read as 2.
+fn latest_version(r: &Read, page_id: &str, workspace_id: &str) -> anyhow::Result<Option<i64>> {
     for table in [DELTAS, SNAPSHOTS] {
         let version = r
             .conn()
             .prepare_cached(
-                "select json_extract(doc, '$.version') from importedRows
-                 where tbl = ?1 and json_extract(doc, '$.id') = ?2
+                "select cast(json_extract(doc, '$.version') as integer) from importedRows
+                 where tbl = ?1 and json_extract(doc, '$.id') = ?2 and workspaceId = ?3
                  order by json_extract(doc, '$.version') desc, created desc, id desc limit 1",
             )?
-            .query_row(params![table, page_id], |row| row.get(0))
+            .query_row(params![table, page_id, workspace_id], |row| row.get(0))
             .optional()?;
         if version.is_some() {
             return Ok(version);
@@ -186,14 +216,20 @@ fn steps_and_client_ids(deltas: Vec<Delta>) -> (Vec<String>, Vec<Value>) {
 
 // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:155 fetchSteps.
 // TS: hub/convex/prosemirror.ts:76 liveDocument calls getSteps without a targetVersion.
-fn fetch_steps(r: &Read, page_id: &str, after_version: i64) -> anyhow::Result<(Vec<String>, Vec<Value>)> {
+fn fetch_steps(
+    r: &Read,
+    page_id: &str,
+    workspace_id: &str,
+    after_version: i64,
+) -> anyhow::Result<(Vec<String>, Vec<Value>)> {
     let mut stmt = r.conn().prepare_cached(
-        "select doc from importedRows where tbl = ?1 and json_extract(doc, '$.id') = ?2
-         and json_extract(doc, '$.version') > ?3 order by json_extract(doc, '$.version'), created, id limit ?4",
+        "select doc from importedRows where tbl = ?1 and json_extract(doc, '$.id') = ?2 and workspaceId = ?3
+         and json_extract(doc, '$.version') > ?4 order by json_extract(doc, '$.version'), created, id limit ?5",
     )?;
     // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:161 fetchSteps.
-    let rows =
-        stmt.query_map(params![DELTAS, page_id, after_version, MAX_DELTA_FETCH], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map(params![DELTAS, page_id, workspace_id, after_version, MAX_DELTA_FETCH], |row| {
+        row.get::<_, String>(0)
+    })?;
     let mut deltas: Vec<Delta> = Vec::new();
     for row in rows {
         deltas.push(serde_json::from_str(&row?)?);
@@ -213,24 +249,29 @@ fn fetch_steps(r: &Read, page_id: &str, after_version: i64) -> anyhow::Result<(V
 
 // TS: hub/node_modules/@convex-dev/prosemirror-sync/src/component/lib.ts:219 getSteps.
 // TS: hub/convex/prosemirror.ts:76 liveDocument. The returned version counts steps, not rows.
-fn get_steps(r: &Read, page_id: &str, version: i64) -> anyhow::Result<(Vec<String>, Vec<Value>, i64)> {
-    let (steps, client_ids) = fetch_steps(r, page_id, version)?;
+fn get_steps(
+    r: &Read,
+    page_id: &str,
+    workspace_id: &str,
+    version: i64,
+) -> anyhow::Result<(Vec<String>, Vec<Value>, i64)> {
+    let (steps, client_ids) = fetch_steps(r, page_id, workspace_id, version)?;
     let next_version = version + steps.len() as i64;
     Ok((steps, client_ids, next_version))
 }
 
 // TS: hub/convex/prosemirror.ts:68 liveDocument.
-fn live_document(r: &Read, page_id: &str) -> AppResult<(Node, i64)> {
-    let snapshot = get_snapshot(r, page_id)?
+fn live_document(r: &Read, page_id: &str, workspace_id: &str) -> AppResult<(Node, i64)> {
+    let snapshot = get_snapshot(r, page_id, workspace_id)?
         .ok_or_else(|| AppError::app("conflict", "Document is being initialized; try again"))?;
     let mut transform = Transform::new(parse_document(&snapshot.content)?);
-    let latest = latest_version(r, page_id)?;
+    let latest = latest_version(r, page_id, workspace_id)?;
     let latest = latest
         .filter(|latest| *latest >= snapshot.version)
         .ok_or_else(|| AppError::app("conflict", "Document version is inconsistent"))?;
     let mut version = snapshot.version;
     while version < latest {
-        let (steps, _, next_version) = get_steps(r, page_id, version)?;
+        let (steps, _, next_version) = get_steps(r, page_id, workspace_id, version)?;
         if steps.is_empty() || next_version <= version || next_version > latest {
             return Err(AppError::app("conflict", "Document steps are incomplete"));
         }

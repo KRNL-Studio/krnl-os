@@ -130,7 +130,7 @@ fn follow_ups(w: &World) -> Vec<Value> {
 fn failure(w: &World, page: &str) -> AppError {
     w.app
         .store
-        .read(|r| match live_document(r, page) {
+        .read(|r| match live_document(r, page, &w.ws) {
             Err(error) => Ok(error),
             Ok(_) => panic!("rebuilding should fail"),
         })
@@ -191,7 +191,7 @@ fn an_overlapping_delta_is_cut_after_the_snapshot_and_the_remaining_steps_keep_t
     delta(&w, &page, 7, &steps[4..], json!(0));
     delta(&w, &page, 5, &steps[..4], json!("earlier"));
     let expected = apply(&saved, &steps[2..]);
-    let (fetched, clients, version) = w.app.store.read(|r| get_steps(r, &page, 3)).unwrap();
+    let (fetched, clients, version) = w.app.store.read(|r| get_steps(r, &page, &w.ws, 3)).unwrap();
     assert_eq!(fetched, steps[2..]);
     assert_eq!(clients, vec![json!("earlier"), json!("earlier"), json!(0), json!(0)]);
     assert_eq!(version, 7);
@@ -474,39 +474,98 @@ fn a_whole_batch_of_skipped_pages_does_not_hold_up_the_pages_after_it() {
     assert_eq!(follow_ups(&w), jobs);
 }
 
-#[test]
-fn a_delta_from_another_workspace_keeps_all_the_pages_imported_rows() {
-    let w = World::new("move-in-foreign-workspace");
-    let page = page(&w);
-    let other_workspace = w.put(Table::Workspaces, json!({ "name": "Other" }));
-    let saved = content("Owned page");
-    snapshot(&w, &page, 0, &saved);
-    snapshot(&w, &page, 1, &saved);
-    let row_id = format!("foreign-delta-{page}");
+/// A row another workspace's import holds under the page's id.
+fn foreign(w: &World, workspace: &str, table: &str, doc: Value) -> (String, String, String) {
+    let id = format!("foreign-{}", rand::random::<u64>());
+    let text = doc.to_string();
     w.app
         .store
         .write(|t| {
             Ok(t.conn().execute(
                 "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    row_id,
-                    DELTAS,
-                    0.0,
-                    json!({ "id": page, "version": 2, "steps": [insertion(3, "x")], "clientId": "client" }).to_string(),
-                    other_workspace
-                ],
+                params![id, table, 0.0, text, workspace],
             )?)
         })
         .unwrap();
-    delta(&w, &page, 3, &[insertion(3, "y")], json!("client"));
-    let before = held(&w, &page);
-    let error = w.app.store.read(|r| check_rows(r, &page, &w.ws)).unwrap_err();
-    assert!(error.to_string().contains(&row_id));
+    (id, table.to_owned(), text)
+}
+
+#[test]
+fn another_workspaces_rows_under_the_pages_id_are_never_replayed_or_removed() {
+    let w = World::new("move-in-foreign-workspace");
+    let other_workspace = w.put(Table::Workspaces, json!({ "name": "Other" }));
+    // A delta of the other workspace's that would follow the page's own.
+    let page = page(&w);
+    let saved = content("Owned page");
+    snapshot(&w, &page, 1, &saved);
+    let y = insertion(3, "y");
+    delta(&w, &page, 2, std::slice::from_ref(&y), json!("client"));
+    let stray_delta = foreign(
+        &w,
+        &other_workspace,
+        DELTAS,
+        json!({ "id": page, "version": 3, "steps": [insertion(3, "x")], "clientId": "client" }),
+    );
+    // An orphan snapshot of the other workspace's, newer than the page's own, and invalid there.
+    let second = self::page(&w);
+    snapshot(&w, &second, 1, &content("Second page"));
+    let stray_snapshot =
+        foreign(&w, &other_workspace, SNAPSHOTS, json!({ "id": second, "version": 5, "content": "not a document" }));
+    w.app.store.read(|r| check_rows(r, &page, &w.ws).and(check_rows(r, &second, &w.ws))).unwrap();
 
     run(&w);
 
-    unconverted(&w, &page);
-    assert_eq!(held(&w, &page), before);
+    let (doc, version) = live(&w, &page);
+    assert_eq!(doc.to_json(), apply(&saved, &[y]).to_json());
+    assert_eq!(version, 2);
+    assert_eq!(held(&w, &page), vec![stray_delta]);
+    let (doc, version) = live(&w, &second);
+    assert_eq!(document_markdown(&doc).unwrap(), "Second page\n");
+    assert_eq!(version, 1);
+    assert_eq!(held(&w, &second), vec![stray_snapshot]);
+}
+
+#[test]
+fn a_page_whose_doc_updates_row_cannot_be_loaded_is_not_converted_again() {
+    let w = World::new("move-in-unloadable-updates");
+    let page = page(&w);
+    let current = parse_document(&content("Converted before")).unwrap();
+    w.app.store.write(|t| Ok(doc_content::write_content(t, &page, &w.ws, None, &current, 1)?)).unwrap();
+    // A damaged row: the store's walk stops at it, so the page reads as having no content.
+    w.app.store.write(|t| Ok(t.conn().execute("update docUpdates set created = 'broken'", [])?)).unwrap();
+    assert_eq!(w.app.store.read(|r| Ok(doc_content::latest_version(r, &page)?)).unwrap(), None);
+    snapshot(&w, &page, 1, &content("Imported again"));
+    let before = (updates(&w, &page), held(&w, &page));
+
+    run(&w);
+
+    assert_eq!((updates(&w, &page), held(&w, &page)), before);
+}
+
+#[test]
+fn whole_number_versions_written_with_a_fraction_part_move_in() {
+    let w = World::new("move-in-whole-versions");
+    // An obsolete snapshot at 1.0 beside the newest at 2.
+    let page = page(&w);
+    imported(&w, SNAPSHOTS, json!({ "id": page, "version": 1.0, "content": content("Old") }));
+    snapshot(&w, &page, 2, &content("New"));
+    // Only a snapshot at 2.0, then a delta at 3.0.
+    let second = self::page(&w);
+    let saved = content("Base");
+    imported(&w, SNAPSHOTS, json!({ "id": second, "version": 2.0, "content": saved }));
+    let z = insertion(3, "z");
+    imported(&w, DELTAS, json!({ "id": second, "version": 3.0, "steps": [z], "clientId": "client" }));
+
+    run(&w);
+
+    let (doc, version) = live(&w, &page);
+    assert_eq!(document_markdown(&doc).unwrap(), "New\n");
+    assert_eq!(version, 2);
+    assert!(held(&w, &page).is_empty());
+    let (doc, version) = live(&w, &second);
+    assert_eq!(doc.to_json(), apply(&saved, &[z]).to_json());
+    assert_eq!(version, 3);
+    assert!(held(&w, &second).is_empty());
 }
 
 #[test]
