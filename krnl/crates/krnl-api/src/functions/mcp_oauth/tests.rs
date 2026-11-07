@@ -208,10 +208,16 @@ fn a_grant_for_another_workspace_ends_the_connection() {
     let other = c.w.studio("Other");
     c.w.patch(Table::McpGrants, &c.grant, json!({ "workspaceId": other.ws }));
     assert!(principal(&c.w, &c.token_hash).is_none());
+}
 
-    let (c, _, key_hash) = agent_grant("oauth-agent-grant-workspace");
+// TS: mcpOAuth.ts:314 and :291. The key moves with the grant, so only the consenting member's
+// workspace can refuse the agent's connection.
+#[test]
+fn an_agent_grant_for_another_workspace_ends_the_connection() {
+    let (c, key_id, key_hash) = agent_grant("oauth-agent-grant-workspace");
     let other = c.w.studio("Other");
     c.w.patch(Table::McpGrants, &c.grant, json!({ "workspaceId": other.ws }));
+    c.w.patch(Table::ApiKeys, &key_id, json!({ "workspaceId": other.ws }));
     assert!(!agent_live(&c.w, &c.token_hash, &key_hash));
 }
 
