@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use krnl_core::{AppError, AppResult, Clock, Table};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Op, Store, Write};
 use serde_json::{json, Value};
 
@@ -21,7 +22,9 @@ fn key(args: &Value) -> String {
 }
 
 fn leave_a_row(w: &Write, key: &str) -> AppResult<()> {
-    w.insert(Table::Users, fields(json!({ "name": key, "tokenIdentifier": format!("job|{key}") })))?;
+    let token = format!("job|{key}");
+    let user = w.insert(Table::Users, fields(json!({ "name": key, "tokenIdentifier": token })))?;
+    sign_in::bind(w, &token, &user, Via::Ensure)?;
     Ok(())
 }
 

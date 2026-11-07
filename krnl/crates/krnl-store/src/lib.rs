@@ -21,6 +21,7 @@ mod numbers;
 mod ops;
 mod schema;
 mod search;
+pub mod sign_in;
 pub mod track;
 
 use std::cell::RefCell;
@@ -289,9 +290,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
         conn.execute_batch("begin immediate")?;
-        let done = conn
-            .execute_batch(m.sql)
-            .and_then(|_| conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms())));
+        let done = (|| -> Result<()> {
+            conn.execute_batch(m.sql)?;
+            sign_in::adopt(conn, m.name, !ran.is_empty())?;
+            conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
+            Ok(())
+        })();
         if let Err(e) = done {
             conn.execute_batch("rollback")?;
             return Err(e).with_context(|| format!("migration {}", m.name));
