@@ -324,3 +324,34 @@ fn a_key_made_after_a_removal_voided_since_is_never_used_after_the_next_removal(
     let now_held = held(&now_view, &owner.device);
     assert!(now_view.current(SCOPE, &now, &now_held).is_none(), "the key may have reached the removed device");
 }
+
+/// An admission voided since (its admin made a member at the same time): until the voiding arrived
+/// the device was live, and a member may have passed it a key made before, so that key is never
+/// used once the voiding is in, though the device is in no state at all (review-309's fix-check).
+#[test]
+fn a_key_made_before_an_admission_voided_since_is_never_used_after_it() {
+    let owner = person("Rohit");
+    let admin = person("Alex");
+    let member = person("Kim");
+    let voided = person("Sam");
+    let mut log = Log::new(&owner);
+    log.admit(&owner, &admin, Role::Admin);
+    log.admit(&owner, &member, Role::Member);
+    let then = log.state();
+    let key = ScopeKey::create(1);
+    let records = vec![wrap_key(&then, SCOPE, &key, Made::New, then.sealing_to(), &owner.device).unwrap()];
+    let entries = opened(&log);
+    let view_then = view(&then, &entries, &records, &owner.device.id());
+    let held_then = held(&view_then, &owner.device);
+    assert_eq!(view_then.current(SCOPE, &then, &held_then).map(|k| k.id), Some(key.id));
+
+    let heads = then.heads.clone();
+    log.admit_after(heads.clone(), 1_000, &admin, &voided, Role::Member);
+    log.write(&owner, heads, 1_001, Body::SetRole { user: admin.keys.id(), role: Role::Member });
+    let now = log.state();
+    assert!(!now.devices.contains_key(&voided.device.id()), "the admission is void");
+    let entries = opened(&log);
+    let now_view = view(&now, &entries, &records, &owner.device.id());
+    let now_held = held(&now_view, &owner.device);
+    assert!(now_view.current(SCOPE, &now, &now_held).is_none(), "the key may have reached the voided device");
+}

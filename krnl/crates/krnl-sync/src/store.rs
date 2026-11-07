@@ -187,6 +187,12 @@ impl SyncDb {
         Ok(())
     }
 
+    /// Forget a kept batch: one refused after it was kept.
+    pub fn forget_batch(&self, hash: &Hash32) -> Result<()> {
+        self.db.lock().unwrap().execute("delete from batches where hash = ?1", [hash.0.as_slice()])?;
+        Ok(())
+    }
+
     /// Record that the app's store holds a kept batch's changes.
     pub fn mark_applied(&self, hash: &Hash32) -> Result<()> {
         self.db.lock().unwrap().execute("update batches set applied = 1 where hash = ?1", [hash.0.as_slice()])?;

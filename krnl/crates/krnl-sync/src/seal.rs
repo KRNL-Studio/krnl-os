@@ -202,22 +202,20 @@ pub fn open(batch: &Batch, state: &State, key_for: impl Fn(&KeyId) -> Option<Sco
             return Err(Refusal::Never("a change to a row of another table".into()));
         }
         // Only the origin's reading creates the workspace's row, so no member can make every
-        // device see a second origin and stop syncing (`profile::same_origin`).
-        let origin = state.origin.as_ref().filter(|o| table == krnl_core::Table::Workspaces && o.row == op.id);
-        if op.field == "_creationTime" && origin.is_some_and(|o| o.clock != hlc.device) {
-            return Err(Refusal::Never("a second creation of the workspace's row".into()));
+        // device see a second origin and stop syncing (`profile::same_origin`). With no origin,
+        // only the first device creates a workspace row: a device in a workspace holds one
+        // (`profile::one_workspace`), and a member's second would stop every device sealing.
+        if table == krnl_core::Table::Workspaces && op.field == "_creationTime" {
+            let creates = match &state.origin {
+                Some(o) => o.row == op.id && o.clock == hlc.device,
+                None => state.devices.get(&header.author).is_some_and(|d| d.enrolled_by == state.workspace.0),
+            };
+            if !creates {
+                return Err(Refusal::Never("a second creation of the workspace's row".into()));
+            }
         }
     }
     Ok(Opened { header, hash, ops })
-}
-
-/// The changes of a batch this device kept after it passed `open`: they are opened again, without
-/// the checks, which the log may no longer pass (its author removed since, say).
-pub fn reopen(batch: &Batch, key_for: impl Fn(&KeyId) -> Option<ScopeKey>) -> anyhow::Result<Vec<Op>> {
-    let header = batch.peek()?;
-    let key = key_for(&header.key).ok_or_else(|| anyhow!("this device no longer holds the key of a batch it kept"))?;
-    let plain = open_once(&batch_key(&key, &batch.header), &batch.header, &batch.ct)?;
-    Ok(serde_json::from_slice(&plain)?)
 }
 
 #[cfg(test)]

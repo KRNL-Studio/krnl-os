@@ -1,4 +1,5 @@
-//! What a device held before it was in the workspace stays on it (review-309).
+//! A device in a workspace holds that workspace alone, so no other workspace's rows travel to its
+//! members (review-309).
 
 mod common;
 
@@ -27,15 +28,25 @@ fn a_device_holding_another_workspace_neither_joins_nor_starts_one_beside_it() {
     b.create_workspace("Private", "Alex", "b", None, Some(&mine)).unwrap();
 }
 
-/// Changes a joiner made before it joined are never sealed; those made after are.
+/// A workspace made on a device after it joined another stops that device sealing, so none of its
+/// rows travel; the first workspace's own rows did, before it.
 #[test]
-fn a_joiners_changes_from_before_it_joined_stay_on_it() {
+fn a_workspace_made_after_joining_never_travels() {
     let a = owner("admitter");
+    let ws = a.store.write(|w| w.insert(Table::Workspaces, obj(json!({"name": "KRNL"})))).unwrap();
     let b = Device::new("joiner");
-    let early = b.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "made alone"})))).unwrap();
     b.join_direct(&a, Role::Member, "b");
-    let late = b.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "made in the workspace"})))).unwrap();
+    send(&a, &b);
+    let before = b.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "in the workspace"})))).unwrap();
     send(&b, &a);
-    assert!(issue(&a, &early).is_none(), "a change from before the join travelled");
-    assert_eq!(issue(&a, &late).unwrap()["title"], "made in the workspace");
+    assert!(issue(&a, &before).is_some());
+
+    let private = b.store.write(|w| w.insert(Table::Workspaces, obj(json!({"name": "Private"})))).unwrap();
+    let secret = b.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "private"})))).unwrap();
+    let err = b.seal_new().expect_err("a second workspace must stop sealing");
+    assert!(err.to_string().contains("another workspace"), "{err:#}");
+    a.receive(&b.pack_for(&a.hello().unwrap()).unwrap()).unwrap();
+    assert!(issue(&a, &secret).is_none());
+    assert!(a.store.read(|r| r.get(Table::Workspaces, &private)).unwrap().is_none());
+    assert!(a.store.read(|r| r.get(Table::Workspaces, &ws)).unwrap().is_some());
 }

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{anyhow, Result};
 use krnl_identity::crypto::{random32, seal_to, Sealed};
 use krnl_identity::log::{replay_at, Entry};
-use krnl_identity::{DeviceId, DeviceKeys, Domain, Hash32, KemPub, Sig, State, WorkspaceId};
+use krnl_identity::{Body, DeviceId, DeviceKeys, Domain, Hash32, KemPub, Sig, State, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -241,7 +241,10 @@ impl KeyView {
             facts.reached.extend(r.wraps.iter().map(|(d, _)| *d));
             if made_by_admin && admin_now(&r.by) {
                 facts.held_by.extend(r.wraps.iter().map(|(d, _)| *d));
-                if r.made == Made::New && held_every_removal(state, then) {
+                if r.made == Made::New
+                    && held_every_removal(state, then)
+                    && nothing_since_moves_holders(state, opened, &r.log_heads)
+                {
                     facts.fresh = true;
                 }
             }
@@ -279,6 +282,29 @@ impl KeyView {
     pub fn top_version(&self, scope: Scope) -> Option<u32> {
         self.keys.iter().filter(|((s, _), _)| *s == scope).map(|(_, f)| f.version).max()
     }
+}
+
+/// Whether no entry this device holds outside the history of `heads` (where a key was made) can
+/// have let a device that is not live now get that key in between: no removal and no change of
+/// role there (either can void or restore a removal, so a device removed both then and now may
+/// have been live meanwhile in some device's view), no entry this version cannot read, and every
+/// device an admission or enrolment there adds is live now (one voided since was live, and passed
+/// keys, until the voiding arrived: review-309's fix-check). Strict on purpose: such an entry costs
+/// one new key, made by an owner's or admin's device.
+fn nothing_since_moves_holders(state: &State, opened: &BTreeMap<Hash32, Entry>, heads: &[Hash32]) -> bool {
+    let mut before = BTreeSet::new();
+    let mut walk = heads.to_vec();
+    while let Some(h) = walk.pop() {
+        if before.insert(h) {
+            walk.extend(opened.get(&h).map(|e| e.parents.clone()).unwrap_or_default());
+        }
+    }
+    opened.iter().filter(|(h, _)| !before.contains(*h)).all(|(_, e)| match &e.body {
+        Body::Remove { .. } | Body::RemoveDevice { .. } | Body::SetRole { .. } | Body::Unknown { .. } => false,
+        Body::Admit { join } => state.live_device(&join.device.card.device).is_some(),
+        Body::EnrolDevice { device } => state.live_device(&device.card.device).is_some(),
+        Body::Genesis { .. } | Body::Invite { .. } | Body::Merge => true,
+    })
 }
 
 /// Whether the log at `then` already held, in effect, the very removal that removes each device
