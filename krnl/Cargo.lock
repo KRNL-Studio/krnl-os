@@ -3221,6 +3221,8 @@ dependencies = [
  "data-encoding",
  "flate2",
  "hmac 0.13.0",
+ "krnl-api",
+ "krnl-store",
  "libc",
  "minisign",
  "minisign-verify",
