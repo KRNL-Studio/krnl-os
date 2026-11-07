@@ -35,13 +35,16 @@ mod history;
 mod history_web;
 mod knowledge;
 mod many;
+mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
 mod run_limits;
 mod run_policy;
+mod runs;
 mod scan;
 mod session_route;
+mod sessions;
 mod users;
 mod work_queue;
 mod work_queue_state;
@@ -123,6 +126,7 @@ const MODULES: &[Functions] = &[
     prosemirror::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
+    runs::FUNCTIONS,
     users::FUNCTIONS,
     work_queue::FUNCTIONS,
     workspaces::FUNCTIONS,
@@ -138,6 +142,7 @@ const MODULE_JOBS: &[Jobs] = &[
     inbox::JOBS,
     prosemirror::JOBS,
     revision_maintenance::JOBS,
+    runs::JOBS,
     crate::scheduler::TEST_JOBS,
 ];
 
