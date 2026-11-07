@@ -35,8 +35,10 @@ mod project_keys;
 mod projects;
 mod run_limits;
 mod run_policy;
+mod runs;
 mod scan;
 mod session_route;
+mod sessions;
 mod users;
 mod work_queue;
 mod work_queue_state;
@@ -114,6 +116,7 @@ const MODULES: &[Functions] = &[
     projects::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
+    runs::FUNCTIONS,
     users::FUNCTIONS,
     work_queue::FUNCTIONS,
     workspaces::FUNCTIONS,
@@ -121,7 +124,7 @@ const MODULES: &[Functions] = &[
 ];
 
 const MODULE_JOBS: &[Jobs] =
-    &[agents::JOBS, client_errors::JOBS, history::JOBS, inbox::JOBS, crate::scheduler::TEST_JOBS];
+    &[agents::JOBS, client_errors::JOBS, history::JOBS, inbox::JOBS, runs::JOBS, crate::scheduler::TEST_JOBS];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order. Each is in a module's `JOBS`, added by that
