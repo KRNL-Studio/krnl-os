@@ -20,6 +20,7 @@ import {
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { glideIntoView } from '@/lib/motion';
+import { errorText } from '@/lib/errors';
 
 const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ default: m.BlockNoteRender })));
 
@@ -35,6 +36,8 @@ export type DocEditorHandle = {
 export type OutlineItem = { id: string; level: number; text: string };
 
 const DATA_LOSS = 'could not be flushed';
+/** What the server says of a file pasted in from another page (convex/filesAccess.ts checkFileLinks). */
+const FILE_ELSEWHERE = 'That file is attached to another page. Upload it to this page instead.';
 
 export function DocEditor({
   docId,
@@ -64,6 +67,8 @@ export function DocEditor({
         );
       else {
         failed.current = true;
+        // The page does not save until the file is taken out again, so say why (KOB-406).
+        if (errorText(error) === FILE_ELSEWHERE) toast.error(FILE_ELSEWHERE, { id: 'file-elsewhere' });
         console.warn('Document sync is retrying', error);
       }
     },

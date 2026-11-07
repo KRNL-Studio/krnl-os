@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
 use super::doc_content::{self, Live};
+use super::files_access;
 use super::js::{js_number, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs};
 use crate::access::{access, member_of, Level, REVOKED_CONNECTION};
@@ -368,7 +369,7 @@ fn check_linked_blocks(_w: &Write, _me: &Doc, blocks: &[Value], previous: &[Valu
     Ok(())
 }
 
-// TS: hub/convex/prosemirror.ts:328 acceptSteps
+// TS: hub/convex/prosemirror.ts:331 acceptSteps
 #[allow(clippy::too_many_arguments, reason = "Keeps acceptSteps's transaction inputs together")]
 pub(crate) fn accept_steps(
     ctx: &Ctx,
@@ -383,7 +384,13 @@ pub(crate) fn accept_steps(
     options: RecordOptions,
 ) -> AppResult<DocumentResult> {
     let accepted = transform_steps(&live.doc, steps)?;
-    check_linked_blocks(w, me, &document_blocks(&accepted)?, &document_blocks(&live.doc)?)?;
+    let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
+    check_linked_blocks(w, me, &blocks, &previous)?;
+    // A restore puts back what the page showed before, which was checked when it was written.
+    // TS: hub/convex/prosemirror.ts:347
+    if options.kind != Some(RevisionKind::Restore) {
+        files_access::check_file_links(w, str_of(row, "_id"), &blocks, &previous)?;
+    }
     if let Some(content) = content {
         if accepted.to_json_string() != parse_document(content)?.to_json_string() {
             return Err(AppError::app("bad_request", "Content does not match submitted steps"));
@@ -421,7 +428,7 @@ pub(crate) fn accept_steps(
     result_for(&accepted, revision, version)
 }
 
-/// TS: hub/convex/prosemirror.ts:388 and docsNode.ts:70-71: one whole blockGroup replacement.
+/// TS: hub/convex/prosemirror.ts:397 and docsNode.ts:70-71: one whole blockGroup replacement.
 /// Nonempty blockGroup content fits trivially, so ProseMirror never calls its Fitter here.
 pub(crate) fn replace_step(doc: &Node, incoming: &Node, append: bool) -> AppResult<(String, Node)> {
     let group = doc.first_child().expect("parseDocument checks the blockGroup");
@@ -439,7 +446,7 @@ pub(crate) fn replace_step(doc: &Node, incoming: &Node, append: bool) -> AppResu
     Ok((text, transform.doc))
 }
 
-// TS: hub/convex/prosemirror.ts:364 commitPreparedDocument
+// TS: hub/convex/prosemirror.ts:373 commitPreparedDocument
 #[allow(dead_code, reason = "Source import transactions are ported in a later unit")]
 pub(crate) fn commit_prepared_document(ctx: &Ctx, w: &Write, me: &Doc, a: Value) -> AppResult<DocumentResult> {
     #[derive(Deserialize)]
@@ -495,7 +502,7 @@ pub(crate) fn commit_prepared_document(ctx: &Ctx, w: &Write, me: &Doc, a: Value)
     )
 }
 
-// TS: hub/convex/prosemirror.ts:407 initializeDocument
+// TS: hub/convex/prosemirror.ts:416 initializeDocument
 pub(crate) fn initialize_document(
     ctx: &Ctx,
     w: &Write,
@@ -528,7 +535,13 @@ pub(crate) fn initialize_document(
     }
     let accepted = parse_document(content)?;
     let creator = w.get(Table::Members, created_by)?.ok_or_else(|| AppError::app("not_found", "No such member"))?;
-    check_linked_blocks(w, &creator, &document_blocks(&accepted)?, &[])?;
+    let blocks = document_blocks(&accepted)?;
+    check_linked_blocks(w, &creator, &blocks, &[])?;
+    // A restore puts back what the page showed before, which was checked when it was written.
+    // TS: hub/convex/prosemirror.ts:443
+    if kind != RevisionKind::Restore {
+        files_access::check_file_links(w, doc_id, &blocks, &[])?;
+    }
     doc_content::write_content(w, doc_id, str_of(&row, "workspaceId"), None, &accepted, 1)?;
     let revision = record_document(
         ctx,
@@ -558,7 +571,7 @@ struct AuthorizeArgs {
     edit: Option<bool>,
 }
 
-// TS: hub/convex/prosemirror.ts:492 authorizeDocument
+// TS: hub/convex/prosemirror.ts:507 authorizeDocument
 pub(crate) fn authorize_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: AuthorizeArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
@@ -594,7 +607,7 @@ struct CommitArgs {
     restored_from: Option<f64>,
 }
 
-// TS: hub/convex/prosemirror.ts:510 commitDocument
+// TS: hub/convex/prosemirror.ts:525 commitDocument
 pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: CommitArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
@@ -617,7 +630,7 @@ pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value
     )?)?)
 }
 
-// TS: hub/convex/prosemirror.ts:536 initialize
+// TS: hub/convex/prosemirror.ts:551 initialize
 pub(crate) fn initialize(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]

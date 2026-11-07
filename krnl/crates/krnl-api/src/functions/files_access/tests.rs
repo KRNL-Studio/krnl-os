@@ -38,6 +38,8 @@ struct Files {
     viewer: Identity,
     viewer_id: String,
     outsider: Identity,
+    outsider_id: String,
+    foreign_ws: String,
     foreign_doc: String,
 }
 
@@ -71,7 +73,7 @@ fn files(name: &str) -> Files {
         .unwrap()
         .to_owned();
     let foreign_doc = page(&foreign_ws, &outsider_id, "Foreign doc", json!({}));
-    Files { folder, doc, other_doc, viewer, viewer_id, outsider, foreign_doc, w }
+    Files { folder, doc, other_doc, viewer, viewer_id, outsider, outsider_id, foreign_ws, foreign_doc, w }
 }
 
 impl Files {
@@ -81,6 +83,11 @@ impl Files {
 
     /// A file stored as the small-upload route stores one, claimed by nothing yet.
     fn stored(&self, bytes: &[u8], content_type: &str) -> String {
+        self.stored_by(&self.w.me.clone(), &self.w.ws.clone(), bytes, content_type)
+    }
+
+    /// A file uploaded by `owner` (a member) in `workspace`, claimed by nothing yet.
+    fn stored_by(&self, owner: &str, workspace: &str, bytes: &[u8], content_type: &str) -> String {
         let path = format!("file-{}", hex(&format!("{}{}", now_ms(), rand::random::<u64>())));
         self.app()
             .store
@@ -92,8 +99,8 @@ impl Files {
                         path: path.clone(),
                         store: "postgres".into(),
                         key: path.clone(),
-                        workspace_id: self.w.ws.clone(),
-                        owner: self.w.me.clone(),
+                        workspace_id: workspace.into(),
+                        owner: owner.into(),
                         size: bytes.len() as u64,
                         sha256: String::new(),
                         content_type: Some(content_type.into()),
@@ -104,9 +111,10 @@ impl Files {
             .unwrap()
     }
 
-    /// files.test.ts `uploaded`: a file attached to the page in the folder, as `who`.
+    /// files.test.ts `uploaded`: a file `who` uploads and attaches to the page in the folder.
     fn uploaded(&self, who: &Identity) -> Value {
-        let id = self.stored(b"private binary attachment", "application/pdf");
+        let by = if who.token_identifier == self.viewer.token_identifier { &self.viewer_id } else { &self.w.me };
+        let id = self.stored_by(by, &self.w.ws, b"private binary attachment", "application/pdf");
         self.w.ok(who, "filesAccess:attach", json!({ "docId": self.doc, "storageId": id, "name": "private.pdf" }))
     }
 
@@ -434,7 +442,7 @@ async fn a_file_an_older_revision_shows_leaves_the_page_but_stays_readable_so_th
     assert_eq!(detach().unwrap_err().to_string(), "That file is not attached to this page");
 }
 
-// TS: filesAccess.ts:159: past 2000 revisions read, the file is kept rather than risk one not read.
+// TS: filesAccess.ts:175: past 2000 revisions read, the file is kept rather than risk one not read.
 #[test]
 fn a_page_with_more_revisions_than_are_read_keeps_the_file() {
     let f = files("revision-cap");
@@ -458,6 +466,240 @@ fn a_page_with_more_revisions_than_are_read_keeps_the_file() {
     f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 2000", [])?)).unwrap();
     assert!(!uses(&f.doc));
     assert!(!uses(&f.other_doc));
+}
+
+/// A paragraph and the image block a page shows a file with, as page content.
+fn showing(id: &str, text: &str) -> String {
+    let blocks = json!([
+        { "type": "paragraph", "content": [{ "type": "text", "text": text, "styles": {} }] },
+        { "type": "image", "props": { "url": format!("atlas://file/{id}") } },
+    ]);
+    krnl_docs::document::blocks_node(&blocks).unwrap().to_json_string()
+}
+
+// TS: files.test.ts:200
+#[tokio::test]
+async fn a_file_another_page_or_its_revision_shows_stays_when_it_is_taken_off_its_own_page() {
+    let f = files("elsewhere");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let detach = |id: &str| f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    // The other page came to show the file before pages were held to their own files.
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![](atlas://file/{id})") }));
+    assert_eq!(detach(id).unwrap(), Value::Null);
+    // Off its own page's list, but the other page still shows it, through the claim that stays.
+    assert_eq!(f.list(&f.w.owner, &f.doc), json!([]));
+    assert_eq!(f.read(&f.w.owner, id)["storageId"], json!(id));
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+    assert_eq!(detach(id).unwrap_err().to_string(), "That file is not attached to this page");
+    // Only a revision of the other page shows the second file: it stays as well.
+    let second = f.uploaded(&f.w.owner);
+    let second_id = second["storageId"].as_str().unwrap();
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": "Nothing shown now" }));
+    f.w.put(
+        Table::DocRevisions,
+        json!({ "docId": f.other_doc, "workspaceId": f.w.ws, "revision": 1,
+                "markdown": format!("![](atlas://file/{second_id})"), "createdBy": f.w.me, "createdAt": now_ms(),
+                "kind": "edit" }),
+    );
+    assert_eq!(detach(second_id).unwrap(), Value::Null);
+    assert_eq!(download(&f, url_of(&second)).await.status, StatusCode::OK);
+    // A page in another workspace does not hold it: its reference could never be read.
+    let third = f.uploaded(&f.w.owner);
+    let third_id = third["storageId"].as_str().unwrap();
+    f.w.patch(Table::Docs, &f.foreign_doc, json!({ "markdown": format!("![](atlas://file/{third_id})") }));
+    assert_eq!(detach(third_id).unwrap(), Value::Null);
+    assert_ne!(download(&f, url_of(&third)).await.status, StatusCode::OK);
+}
+
+// TS: filesAccess.ts:177: past 2000 pages and revisions of other pages read, the file is kept.
+#[test]
+fn other_pages_past_what_is_read_keep_the_file() {
+    let f = files("elsewhere-cap");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    // The other page and 1999 of its revisions are the 2000 rows read.
+    f.app()
+        .store
+        .write(|w| {
+            for revision in 1..=1999 {
+                w.insert(
+                    Table::DocRevisions,
+                    fields(json!({ "docId": f.other_doc, "workspaceId": f.w.ws, "revision": revision,
+                                   "markdown": "plain", "createdBy": f.w.me, "createdAt": now_ms(), "kind": "edit" })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let doc = f.app().store.read(|r| Ok(r.get(Table::Docs, &f.doc)?.unwrap())).unwrap();
+    let uses = || f.app().store.read(|r| Ok(elsewhere_uses(r, &doc, id)?)).unwrap();
+    assert!(uses());
+    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions where ix_revision_v = 1999", [])?)).unwrap();
+    assert!(!uses());
+}
+
+// TS: files.test.ts:227, and documentTyping.test.ts:112 for what can be written here (the typing
+// path is not in the core yet).
+#[test]
+fn a_page_cannot_newly_show_a_file_another_page_holds_and_keeps_one_it_already_showed() {
+    let f = files("own-files");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    let init = |doc: &str, content: String| {
+        f.app()
+            .store
+            .write(|w| {
+                Ok(f::prosemirror::initialize_document(
+                    &ctx,
+                    w,
+                    doc,
+                    &f.w.me,
+                    &content,
+                    "created",
+                    krnl_docs::revisions::RevisionKind::Created,
+                )?)
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let write = |doc: &str, content: String| {
+        f.app()
+            .store
+            .write(|w| {
+                let me = w.get(Table::Members, &f.w.me)?.unwrap();
+                let live = f::prosemirror::live_document(w, doc)?;
+                let a = json!({ "docId": doc, "content": content, "baseVersion": live.version });
+                Ok(f::prosemirror::commit_prepared_document(&ctx, w, &me, a)?.markdown)
+            })
+            .map_err(|e| e.to_string())
+    };
+    let refusal = "That file is attached to another page. Upload it to this page instead.";
+    assert_eq!(init(&f.other_doc, showing(id, "See the file")).unwrap_err(), refusal);
+    // Its own page may show it, and a file no page holds is no one else's.
+    init(&f.doc, showing(id, "See the file")).unwrap();
+    init(&f.other_doc, showing(&f.stored(b"loose", "application/pdf"), "See the file")).unwrap();
+    assert_eq!(write(&f.other_doc, showing(id, "See the file")).unwrap_err(), refusal);
+    // A file the page showed before it was claimed elsewhere keeps its place while the page is edited.
+    let held = f.stored(b"held", "application/pdf");
+    write(&f.other_doc, showing(&held, "See the file")).unwrap();
+    f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": held, "name": "held.pdf" }));
+    assert!(write(&f.other_doc, showing(&held, "Edited around the file")).unwrap().contains("Edited around the file"));
+    // An id of another table, or a link to a file no one holds, is not a file of another page.
+    let junk = format!("{} storageId={}", krnl_core::new_id(Table::Docs), krnl_core::new_id(Table::Storage));
+    write(&f.other_doc, showing(&held, &junk)).unwrap();
+}
+
+/// The page's first content, written as `docs:create` writes it.
+fn init(f: &Files, ctx: &Ctx, doc: &str, content: String) {
+    f.app()
+        .store
+        .write(|w| {
+            Ok(f::prosemirror::initialize_document(
+                ctx,
+                w,
+                doc,
+                &f.w.me,
+                &content,
+                "created",
+                krnl_docs::revisions::RevisionKind::Created,
+            )?)
+        })
+        .unwrap();
+}
+
+/// A whole new body for the page, as `docs:write` replaces one.
+fn replace(f: &Files, ctx: &Ctx, doc: &str, content: String) -> Result<(), String> {
+    f.app()
+        .store
+        .write(|w| {
+            let me = w.get(Table::Members, &f.w.me)?.unwrap();
+            let live = f::prosemirror::live_document(w, doc)?;
+            let a = json!({ "docId": doc, "content": content, "baseVersion": live.version });
+            Ok(f::prosemirror::commit_prepared_document(ctx, w, &me, a)?.markdown)
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+// TS: files.test.ts:246
+#[tokio::test]
+async fn a_link_with_an_escaped_or_nested_file_id_names_the_file_all_the_same() {
+    let f = files("escaped-link");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    // The browser reads `storageId=%6b...` as `storageId=k...`.
+    let escaped = format!("%{:x}{}", id.as_bytes()[0], &id[1..]);
+    let loose = f.stored(b"loose", "application/pdf");
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    init(&f, &ctx, &f.other_doc, showing(&loose, "See the file"));
+    let refusal = "That file is attached to another page. Upload it to this page instead.";
+    let link = format!("https://atlas.test/api/storage/x?storageId={escaped}");
+    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &link)).unwrap_err(), refusal);
+    let nested = format!("storageId=atlas://file/{id}");
+    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &nested)).unwrap_err(), refusal);
+    // A page that came to show it through an escaped link keeps it when it is taken off its own page.
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![]({link})") }));
+    let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    assert_eq!(detached.unwrap(), Value::Null);
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: files.test.ts:265
+#[tokio::test]
+async fn detach_first_records_typing_not_yet_in_the_page_row() {
+    let f = files("unsettled");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    init(&f, &ctx, &f.doc, showing(&f.stored(b"loose", "application/pdf"), "See the file"));
+    let version = f.app().store.read(|r| Ok(f::prosemirror::live_document(r, &f.doc)?.version)).unwrap();
+    replace(&f, &ctx, &f.doc, showing(id, "See the file")).unwrap();
+    // As if the image came in by typing whose copy in the page row and history has not settled.
+    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "", "blocks": [] }));
+    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions", [])?)).unwrap();
+    f.w.put(
+        Table::DocEdits,
+        json!({ "docId": f.doc, "workspaceId": f.w.ws, "memberId": f.w.me, "fromVersion": version }),
+    );
+    let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    assert_eq!(detached.unwrap_err().to_string(), "The page still shows this file. Remove it from the page first.");
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: files.test.ts:283
+#[tokio::test]
+async fn a_file_stays_while_typing_on_another_page_is_not_yet_recorded() {
+    let f = files("unsettled-elsewhere");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    // The other page took the file in by typing while no page held it; its row has not settled yet.
+    f.w.put(
+        Table::DocEdits,
+        json!({ "docId": f.other_doc, "workspaceId": f.w.ws, "memberId": f.w.me, "fromVersion": 0 }),
+    );
+    let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    assert_eq!(detached.unwrap(), Value::Null);
+    assert_eq!(f.list(&f.w.owner, &f.doc), json!([]));
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: files.test.ts:292
+#[test]
+fn attach_refuses_an_upload_from_another_workspace_or_by_another_member() {
+    let f = files("foreign-upload");
+    let attach = |who: &Identity, id: &str| {
+        f.w.call(who, "filesAccess:attach", json!({ "docId": f.doc, "storageId": id, "name": "taken.pdf" }))
+            .map_err(|e| e.to_string())
+    };
+    let foreign = f.stored_by(&f.outsider_id, &f.foreign_ws, b"small", "application/octet-stream");
+    assert_eq!(attach(&f.w.owner, &foreign).unwrap_err(), "No valid recent upload");
+    let viewers = f.stored_by(&f.viewer_id, &f.w.ws, b"small", "application/octet-stream");
+    assert_eq!(attach(&f.w.owner, &viewers).unwrap_err(), "No valid recent upload");
+    assert_eq!(f.read(&f.w.owner, &foreign), Value::Null);
+    let file = attach(&f.viewer, &viewers).unwrap();
+    assert_eq!((file["storageId"].as_str(), file["name"].as_str()), (Some(viewers.as_str()), Some("taken.pdf")));
 }
 
 // TS: files.test.ts:233, without the upload link half (tests/storage.rs has it).
