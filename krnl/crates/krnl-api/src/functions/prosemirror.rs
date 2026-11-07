@@ -15,6 +15,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
+use super::agent_api::read_agent_member;
 use super::args::{args, id_arg, optional};
 use super::doc_content::{self, Live};
 use super::files_access;
@@ -77,7 +78,7 @@ pub(crate) fn document_access(
     id: &str,
     edit: bool,
     caller: &DocumentCaller,
-    _record_action: bool,
+    record_action: bool,
 ) -> AppResult<DocumentAccess> {
     let token = caller.token_hash.as_deref().filter(|s| !s.is_empty());
     let agent = caller.agent.as_deref().filter(|s| !s.is_empty());
@@ -102,10 +103,14 @@ pub(crate) fn document_access(
     if caller.mcp_token_hash.is_some() {
         krnl_core::unported!("documentAccess with an OAuth token");
     }
-    if token.is_some() && agent.is_some() {
-        krnl_core::unported!("documentAccess for an agent key");
-    }
-    let me = member_of(ctx, r, str_of(&doc, "workspaceId"))?
+    let me = match (token, agent) {
+        (Some(_), Some(_)) if record_action => {
+            krnl_core::unported!("documentAccess for an agent key that records its action")
+        }
+        (Some(token), Some(agent)) => Some(read_agent_member(ctx, r, token, agent)?),
+        _ => member_of(ctx, r, str_of(&doc, "workspaceId"))?,
+    };
+    let me = me
         .filter(|m| !truthy(m.get("removed")) && m.get("workspaceId") == doc.get("workspaceId"))
         .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))?;
     let ac = access(ctx, r, &me);

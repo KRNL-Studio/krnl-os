@@ -4,8 +4,8 @@
 //! What cannot be asked here is left out, each where it was:
 //! - /api/history is not ported: its bodies go straight to `history:ingestWithKey` and `history:labelOp`,
 //!   as the route passes them, and a refusal is checked by its code where the test checks a status.
-//! - the agent API's history actions (`internal.agentApi.call`, /api/agent) are T5's; the two tests made of
-//!   them are not here, and the one line of another test that uses them is left out.
+//! - the agent API's history actions are called as `internal.agentApi.call` calls them (`handle_call`), and
+//!   /api/agent through its dispatcher.
 //! - a key is a row put in `apiKeys`, as keys.ts `create` and `redeemPairing` (not ported) make one.
 
 use std::collections::HashMap;
@@ -16,6 +16,8 @@ use krnl_store::{Doc, Order};
 use serde_json::{json, Value};
 
 use super::keyed::HISTORY_INVITED;
+use crate::functions::agent_api::{handle_call, Call};
+use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply};
 use crate::functions::world::{person, World};
 use crate::functions::{now_ms, Job};
 use crate::Identity;
@@ -135,6 +137,24 @@ impl Hist {
 
     fn ingest(&self, key: &str, sessions: Value) -> AppResult<Value> {
         job(&self.w, "history:ingestWithKey", json!({ "tokenHash": key, "sessions": sessions }))
+    }
+
+    /// `t.mutation(internal.agentApi.call, ...)`.
+    fn agent(&self, key: &str, agent: &str, action: &str, args: Value) -> AppResult<Value> {
+        let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+        let ctx = crate::rpc::Ctx::new(&self.w.app, &nobody);
+        let call = Call { token_hash: key, agent, action, args: &args, session_id: None };
+        let ran = self.w.app.store.write(|w| Ok(handle_call(&ctx, w, &call, || Ok(())).map(|v| v.into_inner())));
+        ran.unwrap()
+    }
+
+    /// POST /api/agent, as its dispatcher answers it.
+    fn agent_http(&self, key: &str, agent: &str, action: &str, args: Value) -> Reply {
+        let arg_keys = args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default();
+        dispatch(
+            &self.w.app,
+            &Dispatch { token_hash: key, agent, action, args: &args, arg_keys, grant_token_hash: None, session: None },
+        )
     }
 
     fn try_op(&self, key: &str, name: &str, extra: Value) -> AppResult<Value> {
@@ -275,6 +295,27 @@ fn history_is_private_to_its_owner_not_to_workspace_members_not_to_other_keys() 
     // An unknown key imports nothing.
     let unknown = h.ingest("nope", json!([])).unwrap_err().to_string();
     assert!(unknown.contains("not valid"), "{unknown}");
+}
+
+// TS: hub/convex/history.test.ts:101
+#[test]
+fn agents_search_history_through_their_key_scoped_to_the_key_owner() {
+    let h = world("history-agents");
+    h.send(json!([session(json!({}))]));
+    let call = |action: &str, args: Value| h.agent(&h.key, "claude-code@macbook", action, args);
+    let hits = call("history_search", json!({ "query": "tax line" })).unwrap()["passages"].clone();
+    assert_has(&hits[0], json!({ "title": "Fix the invoice export", "seq": 0, "project": "billing" }));
+    let s = call("history_session", json!({ "id": hits[0]["session"], "from": 0 })).unwrap();
+    assert_eq!(s["thread"].as_array().unwrap().len(), 2);
+    let bogus = call("history_session", json!({ "id": "bogus" })).unwrap_err().to_string();
+    assert!(bogus.contains("No such history"), "{bogus}");
+
+    // Another person's session id is as good as missing.
+    let (priya2, _) = h.w.join("priya2");
+    let theirs = h.w.ok(&priya2, "history:list", json!({ "paginationOpts": { "numItems": 1, "cursor": null } }));
+    assert_eq!(theirs["page"], json!([]));
+    let mine = h.w.ok(&h.rohit, "history:list", json!({ "paginationOpts": { "numItems": 1, "cursor": null } }));
+    assert_eq!(mine["page"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -476,7 +517,10 @@ fn labels_written_judged_and_cross_checked_results_are_searchable_and_filterable
     assert_eq!(again["items"].as_array().unwrap().iter().find(|i| i["type"] == "open").unwrap()["state"], "resolved");
     let bad = h.try_op("bad", "pending_write", json!({})).unwrap_err().to_string();
     assert!(bad.contains("not valid"), "{bad}");
-    // (An agent searching on the key goes through the agent API, which is T5's.)
+    // An agent searching on the key sees the same labels. TS: hub/convex/history.test.ts:248
+    let agent = h.agent(&h.key, "claude-code@mac", "history_search", json!({ "query": "regression" })).unwrap();
+    assert_eq!(agent["sessions"].as_array().unwrap().len(), 1);
+    assert_has(&agent["decisionsAndOpenWork"][0], json!({ "type": "open" }));
 }
 
 #[test]
@@ -835,6 +879,30 @@ const SECRETS: [&str; 4] = [
     "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
 ];
 const FOUND: [&str; 4] = ["hunter2", "Tr0ub4dor", "a0AfH6SMBx", "9f86d081884c7d659a2f"];
+
+// TS: hub/convex/history.test.ts:453
+#[test]
+fn an_invited_agent_cannot_search_or_open_history_through_the_agent_api_either() {
+    let h = world("history-invited-agent");
+    h.send(json!([session(json!({}))]));
+    // As keys.ts `redeemPairing` stores the key of an agent invited from outside.
+    let invited = token(&h.name, "outside");
+    put_key(
+        &h.w,
+        &h.w.me,
+        &invited,
+        json!({ "label": "Outside bot", "invited": true, "perms": crate::access::Perms::ALL_EDIT }),
+    );
+    let call = |action: &str, args: Value| h.agent_http(&invited, "grok@outside", action, args);
+    assert!(matches!(call("checkin", json!({})), Reply::Result(_)));
+    let session_id = h.list(&h.rohit, json!({}))[0]["_id"].clone();
+    for (action, args) in
+        [("history_search", json!({ "query": "invoice" })), ("history_session", json!({ "id": session_id }))]
+    {
+        let Reply::Refused { status, message, .. } = call(action, args) else { panic!("{action} was answered") };
+        assert_eq!((status, message.as_str()), (403, HISTORY_INVITED), "{action}");
+    }
+}
 
 fn with_secrets(over: Value) -> Value {
     let messages = [

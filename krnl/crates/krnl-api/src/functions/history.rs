@@ -40,6 +40,9 @@ use crate::App;
 
 pub(super) use ingest::{ingest, MessageIn, SessionIn, SESSIONS};
 pub(super) use reading::map_item;
+// The agent API's history actions (agent_api/history.rs) reach history through these.
+pub(crate) use keyed::history_owner;
+pub(crate) use reading::{search_history, search_labels, session_window, Facets};
 
 pub const FUNCTIONS: Functions = &[
     ("history:search", Run::Query(reading::search)),
@@ -208,7 +211,7 @@ fn copy(from: &Doc, to: &mut Doc, field: &str) {
 }
 
 /// The viewer a person's history is shown to: them, in no workspace, as no workspace comes into it.
-pub(super) fn owner(user_id: &str) -> Viewer {
+pub(crate) fn owner(user_id: &str) -> Viewer {
     Viewer { user_id: user_id.to_owned(), memberships: HashMap::new() }
 }
 

@@ -4,7 +4,6 @@
 //! The agent API's action table (agent_api/mod.rs `action_of`) is another track's, so these are
 //! not wired in yet: each is one line there, `"docs" => Action::Read(knowledge::agent::docs)` and
 //! so on, which the coordinator adds. Until then the agent API answers them unported, as before.
-#![cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
