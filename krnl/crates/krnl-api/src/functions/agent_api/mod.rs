@@ -9,6 +9,7 @@
 pub(crate) mod args;
 mod caller;
 mod checklist;
+mod history;
 pub(crate) mod names;
 mod reads;
 mod runner;
@@ -20,12 +21,14 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Map, Value};
 
 pub use args::Args;
+pub(crate) use caller::caller_for;
 pub(crate) use caller::read_agent_member;
 pub(crate) use caller::{agent_for, agent_key_label, existing_agent, read_only, HEARTBEAT_MS};
-use caller::{caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
+use caller::{refuse, set_status, Status, RUNNER_ACTIONS};
 pub(crate) use shapes::template;
 
 use super::js::{js_number, js_number_text};
+use super::knowledge::agent as knowledge;
 use crate::access::{in_workspace, viewer_for};
 use crate::rpc::Ctx;
 
@@ -152,6 +155,14 @@ fn action_of(name: &str) -> Option<Action> {
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
         "folders" => Action::Read(reads::folders),
+        "knowledge_search" => Action::Read(knowledge::knowledge_search),
+        "knowledge_fetch" => Action::Read(knowledge::knowledge_fetch),
+        "docs_page" => Action::Read(knowledge::docs_page),
+        "docs" => Action::Read(knowledge::docs),
+        // The dispatcher sends doc_read to knowledgeTransport, as today; this answers a read of it here.
+        "doc_read" => Action::Read(knowledge::doc_read),
+        "history_search" => Action::Read(history::history_search),
+        "history_session" => Action::Read(history::history_session),
         "runner_poll" => Action::Write(runner::runner_poll),
         "run_claim" => Action::Write(runner::run_claim),
         "run_update" => Action::Write(runner::run_update),

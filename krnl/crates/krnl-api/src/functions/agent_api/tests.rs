@@ -971,3 +971,139 @@ fn read_agent_member_gives_the_checked_in_agent_and_refuses_a_new_name_a_wrong_k
     assert!(matches!(read(&run_hash, "codex@test"), Err(AppError::App { code: "unauthorized", message })
         if message == "This run has ended; its token no longer works"));
 }
+
+/* ------------------------------------------------------------------ knowledge reads */
+
+/// A page as `docs.create` makes it, seeded by its job, then written as the editor saves it.
+fn written_page(w: &World, s: &Studio, project: &str, folder: Option<&str>, title: &str, markdown: &str) -> String {
+    let mut a = json!({ "workspaceId": s.ws, "projectId": project, "title": title });
+    if let Some(f) = folder {
+        a["folderId"] = json!(f);
+    }
+    let id = w.ui("docs:create", a).as_str().unwrap().to_owned();
+    for job in crate::scheduler::run_due(&w.app, f::now_ms() + 1.0).unwrap().actions {
+        job.join().unwrap();
+    }
+    let seeded =
+        f::docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.app.identity)), json!({ "docId": id })).unwrap();
+    w.ui("docs:write", json!({ "docId": id, "markdown": markdown, "expectedRevision": seeded["revision"] }));
+    id
+}
+
+fn answered(reply: Reply) -> Value {
+    match reply {
+        Reply::Result(v) => v,
+        other => panic!("not answered: {other:?}"),
+    }
+}
+
+fn refusal(reply: Reply) -> (u16, String) {
+    match reply {
+        Reply::Refused { status, message, .. } => (status, message),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+// TS: agentApi.test.ts:340. Its boards half is left out: the store has no boards table yet (T7).
+#[test]
+fn agent_docs_are_not_crowded_out_by_500_archived_ones() {
+    let w = World::new("archived-docs");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let now = f::now_ms();
+    w.app
+        .store
+        .write(|tx| {
+            let by = |title: String, markdown: &str, archived: bool| {
+                fields(json!({ "workspaceId": s.ws, "createdBy": s.owner, "updatedBy": s.owner, "updatedAt": now,
+                               "title": title, "markdown": markdown, "archived": archived }))
+            };
+            for i in 1..=500 {
+                tx.insert(Table::Docs, by(format!("Old {i}"), "", true))?;
+            }
+            tx.insert(Table::Docs, by("Current".into(), "still here", false))?;
+            Ok(())
+        })
+        .unwrap();
+    let docs = w.ok(&key, "codex@test", "docs", json!({}));
+    let titles: Vec<&str> = docs.as_array().unwrap().iter().map(|d| d["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Current"]);
+}
+
+/// The knowledge reads answer over /api/agent, not as unported. What each answers is search_tests.rs's.
+#[test]
+fn the_knowledge_reads_answer_through_the_dispatcher() {
+    let w = World::new("knowledge-reads");
+    let s = w.studio("Atlas");
+    let project = w.project(&s, "Launch");
+    let manual = written_page(&w, &s, &project, None, "Agent manual", "A cobalt manual");
+    let (_, key) = w.key(&s, "Test device");
+    let read = |action: &str, args: Value| w.dispatch(&key, "reader", action, args);
+    let search = answered(read("knowledge_search", json!({ "query": "cobalt", "type": "doc", "project": "Launch" })));
+    assert_eq!((&search["results"][0]["id"], &search["results"][0]["title"]), (&json!(manual), &json!("Agent manual")));
+    let fetched = answered(read("knowledge_fetch", json!({ "id": format!("doc:{manual}") })));
+    assert_eq!(fetched["title"], "Agent manual");
+    let library = answered(read("docs_page", json!({ "project": "Launch", "limit": 1 })));
+    assert_eq!(library["documents"][0]["id"], json!(manual));
+    let docs = answered(read("docs", json!({ "project": "Launch" })));
+    assert_eq!(docs[0]["id"], json!(manual));
+    // TS: knowledge.test.ts:375
+    let (status, message) = refusal(read("knowledge_search", json!({ "query": "cobalt", "type": "private-history" })));
+    assert_eq!(status, 400);
+    assert!(message.contains("Invalid type"), "{message}");
+    let (status, message) = refusal(read("docs_page", json!({ "limit": "100" })));
+    assert_eq!((status, message.as_str()), (400, "limit must be an integer from 1 to 100"));
+}
+
+/// doc_read goes to knowledgeTransport, as today: the live page with the guards a write needs.
+/// TS: knowledgeTransport.test.ts:84, :96 and :116, whose pages doc_write makes (not ported yet), so
+/// here the editor writes them.
+#[test]
+fn doc_read_gives_the_live_page_and_its_guards() {
+    let w = World::new("doc-read");
+    let s = w.studio("Atlas");
+    let project = w.project(&s, "Launch");
+    let plan = written_page(&w, &s, &project, None, "Plan", "Ship on Friday");
+    let private =
+        w.ui("folders:create", json!({ "projectId": project, "name": "Private" })).as_str().unwrap().to_owned();
+    w.ui("folders:setAccess", json!({ "folderId": private, "members": [s.owner] }));
+    let secret = written_page(&w, &s, &project, Some(&private), "Salaries", "Pay bands");
+    let (_, key) = w.key(&s, "Transport device");
+    let call = |args: Value| w.dispatch(&key, "transport@rog", "doc_read", args);
+
+    // A first read under a new name makes the member, then reads.
+    let got = answered(call(json!({ "id": plan })));
+    assert!(w.first(Table::Members, &[("name", json!("transport@rog"))]).is_some());
+    let mut keys: Vec<&str> = got.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["baseVersion", "id", "markdown", "revision", "title"]);
+    assert_eq!(
+        (&got["id"], &got["title"], &got["markdown"]),
+        (&json!(plan), &json!("Plan"), &json!("Ship on Friday\n"))
+    );
+    assert!(got["revision"].as_f64().unwrap() >= 1.0 && got["baseVersion"].as_f64().unwrap() >= 1.0, "{got}");
+    let blocks = answered(call(json!({ "id": plan, "format": "blocks" })));
+    assert!(blocks.get("markdown").is_none() && blocks["blocks"].is_array(), "{blocks}");
+    assert_eq!(answered(call(json!({ "id": "Plan", "project": "Launch" })))["id"], json!(plan));
+    // The tool takes no title, so the dispatcher refuses one before knowledgeTransport would read it.
+    let (status, message) = refusal(call(json!({ "title": "Plan", "project": "Launch" })));
+    assert_eq!(status, 400);
+    assert!(message.starts_with("doc_read does not take \"title\""), "{message}");
+
+    // What it refuses, as today.
+    assert_eq!(
+        refusal(call(json!({ "id": plan, "format": "html" }))),
+        (400, "format must be markdown or blocks".into())
+    );
+    assert_eq!(refusal(call(json!({}))), (400, "Give a document id or title".into()));
+    assert_eq!(refusal(call(json!({ "id": "" }))), (400, "Give a document id or title".into()));
+    assert_eq!(refusal(call(json!({ "id": plan, "workspaceId": "elsewhere" }))), (404, "No such workspace".into()));
+    assert_eq!(refusal(call(json!({ "id": 5 }))), (400, "Invalid id".into()));
+    assert_eq!(refusal(call(json!([]))), (400, "args must be an object".into()));
+    // A page in a folder the agent is not let into reads as missing.
+    let (status, message) = refusal(call(json!({ "id": secret })));
+    assert_eq!((status, message.as_str()), (404, format!("No doc \"{secret}\". The docs tool lists them.").as_str()));
+    // A key nobody made.
+    assert_eq!(refusal(w.dispatch(&sha256("atlas_nobody"), "transport@rog", "doc_read", json!({ "id": plan }))).0, 401);
+}

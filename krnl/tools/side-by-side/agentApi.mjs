@@ -1,11 +1,17 @@
 /* agentApi: what an agent gets back, from POST /api/agent and from the MCP server, with a device key
    the run's person made. The folder steps cover a nested path, the project filter and a folder only
-   the person is let into.
+   the person is let into. The knowledge steps read a page in a project of their own.
+
+   A search, fetch or library hit carries a link, which today's backend in the verify instance makes
+   absolute (ATLAS_PUBLIC_URL is set) and the core leaves relative until it has a public address
+   (KOB-325), so knowledge_search, knowledge_fetch and docs_page are called here only where they find
+   nothing or refuse. History is the key owner's, who has imported none here, so history_search and
+   history_session find nothing too.
 
    The verify instance serves http://127.0.0.1, so today's /api/mcp answers 503 "Remote MCP is not
    configured" (hub/server/mcpConfig.ts wants HTTPS) until the instance allows local MCP (KOB-348). */
 
-import { agent, m, mayFail, mcp } from './lib.mjs';
+import { agent, jobs, m, mayFail, mcp, step } from './lib.mjs';
 
 const BOT = 'Side Bot';
 /** One agent API call by `name` (or `name(state)`), with the kept key. */
@@ -44,6 +50,35 @@ export default [
   call('messages'),
   call('messages', () => ({ limit: 1 })),
   call('thread', (s) => ({ id: s.hello })),
+
+  // Knowledge: a page to list and read, in a project of its own.
+  m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Agent knowledge' }), 'agentKnowledge'),
+  m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Agent empty' }), 'agentEmpty'),
+  m('docs:create', (s) => ({ workspaceId: s.ws, projectId: s.agentKnowledge, title: 'Narwhal rota' }), 'agentDoc'),
+  jobs(),
+  step('action', 'docs:write', (s) => ({
+    docId: s.agentDoc,
+    blocks: [{ id: 'agent-rota', type: 'paragraph', content: [{ type: 'text', text: 'Narwhals on Tuesdays.', styles: {} }] }],
+    expectedRevision: 1,
+  })),
+  call('docs', () => ({ project: 'Agent knowledge' })),
+  call('docs', () => ({ project: 'Agent empty' })),
+  call('doc_read', (s) => ({ id: s.agentDoc })),
+  call('doc_read', (s) => ({ id: s.agentDoc, format: 'blocks' })),
+  call('doc_read', () => ({ id: 'Narwhal rota', project: 'Agent knowledge' })),
+  call('doc_read', (s) => ({ id: s.agentDoc, format: 'html' })),
+  call('doc_read', () => ({})),
+  call('doc_read', (s) => ({ id: s.agentDoc, workspaceId: s.ws2 })),
+  call('knowledge_search', () => ({ query: 'unicornfish', project: 'Agent knowledge' })),
+  call('knowledge_search', () => ({ query: 'narwhal', type: 'private-history' })),
+  call('knowledge_search', () => ({})),
+  call('knowledge_fetch', () => ({ id: 'not a reference' })),
+  call('docs_page', () => ({ project: 'Agent empty' })),
+  call('docs_page', () => ({ limit: '100' })),
+  call('docs_page', () => ({ status: 'published' })),
+  call('history_search', () => ({ query: 'narwhal' })),
+  call('history_search', () => ({})),
+  call('history_session', () => ({ id: 'bogus' })),
 
   // Refusals: a misspelt argument, an action nobody knows.
   call('issues', () => ({ projcet: 'Launch' })),

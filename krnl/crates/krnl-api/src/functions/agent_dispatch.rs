@@ -23,7 +23,8 @@ use sha2::{Digest, Sha256};
 use super::agent_api::{self, read_that_writes, template, Answered, Call, READ_ACTIONS};
 use super::agent_limits::{self, Limit};
 use super::js::{js_slice, js_trim};
-use crate::rpc::{Ctx, Identity};
+use super::knowledge_transport;
+use crate::rpc::{ActionCtx, Ctx, Identity};
 use crate::App;
 
 /// TS: agentDispatch.ts:11 `AGENT_STATUS`.
@@ -236,7 +237,19 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         let reads = action == "doc_read" || action == "knowledge_export";
         take(if reads { Limit::AgentRead } else { Limit::AgentWrite }, token_hash, false)?;
         read_only_refusal()?;
-        return Ok(reply_of(AppError::Unported("knowledgeTransport:call")));
+        let nobody = nobody();
+        let ctx = ActionCtx::new(app, Some(&nobody));
+        let req = knowledge_transport::Request {
+            token_hash,
+            agent: d.agent,
+            action,
+            args: d.args,
+            grant_token_hash: d.grant_token_hash,
+        };
+        return Ok(match knowledge_transport::call(&ctx, &req) {
+            Ok(v) => Reply::Result(v),
+            Err(e) => reply_of(e),
+        });
     }
     let nobody = nobody();
     let ctx = Ctx::new(app, &nobody);

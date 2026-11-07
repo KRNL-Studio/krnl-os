@@ -627,10 +627,12 @@ fn document_caller_checks_keep_their_order_before_lookup_and_unported_paths() {
         "not_found",
         "No such doc",
     );
-    assert!(matches!(
+    // An agent key is read as readAgentMember reads it: a key nobody made is not valid.
+    assert_error(
         ask(&id, DocumentCaller { token_hash: Some("t".into()), agent: Some("a".into()), ..Default::default() }),
-        Err(AppError::Unported("documentAccess for an agent key"))
-    ));
+        "unauthorized",
+        "That key is not valid",
+    );
     assert!(matches!(
         ask(&id, DocumentCaller { mcp_token_hash: Some("m".into()), ..Default::default() }),
         Err(AppError::Unported("documentAccess with an OAuth token"))
