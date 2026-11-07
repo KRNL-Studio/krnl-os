@@ -3,10 +3,13 @@
    and by someone in no workspace, and the download route refusing links it did not sign.
    No call here stores a file: the core has only the small upload route, whose links boards mint, and
    neither those nor the chunked attachment routes are in it yet, so a file cannot be made alike on
-   both sides. The Rust tests (functions/files_access/tests.rs) cover stored files and their links.
+   both sides. The Rust tests (functions/files_access/tests.rs) cover stored files and their links,
+   and so the two cases of KOB-406 and KOB-407 that need one: a page refused a file another page
+   holds, and an upload from another workspace. What is here is the check a write makes of the files
+   its content names: a file no page holds, and an id of another table, are let through alike.
    In a workspace of its own, made by ann, so the setup's workspace keeps the people it had. */
 
-import { by, http, jobs, m, missing, q, signIn } from './lib.mjs';
+import { by, http, jobs, m, missing, q, signIn, step } from './lib.mjs';
 
 const NO_DOC = missing(10005);
 const NO_FILE = missing(540);
@@ -44,7 +47,13 @@ function owner() {
     ann(attach((s) => s.closed)),
     ann(attach((s) => s.old)),
     ann(attach(() => NO_DOC)),
-    // Nothing is attached.
+    // A write may name a file no page holds, by link or by image, and an id of another table.
+    ann(step('action', 'docs:write', (s) => ({ docId: s.open, mode: 'append',
+      markdown: `![Plan](atlas://file/${NO_FILE}) and https://x/api/storage/p?storageId=${NO_DOC}` }))),
+    ann(step('action', 'docs:write', (s) => ({ docId: s.open, mode: 'append',
+      blocks: [{ type: 'image', props: { url: `atlas://file/${NO_FILE}` } }] }))),
+    ann(q('docs:get', (s) => ({ docId: s.open }))),
+    // Nothing is attached, even to a page that shows the file.
     ann(detach((s) => s.open)),
     ann(detach((s) => s.old)),
     ann(detach(() => NO_DOC)),
