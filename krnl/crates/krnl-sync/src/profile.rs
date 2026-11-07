@@ -22,12 +22,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use krnl_identity::crypto::{random32, SignSecret};
-use krnl_identity::log::{genesis, replay, replay_opened, Cut, Device, Entry};
+use krnl_identity::log::{genesis, replay, replay_opened, Cut, Device, Entry, Following};
 use krnl_identity::{
     Asking, Body, DeviceCard, DeviceId, DeviceKeys, DeviceRoot, Hash32, Join, License, Origin, PairApproval, Pending,
     RecoveryWords, Role, SignedCard, SignedEntry, State, UserId, UserKeys, WorkspaceId,
 };
 use krnl_store::rusqlite::{self, params};
+use krnl_store::sign_in::{self, Binding, Via};
 use krnl_store::{Op, Store};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,9 @@ use crate::store::SyncDb;
 pub struct Profile {
     pub store: Store,
     pub device: DeviceKeys,
+    /// The token this device's app signs in with, as krnl-desktop and krnl-import name it:
+    /// `local|` and the store's device id. Its binding (`deviceSignIns`) says who the app acts as.
+    token: String,
     db: SyncDb,
     /// Held by every step that reads this device's state and then writes on it (inviting,
     /// admitting, removing, sealing, receiving), so two connections served at once cannot both use
@@ -68,11 +72,13 @@ pub struct Pack {
 }
 
 /// What a member device hands a device it has just let in (a joiner, or a person's new device):
-/// the log and the key records.
+/// the log, the key records, and the app's `users` row of the person it lets in, which the device
+/// then signs in as (KOB-299).
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Welcome {
     pub entries: Vec<SignedEntry>,
     pub keys: Vec<SignedKeyRecord>,
+    pub user: Option<String>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -83,6 +89,11 @@ pub struct Report {
     pub rows_changed: usize,
     pub refused: Vec<String>,
     pub not_yet: usize,
+}
+
+/// The setting that keeps the `users` row an admit named for a person, so a retry gets the same.
+fn user_row_key(user: &UserId) -> String {
+    format!("user_row/{}", hex::encode(user.0 .0))
 }
 
 pub fn now_ms() -> u64 {
@@ -129,7 +140,8 @@ impl Profile {
         std::fs::create_dir_all(dir)?;
         let device = DeviceKeys::from_root(root);
         let db = SyncDb::open(&dir.join("sync.db"), &device.sync_database_key())?;
-        Ok(Profile { store, device, db, busy: Mutex::new(()), opened: Mutex::new(None) })
+        let token = format!("local|{}", store.device());
+        Ok(Profile { store, device, token, db, busy: Mutex::new(()), opened: Mutex::new(None) })
     }
 
     /// The iroh endpoint id other devices dial this one at, as its card names it.
@@ -227,12 +239,17 @@ impl Profile {
         Ok(added)
     }
 
-    /// Sign `body` with this device's key after the log's heads, and keep it. An entry the log
-    /// refuses is kept and passed on, without effect, like any other; the caller hears why.
+    /// Sign `body` with this device's key after every entry this device holds, and keep it: past
+    /// `MAX_PARENTS` heads, after the merge entries that takes, kept first (`State::follow_all`). An
+    /// entry the log refuses is kept and passed on, without effect, like any other; the caller hears
+    /// why.
     fn append(&self, body: Body) -> Result<SignedEntry> {
         let state = self.state()?;
-        let e = SignedEntry::sign(Some(state.workspace), state.heads.clone(), now_ms(), &body, &self.device);
-        self.add_entries(std::slice::from_ref(&e))?;
+        let at = now_ms();
+        let Following { mut merges, parents } = state.follow_all(&self.device, at);
+        let e = SignedEntry::sign(Some(state.workspace), parents, at, &body, &self.device);
+        merges.push(e.clone());
+        self.add_entries(&merges)?;
         if let Some((_, why)) = self.state()?.refused.iter().find(|(h, _)| h == &e.hash()) {
             return Err(anyhow!("the log refused this change: {why}"));
         }
@@ -394,9 +411,11 @@ impl Profile {
     /// On the invite's own device: admit a joiner who proved they hold the invite, and seal every
     /// scope key this device holds to the joiner's device. `from` is the endpoint the request came
     /// over, which iroh authenticated: it must be the device the request enrols, so only that device
-    /// can ask, or ask again. Asking again returns the same welcome and finishes sealing keys a crash
+    /// can ask, or ask again. `user` is the app's `users` row the joiner signs in as, which the app
+    /// makes for them; the first admit keeps it, and the joiner's device binds its sign-in to it.
+    /// Asking again returns the same welcome, with the row kept, and finishes sealing keys a crash
     /// left undone.
-    pub fn admit(&self, join: &Join, from: &[u8; 32]) -> Result<Welcome> {
+    pub fn admit(&self, join: &Join, from: &[u8; 32], user: &str) -> Result<Welcome> {
         let _busy = self.busy.lock().unwrap();
         if &join.device.card.endpoint != from {
             return Err(anyhow!("a join request must come from the device it enrols"));
@@ -420,6 +439,10 @@ impl Profile {
             if now_ms() > invite.expires_ms {
                 return Err(anyhow!("this invite has expired"));
             }
+            // Kept before the admit, so a crash between the two still answers a retry the same way.
+            if self.db.kv_get(&user_row_key(&join.user.user))?.is_none() {
+                self.db.kv_set(&user_row_key(&join.user.user), user.as_bytes())?;
+            }
             self.append(Body::Admit { join: Box::new(join.clone()) })?;
         }
         let state = self.state()?;
@@ -427,16 +450,22 @@ impl Profile {
             return Err(anyhow!("the admit did not take"));
         }
         self.pass_on(&state)?;
-        self.welcome()
+        let kept = self.db.kv_get(&user_row_key(&join.user.user))?;
+        let user = kept.map(|b| String::from_utf8(b.to_vec())).transpose()?.unwrap_or_else(|| user.to_owned());
+        self.welcome(Some(user))
     }
 
-    fn welcome(&self) -> Result<Welcome> {
-        Ok(Welcome { entries: self.db.entries()?, keys: self.db.key_records()? })
+    fn welcome(&self, user: Option<String>) -> Result<Welcome> {
+        Ok(Welcome { entries: self.db.entries()?, keys: self.db.key_records()?, user })
     }
 
     /// On a device just let in (a joiner, or a person's new device): take the welcome, once it holds
     /// `workspace`'s log and that log has this device live, under the card only this device can
-    /// sign. Then keep the log and the key records, and open the keys sealed to this device.
+    /// sign. This device then signs in as the person's `users` row the welcome names, through its
+    /// own binding (`deviceSignIns`, via "sync"): a binding the app made by itself (via "ensure")
+    /// gives way, but one to another person made by an import or an earlier join refuses the
+    /// welcome, so nothing is kept. Then keep the log and the key records, and open the keys sealed
+    /// to this device.
     fn accept(&self, workspace: WorkspaceId, welcome: &Welcome) -> Result<State> {
         let state = replay(&workspace, &welcome.entries)?;
         let (device, _) =
@@ -444,7 +473,13 @@ impl Profile {
         if device.card.endpoint != self.endpoint_id() || device.card.clock != self.clock()? {
             return Err(anyhow!("the welcome lets in another card under this device's name"));
         }
-        self.store.read(|r| same_origin(r.conn(), &state))?;
+        self.store.write(|w| {
+            same_origin(w.conn(), &state)?;
+            match &welcome.user {
+                Some(user) => sign_in::bind(w, &self.token, user, Via::Sync),
+                None => Ok(()),
+            }
+        })?;
         self.db.kv_set("workspace", &postcard::to_stdvec(&workspace)?)?;
         self.add_entries(&welcome.entries)?;
         self.add_key_records(&welcome.keys)?;
@@ -512,8 +547,15 @@ impl Profile {
         let state = self.state()?;
         self.may_act(&state)?;
         let approval = pending.approve(&self.device, &[&state], now_ms())?;
+        // The merges the enrolment follows go first, as the log keeps any entry's parents first.
+        self.add_entries(&approval.merges)?;
         self.add_entries(&approval.enrols)?;
-        Ok((approval, self.welcome()?))
+        // The new device is this person's, so it signs in as whoever this device signs in as.
+        let user = match self.store.read(|r| sign_in::bound_user(r, &self.token))? {
+            Binding::Bound { user_id, .. } => Some(user_id),
+            Binding::Unbound => None,
+        };
+        Ok((approval, self.welcome(user)?))
     }
 
     /// On the new device: take the approval and the welcome, once the approval answers this
@@ -528,8 +570,12 @@ impl Profile {
             return Err(anyhow!("this device is already in another workspace"));
         }
         let mut welcome = welcome.clone();
-        welcome.entries.extend(approval.enrols.iter().cloned());
-        // `accept` keeps nothing unless this device is live in the log under its own card.
+        welcome.entries.extend(approval.merges.iter().chain(&approval.enrols).cloned());
+        // `accept` keeps nothing unless this device is live in the log under its own card; and that
+        // card must be the one this exchange sent, of the person the offer names.
+        if !asking.joined(&replay(&workspace, &welcome.entries)?) {
+            return Err(anyhow!("the approval does not add this device as the person who made the offer"));
+        }
         self.accept(workspace, &welcome)
     }
 
