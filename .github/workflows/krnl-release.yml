@@ -434,7 +434,11 @@ jobs:
         with:
           name: update-test-mac
           path: ${{ runner.temp }}/update-test
+      # Blacksmith's Mac is a CI runner with nothing else on it; the test checks its keychain holds no
+      # KRNL OS entry before it starts.
       - name: Update test
+        env:
+          UPDATE_TEST_CI_MAC: '1'
         run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
       - uses: actions/upload-artifact@v4
         if: always()

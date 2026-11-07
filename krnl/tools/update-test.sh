@@ -28,8 +28,9 @@
 # letting 0.0.2 read the key 0.0.1 made, and on a runner no one answers. A .dmg signed with a Developer
 # ID (GATE-APPLE) keeps one signature across versions and is not asked. So before step 5 the test
 # deletes that key, if it made it, and never one it found there. That entry is the one any KRNL OS app
-# on the Mac uses too, so on a Mac `run` runs only on a GitHub-hosted runner: a new machine for each
-# job, with no other KRNL OS on it.
+# on the Mac uses too, so on a Mac `run` runs only on a CI runner with no other KRNL OS on it: a
+# GitHub-hosted runner (a new machine for each job), or another CI Mac the workflow vouches for with
+# UPDATE_TEST_CI_MAC=1 (Blacksmith's), where the login keychain must hold no KRNL OS entry at the start.
 set -euo pipefail
 
 usage() { echo "usage: update-test.sh build|run DIR" >&2; exit 2; }
@@ -124,8 +125,14 @@ fi
 
 [ "$step" = run ] || usage
 if [ "$bundle" = app ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
-  echo "on a Mac the update test opens the app with the login keychain's KRNL OS entry, which any KRNL OS app here uses too: it runs only on a GitHub-hosted runner" >&2
-  exit 2
+  if [ "${UPDATE_TEST_CI_MAC:-}" != 1 ] || [ "${CI:-}" != true ]; then
+    echo "on a Mac the update test opens the app with the login keychain's KRNL OS entry, which any KRNL OS app here uses too: it runs only on a GitHub-hosted runner, or a CI Mac its workflow vouches for (UPDATE_TEST_CI_MAC=1)" >&2
+    exit 2
+  fi
+  if security find-generic-password -s "KRNL OS" >/dev/null 2>&1; then
+    echo "this Mac's login keychain already holds a KRNL OS entry, so another KRNL OS has run here: the update test runs only on a Mac with none" >&2
+    exit 2
+  fi
 fi
 mkdir -p "$dir/shots" "$dir/installed"
 # A release channel offering $new: the package in DIR/serve named by $2 ($package unless given), with
