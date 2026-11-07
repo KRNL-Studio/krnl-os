@@ -151,16 +151,13 @@ impl World {
             .unwrap();
     }
 
-    /// messages.ts `send`, then `tellMentioned` for each member named, as the inbox port will.
+    /// messages.ts `send`. It tells the members it mentions itself (`tellMentioned`); `told` are the
+    /// ones the test expects it to tell, each once.
     pub(crate) fn send(&self, s: &Studio, channel: &str, body: &str, told: &[&str]) -> String {
         let id = self.ui("messages:send", json!({ "channelId": channel, "body": body })).as_str().unwrap().to_owned();
         for to in told {
-            self.put(
-                Table::Notifications,
-                json!({ "recipientId": to, "workspaceId": s.ws, "kind": "mention", "actorId": s.owner,
-                        "title": "Rohit mentioned you", "preview": body.chars().take(140).collect::<String>(),
-                        "messageId": id, "channelId": channel }),
-            );
+            let eq = [("recipientId", json!(to)), ("workspaceId", json!(s.ws)), ("messageId", json!(id))];
+            assert_eq!(self.app.store.read(|r| r.count(Table::Notifications, &eq)).unwrap(), 1, "{to} is told once");
         }
         id
     }
