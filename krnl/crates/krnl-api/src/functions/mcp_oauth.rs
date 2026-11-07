@@ -1,13 +1,12 @@
 //! OAuth connections to the MCP server (hub/convex/mcpOAuth.ts). For now only the checks other
 //! modules ask of a connection's token; consent, exchange, refresh and revoke are not ported yet.
 
-use krnl_core::{unported, AppResult, Table};
-use krnl_store::{Doc, Read};
-use serde_json::{json, Value};
+use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_store::{Doc, Index, IndexRange, Order, Read};
+use serde_json::json;
 
 use super::js::truthy;
 use super::{now_ms, str_of};
-use crate::access::{closing_at, unique};
 
 /// The person behind a live OAuth connection that was not approved as an agent: TS principalFor's
 /// answer, field for field.
@@ -27,12 +26,31 @@ fn mcp_resource() -> AppResult<String> {
     unported!("mcpConfig.ts mcpResource (the core has no public MCP address yet, KOB-325)")
 }
 
+/// The one row in an index range, as Convex's `.unique()` reads it: a second row is an error, not a
+/// choice between them.
+fn unique_in(r: &Read, range: &IndexRange) -> AppResult<Option<Doc>> {
+    let mut rows = crate::access::take(r.walk(range, Order::Asc, None)?, 2, |_| true);
+    if rows.len() > 1 {
+        let ids: Vec<&str> = rows.iter().map(|d| str_of(d, "_id")).collect();
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "unique() query returned more than one result from table {}: [{}, ...]",
+            range.index().table().name(),
+            ids.join(", ")
+        )));
+    }
+    Ok(rows.pop())
+}
+
 /// The live grant and its consenting member. TS: hub/convex/mcpOAuth.ts:257 liveGrant
 fn live_grant(r: &Read, token_hash: &str, resource: &dyn Fn() -> AppResult<String>) -> AppResult<Option<(Doc, Doc)>> {
-    let Some(token) = unique(r, Table::McpTokens, &[("tokenHash", json!(token_hash))])? else { return Ok(None) };
+    let Some(token) = unique_in(r, &Index::get(Table::McpTokens, "by_tokenHash")?.eq("tokenHash", token_hash))? else {
+        return Ok(None);
+    };
     if str_of(&token, "kind") != "access"
         || token.contains_key("revokedAt")
-        || token.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at <= now_ms())
+        // Today's schema makes expiresAt a number, which the core's store does not check.
+        // Any other value counts as expired rather than being coerced as JavaScript would.
+        || token.get("expiresAt").is_some_and(|at| at.as_f64().is_none_or(|at| at <= now_ms()))
     {
         return Ok(None);
     }
@@ -112,11 +130,10 @@ fn current_grant_member(r: &Read, grant: &Doc) -> AppResult<Option<Doc>> {
     if r.get(Table::Users, str_of(grant, "userId"))?.is_none_or(|user| truthy(user.get("deletion"))) {
         return Ok(None);
     }
-    if r.get(Table::Workspaces, str_of(grant, "workspaceId"))?.is_none() {
-        return Ok(None);
-    }
+    let Some(ws) = r.get(Table::Workspaces, str_of(grant, "workspaceId"))? else { return Ok(None) };
     // Connections stop the moment the workspace's deletion is asked for (KOB-17).
-    if closing_at(r, str_of(grant, "workspaceId"))?.is_some_and(|at| at != 0.0 && !at.is_nan()) {
+    // TS: hub/convex/lib/access.ts:300 closingAt: (await ctx.db.get('workspaces', id))?.deletion?.at ?? null.
+    if truthy(ws.get("deletion").and_then(|d| d.get("at"))) {
         return Ok(None);
     }
     Ok(Some(member))

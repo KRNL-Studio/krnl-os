@@ -102,6 +102,17 @@ fn an_expired_access_token_stops_before_the_resource() {
     assert_stops_before_resource(&c.w, &c.token_hash);
 }
 
+// Rule: the store does not enforce the numeric expiresAt schema, so present values of other kinds expire.
+#[test]
+fn an_expiry_that_is_not_a_number_counts_as_expired() {
+    let c = human_grant("oauth-invalid-expiry");
+    // A null patch removes the field, so these values exercise present values that are not numbers.
+    for expires_at in [json!("soon"), json!(true), json!({ "at": 1 })] {
+        c.w.patch(Table::McpTokens, &c.token, json!({ "expiresAt": expires_at }));
+        assert!(principal(&c.w, &c.token_hash).is_none());
+    }
+}
+
 // TS: mcpOAuth.ts:264 liveGrant stops when the grant does not exist.
 #[test]
 fn a_missing_grant_stops_before_the_resource() {
@@ -190,6 +201,29 @@ fn another_users_grant_ends_the_connection() {
     assert!(principal(&c.w, &c.token_hash).is_none());
 }
 
+// TS: mcpOAuth.ts:314 the grant must still name the consenting member's workspace.
+#[test]
+fn a_grant_for_another_workspace_ends_the_connection() {
+    let c = human_grant("oauth-grant-workspace");
+    let other = c.w.studio("Other");
+    c.w.patch(Table::McpGrants, &c.grant, json!({ "workspaceId": other.ws }));
+    assert!(principal(&c.w, &c.token_hash).is_none());
+
+    let (c, _, key_hash) = agent_grant("oauth-agent-grant-workspace");
+    let other = c.w.studio("Other");
+    c.w.patch(Table::McpGrants, &c.grant, json!({ "workspaceId": other.ws }));
+    assert!(!agent_live(&c.w, &c.token_hash, &key_hash));
+}
+
+// TS: mcpOAuth.ts:314 the consenting member must still belong to the grant's workspace.
+#[test]
+fn a_member_in_another_workspace_ends_the_connection() {
+    let c = human_grant("oauth-member-workspace");
+    let other = c.w.studio("Other");
+    c.w.patch(Table::Members, &c.s.owner, json!({ "workspaceId": other.ws }));
+    assert!(principal(&c.w, &c.token_hash).is_none());
+}
+
 // TS: mcpOAuth.ts:316 an account waiting to be deleted connects nothing (KOB-17).
 #[test]
 fn a_users_deletion_ends_the_connection() {
@@ -211,6 +245,14 @@ fn a_workspaces_deletion_ends_the_connection() {
 fn a_missing_workspace_ends_the_connection() {
     let c = human_grant("oauth-no-workspace");
     c.w.app.store.write(|w| w.delete(Table::Workspaces, &c.s.ws).map(|_| ())).unwrap();
+    assert!(principal(&c.w, &c.token_hash).is_none());
+}
+
+// TS: lib/access.ts:300 closingAt leaves the stored deletion time's JavaScript truthiness intact.
+#[test]
+fn a_workspace_closing_time_that_is_truthy_but_not_a_number_ends_the_connection() {
+    let c = human_grant("oauth-workspace-truthy");
+    c.w.patch(Table::Workspaces, &c.s.ws, json!({ "deletion": { "at": "1" } }));
     assert!(principal(&c.w, &c.token_hash).is_none());
 }
 
@@ -298,5 +340,17 @@ fn dispatch_refuses_a_missing_token_and_stops_a_live_grant_at_the_unported_resou
         }
     );
     assert!(matches!(dispatch_with(&c.token_hash), Reply::Refused { code, status: 501, .. } if code == "unported"));
+    assert!(c.w.first(Table::Members, &[("workspaceId", json!(c.s.ws)), ("name", json!("Scout"))]).is_none());
+
+    c.w.patch(Table::McpGrants, &c.grant, json!({ "revokedAt": now_ms() }));
+    assert_eq!(
+        dispatch_with(&c.token_hash),
+        Reply::Refused {
+            code: "forbidden".into(),
+            message: "This connection was revoked or changed; reconnect the agent".into(),
+            status: 403,
+            retry_after: None,
+        }
+    );
     assert!(c.w.first(Table::Members, &[("workspaceId", json!(c.s.ws)), ("name", json!("Scout"))]).is_none());
 }
