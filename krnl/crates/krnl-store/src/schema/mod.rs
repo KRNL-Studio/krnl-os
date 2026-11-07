@@ -84,6 +84,7 @@ mod access;
 mod agent_api;
 mod agent_sessions;
 mod client_errors;
+mod database_relations;
 mod databases;
 mod device_sign_ins;
 mod docs;
@@ -155,6 +156,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &run_issues::SCHEMA,
     &files_access::SCHEMA,
     &databases::SCHEMA,
+    &database_relations::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

@@ -14,12 +14,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
 use super::boxes::{self, RunBox, KILL_GRACE};
-use super::cwd::{inside, now_ms, scratch, scratch_name, touch};
+use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch_scratch};
 use super::js::js_slice_end;
 use super::plan::{plan, tail_of, Plan};
 use super::resume::{self, Attempt, SessionEnv};
 use super::tools::Level;
-use super::{Claim, Config, Hub, Preset, Run};
+use super::{ApiError, Claim, Config, Hub, Preset, Run};
 use crate::daemon::Daemon;
 use crate::protocol::{Kind, RunRef, Signal, State};
 use crate::session::Session;
@@ -37,6 +37,12 @@ pub enum Stop {
 pub trait Active: Send + Sync {
     /// TS: atlas-runner.mjs terminate. Stops everything the run started, not just the child.
     fn terminate(&self, why: Stop);
+
+    /// The folder the run works in. The scratch sweep leaves it while the run goes, as it does
+    /// the run's own folder (KOB-414): a resumed run works in an earlier run's.
+    fn cwd(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// A run that has started.
@@ -93,20 +99,25 @@ pub struct Report {
 impl Hub {
     /// TS: atlas-runner.mjs report. A lost report is a run stuck "running" forever, so it is
     /// sent until the hub answers or says no.
-    pub async fn report(&self, run_id: &str, args: &Report) -> Option<Value> {
+    pub async fn report<A: Serialize>(&self, run_id: &str, args: &A) -> Option<Value> {
+        self.send_report(run_id, args).await.ok()
+    }
+
+    /// `report`, with the hub's no when it said one.
+    pub(super) async fn send_report<A: Serialize>(&self, run_id: &str, args: &A) -> Result<Value, ApiError> {
         #[derive(Serialize)]
-        struct Update<'a> {
+        struct Update<'a, A> {
             id: &'a str,
             #[serde(flatten)]
-            args: &'a Report,
+            args: &'a A,
         }
         let mut delay = Duration::from_secs(2);
         loop {
             match self.api("run_update", &Update { id: run_id, args }).await {
-                Ok(answer) => return Some(answer),
+                Ok(answer) => return Ok(answer),
                 Err(e) if e.refused() => {
                     tracing::info!("could not report run {run_id}: {e}");
-                    return None;
+                    return Err(e);
                 }
                 Err(e) => {
                     tracing::debug!("report failed ({e}); retrying in {}s", delay.as_secs());
@@ -118,13 +129,14 @@ impl Hub {
     }
 
     /// TS: launch's finalReport. The last report of a held run (someone else's) lets go of it with
-    /// the release secret, unless `let_go` is false.
+    /// the release secret, unless `let_go` is false. It is kept on disk until it has been
+    /// answered, and a runner that stops before then sends it when it next starts (outbox.rs).
     pub async fn final_report(&self, run: &Run, claim: &Claim, mut args: Report, let_go: bool) -> Option<Value> {
         let held = claim.release.as_deref().is_some_and(|r| !r.is_empty());
         if let_go && held {
             args.release.clone_from(&claim.release);
         }
-        self.report(&run.id, &args).await
+        self.send_final(&run.id, &args).await
     }
 
     /// TS: what launch reports when it cannot start a run (`run X refused`).
@@ -217,6 +229,7 @@ impl Launcher for PtyLauncher {
 
 struct Entry {
     run: Run,
+    cwd: PathBuf,
     child: Arc<Session>,
     processes: RunBox,
     held: bool,
@@ -252,6 +265,13 @@ impl Active for Entry {
             terminate(&entry, why);
         }
     }
+
+    fn cwd(&self) -> Option<PathBuf> {
+        // A fresh retry may work elsewhere, and it is the run now.
+        let owner = self.owner.upgrade();
+        let current = owner.as_ref().and_then(|owner| lock(&owner.active).get(&self.run.id).cloned());
+        Some(current.map_or_else(|| self.cwd.clone(), |e| e.cwd.clone()))
+    }
 }
 
 // TS: atlas-runner.mjs terminate
@@ -284,6 +304,14 @@ fn kill(entry: &Entry, signal: Signal, done: bool) {
 /// prompt to the child's stdin pipe).
 const SHELL: &str = "/bin/sh";
 
+/// What the shell does before it becomes the run's process. TS starts a run with pipes, so no
+/// terminal ever hangs up the run or what it leaves going (a dev server the person asked for,
+/// atlas-runner.mjs:972). In a terminal the system hangs up the run's process group when the
+/// run's process exits, so the run starts with hangups ignored, which what it starts inherits
+/// (KOB-410). A run is still stopped with TERM and KILL (terminate), and `Session::end` follows
+/// its hangup with those.
+const NO_HANGUP: &str = "trap '' HUP; ";
+
 struct StdinFile(Option<PathBuf>);
 
 impl Drop for StdinFile {
@@ -299,20 +327,23 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
     let stdin = if let Some(text) = &p.stdin {
         let root = scratch(cfg);
         tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
-        let path = root.join(format!("{}.stdin", scratch_name(&run.id)));
+        let name = format!("{}.stdin", scratch_name(&run.id));
+        let path = root.join(&name);
         // One left by a krnld that stopped mid-run would make every later start of this run fail.
+        // It is this run's own prompt file: its name is the run's, which no one else gives a file.
         match tokio::fs::remove_file(&path).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).await?;
         let guard = StdinFile(Some(path));
+        made(cfg, &name);
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
-        args.push("exec \"$0\" \"$@\" < \"$KRNLD_RUN_STDIN\"".into());
+        args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < \"$KRNLD_RUN_STDIN\""));
         guard
     } else {
-        args.push("exec \"$0\" \"$@\" < /dev/null".into());
+        args.push(format!("{NO_HANGUP}exec \"$0\" \"$@\" < /dev/null"));
         StdinFile(None)
     };
     args.push(p.file.clone());
@@ -366,7 +397,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
         // stderr echo of the terminal's output.
         let tap = Tap(Arc::new(move |bytes: &[u8]| {
             let mut ring = lock(&soak);
-            ring.push_str(&String::from_utf8_lossy(bytes));
+            push_output(&mut ring, &String::from_utf8_lossy(bytes));
             *ring = js_slice_end(&ring, RING_BYTES);
         }));
         let command = Command {
@@ -382,12 +413,14 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             cols: 200,
             rows: 50,
             tap: Some(tap),
+            keep_open: true,
         };
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let mut active = lock(&owner.active);
-        // A fresh start decided before the runner began stopping is not made after it: the
-        // shutdown would miss it, and it would do the run's work again once it was told to stop.
-        if attempt.fresh && owner.stopping.load(Ordering::SeqCst) {
+        // No attempt is made once the runner has begun stopping, a first one included: the
+        // shutdown would miss it, and it would do the run's work after it was told to stop. The
+        // run is reported as a run stopped then is ("runner stopped").
+        if owner.stopping.load(Ordering::SeqCst) {
             anyhow::bail!("runner stopped");
         }
         let child =
@@ -396,6 +429,7 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
         let started = now_ms();
         let entry = Arc::new(Entry {
             run: run.clone(),
+            cwd: prepared.cwd.clone(),
             child,
             processes,
             held,
@@ -435,6 +469,17 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             }),
         })
     })
+}
+
+/// Adds a terminal's output to a run's ring. A terminal ends each line its program prints with
+/// "\r\n" where TS's pipes carry the program's own "\n", so that is put back before the ring is
+/// cut to its size: the ring holds as much of the output as TS's does, and the tail reads as
+/// today's does. A "\r" that ends one read and the "\n" that starts the next are one line end.
+fn push_output(ring: &mut String, text: &str) {
+    if ring.ends_with('\r') && text.starts_with('\n') {
+        ring.pop();
+    }
+    ring.push_str(&text.replace("\r\n", "\n"));
 }
 
 // TS: atlas-runner.mjs launch.tailTimer
@@ -591,7 +636,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         .filter(|id| resumed || preset.is_some_and(|preset| resume::has_session(&owner.home, &owner.env, preset, id)))
         .map(|id| serde_json::json!({ "id": id, "cwd": cwd.to_string_lossy() }));
     if inside(scratch(&hub.cfg), &cwd) {
-        touch(cwd).await;
+        touch_scratch(&hub.cfg, cwd).await;
     }
     let tail = tail_of(&lock(&entry.ring));
     let killed = lock(&entry.state).killed;
@@ -668,4 +713,18 @@ async fn finish(owner: &LaunchState, entry: &Arc<Entry>) {
         let _ = request.await;
     }
     entry.processes.finish().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_output;
+
+    #[test]
+    fn a_terminals_line_ends_are_put_back_before_the_ring_is_cut_even_across_reads() {
+        let mut ring = String::new();
+        for read in ["RESULT\r\nnext\r", "\nlast\r\n", "\rprogress\r"] {
+            push_output(&mut ring, read);
+        }
+        assert_eq!(ring, "RESULT\nnext\nlast\n\rprogress\r");
+    }
 }

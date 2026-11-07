@@ -432,9 +432,10 @@ fn lower(s: &str) -> String {
     out
 }
 
+/// What a formula reads. Either may fail, as a computed property it reads can (TS: databaseComputed.ts Computation).
 pub struct FormulaContext<'a> {
-    pub prop: &'a dyn Fn(&str) -> Value,
-    pub related: &'a dyn Fn(&str, &str) -> Vec<Value>,
+    pub prop: &'a dyn Fn(&str) -> FormulaResult<Value>,
+    pub related: &'a dyn Fn(&str, &str) -> FormulaResult<Vec<Value>>,
     pub now: Option<f64>,
     pub steps: Option<f64>,
 }
@@ -459,7 +460,7 @@ impl Evaluator<'_, '_> {
         match node {
             Node::Literal { value } => return Ok(value.clone()),
             Node::Related { relation, property } => {
-                return safe(Value::Array((self.context.related)(relation, property)))
+                return safe(Value::Array((self.context.related)(relation, property)?))
             }
             Node::Unary { op, arg } => {
                 let v = self.run(arg, depth + 1)?;
@@ -552,7 +553,7 @@ impl Evaluator<'_, '_> {
         if name == "prop" {
             arity(name, args, 1, 1)?;
             let key = self.run(&args[0], depth + 1)?;
-            return safe((self.context.prop)(text(&key)?));
+            return safe((self.context.prop)(text(&key)?)?);
         }
         if name == "now" {
             arity(name, args, 0, 0)?;
@@ -798,8 +799,8 @@ mod tests {
         evaluate_formula(
             &parse_formula(source)?,
             &FormulaContext {
-                prop: &|name| field(cells, name).clone(),
-                related: &|_, _| related.to_vec(),
+                prop: &|name| Ok(field(cells, name).clone()),
+                related: &|_, _| Ok(related.to_vec()),
                 now: Some(date_parse("2026-10-09T12:00:00Z")),
                 steps,
             },
@@ -847,8 +848,8 @@ mod tests {
                         evaluate_formula(
                             &root,
                             &FormulaContext {
-                                prop: &|name| field(field(&b, "props"), name).clone(),
-                                related: &|_, _| field(&b, "related").as_array().cloned().unwrap_or_default(),
+                                prop: &|name| Ok(field(field(&b, "props"), name).clone()),
+                                related: &|_, _| Ok(field(&b, "related").as_array().cloned().unwrap_or_default()),
                                 now: b.get("now").and_then(Value::as_f64),
                                 steps: b.get("steps").and_then(Value::as_f64),
                             },

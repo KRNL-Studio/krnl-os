@@ -425,6 +425,7 @@ async fn a_command_that_cannot_start_leaves_no_session_behind() {
         cols: 80,
         rows: 24,
         tap: None,
+        keep_open: false,
     };
     assert!(m.daemon.spawn(cmd("/no/such/program", "/")).is_err());
     let elsewhere = m.daemon.spawn(cmd("/bin/sh", "/no/such/folder"));
