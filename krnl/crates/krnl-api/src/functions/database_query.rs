@@ -145,7 +145,7 @@ fn numeric_text(n: f64) -> String {
 }
 
 /// jsonb's text of a value (PG: jsonb.c JsonbToCString, json.c escape_json).
-fn jsonb_out(v: &Value) -> String {
+pub(super) fn jsonb_out(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
