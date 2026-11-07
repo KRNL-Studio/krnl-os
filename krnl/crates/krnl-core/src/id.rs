@@ -42,6 +42,7 @@ tables! {
     DatabaseChanges = 10113 => "databaseChanges",
     DatabaseComments = 10114 => "databaseComments",
     DatabaseConfirmations = 10115 => "databaseConfirmations",
+    DatabaseRelationEdges = 10120 => "databaseRelationEdges",
     DatabaseRows = 10111 => "databaseRows",
     DatabaseViews = 10112 => "databaseViews",
     Databases = 10110 => "databases",
@@ -89,6 +90,7 @@ impl Table {
         !matches!(
             self,
             Table::ScheduledFunctions
+                | Table::DatabaseRelationEdges
                 | Table::DeviceSignIns
                 | Table::ErrorDigests
                 | Table::HistoryItems

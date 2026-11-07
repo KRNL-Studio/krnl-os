@@ -1,15 +1,14 @@
 //! The database parts of today's engine that the databases modules call once they have checked the database's ACL:
 //! rows by id or by a key, a row's descendants, how many rows hold each option, and writing rows back whole.
-//! TS: hub/server/engine/runtime.ts databaseDescendants, databaseRowsFor, databaseOptionUsage, replaceDocuments and
-//! clearDatabaseComputed.
-//!
-//! databaseDependents and announceRelationSources read databaseRelationEdges, so they come with databaseRelations.ts.
+//! TS: hub/server/engine/runtime.ts databaseDescendants, databaseRowsFor, databaseOptionUsage, replaceDocuments,
+//! clearDatabaseComputed, databaseDependents, announceDatabaseRows and announceRelationSources.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use krnl_core::access::{Viewer, Visible};
 use krnl_core::{table_number_of, AppError, AppResult, Table};
-use krnl_store::{Doc, Write};
-use serde_json::{Map, Value};
+use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
+use serde_json::{json, Map, Value};
 
 use super::database_query::{database_rows, jsonb_cmp};
 use super::database_shared::{field, string};
@@ -17,6 +16,117 @@ use super::database_shared::{field, string};
 /// What the engine throws itself, a 500 in the hub.
 fn engine_error(message: &str) -> AppError {
     AppError::Internal(anyhow::anyhow!(message.to_owned()))
+}
+
+/// Up to `n` rows of an index range, from just after `after`, with no check: for the callers that have checked
+/// the database's ACL, or that run as the system.
+pub(crate) fn walk_after(r: &Read, range: &IndexRange, after: Option<&Doc>, n: usize) -> AppResult<Vec<Doc>> {
+    let cursor = after.map(|d| range.index().cursor(d));
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    Ok(r.walk(range, Order::Asc, cursor.as_ref())?
+        .visible_take(&anyone, &|_: &Viewer, _: &Doc| true, n)
+        .into_iter()
+        .map(Visible::into_inner)
+        .collect())
+}
+
+/// The relation edges that point at a row. TS: the joins on `edge.doc->>'targetId'` in runtime.ts.
+pub(crate) fn edges_to(r: &Read, row_id: &str) -> AppResult<Vec<Doc>> {
+    let range = Index::get(Table::DatabaseRelationEdges, "by_targetId")?.eq("targetId", json!(row_id));
+    walk_after(r, &range, None, usize::MAX)
+}
+
+/// The rows that hold computed values reading these rows, through relations their database computes over
+/// (`computedRelations`), however many hops away, with the rows themselves: at most 50000, archived ones too.
+/// TS: runtime.ts:1630 databaseDependents
+pub(crate) fn database_dependents(r: &Read, row_ids: &[String]) -> AppResult<Vec<Value>> {
+    if row_ids.is_empty() || row_ids.len() > 500 {
+        return Err(engine_error("Invalid refresh rows"));
+    }
+    // The recursive query's `union`: each id once, in the order it is reached.
+    let mut affected: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for id in row_ids {
+        if seen.insert(id.clone()) {
+            affected.push(id.clone());
+            queue.push_back(id.clone());
+        }
+    }
+    while let Some(id) = queue.pop_front() {
+        for edge in edges_to(r, &id)? {
+            let Some(source_id) = edge.get("sourceId").and_then(Value::as_str) else { continue };
+            if seen.contains(source_id) {
+                continue;
+            }
+            let Some(source) = r.get(Table::DatabaseRows, source_id)? else { continue };
+            let Some(database_id) = source.get("databaseId").and_then(Value::as_str) else { continue };
+            let Some(database) = r.get(Table::Databases, database_id)? else { continue };
+            // database.doc->'computedRelations' @> jsonb_build_array(edge.doc->>'propertyId')
+            let property = edge.get("propertyId").and_then(Value::as_str);
+            let computes = database
+                .get("computedRelations")
+                .and_then(Value::as_array)
+                .is_some_and(|ids| property.is_some_and(|p| ids.iter().any(|id| id.as_str() == Some(p))));
+            if computes {
+                seen.insert(source_id.to_owned());
+                affected.push(source_id.to_owned());
+                queue.push_back(source_id.to_owned());
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for id in &affected {
+        if let Some(row) = r.get(Table::DatabaseRows, id)? {
+            rows.push(Value::Object(row));
+            if rows.len() > 50_000 {
+                return Err(engine_error("Computed refresh limit reached"));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Tells the readers of these rows that they changed, for computed cells shown on a page but not stored.
+/// TS: runtime.ts:1646 announceDatabaseRows
+pub(crate) fn announce_database_rows(w: &Write, rows: &[Value]) -> AppResult<()> {
+    for row in rows {
+        if let Value::Object(doc) = row {
+            w.announce(Table::DatabaseRows, doc)?;
+        }
+    }
+    Ok(())
+}
+
+/// Tells the readers of every row that links to these rows that it changed: a relation's labels show the linked
+/// rows' titles, even where no computed property reads them. TS: runtime.ts:1654 announceRelationSources
+pub(crate) fn announce_relation_sources(w: &Write, row_ids: &[String]) -> AppResult<()> {
+    if row_ids.len() > 500 {
+        return Err(engine_error("Invalid relation refresh"));
+    }
+    // select distinct source.id, source's databaseId and workspaceId
+    let mut sources: Vec<Doc> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for id in row_ids {
+        for edge in edges_to(w, id)? {
+            let Some(source_id) = edge.get("sourceId").and_then(Value::as_str) else { continue };
+            if seen.contains(source_id) {
+                continue;
+            }
+            let Some(source) = w.get(Table::DatabaseRows, source_id)? else { continue };
+            seen.insert(source_id.to_owned());
+            let mut doc = Doc::new();
+            doc.insert("_id".into(), json!(source_id));
+            for k in ["databaseId", "workspaceId"] {
+                doc.insert(k.into(), source.get(k).filter(|v| v.is_string()).cloned().unwrap_or(Value::Null));
+            }
+            sources.push(doc);
+        }
+    }
+    for source in &sources {
+        w.announce(Table::DatabaseRows, source)?;
+    }
+    Ok(())
 }
 
 /// A database's rows whose `ancestors` hold `row_id`, archived ones too, at most 50001 of them.
