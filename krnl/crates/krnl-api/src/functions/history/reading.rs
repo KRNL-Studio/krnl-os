@@ -1,10 +1,8 @@
 //! Reading one's own history: search, the list, the map and its filters, and a session's messages a
 //! window at a time. TS: history.ts:505-740
 //!
-//! Search needs the store's full-text search (`withSearchIndex`), which is not in yet: `search` checks
-//! its arguments and its caller, gives the answer today's code gives for a query too short to search,
-//! and otherwise stops at `search_messages`, `search_sessions` or `search_items` with
-//! `unported!("withSearchIndex")`. What it does with the rows found is ported.
+//! Search uses the store's full-text indexes for messages, session labels and items, with the filters
+//! and limits today's code applies. Each row is shown only to the user it names, as in the other reads.
 
 use std::collections::HashMap;
 
@@ -15,8 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    copy, index, items_of, name_of, number, objects_where, opt_str, own, owner, session_by, take, take_count, walk_own,
-    Nested,
+    copy, index, items_of, name_of, number, objects_where, opt_str, own, owner, plain, session_by, take, take_count,
+    walk_own, Nested,
 };
 use crate::access::require_user;
 use crate::functions::args::{args, id_arg, no_args, optional};
@@ -90,25 +88,56 @@ fn search_words(q: &str) -> Option<&str> {
 }
 
 /// The `search_text` index on messages: `q` in `text`, for this user, in a project and from a source.
+// TS: hub/convex/history.ts:523
 fn search_messages(
-    _r: &Read,
-    _q: &str,
-    _user_id: &str,
-    _project: Option<&str>,
-    _source: Option<&str>,
-    _n: usize,
+    r: &Read,
+    q: &str,
+    user_id: &str,
+    project: Option<&str>,
+    source: Option<&str>,
+    n: usize,
 ) -> AppResult<Vec<Doc>> {
-    krnl_core::unported!("withSearchIndex");
+    let mut query =
+        krnl_store::SearchIndex::get(Table::HistoryMessages, "search_text")?.search("text", q).eq("userId", user_id);
+    if let Some(project) = project.filter(|p| !p.is_empty()) {
+        query = query.eq("project", project);
+    }
+    if let Some(source) = source.filter(|s| !s.is_empty()) {
+        query = query.eq("source", source);
+    }
+    Ok(plain(take(r.search(&query)?, &owner(user_id), n)))
 }
 
 /// The `search_labels` index on sessions: `q` in `searchText`, for this user, with the facets.
-fn search_sessions(_r: &Read, _q: &str, _user_id: &str, _facets: &Facets, _n: usize) -> AppResult<Vec<Doc>> {
-    krnl_core::unported!("withSearchIndex");
+// TS: hub/convex/history.ts:549
+fn search_sessions(r: &Read, q: &str, user_id: &str, facets: &Facets, n: usize) -> AppResult<Vec<Doc>> {
+    let mut query = krnl_store::SearchIndex::get(Table::HistorySessions, "search_labels")?
+        .search("searchText", q)
+        .eq("userId", user_id);
+    if let Some(project) = facets.project.as_deref().filter(|p| !p.is_empty()) {
+        query = query.eq("project", project);
+    }
+    if let Some(kind) = facets.kind.as_deref().filter(|k| !k.is_empty()) {
+        query = query.eq("kind", kind);
+    }
+    if let Some(outcome) = facets.outcome.as_deref().filter(|o| !o.is_empty()) {
+        query = query.eq("outcome", outcome);
+    }
+    if let Some(topic) = facets.topic.as_deref().filter(|t| !t.is_empty()) {
+        query = query.eq("topic", topic);
+    }
+    Ok(plain(take(r.search(&query)?, &owner(user_id), n)))
 }
 
 /// The `search_items` index on decisions and open work: `q` in `text`, for this user, in a project.
-fn search_items(_r: &Read, _q: &str, _user_id: &str, _project: Option<&str>, _n: usize) -> AppResult<Vec<Doc>> {
-    krnl_core::unported!("withSearchIndex");
+// TS: hub/convex/history.ts:560
+fn search_items(r: &Read, q: &str, user_id: &str, project: Option<&str>, n: usize) -> AppResult<Vec<Doc>> {
+    let mut query =
+        krnl_store::SearchIndex::get(Table::HistoryItems, "search_items")?.search("text", q).eq("userId", user_id);
+    if let Some(project) = project.filter(|p| !p.is_empty()) {
+        query = query.eq("project", project);
+    }
+    Ok(plain(take(r.search(&query)?, &owner(user_id), n)))
 }
 
 /// Messages of the viewer's that hold the words, with the session each is in.

@@ -39,6 +39,8 @@ mod scan;
 mod session_route;
 mod sessions;
 mod users;
+mod work_queue;
+mod work_queue_state;
 mod workspaces;
 
 /// `/api/agent` and the local MCP server.
@@ -52,6 +54,8 @@ mod issues;
 mod keys;
 mod link_preview;
 mod members;
+#[cfg(test)]
+mod messages_tests;
 mod presence;
 mod rooms;
 #[cfg(test)]
@@ -113,6 +117,7 @@ const MODULES: &[Functions] = &[
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
     users::FUNCTIONS,
+    work_queue::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
