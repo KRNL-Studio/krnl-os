@@ -1,11 +1,9 @@
 /* agentApi: what an agent gets back, from POST /api/agent and from the MCP server, with a device key
-   the run's person made.
+   the run's person made. The folder steps cover a nested path, the project filter and a folder only
+   the person is let into.
 
-   Two gaps show as differences until they close:
-   - The core has no keys:create yet (T1 ports hub/convex/keys.ts). There the first step fails, no key
-     is kept, and every later step goes without one, so the core answers 401 where today answers.
-   - The verify instance serves http://127.0.0.1, so today's /api/mcp answers 503 "Remote MCP is not
-     configured" (hub/server/mcpConfig.ts wants HTTPS) until the instance allows local MCP. */
+   The verify instance serves http://127.0.0.1, so today's /api/mcp answers 503 "Remote MCP is not
+   configured" (hub/server/mcpConfig.ts wants HTTPS) until the instance allows local MCP (KOB-348). */
 
 import { agent, m, mayFail, mcp } from './lib.mjs';
 
@@ -27,6 +25,15 @@ export default [
   call('projects'),
   call('projects', () => ({ include_archived: true })),
   call('members'),
+  // Folders the agent may see: an open one with a child, one in the other project, and one only the person is let into.
+  m('folders:create', (s) => ({ projectId: s.project, name: 'Agent notes' }), 'agentFolder'),
+  m('folders:create', (s) => ({ projectId: s.project, parentId: s.agentFolder, name: 'drafts' }), 'agentChild'),
+  m('folders:create', (s) => ({ projectId: s.project2, name: 'Party plans' }), 'agentParty'),
+  m('folders:create', (s) => ({ projectId: s.project, name: 'Agent private' }), 'agentPrivate'),
+  // Kept, so the run stops if either side refuses it rather than comparing an open folder.
+  m('folders:setAccess', (s) => ({ folderId: s.agentPrivate, members: [s.me] }), 'agentPrivateShut'),
+  call('folders'),
+  call('folders', () => ({ project: 'Launch' })),
   call('issues'),
   call('issues', () => ({ project: 'Launch' })),
   call('issues', () => ({ status: 'todo' })),
