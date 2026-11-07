@@ -87,6 +87,13 @@ pub(crate) fn live_content(r: &Read, doc_id: &str) -> AppResult<Option<Live>> {
     }
     let refs: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
     let ydoc = YDoc::load(client_id(), &refs).map_err(|e| broken(doc_id, e))?;
+    // review-310 finding 2: a row that builds on one this device lacks (once rows sync) is not in
+    // the document yet, but its steps are counted. Reading it would hand out a version the content
+    // does not have, and a write on it would drop that row's change. Until the missing row comes,
+    // the page is not ready, as today's is before its first snapshot.
+    if !ydoc.complete() {
+        return Err(AppError::app("conflict", "Document is being initialized; try again"));
+    }
     let read = ydoc.read();
     // TS: prosemirror.ts:79 checkDocument(transform.doc). A RangeError there is a server error.
     let doc = match check_document(read.doc) {

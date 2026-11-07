@@ -1,6 +1,8 @@
 //! hub/convex/lib/docMentions.ts: who a page names with @ (KOB-60), telling them, and naming them
 //! as they are called now.
 
+use std::collections::HashMap;
+
 use krnl_core::AppResult;
 use krnl_core::{id::is_id_of, Table};
 use krnl_store::{Doc, Read, Write};
@@ -16,17 +18,80 @@ use crate::rpc::Ctx;
 // TS: hub/convex/lib/docMentions.ts:11 MENTIONS_TOLD
 pub(crate) const MENTIONS_TOLD: usize = 50;
 
+/// A JavaScript `Map` keyed by string: its keys in insertion order, each found by hashing, so a page
+/// naming thousands of people costs one lookup per mention.
+#[derive(Debug)]
+struct Ordered<V> {
+    entries: Vec<(String, V)>,
+    at: HashMap<String, usize>,
+}
+
+impl<V> Default for Ordered<V> {
+    fn default() -> Self {
+        Self { entries: Vec::new(), at: HashMap::new() }
+    }
+}
+
+impl<V: PartialEq> PartialEq for Ordered<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl<V> Ordered<V> {
+    fn get(&self, key: &str) -> Option<&V> {
+        self.at.get(key).map(|&i| &self.entries[i].1)
+    }
+
+    /// The value at `key`, first set to `V::default()` at the end of the order when it is new.
+    fn entry(&mut self, key: &str) -> &mut V
+    where
+        V: Default,
+    {
+        let at = match self.at.get(key) {
+            Some(&at) => at,
+            None => {
+                self.entries.push((key.into(), V::default()));
+                self.at.insert(key.into(), self.entries.len() - 1);
+                self.entries.len() - 1
+            }
+        };
+        &mut self.entries[at].1
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl<V> IntoIterator for Ordered<V> {
+    type Item = (String, V);
+    type IntoIter = std::vec::IntoIter<(String, V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+#[cfg(test)]
+impl<V> From<Vec<(String, V)>> for Ordered<V> {
+    fn from(entries: Vec<(String, V)>) -> Self {
+        let at = entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+        Self { entries, at }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Named {
     count: usize,
-    blocks: Vec<(String, usize)>,
+    blocks: Ordered<usize>,
 }
 
 /// Who the blocks name, how often, and how often in each block.
 // TS: hub/convex/lib/docMentions.ts:25 mentionsIn
-fn mentions_in(blocks: Option<&Value>) -> Vec<(String, Named)> {
+fn mentions_in(blocks: Option<&Value>) -> Ordered<Named> {
     // TS: hub/convex/lib/docMentions.ts:27 inline
-    fn inline(value: &Value, block_id: &str, out: &mut Vec<(String, Named)>) {
+    fn inline(value: &Value, block_id: &str, out: &mut Ordered<Named>) {
         let Some(items) = value.as_array() else { return };
         for item in items {
             // JavaScript's objects include arrays, even when they have no named properties here.
@@ -35,19 +100,9 @@ fn mentions_in(blocks: Option<&Value>) -> Vec<(String, Named)> {
             }
             if item.get("type").and_then(Value::as_str) == Some("mention") {
                 if let Some(member_id) = item.get("props").and_then(|p| p.get("memberId")).and_then(Value::as_str) {
-                    let at = match out.iter().position(|(id, _)| id == member_id) {
-                        Some(at) => at,
-                        None => {
-                            out.push((member_id.into(), Named::default()));
-                            out.len() - 1
-                        }
-                    };
-                    let named = &mut out[at].1;
+                    let named = out.entry(member_id);
                     named.count += 1;
-                    match named.blocks.iter_mut().find(|(id, _)| id == block_id) {
-                        Some((_, count)) => *count += 1,
-                        None => named.blocks.push((block_id.into(), 1)),
-                    }
+                    *named.blocks.entry(block_id) += 1;
                 }
             }
             for key in ["content", "rows", "cells"] {
@@ -63,7 +118,7 @@ fn mentions_in(blocks: Option<&Value>) -> Vec<(String, Named)> {
     }
 
     // TS: hub/convex/lib/docMentions.ts:45 visit
-    fn visit(value: Option<&Value>, out: &mut Vec<(String, Named)>) {
+    fn visit(value: Option<&Value>, out: &mut Ordered<Named>) {
         let Some(blocks) = value.and_then(Value::as_array) else { return };
         for block in blocks {
             if !block.is_object() && !block.is_array() {
@@ -82,7 +137,7 @@ fn mentions_in(blocks: Option<&Value>) -> Vec<(String, Named)> {
     }
 
     // Both maps keep insertion order, including when an existing key's count changes.
-    let mut out = Vec::new();
+    let mut out = Ordered::default();
     visit(blocks, &mut out);
     out
 }
@@ -145,7 +200,7 @@ pub(crate) fn notify_mentions(
     let mut place = None;
     let mut told = 0;
     for (member_id, now) in mentions_in(Some(&after)) {
-        let then = was.iter().find(|(id, _)| *id == member_id).map(|(_, named)| named);
+        let then = was.get(&member_id);
         if now.count <= then.map_or(0, |n| n.count) {
             continue;
         }
@@ -168,10 +223,9 @@ pub(crate) fn notify_mentions(
         }
         let block_id = now
             .blocks
+            .entries
             .iter()
-            .find(|(block, n)| {
-                *n > then.and_then(|t| t.blocks.iter().find(|(id, _)| id == block)).map_or(0, |(_, count)| *count)
-            })
+            .find(|(block, n)| *n > then.and_then(|t| t.blocks.get(block)).map_or(0, |count| *count))
             .map(|(id, _)| id)
             .filter(|id| !id.is_empty());
         let preview = block_id.map(|id| block_text(&after, id)).filter(|s| !s.is_empty());
