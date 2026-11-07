@@ -5,6 +5,7 @@ import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { ALL_EDIT } from './lib/access';
 import { blocksNode, documentSchema, parseDocument } from './lib/document';
+import { recordUpload } from '../server/engine/runtime';
 
 async function world() {
   const t = setup();
@@ -26,9 +27,9 @@ async function world() {
     return { doc: transform.doc, version: snapshot.version + next.steps.length };
   };
   /** One keystroke batch from `who`: the page's text becomes `text`. */
-  const type = async (who: typeof owner, text: string) => {
+  const type = async (who: typeof owner, text: string, more: unknown[] = []) => {
     const current = await live();
-    const incoming = blocksNode([{ id: 'typed', type: 'paragraph', content: text }]);
+    const incoming = blocksNode([{ id: 'typed', type: 'paragraph', content: text }, ...more]);
     const tr = new Transform(current.doc).replaceWith(
       1,
       1 + current.doc.firstChild!.content.size,
@@ -42,7 +43,7 @@ async function world() {
     });
   };
   const history = () => owner.query(api.docs.revisions, { docId });
-  return { t, owner, priya, docId, row, type, history };
+  return { t, owner, priya, workspaceId, docId, row, type, history };
 }
 
 test('typing stores steps at once but writes the page row once it settles, not per batch', async () => {
@@ -106,4 +107,25 @@ test('two people typing within one window get a revision each, and only the typi
   await t.finishAllScheduledFunctions(() => {});
   expect((await row()).status).toBe('in_review');
   void (docId as Id<'docs'>);
+});
+
+test('typing cannot paste in a file another page holds, only one of its own (KOB-406)', async () => {
+  const { t, owner, workspaceId, docId, type } = await world();
+  const otherId = await owner.mutation(api.docs.create, { workspaceId, title: 'Other' });
+  const memberId = (await owner.query(api.members.list, { workspaceId }))[0].member._id;
+  const claimed = (page: Id<'docs'>, path: string) =>
+    t.run(async (ctx) => {
+      const storageId = (await recordUpload({
+        path, store: 'postgres', key: path, workspaceId, owner: memberId, size: 3, sha256: 'test', contentType: 'image/png',
+      })) as Id<'_storage'>;
+      await ctx.db.insert('docMedia', { workspaceId, docId: page, storageId, name: 'Image', size: 3, contentType: 'image/png', createdBy: memberId });
+      return storageId;
+    });
+  const image = (storageId: string) => [{ id: 'pasted', type: 'image', props: { url: `atlas://file/${storageId}` } }];
+  const theirs = await claimed(otherId, 'their-image');
+  await expect(type(owner, 'Pasted', image(theirs))).rejects.toThrow(
+    'That file is attached to another page. Upload it to this page instead.',
+  );
+  const ours = await claimed(docId, 'our-image');
+  expect(await type(owner, 'Pasted', image(ours))).toEqual({ status: 'synced' });
 });

@@ -295,8 +295,11 @@ async function acceptTyping(
 ) {
   if (!steps.length) return;
   const accepted = transformSteps(live.doc, steps);
+  const [blocks, previous] = [documentBlocks(accepted), documentBlocks(live.doc)];
   const { checkLinkedBlocks } = await import('./databaseLinked');
-  await checkLinkedBlocks(ctx, me, documentBlocks(accepted), documentBlocks(live.doc));
+  await checkLinkedBlocks(ctx, me, blocks, previous);
+  const { checkFileLinks } = await import('./filesAccess');
+  await checkFileLinks(ctx, row._id, blocks, previous);
   let pending = await ctx.db
     .query('docEdits')
     .withIndex('by_docId', (q) => q.eq('docId', row._id))
@@ -337,8 +340,14 @@ async function acceptSteps(
   options: { kind?: 'restore'; restoredFrom?: number } = {},
 ): Promise<DocumentResult> {
   const accepted = transformSteps(live.doc, steps);
+  const [blocks, previous] = [documentBlocks(accepted), documentBlocks(live.doc)];
   const { checkLinkedBlocks } = await import('./databaseLinked');
-  await checkLinkedBlocks(ctx, me, documentBlocks(accepted), documentBlocks(live.doc));
+  await checkLinkedBlocks(ctx, me, blocks, previous);
+  // A restore puts back what the page showed before, which was checked when it was written.
+  if (options.kind !== 'restore') {
+    const { checkFileLinks } = await import('./filesAccess');
+    await checkFileLinks(ctx, row._id, blocks, previous);
+  }
   if (content !== undefined && JSON.stringify(accepted.toJSON()) !== JSON.stringify(parseDocument(content).toJSON()))
     fail('bad_request', 'Content does not match submitted steps');
   if (!steps.length) return resultFor(live.doc, row.revision ?? 0, live.version);
@@ -428,7 +437,13 @@ export async function initializeDocument(
   const { checkLinkedBlocks } = await import('./databaseLinked');
   const creator = await ctx.db.get('members', createdBy);
   if (!creator) fail('not_found', 'No such member');
-  await checkLinkedBlocks(ctx, creator, documentBlocks(accepted));
+  const blocks = documentBlocks(accepted);
+  await checkLinkedBlocks(ctx, creator, blocks);
+  // A restore puts back what the page showed before, which was checked when it was written.
+  if (kind !== 'restore') {
+    const { checkFileLinks } = await import('./filesAccess');
+    await checkFileLinks(ctx, docId, blocks);
+  }
   await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
     id: docId,
     version: 1,
