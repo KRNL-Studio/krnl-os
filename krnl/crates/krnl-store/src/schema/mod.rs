@@ -156,6 +156,9 @@ pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
     (&history::SCHEMA, &history::TEXT),
     (&history::SCHEMA, &history::LABELS),
     (&history::SCHEMA, &history::ITEMS),
+    (&docs::SCHEMA, &docs::MARKDOWN),
+    (&docs::SCHEMA, &docs::TAIL),
+    (&docs::SCHEMA, &docs::TITLE),
     #[cfg(test)]
     (&search_test::SCHEMA, &search_test::BODY),
 ];

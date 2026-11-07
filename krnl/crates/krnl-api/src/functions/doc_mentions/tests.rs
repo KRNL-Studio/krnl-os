@@ -268,6 +268,27 @@ fn unknown_removed_and_foreign_members_stay_in_the_page_and_are_not_told() {
     assert_eq!(names(&p, &p.w.me, blocks.clone()), blocks);
 }
 
+// review-310 finding 10: TS keeps Maps, so a page naming many people costs one lookup per mention.
+#[test]
+fn a_page_naming_fifty_thousand_people_is_counted_in_one_pass_in_first_named_order() {
+    const PEOPLE: usize = 50_000;
+    let blocks: Vec<Value> = (0..2 * PEOPLE)
+        .map(|i| paragraph(&format!("block{i}"), vec![named(&format!("m{}", i % PEOPLE), "Someone")]))
+        .collect();
+    let started = std::time::Instant::now();
+    let got = mentions_in(Some(&Value::Array(blocks)));
+    // Comparing every id with every earlier one takes over a billion string comparisons here.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+    let got: Vec<(String, Named)> = got.into_iter().collect();
+    assert_eq!(got.len(), PEOPLE);
+    for i in [0, 1, PEOPLE - 1] {
+        let (id, named) = &got[i];
+        assert_eq!(id, &format!("m{i}"));
+        assert_eq!(named.count, 2);
+        assert_eq!(named.blocks, Ordered::from(vec![(format!("block{i}"), 1), (format!("block{}", i + PEOPLE), 1)]));
+    }
+}
+
 #[test]
 fn nested_mentions_keep_map_order_and_count_only_inline_content() {
     let blocks = json!([
@@ -280,10 +301,10 @@ fn nested_mentions_keep_map_order_and_count_only_inline_content() {
     ]);
     assert_eq!(
         mentions_in(Some(&blocks)),
-        vec![
-            ("b".into(), Named { count: 2, blocks: vec![("".into(), 1), ("second".into(), 1)] }),
-            ("a".into(), Named { count: 1, blocks: vec![("child".into(), 1)] }),
-        ]
+        Ordered::from(vec![
+            ("b".into(), Named { count: 2, blocks: Ordered::from(vec![("".into(), 1), ("second".into(), 1)]) }),
+            ("a".into(), Named { count: 1, blocks: Ordered::from(vec![("child".into(), 1)]) }),
+        ])
     );
     for bad in [None, Some(json!(null)), Some(json!({"content": [named("a", "A")]})), Some(json!("bad"))] {
         assert!(mentions_in(bad.as_ref()).is_empty());

@@ -5,7 +5,7 @@
 //! content as ProseMirror snapshots and steps in the prosemirror-sync component).
 
 use super::{Migration, Schema};
-use crate::Index;
+use crate::{Index, SearchIndex};
 use krnl_core::Table;
 
 pub(super) static SCHEMA: Schema = Schema {
@@ -45,7 +45,11 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index docLinks_by_toId on docLinks (ix_toId_t, ix_toId_v, created, id);\n",
             "create table docUpdates (id text primary key, created real not null, doc text not null) without rowid;\n",
             key!("docUpdates", "docId"),
-            "create index docUpdates_by_docId on docUpdates (ix_docId_t, ix_docId_v, created, id)",
+            "create index docUpdates_by_docId on docUpdates (ix_docId_t, ix_docId_v, created, id);\n",
+            // TS: hub/convex/schema.ts:1113-1115
+            search!("docs", "search_markdown", "markdown"),
+            search!("docs", "search_tail", "searchTail"),
+            search!("docs", "search_title", "title"),
         ),
     }],
     indexes: &[
@@ -63,3 +67,13 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::DocUpdates, "by_docId", &["docId"]),
     ],
 };
+
+// TS: hub/convex/schema.ts:1113
+pub(super) static MARKDOWN: SearchIndex =
+    SearchIndex::new(Table::Docs, "search_markdown", "markdown", &["workspaceId"]);
+
+// TS: hub/convex/schema.ts:1114
+pub(super) static TAIL: SearchIndex = SearchIndex::new(Table::Docs, "search_tail", "searchTail", &["workspaceId"]);
+
+// TS: hub/convex/schema.ts:1115
+pub(super) static TITLE: SearchIndex = SearchIndex::new(Table::Docs, "search_title", "title", &["workspaceId"]);

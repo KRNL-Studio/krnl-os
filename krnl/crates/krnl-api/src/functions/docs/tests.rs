@@ -1088,3 +1088,37 @@ fn internal_document_validators_keep_flattened_caller_fields_strict() {
     );
     assert_eq!(changed["revision"].as_i64().unwrap(), before["revision"].as_i64().unwrap() + 1);
 }
+
+// review-310 finding 2: once rows sync, one can arrive before the row it builds on.
+#[test]
+fn a_content_row_that_builds_on_a_missing_one_leaves_the_page_not_ready() {
+    let (w, id) = world("docs-missing-row");
+    w.ok(&w.owner, "docs:write", json!({ "docId": id, "markdown": "Second", "mode": "append" }));
+    w.ok(&w.owner, "docs:write", json!({ "docId": id, "markdown": "Third", "mode": "append" }));
+    let rows = w
+        .app
+        .store
+        .read(|r| {
+            let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", id.clone());
+            Ok(take_rows(r.walk(&range, Order::Asc, None)?, usize::MAX))
+        })
+        .unwrap();
+    let held = rows[rows.len() - 2].clone();
+    w.app.store.write(|wr| wr.delete(Table::DocUpdates, str_of(&held, "_id"))).unwrap();
+    assert_error(
+        docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.owner)), json!({ "docId": id })),
+        "conflict",
+        "Document is being initialized; try again",
+    );
+    assert_error(
+        w.call(&w.owner, "docs:write", json!({ "docId": id, "markdown": "Lost", "mode": "append" })),
+        "conflict",
+        "Document is being initialized; try again",
+    );
+    w.app
+        .store
+        .write(|wr| wr.insert(Table::DocUpdates, held.into_iter().filter(|(k, _)| !k.starts_with('_')).collect()))
+        .unwrap();
+    let markdown = read(&w, &id)["markdown"].as_str().unwrap().to_owned();
+    assert!(markdown.contains("Second") && markdown.contains("Third"), "{markdown}");
+}
