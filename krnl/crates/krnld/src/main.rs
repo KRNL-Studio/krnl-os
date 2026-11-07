@@ -149,6 +149,10 @@ mod unix {
                         _ => std::future::pending().await,
                     }
                 };
+                // Caught before the runner starts anything, so no signal can end krnld without
+                // stopping its runs.
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
                 // The runner's loop is a task of its own, so a signal never drops it in the
                 // middle of a claim: the claim is answered and counted while the shutdown below
                 // waits, and a run it won is reported as stopped rather than left claimed.
@@ -162,7 +166,6 @@ mod unix {
                         }
                     });
                 }
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
                 let stopped = tokio::select! {
                     r = krnld::daemon::listen(daemon.clone(), &dirs.socket) => r,
                     (version, _held) = updates => {
@@ -174,7 +177,7 @@ mod unix {
                         tracing::info!("krnld {version} is in place; stopping so the service starts it");
                         std::process::exit(RESTART)
                     }
-                    _ = tokio::signal::ctrl_c() => Ok(()),
+                    _ = int.recv() => Ok(()),
                     _ = term.recv() => Ok(()),
                 };
                 // krnld is about to exit: a connection still open starts no terminal while the
