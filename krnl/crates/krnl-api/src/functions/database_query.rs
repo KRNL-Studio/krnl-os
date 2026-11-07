@@ -285,9 +285,71 @@ fn micros_of_seconds(seconds: f64) -> AppResult<i64> {
     if !seconds.is_finite() {
         return Err(sql_error("timestamp out of range"));
     }
+    // From the first Julian day to the end of 294276 AD (PG: datatype/timestamp.h, DATETIME_MIN_JULIAN and
+    // TIMESTAMP_END_JULIAN, in seconds from 1970).
+    if !(-210_866_803_200.0..9_224_318_016_000.0).contains(&seconds) {
+        return Err(sql_error(format!("timestamp out of range: \"{}\"", printf_g(seconds))));
+    }
     const PG_EPOCH: f64 = 946_684_800.0;
     let micros = ((seconds - PG_EPOCH) * 1e6).round_ties_even();
     Ok(micros as i64 + 946_684_800_000_000)
+}
+
+/// C's `printf("%g", x)` for a finite number: six significant digits, in exponent form below 1e-4 or from 1e6.
+fn printf_g(x: f64) -> String {
+    let e = format!("{x:.5e}");
+    let (mantissa, exponent) = e.split_once('e').unwrap_or((&e, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trim =
+        |t: &str| if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_owned() } else { t.to_owned() };
+    if (-4..6).contains(&exponent) {
+        trim(&format!("{x:.*}", (5 - exponent) as usize))
+    } else {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
+    }
+}
+
+/// What float8 arithmetic raises when finite numbers give an infinite result (PG: float.h float_overflow_error).
+fn overflow() -> AppError {
+    sql_error("value out of range: overflow")
+}
+
+/// `sum(x::double precision)`: float8pl over the values, which refuses to overflow (PG: float.h float8_pl).
+fn pg_sum(numbers: &[f64]) -> AppResult<f64> {
+    let mut sum = numbers[0];
+    for &x in &numbers[1..] {
+        let next = sum + x;
+        if next.is_infinite() && !sum.is_infinite() && !x.is_infinite() {
+            return Err(overflow());
+        }
+        sum = next;
+    }
+    Ok(sum)
+}
+
+/// `avg(x::double precision)`: the sum over the count, through float8_accum, which also keeps the sum of squares
+/// and refuses when either overflows (PG: float.c float8_accum, float8_avg).
+fn pg_average(numbers: &[f64]) -> AppResult<f64> {
+    let (mut n, mut sx, mut sxx) = (0.0f64, 0.0f64, 0.0f64);
+    for &x in numbers {
+        let (old_n, old_sx) = (n, sx);
+        n += 1.0;
+        sx += x;
+        if old_n > 0.0 {
+            let tmp = x * n - sx;
+            sxx += tmp * tmp / (n * old_n);
+            if sx.is_infinite() || sxx.is_infinite() {
+                if !old_sx.is_infinite() && !x.is_infinite() {
+                    return Err(overflow());
+                }
+                sxx = f64::NAN;
+            }
+        } else if x.is_infinite() || x.is_nan() {
+            sxx = f64::NAN;
+        }
+    }
+    Ok(sx / n)
 }
 
 /// The calendar day of an instant in a time zone, `to_char(... at time zone zone, 'YYYY-MM-DD')`.
@@ -432,8 +494,8 @@ fn key_param(v: &Value, kind: Kind) -> AppResult<Key> {
                     .iter()
                     .map(|n| match n {
                         Value::Null => Ok(None),
-                        Value::Number(_) => float8(&text(n)).map(Some),
-                        n => Err(sql_error(format!("invalid input syntax for type double precision: \"{}\"", text(n)))),
+                        // An element of the array literal, which the cast reads as text: so "1" is 1.
+                        n => float8(&text(n)).map(Some),
                     })
                     .collect::<AppResult<_>>()?,
             ),
@@ -1039,8 +1101,8 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
                     Value::Null
                 } else {
                     let n = match string(op) {
-                        "sum" => numbers.iter().sum::<f64>(),
-                        "average" => numbers.iter().sum::<f64>() / numbers.len() as f64,
+                        "sum" => pg_sum(&numbers)?,
+                        "average" => pg_average(&numbers)?,
                         "min" => numbers
                             .iter()
                             .copied()
@@ -1302,6 +1364,22 @@ mod tests {
         assert_eq!(add_days("2026-03-01", -1.0).unwrap(), "2026-02-28");
         assert_eq!(add_days("2026-10-09", 3650.0).unwrap(), "2036-10-06");
         assert!(add_days("2026-13-01", 1.0).is_err());
+        let message = |r: AppResult<f64>| r.map_err(|e| error_text(&e));
+        assert_eq!(message(pg_sum(&[1e308, 1e308])), Err("value out of range: overflow".into()));
+        assert_eq!(message(pg_average(&[1e200, -1e200])), Err("value out of range: overflow".into()));
+        assert_eq!(message(pg_average(&[1.0, 2.0])), Ok(1.5));
+        assert_eq!(
+            micros_of_seconds(1e13).map_err(|e| error_text(&e)),
+            Err("timestamp out of range: \"1e+13\"".into())
+        );
+        assert_eq!(printf_g(123456.0), "123456");
+        assert_eq!(printf_g(1234567.0), "1.23457e+06");
+        assert_eq!(printf_g(-0.00012), "-0.00012");
+        assert_eq!(printf_g(0.5), "0.5");
+        // A nested cursor's path is an array literal, whose elements the cast reads as text.
+        assert!(
+            matches!(key_param(&json!(["1", 2.5, null]), Kind::Doubles).unwrap(), Key::Doubles(d) if d == [Some(1.0), Some(2.5), None])
+        );
     }
 
     #[test]
