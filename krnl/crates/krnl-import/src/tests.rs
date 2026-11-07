@@ -983,6 +983,127 @@ fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
 }
 
 #[test]
+fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
+    let s = sample();
+    let bea = member_of(&s, BEA_MEMBER);
+    let with = |rows: Vec<Value>| {
+        s.edited(|l| {
+            let tables = l[0]["tables"].as_array_mut().unwrap();
+            tables.extend(["issueDescriptions", "issueActivity", "boardOps", "channels", "messages"].map(|t| json!(t)));
+            l.extend(rows);
+        })
+    };
+    let description = |issue: &str| {
+        let fields = json!({ "issueId": issue, "revision": 1, "description": "Book it", "authorId": bea });
+        row("issueDescriptions", &new_id(Table::IssueDescriptions), 1793927224400.0, fields)
+    };
+    let activity = |fields: Value| row("issueActivity", &new_id(Table::IssueActivity), 1793927224450.0, fields);
+    let op = |fields: Value| row("boardOps", &other_id("kh3"), 1793927224460.0, fields);
+    let channel = new_id(Table::Channels);
+    let in_channel = row("channels", &channel, 1793927224470.0, json!({ "workspaceId": s.ws, "name": "general" }));
+    let reply = |root: &str| {
+        let fields =
+            json!({ "workspaceId": s.ws, "channelId": channel, "parentId": root, "body": "Booked", "authorId": bea });
+        row("messages", &new_id(Table::Messages), 1793927224480.0, fields)
+    };
+    // Another workspace's issue, which this device does not have yet: by sync, these rows would
+    // land on it.
+    let elsewhere = new_id(Table::Issues);
+    let cases: Vec<(&str, Vec<Value>, &str)> = vec![
+        (
+            "a description of an issue it does not hold",
+            with(vec![description(&elsewhere)]),
+            "which is not in the export of Verify",
+        ),
+        (
+            "a comment on an issue it does not hold",
+            with(vec![activity(json!({ "issueId": elsewhere, "authorId": bea, "kind": "comment", "body": "Booked" }))]),
+            "which is not in the export of Verify",
+        ),
+        (
+            "a comment on no issue",
+            with(vec![activity(json!({ "authorId": bea, "kind": "comment", "body": "Booked" }))]),
+            "names no workspace and no parent",
+        ),
+        (
+            "a board op of a board it does not hold, kept aside",
+            with(vec![op(json!({ "boardId": other_id("jd7"), "seq": 1 }))]),
+            "which is not in the export of Verify",
+        ),
+        ("a board op of no board, kept aside", with(vec![op(json!({ "seq": 1 }))]), "names no workspace and no parent"),
+        (
+            "a run of an issue it does not hold",
+            s.edited(|l| l[ENDED_RUN]["doc"]["issueId"] = json!(elsewhere)),
+            "which is not in the export of Verify",
+        ),
+        (
+            "a reply to a thread it does not hold",
+            with(vec![in_channel.clone(), reply(&new_id(Table::Messages))]),
+            "which is not in the export of Verify",
+        ),
+        (
+            "a sub-issue of an issue it does not hold",
+            s.edited(|l| l[ISSUE]["doc"]["parentId"] = json!(elsewhere)),
+            "which is not in the export of Verify",
+        ),
+        (
+            "a comment whose issue is a project",
+            with(vec![activity(json!({ "issueId": s.project, "kind": "change", "body": "Moved" }))]),
+            "which is a row of projects, not of issues",
+        ),
+        (
+            "a description whose issue is not an id",
+            with(vec![row(
+                "issueDescriptions",
+                &new_id(Table::IssueDescriptions),
+                1793927224400.0,
+                json!({ "issueId": 7, "revision": 1, "description": "Book it", "authorId": bea }),
+            )]),
+            "its issueId is not an id",
+        ),
+    ];
+    // A core table an export never carries: a doc's live edits, or someone's inbox.
+    for table in ["docUpdates", "notifications"] {
+        let lines = s.edited(|l| l[0]["tables"].as_array_mut().unwrap().push(json!(table)));
+        let t = Temp::new("not-carried");
+        let e = import(&t.store(), &t.file(&lines), "verify@atlas.test").expect_err(table);
+        assert!(format!("{e:#}").contains("is a table a workspace export never carries"), "{table}: {e:#}");
+    }
+    for (what, lines, says) in cases {
+        let t = Temp::new("parents");
+        let store = t.store();
+        let e = import(&store, &t.file(&lines), "verify@atlas.test").expect_err(what);
+        assert!(format!("{e:#}").contains(says), "{what}: {e:#}");
+        assert_eq!((ops(&store), sql_count(&store, "select count(*) from importedRows")), (0, 0), "{what}");
+    }
+    // The same rows of the file's own issue, board and thread move in, wherever their parent is in the file.
+    let root = new_id(Table::Messages);
+    let lines = with(vec![
+        description(&s.issue),
+        activity(json!({ "issueId": s.issue, "authorId": bea, "kind": "comment", "body": "Booked" })),
+        op(json!({ "boardId": s.board, "seq": 1 })),
+        reply(&root),
+        in_channel.clone(),
+        row("messages", &root, 1793927224475.0, json!({ "workspaceId": s.ws, "channelId": channel, "body": "Venue?" })),
+    ]);
+    let t = Temp::new("parents-ok");
+    let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(
+        ["issueDescriptions", "issueActivity", "boardOps", "messages"].map(|t| report.tables[t]),
+        [count(1, 1, 0), count(1, 1, 0), count(1, 0, 1), count(2, 2, 0)]
+    );
+    let early = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("issueActivity"));
+        l.insert(WORKSPACE + 1, activity(json!({ "issueId": s.issue, "kind": "change", "body": "Filed" })));
+    });
+    let t = Temp::new("parents-early");
+    assert_eq!(
+        import(&t.store(), &t.file(&early), "verify@atlas.test").unwrap().tables["issueActivity"],
+        count(1, 1, 0)
+    );
+}
+
+#[test]
 fn a_person_here_already_leaves_the_other_rows_readings_as_they_are() {
     let s = sample();
     // Bea's row comes before most of the others.
