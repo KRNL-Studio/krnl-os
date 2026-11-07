@@ -202,13 +202,23 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
     // A session sees its own items and the shared ones, never another live session's (KOB-13). A call with
     // no session (a run, an older kit) sees them all.
     let session = verified.session.as_deref();
+    // Whether another session that an item is for is still going (lib/sessionRoute.ts `live`), read once each.
+    let elsewhere: RefCell<std::collections::HashMap<String, bool>> = RefCell::default();
+    let held_elsewhere = |id: &str| -> AppResult<bool> {
+        if let Some(held) = elsewhere.borrow().get(id) {
+            return Ok(*held);
+        }
+        let held = crate::functions::session_route::live(r, str_of(me, "_id"), Some(id))?.is_some();
+        elsewhere.borrow_mut().insert(id.to_owned(), held);
+        Ok(held)
+    };
+    // TS: agentApi.ts:1373 mineToSee
     let mine_to_see = |n: &Doc| -> AppResult<bool> {
         let Some(s) = session else { return Ok(true) };
         match n.get("sessionId").and_then(Value::as_str).filter(|x| !x.is_empty()) {
             None => Ok(true),
             Some(x) if x == s => Ok(true),
-            // lib/sessionRoute.ts `live`: whether that session is still going. T4 ports it with liveSessions.
-            Some(_) => krnl_core::unported!("sessionRoute:live"),
+            Some(x) => Ok(!held_elsewhere(x)?),
         }
     };
     // Notices about what this agent can no longer see, or that are another session's, are skipped without using up the 30.
