@@ -73,7 +73,8 @@ impl Drop for Write<'_> {
     fn drop(&mut self) {
         if !self.committed.get() {
             for undo in self.undo.take().into_iter().rev() {
-                undo();
+                // One that panics neither stops the rest nor, while a failed write unwinds, aborts.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo)).ok();
             }
         }
     }
@@ -94,7 +95,8 @@ impl<'c> Write<'c> {
 
     /// Run `undo` if this transaction does not commit, for what a write keeps outside the database
     /// (a total held in memory, say), so a rolled-back write leaves no trace there either. Each runs
-    /// once, the last one asked for first.
+    /// once, the last one asked for first, while the writer lock is still held: so before any other
+    /// write can see what it puts back, and so it must not write to this store itself.
     pub fn on_rollback(&self, undo: impl FnOnce() + 'static) {
         self.undo.borrow_mut().push(Box::new(undo));
     }
@@ -254,6 +256,9 @@ impl Store {
         match f(&w) {
             Ok(v) => {
                 let writes = w.writes.take();
+                // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back
+                // or leaves the transaction for the next write to roll back. Only a WAL hook could
+                // fail after committing, and the store installs none.
                 conn.execute_batch("commit")?;
                 w.committed.set(true);
                 Ok((v, writes))
@@ -547,6 +552,14 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(undone.lock().unwrap().last(), Some(&"panicked"));
+        // An undo that panics does not stop the ones asked for before it.
+        let failed: Result<()> = store.write(|w| {
+            w.on_rollback(note("before a panic"));
+            w.on_rollback(|| panic!("in an undo"));
+            bail!("no")
+        });
+        assert!(failed.is_err());
+        assert_eq!(undone.lock().unwrap().last(), Some(&"before a panic"));
         store.write(|_| Ok(())).unwrap();
     }
 }
