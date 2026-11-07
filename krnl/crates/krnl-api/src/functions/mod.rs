@@ -26,9 +26,14 @@ mod chat;
 mod claims;
 pub(crate) mod client_errors;
 mod colors;
+mod doc_content;
+mod doc_mentions;
+mod docs;
+mod docs_node;
 mod folders;
 mod history;
 mod history_web;
+mod knowledge;
 mod many;
 mod mcp_oauth;
 mod notify;
@@ -59,6 +64,8 @@ mod members;
 #[cfg(test)]
 mod messages_tests;
 mod presence;
+mod prosemirror;
+mod revision_maintenance;
 mod rooms;
 #[cfg(test)]
 mod threads;
@@ -104,6 +111,7 @@ const MODULES: &[Functions] = &[
     agents::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    docs::FUNCTIONS,
     folders::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,
@@ -115,6 +123,7 @@ const MODULES: &[Functions] = &[
     members::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
+    prosemirror::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
@@ -124,8 +133,17 @@ const MODULES: &[Functions] = &[
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
-const MODULE_JOBS: &[Jobs] =
-    &[agents::JOBS, client_errors::JOBS, history::JOBS, inbox::JOBS, runs::JOBS, crate::scheduler::TEST_JOBS];
+const MODULE_JOBS: &[Jobs] = &[
+    agents::JOBS,
+    client_errors::JOBS,
+    docs_node::JOBS,
+    history::JOBS,
+    inbox::JOBS,
+    prosemirror::JOBS,
+    revision_maintenance::JOBS,
+    runs::JOBS,
+    crate::scheduler::TEST_JOBS,
+];
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order. Each is in a module's `JOBS`, added by that

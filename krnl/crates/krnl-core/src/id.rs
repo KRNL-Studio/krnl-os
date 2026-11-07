@@ -40,6 +40,12 @@ tables! {
     Channels = 10004 => "channels",
     ClientErrors = 10200 => "clientErrors",
     DeviceSignIns = 41000 => "deviceSignIns",
+    DocEdits = 10160 => "docEdits",
+    DocLinks = 10104 => "docLinks",
+    DocRevisions = 10103 => "docRevisions",
+    // A doc's content as Yjs updates (krnl-docs `yjs`). Today's backend has no such table; the
+    // numbers from 40000 are for tables only the core has, so none is ever a number the hub gives.
+    DocUpdates = 40001 => "docUpdates",
     Docs = 10005 => "docs",
     ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
