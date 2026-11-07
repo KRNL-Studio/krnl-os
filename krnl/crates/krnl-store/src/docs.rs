@@ -457,8 +457,8 @@ mod tests {
         store.read(|r| r.count(Table::Messages, &[("body", json!("edited"))])).unwrap()
     }
 
-    /// A write that walks past a row it cannot load fails, and none of what it changed before the
-    /// walk stopped is kept, although the write itself returned Ok. Before KOB-411 the walk ended
+    /// A write that walks past a row it cannot load fails, and nothing it changed is kept, before
+    /// the walk or after it, although the write itself returned Ok. Before KOB-411 the walk ended
     /// there quietly and the write committed the first batch's edits.
     #[test]
     fn a_write_that_walks_past_a_damaged_row_fails_and_changes_nothing() {
@@ -469,6 +469,8 @@ mod tests {
             .write(|w| {
                 let flag = undone.clone();
                 w.on_rollback(move || flag.set(true));
+                // A change before the walk, and one for each row it gives.
+                w.insert(Table::Messages, obj(json!({"channelId": "d", "body": "edited"})))?;
                 let walk = w.scan(Table::Messages, &[("channelId", json!("c"))], Order::Asc, None)?;
                 for d in walk.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 1000) {
                     seen.set(seen.get() + 1);
@@ -482,7 +484,7 @@ mod tests {
         assert_eq!(edited(&store), 0, "a failed write kept its edits");
         assert!(undone.get(), "a failed write did not undo what it kept outside the database");
         // The store carries on: a write that does not walk there commits.
-        store.write(|w| w.insert(Table::Messages, obj(json!({"channelId": "d", "body": "edited"})))).unwrap();
+        store.write(|w| w.insert(Table::Messages, obj(json!({"channelId": "e", "body": "edited"})))).unwrap();
         assert_eq!(edited(&store), 1);
     }
 

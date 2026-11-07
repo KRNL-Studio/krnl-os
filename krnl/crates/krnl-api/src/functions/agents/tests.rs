@@ -54,7 +54,8 @@ impl Mac {
             // Only a mutation or a query is looked for above.
             Run::Action(_) => unreachable!("{path} is an action"),
         };
-        ran.map_err(|e| e.downcast::<AppError>().expect("an app error"))
+        // An error that is not the app's own (a row the store cannot read) is internal, as `/api/rpc` reads it.
+        ran.map_err(crate::rpc::app_error)
     }
 
     fn refused(&self, who: Option<&Person>, path: &str, args: Value) -> String {
