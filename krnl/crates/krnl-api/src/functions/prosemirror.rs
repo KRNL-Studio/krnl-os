@@ -1,28 +1,36 @@
-//! hub/convex/prosemirror.ts: document access, content transactions and recorded revisions.
-//! The editor's sync API and typing batches are ported separately.
+//! hub/convex/prosemirror.ts: document access, content transactions, recorded revisions, and the
+//! editor's sync API (getSnapshot, latestVersion, getSteps, submitSnapshot, submitSteps) with its
+//! typing batches. doc_content.rs says how the component's snapshots and steps are kept here.
 
-use krnl_core::access::{Viewer, Visible, Walk};
+use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::document::{document_blocks, document_markdown, parse_document};
-use krnl_docs::guards::{expect_current, joins_session, transform_steps};
+use krnl_docs::guards::{expect_current, joins_session, transform_steps, valid_version};
 use krnl_docs::pm::model::Node;
 use krnl_docs::pm::step::Step;
 use krnl_docs::pm::transform::Transform;
 use krnl_docs::revisions::{RevisionKind, RevisionMetadata, RECENT_HISTORY_MS};
 use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
 use super::doc_content::{self, Live};
 use super::files_access;
 use super::js::{js_number, js_slice, truthy};
-use super::{fields, now_ms, str_of, Functions, Job, Jobs};
-use crate::access::{access, member_of, Level, REVOKED_CONNECTION};
-use crate::rpc::{Ctx, Identity};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
+use crate::access::{access, in_workspace, member_of, viewer_for, Level, REVOKED_CONNECTION};
+use crate::rpc::{Ctx, Identity, Reply};
 use crate::App;
 
-pub const FUNCTIONS: Functions = &[];
+pub const FUNCTIONS: Functions = &[
+    ("prosemirror:getSnapshot", Run::Query(get_snapshot)),
+    ("prosemirror:latestVersion", Run::Query(latest_version)),
+    ("prosemirror:getSteps", Run::Query(get_steps)),
+    ("prosemirror:submitSnapshot", Run::Mutation(submit_snapshot)),
+    ("prosemirror:submitSteps", Run::Mutation(submit_steps)),
+];
 pub const JOBS: Jobs = &[("prosemirror:settle", Job::Mutation(settle))];
 
 // TS: hub/convex/prosemirror.ts:22 documentCaller
@@ -271,7 +279,7 @@ fn snapshot(_w: &Write, _doc_id: &str, _doc: &Node, _version: i64) {
     // Nothing to prune in Yjs. See doc_content.rs's header for the snapshot and step mapping.
 }
 
-#[allow(dead_code, reason = "The typing port consumes the settled revision and author")]
+#[allow(dead_code, reason = "knowledge.ts updateMetadata (knowledge.ts:775) reads the settled revision and author")]
 pub(crate) struct Settled {
     pub before: i64,
     pub by: String,
@@ -380,7 +388,7 @@ pub(crate) fn accept_steps(
     steps: &[String],
     reason: Option<&str>,
     content: Option<&str>,
-    _client_id: &Value,
+    client_id: &Value,
     options: RecordOptions,
 ) -> AppResult<DocumentResult> {
     let accepted = transform_steps(&live.doc, steps)?;
@@ -402,8 +410,7 @@ pub(crate) fn accept_steps(
     let before = live.doc.clone();
     let doc_id = str_of(row, "_id");
     // submitSteps is always 'synced': the live read and this write share one transaction.
-    let version =
-        doc_content::write_content(w, doc_id, str_of(row, "workspaceId"), Some(live), &accepted, steps.len() as i64)?;
+    let version = doc_content::write_steps(w, doc_id, str_of(row, "workspaceId"), live, &accepted, steps, client_id)?;
     snapshot(w, doc_id, &accepted, version);
     if !truthy(row.get("revision")) {
         record_document(
@@ -651,3 +658,217 @@ pub(crate) fn initialize(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         RevisionKind::Created,
     )?)?)
 }
+
+// TS: hub/convex/prosemirror.ts:230 SETTLE_MS. How long a person's typing waits before the page
+// row, its revision and a snapshot catch up.
+pub const SETTLE_MS: f64 = 2_000.0;
+
+// TS: hub/convex/prosemirror.ts:288 acceptTyping. A person's keystroke batch: checked and stored as
+// steps now, recorded in the page row and its history once the typing settles (SETTLE_MS). One
+// person's typing is recorded as theirs: another person's batch first records what is pending.
+fn accept_typing(
+    ctx: &Ctx,
+    w: &Write,
+    row: &Doc,
+    me: &Doc,
+    live: Live,
+    steps: &[String],
+    client_id: &Value,
+) -> AppResult<()> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let accepted = transform_steps(&live.doc, steps)?;
+    let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
+    check_linked_blocks(w, me, &blocks, &previous)?;
+    let doc_id = str_of(row, "_id");
+    files_access::check_file_links(w, doc_id, &blocks, &previous)?;
+    let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
+    let mut pending = take_rows(w.walk(&range, Order::Asc, None)?, 1).pop();
+    if pending.as_ref().is_some_and(|edit| edit.get("memberId") != me.get("_id")) {
+        settle_edits(ctx, w, doc_id)?;
+        pending = None;
+    }
+    // A page written before revisions existed keeps its prior content as revision 1.
+    if !truthy(w.get(Table::Docs, doc_id)?.as_ref().and_then(|d| d.get("revision"))) {
+        record_document(
+            ctx,
+            w,
+            doc_id,
+            str_of(row, "updatedBy"),
+            Some("Before tracked edits"),
+            Some(&live.doc),
+            RecordOptions::default(),
+        )?;
+    }
+    let from = live.version;
+    // The component's submitSteps is always 'synced' here: the live read and this write share one
+    // transaction.
+    doc_content::write_steps(w, doc_id, str_of(row, "workspaceId"), live, &accepted, steps, client_id)?;
+    if pending.is_some() {
+        return Ok(());
+    }
+    let edit_id = w.insert(
+        Table::DocEdits,
+        fields(json!({
+            "docId": doc_id, "workspaceId": row["workspaceId"], "memberId": me["_id"], "fromVersion": from,
+        })),
+    )?;
+    crate::scheduler::run_after(w, SETTLE_MS, "prosemirror:settle", json!({ "docId": doc_id, "editId": edit_id }))?;
+    Ok(())
+}
+
+/// TS: hub/convex/prosemirror.ts:456 checkRead, which the component's sync queries run before they
+/// answer: documentAccess for the signed-in member.
+fn check_read(ctx: &Ctx, r: &Read, id: &str) -> AppResult<Visible<()>> {
+    let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), false)?;
+    check(&viewer_for(&allowed.me), allowed.doc, &in_workspace)
+        .map(|seen| seen.map(|_| ()))
+        .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SnapshotArgs {
+    id: String,
+    #[serde(default, deserialize_with = "optional")]
+    version: Option<f64>,
+}
+
+// TS: hub/convex/prosemirror.ts:463 getSnapshot: the component's syncApi getSnapshot
+// (src/client/index.ts:222), then its lib.ts:124 getSnapshot.
+fn get_snapshot(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: SnapshotArgs = args(a)?;
+    let seen = check_read(ctx, r, &a.id)?;
+    let answer = snapshot_at(r, &a.id, a.version)?;
+    Ok(seen.map(|()| answer))
+}
+
+/// The version of today's newest snapshot of a page whose version is `latest`. Today takes a
+/// snapshot of every change as it is made, except typing, whose snapshot waits for it to settle. So
+/// while typing waits, the newest snapshot is where that typing began (its docEdits row's
+/// fromVersion); otherwise it is the live page.
+fn newest_snapshot(r: &Read, id: &str, latest: i64) -> AppResult<f64> {
+    let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", id);
+    Ok(take_rows(r.walk(&range, Order::Asc, None)?, usize::MAX)
+        .iter()
+        .filter_map(|edit| edit.get("fromVersion").and_then(Value::as_f64))
+        .fold(latest as f64, f64::min))
+}
+
+/// TS: the component's getSteps, with the newest snapshot's version that its retention needs.
+fn steps_after(r: &Read, id: &str, after: f64) -> AppResult<(Vec<String>, Vec<Value>)> {
+    let snapshot = match doc_content::latest_version(r, id)? {
+        Some(latest) => newest_snapshot(r, id, latest)?,
+        None => f64::NEG_INFINITY,
+    };
+    doc_content::steps_after(r, id, after, snapshot)
+}
+
+/// Today's newest snapshot at or before `version`. Today keeps the original snapshot and the newest
+/// one (submitSnapshot with pruneSnapshots).
+fn snapshot_at(r: &Read, id: &str, version: Option<f64>) -> AppResult<Value> {
+    let none = || Ok(json!({ "content": null }));
+    let Some(latest) = doc_content::latest_version(r, id)? else { return none() };
+    let newest = newest_snapshot(r, id, latest)?;
+    let target = match version {
+        Some(version) if version < newest => match doc_content::first_version(r, id)? {
+            Some(first) if first as f64 <= version => first as f64,
+            _ => return none(),
+        },
+        _ => newest,
+    };
+    let Some(live) = doc_content::content_through(r, id, target)? else { return none() };
+    Ok(json!({ "content": live.doc.to_json_string(), "version": live.version }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IdArgs {
+    id: String,
+}
+
+// TS: hub/convex/prosemirror.ts:463 latestVersion: the component's syncApi latestVersion
+// (src/client/index.ts:260), then its lib.ts:55 latestVersion.
+fn latest_version(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: IdArgs = args(a)?;
+    let seen = check_read(ctx, r, &a.id)?;
+    let version = doc_content::latest_version(r, &a.id)?;
+    Ok(seen.map(|()| json!(version)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StepsArgs {
+    id: String,
+    version: f64,
+}
+
+// TS: hub/convex/prosemirror.ts:463 getSteps: the component's syncApi getSteps
+// (src/client/index.ts:271), then its lib.ts:219 getSteps.
+fn get_steps(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: StepsArgs = args(a)?;
+    let seen = check_read(ctx, r, &a.id)?;
+    let (steps, client_ids) = steps_after(r, &a.id, a.version)?;
+    let version = js_number(a.version + steps.len() as f64);
+    Ok(seen.map(|()| json!({ "steps": steps, "clientIds": client_ids, "version": version })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SubmitSnapshotArgs {
+    id: String,
+    version: f64,
+    content: String,
+}
+
+// TS: hub/convex/prosemirror.ts:467 submitSnapshot. The server snapshots a page itself, so a
+// client's snapshot would only write the whole page again. It is checked and not stored.
+fn submit_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: SubmitSnapshotArgs = args(a)?;
+    document_access(ctx, w, &a.id, true, &DocumentCaller::default(), false)?;
+    let live = live_document(w, &a.id)?;
+    if a.version != live.version as f64 || parse_document(&a.content)?.to_json_string() != live.doc.to_json_string() {
+        return Err(AppError::app("conflict", "Snapshot does not match the live document"));
+    }
+    Ok(Value::Null)
+}
+
+/// `v.union(v.string(), v.number())`, the component's vClientId.
+fn client_id<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(text) => Ok(Value::String(text)),
+        Value::Number(n) => Ok(js_number(n.as_f64().unwrap_or(f64::NAN))),
+        other => Err(D::Error::custom(format!("clientId must be a string or a number, not {other}"))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SubmitStepsArgs {
+    id: String,
+    version: f64,
+    #[serde(deserialize_with = "client_id")]
+    client_id: Value,
+    steps: Vec<String>,
+}
+
+// TS: hub/convex/prosemirror.ts:481 submitSteps
+fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: SubmitStepsArgs = args(a)?;
+    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), false)?;
+    valid_version(Some(a.version))?;
+    let live = live_document(w, &a.id)?;
+    if a.version < 1.0 || a.version > live.version as f64 {
+        return Err(AppError::app("conflict", "Invalid document step version"));
+    }
+    if a.version < live.version as f64 {
+        let (steps, client_ids) = steps_after(w, &a.id, a.version)?;
+        return Ok(json!({ "status": "needs-rebase", "steps": steps, "clientIds": client_ids }));
+    }
+    accept_typing(ctx, w, &allowed.doc, &allowed.me, live, &a.steps, &a.client_id)?;
+    Ok(json!({ "status": "synced" }))
+}
+
+#[cfg(test)]
+mod tests;
