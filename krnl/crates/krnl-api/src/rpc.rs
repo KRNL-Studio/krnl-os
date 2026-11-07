@@ -44,11 +44,6 @@ impl<'a> Ctx<'a> {
         match sign_in::bound_user(r, &self.identity.token_identifier)? {
             Binding::Bound { user_id, .. } => Ok(r.get(krnl_core::Table::Users, &user_id)?),
             Binding::Unbound => Ok(None),
-            Binding::Empty => crate::access::unique(
-                r,
-                krnl_core::Table::Users,
-                &[("tokenIdentifier", json!(self.identity.token_identifier))],
-            ),
         }
     }
 
@@ -400,10 +395,9 @@ mod tests {
     }
 
     #[test]
-    fn a_database_with_no_bindings_uses_the_legacy_lookup() {
+    fn a_users_token_without_a_binding_never_signs_in() {
         let app = app("legacy");
-        let me = app
-            .store
+        app.store
             .write(|w| {
                 w.insert(
                     Table::Users,
@@ -413,12 +407,15 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(), Binding::Empty);
-        assert_eq!(user(&app).unwrap()["_id"], me);
+        assert_eq!(
+            app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(),
+            Binding::Unbound
+        );
+        assert!(user(&app).is_none());
     }
 
     #[test]
-    fn another_tokens_binding_stops_the_legacy_lookup() {
+    fn another_tokens_binding_does_not_sign_in_an_unbound_token() {
         let app = app("other-binding");
         app.store
             .write(|w| {

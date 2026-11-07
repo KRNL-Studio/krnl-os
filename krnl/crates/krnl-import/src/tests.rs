@@ -648,23 +648,25 @@ fn a_person_who_signs_in_on_another_device_is_refused() {
     let fields = json!({ "email": "verify@atlas.test", "tokenIdentifier": "local|someone-elses-device" });
     arrived_by_sync(&store, Table::Users, &s.me, fields);
     let e = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
-    assert!(format!("{e:#}").contains("signs in on another device already"), "{e:#}");
+    assert!(format!("{e:#}").contains("this device does not sign in as them"), "{e:#}");
     assert_eq!(sql_count(&store, "select count(*) from workspaces"), 0);
 }
 
 #[test]
-fn an_account_the_app_made_first_gives_way_when_nothing_names_it() {
+fn an_unused_earlier_account_stays_when_its_binding_moves() {
     let t = Temp::new("earlier");
     let s = sample();
     let store = t.store();
     let token = format!("local|{}", store.device());
     let earlier = earlier_account(&store, &token);
     let before = binding_row(&store, &token);
+    let person = store.read(|r| r.get(Table::Users, &earlier)).unwrap();
+    let earlier_ops: Vec<_> = store.ops_since(0, 1000).unwrap().0.into_iter().filter(|o| o.id == earlier).collect();
     let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
     assert_eq!(report.replaced.as_deref(), Some(earlier.as_str()));
     store
         .read(|r| {
-            assert!(r.get(Table::Users, &earlier)?.is_none());
+            assert_eq!(r.get(Table::Users, &earlier)?, person);
             assert_eq!(sign_in::bound_user(r, &token)?, Binding::Bound { user_id: s.me.clone(), via: Via::Import });
             assert!(r.get(Table::Users, &s.me)?.unwrap().get("tokenIdentifier").is_none());
             Ok(())
@@ -674,6 +676,41 @@ fn an_account_the_app_made_first_gives_way_when_nothing_names_it() {
     assert_eq!(sql_count(&store, "select count(*) from deviceSignIns"), 1);
     assert_ne!(after["_id"], before["_id"]);
     assert!(after["_creationTime"].as_f64().unwrap() > before["_creationTime"].as_f64().unwrap());
+    let after_ops: Vec<_> = store.ops_since(0, 1000).unwrap().0.into_iter().filter(|o| o.id == earlier).collect();
+    assert_eq!(after_ops, earlier_ops);
+    assert!(report.to_string().contains("the account was kept"));
+}
+
+#[test]
+fn a_synced_person_carrying_this_devices_token_cannot_take_the_binding() {
+    for ensured in [false, true] {
+        let t = Temp::new("synced-token");
+        let s = sample();
+        let store = t.store();
+        let token = format!("local|{}", store.device());
+        let earlier = ensured.then(|| earlier_account(&store, &token));
+        arrived_by_sync(
+            &store,
+            Table::Users,
+            &s.me,
+            json!({ "email": "verify@atlas.test", "name": "From sync", "tokenIdentifier": token }),
+        );
+        let before = store.ops_since(0, 1000).unwrap();
+        let binding = store.read(|r| sign_in::bound_user(r, &token)).unwrap();
+        let person = store.read(|r| r.get(Table::Users, &s.me)).unwrap();
+        let error = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{error:#}").contains("this device does not sign in as them"), "{error:#}");
+        assert_eq!(store.ops_since(0, 1000).unwrap(), before);
+        assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), binding);
+        assert_eq!(store.read(|r| r.get(Table::Users, &s.me)).unwrap(), person);
+        for table in ["workspaces", "importedRows", "importedFiles"] {
+            assert_eq!(sql_count(&store, &format!("select count(*) from {table}")), 0);
+        }
+        assert_eq!(sql_count(&store, "select count(*) from users"), if ensured { 2 } else { 1 });
+        if let Some(earlier) = earlier {
+            assert!(store.read(|r| r.get(Table::Users, &earlier)).unwrap().is_some());
+        }
+    }
 }
 
 #[test]
@@ -728,24 +765,30 @@ fn an_export_can_never_supply_a_device_sign_in_binding() {
         for table in ["deviceSignIns", "importedRows", "importedFiles", "users", "workspaces", "ops"] {
             assert_eq!(sql_count(&store, &format!("select count(*) from {table}")), 0);
         }
-        assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), Binding::Empty);
+        assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), Binding::Unbound);
     }
 }
 
 #[test]
-fn a_second_workspace_binds_the_person_a_legacy_import_signed_in_as() {
+fn a_second_workspace_keeps_the_binding_adopted_from_a_legacy_import() {
     let t = Temp::new("legacy-import");
     let a = sample();
     let store = t.store();
     let token = format!("local|{}", store.device());
-    // A database from before bindings: its first import patched the person's tokenIdentifier.
+    // A database from before bindings: its first import kept the exported person, then patched
+    // their tokenIdentifier locally. The upgrade adopts that local change once.
     store
         .write(|w| {
-            let doc = json!({ "email": "verify@atlas.test", "name": "Verify Owner", "tokenIdentifier": token });
-            w.conn().execute(
-                "insert into users (id, created, doc) values (?1, ?2, ?3)",
-                params![a.me, 1793927224000.0, doc.to_string()],
+            w.conn().execute_batch(
+                "drop table deviceSignIns; delete from migrations where name = 'deviceSignIns/001-table';",
             )?;
+            Ok(())
+        })
+        .unwrap();
+    arrived_by_sync(&store, Table::Users, &a.me, json!({ "email": "verify@atlas.test", "name": "Verify Owner" }));
+    store
+        .write(|w| {
+            w.patch(Table::Users, &a.me, json!({ "tokenIdentifier": token }).as_object().unwrap().clone())?;
             let doc = json!({ "name": "First workspace" });
             w.conn().execute(
                 "insert into workspaces (id, created, doc) values (?1, ?2, ?3)",
@@ -754,8 +797,14 @@ fn a_second_workspace_binds_the_person_a_legacy_import_signed_in_as() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), Binding::Empty);
     let before = store.read(|r| r.get(Table::Users, &a.me)).unwrap();
+    drop(store);
+    let store = t.store();
+    let adopted = binding_row(&store, &token);
+    assert_eq!(
+        store.read(|r| sign_in::bound_user(r, &token)).unwrap(),
+        Binding::Bound { user_id: a.me.clone(), via: Via::Ensure }
+    );
     let b = sample_of(a.me.clone(), a.bea.clone());
     let report = import(&store, &t.file(&b.lines), "verify@atlas.test").unwrap();
     assert_eq!(report.me, a.me);
@@ -764,16 +813,17 @@ fn a_second_workspace_binds_the_person_a_legacy_import_signed_in_as() {
     store
         .read(|r| {
             assert_eq!(r.get(Table::Users, &a.me)?, before);
-            assert_eq!(sign_in::bound_user(r, &token)?, Binding::Bound { user_id: a.me, via: Via::Import });
+            assert_eq!(sign_in::bound_user(r, &token)?, Binding::Bound { user_id: a.me, via: Via::Ensure });
             assert_eq!(r.count(Table::DeviceSignIns, &[])?, 1);
             assert_eq!(r.count(Table::Workspaces, &[])?, 2);
             Ok(())
         })
         .unwrap();
+    assert_eq!(binding_row(&store, &token), adopted);
 }
 
 #[test]
-fn an_unused_legacy_account_gives_way_without_a_binding() {
+fn an_unbound_users_token_is_not_an_earlier_account() {
     let t = Temp::new("legacy-earlier");
     let s = sample();
     let store = t.store();
@@ -783,12 +833,12 @@ fn an_unused_legacy_account_gives_way_without_a_binding() {
             w.insert(Table::Users, json!({ "tokenIdentifier": token, "name": "rohit" }).as_object().unwrap().clone())
         })
         .unwrap();
-    assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), Binding::Empty);
+    assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), Binding::Unbound);
     let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
-    assert_eq!(report.replaced, Some(earlier.clone()));
+    assert_eq!(report.replaced, None);
     store
         .read(|r| {
-            assert!(r.get(Table::Users, &earlier)?.is_none());
+            assert!(r.get(Table::Users, &earlier)?.is_some());
             assert_eq!(sign_in::bound_user(r, &token)?, Binding::Bound { user_id: s.me, via: Via::Import });
             Ok(())
         })

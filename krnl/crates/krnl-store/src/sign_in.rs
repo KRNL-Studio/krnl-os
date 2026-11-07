@@ -1,8 +1,10 @@
 //! Who this device signs in as, kept in its own local table. A synced person's tokenIdentifier
-//! cannot change a binding. Only an account made by users:ensure may give way to another person.
+//! cannot change a binding. Only an ensure binding, including one adopted at the upgrade, may
+//! give way to another person.
 
 use anyhow::{bail, Result};
-use krnl_core::Table;
+use krnl_core::{new_id, Hlc, Table};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -17,17 +19,15 @@ pub enum Via {
     Sync,
 }
 
-/// A token's binding, or whether the old users.tokenIdentifier lookup may still be used.
+/// The person this token signs in as, if this device has bound it to one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Binding {
     Bound {
         user_id: String,
         via: Via,
     },
-    /// This token has no binding, but the database has others. No legacy lookup is allowed.
+    /// This token has no binding on this device.
     Unbound,
-    /// The database has no bindings at all, as on a database from before bindings.
-    Empty,
 }
 
 #[derive(Deserialize)]
@@ -45,16 +45,50 @@ fn row(r: &Read, token: &str) -> Result<Option<Row>> {
         .transpose()
 }
 
-/// The person bound to `token`, or whether this database has begun keeping bindings at all.
+/// The person bound to `token`. A person's synced fields never choose who signs in.
 pub fn bound_user(r: &Read, token: &str) -> Result<Binding> {
     if let Some(row) = row(r, token)? {
         return Ok(Binding::Bound { user_id: row.user_id, via: row.via });
     }
-    Ok(if r.count(Table::DeviceSignIns, &[])? == 0 { Binding::Empty } else { Binding::Unbound })
+    Ok(Binding::Unbound)
+}
+
+/// Adopt locally written, unique tokens once, when an existing database gains bindings. The
+/// migration's transaction owns these writes; a store and its clock have not been opened yet.
+pub(crate) fn adopt(conn: &Connection, migration: &str, existing: bool) -> Result<()> {
+    if migration != "deviceSignIns/001-table" || !existing {
+        return Ok(());
+    }
+    let device: Option<String> =
+        conn.query_row("select value from meta where key = 'device'", [], |r| r.get(0)).optional()?;
+    let Some(device) = device.and_then(|d| u64::from_str_radix(&d, 16).ok()) else { return Ok(()) };
+    let mut tokens = conn.prepare(
+        "select u.id, u.doc ->> '$.tokenIdentifier',
+                (select hlc from ops where tbl = ?1 and id = u.id and field = 'tokenIdentifier'
+                 order by hlc desc limit 1)
+         from users u where json_type(u.doc, '$.tokenIdentifier') = 'text'
+         and (select count(*) from users other
+              where other.doc ->> '$.tokenIdentifier' = u.doc ->> '$.tokenIdentifier') = 1",
+    )?;
+    let rows = tokens.query_map([Table::Users.number()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+    })?;
+    for row in rows {
+        let (user_id, token, hlc) = row?;
+        if hlc.as_deref().and_then(Hlc::decode).is_none_or(|h| h.device != device) {
+            continue;
+        }
+        let doc = json!({ "tokenIdentifier": token, "userId": user_id, "via": Via::Ensure });
+        conn.execute(
+            "insert into deviceSignIns (id, created, doc) values (?1, ?2, ?3)",
+            rusqlite::params![new_id(Table::DeviceSignIns), crate::now_ms(), doc.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Bind this token to a person. The same person keeps their binding as it was; only a binding
-/// made by users:ensure may be replaced, with a new row and creation time.
+/// via ensure may be replaced, with a new row and creation time.
 pub fn bind(w: &Write, token: &str, user_id: &str, via: Via) -> Result<()> {
     if let Some(row) = row(w, token)? {
         if row.user_id == user_id {
@@ -74,7 +108,6 @@ pub fn bind(w: &Write, token: &str, user_id: &str, via: Via) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{temp_db, Doc, Op, Store, TOMBSTONE};
-    use krnl_core::{new_id, Hlc};
 
     fn store(name: &str) -> Store {
         Store::open(&temp_db(name), &[9u8; 32]).unwrap()
@@ -105,11 +138,120 @@ mod tests {
     }
 
     #[test]
-    fn no_bindings_and_only_other_bindings_are_different() {
+    fn a_missing_binding_is_unbound_with_or_without_other_bindings() {
         let store = store("unbound-user");
-        assert_eq!(store.read(|r| bound_user(r, "local|one")).unwrap(), Binding::Empty);
+        assert_eq!(store.read(|r| bound_user(r, "local|one")).unwrap(), Binding::Unbound);
         store.write(|w| bind(w, "local|two", &new_id(Table::Users), Via::Ensure)).unwrap();
         assert_eq!(store.read(|r| bound_user(r, "local|one")).unwrap(), Binding::Unbound);
+    }
+
+    #[test]
+    fn an_upgrade_adopts_all_unique_locally_written_tokens_once() {
+        let path = temp_db("adopt-sign-ins");
+        let key = [9u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        let token = format!("local|{}", store.device());
+        let (a, b, remote, overwritten, missing) = store
+            .write(|w| {
+                w.conn().execute_batch(
+                    "drop table deviceSignIns;
+                 delete from migrations where name = 'deviceSignIns/001-table';",
+                )?;
+                let person = |token: &str| {
+                    w.insert(Table::Users, json!({ "tokenIdentifier": token }).as_object().unwrap().clone())
+                };
+                let a = person(&token)?;
+                let b = person("test|bea")?;
+                person("test|duplicated")?;
+                person("test|duplicated")?;
+                let overwritten = person("test|overwritten")?;
+                let missing = person("test|no-log")?;
+                w.conn().execute(
+                    "delete from ops where tbl = ?1 and id = ?2 and field = 'tokenIdentifier'",
+                    rusqlite::params![Table::Users.number(), missing],
+                )?;
+                let newest: String = w.conn().query_row("select max(hlc) from ops", [], |r| r.get(0))?;
+                let clock = Hlc { millis: Hlc::decode(&newest).unwrap().millis + 1, counter: 0, device: 42 };
+                let remote = new_id(Table::Users);
+                let changes = [
+                    (overwritten.as_str(), "tokenIdentifier", json!("test|overwritten")),
+                    (remote.as_str(), "_creationTime", json!(1)),
+                    (remote.as_str(), "tokenIdentifier", json!("test|remote")),
+                ];
+                let ops: Vec<_> = changes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, (id, field, value))| Op {
+                        hlc: Hlc { counter: n as u32, ..clock }.encode(),
+                        table: Table::Users.number(),
+                        id: id.into(),
+                        field: field.into(),
+                        value: Some(value),
+                    })
+                    .collect();
+                w.apply(&ops)?;
+                // A later local change to another field does not make the remote token ours.
+                w.patch(Table::Users, &remote, json!({ "name": "From elsewhere" }).as_object().unwrap().clone())?;
+                // This arrived last, but its older HLC must not hide the local writer of A's token.
+                w.apply(&[Op {
+                    hlc: Hlc { millis: 1, counter: 0, device: 42 }.encode(),
+                    table: Table::Users.number(),
+                    id: a.clone(),
+                    field: "tokenIdentifier".into(),
+                    value: Some(json!("test|older")),
+                }])?;
+                Ok((a, b, remote, overwritten, missing))
+            })
+            .unwrap();
+        let before = store.ops_since(0, 1000).unwrap();
+        assert!(before
+            .0
+            .iter()
+            .any(|op| op.id == remote && op.field == "tokenIdentifier" && Hlc::decode(&op.hlc).unwrap().device == 42));
+        let users_before = store
+            .read(|r| {
+                [&a, &b, &remote, &overwritten, &missing]
+                    .into_iter()
+                    .map(|id| r.get(Table::Users, id))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path, &key).unwrap();
+        store
+            .read(|r| {
+                assert_eq!(bound_user(r, &token)?, Binding::Bound { user_id: a.clone(), via: Via::Ensure });
+                assert_eq!(bound_user(r, "test|bea")?, Binding::Bound { user_id: b.clone(), via: Via::Ensure });
+                for token in ["test|duplicated", "test|remote", "test|overwritten", "test|no-log"] {
+                    assert_eq!(bound_user(r, token)?, Binding::Unbound, "{token}");
+                }
+                assert_eq!(r.count(Table::DeviceSignIns, &[])?, 2);
+                let users = [&a, &b, &remote, &overwritten, &missing]
+                    .into_iter()
+                    .map(|id| r.get(Table::Users, id))
+                    .collect::<Result<Vec<_>>>()?;
+                assert_eq!(users, users_before);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.ops_since(0, 1000).unwrap(), before);
+        let first = binding_row(&store, &token);
+        let second = binding_row(&store, "test|bea");
+        store
+            .write(|w| {
+                w.insert(
+                    Table::Users,
+                    json!({ "tokenIdentifier": "test|after-upgrade" }).as_object().unwrap().clone(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(binding_row(&store, &token), first);
+        assert_eq!(binding_row(&store, "test|bea"), second);
+        assert_eq!(store.read(|r| bound_user(r, "test|after-upgrade")).unwrap(), Binding::Unbound);
     }
 
     #[test]
