@@ -39,6 +39,7 @@ tables! {
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
     ClientErrors = 10200 => "clientErrors",
+    DeviceSignIns = 41000 => "deviceSignIns",
     Docs = 10005 => "docs",
     ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
@@ -74,6 +75,7 @@ impl Table {
         !matches!(
             self,
             Table::ScheduledFunctions
+                | Table::DeviceSignIns
                 | Table::ErrorDigests
                 | Table::HistoryItems
                 | Table::HistoryMessages
@@ -88,9 +90,10 @@ impl Table {
 
     /// Whether its rows stay on this device: never in the change log, so never sent to another
     /// device, and never taken from one. The functions this device has scheduled are its own to run:
-    /// a copy on a second device would run each of them twice.
+    /// a copy on a second device would run each of them twice. Who this device signs in as is its
+    /// own choice too: a row from another device must never change it.
     pub fn is_local(self) -> bool {
-        matches!(self, Table::ScheduledFunctions)
+        matches!(self, Table::ScheduledFunctions | Table::DeviceSignIns)
     }
 
     pub fn number(self) -> u32 {
