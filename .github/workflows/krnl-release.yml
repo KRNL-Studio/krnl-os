@@ -3,8 +3,9 @@ name: Desktop release
 # Builds the desktop app's packages: a .deb and an AppImage for Linux, and one .dmg for Macs with
 # Apple silicon or Intel. Then it installs each package on a clean runner, opens the app on a new
 # database, waits for its window's first answer and keeps a picture of the window
-# (krnl/tools/smoke.mjs --installed). The .dmg is signed ad hoc, not by a developer, and is not
-# notarised: that waits for an Apple Developer account (GATE-APPLE). The update jobs check that an
+# (krnl/tools/smoke.mjs --installed). The Mac app and its .dmg are signed with the Developer ID and
+# notarised by Apple in a job of their own (apple, below), when this repository has the Developer ID's
+# secrets; without them they stay signed ad hoc. The update jobs check that an
 # installed app updates itself from a signed release and refuses one signed with another key
 # (krnl/tools/update-test.sh).
 #
@@ -221,6 +222,135 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The Mac app and its .dmg signed with the Developer ID and notarised by Apple (GATE-APPLE), so a Mac
+  # opens them without a warning. In a job of its own for the reason the release key is (see sign,
+  # below): the certificate's key could sign anything as KRNL Studio, so it never reaches a job where
+  # build scripts or the bundler run. This job runs only Apple's own tools on the built packages.
+  # With no Developer ID in this repository's secrets (a fork's pull request has none) it signs nothing
+  # and passes the build's ad hoc packages on.
+  #   APPLE_CERTIFICATE           the Developer ID Application certificate and key, a .p12 in base64
+  #   APPLE_CERTIFICATE_PASSWORD  the .p12's password
+  #   APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_PRIVATE_KEY
+  #                               an App Store Connect API key (its ID, issuer and .p8), for notarytool
+  apple:
+    name: sign and notarise (mac)
+    needs: mac
+    runs-on: blacksmith-6vcpu-macos-15
+    # The packages every later job takes, by ID: this job's when it signed, else the build's.
+    outputs:
+      packages: ${{ steps.signed.outputs.artifact-id || needs.mac.outputs.packages }}
+    steps:
+      - name: Is there a Developer ID?
+        id: has
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+        run: |
+          if [ -n "$CERT" ]; then echo "id=1" >> "$GITHUB_OUTPUT"
+          else echo "no Developer ID in this repository's secrets: the Mac packages stay signed ad hoc (GATE-APPLE)"; fi
+      - name: Check the build's artifact ID is one ID
+        if: steps.has.outputs.id
+        env:
+          MAC: ${{ needs.mac.outputs.packages }}
+        run: '[[ "$MAC" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: ''$MAC''"; exit 1; }'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.has.outputs.id
+        with:
+          artifact-ids: ${{ needs.mac.outputs.packages }}
+          path: built
+          merge-multiple: true
+      # A keychain of this job's own, with a random password, holding only the Developer ID.
+      - name: Put the Developer ID in a keychain of this job's own
+        if: steps.has.outputs.id
+        id: keychain
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/developer-id.keychain-db"
+          kp=$(openssl rand -hex 24)
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          umask 077
+          printf %s "$CERT" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kp" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p')
+          [ "$(printf '%s\n' "$identity" | grep -c .)" = 1 ] || { echo "expected one Developer ID Application identity in the .p12"; exit 1; }
+          echo "signing as $identity"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "keychain=$kc" >> "$GITHUB_OUTPUT"
+      - name: Sign the app, notarise it and staple the ticket to it
+        if: steps.has.outputs.id
+        env:
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$API_PRIVATE_KEY" > "$RUNNER_TEMP/notary.p8"
+          umask 022
+          # notarytool waits for Apple's answer; a rejection prints Apple's log of why.
+          notarise() {
+            out=$(xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" \
+              --wait --timeout 45m --output-format json) || true
+            echo "$out"
+            id=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+            status=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
+            if [ "$status" != Accepted ]; then
+              [ -n "$id" ] && xcrun notarytool log "$id" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" || true
+              echo "Apple did not accept $1: ${status:-no answer}"; exit 1
+            fi
+          }
+          dmg=$(find built -name '*.dmg')
+          [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/built-dmg" "$dmg"
+          name=$(basename "$(ls -d "$RUNNER_TEMP"/built-dmg/*.app)")
+          mkdir -p "$RUNNER_TEMP/stage"
+          ditto "$RUNNER_TEMP/built-dmg/$name" "$RUNNER_TEMP/stage/$name"
+          hdiutil detach "$RUNNER_TEMP/built-dmg"
+          app="$RUNNER_TEMP/stage/$name"
+          # The hardened runtime and a secure timestamp, which notarisation requires; every piece of
+          # code inside the app is signed too.
+          codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/app.zip"
+          notarise "$RUNNER_TEMP/app.zip"
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          # The .dmg again, around the signed app, signed, notarised and stapled itself.
+          ln -s /Applications "$RUNNER_TEMP/stage/Applications"
+          mkdir -p signed/dmg signed/macos
+          out="signed/dmg/$(basename "$dmg")"
+          hdiutil create -volname "${name%.app}" -srcfolder "$RUNNER_TEMP/stage" -fs HFS+ -format UDZO -ov "$out"
+          codesign --force --timestamp --sign "$IDENTITY" "$out"
+          notarise "$out"
+          xcrun stapler staple "$out"
+          xcrun stapler validate "$out"
+          # The update package from the same signed app, one gzip member as the bundler makes it, with
+          # no AppleDouble files.
+          (cd "$RUNNER_TEMP/stage" && COPYFILE_DISABLE=1 tar -czf "$GITHUB_WORKSPACE/signed/macos/$name.tar.gz" "$name")
+          rm -f "$RUNNER_TEMP/notary.p8"
+          find signed -type f
+      - name: Remove the keychain
+        if: always() && steps.keychain.outputs.keychain
+        env:
+          KC: ${{ steps.keychain.outputs.keychain }}
+        run: security delete-keychain "$KC"; rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.has.outputs.id
+        id: signed
+        with:
+          name: mac-packages-signed
+          path: |
+            signed/dmg/*.dmg
+            signed/macos/*.app.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
   # Each Linux package on a clean runner. The test installs only what it runs the app in (a private
   # D-Bus session, a throwaway keyring, Xvfb and ImageMagick for the picture); the .deb brings the
   # app's own libraries, and the AppImage carries them. Blacksmith's runners, as GitHub's own Linux
@@ -299,7 +429,7 @@ jobs:
   # code a real Intel Mac runs, translated, which checks the half is there, is built for Intel and opens.
   open-mac:
     name: open (dmg, ${{ matrix.arch }})
-    needs: mac
+    needs: apple
     strategy:
       fail-fast: false
       matrix:
@@ -317,14 +447,14 @@ jobs:
       # comma-separated list, and a build's own code could make its output name two artifacts.
       - name: Check each artifact ID is one ID
         env:
-          MAC: ${{ needs.mac.outputs.packages }}
+          MAC: ${{ needs.apple.outputs.packages }}
         run: |
           for id in "$MAC"; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
           done
       - uses: actions/download-artifact@v4
         with:
-          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
+          artifact-ids: ${{ needs.apple.outputs.packages || 'none' }}
           path: packages
           merge-multiple: true
       - name: Install the .dmg into Applications
@@ -363,6 +493,15 @@ jobs:
           echo "this Mac: $(uname -m); the app holds: $(lipo -archs "$app/Contents/MacOS/$exe")"
           codesign --verify --deep --strict "$app"
           codesign -dv "$app" 2>&1
+          # Signed with the Developer ID (the apple job had one): notarised, its ticket stapled, and
+          # Gatekeeper lets it open, as on a Mac that downloaded it.
+          if codesign -dv "$app" 2>&1 | grep -q '^Authority=Developer ID Application'; then
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+            echo "Gatekeeper accepts the app: signed with the Developer ID and notarised"
+          else
+            echo "the app is signed ad hoc (no Developer ID in this repository's secrets)"
+          fi
           bin="$app/Contents/MacOS/$exe"
           if [ "$ARCH" = x86_64 ]; then
             # Rosetta, if this Mac lacks it (its license is Apple's usual one for Rosetta).
@@ -460,7 +599,7 @@ jobs:
   sign:
     name: sign
     if: startsWith(github.ref, 'refs/tags/app-v')
-    needs: [linux, mac, open-linux, open-mac, update-linux, update-mac]
+    needs: [linux, mac, apple, open-linux, open-mac, update-linux, update-mac]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # The signatures' artifact by ID, for publish.
     outputs:
@@ -476,7 +615,7 @@ jobs:
       - name: Check each artifact ID is one ID
         env:
           LINUX: ${{ needs.linux.outputs.packages }}
-          MAC: ${{ needs.mac.outputs.packages }}
+          MAC: ${{ needs.apple.outputs.packages }}
         run: |
           for id in "$LINUX" "$MAC"; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
@@ -488,7 +627,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
+          artifact-ids: ${{ needs.apple.outputs.packages || 'none' }}
           path: packages/mac
           merge-multiple: true
       - name: Check the packages are this version's four, and nothing else
@@ -529,7 +668,7 @@ jobs:
   publish:
     name: publish (prerelease)
     if: startsWith(github.ref, 'refs/tags/app-v')
-    needs: [linux, mac, open-linux, open-mac, update-linux, update-mac, sign]
+    needs: [linux, mac, apple, open-linux, open-mac, update-linux, update-mac, sign]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -548,7 +687,7 @@ jobs:
       - name: Check each artifact ID is one ID
         env:
           LINUX: ${{ needs.linux.outputs.packages }}
-          MAC: ${{ needs.mac.outputs.packages }}
+          MAC: ${{ needs.apple.outputs.packages }}
           SIGNATURES: ${{ needs.sign.outputs.signatures }}
         run: |
           for id in "$LINUX" "$MAC" "$SIGNATURES"; do
@@ -561,7 +700,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
-          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
+          artifact-ids: ${{ needs.apple.outputs.packages || 'none' }}
           path: packages/mac
           merge-multiple: true
       # Each signature beside its package.
