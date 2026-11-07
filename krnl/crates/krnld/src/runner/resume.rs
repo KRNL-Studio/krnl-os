@@ -20,7 +20,6 @@ use super::{Config, Hub, Preset, Run};
 const RESUME_FAIL_MS: f64 = 30_000.0;
 
 // TS: atlas-runner.mjs RESUME_FAIL_MS
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) fn resume_fail_ms() -> f64 {
     resume_fail_value(std::env::var("ATLAS_RUNNER_RESUME_FAIL_MS").ok().as_deref())
 }
@@ -120,14 +119,12 @@ fn after_gap(text: &str, words: &[&str]) -> bool {
 }
 
 #[derive(Debug, Default)]
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) struct SessionEnv {
     pub claude_config_dir: Option<String>,
     pub codex_home: Option<String>,
 }
 
 impl SessionEnv {
-    #[allow(dead_code, reason = "launch, not ported yet, is its caller")]
     pub(super) fn from_env() -> Self {
         Self {
             claude_config_dir: std::env::var("CLAUDE_CONFIG_DIR").ok(),
@@ -366,7 +363,6 @@ pub(super) async fn session_open(home: &Path, id: &str) -> bool {
 }
 
 // TS: atlas-runner.mjs codexSessionOf
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) fn codex_session_of(
     home: &Path,
     env: &SessionEnv,
@@ -421,7 +417,6 @@ pub(super) fn codex_session_of(
 }
 
 // TS: atlas-runner.mjs resumeFailed
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) async fn resume_failed(hub: &Hub, run: &Run, ring: &str) -> bool {
     let answer = hub.api("run_update", &serde_json::json!({ "id": run.id })).await.ok();
     resume_failed_reply(answer.as_ref(), ring)
@@ -462,14 +457,12 @@ pub(super) fn codex_resume(cmd: &[String], id: &str) -> Vec<String> {
 }
 
 #[derive(Debug, Default)]
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) struct Attempt {
     pub fresh: bool,
     pub note: Option<String>,
 }
 
 #[derive(Debug)]
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) struct Session {
     pub preset: Option<Preset>,
     pub id: Option<String>,
@@ -478,7 +471,6 @@ pub(super) struct Session {
 }
 
 #[derive(Debug)]
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) struct SessionPlan {
     pub cmd: Vec<String>,
     pub cwd: PathBuf,
@@ -486,7 +478,6 @@ pub(super) struct SessionPlan {
 }
 
 // TS: atlas-runner.mjs sessionFor
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) async fn session_for(
     cfg: &Config,
     home: &Path,

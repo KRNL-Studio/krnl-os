@@ -24,4 +24,4 @@ pub mod ssh;
 #[cfg(unix)]
 pub mod update;
 
-pub use session::Command;
+pub use session::{Command, Tap};

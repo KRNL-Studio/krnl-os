@@ -23,7 +23,7 @@ use super::{Claim, Config, Hub, Preset, Run};
 use crate::daemon::Daemon;
 use crate::protocol::{Kind, RunRef, Signal, State};
 use crate::session::Session;
-use crate::Command;
+use crate::{Command, Tap};
 
 /// Why a run is stopped (TS: `entry.killed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,9 +52,20 @@ pub type Launch = Pin<Box<dyn Future<Output = anyhow::Result<Started>> + Send>>;
 /// before anything started: the loop reports it as failed, with the error as its tail.
 pub trait Launcher: Send + Sync {
     fn launch(&self, hub: Arc<Hub>, run: Run, claim: Claim) -> Launch;
+
+    /// Keeps krnld from being replaced while a run is claimed, started and reported, until it is
+    /// dropped (`Daemon::work`). None while krnld is being replaced: no run is claimed then (TS:
+    /// cycle claims nothing while a kit is going in).
+    fn work(&self) -> Option<Box<dyn Send>> {
+        Some(Box::new(()))
+    }
+
+    /// TS: shutdown's `stopping`, as the launcher sees it: a run whose conversation could not be
+    /// resumed is not started again.
+    fn stop(&self) {}
 }
 
-/// The launcher until `launch` is ported: every run is refused.
+/// A launcher that refuses every run, as krnld did before `launch` was ported.
 pub struct Unported;
 
 impl Launcher for Unported {
@@ -126,7 +137,6 @@ impl Hub {
 
 // TS: atlas-runner.mjs RING_BYTES
 const RING_BYTES: usize = 32768;
-const OUTPUT_CHUNK: usize = 65_536;
 const CHECK_EVERY: Duration = Duration::from_millis(200);
 
 struct LaunchTiming {
@@ -192,6 +202,14 @@ impl Launcher for PtyLauncher {
     fn launch(&self, hub: Arc<Hub>, run: Run, claim: Claim) -> Launch {
         launch(self.inner.clone(), hub, run, claim, Attempt::default())
     }
+
+    fn work(&self) -> Option<Box<dyn Send>> {
+        self.inner.daemon.work().ok().map(|w| Box::new(w) as Box<dyn Send>)
+    }
+
+    fn stop(&self) {
+        PtyLauncher::stop(self);
+    }
 }
 
 struct Entry {
@@ -202,11 +220,13 @@ struct Entry {
     session: Mutex<resume::Session>,
     started: f64,
     owner: Weak<LaunchState>,
+    /// TS: entry.ring, the last output, kept in memory from the terminal as it prints (`Tap`),
+    /// not read back from the session's log, so a full disk cannot keep it out of the report.
+    ring: Arc<Mutex<String>>,
     state: Mutex<EntryState>,
 }
 
 struct EntryState {
-    ring: String,
     last_tail: String,
     last_sent: f64,
     killed: Option<Stop>,
@@ -257,6 +277,10 @@ fn kill(entry: &Entry, signal: Signal, done: bool) {
     }
 }
 
+/// The shell that gives a run its standard input, which a terminal session cannot (TS writes the
+/// prompt to the child's stdin pipe).
+const SHELL: &str = "/bin/sh";
+
 struct StdinFile(Option<PathBuf>);
 
 impl Drop for StdinFile {
@@ -273,6 +297,11 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
         let root = scratch(cfg);
         tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
         let path = root.join(format!("{}.stdin", scratch_name(&run.id)));
+        // One left by a krnld that stopped mid-run would make every later start of this run fail.
+        match tokio::fs::remove_file(&path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).await?;
         let guard = StdinFile(Some(path));
         file.write_all(text.as_bytes()).await?;
@@ -285,7 +314,9 @@ async fn stdin_plan(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<(Plan, 
     };
     args.push(p.file.clone());
     args.extend(p.args.clone());
-    Ok((Plan { file: "sh".into(), args, stdin: None }, stdin))
+    // The shell by its full path: a PATH lookup could find a relative entry's `sh` in the run's
+    // own folder (a repository's bin/sh) and hand it the run's token.
+    Ok((Plan { file: SHELL.into(), args, stdin: None }, stdin))
 }
 
 // TS: atlas-runner.mjs launch
@@ -320,6 +351,21 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             Some(Preset::Codex) => Kind::Codex,
             None => Kind::Shell,
         };
+        let ring = prepared
+            .session
+            .note
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, |s| format!("[atlas-runner] {s}\n"));
+        let ring = Arc::new(Mutex::new(ring));
+        let soak = ring.clone();
+        // TS: atlas-runner.mjs launch.soak. Config has no verbose flag, so there is no separate
+        // stderr echo of the terminal's output.
+        let tap = Tap(Arc::new(move |bytes: &[u8]| {
+            let mut ring = lock(&soak);
+            ring.push_str(&String::from_utf8_lossy(bytes));
+            *ring = js_slice_end(&ring, RING_BYTES);
+        }));
         let command = Command {
             kind,
             program: processes.file.clone(),
@@ -332,17 +378,12 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             key: None,
             cols: 200,
             rows: 50,
+            tap: Some(tap),
         };
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
         let child =
             owner.daemon.spawn(command).map_err(|e| anyhow::anyhow!("could not start {}: {}", p.file, e.message))?;
         processes.set_pid(child.view().pid);
-        let ring = prepared
-            .session
-            .note
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .map_or_else(String::new, |s| format!("[atlas-runner] {s}\n"));
         let started = now_ms();
         let entry = Arc::new(Entry {
             run: run.clone(),
@@ -352,8 +393,8 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             session: Mutex::new(prepared.session),
             started,
             owner: Arc::downgrade(&owner),
+            ring,
             state: Mutex::new(EntryState {
-                ring,
                 last_tail: String::new(),
                 last_sent: now_ms(),
                 killed: None,
@@ -386,37 +427,6 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
     })
 }
 
-// TS: atlas-runner.mjs launch.soak
-async fn soak(entry: Arc<Entry>) {
-    let mut from = 0;
-    loop {
-        loop {
-            match entry.child.read(from, OUTPUT_CHUNK) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    from += bytes.len() as u64;
-                    let mut state = lock(&entry.state);
-                    state.ring.push_str(&String::from_utf8_lossy(&bytes));
-                    state.ring = js_slice_end(&state.ring, RING_BYTES);
-                }
-                Ok(_) => break,
-                Err(_) => {
-                    from = entry.child.view().end;
-                    break;
-                }
-            }
-        }
-        let view = entry.child.view();
-        if view.state == State::Ended {
-            if from < view.end {
-                continue;
-            }
-            return;
-        }
-        // Config has no verbose flag, so there is no separate stderr echo of the PTY's merged output.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 // TS: atlas-runner.mjs launch.tailTimer
 async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
     let period = owner.timing.tail.min(owner.timing.beat);
@@ -428,7 +438,7 @@ async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
         if state.done {
             return;
         }
-        let tail = tail_of(&state.ring);
+        let tail = tail_of(&lock(&entry.ring));
         let fresh = !tail.is_empty() && tail != state.last_tail;
         if !fresh && now_ms() - state.last_sent < owner.timing.beat.as_secs_f64() * 1000.0 {
             continue;
@@ -483,7 +493,6 @@ fn minutes_text(minutes: f64) -> String {
 
 // TS: atlas-runner.mjs launch.end
 async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: Claim, cwd: PathBuf, stdin: StdinFile) {
-    let output = tokio::spawn(soak(entry.clone()));
     let tail_timer = tokio::spawn(tails(owner.clone(), hub.clone(), entry.clone()));
     let timed = entry.clone();
     let delay = timeout_delay(hub.cfg.timeout_minutes);
@@ -491,7 +500,19 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         tokio::time::sleep(delay).await;
         terminate(&timed, Stop::Timeout);
     });
-    // A session has no child.on('error') equivalent after a successful spawn.
+    // A session has no child.on('error') equivalent after a successful spawn. TS: the child's
+    // 'exit', which comes before its output has drained: a process left behind holding the
+    // terminal cannot turn a run that has finished into a timeout.
+    while !entry.child.exited() && entry.child.view().state != State::Ended {
+        tokio::time::sleep(CHECK_EVERY).await;
+    }
+    lock(&entry.state).done = true;
+    tail_timer.abort();
+    timeout.abort();
+    let _ = tail_timer.await;
+    let _ = timeout.await;
+    // TS: `await Promise.race([closed, sleep(1000)])`. The session ends once its last output has
+    // come, or after its own drain of a second; the tap has kept every byte by then.
     let exit = loop {
         let view = entry.child.view();
         if view.state == State::Ended {
@@ -499,19 +520,12 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         }
         tokio::time::sleep(CHECK_EVERY).await;
     };
-    lock(&entry.state).done = true;
-    tail_timer.abort();
-    timeout.abort();
-    let _ = tail_timer.await;
-    let _ = timeout.await;
-    // Session::view becomes Ended after its output drain; soak then reads its remaining kept bytes.
-    let _ = output.await;
     drop(stdin);
     let code = exit.as_ref().and_then(|e| e.code).map(|c| c as i32);
     let signal = exit.as_ref().and_then(|e| e.signal.as_deref()).unwrap_or("null");
     let resumed = lock(&entry.session).resumed;
     let killed = lock(&entry.state).killed;
-    let ring = lock(&entry.state).ring.clone();
+    let ring = lock(&entry.ring).clone();
     if resumed
         && killed.is_none()
         && !owner.stopping.load(Ordering::SeqCst)
@@ -563,13 +577,11 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
         .filter(|id| !id.is_empty())
         .filter(|id| resumed || preset.is_some_and(|preset| resume::has_session(&owner.home, &owner.env, preset, id)))
         .map(|id| serde_json::json!({ "id": id, "cwd": cwd.to_string_lossy() }));
-    if inside(&scratch(&hub.cfg).to_string_lossy(), &cwd.to_string_lossy()) {
+    if inside(scratch(&hub.cfg), &cwd) {
         touch(cwd).await;
     }
-    let (tail, killed) = {
-        let state = lock(&entry.state);
-        (tail_of(&state.ring), state.killed)
-    };
+    let tail = tail_of(&lock(&entry.ring));
+    let killed = lock(&entry.state).killed;
     let note = |text: &str| {
         if tail.is_empty() {
             format!("[atlas-runner] {text}")

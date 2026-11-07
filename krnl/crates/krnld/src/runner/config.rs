@@ -134,8 +134,9 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     if device.is_none() {
         bad.push("device must be a short name with no spaces or \"@\"".into());
     }
-    let kit = path.parent().unwrap_or(Path::new("/")).to_string_lossy();
-    let mcp = join(&[kit.as_ref(), "atlas-mcp.mjs"]);
+    // TS: MCP_PATH, beside atlas-runner.mjs. krnld has no kit folder of its own, so it is the
+    // installed kit's, ~/.atlas, wherever the config is.
+    let mcp = join(&[homedir().as_str(), ".atlas", "atlas-mcp.mjs"]);
     let node = resolve_command("node").unwrap_or_else(|| "node".into());
     let presets_for = RunPresets { mcp_path: mcp.clone(), node: node.clone(), level: Level::Edit };
     let chat_presets = RunPresets { mcp_path: mcp, node, level: Level::Chat };
@@ -445,8 +446,8 @@ mod tests {
         assert_eq!(c.presets.get("claude-code"), Some(&Preset::Claude));
         assert!(c.dirs.is_empty());
         assert_eq!((c.max_concurrent, c.timeout_minutes, c.auto_update), (1, 60.0, true));
-        // The MCP server a preset hands its CLI is the kit's, beside the config.
-        let mcp = format!("{}/atlas-mcp.mjs", t.0.display());
+        // The MCP server a preset hands its CLI is the installed kit's, not one beside the config.
+        let mcp = format!("{}/.atlas/atlas-mcp.mjs", homedir());
         assert!(c.agents[2].1.iter().any(|a| a.contains(&serde_json::to_string(&[&mcp]).unwrap())));
     }
 

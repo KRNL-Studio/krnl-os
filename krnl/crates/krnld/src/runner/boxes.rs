@@ -178,7 +178,9 @@ impl RunBox {
             return true;
         }
         // SAFETY: signal 0 probes a process group without changing it.
-        unsafe { libc::kill(-group, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+        let led =
+            unsafe { libc::kill(-group, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) };
+        led || !session_members(group).is_empty()
     }
 
     // TS: atlas-runner.mjs boxFor.signal
@@ -202,6 +204,10 @@ impl RunBox {
                 // TS has this window too: a group id handed out again could be signalled. The session's own signal never has it.
                 // SAFETY: a negative, non-zero pid addresses only that process group.
                 unsafe { libc::kill(-group, number) };
+                for other in session_groups(group).into_iter().filter(|g| *g != group) {
+                    // SAFETY: as above, for a group inside the run's terminal session.
+                    unsafe { libc::kill(-other, number) };
+                }
             }
         }
     }
@@ -213,6 +219,54 @@ impl RunBox {
             let _ = task.await;
         }
     }
+}
+
+// A run starts a terminal session of its own, which its process leads, so the session's id is that
+// process's id, as is the group's. A pipe's child (TS) keeps everything it starts in its group, but
+// in a terminal an interactive shell puts each job in a group of its own; those jobs are still in
+// the session, so a run is tracked and signalled by its session as well as its group.
+
+/// Every process in session `sid`.
+fn session_members(sid: i32) -> Vec<i32> {
+    // SAFETY: getsid(2) reads no memory of ours.
+    every_pid().into_iter().filter(|&pid| unsafe { libc::getsid(pid) } == sid).collect()
+}
+
+/// The process groups in session `sid`.
+fn session_groups(sid: i32) -> Vec<i32> {
+    let mut groups: Vec<i32> = session_members(sid)
+        .into_iter()
+        // SAFETY: getpgid(2) reads no memory of ours.
+        .map(|pid| unsafe { libc::getpgid(pid) })
+        .filter(|g| *g > 0)
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+#[cfg(target_os = "linux")]
+fn every_pid() -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn every_pid() -> Vec<i32> {
+    // SAFETY: with no buffer, proc_listallpids(3) only counts.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else { return Vec::new() };
+    let mut pids = vec![0i32; count + 64];
+    let size = i32::try_from(pids.len() * std::mem::size_of::<i32>()).unwrap_or(i32::MAX);
+    // SAFETY: the buffer holds `size` bytes, which is all proc_listallpids writes.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(n).unwrap_or(0).min(pids.len()));
+    pids
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn every_pid() -> Vec<i32> {
+    Vec::new()
 }
 
 // TS: atlas-runner.mjs reap

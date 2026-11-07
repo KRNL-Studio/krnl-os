@@ -6,7 +6,7 @@ use super::config::resolve_command;
 use super::Config;
 
 // TS: atlas-runner.mjs CMD_SAFE, /^[A-Za-z0-9_\-=+.,:@/\\]*$/
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
+#[cfg_attr(not(test), allow(dead_code, reason = "TS uses it only for a Windows .cmd shim, which krnld never starts"))]
 fn cmd_safe(text: &str) -> bool {
     text.bytes().all(|b| {
         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=' | b'+' | b'.' | b',' | b':' | b'@' | b'/' | b'\\')
@@ -14,7 +14,6 @@ fn cmd_safe(text: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) struct Plan {
     pub file: String,
     pub args: Vec<String>,
@@ -22,7 +21,6 @@ pub(super) struct Plan {
 }
 
 // TS: atlas-runner.mjs plan
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) fn plan(cfg: &Config, cmd: &[String], prompt: &str, agent: &str) -> anyhow::Result<Plan> {
     let quoted = serde_json::to_string(agent)?;
     let escaped = &quoted[1..quoted.len() - 1];
@@ -87,7 +85,6 @@ fn ansi_len(text: &[u8]) -> usize {
 }
 
 // TS: atlas-runner.mjs tailOf
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) fn tail_of(ring: &str) -> String {
     let mut clean = String::new();
     let mut at = 0;

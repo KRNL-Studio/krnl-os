@@ -1,7 +1,12 @@
 //! The device runner, ported from `hub/public/agent/atlas-runner.mjs` (KOB-184): it asks KRNL OS
-//! for runs addressed to this device's agents, claims them and starts them. This is its config,
-//! its calls to the hub, its claims and its loop. Starting a run (`launch`) and the live
-//! subscription are not ported yet (`unported!`). Kit updates are krnld's own self-update.
+//! for runs addressed to this device's agents, claims them, and starts each in a krnld terminal
+//! session (`PtyLauncher`), so a person can watch it, and reports how it ended. This is its
+//! config, its calls to the hub, its claims, its loop and `launch`. The live subscription and
+//! the Update button (`updateRequested`, KOB-246) are not ported yet (`unported!`): the loop
+//! polls, and kit updates are krnld's own self-update, which waits for the runs (`Daemon::work`).
+//!
+//! Nothing starts the runner on its own: a config in `~/.atlas/agent.json` is not enough. It
+//! would claim runs beside the atlas-runner already on the device, so it is started explicitly.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +41,8 @@ pub use api::{ApiError, Hub};
 pub use boxes::scopes_work;
 pub use config::{config_path, load_config, Config, Preset};
 pub use launch::{Active, Launch, Launcher, PtyLauncher, Report, Started, Stop, Unported};
+
+use cwd::sweep_scratch;
 
 /// A run the hub hands this device (runner_poll). `via` is the device's own agent that a named
 /// agent (Scout) runs as.
@@ -118,6 +125,16 @@ struct State {
     active: HashMap<String, Arc<dyn Active>>,
     /// TS: starting, runs being claimed or started that are not in `active` yet.
     starting: usize,
+    /// Runs claimed and handed to the launcher whose last report has not gone yet: those in
+    /// `active`, and those refused or ended whose report is still being sent (TS: `reporting`).
+    launched: usize,
+}
+
+impl State {
+    /// TS: `active.size + starting + reporting`, the work `once` and shutdown wait for.
+    fn busy(&self) -> usize {
+        self.starting + self.launched
+    }
 }
 
 /// One device's runner: its hub, the runs it has going, and how it starts them.
@@ -157,6 +174,25 @@ impl Runner {
     /// TS: shutdown's `stopping = true`. The loop ends at its next turn and claims nothing more.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.launcher.stop();
+    }
+
+    /// TS: atlas-runner.mjs shutdown. Claims nothing more, stops every run going, and waits for
+    /// their last reports, for at most twice the kill grace and 5 s more.
+    pub async fn shutdown(&self) {
+        if self.stopping() {
+            return;
+        }
+        self.stop();
+        let runs: Vec<_> = self.lock().active.values().cloned().collect();
+        tracing::info!("stopping {} run(s)", runs.len());
+        for run in runs {
+            run.terminate(Stop::Stopped);
+        }
+        let deadline = tokio::time::Instant::now() + 2 * boxes::KILL_GRACE + Duration::from_secs(5);
+        while self.lock().busy() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     fn stopping(&self) -> bool {
@@ -170,6 +206,11 @@ impl Runner {
     /// How many runs are going.
     pub fn active(&self) -> usize {
         self.lock().active.len()
+    }
+
+    /// How many runs are being claimed, started, run or reported.
+    pub fn busy(&self) -> usize {
+        self.lock().busy()
     }
 }
 

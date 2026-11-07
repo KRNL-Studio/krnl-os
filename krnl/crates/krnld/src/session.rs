@@ -70,6 +70,22 @@ pub struct Command {
     pub key: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// Hears the output as it comes, beside the log (`Tap`).
+    pub tap: Option<Tap>,
+}
+
+/// Output as the terminal prints it, for a caller that must keep some of it whatever happens to
+/// the log on disk: the runner keeps a run's tail from it, so a full disk never loses a report.
+/// It is called under the session's lock, so it must be quick and take none of the session's.
+#[derive(Clone)]
+pub struct Tap(pub Arc<TapFn>);
+
+pub type TapFn = dyn Fn(&[u8]) + Send + Sync;
+
+impl std::fmt::Debug for Tap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tap")
+    }
 }
 
 pub struct Session {
@@ -85,6 +101,7 @@ pub struct Session {
     /// Whether the session has ended and that is saved: until then it counts as running, so a
     /// krnld is not replaced between its process exiting and its exit being kept.
     settled: AtomicBool,
+    tap: Option<Tap>,
 }
 
 struct Pty {
@@ -185,6 +202,7 @@ impl Session {
             pty: Mutex::new(None),
             saving: Mutex::new(()),
             settled: AtomicBool::new(false),
+            tap: cmd.tap.clone(),
         });
         // Nothing has started yet, so a session that cannot be saved is refused cleanly.
         session.persist()?;
@@ -303,6 +321,7 @@ impl Session {
             pty: Mutex::new(None),
             saving: Mutex::new(()),
             settled: AtomicBool::new(true),
+            tap: None,
         });
         if cut_off {
             if let Err(e) = session.persist() {
@@ -364,6 +383,9 @@ impl Session {
         let mut inner = lock(&self.inner);
         if inner.view.state == State::Ended {
             return false;
+        }
+        if let Some(tap) = &self.tap {
+            (tap.0)(data);
         }
         let offset = inner.log.append(data);
         if let Some(screen) = inner.screen.as_mut() {
@@ -545,6 +567,12 @@ impl Session {
 
     pub fn running(&self) -> bool {
         lock(&self.pty).is_some()
+    }
+
+    /// Whether the process has exited. It is true before the session has ended, which waits up
+    /// to `DRAIN` for the last output (a process left behind can hold the terminal open).
+    pub fn exited(&self) -> bool {
+        lock(&self.pty).as_ref().is_none_or(|p| p.group.is_none())
     }
 
     /// Ends the session: hang up, then terminate after 5 s, then kill after 10 s, stopping as

@@ -1,11 +1,13 @@
 //! The runner's config, claims and loop against a stand-in for KRNL OS's agent API, served over
 //! HTTP on this machine: a world-readable config is refused, a claim whose answer is lost is asked
 //! again with the same nonce and a refused one is not, a cycle claims no more runs than it may run
-//! and only its own agents', and a rejected key stops the loop.
+//! and only its own agents', and a rejected key stops the loop. `once` and shutdown wait for the
+//! runs still starting and for every last report, and no run is claimed while krnld is replaced.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,8 +48,13 @@ impl Device {
     }
 
     fn runner(&self, launcher: Arc<dyn Launcher>) -> Arc<Runner> {
+        self.runner_once(launcher, false)
+    }
+
+    fn runner_once(&self, launcher: Arc<dyn Launcher>, once: bool) -> Arc<Runner> {
         let mut r = Runner::new(load_config(&self.config).unwrap(), launcher).unwrap();
         r.timing.claim_retry = Duration::from_millis(10);
+        r.once = once;
         Arc::new(r)
     }
 }
@@ -82,6 +89,99 @@ impl Launcher for Keeps {
         let going = Going { id: run.id, stopped: self.stopped.clone() };
         Box::pin(async move { Ok(Started { run: Arc::new(going), ended: Box::pin(std::future::pending()) }) })
     }
+}
+
+/// A launcher whose runs take a moment to start and to end, or are refused once that moment has
+/// passed. It counts the work it holds krnld with, and `open: false` is a krnld being replaced.
+struct Slow {
+    refuse: bool,
+    open: bool,
+    works: Arc<AtomicUsize>,
+    ended: Arc<Mutex<Vec<String>>>,
+}
+
+impl Slow {
+    fn new(refuse: bool, open: bool) -> Slow {
+        Slow { refuse, open, works: Arc::default(), ended: Arc::default() }
+    }
+}
+
+struct Work(Arc<AtomicUsize>);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Launcher for Slow {
+    fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
+        let (refuse, ended) = (self.refuse, self.ended.clone());
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if refuse {
+                anyhow::bail!("no room");
+            }
+            let going = Going { id: run.id.clone(), stopped: Arc::default() };
+            let ended = Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ended.lock().unwrap().push(run.id);
+            });
+            Ok(Started { run: Arc::new(going), ended })
+        })
+    }
+
+    fn work(&self) -> Option<Box<dyn Send>> {
+        if !self.open {
+            return None;
+        }
+        self.works.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(Work(self.works.clone())))
+    }
+}
+
+/// A launcher whose runs go on until they are stopped.
+#[derive(Default)]
+struct Stoppable {
+    stopped: Arc<Mutex<Vec<(String, Stop)>>>,
+}
+
+struct Stopping {
+    id: String,
+    stopped: Arc<Mutex<Vec<(String, Stop)>>>,
+    end: Arc<tokio::sync::Notify>,
+}
+
+impl Active for Stopping {
+    fn terminate(&self, why: Stop) {
+        self.stopped.lock().unwrap().push((self.id.clone(), why));
+        self.end.notify_one();
+    }
+}
+
+impl Launcher for Stoppable {
+    fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
+        let end = Arc::new(tokio::sync::Notify::new());
+        let going = Stopping { id: run.id, stopped: self.stopped.clone(), end: end.clone() };
+        Box::pin(
+            async move { Ok(Started { run: Arc::new(going), ended: Box::pin(async move { end.notified().await }) }) },
+        )
+    }
+}
+
+/// A hub with one run for this device, whose first report is lost.
+async fn one_run_and_a_lost_report() -> FakeHub {
+    FakeHub::start(|body, n| match body["action"].as_str().unwrap() {
+        "runner_poll" => Answer::Reply(
+            200,
+            json!({ "result": { "runs": [{ "id": "r1", "agent": "my-tool@dev", "prompt": "p" }], "cancelled": [] } }),
+        ),
+        "run_claim" => won(),
+        "run_update" if n == 0 => Answer::Drop,
+        "run_update" => Answer::Reply(200, json!({ "result": { "status": "failed" } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await
 }
 
 /// Waits up to 10 s for `done`.
@@ -249,4 +349,62 @@ async fn a_rejected_key_stops_the_loop() {
     let ended = tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.expect("the loop went on");
     assert_eq!(ended.unwrap_err().to_string(), "the key was rejected; make a new one in Settings → Agents");
     assert_eq!(hub.args("runner_poll").len(), 1);
+}
+
+#[tokio::test]
+async fn once_waits_for_a_run_it_is_still_starting() {
+    let hub = one_run_and_a_lost_report().await;
+    let device = Device::new(&hub.url, 1);
+    let slow = Arc::new(Slow::new(false, true));
+    let runner = device.runner_once(slow.clone(), true);
+    let looping = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run_loop().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Claimed, not started yet: it holds krnld from being replaced already.
+    assert_eq!((runner.active(), slow.works.load(Ordering::SeqCst)), (0, 1));
+    tokio::time::timeout(Duration::from_secs(10), looping).await.unwrap().unwrap().unwrap();
+    assert_eq!(*slow.ended.lock().unwrap(), ["r1"]);
+    assert_eq!((runner.busy(), slow.works.load(Ordering::SeqCst)), (0, 0));
+}
+
+#[tokio::test]
+async fn once_and_the_hold_on_krnld_last_until_a_refused_runs_report_has_gone() {
+    let hub = one_run_and_a_lost_report().await;
+    let device = Device::new(&hub.url, 1);
+    let slow = Arc::new(Slow::new(true, true));
+    let runner = device.runner_once(slow.clone(), true);
+    tokio::time::timeout(Duration::from_secs(20), runner.run_loop()).await.unwrap().unwrap();
+    // The first report was lost and sent again (after 2 s) before the loop ended.
+    let reports = hub.args("run_update");
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[1], json!({ "id": "r1", "status": "failed", "tail": "[atlas-runner] no room" }));
+    assert_eq!((runner.busy(), slow.works.load(Ordering::SeqCst)), (0, 0));
+}
+
+#[tokio::test]
+async fn no_run_is_claimed_while_krnld_is_being_replaced() {
+    let hub = one_run_and_a_lost_report().await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner(Arc::new(Slow::new(false, false)));
+    runner.cycle().await.unwrap();
+    assert!(hub.args("run_claim").is_empty());
+    assert_eq!(runner.busy(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_stops_every_run_and_waits_for_them_to_end() {
+    let hub = one_run_and_a_lost_report().await;
+    let device = Device::new(&hub.url, 1);
+    let launcher = Arc::new(Stoppable::default());
+    let runner = device.runner(launcher.clone());
+    runner.cycle().await.unwrap();
+    eventually("the run is going", || runner.active() == 1).await;
+    tokio::time::timeout(Duration::from_secs(5), runner.shutdown()).await.expect("shutdown waited for the run");
+    assert_eq!(*launcher.stopped.lock().unwrap(), [("r1".to_string(), Stop::Stopped)]);
+    assert_eq!(runner.busy(), 0);
+    // Stopped: the loop ends, and claims nothing more.
+    tokio::time::timeout(Duration::from_secs(5), runner.run_loop()).await.unwrap().unwrap();
+    assert_eq!(hub.args("run_claim").len(), 1);
 }

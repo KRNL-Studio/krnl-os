@@ -16,14 +16,15 @@ use super::tools::Level;
 use super::{Config, Run};
 
 // TS: atlas-runner.mjs norm
-pub(super) fn norm(p: &str) -> &str {
+pub(super) fn norm(p: &[u8]) -> &[u8] {
     p
 }
 
-// TS: atlas-runner.mjs inside
-pub(super) fn inside(root: &str, p: &str) -> bool {
-    norm(p) == norm(root)
-        || norm(p).starts_with(norm(&if root.ends_with('/') { root.to_owned() } else { format!("{root}/") }))
+// TS: atlas-runner.mjs inside. It compares the paths' bytes, never a lossy string: two folders
+// whose names are not UTF-8 would otherwise read the same (`project-\xff` and `project-\xfe`).
+pub(super) fn inside(root: impl AsRef<Path>, p: impl AsRef<Path>) -> bool {
+    let (root, p) = (norm(root.as_ref().as_os_str().as_bytes()), norm(p.as_ref().as_os_str().as_bytes()));
+    p == root || (p.starts_with(root) && (root.ends_with(b"/") || p.get(root.len()) == Some(&b'/')))
 }
 
 // TS: atlas-runner.mjs expandHome, with os.homedir() supplied by the caller.
@@ -101,7 +102,6 @@ pub(super) async fn touch(dir: PathBuf) -> PathBuf {
 }
 
 // TS: atlas-runner.mjs sweepScratch
-#[allow(dead_code, reason = "launch, not ported yet, is its caller")]
 pub(super) fn sweep_scratch<'a>(cfg: &Config, active: impl IntoIterator<Item = &'a str>) {
     let root = scratch(cfg);
     let Ok(mut names) = fs::read_dir(&root)
@@ -166,7 +166,7 @@ pub(super) async fn resolve_cwd(cfg: &Config, home: &Path, run: &Run, level: Lev
     if !tokio::fs::metadata(&real).await.map_err(unusable)?.is_dir() {
         bail!("working directory {want} cannot be used (not a directory)");
     }
-    if !roots.iter().any(|r| inside(&r.real.to_string_lossy(), &real.to_string_lossy())) {
+    if !roots.iter().any(|r| inside(&r.real, &real)) {
         bail!("refusing to run in {want}: it is not inside any dirs entry. Allowed: {allowed}");
     }
     Ok(real)
@@ -176,12 +176,10 @@ pub(super) async fn resolve_cwd(cfg: &Config, home: &Path, run: &Run, level: Lev
 pub(super) async fn resume_cwd(cfg: &Config, home: &Path, raw: &str, level: Level) -> Option<PathBuf> {
     let real = tokio::fs::canonicalize(resolve(&expand_home(raw, home))).await.ok()?;
     let scratch = tokio::fs::canonicalize(scratch(cfg)).await.ok();
-    if scratch.as_ref().is_some_and(|s| real != *s && inside(&s.to_string_lossy(), &real.to_string_lossy())) {
+    if scratch.as_ref().is_some_and(|s| real != *s && inside(s, &real)) {
         return Some(touch(real).await);
     }
-    if level == Level::Edit
-        && roots_of(&project_dirs(cfg), home).iter().any(|r| inside(&r.real.to_string_lossy(), &real.to_string_lossy()))
-    {
+    if level == Level::Edit && roots_of(&project_dirs(cfg), home).iter().any(|r| inside(&r.real, &real)) {
         return Some(real);
     }
     None
@@ -285,7 +283,7 @@ mod tests {
 
     #[test]
     fn unix_containment_is_case_sensitive_and_checks_the_separator() {
-        assert_eq!(norm("/A/./b"), "/A/./b");
+        assert_eq!(norm(b"/A/./b"), b"/A/./b");
         assert!(inside("/a", "/a"));
         assert!(inside("/a", "/a/b"));
         assert!(inside("/a/", "/a/b"));
@@ -451,6 +449,31 @@ mod tests {
             .unwrap_err()
             .to_string()
             .starts_with("refusing to run in "));
+    }
+
+    // macOS refuses file names that are not UTF-8, so only Linux can make these two folders.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn folders_whose_names_are_not_utf8_are_told_apart() {
+        use std::ffi::OsStr;
+        let t = Temp::new();
+        let project = t.0.join(OsStr::from_bytes(b"project-\xff"));
+        let other = t.0.join(OsStr::from_bytes(b"project-\xfe"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        // The config and the run name them through links, since both are JSON strings.
+        symlink(&project, t.0.join("work")).unwrap();
+        symlink(&other, t.0.join("elsewhere")).unwrap();
+        assert_eq!(project.to_string_lossy(), other.to_string_lossy());
+        let cfg = t.config(&[("work", &t.0.join("work"))]);
+        let mut r = run();
+        r.cwd = Some(t.0.join("elsewhere").to_string_lossy().into_owned());
+        let e = resolve_cwd(&cfg, &t.0, &r, Level::Edit).await.unwrap_err().to_string();
+        assert!(e.starts_with("refusing to run in "), "{e}");
+        r.cwd = Some(t.0.join("work").to_string_lossy().into_owned());
+        assert_eq!(resolve_cwd(&cfg, &t.0, &r, Level::Edit).await.unwrap(), project);
+        assert_eq!(resume_cwd(&cfg, &t.0, "~/elsewhere", Level::Edit).await, None);
+        assert_eq!(resume_cwd(&cfg, &t.0, "~/work", Level::Edit).await, Some(project));
     }
 
     #[tokio::test]

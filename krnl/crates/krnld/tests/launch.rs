@@ -246,6 +246,17 @@ async fn a_long_stdin_prompt_arrives_whole_in_a_private_file_that_is_removed() {
 }
 
 #[tokio::test]
+async fn a_prompt_file_left_by_a_krnld_that_stopped_does_not_stop_the_run_starting() {
+    let r = Rig::new("cat", false, Options::default(), answer).await;
+    let run = r.run("the new prompt");
+    let runs = r.root.join("kit/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(runs.join(format!("{}.stdin", run.id)), "an old prompt").unwrap();
+    ended(r.start(&run, claim()).await).await;
+    assert_eq!(r.reports()[0]["tail"], "the new prompt");
+}
+
+#[tokio::test]
 async fn an_argument_prompt_gets_dev_null_as_its_standard_input() {
     let r = Rig::new("if read -r line; then exit 9; fi; printf '%s' \"$1\"", true, Options::default(), answer).await;
     let run = r.run("argument prompt");
@@ -377,6 +388,22 @@ async fn a_timeout_reports_the_configured_minutes() {
 }
 
 #[tokio::test]
+async fn a_run_that_has_exited_does_not_time_out_while_a_leftover_holds_its_terminal() {
+    // 0.01 minutes is 600 ms, less than the second a session waits for its last output.
+    let r = Rig::new(
+        "trap '' HUP; sleep 5 & echo $! > left.pid; printf finished",
+        true,
+        Options { timeout_minutes: 0.01, ..Options::default() },
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    ended(r.start(&run, claim()).await).await;
+    let reports = r.reports();
+    assert_eq!((&reports[0]["status"], &reports[0]["tail"]), (&json!("done"), &json!("finished")));
+}
+
+#[tokio::test]
 async fn a_cancelled_heartbeat_stops_the_run_after_its_output_was_sent() {
     let seen = Arc::new(AtomicBool::new(false));
     let tail_seen = seen.clone();
@@ -427,6 +454,82 @@ async fn a_held_run_reports_before_reaping_then_sends_its_release() {
     assert_eq!(reports[1]["release"], "test-release");
     assert!(!pid_alive(pid));
     std::fs::remove_file(r.code.join("left.pid")).unwrap();
+}
+
+#[tokio::test]
+async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_terminal_runs() {
+    // `set -m` is job control, as in an interactive shell: the job gets a process group of its
+    // own, outside the group the run's process leads, but still in the run's terminal session.
+    let r = Rig::new(
+        "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; \
+         ps -o pgid= -p $! > job.group; echo $$ > run.group; printf child-done",
+        true,
+        Options::default(),
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    let mut c = claim();
+    c.release = Some("test-release".into());
+    let started = r.start(&run, c).await;
+    eventually(|| !r.reports().is_empty()).await;
+    let read = |name: &str| std::fs::read_to_string(r.code.join(name)).unwrap().trim().parse::<i32>().unwrap();
+    let pid = read("left.pid");
+    assert_ne!(read("job.group"), read("run.group"), "the job has a process group of its own");
+    assert!(r.reports()[0].get("release").is_none(), "not let go of while the job runs");
+    ended(started).await;
+    let reports = r.reports();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0]["status"], "done");
+    assert_eq!(reports[1]["release"], "test-release");
+    assert!(!pid_alive(pid), "the job was stopped before the run was let go of");
+    std::fs::remove_file(r.code.join("left.pid")).unwrap();
+}
+
+#[tokio::test]
+async fn the_stdin_shell_is_never_found_through_a_relative_path_entry() {
+    struct SavedPath(Option<OsString>);
+    impl Drop for SavedPath {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+    let r = Rig::new("cat >/dev/null; printf ran", false, Options::default(), answer).await;
+    // A repository's own bin/sh, in the folder the run works in.
+    let bin = r.code.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("sh"), "#!/bin/sh\ntouch \"$PWD/hijacked\"\nexec /bin/sh \"$@\"\n").unwrap();
+    std::fs::set_permissions(bin.join("sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let saved = SavedPath(std::env::var_os("PATH"));
+    std::env::set_var("PATH", format!("bin:{}", saved.0.as_ref().unwrap().to_string_lossy()));
+    let run = r.run("a prompt on stdin");
+    ended(r.start(&run, claim()).await).await;
+    drop(saved);
+    assert_eq!(r.reports()[0]["tail"], "ran");
+    assert!(!r.code.join("hijacked").exists(), "the run's own bin/sh was started");
+}
+
+#[tokio::test]
+async fn the_tail_is_reported_when_the_disk_keeps_none_of_the_output() {
+    // SAFETY: geteuid has no preconditions. Root writes in any folder, so nothing would fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let r = Rig::new("while [ ! -f go ]; do sleep 0.02; done; printf hello", true, Options::default(), answer).await;
+    let run = r.run("p");
+    let started = r.start(&run, claim()).await;
+    // Its output folder takes no new piece: the terminal's log on disk keeps nothing.
+    let id = r.daemon.list()[0].id.clone();
+    let out = r.root.join("daemon/sessions").join(&id).join("out");
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(r.code.join("go"), "").unwrap();
+    ended(started).await;
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(r.daemon.session(&id).unwrap().read(0, 64).is_err(), "the disk kept none of it");
+    assert_eq!(r.reports()[0]["tail"], "hello");
 }
 
 #[tokio::test]

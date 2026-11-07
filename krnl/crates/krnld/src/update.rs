@@ -430,7 +430,8 @@ fn run_version(exe: &Path) -> anyhow::Result<Said> {
 
 /// Keeps a service's krnld current. It looks for a release a minute or so after starting and
 /// every 6 hours after. A release found is fetched and checked at once, and put in place once no
-/// session is running: a session never ends for it, and none starts while it goes in. Returns the
+/// session is running and no run is still being started or reported (`Daemon::work`): a session
+/// never ends for it, and none starts while it goes in. Returns the
 /// version now at `exe` and the hold that keeps sessions from starting, for the caller to exit on
 /// so the service manager starts the new krnld.
 pub async fn keep_current(daemon: &Arc<Daemon>, source: &Source, exe: &Path) -> (Version, Held) {

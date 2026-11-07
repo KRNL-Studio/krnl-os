@@ -5,13 +5,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::agents::{self, Scanner};
@@ -56,6 +56,23 @@ pub struct Daemon {
     updating: AtomicBool,
     changes: broadcast::Sender<SessionView>,
     next_key: AtomicU64,
+    /// Work going on that is more than its session (`Work`). While any is, this krnld is not
+    /// replaced, as while a session runs.
+    work: AtomicUsize,
+    /// Told when a `Work` ends, so `hold_when_idle` looks again.
+    work_ended: Notify,
+}
+
+/// One piece of work this krnld must not be replaced in the middle of, beside its sessions: a
+/// run the runner is claiming, starting or still reporting the end of (TS: atlas-runner.mjs
+/// kitWhenIdle waits for `active`, `starting` and `reporting`). Dropping it ends it.
+pub struct Work(Arc<Daemon>);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.work.fetch_sub(1, Ordering::SeqCst);
+        self.0.work_ended.notify_waiters();
+    }
 }
 
 /// A krnld starting no sessions, until this is dropped (`Daemon::hold_idle`).
@@ -100,6 +117,8 @@ impl Daemon {
             updating: AtomicBool::new(false),
             changes,
             next_key: AtomicU64::new(1),
+            work: AtomicUsize::new(0),
+            work_ended: Notify::new(),
         });
         for entry in fs::read_dir(&daemon.sessions_dir)? {
             let dir = entry?.path();
@@ -160,6 +179,17 @@ impl Daemon {
         Ok(session)
     }
 
+    /// Starts a piece of `Work`, unless this krnld is being replaced (as a session would be
+    /// refused). It holds the spawn lock, so it cannot slip in after `hold_idle` has counted.
+    pub fn work(self: &Arc<Self>) -> Result<Work, ProtoError> {
+        let _spawning = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        if self.retiring.load(Ordering::SeqCst) > 0 {
+            return Err(ProtoError::new(Code::Busy, "This krnld is being replaced; try again in a moment."));
+        }
+        self.work.fetch_add(1, Ordering::SeqCst);
+        Ok(Work(self.clone()))
+    }
+
     /// Stops sessions starting, counting one more connection that asked (`first`), unless
     /// sessions are running and `force` is not given. Returns how many are running. It holds the
     /// spawn lock, so no session starts between the count and the stop.
@@ -198,9 +228,10 @@ impl Daemon {
         Ok(Held(self.clone()))
     }
 
-    /// How many sessions are running, counting one that has ended until its end is saved.
+    /// How many sessions are running, counting one that has ended until its end is saved, and
+    /// how many pieces of `Work` are going.
     fn running(&self) -> usize {
-        self.sessions().values().filter(|s| !s.settled()).count()
+        self.sessions().values().filter(|s| !s.settled()).count() + self.work.load(Ordering::SeqCst)
     }
 
     fn would_end(running: usize) -> ProtoError {
@@ -208,15 +239,22 @@ impl Daemon {
         ProtoError::new(Code::Busy, format!("This krnld is running {running} session{s}, which would end."))
     }
 
-    /// `hold_idle`, once no session is running: it asks again whenever a session changes, and
-    /// each minute in any case.
+    /// `hold_idle`, once no session is running and no `Work` is going: it asks again whenever a
+    /// session changes or a piece of work ends, and each minute in any case.
     pub async fn hold_when_idle(self: &Arc<Self>) -> Held {
         let mut changes = self.changes.subscribe();
         loop {
+            let work_ended = self.work_ended.notified();
             if let Ok(held) = self.hold_idle() {
                 return held;
             }
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), changes.recv()).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                tokio::select! {
+                    _ = changes.recv() => {}
+                    () = work_ended => {}
+                }
+            })
+            .await;
         }
     }
 
@@ -287,6 +325,7 @@ fn command_for(s: Spawn) -> Result<Command, ProtoError> {
         env_remove: Vec::new(),
         run: None,
         key: s.key,
+        tap: None,
         cols: s.cols,
         rows: s.rows,
     })

@@ -8,10 +8,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::config::{expand_home, project_dirs, resolve};
-use super::{ApiError, Claim, Run, Runner, Started, State, Stop};
+use super::{sweep_scratch, ApiError, Claim, Run, Runner, Started, State, Stop};
 
 const BACKOFF_FIRST: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// TS: `setInterval(sweepScratch, 3_600_000)`.
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+
+/// What keeps krnld from being replaced while one run is claimed, started and reported.
+type Work = Box<dyn Send>;
 
 /// What runner_poll answers.
 #[derive(Deserialize)]
@@ -82,11 +87,11 @@ impl Runner {
         }
         let mut runs = r.runs.into_iter();
         let mut next = self.next_to_claim(&mut self.lock(), &mut runs);
-        while let Some(run) = next {
+        while let Some((run, work)) = next {
             let claim = self.claim_run(&run.id).await;
             let mut st = self.lock();
             match claim {
-                Ok(claim) if claim.won => self.launch(run, claim),
+                Ok(claim) if claim.won => self.launch(&mut st, run, claim, work),
                 Ok(_) => st.starting -= 1,
                 Err(e) => {
                     st.starting -= 1;
@@ -100,8 +105,10 @@ impl Runner {
         Ok(())
     }
 
-    /// The next run to claim, counted as starting; none once the runner has as many going as it may.
-    fn next_to_claim(&self, st: &mut State, runs: &mut impl Iterator<Item = Run>) -> Option<Run> {
+    /// The next run to claim, counted as starting, with the work that keeps krnld from being
+    /// replaced until it has been reported; none once the runner has as many going as it may,
+    /// or while krnld is being replaced.
+    fn next_to_claim(&self, st: &mut State, runs: &mut impl Iterator<Item = Run>) -> Option<(Run, Work)> {
         for run in runs {
             if self.stopping()
                 || st.active.len() + st.starting >= usize::try_from(self.hub.cfg.max_concurrent).unwrap_or(usize::MAX)
@@ -111,15 +118,18 @@ impl Runner {
             if st.active.contains_key(&run.id) || self.hub.mine(run.runs_as()).is_none() {
                 continue;
             }
+            let work = self.launcher.work()?;
             st.starting += 1;
-            return Some(run);
+            return Some((run, work));
         }
         None
     }
 
     /// TS: `void launch(run, () => starting--, claim)`. The run is in `active` from when the
-    /// launcher has started it until it has ended.
-    fn launch(self: &Arc<Self>, run: Run, claim: Claim) {
+    /// launcher has started it until it has ended, and counts as `launched` until its last
+    /// report has gone, a refusal's included.
+    fn launch(self: &Arc<Self>, st: &mut State, run: Run, claim: Claim, work: Work) {
+        st.launched += 1;
         let me = self.clone();
         tokio::spawn(async move {
             match me.launcher.launch(me.hub.clone(), run.clone(), claim.clone()).await {
@@ -128,6 +138,11 @@ impl Runner {
                         let mut st = me.lock();
                         st.active.insert(run.id.clone(), entry.clone());
                         st.starting -= 1;
+                    }
+                    // A run started while the runner was shutting down is stopped too (TS: the
+                    // process exits, and the run with it).
+                    if me.stopping() {
+                        entry.terminate(Stop::Stopped);
                     }
                     ended.await;
                     let mut st = me.lock();
@@ -140,16 +155,30 @@ impl Runner {
                     me.hub.refused(&run, &claim, &e).await;
                 }
             }
+            me.lock().launched -= 1;
+            drop(work);
         });
+    }
+
+    /// TS: atlas-runner.mjs sweepScratch, keeping the folders of the runs going.
+    fn sweep(&self) {
+        let ids: Vec<String> = self.lock().active.keys().cloned().collect();
+        sweep_scratch(&self.hub.cfg, ids.iter().map(String::as_str));
     }
 
     /// TS: atlas-runner.mjs loop. Returns once the runner is stopped (or, with `once`, after one
     /// cycle and the runs it started), and with an error when the hub rejects the key.
     pub async fn run_loop(self: &Arc<Self>) -> anyhow::Result<()> {
         let mut backoff = Duration::ZERO;
+        self.sweep();
+        let mut swept = tokio::time::Instant::now();
         loop {
             if self.stopping() {
                 return Ok(());
+            }
+            if !self.once && swept.elapsed() >= SWEEP_EVERY {
+                self.sweep();
+                swept = tokio::time::Instant::now();
             }
             match self.cycle().await {
                 Ok(()) => backoff = Duration::ZERO,
@@ -162,7 +191,9 @@ impl Runner {
                 }
             }
             if self.once {
-                while self.active() > 0 {
+                // TS: `while (active.size)`, and node then stays up until the runs it was still
+                // starting have ended and every report has gone.
+                while self.busy() > 0 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 return Ok(());
