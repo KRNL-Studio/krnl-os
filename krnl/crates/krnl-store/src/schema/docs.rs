@@ -45,8 +45,14 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index docLinks_by_toId on docLinks (ix_toId_t, ix_toId_v, created, id);\n",
             "create table docUpdates (id text primary key, created real not null, doc text not null) without rowid;\n",
             key!("docUpdates", "docId"),
-            "create index docUpdates_by_docId on docUpdates (ix_docId_t, ix_docId_v, created, id);\n",
-            // TS: hub/convex/schema.ts:1113-1115
+            "create index docUpdates_by_docId on docUpdates (ix_docId_t, ix_docId_v, created, id)",
+        ),
+    },
+    // TS: hub/convex/schema.ts:1113-1115. A migration of its own, so a store that ran 001 before
+    // these were added still gets them.
+    Migration {
+        name: "docs/002-search",
+        sql: concat!(
             search!("docs", "search_markdown", "markdown"),
             search!("docs", "search_tail", "searchTail"),
             search!("docs", "search_title", "title"),
