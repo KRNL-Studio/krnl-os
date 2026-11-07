@@ -3,8 +3,7 @@
 //!
 //! Ending a membership revokes everything that acted for the person. What of that lives in tables
 //! the store does not have yet is marked where it would go. A run waiting on one of their device keys
-//! stops with the key (keys.rs `disconnect_key`), which is not ported for a queued run yet (KOB-199):
-//! a removal that would leave one waiting there stops instead.
+//! ends with the key (keys.rs `disconnect_key`), and whoever asked for it hears.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -567,7 +566,7 @@ pub(crate) fn remove_member_for(ctx: &Ctx, w: &Write, me: &Doc, target: &Doc) ->
         }
         assert_another_owner(w, target)?;
     }
-    end_membership(w, target)
+    end_membership(ctx, w, target)
 }
 
 /// Leave a workspace. A sole owner cannot: they make someone else an owner first.
@@ -581,7 +580,7 @@ pub fn leave(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if role(&me) == "owner" {
         assert_another_owner(w, &me)?;
     }
-    end_membership(w, &me)?;
+    end_membership(ctx, w, &me)?;
     Ok(Value::Null)
 }
 
@@ -621,7 +620,8 @@ fn merge_agent(w: &Write, from: &Doc, into: &Doc, dry_run: bool) -> AppResult<(u
             w.patch(Table::Members, id(m), fields(json!({ "agent": agent })))?;
         }
         w.patch(Table::Members, id(from), fields(json!({ "mergedInto": id(into) })))?;
-        end_membership(w, from)?;
+        // TS: endMembership(ctx, from). `from` is an agent, so that is all it does.
+        mark_removed(w, from)?;
     }
     Ok((issues.len(), named.len()))
 }
@@ -666,10 +666,9 @@ pub(crate) fn merge_agents(
 /// connecting a device that were not used, and the room codes they made; their MCP connections and
 /// dev mode sign-ins; and runs they asked for that have not started.
 // TS: hub/convex/members.ts:367
-fn end_membership(w: &Write, m: &Doc) -> AppResult<()> {
+fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
     let member_id = id(m);
-    w.patch(Table::Members, member_id, fields(json!({ "removed": true })))?;
-    clear_grants(w, member_id)?;
+    mark_removed(w, m)?;
     if kind(m) != "human" {
         return Ok(());
     }
@@ -693,7 +692,7 @@ fn end_membership(w: &Write, m: &Doc) -> AppResult<()> {
                     clear_grants(w, id(agent))?;
                 }
             }
-            disconnect_key(w, key)?;
+            disconnect_key(ctx, w, key)?;
         }
     }
     // TS: hub/convex/members.ts:393 deletes the codes for connecting a device they made and never used.
@@ -742,6 +741,13 @@ fn end_membership(w: &Write, m: &Doc) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// The part of ending a membership that is all of it for an agent: the row stays, marked, and its
+/// grants go. TS: hub/convex/members.ts:367
+fn mark_removed(w: &Write, m: &Doc) -> AppResult<()> {
+    w.patch(Table::Members, id(m), fields(json!({ "removed": true })))?;
+    clear_grants(w, id(m))
 }
 
 /// Refuses a change that would leave the workspace with no owner.

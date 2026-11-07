@@ -398,25 +398,27 @@ async fn removing_someone_ends_their_membership_the_same_way_as_leaving() {
 }
 
 /// The runs a person asked for that have not started fail when they go, telling no one: whoever
-/// asked is the one leaving. A run waiting on one of their device keys stops with the key, which is
-/// not ported for a queued run yet (KOB-199): a leave that would leave one waiting there stops, and
-/// changes nothing. TS: hub/convex/members.ts:430
+/// asked is the one leaving. A run waiting on one of their device keys ends with the key, and
+/// whoever asked for it hears why. TS: hub/convex/members.ts:430, leave.test.ts:188
 #[tokio::test(flavor = "multi_thread")]
 async fn ending_a_membership_fails_the_runs_they_asked_for() {
     let Studio { w, ws, mac, laptop, rohit, sam, .. } = studio("queued").await;
-    let run = |by: &str, key: &str| {
-        w.write(|wr| {
-            wr.insert(
+    let list = w.members("Rohit", &ws).await;
+    let (lead, claude) = (id_of(&list, "lead@mac"), id_of(&list, "claude@laptop"));
+    let run =
+        |by: &str, key: &str, agent: &str| {
+            w.write(|wr| {
+                wr.insert(
                 Table::Runs,
-                doc(json!({ "workspaceId": ws, "requestedBy": by, "starterId": by, "status": "queued", "deviceKeyId": key,
-                            "prompt": "Draft the launch note" })),
+                doc(json!({ "workspaceId": ws, "agentId": agent, "requestedBy": by, "starterId": by, "status": "queued",
+                            "deviceKeyId": key, "prompt": "Draft the launch note" })),
             )
-        })
-    };
+            })
+        };
     let notices = || w.write(|wr| wr.count(Table::Notifications, &[]));
     // One Sam asked of Rohit's MacBook, and one Rohit asked there, which stays.
-    let asked = run(&sam, &mac);
-    let his = run(&rohit, &mac);
+    let asked = run(&sam, &mac, &lead);
+    let his = run(&rohit, &mac, &lead);
     let before = notices();
     assert_eq!(w.mutation("Rohit", "members:remove", json!({ "memberId": sam })).await, Value::Null);
     let failed = w.row(Table::Runs, &asked);
@@ -427,12 +429,18 @@ async fn ending_a_membership_fails_the_runs_they_asked_for() {
     assert_eq!(notices(), before, "nobody is told");
     assert!(!names(&w.members("Rohit", &ws).await).contains(&"Sam".to_owned()));
 
-    // One Rohit asked of Priya's laptop, which stops with its key.
-    run(&rohit, &laptop);
-    let unported = json!({ "code": "unported", "message": "Not in the desktop app yet" });
-    assert_eq!(w.refusal("Priya", "mutation", "members:leave", json!({ "workspaceId": ws })).await, unported);
-    assert_eq!(w.row(Table::ApiKeys, &laptop)["revoked"], false);
-    assert!(names(&w.members("Rohit", &ws).await).contains(&"Priya".to_owned()));
+    // One Rohit asked of Priya's laptop ends with its key when she leaves, and Rohit hears why.
+    let on_her_laptop = run(&rohit, &laptop, &claude);
+    assert_eq!(w.mutation("Priya", "members:leave", json!({ "workspaceId": ws })).await, Value::Null);
+    assert_eq!(w.row(Table::ApiKeys, &laptop)["revoked"], true);
+    let ended = w.row(Table::Runs, &on_her_laptop);
+    let disconnected = "Not started: its device was disconnected.";
+    assert_eq!((&ended["status"], &ended["tail"]), (&json!("failed"), &json!(disconnected)));
+    let inbox = w.query("Rohit", "inbox:list", json!({ "workspaceId": ws })).await;
+    let titles: Vec<_> = inbox.as_array().unwrap().iter().map(|i| i["n"]["title"].clone()).collect();
+    assert!(titles.contains(&json!("claude@laptop did not start")), "{titles:?}");
+    assert_eq!(w.row(Table::Runs, &his)["status"], "queued");
+    assert!(!names(&w.members("Rohit", &ws).await).contains(&"Priya".to_owned()));
 }
 
 /* ------------------------------------------------------------------ peopleBulk.test.ts */

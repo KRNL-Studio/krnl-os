@@ -65,4 +65,17 @@ export default [
   by('out', m('runs:cancelMany', (s) => ({ workspaceId: s.ws, runIds: [s.run] }))),
   by('out', m('runs:release', (s) => ({ runId: s.run }))),
   by('out', m('runs:releaseDevice', (s) => ({ keyId: s.lab.id }))),
+
+  // A run waiting for a device whose key is revoked never starts: it ends, and whoever asked hears
+  // why (KOB-199). TS: hub/convex/keys.ts:234
+  m('keys:create', (s) => ({ workspaceId: s.ws, label: 'shed' }), 'shed'),
+  agent('runner_poll', (s) => ({ key: s.shed.key, agent: 'codex@shed', args: { agents: ['codex@shed'], device: 'shed' } })),
+  mayFail(
+    q('runLimits:availability', (s) => ({ workspaceId: s.ws, refreshAt: 0 }), 'shedAgent', (v) =>
+      v.find((a) => a.device === 'shed' && a.runner)?.agentId,
+    ),
+  ),
+  mayFail(action('runs:start', (s) => ({ agentId: s.shedAgent, prompt: 'Tidy the notes' }), 'waiting')),
+  m('keys:revoke', (s) => ({ keyId: s.shed.id })),
+  q('inbox:list', (s) => ({ workspaceId: s.ws })),
 ];
