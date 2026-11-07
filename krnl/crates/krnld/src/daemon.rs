@@ -284,6 +284,7 @@ fn command_for(s: Spawn) -> Result<Command, ProtoError> {
         args,
         cwd: s.cwd.map(PathBuf::from).unwrap_or(home),
         env: Vec::new(),
+        env_remove: Vec::new(),
         run: None,
         key: s.key,
         cols: s.cols,

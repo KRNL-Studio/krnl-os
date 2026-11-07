@@ -64,6 +64,7 @@ pub struct Command {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
     pub title: String,
     pub run: Option<RunRef>,
     pub key: Option<String>,
@@ -212,6 +213,9 @@ impl Session {
         builder.env("TERM", "xterm-256color");
         builder.env("COLORTERM", "truecolor");
         builder.env("KRNL_SESSION", &id);
+        for name in &cmd.env_remove {
+            builder.env_remove(name);
+        }
         for (k, v) in &cmd.env {
             builder.env(k, v);
         }

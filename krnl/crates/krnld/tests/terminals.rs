@@ -418,6 +418,7 @@ async fn a_command_that_cannot_start_leaves_no_session_behind() {
         args: Vec::new(),
         cwd: cwd.into(),
         env: Vec::new(),
+        env_remove: Vec::new(),
         title: "t".into(),
         run: None,
         key: None,

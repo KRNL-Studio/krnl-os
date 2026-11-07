@@ -88,7 +88,7 @@ fn ansi_len(text: &[u8]) -> usize {
 
 // TS: atlas-runner.mjs tailOf
 #[allow(dead_code, reason = "launch, not ported yet, is its caller")]
-pub(super) fn tail_of(ring: &str) -> Vec<u16> {
+pub(super) fn tail_of(ring: &str) -> String {
     let mut clean = String::new();
     let mut at = 0;
     while at < ring.len() {
@@ -113,14 +113,16 @@ pub(super) fn tail_of(ring: &str) -> Vec<u16> {
     let clean = text.trim_end_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
     // JS slices UTF-16 units, including a lone surrogate if it cuts an astral character in half.
     let clean: Vec<_> = clean.encode_utf16().collect();
-    if clean.len() > TAIL_BYTES {
+    let tail = if clean.len() > TAIL_BYTES {
         let mut tail = Vec::with_capacity(TAIL_BYTES + 1);
         tail.push('…' as u16);
         tail.extend_from_slice(&clean[clean.len() - TAIL_BYTES..]);
         tail
     } else {
         clean
-    }
+    };
+    // JS would keep the half character here; Rust replaces a lone surrogate with U+FFFD.
+    String::from_utf16_lossy(&tail)
 }
 
 #[cfg(test)]
@@ -228,10 +230,6 @@ mod tests {
         }
     }
 
-    fn utf16(text: &str) -> Vec<u16> {
-        text.encode_utf16().collect()
-    }
-
     #[test]
     fn tail_removes_both_osc_terminators_csi_and_short_escapes() {
         for escape in [
@@ -249,31 +247,31 @@ mod tests {
             "\x1b^",
             "\x1b_",
         ] {
-            assert_eq!(tail_of(&format!("before{escape}after")), utf16("beforeafter"), "{escape:?}");
+            assert_eq!(tail_of(&format!("before{escape}after")), "beforeafter", "{escape:?}");
         }
-        assert_eq!(tail_of("é\x1b]title😀\x07中"), utf16("é中"));
-        assert_eq!(tail_of("\x1b]unfinished"), utf16("unfinished"));
-        assert_eq!(tail_of("\x1b[12\x1b!\x1ba"), utf16("\x1b[12\x1b!\x1ba"));
+        assert_eq!(tail_of("é\x1b]title😀\x07中"), "é中");
+        assert_eq!(tail_of("\x1b]unfinished"), "unfinished");
+        assert_eq!(tail_of("\x1b[12\x1b!\x1ba"), "\x1b[12\x1b!\x1ba");
     }
 
     #[test]
     fn tail_normalises_returns_removes_nuls_and_uses_js_trim_end() {
-        assert_eq!(tail_of("  a\rb\r\nc\0d\n \t\u{a0}\u{feff}"), utf16("  a\nb\r\ncd"));
-        assert_eq!(tail_of("a\u{85}"), utf16("a\u{85}"));
-        assert_eq!(tail_of("\0\x1b[31m \r\n\t"), utf16(""));
-        assert_eq!(tail_of("a\r\0\nb"), utf16("a\n\nb"));
+        assert_eq!(tail_of("  a\rb\r\nc\0d\n \t\u{a0}\u{feff}"), "  a\nb\r\ncd");
+        assert_eq!(tail_of("a\u{85}"), "a\u{85}");
+        assert_eq!(tail_of("\0\x1b[31m \r\n\t"), "");
+        assert_eq!(tail_of("a\r\0\nb"), "a\n\nb");
     }
 
     #[test]
     fn tail_cuts_after_cleaning_at_three_thousand_utf16_units() {
         let exact = "x".repeat(TAIL_BYTES);
-        assert_eq!(tail_of(&exact), utf16(&exact));
-        assert_eq!(tail_of(&format!("before{exact}\x1b[31m\n")), utf16(&format!("…{exact}")));
+        assert_eq!(tail_of(&exact), exact);
+        assert_eq!(tail_of(&format!("before{exact}\x1b[31m\n")), format!("…{exact}"));
         let wide = "界".repeat(TAIL_BYTES);
-        assert_eq!(tail_of(&wide), utf16(&wide));
+        assert_eq!(tail_of(&wide), wide);
         let ring = format!("😀{}", "x".repeat(TAIL_BYTES - 1));
         let mut expected = vec!['…' as u16, 0xde00];
-        expected.extend(utf16(&"x".repeat(TAIL_BYTES - 1)));
-        assert_eq!(tail_of(&ring), expected);
+        expected.extend("x".repeat(TAIL_BYTES - 1).encode_utf16());
+        assert_eq!(tail_of(&ring), String::from_utf16_lossy(&expected));
     }
 }

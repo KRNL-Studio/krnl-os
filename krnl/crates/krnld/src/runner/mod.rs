@@ -21,6 +21,7 @@ macro_rules! unported {
 }
 
 mod api;
+mod boxes;
 mod claims;
 mod config;
 mod cwd;
@@ -32,8 +33,9 @@ mod resume;
 mod tools;
 
 pub use api::{ApiError, Hub};
+pub use boxes::scopes_work;
 pub use config::{config_path, load_config, Config, Preset};
-pub use launch::{Active, Launch, Launcher, Report, Started, Stop, Unported};
+pub use launch::{Active, Launch, Launcher, PtyLauncher, Report, Started, Stop, Unported};
 
 /// A run the hub hands this device (runner_poll). `via` is the device's own agent that a named
 /// agent (Scout) runs as.

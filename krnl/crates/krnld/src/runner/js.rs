@@ -6,6 +6,14 @@ use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
+// TS: atlas-runner.mjs soak, String.slice(-n)
+pub(crate) fn js_slice_end(s: &str, n: usize) -> String {
+    let units: Vec<_> = s.encode_utf16().collect();
+    let start = if n == 0 { 0 } else { units.len().saturating_sub(n) };
+    // JS would keep the half character here; Rust replaces a lone surrogate with U+FFFD.
+    String::from_utf16_lossy(&units[start..])
+}
+
 /// A JSON value, its objects' keys in JavaScript's order: array-index keys first, ascending,
 /// then the rest as written. A key written twice keeps its first place and its last value.
 #[derive(Debug, Clone, PartialEq)]
@@ -188,6 +196,15 @@ impl<'de> Deserialize<'de> for Js {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_end_counts_utf16_units_and_replaces_a_half_astral_character() {
+        assert_eq!(js_slice_end("a😀b", 3), "😀b");
+        assert_eq!(js_slice_end("a😀b", 2), "�b");
+        assert_eq!(js_slice_end("short", 20), "short");
+        assert_eq!(js_slice_end("a😀b", 0), "a😀b");
+        assert_eq!(js_slice_end("", 4), "");
+    }
 
     fn keys(text: &str) -> Vec<String> {
         Js::parse(text).unwrap().entries().into_iter().map(|(k, _)| k).collect()
