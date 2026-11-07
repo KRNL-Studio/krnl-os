@@ -52,9 +52,7 @@ macro_rules! key {
 /// The triggers call `krnl_search_lexemes`, which every connection has (`search::register`). An update
 /// that leaves the field's JSON as it was leaves its words alone: the same JSON is the same text.
 // Laid out by hand, a statement to a few lines: rustfmt would put each piece on a line of its own.
-// Only the store's tests use it so far; each module that declares a search index will.
 #[rustfmt::skip]
-#[cfg_attr(not(test), allow(unused_macros))]
 macro_rules! search {
     ($table:literal, $name:literal, $field:literal) => {
         concat!(
@@ -159,6 +157,9 @@ pub fn indexes() -> impl Iterator<Item = &'static Index> {
 /// Every search index, each beside the schema of the module that declares it, whose migrations
 /// make its words table with `search!`. A module adds one line.
 pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
+    (&history::SCHEMA, &history::TEXT),
+    (&history::SCHEMA, &history::LABELS),
+    (&history::SCHEMA, &history::ITEMS),
     #[cfg(test)]
     (&search_test::SCHEMA, &search_test::BODY),
 ];
