@@ -126,7 +126,9 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
 }
 
 /// Whether the page has any `docUpdates` row, read from the table's `by_docId` index columns
-/// (krnl-store schema/docs.rs), so a row the store cannot load as a document still counts.
+/// (krnl-store schema/docs.rs), so a row the store cannot load as a document still counts. Once
+/// KOB-382 makes the store's walk fail on such a row instead of ending there, this can go back to
+/// doc_content::latest_version.
 fn has_doc_updates(r: &Read, page_id: &str) -> anyhow::Result<bool> {
     Ok(r.conn()
         .prepare_cached("select exists (select 1 from docUpdates where ix_docId_t = 4 and ix_docId_v = ?1)")?
