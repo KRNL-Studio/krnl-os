@@ -267,7 +267,12 @@ impl Profile {
     /// Keep the entries for this workspace whose signer signed them; a copy with a bad signature is
     /// never kept, so it cannot stand in for the real one.
     fn add_entries(&self, entries: &[SignedEntry]) -> Result<usize> {
-        let ws = self.workspace_id()?;
+        self.add_entries_to(self.workspace_id()?, entries)
+    }
+
+    /// `add_entries` for `ws`, which a device starting or joining keeps before it names the
+    /// workspace its own: a crash between the two leaves it in no workspace, free to try again.
+    fn add_entries_to(&self, ws: WorkspaceId, entries: &[SignedEntry]) -> Result<usize> {
         let mut cache = self.opened.lock().unwrap();
         let mut added = 0;
         for e in entries {
@@ -408,9 +413,9 @@ impl Profile {
         let first = genesis(name, &user, person, self.card(user.id(), device_name)?, now_ms(), license, origin);
         drop(user);
         let ws = WorkspaceId(first.hash());
+        self.add_entries_to(ws, std::slice::from_ref(&first))?;
         self.db
             .kv_set_all(&[("pending_words", words.phrase().as_bytes()), ("workspace", &postcard::to_stdvec(&ws)?)])?;
-        self.add_entries(std::slice::from_ref(&first))?;
         self.rotate(&self.state()?, &Scope::ALL)?;
         Ok(words)
     }
@@ -486,9 +491,25 @@ impl Profile {
 
     /// Whether `admit` would take this request, without admitting: so the app makes the joiner's
     /// `users` row only for a request it lets in (`net`). Asking again gets the same answer.
+    /// A new request is tried against the log as it would be with the admit added (signed, never
+    /// kept), so every rule the log applies (a device key used twice, an admitter demoted
+    /// meanwhile) answers here too.
     pub fn check_join(&self, join: &Join, from: &[u8; 32]) -> Result<()> {
         let _busy = self.busy.lock().unwrap();
-        self.join_checks(&self.state()?, join, from).map(|_| ())
+        let state = self.state()?;
+        if self.join_checks(&state, join, from)? {
+            return Ok(());
+        }
+        let at = now_ms();
+        let Following { mut merges, parents } = state.follow_all(&self.device, at);
+        let body = Body::Admit { join: Box::new(join.clone()) };
+        merges.push(SignedEntry::sign(Some(state.workspace), parents, at, &body, &self.device));
+        let mut entries = self.db.entries()?;
+        entries.extend(merges);
+        match replay(&state.workspace, &entries)?.live_device(&join.device.card.device) {
+            Some((d, m)) if d.card == join.device.card && m.card == join.user => Ok(()),
+            _ => Err(anyhow!("the log would not let this request in")),
+        }
     }
 
     /// The `users` row kept for `user` by an earlier admit on this device, if any.
@@ -558,8 +579,8 @@ impl Profile {
                 None => Ok(()),
             }
         })?;
+        self.add_entries_to(workspace, &welcome.entries)?;
         self.db.kv_set("workspace", &postcard::to_stdvec(&workspace)?)?;
-        self.add_entries(&welcome.entries)?;
         self.add_key_records(&welcome.keys)?;
         let state = self.state()?;
         self.refresh_keys(&state)?;

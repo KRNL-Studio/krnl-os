@@ -24,11 +24,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::endpoint::{presets, Connection, ConnectionError, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
 use krnl_identity::{Asking, Join, PairAnswer, PairApproval, PairRequest, Pairing, PairingOffer, RecoveryWords};
 use serde::{de::DeserializeOwned, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::invite::InviteLink;
 use crate::profile::{now_ms, Hello, Pack, Profile, Report, Welcome};
@@ -36,8 +37,18 @@ use crate::profile::{now_ms, Hello, Pack, Profile, Report, Welcome};
 pub const SYNC_ALPN: &[u8] = b"krnl/sync/1";
 pub const JOIN_ALPN: &[u8] = b"krnl/join/1";
 pub const PAIR_ALPN: &[u8] = b"krnl/pair/1";
-/// The largest message either side reads; a larger one ends the exchange.
+/// The largest message a member device reads; a larger one ends the exchange.
 const MAX_MESSAGE: usize = 64 << 20;
+/// The largest message read from a device that is not a member yet (a join or pairing request).
+const MAX_ASKING: usize = 64 << 10;
+/// What one pack carries of batches at most; the rest follows in the next round.
+const PACK_BUDGET: usize = MAX_MESSAGE / 2;
+/// How many join and pairing requests are served at once; more are turned away.
+const ASKING_AT_ONCE: usize = 4;
+/// The close code a sync handler ends with once it has taken the peer's pack in.
+const TAKEN: u32 = 0;
+/// The close code it ends with otherwise.
+const NOT_TAKEN: u32 = 1;
 /// How long a catch-up round with one peer may take.
 const ROUND: Duration = Duration::from_secs(30);
 /// How long the person has to compare pairing codes; the offer's own end applies too.
@@ -100,7 +111,11 @@ impl Node {
         }
         let builder = match &net.relays {
             Relays::Loopback => {
-                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).bind_addr("127.0.0.1:0")?
+                // Both families on loopback: iroh binds `[::]` too unless told otherwise.
+                Endpoint::builder(presets::Minimal)
+                    .relay_mode(RelayMode::Disabled)
+                    .bind_addr("127.0.0.1:0")?
+                    .bind_addr("[::1]:0")?
             }
             Relays::Public => Endpoint::builder(presets::N0),
             Relays::Own(url) => Endpoint::builder(presets::N0).relay_mode(RelayMode::custom([url.clone()])),
@@ -116,10 +131,19 @@ impl Node {
             .await?;
         let hooks = Arc::new(hooks);
         let pairing = Arc::new(Mutex::new(None));
+        let asking = Arc::new(Semaphore::new(ASKING_AT_ONCE));
         let router = Router::builder(endpoint)
             .accept(SYNC_ALPN, SyncHandler { profile: profile.clone() })
-            .accept(JOIN_ALPN, JoinHandler { profile: profile.clone(), hooks: hooks.clone() })
-            .accept(PAIR_ALPN, PairHandler { profile: profile.clone(), hooks, pairing: pairing.clone() })
+            .accept(
+                JOIN_ALPN,
+                JoinHandler {
+                    profile: profile.clone(),
+                    hooks: hooks.clone(),
+                    asking: asking.clone(),
+                    one_at_a_time: Arc::new(Mutex::new(())),
+                },
+            )
+            .accept(PAIR_ALPN, PairHandler { profile: profile.clone(), hooks, pairing: pairing.clone(), asking })
             .spawn();
         Ok(Node { profile, router, pairing })
     }
@@ -156,8 +180,21 @@ impl Node {
         })
         .await?;
         write(&mut send, &hello).await?;
-        let (theirs, pack): (Hello, Pack) = read(&mut recv).await?;
-        let (got, mine) = blocking(&self.profile, move |p| Ok((p.receive(&pack)?, p.pack_for(&theirs)?))).await?;
+        let (theirs, pack): (Hello, Pack) = read(&mut recv, MAX_MESSAGE).await?;
+        let peer_id = *conn.remote_id().as_bytes();
+        let (got, mine) = blocking(&self.profile, move |p| {
+            let got = p.receive(&pack)?;
+            // What came in may say the peer was removed: then it gets nothing (review-334).
+            if live_member(&p.state()?, &peer_id).is_none() {
+                return Ok((got, None));
+            }
+            Ok((got, Some(trimmed(p.pack_for(&theirs)?))))
+        })
+        .await?;
+        let Some(mine) = mine else {
+            conn.close(NOT_TAKEN.into(), b"removed");
+            return Err(anyhow!("that device was removed: it was sent nothing"));
+        };
         let sent = Report {
             entries: mine.entries.len(),
             keys: mine.keys.len(),
@@ -166,9 +203,11 @@ impl Node {
         };
         write(&mut send, &mine).await?;
         send.finish()?;
-        // The peer closes once it has taken the pack in, so returning means it has.
-        conn.closed().await;
-        Ok((got, sent))
+        // The peer closes with `TAKEN` once it has taken the pack in, and only then.
+        match conn.closed().await {
+            ConnectionError::ApplicationClosed(c) if c.error_code == TAKEN.into() => Ok((got, sent)),
+            other => Err(anyhow!("the peer did not take what was sent: {other}")),
+        }
     }
 
     /// One catch-up round with every other live member device this device knows, by endpoint id.
@@ -200,6 +239,7 @@ impl Node {
         };
         let ws = blocking(&self.profile, |p| p.workspace()).await?;
         if ws == Some(link.workspace) {
+            // In already (an earlier try was let in but did not catch up): catch up only.
             self.sync_with(addr).await?;
             return blocking(&self.profile, |p| p.pending_words()).await;
         }
@@ -213,13 +253,17 @@ impl Node {
     }
 
     async fn ask_to_join(&self, addr: EndpointAddr, join: &Join) -> Result<Welcome> {
-        let conn = self.endpoint().connect(addr, JOIN_ALPN).await.context("connecting to a member device")?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        write(&mut send, join).await?;
-        send.finish()?;
-        let answer: Result<Welcome, String> = read(&mut recv).await?;
-        conn.close(0u32.into(), b"joined");
-        answer.map_err(|why| anyhow!("the member device said no: {why}"))
+        let ask = async {
+            let conn = self.endpoint().connect(addr, JOIN_ALPN).await.context("connecting to a member device")?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write(&mut send, join).await?;
+            send.finish()?;
+            let answer: Result<Welcome, String> = read(&mut recv, MAX_MESSAGE).await?;
+            conn.close(0u32.into(), b"joined");
+            answer.map_err(|why| anyhow!("the member device said no: {why}"))
+        };
+        // A retry after a timeout asks as the same person and gets the same welcome.
+        tokio::time::timeout(ROUND, ask).await.unwrap_or_else(|_| Err(anyhow!("timed out")))
     }
 
     /// On a device of the person's: make a pairing offer, open for `open_ms`, to show the person
@@ -250,25 +294,30 @@ impl Node {
         let user = offer.user;
         let card = blocking(&self.profile, move |p| p.pairing_card(user, &name)).await?;
         let (mut asking, request) = Asking::new(offer, card);
-        let conn = self.endpoint().connect(by.clone(), PAIR_ALPN).await.context("connecting to the other device")?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        write(&mut send, &request).await?;
-        let challenge = match read::<Result<[u8; 32], String>>(&mut recv).await? {
-            Ok(challenge) => challenge,
-            Err(why) => {
-                conn.close(0u32.into(), b"refused");
-                return Err(anyhow!("the other device said no: {why}"));
-            }
+        let exchange = async {
+            let conn =
+                self.endpoint().connect(by.clone(), PAIR_ALPN).await.context("connecting to the other device")?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write(&mut send, &request).await?;
+            let challenge = match read::<Result<[u8; 32], String>>(&mut recv, MAX_ASKING).await? {
+                Ok(challenge) => challenge,
+                Err(why) => {
+                    conn.close(0u32.into(), b"refused");
+                    return Err(anyhow!("the other device said no: {why}"));
+                }
+            };
+            let (answer, code) = asking.answer(&challenge)?;
+            // Shown before the answer goes, so the code is on screen before the other device can
+            // ask the person to compare.
+            show(&code);
+            write(&mut send, &answer).await?;
+            send.finish()?;
+            let approved: Result<(PairApproval, Welcome), String> = read(&mut recv, MAX_MESSAGE).await?;
+            conn.close(0u32.into(), b"paired");
+            approved.map_err(|why| anyhow!("the other device said no: {why}"))
         };
-        let (answer, code) = asking.answer(&challenge)?;
-        // Shown before the answer goes, so the code is on screen before the other device can ask
-        // the person to compare.
-        show(&code);
-        write(&mut send, &answer).await?;
-        send.finish()?;
-        let approved: Result<(PairApproval, Welcome), String> = read(&mut recv).await?;
-        conn.close(0u32.into(), b"paired");
-        let (approval, welcome) = approved.map_err(|why| anyhow!("the other device said no: {why}"))?;
+        let (approval, welcome) =
+            tokio::time::timeout(CONFIRM + ROUND, exchange).await.unwrap_or_else(|_| Err(anyhow!("timed out")))?;
         blocking(&self.profile, move |p| p.accept_pairing(&asking, &approval, &welcome)).await?;
         self.sync_with(by).await?;
         Ok(())
@@ -293,28 +342,53 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&profile)).await.map_err(|e| anyhow!("a profile step stopped: {e}"))?
 }
 
+/// `pack` with at most `PACK_BUDGET` bytes of batches, the rest left for the next round, so a
+/// device missing more than one message holds still catches up. Each author's batches stay in
+/// order, so what is left out is always a tail, which the receiver waits for. One batch always
+/// goes, however large.
+fn trimmed(mut pack: Pack) -> Pack {
+    let mut used = 0;
+    let keep = pack
+        .batches
+        .iter()
+        .take_while(|b| {
+            used += b.header.len() + b.ct.len() + 64;
+            used <= PACK_BUDGET
+        })
+        .count()
+        .max(1);
+    pack.batches.truncate(keep);
+    pack
+}
+
 #[derive(Clone)]
 struct SyncHandler {
     profile: Arc<Profile>,
 }
 
 impl SyncHandler {
-    /// Only a live member device is served: one removed, or never let in, gets nothing.
+    /// Only a live member device is served: one removed, or never let in, gets nothing. Checked
+    /// again once its hello is in, against the log as it is then, so a removal that arrived
+    /// meanwhile counts (review-334). Ends with `TAKEN` only once the peer's pack is taken in.
     async fn serve(&self, conn: &Connection) -> Result<()> {
+        let peer = *conn.remote_id().as_bytes();
         let state = blocking(&self.profile, |p| p.state()).await?;
-        if live_member(&state, conn.remote_id().as_bytes()).is_none() {
+        if live_member(&state, &peer).is_none() {
             return Err(anyhow!("a device that is not live in this workspace"));
         }
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let theirs: Hello = read(&mut recv).await?;
+        let theirs: Hello = read(&mut recv, MAX_MESSAGE).await?;
         let answer = blocking(&self.profile, move |p| {
             p.seal_new()?;
-            Ok((p.hello()?, p.pack_for(&theirs)?))
+            if live_member(&p.state()?, &peer).is_none() {
+                return Err(anyhow!("a device removed while it asked"));
+            }
+            Ok((p.hello()?, trimmed(p.pack_for(&theirs)?)))
         })
         .await?;
         write(&mut send, &answer).await?;
         send.finish()?;
-        let back: Pack = read(&mut recv).await?;
+        let back: Pack = read(&mut recv, MAX_MESSAGE).await?;
         blocking(&self.profile, move |p| p.receive(&back)).await?;
         Ok(())
     }
@@ -323,10 +397,14 @@ impl SyncHandler {
 impl ProtocolHandler for SyncHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let result = tokio::time::timeout(ROUND, self.serve(&conn)).await.unwrap_or_else(|_| Err(anyhow!("timed out")));
-        if let Err(e) = &result {
-            tracing::warn!("sync with {} failed: {e:#}", conn.remote_id().fmt_short());
-        }
-        conn.close(0u32.into(), b"done");
+        let code = match &result {
+            Ok(()) => TAKEN,
+            Err(e) => {
+                tracing::warn!("sync with {} failed: {e:#}", conn.remote_id().fmt_short());
+                NOT_TAKEN
+            }
+        };
+        conn.close(code.into(), b"done");
         Ok(())
     }
 }
@@ -335,17 +413,24 @@ impl ProtocolHandler for SyncHandler {
 struct JoinHandler {
     profile: Arc<Profile>,
     hooks: Arc<Hooks>,
+    /// Join and pairing requests served at once.
+    asking: Arc<Semaphore>,
+    /// One request at a time from checking to admitting, so two at once cannot both make a row.
+    one_at_a_time: Arc<Mutex<()>>,
 }
 
 impl JoinHandler {
     /// The joiner's `users` row: the one kept for this person, or a new one the app makes, only
-    /// once the request would be admitted, so a refused request makes no row.
-    fn admit(profile: &Profile, hooks: &Hooks, join: &Join, from: &[u8; 32]) -> Result<Welcome> {
+    /// once the request would be admitted (`Profile::check_join`), so a refused request makes no
+    /// row. A request that times out here may still be admitted: the joiner's retry, as the same
+    /// person, then gets the same welcome.
+    fn admit(&self, profile: &Profile, join: &Join, from: &[u8; 32]) -> Result<Welcome> {
+        let _one = self.one_at_a_time.lock().unwrap();
         let user = match profile.kept_user_row(&join.user.user)? {
             Some(row) => row,
             None => {
                 profile.check_join(join, from)?;
-                (hooks.user_row)(join)?
+                (self.hooks.user_row)(join)?
             }
         };
         profile.admit(join, from, &user)
@@ -354,14 +439,17 @@ impl JoinHandler {
 
 impl ProtocolHandler for JoinHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let Ok(_turn) = self.asking.clone().try_acquire_owned() else {
+            conn.close(NOT_TAKEN.into(), b"busy");
+            return Ok(());
+        };
         let run = async {
             let (mut send, mut recv) = conn.accept_bi().await?;
-            let join: Join = read(&mut recv).await?;
+            let join: Join = read(&mut recv, MAX_ASKING).await?;
             let from = *conn.remote_id().as_bytes();
-            let hooks = self.hooks.clone();
-            let answer = blocking(&self.profile, move |p| Ok(JoinHandler::admit(p, &hooks, &join, &from)))
-                .await?
-                .map_err(|e| format!("{e:#}"));
+            let me = self.clone();
+            let answer =
+                blocking(&self.profile, move |p| Ok(me.admit(p, &join, &from))).await?.map_err(|e| format!("{e:#}"));
             write(&mut send, &answer).await?;
             send.finish()?;
             conn.closed().await;
@@ -379,18 +467,21 @@ struct PairHandler {
     profile: Arc<Profile>,
     hooks: Arc<Hooks>,
     pairing: Arc<Mutex<Option<Pairing>>>,
+    /// Join and pairing requests served at once.
+    asking: Arc<Semaphore>,
 }
 
 impl PairHandler {
     async fn serve(&self, conn: &Connection) -> Result<()> {
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let request: PairRequest = read(&mut recv).await?;
+        let request: PairRequest = read(&mut recv, MAX_ASKING).await?;
         // Only the device the card names may ask, as for a join: iroh authenticated the endpoint.
         let challenged = if &request.card.card.endpoint != conn.remote_id().as_bytes() {
             Err(anyhow!("a pairing request must come from the device it adds"))
         } else {
             // The offer stays: the first request with a right tag uses it up (`Pairing::receive`),
             // so a stranger's request does not end it and no second request gets a challenge.
+            // The request is small (`MAX_ASKING`) and few are served at once, so the lock is short.
             match self.pairing.lock().unwrap().as_mut() {
                 None => Err(anyhow!("no pairing is open on this device")),
                 Some(pairing) => pairing.receive(&request, now_ms()),
@@ -407,7 +498,9 @@ impl PairHandler {
             }
         };
         write(&mut send, &Ok::<[u8; 32], String>(*challenged.challenge())).await?;
-        let answer: PairAnswer = read(&mut recv).await?;
+        let answer: PairAnswer = tokio::time::timeout(ROUND, read(&mut recv, MAX_ASKING))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("timed out")))?;
         let mut pending = challenged.reveal(&answer)?;
         let asked = (self.hooks.confirm)(pending.code(), &pending.card().card.name);
         let confirmed = tokio::time::timeout(CONFIRM, asked).await.unwrap_or(false);
@@ -418,14 +511,22 @@ impl PairHandler {
         };
         write(&mut send, &approved).await?;
         send.finish()?;
-        conn.closed().await;
+        let _ = tokio::time::timeout(ROUND, conn.closed()).await;
         Ok(())
     }
 }
 
 impl ProtocolHandler for PairHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        if let Err(e) = self.serve(&conn).await {
+        let Ok(_turn) = self.asking.clone().try_acquire_owned() else {
+            conn.close(NOT_TAKEN.into(), b"busy");
+            return Ok(());
+        };
+        // The request and the answer each within `ROUND`, the person within `CONFIRM`.
+        let served = tokio::time::timeout(CONFIRM + 3 * ROUND, self.serve(&conn))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("timed out")));
+        if let Err(e) = served {
             tracing::warn!("a pairing from {} failed: {e:#}", conn.remote_id().fmt_short());
         }
         Ok(())
@@ -453,12 +554,13 @@ async fn write<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<()> {
     Ok(())
 }
 
-async fn read<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
+/// Read one message of at most `max` bytes.
+async fn read<T: DeserializeOwned>(recv: &mut RecvStream, max: usize) -> Result<T> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        return Err(anyhow!("a message larger than {MAX_MESSAGE} bytes"));
+    if len > max {
+        return Err(anyhow!("a message larger than {max} bytes"));
     }
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf).await?;

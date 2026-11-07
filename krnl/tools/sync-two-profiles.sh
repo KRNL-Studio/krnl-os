@@ -8,7 +8,13 @@ set -euo pipefail
 
 NET=${1:-}
 BIN=${BIN:-${CARGO_TARGET_DIR:-target}/debug/examples/krnl-sync-demo}
-WORK=${WORK:-$(mktemp -d)}
+# A folder of its own, made here and removed at the end; a WORK given must not exist yet.
+if [ -n "${WORK:-}" ]; then
+  [ -e "$WORK" ] && { echo "WORK=$WORK exists: give a folder that does not, or none"; exit 1; }
+  mkdir -p "$WORK"
+else
+  WORK=$(mktemp -d)
+fi
 A=$WORK/profile-a
 B=$WORK/profile-b
 step() { printf '\n== %s\n' "$*"; }
@@ -57,7 +63,11 @@ $BIN show "$B" >"$WORK/b.txt"
 echo "-- A:"; cat "$WORK/a.txt"
 echo "-- B:"; cat "$WORK/b.txt"
 if diff "$WORK/a.txt" "$WORK/b.txt" >/dev/null; then echo "CONVERGED: both profiles hold the same rows"; else echo "DIVERGED"; diff "$WORK/a.txt" "$WORK/b.txt"; exit 1; fi
-grep -q 'Ship the sync prototype on Monday' "$WORK/a.txt" && grep -q '"status":"in_progress"' "$WORK/a.txt" && grep -q 'Written on A while apart' "$WORK/b.txt" && echo "the later title, B's status and A's new issue are on both"
+if grep -q 'Ship the sync prototype on Monday' "$WORK/a.txt" && grep -q '"status":"in_progress"' "$WORK/a.txt" && grep -q 'Written on A while apart' "$WORK/b.txt"; then
+  echo "the later title, B's status and A's new issue are on both"
+else
+  echo "MISSING: the later title, B's status or A's new issue"; exit 1
+fi
 
 step "Nothing readable on disk: the databases are encrypted"
 for f in "$A/krnl.db" "$A/sync.db" "$B/krnl.db" "$B/sync.db"; do

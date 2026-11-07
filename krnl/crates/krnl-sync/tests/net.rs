@@ -41,7 +41,7 @@ async fn a_joiner_is_let_in_and_catches_up_over_the_network() {
     assert!(words.is_some(), "the joiner's recovery words come back to be shown");
     assert_eq!(b.workspace().unwrap(), Some(link.workspace));
     assert_eq!(issue(&b, &early).unwrap()["title"], "before the join");
-    // Again, as a retry after a crash: the same person, nothing new admitted.
+    // Again, once in: it only catches up, and nothing new is admitted.
     nb.join(&link, "Alex", "b", Some(na.addr())).await.unwrap();
     assert_eq!(a.state().unwrap().members.len(), 2);
 
@@ -89,9 +89,29 @@ async fn a_new_device_pairs_by_the_code_over_the_network() {
     let other = Device::new("tablet");
     let no = node(&other, &shown).await;
     let err = no.pair(again, na.addr(), "tablet", |_| {}).await.expect_err("an offer takes one request");
-    assert!(err.to_string().contains("said no"), "{err:#}");
+    assert!(err.to_string().contains("already used"), "no challenge for a second request: {err:#}");
     assert!(other.workspace().unwrap().is_none());
     for n in [na, nn, no] {
+        n.shutdown().await.unwrap();
+    }
+}
+
+/// A device that learns mid-round that its peer was removed sends that peer nothing, not even what
+/// it sealed before it knew (review-334).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_found_removed_mid_round_is_sent_nothing() {
+    let shown = Arc::new(Mutex::new(None));
+    let a = owner("stays");
+    let b = common::join_direct(&a, Role::Member, "leaves");
+    let (na, nb) = (node(&a, &shown).await, node(&b, &shown).await);
+    nb.sync_with(na.addr()).await.unwrap();
+    b.remove_device(&b.device.id()).unwrap();
+    let id = a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "after it left"})))).unwrap();
+    let err = na.sync_with(nb.addr()).await.expect_err("a removed peer is sent nothing");
+    assert!(err.to_string().contains("removed"), "{err:#}");
+    assert!(a.state().unwrap().live_device(&b.device.id()).is_none(), "the removal came in");
+    assert!(issue(&b, &id).is_none());
+    for n in [na, nb] {
         n.shutdown().await.unwrap();
     }
 }
