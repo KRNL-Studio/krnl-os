@@ -117,8 +117,9 @@ impl Default for Limits {
     }
 }
 
+/// Shared with the writes that reserved part of it, so one that rolls back can take its part back.
 #[derive(Default)]
-pub(crate) struct StoredTotal(Mutex<Option<Total>>);
+pub(crate) struct StoredTotal(Arc<Mutex<Option<Total>>>);
 
 struct Total {
     bytes: u64,
@@ -379,6 +380,10 @@ pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> 
         return Err(AppError::app("storage_full", STORAGE_FULL).into());
     }
     total.bytes += bytes;
+    // A write that does not commit stored nothing, so the total forgets it and the next upload reads
+    // it afresh. Today's backend keeps the rolled-back bytes until its next read, up to 30 seconds on.
+    let cache = Arc::clone(&app.stored_total.0);
+    w.on_rollback(move || *cache.lock().unwrap_or_else(|e| e.into_inner()) = None);
     Ok(())
 }
 
@@ -816,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_ceiling_caches_reservations_and_only_refreshes_after_the_ttl() {
+    fn storage_ceiling_caches_reservations_refreshes_after_the_ttl_and_forgets_a_rolled_back_one() {
         let test = app("total-ttl");
         let app = &test.app;
         let id = app
@@ -848,9 +853,46 @@ mod tests {
             bail!("test rollback")
         });
         assert!(rolled_back.is_err());
-        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
         assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 0);
-        assert!(app.store.write(|w| reserve_ceiling(w, app, 1, 3)).is_err());
+        // The rolled-back write stored nothing, so its 3 bytes are not held against the ceiling.
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
+    }
+
+    #[test]
+    fn storage_a_failed_upload_write_releases_its_ceiling_reservation_and_keeps_the_others() {
+        let test = app("release");
+        let app = &test.app;
+        let limits = Limits { quota_bytes: 100, ceiling_bytes: 10 };
+        let file = |w: &Write, size: usize| {
+            store_new(
+                w,
+                app,
+                NewFile {
+                    workspace_id: "workspace",
+                    owner: "owner",
+                    sha256: &digest(&vec![1; size]),
+                    content_type: "application/octet-stream",
+                    upload_id: "",
+                    grant: None,
+                },
+                &vec![1; size],
+                limits,
+            )
+        };
+        app.store.write(|w| file(w, 4)).unwrap();
+        // The bytes and their row are written, then the write fails after its reservation.
+        let failed: Result<String> = app.store.write(|w| {
+            file(w, 6)?;
+            bail!("the attachment was refused")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the attachment was refused");
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 1);
+        // Without the release, 4 + 6 reserved would leave no room under 10 until the total is read again.
+        app.store.write(|w| file(w, 6)).unwrap();
+        let error = app.store.write(|w| file(w, 1)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
     }
 
     #[test]
