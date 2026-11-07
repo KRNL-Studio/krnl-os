@@ -243,6 +243,17 @@ async function callAgent(side, kind, fn, made) {
   }
 }
 
+/** An `http` step (lib.mjs): one GET, with no sign-in, answered as { status, body }. */
+async function callHttp(side, url) {
+  const res = await fetch(`${side.base}${url}`);
+  const text = await res.text();
+  try {
+    return { status: res.status, body: JSON.parse(text) };
+  } catch {
+    return { status: res.status, body: text };
+  }
+}
+
 /** Whether an agent step's answer is a success: HTTP 200, and no error in it. */
 const agentOk = (r) => r.status === 200 && !(r.body && typeof r.body === 'object' && ('error' in r.body || r.body.result?.isError));
 
@@ -315,8 +326,13 @@ try {
         const s = state[which];
         const { name, email } = personOf(who);
         s.caller = { name, email };
-        const agentStep = kind === 'agent' || kind === 'mcp';
-        const r = agentStep ? await callAgent(sides[which], kind, fn, makeArgs(s)) : await call(sides[which], kind, fn, makeArgs(s), who);
+        const agentStep = kind === 'agent' || kind === 'mcp' || kind === 'http';
+        const r =
+          kind === 'http'
+            ? await callHttp(sides[which], makeArgs(s))
+            : agentStep
+              ? await callAgent(sides[which], kind, fn, makeArgs(s))
+              : await call(sides[which], kind, fn, makeArgs(s), who);
         const ok = agentStep ? agentOk(r) : r.status === 'success';
         const value = agentStep ? r.body : r.value;
         // A step `mayFail` marks (`?name`) is kept only where it succeeded, and compared either way.

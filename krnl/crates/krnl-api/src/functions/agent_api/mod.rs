@@ -19,7 +19,6 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Map, Value};
 
 pub use args::Args;
-#[allow(unused_imports, reason = "T1's filesAccess and T6's documentAccess are its first callers")]
 pub(crate) use caller::read_agent_member;
 pub(crate) use caller::{agent_for, agent_key_label, existing_agent, read_only};
 use caller::{caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
