@@ -257,11 +257,11 @@ fn when_a_session_ends_or_goes_quiet_its_items_are_shared_again() {
     assert_eq!(waiting(&w, &key, C), []);
     // Ended: the other session sees the item now.
     w.patch(Table::LiveSessions, &a, json!({ "endedAt": now_ms() }));
-    let shared = ("@claude-code@rog#7f3a can you rebase the claims branch?".to_owned(), "every session".to_owned());
-    assert_eq!(waiting(&w, &key, C), [shared.clone()]);
+    let shared = || ("@claude-code@rog#7f3a can you rebase the claims branch?".to_owned(), "every session".to_owned());
+    assert_eq!(waiting(&w, &key, C), [shared()]);
     // Quiet for longer than a claim lasts counts as gone too.
     w.patch(Table::LiveSessions, &a, json!({ "endedAt": null, "lastSeenAt": now_ms() - 31.0 * 60_000.0 }));
-    assert_eq!(waiting(&w, &key, C), [shared]);
+    assert_eq!(waiting(&w, &key, C), [shared()]);
 }
 
 fn str_id(d: &Doc) -> String {
