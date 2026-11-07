@@ -475,8 +475,9 @@ fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
 /// read. TS: hub/convex/filesAccess.ts:177
 const OTHER_PAGES_CHECKED: u32 = 2000;
 
-/// Whether another page in the workspace, or a kept revision of one, shows the file. Such a page
-/// reads it through this page's claim, so the claim and the bytes must stay (KOB-406).
+/// Whether another page in the workspace, a kept revision of one, or typing on one not yet
+/// recorded, shows the file. Such a page reads it through this page's claim, so the claim and the
+/// bytes must stay (KOB-406).
 /// TS: hub/convex/filesAccess.ts:194 elsewhereUses
 fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     let read = Cell::new(0);
@@ -487,6 +488,11 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     };
     let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
     let revisions_show = |doc_id: &str| -> AppResult<bool> {
+        // Typing there not yet in its row may show the file: keep it rather than read the steps.
+        let typing = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
+        if !take_rows(r.walk(&typing, Order::Asc, None)?, 1).is_empty() {
+            return Ok(true);
+        }
         let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
         let keeps = |_: &Viewer, rev: &Doc| shows(rev.get("markdown"), rev.get("blocks"), storage_id) || at_cap();
         Ok(!r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &keeps, 1).is_empty())
@@ -514,8 +520,8 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
 }
 
 /// The files content points at: an image, file block or link to one, as
-/// `/atlas:\/\/file\/([A-Za-z0-9_-]+)|storageId=([A-Za-z0-9_-]+)/g` finds them in
-/// `JSON.stringify(blocks)`. TS: hub/convex/filesAccess.ts:209 fileIdsIn
+/// `/atlas:\/\/file\/([A-Za-z0-9_-]+)/g` and `/storageId=([A-Za-z0-9_-]+)/g` each find them in
+/// `JSON.stringify(blocks)` with its escapes read. TS: hub/convex/filesAccess.ts:211 fileIdsIn
 fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
     let text = unescaped(&serde_json::to_string(blocks).unwrap_or_default());
     let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
@@ -535,7 +541,7 @@ fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
 /// A page shows only files attached to it (KOB-406). A file another page claims is read through
 /// that page's access and goes when it is taken off there, so content that newly shows one is
 /// refused: upload the file to this page instead. A file the page already showed keeps its place,
-/// so older pages stay editable. TS: hub/convex/filesAccess.ts:223 checkFileLinks
+/// so older pages stay editable. TS: hub/convex/filesAccess.ts:225 checkFileLinks
 pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previous: &[Value]) -> AppResult<()> {
     let old = file_ids_in(previous);
     for id in file_ids_in(blocks) {
@@ -554,7 +560,7 @@ pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previou
 /// Takes a file off a page. A file the page still shows is kept: remove it from the page first. A
 /// file an older revision or another page shows leaves the attachment list but stays readable, so
 /// that revision still opens and restores whole and that page still shows it. Otherwise its bytes
-/// are deleted. TS: hub/convex/filesAccess.ts:239 detachFile
+/// are deleted. TS: hub/convex/filesAccess.ts:241 detachFile
 pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_id: &str) -> AppResult<Value> {
     let doc = w.get(Table::Docs, doc_id)?;
     let Some(doc) = doc.filter(|d| !archived(d) && d.get("workspaceId") == me.get("workspaceId") && !removed(me))
@@ -601,7 +607,7 @@ struct DetachArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:263 detach
+/// TS: hub/convex/filesAccess.ts:265 detach
 fn detach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DetachArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -618,7 +624,7 @@ struct AttachArgs {
     name: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:268 attach
+/// TS: hub/convex/filesAccess.ts:270 attach
 fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let AttachArgs { doc_id, storage_id, name } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;

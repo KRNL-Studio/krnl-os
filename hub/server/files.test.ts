@@ -280,6 +280,15 @@ test('detach first records typing not yet in the page row (KOB-406)', async () =
   expect((await download(file.url)).status).toBe(200);
 });
 
+test('a file stays while typing on another page is not yet recorded (KOB-406)', async () => {
+  const { file } = await uploaded();
+  // The other page took the file in by typing while no page held it; its row has not settled yet.
+  await edit(owner, ctx => ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 }));
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId })).toBeNull();
+  expect(await query(owner, 'filesAccess:list', { docId })).toEqual([]);
+  expect((await download(file.url)).status).toBe(200);
+});
+
 test('attach refuses an upload from another workspace or by another member (KOB-407)', async () => {
   const attach = (as: Identity, storageId: Id<'_storage'>) => runMutation(newRoot(as), { component: '', udfPath: 'filesAccess:attach' }, { docId, storageId, name: 'taken.pdf' });
   const foreign = await legacyUpload(outsiderId, foreignWs);

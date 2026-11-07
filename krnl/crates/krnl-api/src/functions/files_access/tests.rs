@@ -668,7 +668,24 @@ async fn detach_first_records_typing_not_yet_in_the_page_row() {
     assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
 }
 
-// TS: files.test.ts:282
+// TS: files.test.ts:283
+#[tokio::test]
+async fn a_file_stays_while_typing_on_another_page_is_not_yet_recorded() {
+    let f = files("unsettled-elsewhere");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    // The other page took the file in by typing while no page held it; its row has not settled yet.
+    f.w.put(
+        Table::DocEdits,
+        json!({ "docId": f.other_doc, "workspaceId": f.w.ws, "memberId": f.w.me, "fromVersion": 0 }),
+    );
+    let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    assert_eq!(detached.unwrap(), Value::Null);
+    assert_eq!(f.list(&f.w.owner, &f.doc), json!([]));
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: files.test.ts:292
 #[test]
 fn attach_refuses_an_upload_from_another_workspace_or_by_another_member() {
     let f = files("foreign-upload");

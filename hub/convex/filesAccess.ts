@@ -188,14 +188,16 @@ async function revisionUses(ctx: Ctx, docId: Id<'docs'>, storageId: Id<'_storage
 }
 
 /**
- * Whether another page in the workspace, or a kept revision of one, shows the file. Such a page reads it
- * through this page's claim, so the claim and the bytes must stay (KOB-406).
+ * Whether another page in the workspace, a kept revision of one, or typing on one not yet recorded, shows
+ * the file. Such a page reads it through this page's claim, so the claim and the bytes must stay (KOB-406).
  */
 async function elsewhereUses(ctx: Ctx, doc: Doc<'docs'>, storageId: Id<'_storage'>) {
   let read = 0;
   for await (const other of ctx.db.query('docs').withIndex('by_workspaceId', q => q.eq('workspaceId', doc.workspaceId))) {
     if (other._id === doc._id) continue;
     if (contentUses(other, storageId)) return true;
+    // Typing there not yet in its row may show the file: keep it rather than read the steps.
+    if (await ctx.db.query('docEdits').withIndex('by_docId', q => q.eq('docId', other._id)).first()) return true;
     if (++read >= OTHER_PAGES_CHECKED) return true;
     for await (const r of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', other._id))) {
       if (shows(r.markdown ?? '', r.blocks, storageId)) return true;
