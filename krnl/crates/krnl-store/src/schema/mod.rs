@@ -84,6 +84,7 @@ mod access;
 mod agent_api;
 mod agent_sessions;
 mod client_errors;
+mod databases;
 mod device_sign_ins;
 mod docs;
 mod history;
@@ -151,6 +152,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &device_sign_ins::SCHEMA,
     &docs::SCHEMA,
     &run_issues::SCHEMA,
+    &databases::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];
@@ -169,6 +171,7 @@ pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
     (&docs::SCHEMA, &docs::MARKDOWN),
     (&docs::SCHEMA, &docs::TAIL),
     (&docs::SCHEMA, &docs::TITLE),
+    (&databases::SCHEMA, &databases::SEARCH_TEXT),
     #[cfg(test)]
     (&search_test::SCHEMA, &search_test::BODY),
 ];
