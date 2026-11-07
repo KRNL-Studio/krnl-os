@@ -292,7 +292,9 @@ fn micros_of_seconds(seconds: f64) -> AppResult<i64> {
     }
     const PG_EPOCH: f64 = 946_684_800.0;
     let micros = ((seconds - PG_EPOCH) * 1e6).round_ties_even();
-    Ok(micros as i64 + 946_684_800_000_000)
+    // Postgres keeps microseconds from 2000 and these from 1970, which do not fit near the end of its range. Such a
+    // day is past what the day of a zone is worked out for here either (zone_day), so it is refused the same way.
+    (micros as i64).checked_add(946_684_800_000_000).ok_or_else(|| sql_error("timestamp out of range"))
 }
 
 /// C's `printf("%g", x)` for a finite number: six significant digits, in exponent form below 1e-4 or from 1e6.
@@ -1372,6 +1374,7 @@ mod tests {
             micros_of_seconds(1e13).map_err(|e| error_text(&e)),
             Err("timestamp out of range: \"1e+13\"".into())
         );
+        assert!(micros_of_seconds(9_223_500_000_000.0 - 1.0).is_err());
         assert_eq!(printf_g(123456.0), "123456");
         assert_eq!(printf_g(1234567.0), "1.23457e+06");
         assert_eq!(printf_g(-0.00012), "-0.00012");
