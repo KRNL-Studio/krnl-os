@@ -194,3 +194,76 @@ fn mine_lists_the_sessions_live_claim_and_omits_it_after_the_claim_lapses() {
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert!(listed[0].get("issue").is_none());
 }
+
+/// What a session finds waiting at check-in: each item's text, and who it is for.
+fn waiting(w: &World, key: &str, id: &str) -> Vec<(String, String)> {
+    let Reply::Result(checkin) = session_call(w, key, "checkin", id, None) else { panic!("checkin") };
+    checkin["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let text = n.get("text").or_else(|| n.get("message").and_then(|m| m.get("text")));
+            (text.and_then(Value::as_str).unwrap_or_default().to_owned(), n["for"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+// TS: sessionInbox.test.ts:53
+#[test]
+fn a_mention_that_names_a_session_reaches_only_that_session_and_a_plain_one_reaches_both() {
+    let w = World::new("sessions-inbox");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "ROG");
+    session_call(&w, &key, "checkin", A, None);
+    session_call(&w, &key, "checkin", "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f", None);
+    let agent = w.member(&s, AGENT);
+    let general = w.channel(&s, None);
+    w.send(&s, &general, &format!("<@{agent}>#7f3a can you rebase the claims branch?"), &[&agent]);
+    w.send(&s, &general, &format!("<@{agent}> whoever is free: the deploy is at five"), &[&agent]);
+    let item = |text: &str, to: &str| (text.to_owned(), to.to_owned());
+
+    assert_eq!(
+        waiting(&w, &key, A),
+        [
+            item("@claude-code@rog whoever is free: the deploy is at five", "every session"),
+            item("@claude-code@rog#7f3a can you rebase the claims branch?", "this session"),
+        ]
+    );
+    assert_eq!(
+        waiting(&w, &key, "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f"),
+        [item("@claude-code@rog whoever is free: the deploy is at five", "every session")]
+    );
+}
+
+// TS: sessionInbox.test.ts:99. session_end is not ported, so the session's end is put in the store
+// as it writes it, and "later" is the session's lastSeenAt moved back.
+#[test]
+fn when_a_session_ends_or_goes_quiet_its_items_are_shared_again() {
+    const C: &str = "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
+    let w = World::new("sessions-shared");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "ROG");
+    session_call(&w, &key, "checkin", A, None);
+    session_call(&w, &key, "checkin", C, None);
+    let agent = w.member(&s, AGENT);
+    let general = w.channel(&s, None);
+    w.send(&s, &general, &format!("<@{agent}>#7f3a can you rebase the claims branch?"), &[&agent]);
+    assert_eq!(waiting(&w, &key, C), []);
+
+    // Quiet for 20 minutes, it is still there.
+    let a = str_id(&row(&w, A));
+    w.patch(Table::LiveSessions, &a, json!({ "lastSeenAt": now_ms() - 20.0 * 60_000.0 }));
+    assert_eq!(waiting(&w, &key, C), []);
+    // Ended: the other session sees the item now.
+    w.patch(Table::LiveSessions, &a, json!({ "endedAt": now_ms() }));
+    let shared = ("@claude-code@rog#7f3a can you rebase the claims branch?".to_owned(), "every session".to_owned());
+    assert_eq!(waiting(&w, &key, C), [shared.clone()]);
+    // Quiet for longer than a claim lasts counts as gone too.
+    w.patch(Table::LiveSessions, &a, json!({ "endedAt": null, "lastSeenAt": now_ms() - 31.0 * 60_000.0 }));
+    assert_eq!(waiting(&w, &key, C), [shared]);
+}
+
+fn str_id(d: &Doc) -> String {
+    d["_id"].as_str().unwrap().to_owned()
+}
