@@ -530,4 +530,26 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
     }
+
+    /// A walk that cannot note a row it gives as read (here the row it belongs to names its
+    /// workspace with a number) fails the read too: a query whose reads are not all noted would not
+    /// be run again when they change. Before KOB-411 the error was dropped.
+    #[test]
+    fn a_row_a_walk_cannot_note_as_read_fails_the_read() {
+        let store = Store::open(&temp_db("damaged-note"), &[4u8; 32]).unwrap();
+        let issue =
+            store.write(|w| w.insert(Table::Issues, obj(json!({"workspaceId": "w", "title": "Launch"})))).unwrap();
+        store.write(|w| w.insert(Table::IssueActivity, obj(json!({"issueId": issue, "kind": "comment"})))).unwrap();
+        store
+            .write(|w| {
+                Ok(w.conn().execute(r#"update issues set doc = '{"workspaceId": 42, "title": "Launch"}'"#, [])?)
+            })
+            .unwrap();
+        let read = store.read(|r| {
+            let walk = r.scan(Table::IssueActivity, &[("kind", json!("comment"))], Order::Asc, None)?;
+            Ok(walk.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10).len())
+        });
+        assert!(format!("{:#}", read.expect_err("a read with a read it could not note answered"))
+            .contains("reading issueActivity"));
+    }
 }
