@@ -155,7 +155,11 @@ pub struct SignedCard {
 
 impl SignedCard {
     pub fn new(keys: &DeviceKeys, user: UserId, name: &str) -> SignedCard {
-        let card = DeviceCard::new(keys, user, name);
+        SignedCard::of(DeviceCard::new(keys, user, name), keys)
+    }
+
+    /// `card`, signed by the device it names (a card whose clock number the app's store chose).
+    pub fn of(card: DeviceCard, keys: &DeviceKeys) -> SignedCard {
         SignedCard { sig: keys.sign(Domain::DeviceCard, &postcard::to_stdvec(&card).expect("serialises")), card }
     }
 
@@ -188,6 +192,7 @@ pub enum Body {
         owner: UserCard,
         device: SignedCard,
         license: Option<License>,
+        origin: Option<Origin>,
     },
     /// Signed by another live device of the same person (pairing), or by the person's user key
     /// (recovery by the words).
@@ -396,8 +401,19 @@ impl SignedEntry {
     }
 }
 
-/// A new workspace's first entry: the owner, signing with the user key their words make, and their
-/// first device.
+/// Where a workspace's rows were when its log began: the app's row for the workspace, and the device
+/// number in the clock readings of that row's creation. For a workspace moved in from the hosted
+/// app, that number is the import's own (made from the export file's digest), so two devices that
+/// moved in two exports of one workspace carry two numbers, and sync refuses the second (KOB-298).
+/// Pinned with the first entry, so no one changes it later.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct Origin {
+    pub row: String,
+    pub clock: u64,
+}
+
+/// A new workspace's first entry: the owner, signing with the user key their words make, their
+/// first device, and where the workspace's rows came from.
 pub fn genesis(
     name: &str,
     owner: &UserKeys,
@@ -405,9 +421,10 @@ pub fn genesis(
     device: SignedCard,
     at_ms: u64,
     license: Option<License>,
+    origin: Option<Origin>,
 ) -> SignedEntry {
     let card = UserCard { user: owner.id(), name: owner_name.into() };
-    let body = Body::Genesis { name: name.into(), owner: card, device, license };
+    let body = Body::Genesis { name: name.into(), owner: card, device, license, origin };
     SignedEntry::sign(None, vec![], at_ms, &body, owner)
 }
 
@@ -469,6 +486,8 @@ pub struct State {
     pub name: String,
     /// The license the first entry carries, if any. Nothing checks it yet.
     pub license: Option<License>,
+    /// Where the workspace's rows came from, as the first entry says.
+    pub origin: Option<Origin>,
     pub members: BTreeMap<UserId, Member>,
     pub devices: BTreeMap<DeviceId, Device>,
     pub invites: BTreeMap<SignPub, InviteState>,
@@ -961,7 +980,7 @@ impl<'a> Graph<'a> {
 
     /// Replay in order, leaving out the entries `leave_out` names.
     fn run(&self, leave_out: impl Fn(&Hash32) -> bool) -> Run {
-        let Body::Genesis { name, license, .. } = &self.opened[&self.workspace.0].body else {
+        let Body::Genesis { name, license, origin, .. } = &self.opened[&self.workspace.0].body else {
             unreachable!("checked before")
         };
         let mut run = Run {
@@ -969,6 +988,7 @@ impl<'a> Graph<'a> {
                 workspace: self.workspace,
                 name: name.clone(),
                 license: license.clone(),
+                origin: origin.clone(),
                 members: BTreeMap::new(),
                 devices: BTreeMap::new(),
                 invites: BTreeMap::new(),
@@ -1316,40 +1336,41 @@ fn keep_cuts(state: &mut State, cuts: &[Cut]) {
     }
 }
 
-/// People and logs for tests here and in the modules built on the log.
-#[cfg(test)]
-pub(crate) mod testkit {
+/// People and logs for tests here, in the modules built on the log, and in crates built on this one
+/// (feature `testkit`).
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit {
     use super::*;
     use crate::crypto::random32;
     use crate::device::DeviceRoot;
 
     /// A person with one device. The test keeps the user key, which an app would not.
-    pub(crate) struct Person {
+    pub struct Person {
         pub keys: UserKeys,
         pub device: DeviceKeys,
         pub name: &'static str,
     }
 
-    pub(crate) fn person(name: &'static str) -> Person {
+    pub fn person(name: &'static str) -> Person {
         Person { keys: UserKeys::create().0, device: new_device(), name }
     }
 
-    pub(crate) fn new_device() -> DeviceKeys {
+    pub fn new_device() -> DeviceKeys {
         DeviceKeys::from_root(DeviceRoot::generate())
     }
 
-    pub(crate) fn card(p: &Person) -> SignedCard {
+    pub fn card(p: &Person) -> SignedCard {
         SignedCard::new(&p.device, p.keys.id(), &format!("{}'s laptop", p.name))
     }
 
-    pub(crate) struct Log {
+    pub struct Log {
         pub ws: WorkspaceId,
         pub entries: Vec<SignedEntry>,
     }
 
     impl Log {
         pub fn new(owner: &Person) -> Log {
-            let g = genesis("KRNL", &owner.keys, owner.name, card(owner), 0, None);
+            let g = genesis("KRNL", &owner.keys, owner.name, card(owner), 0, None, None);
             Log { ws: WorkspaceId(g.hash()), entries: vec![g] }
         }
 
@@ -1415,7 +1436,7 @@ pub(crate) mod testkit {
         }
     }
 
-    pub(crate) fn removal(user: &Person) -> Body {
+    pub fn removal(user: &Person) -> Body {
         Body::Remove { user: user.keys.id(), cuts: vec![] }
     }
 }

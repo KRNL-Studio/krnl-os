@@ -6,6 +6,10 @@ version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# The test kit (people, devices and logs) for crates built on this one.
+testkit = []
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

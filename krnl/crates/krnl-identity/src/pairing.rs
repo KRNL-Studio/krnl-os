@@ -340,7 +340,7 @@ mod tests {
     fn a_paired_device_joins_each_workspace_as_the_persons_device_and_no_key_moves() {
         let owner = person("Rohit");
         let mut log = Log::new(&owner);
-        let g = genesis("Studio", &owner.keys, owner.name, card(&owner), 0, None);
+        let g = genesis("Studio", &owner.keys, owner.name, card(&owner), 0, None, None);
         let mut studio = Log { ws: WorkspaceId(g.hash()), entries: vec![g] };
         let (mut pairing, offer) = offer_from(&owner);
         let (phone, phone_card) = phone_for(offer.user);
