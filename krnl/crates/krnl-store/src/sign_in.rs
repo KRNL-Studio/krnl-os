@@ -53,43 +53,53 @@ pub fn bound_user(r: &Read, token: &str) -> Result<Binding> {
     Ok(Binding::Unbound)
 }
 
-/// Adopt locally written, unique tokens once, when an existing database gains bindings. The
-/// migration's transaction owns these writes; a store and its clock have not been opened yet.
-/// A person whose row this device made (users:ensure) is bound via "ensure". One whose row came
-/// from a file and whose token this device wrote afterwards (an import from before bindings) is
-/// bound via "import", so a sync join can never take their place.
+/// Adopt this device's own sign-ins once, when an existing database gains bindings
+/// (`deviceSignIns/002-adopt`). The migration's transaction owns these writes; a store and its
+/// clock have not been opened yet. A person is adopted when their token is theirs alone, no
+/// binding holds it yet, and this device itself once wrote that token on their row. A person
+/// whose row this device made (users:ensure) is bound via "ensure". One whose row came from a
+/// file and whose token this device wrote afterwards (an import from before bindings) is bound
+/// via "import", so a sync join can never take their place.
 pub(crate) fn adopt(conn: &Connection, migration: &str, existing: bool) -> Result<()> {
-    if migration != "deviceSignIns/001-table" || !existing {
+    if migration != "deviceSignIns/002-adopt" || !existing {
         return Ok(());
     }
     let device: Option<String> =
         conn.query_row("select value from meta where key = 'device'", [], |r| r.get(0)).optional()?;
     let Some(device) = device.and_then(|d| u64::from_str_radix(&d, 16).ok()) else { return Ok(()) };
-    let mut tokens = conn.prepare(
-        "select u.id, u.doc ->> '$.tokenIdentifier',
-                (select hlc from ops where tbl = ?1 and id = u.id and field = 'tokenIdentifier'
-                 order by hlc desc limit 1),
-                (select hlc from ops where tbl = ?1 and id = u.id and field = '_creationTime'
-                 order by hlc asc limit 1)
-         from users u where json_type(u.doc, '$.tokenIdentifier') = 'text'
-         and (select count(*) from users other
-              where other.doc ->> '$.tokenIdentifier' = u.doc ->> '$.tokenIdentifier') = 1",
+    let ours = |hlc: &str| Hlc::decode(hlc).is_some_and(|h| h.device == device);
+    let people: Vec<(String, String)> = conn
+        .prepare(
+            "select u.id, u.doc ->> '$.tokenIdentifier' from users u
+             where json_type(u.doc, '$.tokenIdentifier') = 'text'
+             and (select count(*) from users other
+                  where other.doc ->> '$.tokenIdentifier' = u.doc ->> '$.tokenIdentifier') = 1
+             and not exists (select 1 from deviceSignIns b
+                             where b.doc ->> '$.tokenIdentifier' = u.doc ->> '$.tokenIdentifier')",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut writes =
+        conn.prepare("select hlc, value from ops where tbl = ?1 and id = ?2 and field = 'tokenIdentifier'")?;
+    let mut first_created = conn.prepare(
+        "select hlc from ops where tbl = ?1 and id = ?2 and field = '_creationTime' order by hlc asc limit 1",
     )?;
-    let rows = tokens.query_map([Table::Users.number()], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    let ours = |hlc: Option<&str>| hlc.and_then(Hlc::decode).is_some_and(|h| h.device == device);
-    for row in rows {
-        let (user_id, token, hlc, created) = row?;
-        if !ours(hlc.as_deref()) {
+    for (user_id, token) in people {
+        // This device wrote this very token on this row, whichever change won the field since.
+        let wrote: Vec<(String, Option<String>)> = writes
+            .query_map(rusqlite::params![Table::Users.number(), user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mine = wrote.iter().any(|(hlc, value)| {
+            ours(hlc)
+                && value.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok())
+                    == Some(Value::String(token.clone()))
+        });
+        if !mine {
             continue;
         }
-        let via = if created.is_none() || ours(created.as_deref()) { Via::Ensure } else { Via::Import };
+        let created: Option<String> =
+            first_created.query_row(rusqlite::params![Table::Users.number(), user_id], |r| r.get(0)).optional()?;
+        let via = if created.as_deref().is_none_or(ours) { Via::Ensure } else { Via::Import };
         let doc = json!({ "tokenIdentifier": token, "userId": user_id, "via": via });
         conn.execute(
             "insert into deviceSignIns (id, created, doc) values (?1, ?2, ?3)",
@@ -167,7 +177,7 @@ mod tests {
             .write(|w| {
                 w.conn().execute_batch(
                     "drop table deviceSignIns;
-                 delete from migrations where name = 'deviceSignIns/001-table';",
+                 delete from migrations where name like 'deviceSignIns/%';",
                 )?;
                 let person = |token: &str| {
                     w.insert(Table::Users, json!({ "tokenIdentifier": token }).as_object().unwrap().clone())
@@ -235,10 +245,15 @@ mod tests {
             .read(|r| {
                 assert_eq!(bound_user(r, &token)?, Binding::Bound { user_id: a.clone(), via: Via::Ensure });
                 assert_eq!(bound_user(r, "test|bea")?, Binding::Bound { user_id: b.clone(), via: Via::Ensure });
-                for token in ["test|duplicated", "test|remote", "test|overwritten", "test|no-log"] {
+                // Another device wrote the same token later: this device still wrote it first.
+                assert_eq!(
+                    bound_user(r, "test|overwritten")?,
+                    Binding::Bound { user_id: overwritten.clone(), via: Via::Ensure }
+                );
+                for token in ["test|duplicated", "test|remote", "test|no-log"] {
                     assert_eq!(bound_user(r, token)?, Binding::Unbound, "{token}");
                 }
-                assert_eq!(r.count(Table::DeviceSignIns, &[])?, 2);
+                assert_eq!(r.count(Table::DeviceSignIns, &[])?, 3);
                 let users = [&a, &b, &remote, &overwritten, &missing]
                     .into_iter()
                     .map(|id| r.get(Table::Users, id))
@@ -267,6 +282,66 @@ mod tests {
     }
 
     #[test]
+    fn a_database_that_ran_the_table_migration_before_adoption_still_adopts_once() {
+        // PR #304's first round (e30988d) shipped deviceSignIns/001-table without adoption, so a
+        // database it opened has the table, perhaps some bindings, and people never adopted.
+        let path = temp_db("adopt-after-first-round");
+        let key = [9u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        let token = format!("local|{}", store.device());
+        let (me, bea) = store
+            .write(|w| {
+                w.conn().execute_batch("delete from migrations where name = 'deviceSignIns/002-adopt';")?;
+                let person = |token: &str| {
+                    w.insert(Table::Users, json!({ "tokenIdentifier": token }).as_object().unwrap().clone())
+                };
+                let me = person(&token)?;
+                let bea = person("test|bea")?;
+                // Bea called users:ensure under the first round, which bound her.
+                bind(w, "test|bea", &bea, Via::Ensure)?;
+                Ok((me, bea))
+            })
+            .unwrap();
+        let bea_binding = binding_row(&store, "test|bea");
+        let logged = store.ops_since(0, 1000).unwrap();
+        drop(store);
+
+        let store = Store::open(&path, &key).unwrap();
+        store
+            .read(|r| {
+                assert_eq!(bound_user(r, &token)?, Binding::Bound { user_id: me.clone(), via: Via::Ensure });
+                assert_eq!(bound_user(r, "test|bea")?, Binding::Bound { user_id: bea.clone(), via: Via::Ensure });
+                assert_eq!(r.count(Table::DeviceSignIns, &[])?, 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(binding_row(&store, "test|bea"), bea_binding);
+        assert_eq!(store.ops_since(0, 1000).unwrap(), logged);
+        let mine = binding_row(&store, &token);
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(binding_row(&store, &token), mine);
+        assert_eq!(store.read(|r| r.count(Table::DeviceSignIns, &[])).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_new_database_adopts_no_one() {
+        let store = store("adopt-new");
+        store
+            .read(|r| {
+                assert_eq!(r.count(Table::DeviceSignIns, &[])?, 0);
+                let ran: i64 = r.conn().query_row(
+                    "select count(*) from migrations where name like 'deviceSignIns/%'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(ran, 2);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn an_upgrade_binds_a_person_an_earlier_import_signed_in_as_via_import() {
         let path = temp_db("adopt-imported");
         let key = [9u8; 32];
@@ -277,7 +352,7 @@ mod tests {
             .write(|w| {
                 w.conn().execute_batch(
                     "drop table deviceSignIns;
-                 delete from migrations where name = 'deviceSignIns/001-table';",
+                 delete from migrations where name like 'deviceSignIns/%';",
                 )?;
                 // As krnl-import wrote a person before bindings: their row on the file's own clock,
                 // then this device's token on this device's clock.

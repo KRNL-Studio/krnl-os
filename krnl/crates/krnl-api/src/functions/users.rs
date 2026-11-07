@@ -251,7 +251,7 @@ mod tests {
             .store
             .write(|w| {
                 w.conn().execute_batch(
-                    "drop table deviceSignIns; delete from migrations where name = 'deviceSignIns/001-table';",
+                    "drop table deviceSignIns; delete from migrations where name like 'deviceSignIns/%';",
                 )?;
                 let a = w.insert(
                     Table::Users,

@@ -780,9 +780,8 @@ fn a_second_workspace_keeps_the_binding_adopted_from_a_legacy_import() {
     // row came from elsewhere, so a sync join may never take its place.
     store
         .write(|w| {
-            w.conn().execute_batch(
-                "drop table deviceSignIns; delete from migrations where name = 'deviceSignIns/001-table';",
-            )?;
+            w.conn()
+                .execute_batch("drop table deviceSignIns; delete from migrations where name like 'deviceSignIns/%';")?;
             Ok(())
         })
         .unwrap();
