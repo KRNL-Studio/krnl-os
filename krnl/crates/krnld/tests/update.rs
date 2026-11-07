@@ -287,6 +287,27 @@ async fn a_krnld_replacing_itself_and_a_hold_from_outside_shut_each_other_out() 
 }
 
 #[tokio::test]
+async fn a_run_still_being_reported_keeps_krnld_from_being_replaced() {
+    let m = common::machine();
+    // The runner holds a piece of work from claiming a run until its last report has gone.
+    let work = m.daemon.work().unwrap();
+    assert!(m.daemon.hold_idle().is_err(), "no release goes in while a run is being reported");
+    let waiting = tokio::spawn({
+        let daemon = m.daemon.clone();
+        async move { daemon.hold_when_idle().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
+    drop(work);
+    // It looks again as soon as the work ends, not at its next minute.
+    let held = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+    let e = m.daemon.work().err().expect("no run is claimed while a release goes in");
+    assert_eq!(e.code, Code::Busy);
+    drop(held);
+    drop(m.daemon.work().unwrap());
+}
+
+#[tokio::test]
 async fn a_krnld_is_idle_only_once_its_last_sessions_end_is_saved() {
     let m = common::machine();
     let c = m.viewer("ada").await;

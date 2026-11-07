@@ -4,9 +4,10 @@
 //! need from GitHub, reviews and dev mode.
 //!
 //! Who may read and change an issue is the access model's answer (crate::access): the project's perms, and nothing
-//! at all inside a folder that shuts the caller out. What only happens with other people or agents (telling them,
-//! starting runs, claims, review rounds) keeps its place in the code as a comment, and the answers keep their full
-//! shape.
+//! at all inside a folder that shuts the caller out. Who hears of a change is told in their inbox (notify.rs): a
+//! new assignee, whoever filed an issue when it is done, and those a comment mentions or is for. Starting an
+//! agent's run when it is given an issue or mentioned (lib/agentHooks.ts `onAgentAddressed`, KOB-329) keeps its
+//! place in the code as a comment; the agent hears in its inbox meanwhile, as it does today when no runner is on.
 //!
 //! The agent API makes and changes issues through the same member-level helpers as the app (`create_issue`,
 //! `update_issue`, `move_issue_for`, `check_item`, `comment_on`, and `lands_in`, `triage_is_on`, `valid_priority_of`
@@ -14,23 +15,26 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
+use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::agent_api::shapes::plain;
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
+use super::notify::{notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, ask_page, assert_can_at, current_members, directory_of, in_workspace, is_admin, perms_at, require_member,
-    seen_member, visible_folder, Access, Feature, Level, Perms, Place,
+    seen_member, viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -1275,9 +1279,33 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
         recount_children(w, Some(parent_id))?;
         add_activity(w, parent_id, str_of(me, "_id"), "change", &format!("added sub-issue {key}"))?;
     }
-    // Telling the assignee (tellAssignee) and starting an agent's run come with the full port: no one is told of
-    // their own assignment, and one local owner is the only person here.
+    if let Some(m) = &assignee {
+        let issue = w.get(Table::Issues, &id)?.expect("the inserted issue exists");
+        tell_assignee(w, me, &issue, &key, m)?;
+    }
     Ok(Created { id, key })
+}
+
+/// Tells a member an issue is theirs now (issues.ts tellAssignee). notify tells no one of their own change.
+// TS: hub/convex/issues.ts:527 (tellAssignee)
+fn tell_assignee(w: &Write, me: &Doc, issue: &Doc, key: &str, assignee: &Doc) -> AppResult<()> {
+    let me_id = str_of(me, "_id");
+    let assignee_id = str_of(assignee, "_id");
+    let whom = if assignee_id == me_id { "themselves" } else { "you" };
+    let notice = Notice {
+        workspace_id: str_of(issue, "workspaceId").to_owned(),
+        kind: "assigned",
+        actor_id: Some(me_id.to_owned()),
+        title: format!("{key} {}", str_of(issue, "title")),
+        preview: Some(format!("{} assigned this to {whom}", str_of(me, "name"))),
+        issue_id: Some(str_of(issue, "_id").to_owned()),
+        ..Notice::default()
+    };
+    notify(w, &viewer_for(me), assignee_id, notice)?;
+    // TS: hub/convex/issues.ts:536. An agent given an issue, by someone else and with no open work queue job, is
+    // put to work by lib/agentHooks.ts `onAgentAddressed`, which is not ported yet (KOB-329). It hears in its inbox
+    // above, which is the hand-off today too when its device runs no runner.
+    Ok(())
 }
 
 /// A change to an issue (TS `UpdateIssueArgs`), as `issues:update` takes it: the issue, and each field to change.
@@ -1495,11 +1523,13 @@ pub(crate) fn update_issue(
             changes.push(format!("set priority to {}", PRIORITY_LABEL[p as usize]));
         }
     }
+    let mut new_assignee = None;
     if reassigns {
         let to = a.assignee_id.as_ref().and_then(|to| to.as_deref());
-        let assignee = valid_assignee(ctx, w, &project, opt_str(&issue, "folderId"), to)?;
-        patch.insert("assigneeId".into(), assignee.as_ref().map(|m| json!(str_of(m, "_id"))).unwrap_or(Value::Null));
-        changes.push(match &assignee {
+        new_assignee = valid_assignee(ctx, w, &project, opt_str(&issue, "folderId"), to)?;
+        let assignee_id = new_assignee.as_ref().map(|m| json!(str_of(m, "_id"))).unwrap_or(Value::Null);
+        patch.insert("assigneeId".into(), assignee_id);
+        changes.push(match &new_assignee {
             Some(m) => format!("assigned it to {}", str_of(m, "name")),
             None => "unassigned it".into(),
         });
@@ -1570,8 +1600,26 @@ pub(crate) fn update_issue(
     if reparents || new_status.is_some() {
         recount_children(w, opt_str(&issue, "parentId"))?;
     }
-    // Telling a new assignee (tellAssignee), and whoever filed it when it is done, comes with the full port: no one
-    // is told of their own change, and one local owner is the only person here.
+    // TS: hub/convex/issues.ts:799. A change to many issues at once (`told`, tellAll) is not ported: each change
+    // here tells on its own.
+    let updated = w.get(Table::Issues, issue_id)?.expect("the patched issue exists");
+    if let Some(m) = &new_assignee {
+        tell_assignee(w, me, &updated, &key, m)?;
+    }
+    // Whoever filed it hears when it is finished.
+    let creator_id = str_of(&issue, "creatorId");
+    if new_status == Some("done") && creator_id != me_id {
+        let notice = Notice {
+            workspace_id: str_of(&issue, "workspaceId").to_owned(),
+            kind: "comment",
+            actor_id: Some(me_id.to_owned()),
+            title: format!("{key} {}", str_of(&updated, "title")),
+            preview: Some(format!("{} marked it done", str_of(me, "name"))),
+            issue_id: Some(issue_id.to_owned()),
+            ..Notice::default()
+        };
+        notify(w, &viewer_for(me), creator_id, notice)?;
+    }
     Ok(())
 }
 
@@ -2081,8 +2129,48 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
         return Err(bad("Write something first"));
     }
     add_activity(w, issue_id, str_of(me, "_id"), "comment", text)?;
-    // Telling those it mentions, its assignee and whoever filed it, and summoning mentioned agents, come with the
-    // full port: no one is told of their own comment, and one local owner is the only person here.
+    // The project is read as TS reads it, after the comment. TS: hub/convex/issues.ts:1126
+    let project = w.get(Table::Projects, str_of(&issue, "projectId"))?.unwrap_or_default();
+    let key = key_of(&project, &issue);
+    let workspace_id = str_of(&issue, "workspaceId");
+    let mut names = HashMap::new();
+    let mut mentioned = Vec::new();
+    for raw in mention_ids(text) {
+        let Some(m) = (if is_id_of(&raw, Table::Members) { w.get(Table::Members, &raw)? } else { None }) else {
+            continue;
+        };
+        if str_of(&m, "workspaceId") == workspace_id {
+            names.insert(str_of(&m, "_id").to_owned(), str_of(&m, "name").to_owned());
+            // An archived agent keeps its name in the comment and is told nothing (KOB-3).
+            if !truthy(m.get("archivedAt")) {
+                mentioned.push(m);
+            }
+        }
+    }
+    let preview = plain(text, &names);
+    let viewer = viewer_for(me);
+    let notice = |kind: &'static str| Notice {
+        workspace_id: workspace_id.to_owned(),
+        kind,
+        actor_id: Some(str_of(me, "_id").to_owned()),
+        title: format!("{key} {}", str_of(&issue, "title")),
+        preview: Some(preview.clone()),
+        issue_id: Some(issue_id.to_owned()),
+        ..Notice::default()
+    };
+    let mut told = HashSet::new();
+    for m in &mentioned {
+        told.insert(str_of(m, "_id").to_owned());
+        notify(w, &viewer, str_of(m, "_id"), notice("mention"))?;
+        // TS: hub/convex/issues.ts:1144. A mentioned agent is put to work by lib/agentHooks.ts `onAgentAddressed`,
+        // which is not ported yet (KOB-329). It hears in its inbox above.
+    }
+    for to in [opt_str(&issue, "assigneeId"), opt_str(&issue, "creatorId")].into_iter().flatten() {
+        if !told.insert(to.to_owned()) {
+            continue;
+        }
+        notify(w, &viewer, to, notice("comment"))?;
+    }
     Ok(())
 }
 

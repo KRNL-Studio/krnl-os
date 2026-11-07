@@ -75,6 +75,8 @@ mod duplicates;
 mod inbox;
 mod issue_views;
 mod issues;
+#[cfg(test)]
+mod issues_tests;
 mod keys;
 mod link_preview;
 mod members;
