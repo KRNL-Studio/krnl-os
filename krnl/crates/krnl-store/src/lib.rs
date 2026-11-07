@@ -88,6 +88,13 @@ impl<'c> std::ops::Deref for Write<'c> {
 }
 
 impl<'c> Write<'c> {
+    /// Tells the readers of `doc` that it changed, without writing it: a value worked out when the row is read (a
+    /// formula, a rollup) changes when what it reads changes. Shared store code: any module may call it.
+    /// TS: hub/server/engine/runtime.ts:1646 announceDatabaseRows and :1654 announceRelationSources.
+    pub fn announce(&self, table: Table, doc: &Doc) -> Result<()> {
+        track::note_write(self, table, None, Some(doc))
+    }
+
     /// What this transaction has written so far, by scope and table.
     pub fn writes(&self) -> Scopes {
         self.writes.borrow().clone()
