@@ -465,11 +465,43 @@ impl Profile {
     /// left undone.
     pub fn admit(&self, join: &Join, from: &[u8; 32], user: &str) -> Result<Welcome> {
         let _busy = self.busy.lock().unwrap();
+        let state = self.state()?;
+        let again = self.join_checks(&state, join, from)?;
+        if !again {
+            // Kept before the admit, so a crash between the two still answers a retry the same way.
+            if self.db.kv_get(&user_row_key(&join.user.user))?.is_none() {
+                self.db.kv_set(&user_row_key(&join.user.user), user.as_bytes())?;
+            }
+            self.append(Body::Admit { join: Box::new(join.clone()) })?;
+        }
+        let state = self.state()?;
+        if state.live_device(&join.device.card.device).is_none() {
+            return Err(anyhow!("the admit did not take"));
+        }
+        self.pass_on(&state)?;
+        let kept = self.db.kv_get(&user_row_key(&join.user.user))?;
+        let user = kept.map(|b| String::from_utf8(b.to_vec())).transpose()?.unwrap_or_else(|| user.to_owned());
+        self.welcome(Some(user))
+    }
+
+    /// Whether `admit` would take this request, without admitting: so the app makes the joiner's
+    /// `users` row only for a request it lets in (`net`). Asking again gets the same answer.
+    pub fn check_join(&self, join: &Join, from: &[u8; 32]) -> Result<()> {
+        let _busy = self.busy.lock().unwrap();
+        self.join_checks(&self.state()?, join, from).map(|_| ())
+    }
+
+    /// The `users` row kept for `user` by an earlier admit on this device, if any.
+    pub fn kept_user_row(&self, user: &UserId) -> Result<Option<String>> {
+        self.db.kv_get(&user_row_key(user))?.map(|b| Ok(String::from_utf8(b.to_vec())?)).transpose()
+    }
+
+    /// `admit`'s checks: whether the request may be admitted, and whether it was already (a retry).
+    fn join_checks(&self, state: &State, join: &Join, from: &[u8; 32]) -> Result<bool> {
         if &join.device.card.endpoint != from {
             return Err(anyhow!("a join request must come from the device it enrols"));
         }
-        let state = self.state()?;
-        self.may_act(&state)?;
+        self.may_act(state)?;
         let invite =
             state.invites.get(&join.invite).ok_or_else(|| anyhow!("this invite is not one this device knows"))?;
         if invite.device != self.device.id() {
@@ -491,20 +523,9 @@ impl Profile {
             if now_ms() > invite.expires_ms {
                 return Err(anyhow!("this invite has expired"));
             }
-            // Kept before the admit, so a crash between the two still answers a retry the same way.
-            if self.db.kv_get(&user_row_key(&join.user.user))?.is_none() {
-                self.db.kv_set(&user_row_key(&join.user.user), user.as_bytes())?;
-            }
-            self.append(Body::Admit { join: Box::new(join.clone()) })?;
+            join.check(&state.workspace)?;
         }
-        let state = self.state()?;
-        if state.live_device(&join.device.card.device).is_none() {
-            return Err(anyhow!("the admit did not take"));
-        }
-        self.pass_on(&state)?;
-        let kept = self.db.kv_get(&user_row_key(&join.user.user))?;
-        let user = kept.map(|b| String::from_utf8(b.to_vec())).transpose()?.unwrap_or_else(|| user.to_owned());
-        self.welcome(Some(user))
+        Ok(again)
     }
 
     fn welcome(&self, user: Option<String>) -> Result<Welcome> {
