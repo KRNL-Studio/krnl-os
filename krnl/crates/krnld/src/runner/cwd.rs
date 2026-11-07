@@ -14,7 +14,7 @@ use anyhow::bail;
 
 use super::config::{self, join, project_dirs, resolve};
 use super::tools::Level;
-use super::{write_private, Config, Run};
+use super::{state_dir, state_path, write_private, Config, Run};
 
 // TS: atlas-runner.mjs norm
 pub(super) fn norm(p: &[u8]) -> &[u8] {
@@ -74,14 +74,13 @@ pub(super) fn scratch_name(id: &str) -> String {
         .collect()
 }
 
-// The entries of `runs/` the runner made, by name, in scratch.json beside the config (KOB-414).
+// The entries of `runs/` the runner made, by name, in its state folder (`state_dir`, KOB-414).
 // The sweep removes only these: a config given with --config may sit beside a `runs/` folder of
 // someone else's, and a folder there that the TS runner made is the TS runner's to sweep. The
 // list is not inside `runs/`, where the TS runner's sweep would remove it a week after its last
 // change. An entry the runner made but could not list is never swept, which loses nothing.
 fn made_path(cfg: &Config) -> PathBuf {
-    let kit = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    kit.join("scratch.json")
+    state_path(cfg).join("scratch.json")
 }
 
 // One change to the list at a time in this krnld: a run starting while the sweep writes it.
@@ -95,6 +94,9 @@ pub(super) fn our_name(name: &str) -> bool {
 }
 
 fn read_made(cfg: &Config) -> BTreeSet<String> {
+    if state_dir(cfg, false).is_none() {
+        return BTreeSet::new();
+    }
     let Ok(text) = fs::read(made_path(cfg)) else { return BTreeSet::new() };
     let names: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();
     names.into_iter().filter(|n| our_name(n)).collect()
@@ -106,6 +108,9 @@ fn write_made(cfg: &Config, names: &BTreeSet<String>) -> io::Result<()> {
 
 fn change_made(cfg: &Config, change: impl FnOnce(&mut BTreeSet<String>)) {
     let _one = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if state_dir(cfg, true).is_none() {
+        return;
+    }
     let mut names = read_made(cfg);
     change(&mut names);
     if let Err(e) = write_made(cfg, &names) {
@@ -497,6 +502,7 @@ mod tests {
         let before = t.dir("runs/earlier");
         assert_eq!(scratch_for(&cfg, &run_of("earlier")).await.unwrap(), before);
         // A list edited to name something outside runs/ names nothing.
+        state_dir(&cfg, true).unwrap();
         fs::write(made_path(&cfg), r#"["../external", "/tmp", "", "ok.stdin"]"#).unwrap();
         let external = t.dir("external");
         for path in [&theirs, &their_file, &before, &external] {
@@ -508,6 +514,29 @@ mod tests {
         assert!(before.exists());
         assert!(external.exists());
         assert_eq!(read_made(&cfg), BTreeSet::new());
+    }
+
+    #[tokio::test]
+    async fn the_list_is_kept_apart_for_each_config_and_never_in_a_folder_others_can_change() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        // A config named as the list would be is not overwritten by it.
+        let mut named = t.config(&[]);
+        named.path = t.0.join("scratch.json");
+        fs::write(&named.path, "{\"key\": \"kept\"}").unwrap();
+        let theirs = scratch_for(&named, &run_of("theirs")).await.unwrap();
+        assert_eq!(fs::read_to_string(&named.path).unwrap(), "{\"key\": \"kept\"}");
+        let mine = scratch_for(&cfg, &run_of("mine")).await.unwrap();
+        // Each config's runner sweeps only what it made.
+        old(&theirs);
+        old(&mine);
+        sweep_scratch(&cfg, [], false);
+        assert!(theirs.exists() && !mine.exists());
+        // A state folder others may write is not trusted: nothing listed there is removed.
+        fs::set_permissions(state_path(&named), fs::Permissions::from_mode(0o777)).unwrap();
+        sweep_scratch(&named, [], false);
+        assert!(theirs.exists());
+        assert_eq!(read_made(&named), BTreeSet::new());
     }
 
     #[tokio::test]

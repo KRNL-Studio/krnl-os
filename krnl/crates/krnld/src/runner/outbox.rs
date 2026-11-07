@@ -1,6 +1,6 @@
 //! Final reports not answered yet (KOB-415). A run's last report, with a held run's release
-//! secret when it lets go, is written to `krnld-reports/` beside the config (0600) before it is
-//! sent,
+//! secret when it lets go, is written to `reports/` in the runner's state folder (`state_dir`,
+//! 0600) before it is sent,
 //! and removed once the hub has answered it or said no. A runner that stops first, because its
 //! shutdown gives up after its deadline or because it is killed, sends what is left there when
 //! it next starts. Without it the run would stay running until the hub's sweep, and a held
@@ -22,38 +22,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::cwd::{our_name, scratch_name};
-use super::{write_private, Config, Hub, Report, Runner};
+use super::{state_dir, write_private, Config, Hub, Report, Runner};
 
-/// What one file in `krnld-reports/` holds. `config` is the config it was sent under: two configs
-/// in one folder (one for each of two hubs) share the folder, and each sends only its own.
+/// What one file in `reports/` holds: the report, and the hub and device it was for. A config
+/// changed since to another hub does not send it there.
 #[derive(Serialize, Deserialize)]
 struct Kept<R> {
-    config: String,
+    url: String,
+    device: String,
     id: String,
     report: R,
 }
 
-/// The folder beside the config, named for krnld so that no folder of someone else's is taken
-/// for it. None when something other than a folder of its own is there (a link, a file).
+/// `reports/` in the runner's state folder, made when `make` and missing.
 fn outbox(cfg: &Config, make: bool) -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    let kit = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let dir = kit.join("krnld-reports");
+    let dir = state_dir(cfg, make)?.join("reports");
     if make {
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
                 tracing::info!("could not make {}: {e}", dir.display());
                 return None;
             }
-            _ => {}
         }
     }
-    let st = fs::symlink_metadata(&dir).ok()?;
-    if !st.is_dir() {
-        tracing::info!("{} is not a folder, so no report is kept there", dir.display());
-        return None;
-    }
-    Some(dir)
+    fs::symlink_metadata(&dir).ok().filter(fs::Metadata::is_dir).map(|_| dir)
 }
 
 /// Removes a kept report once it has gone, unless it has been replaced meanwhile (a later
@@ -69,10 +62,6 @@ fn forget(path: &Path, sent: &[u8]) {
 }
 
 impl Hub {
-    fn config_name(&self) -> String {
-        self.cfg.path.to_string_lossy().into_owned()
-    }
-
     /// Keeps a run's final report on disk until it has been answered, as the path and what was
     /// written. None when it could not be kept: it is still sent, as it was before there was
     /// anywhere to keep it.
@@ -80,7 +69,13 @@ impl Hub {
         let keep = || -> anyhow::Result<Option<(PathBuf, Vec<u8>)>> {
             let Some(dir) = outbox(&self.cfg, true) else { return Ok(None) };
             let path = dir.join(format!("{}.json", scratch_name(run_id)));
-            let text = serde_json::to_vec(&Kept { config: self.config_name(), id: run_id.to_owned(), report: args })?;
+            let kept = Kept {
+                url: self.cfg.url.clone(),
+                device: self.cfg.device.clone(),
+                id: run_id.to_owned(),
+                report: args,
+            };
+            let text = serde_json::to_vec(&kept)?;
             write_private(&path, &text)?;
             Ok(Some((path, text)))
         };
@@ -120,8 +115,8 @@ impl Runner {
         paths.sort();
         for path in paths {
             let Ok(text) = fs::read(&path) else { continue };
-            let kept = match serde_json::from_slice::<Kept<Value>>(&text) {
-                Ok(kept) if kept.config == self.hub.config_name() => kept,
+            let kept = match serde_json::from_slice::<Kept<serde_json::Map<String, Value>>>(&text) {
+                Ok(kept) if kept.url == self.hub.cfg.url && kept.device == self.hub.cfg.device => kept,
                 Ok(_) => continue,
                 Err(e) => {
                     tracing::info!("{} is not a report this runner can send ({e}); leaving it", path.display());

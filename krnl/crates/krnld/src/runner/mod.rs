@@ -218,6 +218,43 @@ impl Runner {
     }
 }
 
+/// Where the runner keeps its own state for one config: `.<config's name>.krnld/` beside it, so
+/// two configs in one folder (one for each of two hubs) keep theirs apart, and no file can be
+/// both the config and the runner's state. It holds `scratch.json` (cwd.rs) and `reports/`
+/// (outbox.rs).
+fn state_path(cfg: &Config) -> PathBuf {
+    let kit = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = cfg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    kit.join(format!(".{name}.krnld"))
+}
+
+/// The state folder, made when `make` and missing. None unless it is a folder of this
+/// account's own that no other account can read or write: what is in it is trusted (a report
+/// in it is sent with the device key, a name listed in it may be removed).
+fn state_dir(cfg: &Config, make: bool) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let dir = state_path(cfg);
+    if make {
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                tracing::info!("could not make {}: {e}", dir.display());
+                return None;
+            }
+        }
+    }
+    let st = std::fs::symlink_metadata(&dir).ok()?;
+    // SAFETY: geteuid(2) takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !st.is_dir() || st.uid() != me || st.permissions().mode() & 0o077 != 0 {
+        tracing::info!(
+            "{} is not a private folder of this account's, so the runner keeps nothing there",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
 /// Writes a file only this account can read, whole or not at all: through a new file of a name
 /// no one else can have made first (so not through a link someone put there), then renamed.
 fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {

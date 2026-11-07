@@ -435,15 +435,17 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     let sending = tokio::time::timeout(Duration::from_millis(500), first.final_report(&run, &claim, report, true));
     assert!(sending.await.is_err(), "the hub is down, so the report is still being sent");
     drop(first);
-    let reports = device.dir.join("krnld-reports");
+    let reports = device.dir.join(".agent.json.krnld/reports");
     let kept = reports.join("r_1.json");
     assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::metadata(&reports).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(hub.args("run_update").len(), 1);
-    // Beside it: a file of someone else's, and the report of another config in the same folder
-    // (one for another hub). Neither is this runner's to send or remove.
+    // Beside it: a file that is not a report, one whose report is not an update, and one kept
+    // for another hub, before the config was changed to this one. None is sent or removed.
     std::fs::write(reports.join("notes.json"), "not a report").unwrap();
-    let other = json!({ "config": "/elsewhere/agent.json", "id": "r2", "report": { "status": "done", "tail": "" } });
+    let bad = json!({ "url": hub.url, "device": "dev", "id": "r3", "report": "bad" });
+    std::fs::write(reports.join("r3.json"), bad.to_string()).unwrap();
+    let other = json!({ "url": "https://elsewhere.example", "device": "dev", "id": "r2", "report": { "status": "done", "tail": "" } });
     std::fs::write(reports.join("r2.json"), other.to_string()).unwrap();
 
     up.store(true, Ordering::SeqCst);
@@ -459,7 +461,9 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     let order: Vec<Value> = hub.calls.lock().unwrap().iter().map(|c| c.body["action"].clone()).collect();
     assert_eq!(order[1..3], [json!("run_update"), json!("runner_poll")]);
     assert!(!kept.exists(), "a report the hub has answered is not kept");
-    assert!(reports.join("notes.json").exists() && reports.join("r2.json").exists());
+    for left in ["notes.json", "r2.json", "r3.json"] {
+        assert!(reports.join(left).exists(), "{left}");
+    }
     // Nothing is sent twice by a runner after that.
     let again = device.runner_once(Arc::new(Unported), true);
     again.run_loop().await.unwrap();
