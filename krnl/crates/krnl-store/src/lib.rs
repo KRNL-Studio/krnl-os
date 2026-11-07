@@ -44,11 +44,26 @@ pub use track::Scopes;
 pub struct Read<'c> {
     conn: &'c Connection,
     reads: RefCell<Scopes>,
+    /// The first error a walk met (a row it could not load), which ended that walk. The read or
+    /// write then fails with it, so nothing acts on a walk that stopped short (`Tracked`).
+    broken: RefCell<Option<anyhow::Error>>,
 }
 
 impl<'c> Read<'c> {
+    fn new(conn: &'c Connection) -> Read<'c> {
+        Read { conn, reads: RefCell::default(), broken: RefCell::default() }
+    }
+
     pub fn conn(&self) -> &Connection {
         self.conn
+    }
+
+    /// Keeps the first error a walk met; later ones are what followed from it.
+    pub(crate) fn walk_failed(&self, e: anyhow::Error) {
+        let mut broken = self.broken.borrow_mut();
+        if broken.is_none() {
+            *broken = Some(e);
+        }
     }
 
     /// What this snapshot has read so far, by scope and table.
@@ -219,16 +234,22 @@ impl Store {
         self.read_tracked(f).map(|(v, _)| v)
     }
 
-    /// Run `f` in a read-only snapshot, and say what it read.
+    /// Run `f` in a read-only snapshot, and say what it read. A walk that met a row it could not load
+    /// fails the read with that error, whatever `f` made of the rows before it: a partial answer is
+    /// never given as the whole one. TS: a failed query throws.
     pub fn read_tracked<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = match self.readers.lock().unwrap().pop() {
             Some(c) => c,
             None => connect(&self.path, &self.key)?,
         };
         conn.execute_batch("begin deferred")?;
-        let read = Read { conn: &conn, reads: RefCell::default() };
+        let read = Read::new(&conn);
         let out = f(&read);
         let reads = read.reads.into_inner();
+        let out = match read.broken.into_inner() {
+            Some(e) => Err(e),
+            None => out,
+        };
         // A read transaction has nothing to keep, so it always ends with a rollback.
         let ended = conn.execute_batch("rollback");
         if ended.is_ok() {
@@ -245,7 +266,10 @@ impl Store {
         self.write_tracked(f).map(|(v, _)| v)
     }
 
-    /// Run `f` in a write transaction, and say what it wrote once it has committed.
+    /// Run `f` in a write transaction, and say what it wrote once it has committed. A walk inside it
+    /// that met a row it could not load rolls the whole write back with that error, even when `f`
+    /// returned Ok: what it changed was decided on a walk that stopped short (a removal that missed
+    /// a key, say). TS: a failed query throws and the mutation rolls back.
     pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         // A write that panicked or failed to commit can leave its transaction open: end it first.
@@ -254,13 +278,18 @@ impl Store {
         }
         conn.execute_batch("begin immediate")?;
         let w = Write {
-            read: Read { conn: &conn, reads: RefCell::default() },
+            read: Read::new(&conn),
             store: self,
             writes: RefCell::default(),
             undo: RefCell::default(),
             committed: std::cell::Cell::new(false),
         };
-        match f(&w) {
+        let ran = f(&w);
+        let ran = match w.read.broken.take() {
+            Some(e) => Err(e),
+            None => ran,
+        };
+        match ran {
             Ok(v) => {
                 let writes = w.writes.take();
                 // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back

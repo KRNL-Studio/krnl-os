@@ -278,6 +278,47 @@ async fn revoking_stops_a_key_and_ends_its_queued_runs() {
     );
 }
 
+/// Revoking a key whose queued runs it cannot all read changes nothing: not the key, not the runs
+/// it could read (KOB-411). TS: keys.ts:234, where a read that fails throws and the mutation rolls
+/// back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_that_cannot_read_a_queued_run_changes_nothing() {
+    let w = world("revoke-damaged").await;
+    let (busy, _) = w.make("ROG").await;
+    let agent = w.agent("codex@rog", &busy, json!({}));
+    let queued = insert(
+        &w.app,
+        Table::Runs,
+        json!({ "workspaceId": w.ws, "agentId": agent, "requestedBy": w.me, "status": "queued", "deviceKeyId": busy }),
+    );
+    // A queued run on the key that the store cannot load: fields SQLite reads (JSON5, with a trailing
+    // comma) but the store does not, first in the key's queue. Written through SQL, as damage would be.
+    let damaged = krnl_core::new_id(Table::Runs);
+    w.app
+        .store
+        .write(|wr| {
+            let body = format!(r#"{{"workspaceId": "{}", "status": "queued", "deviceKeyId": "{busy}",}}"#, w.ws);
+            let sql = format!("insert into {} (id, created, doc) values (?1, 1, ?2)", Table::Runs.name());
+            Ok(wr.conn().execute(&sql, krnl_store::rusqlite::params![damaged, body])?)
+        })
+        .unwrap();
+    let r = call(&w.app, "mutation", "keys:revoke", json!({ "keyId": busy })).await;
+    assert_eq!(r, json!({ "status": "error", "errorMessage": "Server Error" }));
+    assert_eq!(row(&w.app, Table::ApiKeys, &busy)["revoked"], false);
+    assert_eq!(row(&w.app, Table::Runs, &queued)["status"], "queued");
+    let r = call(&w.app, "mutation", "keys:revokeMany", json!({ "workspaceId": w.ws, "keyIds": [busy] })).await;
+    assert_eq!(r, json!({ "status": "error", "errorMessage": "Server Error" }));
+    assert_eq!(row(&w.app, Table::ApiKeys, &busy)["revoked"], false);
+
+    // Once the row is repaired, the revoke goes through.
+    w.app
+        .store
+        .write(|wr| Ok(wr.conn().execute(&format!("delete from {} where id = ?1", Table::Runs.name()), [&damaged])?))
+        .unwrap();
+    assert_eq!(mutation(&w.app, "keys:revoke", json!({ "keyId": busy })).await, Value::Null);
+    assert_eq!(row(&w.app, Table::Runs, &queued)["status"], "failed");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn key_calls_check_their_arguments() {
     let w = world("args").await;
