@@ -710,16 +710,59 @@ fn an_agent_read_again_with_removed_written_out_is_a_new_read() {
 }
 
 #[test]
-fn a_list_does_not_guess_where_a_database_page_is() {
+fn a_database_page_is_placed_by_its_database_and_a_list_does_not_guess_one_it_cannot_place() {
     let w = World::new("db-page");
     let s = w.studio();
-    let page = w.put(
+    let rohit = w.row(Table::Members, &s.rohit);
+    let place = |page: &str| {
+        let doc = w.row(Table::Docs, page);
+        let direct = w.ask(|ctx, r| access(ctx, r, &rohit).doc_place(&doc, None));
+        let listed = w.ask(|ctx, r| access(ctx, r, &rohit).list_place(&doc, None)).unwrap();
+        (direct, listed)
+    };
+    let refused = |e: AppResult<Place>, want: &str| {
+        assert!(matches!(e, Err(AppError::App { message, .. }) if message == want));
+    };
+    // No template is on this device (no databaseTemplates table yet): refused, and a list hides it.
+    let template = w.put(
         Table::Docs,
         json!({ "workspaceId": s.ws, "projectId": s.p, "databaseTemplateId": "t", "title": "Template" }),
     );
-    let doc = w.row(Table::Docs, &page);
-    let rohit = w.row(Table::Members, &s.rohit);
-    assert!(matches!(w.ask(|ctx, r| access(ctx, r, &rohit).list_place(&doc, None)), Err(AppError::Unported(_))));
+    let (direct, listed) = place(&template);
+    refused(direct, "No such template page");
+    assert_eq!(listed.folder_id.as_deref(), Some(UNRESOLVED));
+    // A row's page is filed where its database is: here, in a folder.
+    let folder = krnl_core::new_id(Table::Folders);
+    let database = w.put(
+        Table::Databases,
+        json!({ "workspaceId": s.ws, "projectId": s.p, "folderId": folder, "archived": false, "properties": [] }),
+    );
+    let row = w.put(Table::DatabaseRows, json!({ "workspaceId": s.ws, "databaseId": database, "archived": false }));
+    let page =
+        w.put(Table::Docs, json!({ "workspaceId": s.ws, "projectId": s.p, "databaseRowId": row, "title": "Row" }));
+    w.patch(Table::DatabaseRows, &row, json!({ "pageId": page }));
+    let child =
+        w.put(Table::Docs, json!({ "workspaceId": s.ws, "projectId": s.p, "parentId": page, "title": "Child" }));
+    let (direct, _) = place(&child);
+    let direct = direct.unwrap();
+    assert_eq!(
+        (direct.project_id.as_deref(), direct.folder_id.as_deref()),
+        (Some(s.p.as_str()), Some(folder.as_str()))
+    );
+    // A page in another project than its database (a move half done) is not placed in either.
+    let other = w.put(Table::Projects, json!({ "workspaceId": s.ws, "name": "Other", "key": "OTH" }));
+    w.patch(Table::Docs, &page, json!({ "projectId": other }));
+    w.patch(Table::Docs, &child, json!({ "projectId": other }));
+    let (direct, listed) = place(&child);
+    refused(direct, "No such row page");
+    assert_eq!(listed.folder_id.as_deref(), Some(UNRESOLVED));
+    // An archived row, or a row whose page is another, is no place either.
+    w.patch(Table::Docs, &page, json!({ "projectId": s.p }));
+    w.patch(Table::Docs, &child, json!({ "projectId": s.p }));
+    w.patch(Table::DatabaseRows, &row, json!({ "archived": true }));
+    refused(place(&child).0, "No such row page");
+    w.patch(Table::DatabaseRows, &row, json!({ "archived": false, "pageId": template }));
+    refused(place(&child).0, "No such row page");
 }
 
 #[test]

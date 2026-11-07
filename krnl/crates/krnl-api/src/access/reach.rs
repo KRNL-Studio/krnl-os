@@ -174,6 +174,11 @@ impl Access<'_> {
                         && text(row, "pageId") == text(&top, "_id")
                         && !truthy(db, "archived")
                         && text(db, "workspaceId") == ws
+                        // Not in TS: a page whose project is not its database's (a project move
+                        // moves pages before databases, moveKnowledge.ts:154) is placed in neither,
+                        // so a caller that checks only the page's project cannot read past the
+                        // database's (review-332).
+                        && text(db, "projectId") == text(doc, "projectId")
                 }
                 _ => false,
             };

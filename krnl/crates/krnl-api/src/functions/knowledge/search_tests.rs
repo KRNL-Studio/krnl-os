@@ -507,7 +507,7 @@ fn pages_under_a_database_row_or_a_missing_template_are_placed_and_hidden_like_a
     let hits = ids(&l.all(&w.owner, json!({ "q": "numbat" })));
     assert!(hits.contains(&child) && hits.contains(&row) && !hits.contains(&page), "{hits:?}");
     let rows = l.all(&w.owner, json!({ "q": "numbat", "type": "row" }));
-    assert_eq!(ids(&rows), [row.clone()]);
+    assert_eq!(ids(&rows), std::slice::from_ref(&row));
     assert_eq!(rows[0]["docId"], page);
     assert_eq!(rows[0]["title"], "Numbat");
     assert_eq!(rows[0]["folderId"], l.folder);
