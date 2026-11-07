@@ -270,6 +270,14 @@ impl Profile {
         self.add_entries_to(self.workspace_id()?, entries)
     }
 
+    /// Forget the log entries and key records of a workspace this device never got into (a start
+    /// or join that stopped before naming it), so none reach another workspace's members.
+    fn forget_log(&self) -> Result<()> {
+        self.db.forget_log()?;
+        *self.opened.lock().unwrap() = None;
+        Ok(())
+    }
+
     /// `add_entries` for `ws`, which a device starting or joining keeps before it names the
     /// workspace its own: a crash between the two leaves it in no workspace, free to try again.
     fn add_entries_to(&self, ws: WorkspaceId, entries: &[SignedEntry]) -> Result<usize> {
@@ -413,6 +421,7 @@ impl Profile {
         let first = genesis(name, &user, person, self.card(user.id(), device_name)?, now_ms(), license, origin);
         drop(user);
         let ws = WorkspaceId(first.hash());
+        self.forget_log()?;
         self.add_entries_to(ws, std::slice::from_ref(&first))?;
         self.db
             .kv_set_all(&[("pending_words", words.phrase().as_bytes()), ("workspace", &postcard::to_stdvec(&ws)?)])?;
@@ -544,6 +553,11 @@ impl Profile {
             if now_ms() > invite.expires_ms {
                 return Err(anyhow!("this invite has expired"));
             }
+            if state.live_device(&join.device.card.device).is_some()
+                || state.member(&join.user.user).is_some_and(|m| !m.removed)
+            {
+                return Err(anyhow!("this device or person is in the workspace already"));
+            }
             join.check(&state.workspace)?;
         }
         Ok(again)
@@ -579,6 +593,9 @@ impl Profile {
                 None => Ok(()),
             }
         })?;
+        if first {
+            self.forget_log()?;
+        }
         self.add_entries_to(workspace, &welcome.entries)?;
         self.db.kv_set("workspace", &postcard::to_stdvec(&workspace)?)?;
         self.add_key_records(&welcome.keys)?;

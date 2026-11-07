@@ -10,8 +10,8 @@ NET=${1:-}
 BIN=${BIN:-${CARGO_TARGET_DIR:-target}/debug/examples/krnl-sync-demo}
 # A folder of its own, made here and removed at the end; a WORK given must not exist yet.
 if [ -n "${WORK:-}" ]; then
-  [ -e "$WORK" ] && { echo "WORK=$WORK exists: give a folder that does not, or none"; exit 1; }
-  mkdir -p "$WORK"
+  # mkdir without -p: it fails if WORK exists, or if a folder on its way does not.
+  mkdir "$WORK" || { echo "WORK=$WORK must be a new folder in an existing one"; exit 1; }
 else
   WORK=$(mktemp -d)
 fi

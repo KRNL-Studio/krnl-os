@@ -187,6 +187,12 @@ impl SyncDb {
         Ok(())
     }
 
+    /// Forget every log entry and key record: the device is in no workspace.
+    pub fn forget_log(&self) -> Result<()> {
+        self.db.lock().unwrap().execute_batch("delete from entries; delete from key_records;")?;
+        Ok(())
+    }
+
     /// Forget a kept batch: one refused after it was kept.
     pub fn forget_batch(&self, hash: &Hash32) -> Result<()> {
         self.db.lock().unwrap().execute("delete from batches where hash = ?1", [hash.0.as_slice()])?;

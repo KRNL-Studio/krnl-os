@@ -33,6 +33,7 @@ use tokio::sync::Semaphore;
 
 use crate::invite::InviteLink;
 use crate::profile::{now_ms, Hello, Pack, Profile, Report, Welcome};
+use crate::seal::Batch;
 
 pub const SYNC_ALPN: &[u8] = b"krnl/sync/1";
 pub const JOIN_ALPN: &[u8] = b"krnl/join/1";
@@ -41,11 +42,17 @@ pub const PAIR_ALPN: &[u8] = b"krnl/pair/1";
 const MAX_MESSAGE: usize = 64 << 20;
 /// The largest message read from a device that is not a member yet (a join or pairing request).
 const MAX_ASKING: usize = 64 << 10;
-/// What one pack carries of batches at most; the rest follows in the next round.
-const PACK_BUDGET: usize = MAX_MESSAGE / 2;
+/// What one pack carries of batches at most, in whole chains; the rest follows in the next round.
+/// Small enough to cross a slow link within `ROUND`.
+const PACK_BUDGET: usize = 8 << 20;
+/// How many rounds a join or a pairing runs to catch up, while each brings batches.
+const CATCH_UP_ROUNDS: usize = 64;
+/// How long a device not let in yet has to send its request.
+const ASK_WITHIN: Duration = Duration::from_secs(5);
 /// How many join and pairing requests are served at once; more are turned away.
 const ASKING_AT_ONCE: usize = 4;
-/// The close code a sync handler ends with once it has taken the peer's pack in.
+/// The close code a sync handler ends with once it has taken the peer's pack in (each batch then
+/// counted, waits or was refused, as `receive` reports on that side).
 const TAKEN: u32 = 0;
 /// The close code it ends with otherwise.
 const NOT_TAKEN: u32 = 1;
@@ -248,7 +255,7 @@ impl Node {
         let welcome = self.ask_to_join(addr.clone(), &join).await?;
         let link2 = link.clone();
         blocking(&self.profile, move |p| p.accept_welcome(&link2, &welcome)).await?;
-        self.sync_with(addr).await?;
+        self.catch_up(addr).await?;
         Ok(Some(words))
     }
 
@@ -319,7 +326,19 @@ impl Node {
         let (approval, welcome) =
             tokio::time::timeout(CONFIRM + ROUND, exchange).await.unwrap_or_else(|_| Err(anyhow!("timed out")))?;
         blocking(&self.profile, move |p| p.accept_pairing(&asking, &approval, &welcome)).await?;
-        self.sync_with(by).await?;
+        self.catch_up(by).await?;
+        Ok(())
+    }
+
+    /// Rounds with `peer` while each brings batches (a pack carries `PACK_BUDGET` at most), so a
+    /// device just let in holds everything once this returns, up to `CATCH_UP_ROUNDS`.
+    async fn catch_up(&self, peer: EndpointAddr) -> Result<()> {
+        for _ in 0..CATCH_UP_ROUNDS {
+            let (got, _) = self.sync_with(peer.clone()).await?;
+            if got.batches == 0 {
+                return Ok(());
+            }
+        }
         Ok(())
     }
 
@@ -343,20 +362,29 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// `pack` with at most `PACK_BUDGET` bytes of batches, the rest left for the next round, so a
-/// device missing more than one message holds still catches up. Each author's batches stay in
-/// order, so what is left out is always a tail, which the receiver waits for. One batch always
-/// goes, however large.
+/// device far behind still catches up. Whole chains (one author in one scope) only: a removed
+/// author's chain is taken only with its cut's head (`Profile::on_cut_chain`). The first chain
+/// always goes, however large.
 fn trimmed(mut pack: Pack) -> Pack {
+    let chain = |b: &Batch| b.peek().map(|h| (h.scope, h.author)).ok();
     let mut used = 0;
-    let keep = pack
-        .batches
-        .iter()
-        .take_while(|b| {
-            used += b.header.len() + b.ct.len() + 64;
-            used <= PACK_BUDGET
-        })
-        .count()
-        .max(1);
+    let mut keep = 0;
+    let mut i = 0;
+    while i < pack.batches.len() {
+        let this = chain(&pack.batches[i]);
+        let mut end = i;
+        let mut size = 0;
+        while end < pack.batches.len() && chain(&pack.batches[end]) == this {
+            size += pack.batches[end].header.len() + pack.batches[end].ct.len() + 64;
+            end += 1;
+        }
+        if keep > 0 && used + size > PACK_BUDGET {
+            break;
+        }
+        used += size;
+        keep = end;
+        i = end;
+    }
     pack.batches.truncate(keep);
     pack
 }
@@ -425,7 +453,10 @@ impl JoinHandler {
     /// row. A request that times out here may still be admitted: the joiner's retry, as the same
     /// person, then gets the same welcome.
     fn admit(&self, profile: &Profile, join: &Join, from: &[u8; 32]) -> Result<Welcome> {
-        let _one = self.one_at_a_time.lock().unwrap();
+        // Turned away rather than queued, so a stalled request cannot pile up blocked workers.
+        let Ok(_one) = self.one_at_a_time.try_lock() else {
+            return Err(anyhow!("another device is being let in: try again"));
+        };
         let user = match profile.kept_user_row(&join.user.user)? {
             Some(row) => row,
             None => {
@@ -445,7 +476,9 @@ impl ProtocolHandler for JoinHandler {
         };
         let run = async {
             let (mut send, mut recv) = conn.accept_bi().await?;
-            let join: Join = read(&mut recv, MAX_ASKING).await?;
+            let join: Join = tokio::time::timeout(ASK_WITHIN, read(&mut recv, MAX_ASKING))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("no request in time")))?;
             let from = *conn.remote_id().as_bytes();
             let me = self.clone();
             let answer =
@@ -473,8 +506,13 @@ struct PairHandler {
 
 impl PairHandler {
     async fn serve(&self, conn: &Connection) -> Result<()> {
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        let request: PairRequest = read(&mut recv, MAX_ASKING).await?;
+        let asked = async {
+            let (send, mut recv) = conn.accept_bi().await?;
+            let request: PairRequest = read(&mut recv, MAX_ASKING).await?;
+            anyhow::Ok((send, recv, request))
+        };
+        let (mut send, mut recv, request) =
+            tokio::time::timeout(ASK_WITHIN, asked).await.unwrap_or_else(|_| Err(anyhow!("no request in time")))?;
         // Only the device the card names may ask, as for a join: iroh authenticated the endpoint.
         let challenged = if &request.card.card.endpoint != conn.remote_id().as_bytes() {
             Err(anyhow!("a pairing request must come from the device it adds"))
