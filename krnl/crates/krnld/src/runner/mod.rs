@@ -150,6 +150,7 @@ pub struct Runner {
     claims_path: PathBuf,
     state: Mutex<State>,
     stopping: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
 impl Runner {
@@ -166,6 +167,7 @@ impl Runner {
             claims_path,
             state: Mutex::default(),
             stopping: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         };
         runner.forget_leftover_claim()?;
         Ok(runner)
@@ -180,7 +182,7 @@ impl Runner {
     /// TS: atlas-runner.mjs shutdown. Claims nothing more, stops every run going, and waits for
     /// their last reports, for at most twice the kill grace and 5 s more.
     pub async fn shutdown(&self) {
-        if self.stopping() {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
         self.stop();

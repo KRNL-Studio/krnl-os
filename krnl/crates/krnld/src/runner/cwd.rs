@@ -240,7 +240,8 @@ mod tests {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("krnld-test-cwd-{}", uuid::Uuid::now_v7().simple()));
             fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            // Its real path: on macOS the temporary folder is reached through a link.
+            Self(fs::canonicalize(dir).unwrap())
         }
 
         fn dir(&self, name: &str) -> PathBuf {

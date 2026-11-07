@@ -2,14 +2,13 @@
 
 use std::io;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::task::JoinHandle;
 
-use super::config::resolve_command;
 use super::cwd::scratch_name;
 use super::plan::Plan;
 use super::Run;
@@ -69,16 +68,40 @@ pub(super) async fn quietly(file: &str, args: &[String], timeout: Duration) -> Q
     Quiet { code, out }
 }
 
+/// `name` in one of PATH's absolute folders. A relative folder is never used: the terminal's
+/// spawn would look in it from the run's own folder, where a repository can put a program of
+/// that name, and it would start with the run's token.
+fn system_command(name: &str) -> Option<String> {
+    system_command_in(&std::env::var_os("PATH")?, name)
+}
+
+fn system_command_in(path: &std::ffi::OsStr, name: &str) -> Option<String> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|file| std::fs::metadata(file).is_ok_and(|m| m.is_file()))
+        .map(|file| file.to_string_lossy().into_owned())
+}
+
+/// systemd-run and systemctl by their full paths, or by name when PATH has neither (scopes then
+/// do not work, and a run in one is refused).
+fn systemd(name: &str) -> String {
+    static FOUND: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+    let (run, ctl) = FOUND.get_or_init(|| (system_command("systemd-run"), system_command("systemctl")));
+    let found = if name == "systemd-run" { run } else { ctl };
+    found.clone().unwrap_or_else(|| format!("/usr/bin/{name}"))
+}
+
 // TS: atlas-runner.mjs scopesWork
 pub fn scopes_work() -> bool {
     static SCOPES: OnceLock<bool> = OnceLock::new();
     *SCOPES.get_or_init(|| {
         let available = cfg!(target_os = "linux")
             && std::env::var("ATLAS_RUNNER_SCOPE").ok().as_deref() != Some("0")
-            && resolve_command("systemd-run").is_some()
-            && resolve_command("systemctl").is_some()
+            && system_command("systemd-run").is_some()
+            && system_command("systemctl").is_some()
             && {
-                let child = std::process::Command::new("systemd-run")
+                let child = std::process::Command::new(systemd("systemd-run"))
                     .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -121,6 +144,9 @@ pub(super) struct RunBox {
     pub what: String,
     unit: Option<String>,
     pgid: AtomicI32,
+    /// Seen with nothing left in it. No process can join a session or a group that has none,
+    /// so it stays empty, and its ids may be handed out again: nothing is signalled after this.
+    gone: AtomicBool,
     signals: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -139,11 +165,12 @@ pub(super) fn box_for(run: &Run, p: &Plan, suffix: &str, scopes: bool) -> RunBox
         ];
         args.extend(p.args.clone());
         return RunBox {
-            file: "systemd-run".into(),
+            file: systemd("systemd-run"),
             args,
             what: unit.clone(),
             unit: Some(unit),
             pgid: AtomicI32::new(0),
+            gone: AtomicBool::new(false),
             signals: Mutex::new(Vec::new()),
         };
     }
@@ -153,6 +180,7 @@ pub(super) fn box_for(run: &Run, p: &Plan, suffix: &str, scopes: bool) -> RunBox
         what: if cfg!(windows) { "its process" } else { "its process group" }.into(),
         unit: None,
         pgid: AtomicI32::new(0),
+        gone: AtomicBool::new(false),
         signals: Mutex::new(Vec::new()),
     }
 }
@@ -165,22 +193,32 @@ impl RunBox {
     // TS: atlas-runner.mjs boxFor.alive
     pub(super) async fn alive(&self) -> bool {
         if let Some(unit) = &self.unit {
-            let result =
-                quietly("systemctl", &["--user".into(), "is-active".into(), unit.clone()], Duration::from_secs(10))
-                    .await;
+            let args = ["--user".into(), "is-active".into(), unit.clone()];
+            let result = quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
             return !matches!(result.out.as_str(), "inactive" | "failed");
         }
         if cfg!(windows) {
+            return false;
+        }
+        if self.gone.load(Ordering::SeqCst) {
             return false;
         }
         let group = self.pgid.load(Ordering::SeqCst);
         if group <= 0 {
             return true;
         }
-        // SAFETY: signal 0 probes a process group without changing it.
-        let led =
-            unsafe { libc::kill(-group, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) };
-        led || !session_members(group).is_empty()
+        // A look at every process is not one moment: one that forks and exits while the look
+        // goes by can leave its child unseen. So it is gone only when two looks, a moment
+        // apart, find nothing, and a look that could not be finished finds something.
+        if !nothing_left(group) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if !nothing_left(group) {
+            return true;
+        }
+        self.gone.store(true, Ordering::SeqCst);
+        false
     }
 
     // TS: atlas-runner.mjs boxFor.signal
@@ -193,14 +231,14 @@ impl RunBox {
         if let Some(unit) = &self.unit {
             let args = vec!["--user".into(), "kill".into(), format!("--signal={name}"), unit.clone()];
             let task = tokio::spawn(async move {
-                let _ = quietly("systemctl", &args, Duration::from_secs(10)).await;
+                let _ = quietly(&systemd("systemctl"), &args, Duration::from_secs(10)).await;
             });
             let mut signals = self.signals.lock().unwrap_or_else(|e| e.into_inner());
             signals.retain(|t| !t.is_finished());
             signals.push(task);
         } else if !cfg!(windows) {
             let group = self.pgid.load(Ordering::SeqCst);
-            if group > 0 {
+            if group > 0 && !self.gone.load(Ordering::SeqCst) {
                 // TS has this window too: a group id handed out again could be signalled. The session's own signal never has it.
                 // SAFETY: a negative, non-zero pid addresses only that process group.
                 unsafe { libc::kill(-group, number) };
@@ -226,15 +264,33 @@ impl RunBox {
 // in a terminal an interactive shell puts each job in a group of its own; those jobs are still in
 // the session, so a run is tracked and signalled by its session as well as its group.
 
-/// Every process in session `sid`.
-fn session_members(sid: i32) -> Vec<i32> {
-    // SAFETY: getsid(2) reads no memory of ours.
-    every_pid().into_iter().filter(|&pid| unsafe { libc::getsid(pid) } == sid).collect()
+/// Whether group `group` and the session it leads are both empty, as far as one look can tell.
+fn nothing_left(group: i32) -> bool {
+    // SAFETY: signal 0 probes a process group without changing it.
+    let led = unsafe { libc::kill(-group, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) };
+    !led && session_members(group).is_some_and(|m| m.is_empty())
 }
 
-/// The process groups in session `sid`.
+/// Every process in session `sid`, or None when that cannot be told: the processes could not
+/// be listed, or one of them could not be asked.
+fn session_members(sid: i32) -> Option<Vec<i32>> {
+    let mut members = Vec::new();
+    for pid in every_pid()? {
+        // SAFETY: getsid(2) reads no memory of ours.
+        match unsafe { libc::getsid(pid) } {
+            -1 if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) => {}
+            -1 => return None,
+            s if s == sid => members.push(pid),
+            _ => {}
+        }
+    }
+    Some(members)
+}
+
+/// The process groups in session `sid` that a look finds.
 fn session_groups(sid: i32) -> Vec<i32> {
     let mut groups: Vec<i32> = session_members(sid)
+        .unwrap_or_default()
         .into_iter()
         // SAFETY: getpgid(2) reads no memory of ours.
         .map(|pid| unsafe { libc::getpgid(pid) })
@@ -246,27 +302,38 @@ fn session_groups(sid: i32) -> Vec<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn every_pid() -> Vec<i32> {
-    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
-    entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()
+fn every_pid() -> Option<Vec<i32>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        if let Ok(pid) = entry.ok()?.file_name().to_string_lossy().parse() {
+            pids.push(pid);
+        }
+    }
+    Some(pids)
 }
 
 #[cfg(target_os = "macos")]
-fn every_pid() -> Vec<i32> {
+fn every_pid() -> Option<Vec<i32>> {
     // SAFETY: with no buffer, proc_listallpids(3) only counts.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let Ok(count) = usize::try_from(count) else { return Vec::new() };
-    let mut pids = vec![0i32; count + 64];
-    let size = i32::try_from(pids.len() * std::mem::size_of::<i32>()).unwrap_or(i32::MAX);
-    // SAFETY: the buffer holds `size` bytes, which is all proc_listallpids writes.
-    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    pids.truncate(usize::try_from(n).unwrap_or(0).min(pids.len()));
-    pids
+    let mut room = usize::try_from(unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }).ok()? + 64;
+    for _ in 0..4 {
+        let mut pids = vec![0i32; room];
+        let size = i32::try_from(room * std::mem::size_of::<i32>()).ok()?;
+        // SAFETY: the buffer holds `size` bytes, which is all proc_listallpids writes.
+        let n = usize::try_from(unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) }).ok()?;
+        // A full buffer may have had more to say.
+        if n < room {
+            pids.truncate(n);
+            return Some(pids);
+        }
+        room *= 2;
+    }
+    None
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn every_pid() -> Vec<i32> {
-    Vec::new()
+fn every_pid() -> Option<Vec<i32>> {
+    None
 }
 
 // TS: atlas-runner.mjs reap
@@ -299,6 +366,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_system_command_is_found_only_in_an_absolute_folder() {
+        let dir = std::env::temp_dir().join(format!("krnld-test-system-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let t = Temp(std::fs::canonicalize(dir).unwrap());
+        std::fs::write(t.0.join("bin/systemd-run"), "").unwrap();
+        // A relative folder would be looked in from the run's own folder.
+        let relative = std::ffi::OsString::from("bin");
+        assert_eq!(system_command_in(&relative, "systemd-run"), None);
+        let both = std::env::join_paths(["bin".into(), t.0.join("bin")]).unwrap();
+        assert_eq!(system_command_in(&both, "systemd-run"), Some(t.0.join("bin/systemd-run").display().to_string()));
     }
 
     #[tokio::test]

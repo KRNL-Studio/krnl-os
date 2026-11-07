@@ -97,6 +97,9 @@ impl Rig {
         answer: impl Fn(&Value, usize) -> Answer + Send + Sync + 'static,
     ) -> Self {
         let root = std::env::temp_dir().join(format!("krnld-test-launch-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        // Its real path: on macOS the temporary folder is reached through a link.
+        let root = std::fs::canonicalize(root).unwrap();
         let home = root.join("home");
         let code = root.join("kit/code");
         std::fs::create_dir_all(&home).unwrap();
@@ -661,6 +664,38 @@ async fn work_already_done_in_the_hub_or_a_stopping_launcher_prevents_a_fresh_re
         assert_eq!(r.reports()[0]["exit"], 3);
         assert_eq!(r.reports()[0]["status"], "failed");
     }
+}
+
+#[tokio::test]
+async fn a_launcher_stopped_while_a_fresh_retry_is_being_decided_does_not_start_it() {
+    let slot: Arc<Mutex<Option<Arc<PtyLauncher>>>> = Arc::default();
+    let launcher = slot.clone();
+    let r = Rig::new(
+        "printf 'no conversation found'; sleep 0.3; exit 3",
+        true,
+        Options { preset: Some(Preset::Claude), ..Options::default() },
+        move |body, n| {
+            if body["args"].get("status").is_none() {
+                // The runner is told to stop while it asks whether the failed resume did anything.
+                if let Some(l) = launcher.lock().unwrap().as_ref() {
+                    l.stop();
+                }
+                Answer::Reply(200, json!({ "result": { "status": "running", "acted": false } }))
+            } else {
+                answer(body, n)
+            }
+        },
+    )
+    .await;
+    *slot.lock().unwrap() = Some(r.launcher.clone());
+    r.transcript();
+    let mut run = r.run("p");
+    run.resume = Some(json!({ "sessionId": SESSION_ID, "cwd": r.code }));
+    ended(r.start(&run, claim()).await).await;
+    assert_eq!(r.daemon.list().len(), 1, "no fresh start after the stop");
+    assert_eq!(r.reports().len(), 1);
+    assert_eq!(r.reports()[0]["status"], "failed");
+    assert_eq!(r.reports()[0]["tail"], "[atlas-runner] runner stopped");
 }
 
 #[tokio::test]

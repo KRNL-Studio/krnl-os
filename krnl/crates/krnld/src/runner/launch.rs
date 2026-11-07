@@ -193,6 +193,9 @@ impl PtyLauncher {
 
     /// TS: shutdown's stopping flag. The caller also stops the runner's poll loop.
     pub fn stop(&self) {
+        // Under the lock a fresh start is decided and registered under, so a shutdown that
+        // stops the runs going sees that one, or it does not start.
+        let _active = lock(&self.inner.active);
         self.inner.stopping.store(true, Ordering::SeqCst);
     }
 }
@@ -381,6 +384,12 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
             tap: Some(tap),
         };
         // Spawn and registration stay in one poll, so dropping launch cannot leave an unregistered child.
+        let mut active = lock(&owner.active);
+        // A fresh start decided before the runner began stopping is not made after it: the
+        // shutdown would miss it, and it would do the run's work again once it was told to stop.
+        if attempt.fresh && owner.stopping.load(Ordering::SeqCst) {
+            anyhow::bail!("runner stopped");
+        }
         let child =
             owner.daemon.spawn(command).map_err(|e| anyhow::anyhow!("could not start {}: {}", p.file, e.message))?;
         processes.set_pid(child.view().pid);
@@ -404,7 +413,8 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
                 requests: Vec::new(),
             }),
         });
-        lock(&owner.active).insert(run.id.clone(), entry.clone());
+        active.insert(run.id.clone(), entry.clone());
+        drop(active);
         tracing::info!(
             "▸ {} started {}run {} in {}",
             run.agent,
@@ -498,7 +508,10 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
     let delay = timeout_delay(hub.cfg.timeout_minutes);
     let timeout = tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        terminate(&timed, Stop::Timeout);
+        // The exit is looked for every CHECK_EVERY; one that came since is not a timeout.
+        if !timed.child.exited() {
+            terminate(&timed, Stop::Timeout);
+        }
     });
     // A session has no child.on('error') equivalent after a successful spawn. TS: the child's
     // 'exit', which comes before its output has drained: a process left behind holding the
