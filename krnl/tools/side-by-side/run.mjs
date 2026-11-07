@@ -243,6 +243,34 @@ async function callAgent(side, kind, fn, made) {
   }
 }
 
+/** The headers a file served alike must carry alike. */
+const SERVED_HEADERS = ['content-type', 'content-length', 'content-range', 'content-disposition'];
+
+/** An `http` step (lib.mjs): one GET, with no sign-in, answered as { status, body }. A file served
+ *  (200 or 206) is compared as its bytes, in base64 behind a prefix the normaliser leaves alone
+ *  (never parsed as JSON, so `1.0` and `1e0` differ), with the headers that describe it. Any other
+ *  answer is compared as JSON or text, or as its bytes when it is not UTF-8. */
+async function callHttp(side, url) {
+  const res = await fetch(`${side.base}${url}`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  const raw = `base64:${bytes.toString('base64')}`;
+  if (res.status === 200 || res.status === 206) {
+    const headers = Object.fromEntries(SERVED_HEADERS.map((h) => [h, res.headers.get(h)]));
+    return { status: res.status, body: { headers, bytes: raw } };
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { status: res.status, body: raw };
+  }
+  try {
+    return { status: res.status, body: JSON.parse(text) };
+  } catch {
+    return { status: res.status, body: text };
+  }
+}
+
 /** Whether an agent step's answer is a success: HTTP 200, and no error in it. */
 const agentOk = (r) => r.status === 200 && !(r.body && typeof r.body === 'object' && ('error' in r.body || r.body.result?.isError));
 
@@ -315,8 +343,13 @@ try {
         const s = state[which];
         const { name, email } = personOf(who);
         s.caller = { name, email };
-        const agentStep = kind === 'agent' || kind === 'mcp';
-        const r = agentStep ? await callAgent(sides[which], kind, fn, makeArgs(s)) : await call(sides[which], kind, fn, makeArgs(s), who);
+        const agentStep = kind === 'agent' || kind === 'mcp' || kind === 'http';
+        const r =
+          kind === 'http'
+            ? await callHttp(sides[which], makeArgs(s))
+            : agentStep
+              ? await callAgent(sides[which], kind, fn, makeArgs(s))
+              : await call(sides[which], kind, fn, makeArgs(s), who);
         const ok = agentStep ? agentOk(r) : r.status === 'success';
         const value = agentStep ? r.body : r.value;
         // A step `mayFail` marks (`?name`) is kept only where it succeeded, and compared either way.

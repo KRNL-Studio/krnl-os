@@ -333,7 +333,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
         .route("/api/client-error", post(functions::client_errors::handle))
-        .route("/api/storage/upload", post(storage::handle_upload))
+        // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
+        .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
+        .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))

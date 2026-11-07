@@ -10,7 +10,7 @@ use super::{now_ms, str_of};
 
 /// The person behind a live OAuth connection that was not approved as an agent: TS principalFor's
 /// answer, field for field.
-#[allow(dead_code, reason = "T1's filesAccess and T6's documentAccess are its first callers")]
+#[allow(dead_code, reason = "filesAccess reads only its scope and member; T6's documentAccess is to read the rest")]
 pub(crate) struct Principal {
     pub grant_id: String,
     pub scope: String,
@@ -65,14 +65,12 @@ fn live_grant(r: &Read, token_hash: &str, resource: &dyn Fn() -> AppResult<Strin
 
 /// Checked in each read and final write transaction. This is always the consenting human; a
 /// connection approved as an agent never acts as them. TS: hub/convex/mcpOAuth.ts:271 principalFor
-#[allow(dead_code, reason = "T1's filesAccess and T6's documentAccess are its first callers")]
 pub(crate) fn principal_for(r: &Read, token_hash: &str) -> AppResult<Option<Principal>> {
     principal_at(r, token_hash, &mcp_resource)
 }
 
 /// principalFor with the resource given: `principal_for` passes mcpResource, and tests a fixed one.
 /// TS: hub/convex/mcpOAuth.ts:271 principalFor
-#[allow(dead_code, reason = "T1's filesAccess and T6's documentAccess are its first callers")]
 fn principal_at(r: &Read, token_hash: &str, resource: &dyn Fn() -> AppResult<String>) -> AppResult<Option<Principal>> {
     let Some((grant, member)) = live_grant(r, token_hash, resource)? else { return Ok(None) };
     if truthy(grant.get("agentKeyId")) {

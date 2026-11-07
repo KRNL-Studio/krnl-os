@@ -622,3 +622,44 @@ async fn the_upload_route_stays_behind_local_only() {
     assert_eq!(&response[9..12], "403");
     assert!(response.ends_with("Wrong host"));
 }
+
+/// One GET through the whole router, as a browser follows a file link.
+async fn get(served: &Served, target: &str, host: Option<&str>) -> (u16, String, Value) {
+    let host = host.map_or_else(|| format!("127.0.0.1:{}", served.port), str::to_owned);
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", served.port)).await.unwrap();
+    let request = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    (headers[9..12].parse().unwrap(), headers.to_ascii_lowercase(), serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+// TS: hub/server/handler.ts:413-414. A file link reaches the download route, which checks it, rather
+// than the UI's fallback; a GET of the upload path is a download like any other.
+#[tokio::test]
+async fn file_links_reach_the_download_route_behind_local_only() {
+    let served = served("download-route", None).await;
+    let id = upload(&served, "workspace_3", b"bytes").await;
+    let path = path(&served, &id);
+    for target in [
+        format!("/api/storage/{path}?storageId={id}"),
+        format!("/api/storage/{path}/?storageId={id}&token=a.b"),
+        "/api/storage/upload".to_owned(),
+        "/api/storage/a/b".to_owned(),
+    ] {
+        let (status, headers, body) = get(&served, &target, None).await;
+        assert_eq!((status, body), (403, json!({ "error": "Invalid download link" })), "{target}");
+        assert!(headers.contains("cache-control: private, no-store"), "{headers}");
+    }
+    // A signed link whose caller may not read the file: here nobody claims it.
+    let url = storage::public_url(&served.app, &path, Some(&id), None);
+    let target = &url[url.find("/api/").unwrap()..];
+    let (status, _, body) = get(&served, target, None).await;
+    assert_eq!((status, body), (403, json!({ "error": "No access to that file" })));
+    let (status, _, _) = get(&served, target, Some("attacker.example")).await;
+    assert_eq!(status, 403);
+    // A path decodeURIComponent refuses.
+    let (status, _, _) = get(&served, "/api/storage/%E0%A4%A", None).await;
+    assert_eq!(status, 500);
+}

@@ -15,6 +15,7 @@ use base64::{
 };
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
+use krnl_core::id::is_id_of;
 use krnl_core::{AppError, Table};
 use krnl_store::{
     rusqlite::{params, OptionalExtension},
@@ -26,7 +27,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::App;
+use crate::functions::files_access::{attachment_name, authorize};
+use crate::functions::js::js_trim;
+use crate::{App, Identity};
 
 // TS: hub/server/files.ts:11-20; hub/server/blobs.ts:16-20,239
 pub const SMALL_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -117,8 +120,9 @@ impl Default for Limits {
     }
 }
 
+/// Shared with the writes that reserved part of it, so one that rolls back can take its part back.
 #[derive(Default)]
-pub(crate) struct StoredTotal(Mutex<Option<Total>>);
+pub(crate) struct StoredTotal(Arc<Mutex<Option<Total>>>);
 
 struct Total {
     bytes: u64,
@@ -255,6 +259,25 @@ pub fn get_url(app: &App, r: &Read, storage_id: &str, context: Option<&StorageCo
     Ok(Some(public_url(app, row.get("path").and_then(Value::as_str).unwrap_or("undefined"), Some(storage_id), context)))
 }
 
+/// The caller a link carries, from the one a function runs as: today's root identity, as
+/// `minimalContext` keeps it (Convex's tokenIdentifier is `issuer|subject`). A call made as no one
+/// carries none. The UI's calls carry no agent or OAuth credential.
+pub(crate) fn context_for(identity: &Identity) -> StorageContext {
+    let token = &identity.token_identifier;
+    if token.is_empty() {
+        return StorageContext::default();
+    }
+    let (issuer, subject) = token.split_once('|').unwrap_or(("", token));
+    StorageContext {
+        identity: Some(StorageIdentity {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            token_identifier: token.clone(),
+        }),
+        credential: None,
+    }
+}
+
 // TS: hub/server/engine/runtime.ts:1517
 pub fn get_metadata(r: &Read, storage_id: &str) -> Result<Option<Metadata>> {
     let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };
@@ -364,19 +387,33 @@ pub fn stored_files_in(r: &Read, workspace_id: &str, limit: f64) -> Result<Vec<S
 
 // TS: hub/server/blobs.ts:223
 pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> Result<()> {
+    // A write that does not commit stored nothing, so the total forgets it and the next upload reads
+    // it afresh: once this write has added its bytes, and once it has read the total itself, since
+    // that read counts this write's own changes, which a rollback takes back. A refusal against a
+    // total read before keeps it, as today's backend does. Today's backend keeps rolled-back bytes in
+    // its total until its next read, up to 30 seconds on.
+    let forget = || {
+        let cache = Arc::clone(&app.stored_total.0);
+        w.on_rollback(move || *cache.lock().unwrap_or_else(|e| e.into_inner()) = None);
+    };
     let mut total = app.stored_total.0.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
-    if total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS) {
+    let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
+    if read_here {
         let stored = w.conn().query_row(
             "select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage",
             [],
             |r| r.get(0),
         )?;
         *total = Some(Total { bytes: stored, read_at: now_ms() });
+        forget();
     }
     let total = total.as_mut().expect("stored total was read");
     if u128::from(total.bytes) + u128::from(bytes) > u128::from(ceiling_bytes) {
         return Err(AppError::app("storage_full", STORAGE_FULL).into());
+    }
+    if !read_here {
+        forget();
     }
     total.bytes += bytes;
     Ok(())
@@ -590,6 +627,267 @@ pub async fn handle_upload_with_limits(app: Arc<App>, req: Request, limits: Limi
         Ok(storage_id) => json(json!({ "storageId": storage_id }), StatusCode::OK),
         Err(error) => file_error(error),
     }
+}
+
+/// Bytes a download reads from the store at a time. TS: hub/server/blobs.ts:27
+const READ_CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// One `bytes=` range of a download. TS: hub/server/files.ts:145 byteRange
+#[derive(Debug, PartialEq, Eq)]
+pub enum ByteRange {
+    /// No range, or one this parser does not read: the whole file (TS null).
+    Whole,
+    Part {
+        start: u64,
+        end: u64,
+    },
+    /// A 416 (TS 'unsatisfiable').
+    Unsatisfiable,
+}
+
+// TS: hub/server/files.ts:145
+pub fn byte_range(header: Option<&str>, size: u64) -> ByteRange {
+    let Some(header) = header else { return ByteRange::Whole };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let parts = js_trim(header).strip_prefix("bytes=").and_then(|rest| rest.split_once('-'));
+    let Some((from, to)) = parts.filter(|(from, to)| digits(from) && digits(to)) else { return ByteRange::Whole };
+    if from.is_empty() && to.is_empty() {
+        return ByteRange::Whole;
+    }
+    if size == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    // `Number(digits)`: a number past 2^64 is still a number, not an error.
+    let number = |s: &str| s.parse::<f64>().unwrap_or(f64::INFINITY);
+    let size = size as f64;
+    if from.is_empty() {
+        let n = number(to);
+        if n == 0.0 {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Part { start: (size - n).max(0.0) as u64, end: (size - 1.0) as u64 };
+    }
+    let start = number(from);
+    let last = if to.is_empty() { size - 1.0 } else { number(to).min(size - 1.0) };
+    if start >= size || (!to.is_empty() && number(to) < start) {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Part { start: start as u64, end: last as u64 }
+}
+
+/// `decodeURIComponent`, which refuses a broken escape or bytes that are not UTF-8.
+fn decode_component(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok())?;
+            out.push(u8::from_str_radix(hex, 16).ok().filter(|_| hex.bytes().all(|b| b.is_ascii_hexdigit()))?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A download link's signed payload. TS: hub/server/files.ts:165
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Signed {
+    #[serde(default)]
+    v: Value,
+    #[serde(default)]
+    path: Value,
+    #[serde(default)]
+    storage_id: Value,
+    #[serde(default)]
+    exp: Value,
+    #[serde(flatten)]
+    context: StorageContext,
+}
+
+/// `Number.isSafeInteger`.
+fn safe_integer(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+}
+
+/// A file name for `filename="..."`: no quote, backslash or anything but printable ASCII, each
+/// UTF-16 unit of anything else one `_`. TS: hub/server/files.ts:178
+fn quoted_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in attachment_name(name).chars() {
+        match c {
+            '"' | '\\' => out.push('_'),
+            ' '..='~' => out.push(c),
+            _ => out.extend(std::iter::repeat_n('_', c.len_utf16())),
+        }
+    }
+    out
+}
+
+/// What the download route sends once the link and the caller are checked.
+struct Download {
+    authorized: crate::functions::files_access::Authorized,
+    store: String,
+    key: String,
+    size: u64,
+}
+
+/// GET /api/storage/{path}: a file's bytes, for a link `public_url` signed, after its caller's access
+/// to the file is checked again. A link is only a signed pointer: who it was made for must still be
+/// able to see what holds the file. TS: hub/server/files.ts:158 serveFile; hub/server/handler.ts:414
+pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
+    // TS: handler.ts:247 drops trailing slashes from the path before it routes.
+    let path = req.uri().path().trim_end_matches('/');
+    let Some(path) = path.strip_prefix("/api/storage/") else {
+        return json(json!({ "error": "not_found" }), StatusCode::NOT_FOUND);
+    };
+    let Some(path) = decode_component(path) else {
+        // decodeURIComponent throws before serveFile runs, and nothing catches it.
+        return json(json!({ "error": "Attachment request failed" }), StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let query = Query::<Vec<(String, String)>>::try_from_uri(req.uri()).map(|Query(q)| q).unwrap_or_default();
+    let param = |key: &str| query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let range =
+        req.headers().get(header::RANGE).map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>());
+    let result = async {
+        let token = param("token").unwrap_or_default();
+        if token.encode_utf16().count() > 8000 {
+            return Err(FileError("Invalid download link", StatusCode::FORBIDDEN).into());
+        }
+        let pieces: Vec<&str> = token.split('.').collect();
+        if pieces.len() != 2 || !constant_equal(pieces[1], &sign(&app.secrets.topic, "download", pieces[0])) {
+            return Err(FileError("Invalid download link", StatusCode::FORBIDDEN).into());
+        }
+        let signed: Signed = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(pieces[0])?)?;
+        let now = now_ms() as f64;
+        let exp = safe_integer(&signed.exp);
+        if signed.v.as_f64() != Some(1.0)
+            || signed.path.as_str() != Some(path.as_str())
+            || signed.storage_id.as_str().is_none_or(|id| param("storageId") != Some(id))
+            || exp.is_none_or(|exp| exp <= now || exp > now + (DOWNLOAD_TTL_MS + LINK_WINDOW_MS) as f64)
+        {
+            return Err(FileError("Download link expired", StatusCode::FORBIDDEN).into());
+        }
+        let exp = exp.unwrap_or_default();
+        let storage_id = signed.storage_id.as_str().unwrap_or_default().to_owned();
+        let context = minimal_context(Some(&signed.context));
+        let reader = app.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            // filesAccess:authorize's validator takes only a storage id.
+            if !is_id_of(&storage_id, Table::Storage) {
+                bail!("storageId is not an id of _storage");
+            }
+            let identity = Identity {
+                token_identifier: context.identity.map(|i| i.token_identifier).unwrap_or_default(),
+                name: String::new(),
+                email: String::new(),
+            };
+            reader.store.read(|r| {
+                let ctx = crate::rpc::Ctx::new(&reader, &identity);
+                let Some(authorized) = authorize(&ctx, r, &storage_id, context.credential.as_ref())? else {
+                    return Err(FileError("No access to that file", StatusCode::FORBIDDEN).into());
+                };
+                let row = r
+                    .get(Table::Storage, &storage_id)?
+                    .filter(|d| d.get("path").and_then(Value::as_str) == Some(&path));
+                // TS: hub/server/blobs.ts:65 storedFileOf
+                Ok(row.map(|d| Download {
+                    authorized,
+                    store: if d.get("store").and_then(Value::as_str) == Some("r2") { "r2" } else { "postgres" }.into(),
+                    key: d.get("key").and_then(Value::as_str).unwrap_or(&path).to_owned(),
+                    size: d.get("size").and_then(Value::as_u64).unwrap_or(0),
+                }))
+            })
+        })
+        .await??;
+        Ok::<_, anyhow::Error>((file, exp))
+    }
+    .await;
+    let (file, exp) = match result {
+        Ok((Some(file), exp)) => (file, exp),
+        Ok((None, _)) => return json(json!({ "error": "Not found" }), StatusCode::NOT_FOUND),
+        Err(error) => return file_error(error),
+    };
+    let size = file.size;
+    let range = byte_range(range.as_deref(), size);
+    if range == ByteRange::Unsatisfiable {
+        let mut answer = (StatusCode::RANGE_NOT_SATISFIABLE, private_headers()).into_response();
+        if let Ok(v) = format!("bytes */{size}").parse() {
+            answer.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+        return answer;
+    }
+    if file.store == "r2" {
+        // TS: hub/server/blobs.ts:216, the only store this device has is its own database.
+        return file_error(AppError::app("unavailable", "File storage on R2 is not configured").into());
+    }
+    let (start, end, partial) = match range {
+        ByteRange::Part { start, end } => (start, end, true),
+        _ => (0, size.saturating_sub(1), false),
+    };
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let content_type = &file.authorized.content_type;
+    let inline = matches!(content_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+    let name = &file.authorized.name;
+    let disposition = format!(
+        "{}; filename=\"{}\"; filename*=UTF-8''{}",
+        if inline { "inline" } else { "attachment" },
+        quoted_name(name),
+        encode_component(name, false)
+    );
+    // A stored file never changes; this link may be reused (by this browser only) until it expires.
+    let cache_for = ((exp - now_ms() as f64) / 1000.0).floor().max(0.0);
+    let mut headers = HeaderMap::new();
+    for (k, v) in private_headers() {
+        headers.insert(k, axum::http::HeaderValue::from_static(v));
+    }
+    let values = [
+        (header::CACHE_CONTROL, format!("private, max-age={cache_for}")),
+        (header::ACCEPT_RANGES, "bytes".into()),
+        (header::CONTENT_TYPE, content_type.clone()),
+        (header::CONTENT_LENGTH, length.to_string()),
+        (header::CONTENT_DISPOSITION, disposition),
+    ];
+    for (k, v) in
+        values.into_iter().chain(partial.then(|| (header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))))
+    {
+        match axum::http::HeaderValue::from_str(&v) {
+            Ok(v) => {
+                headers.insert(k, v);
+            }
+            Err(e) => return file_error(e.into()),
+        }
+    }
+    let body = if size == 0 { axum::body::Body::empty() } else { download_body(app, file.key, size, start, end) };
+    let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    (status, headers, body).into_response()
+}
+
+/// The bytes `start..=end` of a stored file, read a chunk at a time as they are sent, so a whole file
+/// never sits in memory. A file deleted part way ends the download with an error. TS: hub/server/blobs.ts:134
+fn download_body(app: Arc<App>, key: String, size: u64, start: u64, end: u64) -> axum::body::Body {
+    let parts = futures_util::stream::unfold(start, move |offset| {
+        let (app, key) = (app.clone(), key.clone());
+        async move {
+            if offset > end {
+                return None;
+            }
+            let last = (offset + READ_CHUNK_BYTES - 1).min(end);
+            let read = tokio::task::spawn_blocking(move || app.store.read(|r| read_range(r, &key, size, offset, last)))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            Some(match read {
+                Ok(part) => (Ok(axum::body::Bytes::from(part)), last + 1),
+                Err(e) => (Err(std::io::Error::other(e.to_string())), end + 1),
+            })
+        }
+    });
+    axum::body::Body::from_stream(parts)
 }
 
 fn content_type(headers: &HeaderMap) -> String {
@@ -816,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_ceiling_caches_reservations_and_only_refreshes_after_the_ttl() {
+    fn storage_ceiling_caches_reservations_refreshes_after_the_ttl_and_forgets_a_rolled_back_one() {
         let test = app("total-ttl");
         let app = &test.app;
         let id = app
@@ -848,9 +1146,82 @@ mod tests {
             bail!("test rollback")
         });
         assert!(rolled_back.is_err());
-        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
         assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 0);
-        assert!(app.store.write(|w| reserve_ceiling(w, app, 1, 3)).is_err());
+        // The rolled-back write stored nothing, so its 3 bytes are not held against the ceiling.
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
+    }
+
+    #[test]
+    fn storage_a_refused_reservation_forgets_a_total_that_counted_its_own_rolled_back_changes() {
+        let test = app("refused");
+        let app = &test.app;
+        let upload = |w: &Write, path: &str, size: u64| {
+            record_upload(
+                w,
+                &UploadRecord {
+                    path: path.into(),
+                    store: "postgres".into(),
+                    key: path.into(),
+                    workspace_id: "workspace".into(),
+                    owner: "owner".into(),
+                    size,
+                    sha256: String::new(),
+                    content_type: None,
+                    grant: None,
+                },
+            )
+        };
+        let small = app.store.write(|w| upload(w, "small", 1)).unwrap();
+        app.store.write(|w| upload(w, "big", 8)).unwrap();
+        // 9 of 10 bytes are stored. One write takes the small file off, so the total it reads is 8,
+        // and its 8 more are refused, which rolls the write back.
+        let refused = app.store.write(|w| {
+            delete(w, &small)?;
+            reserve_ceiling(w, app, 8, 10)
+        });
+        assert_eq!(refused.unwrap_err().to_string(), STORAGE_FULL);
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 2);
+        // So the total it read is forgotten, and 2 more bytes are refused against the 9 still stored.
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        let error = app.store.write(|w| reserve_ceiling(w, app, 2, 10)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
+    }
+
+    #[test]
+    fn storage_a_failed_upload_write_releases_its_ceiling_reservation_and_keeps_the_others() {
+        let test = app("release");
+        let app = &test.app;
+        let limits = Limits { quota_bytes: 100, ceiling_bytes: 10 };
+        let file = |w: &Write, size: usize| {
+            store_new(
+                w,
+                app,
+                NewFile {
+                    workspace_id: "workspace",
+                    owner: "owner",
+                    sha256: &digest(&vec![1; size]),
+                    content_type: "application/octet-stream",
+                    upload_id: "",
+                    grant: None,
+                },
+                &vec![1; size],
+                limits,
+            )
+        };
+        app.store.write(|w| file(w, 4)).unwrap();
+        // The bytes and their row are written, then the write fails after its reservation.
+        let failed: Result<String> = app.store.write(|w| {
+            file(w, 6)?;
+            bail!("the attachment was refused")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the attachment was refused");
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 1);
+        // Without the release, 4 + 6 reserved would leave no room under 10 until the total is read again.
+        app.store.write(|w| file(w, 6)).unwrap();
+        let error = app.store.write(|w| file(w, 1)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
     }
 
     #[test]
