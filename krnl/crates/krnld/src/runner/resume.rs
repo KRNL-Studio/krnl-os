@@ -942,7 +942,9 @@ mod tests {
         assert_eq!(codex_session_of(&t.0, &env, "different", since, PROMPT, &HashSet::new()), None);
         modified(&file, since - 1000.0);
         assert_eq!(find(&HashSet::new()), None);
-        modified(&file, at);
+        // macOS moves a file's birth time back with its modification time, so it is made again.
+        fs::remove_file(&file).unwrap();
+        t.codex(ID, at, &cwd, PROMPT);
         t.codex(OTHER, at, &cwd, PROMPT);
         assert_eq!(find(&HashSet::new()), None);
         assert_eq!(find(&[OTHER.into()].into()).as_deref(), Some(ID));
