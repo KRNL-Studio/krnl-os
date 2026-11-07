@@ -40,6 +40,11 @@ jobs:
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
+      # The core's MCP server lists and checks calls against a copy of the kit's tool catalog
+      # (krnl/crates/krnl-mcp/src/tools.json), so a change to atlas-tools.mjs must regenerate it.
+      - name: The core's tool catalog matches the kit's
+        working-directory: .
+        run: node krnl/crates/krnl-mcp/catalog.mjs --check
       - name: Typecheck and lint
         run: npm run lint
       - name: Build

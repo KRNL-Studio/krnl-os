@@ -693,8 +693,18 @@ fn end_membership(w: &Write, m: &Doc) -> AppResult<()> {
             disconnect_key(w, key)?;
         }
     }
-    // TS: hub/convex/members.ts:393 deletes the codes for connecting a device they made and never used
-    // (`pairings`), a table the store does not have yet.
+    // TS: hub/convex/members.ts:393 deletes the codes for connecting a device they made and never used.
+    let pairings = Index::get(Table::Pairings, "by_workspaceId")?.eq("workspaceId", workspace_id);
+    loop {
+        let unused = |p: &Doc| set(p, "createdBy") == Some(member_id) && p.get("keyId").is_none();
+        let made = for_change(w.walk(&pairings, Order::Asc, None)?, 200, unused);
+        if made.is_empty() {
+            break;
+        }
+        for p in &made {
+            w.delete(Table::Pairings, id(p))?;
+        }
+    }
     let codes = Index::get(Table::RoomCodes, "by_workspaceId")?.eq("workspaceId", workspace_id);
     loop {
         let theirs = |c: &Doc| set(c, "createdBy") == Some(member_id) && c.get("revoked") == Some(&Value::Bool(false));

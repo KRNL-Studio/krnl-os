@@ -344,9 +344,27 @@ async fn removing_a_member_clears_all_their_grants_so_rejoining_gets_only_the_ne
         Ok(())
     });
     assert_eq!(w.grants_of(&priya).len(), 202);
+    // A device code she made and never used goes with her (TS members.ts:393); a used one stays.
+    let (unused, used) = w.write(|wr| {
+        let p = |extra: serde_json::Value| {
+            let mut d = json!({ "workspaceId": ws, "createdBy": priya, "codeHash": format!("h{extra}"),
+                                "label": "Mac", "expiresAt": 1.0e13 });
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        Ok((
+            wr.insert(Table::Pairings, doc(p(json!({}))))?,
+            wr.insert(Table::Pairings, doc(p(json!({ "keyId": "k1" }))))?,
+        ))
+    });
 
     w.mutation("Rohit", "members:remove", json!({ "memberId": priya })).await;
     assert!(w.grants_of(&priya).is_empty());
+    let left = w
+        .app
+        .store
+        .read(|r| Ok((r.get(Table::Pairings, &unused)?.is_some(), r.get(Table::Pairings, &used)?.is_some())));
+    assert_eq!(left.unwrap(), (false, true));
 
     // Back in with a view-only code for Vale: that is all she has.
     let view = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });
