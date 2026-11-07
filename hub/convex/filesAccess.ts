@@ -160,8 +160,16 @@ function contentUses(doc: Doc<'docs'>, storageId: Id<'_storage'>) {
 }
 
 function shows(markdown: string, blocks: unknown[] | undefined, storageId: Id<'_storage'>) {
-  const text = markdown + (blocks ? JSON.stringify(blocks) : '');
+  const text = unescaped(markdown + (blocks ? JSON.stringify(blocks) : ''));
   return text.includes(`atlas://file/${storageId}`) || text.includes(`storageId=${storageId}`);
+}
+
+/**
+ * Text with each %XX escape of an ASCII character read as that character, as a browser reads a link's
+ * query: `storageId=%6b...` names the same file as `storageId=k...` (KOB-406).
+ */
+function unescaped(text: string) {
+  return text.replace(/%([0-7][0-9A-Fa-f])/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 const REVISIONS_CHECKED = 2000;
@@ -199,8 +207,11 @@ async function elsewhereUses(ctx: Ctx, doc: Doc<'docs'>, storageId: Id<'_storage
 
 /** The files content points at: an image, file block or link to one. */
 function fileIdsIn(blocks: unknown[]) {
+  const text = unescaped(JSON.stringify(blocks));
   const ids = new Set<string>();
-  for (const m of JSON.stringify(blocks).matchAll(/atlas:\/\/file\/([A-Za-z0-9_-]+)|storageId=([A-Za-z0-9_-]+)/g)) ids.add(m[1] ?? m[2]);
+  // Each prefix on its own, so one inside the other (`storageId=atlas://file/...`) is still found.
+  for (const prefix of [/atlas:\/\/file\/([A-Za-z0-9_-]+)/g, /storageId=([A-Za-z0-9_-]+)/g])
+    for (const m of text.matchAll(prefix)) ids.add(m[1]);
   return ids;
 }
 
@@ -226,10 +237,13 @@ export async function checkFileLinks(ctx: MutationCtx, docId: Id<'docs'>, blocks
  * revision still opens and restores whole and that page still shows it. Otherwise its bytes are deleted.
  */
 export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docId: Id<'docs'>; storageId: Id<'_storage'> }) {
-  const doc = await ctx.db.get('docs', a.docId);
-  if (!doc || doc.archived || doc.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
+  const found = await ctx.db.get('docs', a.docId);
+  if (!found || found.archived || found.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
   const ac = access(ctx, me);
-  if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
+  if (!atLeast((await ac.at(await ac.docPlace(found))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
+  // Typing not yet in the page row may show the file: record it first, as every guard does.
+  const { settleEdits } = await import('./prosemirror');
+  const doc = (await settleEdits(ctx, found._id)) ? (await ctx.db.get('docs', found._id))! : found;
   const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).take(2);
   const claim = claims.find(c => c.docId === doc._id);
   if (!claim || claim.removedAt) fail('not_found', 'That file is not attached to this page');

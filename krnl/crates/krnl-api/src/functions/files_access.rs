@@ -22,7 +22,7 @@ use super::agent_api::read_agent_member;
 use super::args::{args, id_arg};
 use super::js::{js_number, js_slice, js_trim, truthy};
 use super::mcp_oauth::{agent_grant_live, principal_for};
-use super::prosemirror::take_rows;
+use super::prosemirror::{settle_edits, take_rows};
 use super::run_policy::CHAT_NO_FILES;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{access, in_workspace, member_of, viewer_for, Feature, Level, Place, REVOKED_CONNECTION};
@@ -413,7 +413,8 @@ fn content_uses(doc: &Doc, storage_id: &str) -> bool {
 }
 
 /// `markdown + JSON.stringify(blocks)` holds a link to the file. The text is only searched for a
-/// link, which no key order or escaping changes.
+/// link, which no key order or JSON escaping changes; a %XX escape is read as its character.
+/// TS: hub/convex/filesAccess.ts:162 shows
 fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> bool {
     let mut text = match markdown {
         Some(Value::String(s)) => s.clone(),
@@ -423,15 +424,39 @@ fn shows(markdown: Option<&Value>, blocks: Option<&Value>, storage_id: &str) -> 
     if truthy(blocks) {
         text.push_str(&blocks.map(Value::to_string).unwrap_or_default());
     }
+    let text = unescaped(&text);
     text.contains(&format!("atlas://file/{storage_id}")) || text.contains(&format!("storageId={storage_id}"))
 }
 
+/// Text with each %XX escape of an ASCII character read as that character, as a browser reads a
+/// link's query: `storageId=%6b...` names the same file as `storageId=k...` (KOB-406).
+/// TS: hub/convex/filesAccess.ts:171 unescaped
+fn unescaped(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let (b'%', Some(&high), Some(&low)) = (bytes[at], bytes.get(at + 1), bytes.get(at + 2)) {
+            if let (Some(high @ 0..=7), Some(low)) = (hex(high), hex(low)) {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    // Only ASCII bytes were put in for whole escapes, so the text is still UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
 /// Past this many, a page's revisions are not read: the file is kept rather than risk breaking one.
-/// TS: hub/convex/filesAccess.ts:167
+/// TS: hub/convex/filesAccess.ts:175
 const REVISIONS_CHECKED: u32 = 2000;
 
 /// Whether a kept revision of the page shows the file, so restoring or reading it still needs it.
-/// TS: hub/convex/filesAccess.ts:172 revisionUses
+/// TS: hub/convex/filesAccess.ts:180 revisionUses
 fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
     let range = Index::get(Table::DocRevisions, "by_docId_and_revision")?.eq("docId", doc_id);
     let read = Cell::new(0);
@@ -447,12 +472,12 @@ fn revision_uses(r: &Read, doc_id: &str, storage_id: &str) -> AppResult<bool> {
 }
 
 /// Past this many pages and revisions of other pages read, a file is kept rather than risk one not
-/// read. TS: hub/convex/filesAccess.ts:169
+/// read. TS: hub/convex/filesAccess.ts:177
 const OTHER_PAGES_CHECKED: u32 = 2000;
 
 /// Whether another page in the workspace, or a kept revision of one, shows the file. Such a page
 /// reads it through this page's claim, so the claim and the bytes must stay (KOB-406).
-/// TS: hub/convex/filesAccess.ts:186 elsewhereUses
+/// TS: hub/convex/filesAccess.ts:194 elsewhereUses
 fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
     let read = Cell::new(0);
     // Each page and revision read counts; at the cap the file is kept.
@@ -490,9 +515,9 @@ fn elsewhere_uses(r: &Read, doc: &Doc, storage_id: &str) -> AppResult<bool> {
 
 /// The files content points at: an image, file block or link to one, as
 /// `/atlas:\/\/file\/([A-Za-z0-9_-]+)|storageId=([A-Za-z0-9_-]+)/g` finds them in
-/// `JSON.stringify(blocks)`. TS: hub/convex/filesAccess.ts:201 fileIdsIn
+/// `JSON.stringify(blocks)`. TS: hub/convex/filesAccess.ts:209 fileIdsIn
 fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
-    let text = serde_json::to_string(blocks).unwrap_or_default();
+    let text = unescaped(&serde_json::to_string(blocks).unwrap_or_default());
     let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let mut ids = BTreeSet::new();
     for prefix in ["atlas://file/", "storageId="] {
@@ -510,7 +535,7 @@ fn file_ids_in(blocks: &[Value]) -> BTreeSet<String> {
 /// A page shows only files attached to it (KOB-406). A file another page claims is read through
 /// that page's access and goes when it is taken off there, so content that newly shows one is
 /// refused: upload the file to this page instead. A file the page already showed keeps its place,
-/// so older pages stay editable. TS: hub/convex/filesAccess.ts:212 checkFileLinks
+/// so older pages stay editable. TS: hub/convex/filesAccess.ts:223 checkFileLinks
 pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previous: &[Value]) -> AppResult<()> {
     let old = file_ids_in(previous);
     for id in file_ids_in(blocks) {
@@ -529,7 +554,7 @@ pub(crate) fn check_file_links(r: &Read, doc_id: &str, blocks: &[Value], previou
 /// Takes a file off a page. A file the page still shows is kept: remove it from the page first. A
 /// file an older revision or another page shows leaves the attachment list but stays readable, so
 /// that revision still opens and restores whole and that page still shows it. Otherwise its bytes
-/// are deleted. TS: hub/convex/filesAccess.ts:228 detachFile
+/// are deleted. TS: hub/convex/filesAccess.ts:239 detachFile
 pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_id: &str) -> AppResult<Value> {
     let doc = w.get(Table::Docs, doc_id)?;
     let Some(doc) = doc.filter(|d| !archived(d) && d.get("workspaceId") == me.get("workspaceId") && !removed(me))
@@ -540,6 +565,11 @@ pub(crate) fn detach_file(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, storage_
     if ac.at(&ac.doc_place(&doc, None)?)?.docs < Level::Edit {
         return Err(forbidden("No edit access to that document"));
     }
+    // Typing not yet in the page row may show the file: record it first, as every guard does.
+    let doc = match settle_edits(ctx, w, str_of(&doc, "_id"))? {
+        Some(_) => w.get(Table::Docs, str_of(&doc, "_id"))?.unwrap_or(doc),
+        None => doc,
+    };
     let range = Index::get(Table::DocMedia, "by_storageId")?.eq("storageId", storage_id);
     let claims = take_rows(w.walk(&range, Order::Asc, None)?, 2);
     let claim = claims.iter().find(|c| c.get("docId") == doc.get("_id"));
@@ -571,7 +601,7 @@ struct DetachArgs {
     storage_id: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:249 detach
+/// TS: hub/convex/filesAccess.ts:263 detach
 fn detach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let DetachArgs { doc_id, storage_id } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;
@@ -588,7 +618,7 @@ struct AttachArgs {
     name: String,
 }
 
-/// TS: hub/convex/filesAccess.ts:254 attach
+/// TS: hub/convex/filesAccess.ts:268 attach
 fn attach(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let AttachArgs { doc_id, storage_id, name } = args(a)?;
     id_arg(&doc_id, Table::Docs, "docId")?;

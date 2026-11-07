@@ -3,6 +3,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
+import type { MutationCtx } from '../convex/_generated/server';
 import { ALL_EDIT } from '../convex/lib/access';
 import { attachFile } from '../convex/filesAccess';
 import { blocksNode } from '../convex/lib/document';
@@ -241,6 +242,42 @@ test('a page cannot newly show a file another page holds, and keeps one it alrea
   await write(otherDocId, showing(held));
   await edit(owner, async ctx => attachFile(ctx, await me(ctx), { docId, storageId: held, name: 'held.pdf' }));
   expect(await write(otherDocId, showing(held, 'Edited around the file'))).toMatchObject({ markdown: expect.stringContaining('Edited around the file') });
+});
+
+test('a link with an escaped or nested file id names the file all the same (KOB-406)', async () => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  // The browser reads `storageId=%6b...` as `storageId=k...`.
+  const escaped = `%${id.charCodeAt(0).toString(16)}${id.slice(1)}`;
+  const loose = await legacyUpload(ownerId, ws);
+  await edit(owner, async ctx => initializeDocument(ctx, otherDocId, ownerId, showing(loose)));
+  const write = (content: string) => edit(owner, async ctx => {
+    const live = await liveDocument(ctx, otherDocId);
+    return commitPreparedDocument(ctx, await ctx.db.get('members', ownerId), { docId: otherDocId, content, baseVersion: live.version });
+  });
+  await expect(write(showing(loose, `https://atlas.test/api/storage/x?storageId=${escaped}`))).rejects.toThrow(/attached to another page/);
+  await expect(write(showing(loose, `storageId=atlas://file/${id}`))).rejects.toThrow(/attached to another page/);
+  // A page that came to show it through an escaped link keeps it when it is taken off its own page.
+  await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `![](https://atlas.test/api/storage/x?storageId=${escaped})` }));
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id })).toBeNull();
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('detach first records typing not yet in the page row (KOB-406)', async () => {
+  const { file } = await uploaded();
+  await edit(owner, async (ctx: MutationCtx) => {
+    await initializeDocument(ctx, docId, ownerId, showing(await legacyUpload(ownerId, ws)));
+    const live = await liveDocument(ctx, docId);
+    await commitPreparedDocument(ctx, (await ctx.db.get('members', ownerId))!, { docId, content: showing(file.storageId), baseVersion: live.version });
+    // As if the image came in by typing whose copy in the page row and history has not settled.
+    await ctx.db.patch('docs', docId, { markdown: '', blocks: [] });
+    for (const r of await ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', docId)).collect()) await ctx.db.delete('docRevisions', r._id);
+    await ctx.db.insert('docEdits', { docId, workspaceId: ws, memberId: ownerId, fromVersion: live.version });
+    return null;
+  });
+  await expect(runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId }))
+    .rejects.toThrow('The page still shows this file. Remove it from the page first.');
+  expect((await download(file.url)).status).toBe(200);
 });
 
 test('attach refuses an upload from another workspace or by another member (KOB-407)', async () => {

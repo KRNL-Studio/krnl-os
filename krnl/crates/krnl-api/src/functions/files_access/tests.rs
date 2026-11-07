@@ -442,7 +442,7 @@ async fn a_file_an_older_revision_shows_leaves_the_page_but_stays_readable_so_th
     assert_eq!(detach().unwrap_err().to_string(), "That file is not attached to this page");
 }
 
-// TS: filesAccess.ts:167: past 2000 revisions read, the file is kept rather than risk one not read.
+// TS: filesAccess.ts:175: past 2000 revisions read, the file is kept rather than risk one not read.
 #[test]
 fn a_page_with_more_revisions_than_are_read_keeps_the_file() {
     let f = files("revision-cap");
@@ -512,7 +512,7 @@ async fn a_file_another_page_or_its_revision_shows_stays_when_it_is_taken_off_it
     assert_ne!(download(&f, url_of(&third)).await.status, StatusCode::OK);
 }
 
-// TS: filesAccess.ts:169: past 2000 pages and revisions of other pages read, the file is kept.
+// TS: filesAccess.ts:177: past 2000 pages and revisions of other pages read, the file is kept.
 #[test]
 fn other_pages_past_what_is_read_keep_the_file() {
     let f = files("elsewhere-cap");
@@ -591,7 +591,84 @@ fn a_page_cannot_newly_show_a_file_another_page_holds_and_keeps_one_it_already_s
     write(&f.other_doc, showing(&held, &junk)).unwrap();
 }
 
+/// The page's first content, written as `docs:create` writes it.
+fn init(f: &Files, ctx: &Ctx, doc: &str, content: String) {
+    f.app()
+        .store
+        .write(|w| {
+            Ok(f::prosemirror::initialize_document(
+                ctx,
+                w,
+                doc,
+                &f.w.me,
+                &content,
+                "created",
+                krnl_docs::revisions::RevisionKind::Created,
+            )?)
+        })
+        .unwrap();
+}
+
+/// A whole new body for the page, as `docs:write` replaces one.
+fn replace(f: &Files, ctx: &Ctx, doc: &str, content: String) -> Result<(), String> {
+    f.app()
+        .store
+        .write(|w| {
+            let me = w.get(Table::Members, &f.w.me)?.unwrap();
+            let live = f::prosemirror::live_document(w, doc)?;
+            let a = json!({ "docId": doc, "content": content, "baseVersion": live.version });
+            Ok(f::prosemirror::commit_prepared_document(ctx, w, &me, a)?.markdown)
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 // TS: files.test.ts:246
+#[tokio::test]
+async fn a_link_with_an_escaped_or_nested_file_id_names_the_file_all_the_same() {
+    let f = files("escaped-link");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    // The browser reads `storageId=%6b...` as `storageId=k...`.
+    let escaped = format!("%{:x}{}", id.as_bytes()[0], &id[1..]);
+    let loose = f.stored(b"loose", "application/pdf");
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    init(&f, &ctx, &f.other_doc, showing(&loose, "See the file"));
+    let refusal = "That file is attached to another page. Upload it to this page instead.";
+    let link = format!("https://atlas.test/api/storage/x?storageId={escaped}");
+    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &link)).unwrap_err(), refusal);
+    let nested = format!("storageId=atlas://file/{id}");
+    assert_eq!(replace(&f, &ctx, &f.other_doc, showing(&loose, &nested)).unwrap_err(), refusal);
+    // A page that came to show it through an escaped link keeps it when it is taken off its own page.
+    f.w.patch(Table::Docs, &f.other_doc, json!({ "markdown": format!("![]({link})") }));
+    let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    assert_eq!(detached.unwrap(), Value::Null);
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: files.test.ts:265
+#[tokio::test]
+async fn detach_first_records_typing_not_yet_in_the_page_row() {
+    let f = files("unsettled");
+    let file = f.uploaded(&f.w.owner);
+    let id = file["storageId"].as_str().unwrap();
+    let ctx = Ctx::new(f.app(), &f.w.owner);
+    init(&f, &ctx, &f.doc, showing(&f.stored(b"loose", "application/pdf"), "See the file"));
+    let version = f.app().store.read(|r| Ok(f::prosemirror::live_document(r, &f.doc)?.version)).unwrap();
+    replace(&f, &ctx, &f.doc, showing(id, "See the file")).unwrap();
+    // As if the image came in by typing whose copy in the page row and history has not settled.
+    f.w.patch(Table::Docs, &f.doc, json!({ "markdown": "", "blocks": [] }));
+    f.app().store.write(|w| Ok(w.conn().execute("delete from docRevisions", [])?)).unwrap();
+    f.w.put(
+        Table::DocEdits,
+        json!({ "docId": f.doc, "workspaceId": f.w.ws, "memberId": f.w.me, "fromVersion": version }),
+    );
+    let detached = f.w.call(&f.w.owner, "filesAccess:detach", json!({ "docId": f.doc, "storageId": id }));
+    assert_eq!(detached.unwrap_err().to_string(), "The page still shows this file. Remove it from the page first.");
+    assert_eq!(download(&f, url_of(&file)).await.status, StatusCode::OK);
+}
+
+// TS: files.test.ts:282
 #[test]
 fn attach_refuses_an_upload_from_another_workspace_or_by_another_member() {
     let f = files("foreign-upload");
