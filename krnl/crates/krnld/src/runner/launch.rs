@@ -465,6 +465,13 @@ fn launch(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, attemp
     })
 }
 
+/// TS: tailOf(entry.ring). A terminal ends each line its program prints with "\r\n" where
+/// TS's pipes carry the program's own "\n", so that is put back first: the tail reads as
+/// today's does.
+fn run_tail(ring: &str) -> String {
+    tail_of(&ring.replace("\r\n", "\n"))
+}
+
 // TS: atlas-runner.mjs launch.tailTimer
 async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
     let period = owner.timing.tail.min(owner.timing.beat);
@@ -476,7 +483,7 @@ async fn tails(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>) {
         if state.done {
             return;
         }
-        let tail = tail_of(&lock(&entry.ring));
+        let tail = run_tail(&lock(&entry.ring));
         let fresh = !tail.is_empty() && tail != state.last_tail;
         if !fresh && now_ms() - state.last_sent < owner.timing.beat.as_secs_f64() * 1000.0 {
             continue;
@@ -621,7 +628,7 @@ async fn end(owner: Arc<LaunchState>, hub: Arc<Hub>, entry: Arc<Entry>, claim: C
     if inside(scratch(&hub.cfg), &cwd) {
         touch_scratch(&hub.cfg, cwd).await;
     }
-    let tail = tail_of(&lock(&entry.ring));
+    let tail = run_tail(&lock(&entry.ring));
     let killed = lock(&entry.state).killed;
     let note = |text: &str| {
         if tail.is_empty() {
