@@ -386,7 +386,7 @@ fn search_is_scoped_to_the_project_unless_the_whole_workspace_is_asked_for_and_h
     let here = l.page("Zinc here", "zinc note", json!({ "folderId": l.folder }));
     let there = l.page("Zinc there", "zinc note", json!({ "projectId": elsewhere }));
     let scoped = l.search(&w.owner, json!({ "projectId": l.project, "q": "zinc", "type": "doc" })).unwrap();
-    assert_eq!(ids(scoped["page"].as_array().unwrap()), [here.clone()]);
+    assert_eq!(ids(scoped["page"].as_array().unwrap()), std::slice::from_ref(&here));
     assert_eq!(scoped["page"][0]["projectId"], l.project);
     assert_eq!(scoped["page"][0]["folderId"], l.folder);
     let wide = l.search(&w.owner, json!({ "workspace": true, "q": "zinc", "type": "doc" })).unwrap();
@@ -457,6 +457,64 @@ fn only_people_search_and_list_and_arguments_are_checked_first() {
     assert!(many.contains("Too many folder filters"), "{many}");
 }
 
+/// A database in the private folder, with one row whose page has a child page.
+fn database_in_folder(l: &Library) -> (String, String, String) {
+    let w = &l.w;
+    let database = w.put(
+        Table::Databases,
+        json!({ "workspaceId": w.ws, "projectId": l.project, "folderId": l.folder, "name": "Animals",
+                "properties": [{ "id": "t", "name": "Name", "type": "title" }], "archived": false }),
+    );
+    let row = w.put(
+        Table::DatabaseRows,
+        json!({ "workspaceId": w.ws, "databaseId": database, "values": { "t": "Numbat" },
+                "searchText": "Numbat", "editedAt": now_ms(), "archived": false }),
+    );
+    let page = l.page("Numbat", "Numbat row page", json!({ "databaseRowId": row }));
+    w.patch(Table::DatabaseRows, &row, json!({ "pageId": page }));
+    let child = l.page("Numbat feeding", "Termites, mostly", json!({ "parentId": page, "tags": ["animals"] }));
+    (row, page, child)
+}
+
+// TS: hub/convex/knowledge.test.ts:1112 (its listing part), and review-332's finding 1: a page
+// under a database row's page is filed where the database is, so a restricted one is hidden from a
+// list or search as any restricted page is, and the answer is the same as when nothing matches.
+#[test]
+fn pages_under_a_database_row_or_a_missing_template_are_placed_and_hidden_like_any_other() {
+    let l = library("search-database-pages");
+    let w = &l.w;
+    let (row, page, child) = database_in_folder(&l);
+    let orphan = l.page(
+        "Numbat template child",
+        "Termites",
+        json!({ "parentId": l.page("T", "", json!({ "databaseTemplateId": "gone" })), "tags": ["animals"] }),
+    );
+    let list = |who: &Identity| {
+        w.ok(
+            who,
+            "knowledge:page",
+            json!({ "workspaceId": w.ws, "tag": "animals", "paginationOpts": { "numItems": 10, "cursor": null } }),
+        )
+    };
+    let mine = list(&w.owner);
+    assert_eq!(ids_of(mine["page"].as_array().unwrap()), [orphan.as_str(), child.as_str()]);
+    assert_eq!(mine["page"][1]["effectiveFolderId"], l.folder);
+    assert_eq!(mine["page"][0]["effectiveFolderId"], crate::access::UNRESOLVED);
+    let his = list(&l.sam.0);
+    assert_eq!(his["page"], json!([]));
+    assert_eq!(his["isDone"], true);
+    // Search: the child page, and the row by its own pool and its page's; Sam sees none of them.
+    let hits = ids(&l.all(&w.owner, json!({ "q": "numbat" })));
+    assert!(hits.contains(&child) && hits.contains(&row) && !hits.contains(&page), "{hits:?}");
+    let rows = l.all(&w.owner, json!({ "q": "numbat", "type": "row" }));
+    assert_eq!(ids(&rows), [row.clone()]);
+    assert_eq!(rows[0]["docId"], page);
+    assert_eq!(rows[0]["title"], "Numbat");
+    assert_eq!(rows[0]["folderId"], l.folder);
+    assert!(l.all(&l.sam.0, json!({ "q": "numbat" })).is_empty());
+    assert!(l.all(&l.sam.0, json!({ "q": "termites" })).is_empty());
+}
+
 // ------------------------------------------------------------------ the agent API's reads
 
 /// An agent with a workspace key that edits everything, checked in, and its member row.
@@ -518,7 +576,7 @@ fn local_agent_knowledge_wrappers_return_complete_cursor_aliases_and_validate_un
     let search =
         a.read(agent::knowledge_search, json!({ "query": "cobalt", "type": "doc", "project": a.project, "limit": 1 }));
     let search = search.unwrap();
-    assert_eq!(ids(search["results"].as_array().unwrap()), [doc.clone()]);
+    assert_eq!(ids(search["results"].as_array().unwrap()), std::slice::from_ref(&doc));
     // One compact list: each entry's url and revision are its citation.
     assert!(search.get("page").is_none());
     let hit = &search["results"][0];

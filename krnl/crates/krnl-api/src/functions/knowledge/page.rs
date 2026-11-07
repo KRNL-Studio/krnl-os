@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::super::args::{nullable, optional};
-use super::super::js::{js_number, js_slice, truthy};
+use super::super::js::{js_number, truthy};
 use super::super::paging::PageOpts;
 use super::super::{now_ms, str_of};
 use super::search::{decode_cursor, doc_body, encode_cursor, safe_count, shown_status};
@@ -243,7 +243,7 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult
                     None => item.remove("effectiveFolderId"),
                 };
                 let excerpt = markdown_text(&doc_body_or_markdown(doc)?);
-                item.insert("excerpt".into(), json!(js_slice(&excerpt, 160)));
+                item.insert("excerpt".into(), json!(first_units(&excerpt, 160)));
                 item.insert("updatedByLabel".into(), json!(names[&by]));
                 let Some(row) = check(&viewer, doc.clone(), &in_workspace) else { continue };
                 page.push(row.map(|_| Value::Object(item)));
@@ -277,4 +277,12 @@ fn doc_body_or_markdown(doc: &Doc) -> AppResult<String> {
     } else {
         Ok(str_of(doc, "markdown").to_owned())
     }
+}
+
+/// `s.slice(0, n)` in UTF-16 units. A pair cut in half keeps its first half there, which the browser
+/// shows as U+FFFD; a Rust string cannot hold half a pair, so the half is U+FFFD here, as in
+/// krnl-docs `snippet`.
+fn first_units(s: &str, n: usize) -> String {
+    let units: Vec<u16> = s.encode_utf16().take(n).collect();
+    String::from_utf16_lossy(&units)
 }

@@ -106,11 +106,6 @@ fn updated_iso(v: &Map<String, Value>) -> AppResult<Value> {
     Ok(json!(iso(v.get("updatedAt").and_then(Value::as_f64).unwrap_or(f64::NAN))?))
 }
 
-/// The member an agent's answer is shown to, and the answer.
-fn shown(me: &Doc, v: Value) -> Visible<Value> {
-    check(&viewer_for(me), me.clone(), &in_workspace).map(|m| m.map(|_| v)).unwrap_or_else(Visible::empty)
-}
-
 /// TS: agentApi.ts:1225 knowledge_search: one compact entry per hit, its url and revision the citation.
 pub fn knowledge_search(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let project = project_for(ctx, r, me, knowledge_text(a, "project", 200, false)?)?;
