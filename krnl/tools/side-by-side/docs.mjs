@@ -2,9 +2,11 @@
    presentation, archiving subpages, and who may read and write, with the refusals.
    Agent and OAuth callers, databaseView blocks, database row and template pages are left out: the
    core marks those paths as unported. Editor typing and its sync API come in a later unit.
-   Before jobs(), docs:get reads metadata, not live content. The guarded write below reads live
-   content without changing it: revision 0 cannot pass after seeding. Either pre-jobs answer may
-   depend on whether that side's seed has already run; jobs() waits for jobs but does not pause them. */
+   Every page is read only after jobs(): docs:create schedules docsNode:seed, which each side runs
+   in the background after answering, so a read before jobs() would race that side's seed (the core
+   usually wins, so docs:get there already shows the seeded markdown, blocks and revision). jobs()
+   waits for jobs but cannot pause them, so today's "Document is being initialized" refusal cannot
+   be reached here without a race; the guarded write below is refused as stale instead. */
 
 import { by, jobs, m, missing, NO_PROJECT, q, signIn, step } from './lib.mjs';
 
@@ -37,11 +39,10 @@ const blocks = () => [
 /** Making workspace, project, filed and child pages, and refusing invalid places. */
 function creating() {
   return [
-    make('docsHome', '  Workspace notes  '),
+    ...seeded('docsHome', '  Workspace notes  '),
     get('docsHome'),
-    // docs:get cannot give the initialisation refusal. This write's authorisation reads content.
+    // The seed wrote revision 1, so a write guarded by revision 0 is refused as stale.
     step('action', 'docs:write', (s) => ({ docId: s.docsHome, markdown: 'Not yet', expectedRevision: 0 })),
-    jobs(),
     ...seeded('docsPage', 'Project notes', (s) => ({ projectId: s.project })),
     m('folders:create', (s) => ({ projectId: s.project, name: 'Page drafts' }), 'docsFolder'),
     ...seeded('docsFiled', 'Filed page', (s) => ({ projectId: s.project, folderId: s.docsFolder })),
