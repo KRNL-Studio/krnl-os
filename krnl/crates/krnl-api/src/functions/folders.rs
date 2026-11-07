@@ -172,7 +172,7 @@ fn with_parent(f: &Doc, parent_id: Option<&str>) -> Doc {
 /// Refuses a change to a project's folders while docs, databases and boards move through it
 /// (lib/moves.ts `assertFoldersSettled`): a folder changed half way would leave what is still to
 /// move in the wrong one.
-fn folders_settled(r: &Read, project_id: &str) -> AppResult<()> {
+pub(super) fn folders_settled(r: &Read, project_id: &str) -> AppResult<()> {
     let project = r.get(Table::Projects, project_id)?;
     if project.is_some_and(|p| truthy(p.get("moving")) || truthy(p.get("movingIn"))) {
         return Err(AppError::app(
@@ -970,13 +970,23 @@ pub fn audience(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    use krnl_store::sign_in::{self, Via};
     use krnl_store::Store;
 
     use super::*;
     use crate::{App, Identity};
 
     fn put(app: &App, table: Table, v: Value) -> String {
-        app.store.write(|w| w.insert(table, fields(v))).unwrap()
+        app.store
+            .write(|w| {
+                let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                let id = w.insert(table, fields(v))?;
+                if let (Table::Users, Some(token)) = (table, token) {
+                    sign_in::bind(w, &token, &id, Via::Ensure)?;
+                }
+                Ok(id)
+            })
+            .unwrap()
     }
 
     /// folders.ts:280 has no test of its own: T4's reportChannel and T5's agent API rely on this order.

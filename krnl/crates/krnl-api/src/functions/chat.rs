@@ -2,14 +2,14 @@
 //! Ports of hub/convex/messages.ts, with the thread bookkeeping of lib/threads.ts, the mention parsing
 //! of lib/mentions.ts and what lib/purge.ts does to one message.
 //!
-//! What posting and editing do for other people (their inbox, agents starting work) is left for the
-//! module's full port, and marked where it would go.
+//! Posting and editing tell the people they reach through lib/notify.ts.
+//! `addressAgents` is left out because `onAgentAddressed` belongs to the runs port.
 //!
 //! The agent API writes through the same member-level helpers as the app (`post_message`, `edit_message`,
 //! `assert_can_write`, `remove_message`, `remove_many_for`), each taking the acting member, so an agent gets
 //! exactly the rules a person gets.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::id::is_id_of;
@@ -18,14 +18,17 @@ use krnl_store::{Doc, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::agent_api::shapes::plain;
 use super::args::{args, id_arg, optional};
+use super::folders::folders_settled;
 use super::js::{js_len, js_number, js_trim, truthy};
+use super::notify::{notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, assert_can_at, device_for, folders_of, in_workspace, is_admin, lets, perms_at, require_member, seen_member,
-    sees_own, viewer_for, widens, Feature, Folders, Level, Place,
+    access, assert_can_at, decider_for, device_for, folders_of, in_workspace, is_admin, lets, perms_at, perms_for,
+    require_member, seen_member, sees_own, unique, viewer_for, widens, Decision, Feature, Folders, Level, Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -39,6 +42,7 @@ pub const FUNCTIONS: Functions = &[
     ("messages:resolve", Run::Mutation(resolve)),
     ("messages:remove", Run::Mutation(remove)),
     ("messages:removeMany", Run::Mutation(remove_many)),
+    ("messages:shareMention", Run::Mutation(share_mention)),
 ];
 
 /// Replies shown at first, and added each time "load earlier replies" is pressed.
@@ -246,20 +250,46 @@ fn can_share(me: &Doc, m: &Doc, channel: &Doc) -> bool {
 #[derive(Default)]
 struct Found {
     mentions: Vec<String>,
+    names: HashMap<String, String>,
     hear: Vec<Doc>,
     not_told: Vec<Value>,
+    sessions: HashMap<String, String>,
+}
+
+// TS: messages.ts:154
+fn session_handle<'b>(body: &'b str, id: &str) -> Option<&'b str> {
+    let prefix = format!("<@{id}>#");
+    body.match_indices(prefix.as_str()).find_map(|(at, matched)| {
+        let after = &body[at + matched.len()..];
+        let n = after.bytes().take(40).take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit()).count();
+        let word_after = after.as_bytes().get(n).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        (n >= 4 && !word_after).then_some(&after[..n])
+    })
 }
 
 fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> AppResult<Found> {
     let folders = folders_of(ctx, w, str_of(me, "workspaceId"))?;
     let mut out = Found::default();
     for raw in mention_ids(body) {
+        if !is_id_of(&raw, Table::Members) {
+            continue;
+        }
         let Some(m) = w.get(Table::Members, &raw)? else { continue };
         if str_of(&m, "workspaceId") != str_of(me, "workspaceId") || truthy(m.get("removed")) {
             continue;
         }
         out.mentions.push(str_of(&m, "_id").to_owned());
-        // An agent mentioned with one of its sessions (`<@id>#7f3a`) reaches that session: left for the agents port.
+        out.names.insert(str_of(&m, "_id").to_owned(), str_of(&m, "name").to_owned());
+        // TS: messages.ts:172. A named session is looked up before an archived agent is passed over.
+        if str_of(&m, "kind") == "agent" {
+            if let Some(handle) = session_handle(body, str_of(&m, "_id")) {
+                if let Some(session) =
+                    unique(w, Table::LiveSessions, &[("agentId", m["_id"].clone()), ("handle", json!(handle))])?
+                {
+                    out.sessions.insert(str_of(&m, "_id").to_owned(), str_of(&session, "_id").to_owned());
+                }
+            }
+        }
         // An archived agent keeps its name in the text and is told nothing.
         if truthy(m.get("archivedAt")) {
             continue;
@@ -271,6 +301,64 @@ fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> App
         }
     }
     Ok(out)
+}
+
+/// The project name, or the channel's name prefixed with #.
+// TS: messages.ts:190
+fn where_of(r: &Read, channel: &Doc) -> AppResult<String> {
+    if let Some(project_id) = channel.get("projectId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        if let Some(name) = r.get(Table::Projects, project_id)?.and_then(|p| p.get("name").cloned()) {
+            if let Some(name) = name.as_str() {
+                return Ok(name.to_owned());
+            }
+        }
+    }
+    Ok(format!("#{}", str_of(channel, "name")))
+}
+
+/// Tell the people a message mentions, once each, and collect who has heard.
+// TS: messages.ts:196
+#[allow(clippy::too_many_arguments, reason = "keeps tellMentioned's arguments and call order")]
+fn tell_mentioned(
+    w: &Write,
+    by: &Doc,
+    message: &Doc,
+    to: &[Doc],
+    where_: &str,
+    preview: &str,
+    told: &mut HashSet<String>,
+    sessions: &HashMap<String, String>,
+) -> AppResult<()> {
+    for x in to {
+        let id = str_of(x, "_id");
+        let session = sessions.get(id);
+        // TS: messages.ts:208. One session may name a different session of the same agent.
+        let sibling = id == str_of(by, "_id")
+            && session.is_some()
+            && session.map(String::as_str) != message.get("sessionId").and_then(Value::as_str);
+        if told.contains(id) && !sibling {
+            continue;
+        }
+        told.insert(id.to_owned());
+        notify(
+            w,
+            &viewer_for(by),
+            id,
+            Notice {
+                workspace_id: str_of(by, "workspaceId").to_owned(),
+                kind: if truthy(message.get("needsReply")) { "question" } else { "mention" },
+                actor_id: Some(str_of(by, "_id").to_owned()),
+                title: format!("{} mentioned you in {where_}", str_of(by, "name")),
+                preview: Some(preview.to_owned()),
+                message_id: Some(str_of(message, "_id").to_owned()),
+                channel_id: Some(str_of(message, "channelId").to_owned()),
+                session_id: session.cloned(),
+                actor_session_id: message.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+                ..Notice::default()
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn push_once(list: &mut Vec<String>, id: &str) {
@@ -471,18 +559,32 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
         None => Vec::new(),
     };
 
-    // Everyone who heard: the sender, and the mentioned who can see the channel. Their inbox entries
-    // (`tellMentioned`) are left for the inbox port; one person alone is never notified of their own post.
-    let mut told = vec![me_id.to_owned()];
-    for m in &found.hear {
-        push_once(&mut told, str_of(m, "_id"));
-    }
+    // TS: messages.ts:313. Read the inserted message after updating the channel and thread.
+    let message = w.get(Table::Messages, &id)?.expect("the inserted message exists");
+    let preview = plain(body, &found.names);
+    let where_ = where_of(w, channel)?;
+    let mut told = HashSet::from([me_id.to_owned()]);
+    tell_mentioned(w, me, &message, &found.hear, &where_, &preview, &mut told, &found.sessions)?;
     let mut nobody_told = false;
     if a.needs_reply == Some(true) && told.len() == 1 {
         let asked = askees(ctx, w, me, channel, &voices, a.run_id.as_deref())?;
         for x in &asked {
-            // Their "asked a question" entry is left for the inbox port.
-            push_once(&mut told, str_of(x, "_id"));
+            told.insert(str_of(x, "_id").to_owned());
+            notify(
+                w,
+                &viewer_for(me),
+                str_of(x, "_id"),
+                Notice {
+                    workspace_id: str_of(me, "workspaceId").to_owned(),
+                    kind: "question",
+                    actor_id: Some(me_id.to_owned()),
+                    title: format!("{} asked a question in {where_}", str_of(me, "name")),
+                    preview: Some(preview.clone()),
+                    message_id: Some(id.clone()),
+                    channel_id: Some(channel_id.to_owned()),
+                    ..Notice::default()
+                },
+            )?;
         }
         nobody_told = asked.is_empty();
         // Say so on the question itself, so it does not sit in the channel as "Needs a reply" for no one.
@@ -490,8 +592,29 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
             w.patch(Table::Messages, &id, fields(json!({ "noOneAsked": true })))?;
         }
     }
-    // Voices not yet told get a "replied in a thread" entry, and agents in `found.hear` start work
-    // (`addressAgents`): both are left for the inbox and agents ports.
+    // TS: messages.ts:337. A mention or question takes precedence over a reply notice.
+    for to in &voices {
+        if told.contains(to) {
+            continue;
+        }
+        notify(
+            w,
+            &viewer_for(me),
+            to,
+            Notice {
+                workspace_id: str_of(me, "workspaceId").to_owned(),
+                kind: "reply",
+                actor_id: Some(me_id.to_owned()),
+                title: format!("{} replied in a thread in {where_}", str_of(me, "name")),
+                preview: Some(preview.clone()),
+                message_id: Some(id.clone()),
+                channel_id: Some(channel_id.to_owned()),
+                ..Notice::default()
+            },
+        )?;
+    }
+    // TS: messages.ts:349 `addressAgents`: agents among `found.hear` start work. Left for T4's runs port
+    // (`onAgentAddressed`), as before this port; they are told in their inbox above.
     Ok(Posted { id, reach: Reach { not_told: found.not_told, nobody_told } })
 }
 
@@ -599,14 +722,136 @@ pub(crate) fn edit_message(ctx: &Ctx, w: &Write, me: &Doc, m: &Doc, channel: &Do
         fields(json!({ "body": clean, "mentions": found.mentions, "editedAt": now_ms() as i64 })),
     )?;
     let before = mentions_of(m);
-    // Telling the newly mentioned (`tellMentioned`) and starting agents among them (`addressAgents`) are left for the inbox and agents ports.
-    let fresh = found.hear.iter().filter(|x| !before.contains(&str_of(x, "_id"))).count();
-    if truthy(m.get("noOneAsked")) && fresh > 0 {
+    let fresh: Vec<Doc> = found.hear.iter().filter(|x| !before.contains(&str_of(x, "_id"))).cloned().collect();
+    // TS: messages.ts:434. Keep the original message's other fields, including its session.
+    let mut message = m.clone();
+    message.insert("body".into(), json!(clean));
+    message.insert("mentions".into(), json!(found.mentions));
+    tell_mentioned(
+        w,
+        me,
+        &message,
+        &fresh,
+        &where_of(w, channel)?,
+        &plain(clean, &found.names),
+        &mut HashSet::from([str_of(me, "_id").to_owned()]),
+        &found.sessions,
+    )?;
+    if truthy(m.get("noOneAsked")) && !fresh.is_empty() {
         w.patch(Table::Messages, id, fields(json!({ "noOneAsked": null })))?;
     }
+    // TS: messages.ts:437 `addressAgents` for the fresh mentions: left for T4's runs port, as in a post.
     let not_told: Vec<Value> =
         found.not_told.into_iter().filter(|x| !before.contains(&x["id"].as_str().unwrap_or_default())).collect();
     Ok(Reach { not_told, nobody_told: false })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareMentionArgs {
+    message_id: String,
+    member_id: String,
+}
+
+/// Let someone a message mentioned into its channel, and tell them about it.
+// TS: messages.ts:521
+pub fn share_mention(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let ShareMentionArgs { message_id, member_id } = args(a)?;
+    id_arg(&message_id, Table::Messages, "messageId")?;
+    id_arg(&member_id, Table::Members, "memberId")?;
+    let Own { m, me, channel } = own(ctx, w, &message_id)?;
+    share_mention_for(ctx, w, &me, &m, &channel, &member_id)?;
+    Ok(Value::Null)
+}
+
+/// Share a mentioned person's channel access, as the app and agent API do, with the decider's say.
+// TS: messages.ts:533
+pub(crate) fn share_mention_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    m: &Doc,
+    channel: &Doc,
+    member_id: &str,
+) -> AppResult<()> {
+    let decider = decider_for(ctx, w, me, Decision::Decide)?;
+    if !is_admin(&decider) {
+        return Err(AppError::app("forbidden", "Only an owner or admin can choose who sees a channel"));
+    }
+    not_archived(channel)?;
+    if is_deleted(m) || !mentions_of(m).contains(&member_id) {
+        return Err(AppError::app("bad_request", "That message does not mention them"));
+    }
+    let target = w
+        .get(Table::Members, member_id)?
+        .filter(|target| str_of(target, "workspaceId") == str_of(me, "workspaceId") && !truthy(target.get("removed")));
+    let target = target.ok_or_else(|| AppError::app("not_found", "That person is not in this workspace"))?;
+    if !can_share(&decider, &target, channel) {
+        return Err(AppError::app(
+            "bad_request",
+            "Only a person can be let into a project’s channel from here. Change their access in Settings instead.",
+        ));
+    }
+    let project_id = str_of(channel, "projectId");
+    if perms_for(ctx, w, &target, Some(project_id))?.chat < Level::View {
+        let grant = unique(w, Table::Grants, &[("memberId", json!(member_id)), ("projectId", json!(project_id))])?;
+        if let Some(grant) = grant {
+            // TS: messages.ts:547. Only chat changes in an existing grant.
+            let mut perms = grant["perms"].as_object().cloned().unwrap_or_default();
+            perms.insert("chat".into(), json!("comment"));
+            w.patch(Table::Grants, str_of(&grant, "_id"), fields(json!({ "perms": perms })))?;
+        } else {
+            w.insert(
+                Table::Grants,
+                fields(json!({ "workspaceId": me["workspaceId"], "memberId": member_id, "projectId": project_id,
+                               "perms": Perms { chat: Level::Comment, ..Perms::NONE } })),
+            )?;
+        }
+    }
+    let mut folder_id = channel.get("folderId").and_then(Value::as_str).map(str::to_owned);
+    // TS: messages.ts:550. Walk upwards through at most 20 folders, changing only those that keep them out.
+    for _ in 0..20 {
+        let Some(id) = folder_id.filter(|id| !id.is_empty()) else { break };
+        let f =
+            w.get(Table::Folders, &id)?.ok_or_else(|| AppError::app("not_found", "That channel’s folder is gone"))?;
+        folder_id = f.get("parentId").and_then(Value::as_str).map(str::to_owned);
+        let Some(restricted_to) = f.get("restrictedTo").and_then(Value::as_array) else { continue };
+        if restricted_to.iter().any(|id| id.as_str() == Some(member_id)) {
+            continue;
+        }
+        if restricted_to.len() >= 500 {
+            return Err(AppError::app("bad_request", format!("{} cannot let in anyone else", str_of(&f, "name"))));
+        }
+        // Opening a folder is changing it, which waits for a move through the project to finish (lib/moves.ts).
+        folders_settled(w, project_id)?;
+        let mut restricted_to = restricted_to.clone();
+        restricted_to.push(json!(member_id));
+        w.patch(Table::Folders, str_of(&f, "_id"), fields(json!({ "restrictedTo": restricted_to })))?;
+    }
+    if let Some(author) = w.get(Table::Members, str_of(m, "authorId"))? {
+        let mut names = HashMap::new();
+        for id in mentions_of(m) {
+            let name = w.get(Table::Members, id)?.and_then(|x| x.get("name").cloned());
+            names.insert(
+                id.to_owned(),
+                name.and_then(|n| n.as_str().map(str::to_owned)).unwrap_or_else(|| "someone".into()),
+            );
+        }
+        tell_mentioned(
+            w,
+            &author,
+            m,
+            &[target],
+            &where_of(w, channel)?,
+            &plain(str_of(m, "body"), &names),
+            &mut HashSet::new(),
+            &HashMap::new(),
+        )?;
+        if truthy(m.get("noOneAsked")) {
+            w.patch(Table::Messages, str_of(m, "_id"), fields(json!({ "noOneAsked": null })))?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -807,6 +1052,7 @@ mod tests {
     //! asked in a run. Rows are put in the store directly, as today's tests set up agents, keys, runs and
     //! folders with `t.run` (folders.security.test.ts, handoffs.test.ts).
 
+    use krnl_store::sign_in::{self, Via};
     use krnl_store::Store;
 
     use super::*;
@@ -840,7 +1086,17 @@ mod tests {
         }
 
         fn put(&self, table: Table, v: Value) -> String {
-            self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
+            self.app
+                .store
+                .write(|w| {
+                    let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                    let id = w.insert(table, fields(v))?;
+                    if let (Table::Users, Some(token)) = (table, token) {
+                        sign_in::bind(w, &token, &id, Via::Ensure)?;
+                    }
+                    Ok(id)
+                })
+                .unwrap()
         }
 
         fn row(&self, table: Table, id: &str) -> Doc {

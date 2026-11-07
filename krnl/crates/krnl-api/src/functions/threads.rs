@@ -1,5 +1,4 @@
-//! hub/convex/threads.test.ts, ported: how `messages:thread` pages a long thread. Not here: its third
-//! test, of who hears a reply, which waits for lib/notify.ts.
+//! hub/convex/threads.test.ts: paging a long thread and telling everyone who has spoken in it.
 
 use krnl_core::Table;
 use serde_json::{json, Value};
@@ -51,4 +50,20 @@ fn earlier_replies_load_a_page_at_a_time_oldest_first_within_the_page() {
     assert_eq!(replies(&all).len(), 250);
     assert_eq!(replies(&all)[0]["message"]["body"], "Reply 0");
     assert_eq!(all["hasEarlier"], false);
+}
+
+// TS: threads.test.ts:62
+#[test]
+fn a_participant_who_first_speaks_after_reply_200_hears_the_next_reply() {
+    let w = World::new("late-thread-participant");
+    let (priya, _) = w.join("priya");
+    let root = w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "Root" }));
+    add_replies(&w, &root, 200, "Early");
+    w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "Late to this", "parentId": root }));
+
+    w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "Next", "parentId": root }));
+    let inbox = w.ok(&priya, "inbox:list", json!({ "workspaceId": w.ws }));
+    let kinds: Vec<&str> = inbox.as_array().unwrap().iter().map(|i| i["n"]["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["reply"]);
+    assert_eq!(inbox[0]["n"]["preview"], "Next");
 }

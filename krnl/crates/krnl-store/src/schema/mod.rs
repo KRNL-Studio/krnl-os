@@ -52,9 +52,7 @@ macro_rules! key {
 /// The triggers call `krnl_search_lexemes`, which every connection has (`search::register`). An update
 /// that leaves the field's JSON as it was leaves its words alone: the same JSON is the same text.
 // Laid out by hand, a statement to a few lines: rustfmt would put each piece on a line of its own.
-// Only the store's tests use it so far; each module that declares a search index will.
 #[rustfmt::skip]
-#[cfg_attr(not(test), allow(unused_macros))]
 macro_rules! search {
     ($table:literal, $name:literal, $field:literal) => {
         concat!(
@@ -84,17 +82,22 @@ macro_rules! search {
 
 mod access;
 mod agent_api;
+mod agent_sessions;
 mod client_errors;
+mod device_sign_ins;
+mod docs;
 mod history;
 mod import;
 mod inbox;
 mod issue_views;
 mod keys;
 mod live_sessions;
+mod mcp_oauth;
 mod projects;
 mod rooms;
 mod run_limits;
 mod run_refusals;
+mod runs;
 mod scheduler;
 #[cfg(test)]
 mod search_test;
@@ -141,6 +144,11 @@ pub static SCHEMAS: &[&Schema] = &[
     &keys::SCHEMA,
     &rooms::SCHEMA,
     &storage::SCHEMA,
+    &agent_sessions::SCHEMA,
+    &runs::SCHEMA,
+    &mcp_oauth::SCHEMA,
+    &device_sign_ins::SCHEMA,
+    &docs::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];
@@ -153,6 +161,12 @@ pub fn indexes() -> impl Iterator<Item = &'static Index> {
 /// Every search index, each beside the schema of the module that declares it, whose migrations
 /// make its words table with `search!`. A module adds one line.
 pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
+    (&history::SCHEMA, &history::TEXT),
+    (&history::SCHEMA, &history::LABELS),
+    (&history::SCHEMA, &history::ITEMS),
+    (&docs::SCHEMA, &docs::MARKDOWN),
+    (&docs::SCHEMA, &docs::TAIL),
+    (&docs::SCHEMA, &docs::TITLE),
     #[cfg(test)]
     (&search_test::SCHEMA, &search_test::BODY),
 ];

@@ -154,9 +154,13 @@ pub fn dispatch(app: &App, d: &Dispatch) -> Reply {
 fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     let (token_hash, action) = (d.token_hash, d.action);
     // An agent acting through an OAuth connection: the connection must still be live for every call.
-    // The store keeps no OAuth connections yet (mcpOAuth's port brings them), so none is.
-    if d.grant_token_hash.is_some() {
-        return Ok(refused("forbidden", REVOKED_CONNECTION, 403));
+    if let Some(grant) = d.grant_token_hash {
+        match app.store.read(|r| Ok(super::mcp_oauth::agent_grant_live(r, grant, token_hash))) {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Ok(refused("forbidden", REVOKED_CONNECTION, 403)),
+            Ok(Err(e)) => return Err(reply_of(e)),
+            Err(e) => return Err(reply_of(AppError::Internal(e))),
+        }
     }
     // A misspelt field is refused before anything is done, never ignored (KOB-69).
     if let Some(tool) = tool_of(action) {

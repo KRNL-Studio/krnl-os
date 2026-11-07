@@ -34,10 +34,18 @@ macro_rules! tables {
 tables! {
     ScheduledFunctions = 20002 => "_scheduled_functions",
     Storage = 540 => "_storage",
+    AgentSessions = 10102 => "agentSessions",
     AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
     Channels = 10004 => "channels",
     ClientErrors = 10200 => "clientErrors",
+    DeviceSignIns = 41000 => "deviceSignIns",
+    DocEdits = 10160 => "docEdits",
+    DocLinks = 10104 => "docLinks",
+    DocRevisions = 10103 => "docRevisions",
+    // A doc's content as Yjs updates (krnl-docs `yjs`). Today's backend has no such table; the
+    // numbers from 40000 are for tables only the core has, so none is ever a number the hub gives.
+    DocUpdates = 40001 => "docUpdates",
     Docs = 10005 => "docs",
     ErrorDigests = 10201 => "errorDigests",
     Folders = 10100 => "folders",
@@ -51,6 +59,8 @@ tables! {
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",
+    McpGrants = 10106 => "mcpGrants",
+    McpTokens = 10108 => "mcpTokens",
     Members = 10009 => "members",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
@@ -71,6 +81,7 @@ impl Table {
         !matches!(
             self,
             Table::ScheduledFunctions
+                | Table::DeviceSignIns
                 | Table::ErrorDigests
                 | Table::HistoryItems
                 | Table::HistoryMessages
@@ -85,9 +96,10 @@ impl Table {
 
     /// Whether its rows stay on this device: never in the change log, so never sent to another
     /// device, and never taken from one. The functions this device has scheduled are its own to run:
-    /// a copy on a second device would run each of them twice.
+    /// a copy on a second device would run each of them twice. Who this device signs in as is its
+    /// own choice too: a row from another device must never change it.
     pub fn is_local(self) -> bool {
-        matches!(self, Table::ScheduledFunctions)
+        matches!(self, Table::ScheduledFunctions | Table::DeviceSignIns)
     }
 
     pub fn number(self) -> u32 {

@@ -11,6 +11,7 @@ krnl-core.workspace = true
 krnl-store.workspace = true
 krnl-keys.workspace = true
 krnl-mcp.workspace = true
+krnl-docs.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
