@@ -744,18 +744,33 @@ fn get_snapshot(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(seen.map(|()| answer))
 }
 
+/// The version of today's newest snapshot of a page whose version is `latest`. Today takes a
+/// snapshot of every change as it is made, except typing, whose snapshot waits for it to settle. So
+/// while typing waits, the newest snapshot is where that typing began (its docEdits row's
+/// fromVersion); otherwise it is the live page.
+fn newest_snapshot(r: &Read, id: &str, latest: i64) -> AppResult<f64> {
+    let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", id);
+    Ok(take_rows(r.walk(&range, Order::Asc, None)?, usize::MAX)
+        .iter()
+        .filter_map(|edit| edit.get("fromVersion").and_then(Value::as_f64))
+        .fold(latest as f64, f64::min))
+}
+
+/// TS: the component's getSteps, with the newest snapshot's version that its retention needs.
+fn steps_after(r: &Read, id: &str, after: f64) -> AppResult<(Vec<String>, Vec<Value>)> {
+    let snapshot = match doc_content::latest_version(r, id)? {
+        Some(latest) => newest_snapshot(r, id, latest)?,
+        None => f64::NEG_INFINITY,
+    };
+    doc_content::steps_after(r, id, after, snapshot)
+}
+
 /// Today's newest snapshot at or before `version`. Today keeps the original snapshot and the newest
-/// one (submitSnapshot with pruneSnapshots), and takes a snapshot of every change as it is made,
-/// except typing, whose snapshot waits for it to settle. So while typing waits, the newest snapshot
-/// is where that typing began (its docEdits row's fromVersion); otherwise it is the live page.
+/// one (submitSnapshot with pruneSnapshots).
 fn snapshot_at(r: &Read, id: &str, version: Option<f64>) -> AppResult<Value> {
     let none = || Ok(json!({ "content": null }));
     let Some(latest) = doc_content::latest_version(r, id)? else { return none() };
-    let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", id);
-    let newest = take_rows(r.walk(&range, Order::Asc, None)?, usize::MAX)
-        .iter()
-        .filter_map(|edit| edit.get("fromVersion").and_then(Value::as_f64))
-        .fold(latest as f64, f64::min);
+    let newest = newest_snapshot(r, id, latest)?;
     let target = match version {
         Some(version) if version < newest => match doc_content::first_version(r, id)? {
             Some(first) if first as f64 <= version => first as f64,
@@ -794,7 +809,7 @@ struct StepsArgs {
 fn get_steps(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: StepsArgs = args(a)?;
     let seen = check_read(ctx, r, &a.id)?;
-    let (steps, client_ids) = doc_content::steps_after(r, &a.id, a.version)?;
+    let (steps, client_ids) = steps_after(r, &a.id, a.version)?;
     let version = js_number(a.version + steps.len() as f64);
     Ok(seen.map(|()| json!({ "steps": steps, "clientIds": client_ids, "version": version })))
 }
@@ -848,7 +863,7 @@ fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(AppError::app("conflict", "Invalid document step version"));
     }
     if a.version < live.version as f64 {
-        let (steps, client_ids) = doc_content::steps_after(w, &a.id, a.version)?;
+        let (steps, client_ids) = steps_after(w, &a.id, a.version)?;
         return Ok(json!({ "status": "needs-rebase", "steps": steps, "clientIds": client_ids }));
     }
     accept_typing(ctx, w, &allowed.doc, &allowed.me, live, &a.steps, &a.client_id)?;

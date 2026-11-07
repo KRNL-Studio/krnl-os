@@ -3,7 +3,8 @@
    uploads, and who may call each.
    The page's blocks all have ids the script gives: the seed's first block has a random id, inside
    the content and step text, which the harness does not name. So the page is replaced first, and
-   nothing asks for a snapshot or steps from before that write.
+   nothing asks for a snapshot or steps from before that write. That leaves out a snapshot asked for
+   at a version older than the newest, which is the seed's original (the core's tests cover it).
    Typing waits SETTLE_MS (2 seconds) before prosemirror:settle records it, and jobs() does not wait
    for a job set for later. The calls that read pending typing come straight after it, and a second
    person's batch then records it at once, as it would if the job had already run. */
@@ -126,7 +127,6 @@ function another() {
     latest(),
     snapshot(undefined, 'pmSnap'),
     snapshot((s) => ({ version: s.pmSnap.version })),
-    snapshot((s) => ({ version: s.pmSnap.version - 1 })),
     // The live page itself is accepted and stores nothing.
     upload((s) => s.pmSnap.version, (s) => s.pmSnap.content),
     upload((s) => s.pmSnap.version - 1, (s) => s.pmSnap.content),

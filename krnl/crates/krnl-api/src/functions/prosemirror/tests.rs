@@ -311,6 +311,24 @@ fn snapshot_uploads_cannot_replace_accepted_content_or_advance_the_live_version(
     assert_eq!(read(&w, &id), after);
 }
 
+fn backdate_content(w: &World, id: &str, age: f64) {
+    w.app
+        .store
+        .write(|t| {
+            let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", id);
+            for update in take_rows(t.walk(&range, Order::Asc, None)?, usize::MAX) {
+                let sql = "update docUpdates set created = created - ?1 where id = ?2";
+                t.conn().execute(sql, krnl_store::rusqlite::params![age, str_of(&update, "_id")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn missing_steps(result: AppResult<Value>) -> bool {
+    matches!(result, Err(AppError::Internal(e)) if e.to_string().starts_with("Missing steps"))
+}
+
 // TS: documentEditing.test.ts:487. Today's test moves the clock 15 days on before the last write;
 // here the page's rows are moved 15 days back, which is the same to the retention rule.
 #[test]
@@ -322,28 +340,52 @@ fn steps_past_the_retention_window_are_dropped_once_a_newer_edit_lands() {
     }
     let steps = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 }));
     assert!(steps["steps"].is_array());
-    w.app
-        .store
-        .write(|t| {
-            let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", id.as_str());
-            for update in take_rows(t.walk(&range, Order::Asc, None)?, usize::MAX) {
-                let sql = "update docUpdates set created = created - ?1 where id = ?2";
-                t.conn().execute(sql, krnl_store::rusqlite::params![15.0 * DAY, str_of(&update, "_id")])?;
-            }
-            Ok(())
-        })
-        .unwrap();
+    backdate_content(&w, &id, 15.0 * DAY);
     // Steps are kept until a newer change lands, however old they are.
     assert!(w.call(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 })).is_ok());
     let current = read(&w, &id);
     write(&w, &id, json!({ "markdown": "Much later", "expectedRevision": current["revision"] })).unwrap();
-    let missing = w.call(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 })).unwrap_err();
-    assert!(matches!(&missing, AppError::Internal(e) if e.to_string().starts_with("Missing steps")), "{missing}");
+    assert!(missing_steps(w.call(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 }))));
     assert!(read(&w, &id)["markdown"].as_str().unwrap().contains("Much later"));
     // The newest change's own steps are still there.
     let latest = read(&w, &id)["baseVersion"].as_i64().unwrap();
     let last = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": latest - 1 }));
     assert_eq!((last["steps"].as_array().unwrap().len(), &last["clientIds"]), (1, &json!(["agent"])));
+}
+
+// review-330 finding 4: typing is snapshotted once it settles, and only then does today's
+// deleteSteps run, so old steps stay readable while it waits.
+#[test]
+fn old_steps_go_only_once_newer_typing_settles() {
+    let (w, id) = editing("editing-retention-typing");
+    backdate_content(&w, &id, 15.0 * DAY);
+    type_as(&w, &w.owner, &id, "Typed much later", &[]).unwrap();
+    let pending = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 }));
+    assert_eq!(pending["steps"].as_array().unwrap().len(), 2);
+    finish(&w);
+    assert!(missing_steps(w.call(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": 1 }))));
+    let version = read(&w, &id)["baseVersion"].as_i64().unwrap();
+    let typed = w.ok(&w.owner, "prosemirror:getSteps", json!({ "id": id, "version": version - 1 }));
+    assert_eq!(typed["clientIds"], json!(["editor"]));
+}
+
+// review-330 finding 1 (KOB-365): content the Yjs encoding would change is refused, not stored
+// changed, so an editor replaying its accepted steps never holds a page the store does not.
+#[test]
+fn typing_that_the_yjs_encoding_would_change_is_refused_and_stores_nothing() {
+    let (w, id) = typing("typing-lossy");
+    let (_, version) = live(&w, &w.owner, &id);
+    let mention =
+        json!({ "type": "mention", "attrs": { "memberId": w.me, "name": "Rohit" }, "marks": [{ "type": "bold" }] });
+    let block = json!({ "type": "blockContainer", "attrs": { "id": "bold" },
+                        "content": [{ "type": "paragraph", "content": [mention] }] });
+    let step = json!({ "stepType": "replace", "from": 1, "to": 1, "slice": { "content": [block] } }).to_string();
+    let a = json!({ "id": id, "version": version, "clientId": "editor", "steps": [step] });
+    let refused = w.call(&w.owner, "prosemirror:submitSteps", a).unwrap_err();
+    assert!(matches!(refused, AppError::Unported(_)), "{refused}");
+    assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": id })), json!(version));
+    let edits = w.app.store.read(|r| Ok(r.count(Table::DocEdits, &[("docId", json!(id))])?)).unwrap();
+    assert_eq!(edits, 0);
 }
 
 // TS: documentEditing.test.ts:502

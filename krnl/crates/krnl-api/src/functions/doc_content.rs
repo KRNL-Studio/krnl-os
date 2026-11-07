@@ -159,18 +159,24 @@ struct Delta {
 ///
 /// Today, every snapshot after a change also deletes the deltas made more than STEP_RETENTION_MS
 /// before it (prosemirror.ts:242 deleteSteps). Rows are never deleted here, since they are the
-/// content, so a row's steps count as deleted once the page's newest row is that much newer than
-/// it. Each change snapshots in its own transaction, or once its typing settles (SETTLE_MS later),
-/// so the newest row's time stands for the newest snapshot's.
-fn deltas(doc_id: &str, rows: &[Doc]) -> AppResult<Vec<Delta>> {
+/// content, so a row's steps count as deleted once the newest snapshot's row is that much newer
+/// than it. `snapshot` is the newest snapshot's version: every change is snapshotted in its own
+/// transaction, except typing, which is snapshotted once it settles (SETTLE_MS later), so the row
+/// that reaches that version stands for the snapshot's time.
+fn deltas(doc_id: &str, rows: &[Doc], snapshot: f64) -> AppResult<Vec<Delta>> {
     let created = |row: &Doc| row.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0);
-    let cutoff = rows.last().map_or(f64::NEG_INFINITY, |row| created(row) - STEP_RETENTION_MS);
-    let mut out = Vec::new();
     let mut end = 0i64;
+    let mut ends = Vec::with_capacity(rows.len());
     for row in rows {
-        let count = steps_of(doc_id, row)?;
-        end += count;
+        end += steps_of(doc_id, row)?;
+        ends.push(end);
+    }
+    let newest = rows.iter().zip(&ends).filter(|(_, end)| **end as f64 <= snapshot).map(|(row, _)| created(row)).last();
+    let cutoff = newest.map_or(f64::NEG_INFINITY, |at| at - STEP_RETENTION_MS);
+    let mut out = Vec::new();
+    for (row, end) in rows.iter().zip(ends) {
         let Some(json) = row.get("stepJson") else { continue };
+        let count = steps_of(doc_id, row)?;
         let steps = json
             .as_array()
             .and_then(|items| items.iter().map(|s| s.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
@@ -191,11 +197,12 @@ fn deltas(doc_id: &str, rows: &[Doc]) -> AppResult<Vec<Delta>> {
 
 /// TS: the component's getSteps (lib.ts:219) and fetchSteps (lib.ts:155) with no target version:
 /// the steps after `after`, each with the client id that sent it, from at most MAX_DELTA_FETCH
-/// changes. Steps that are no longer kept are a plain error, "Missing steps", as today.
-pub(crate) fn steps_after(r: &Read, doc_id: &str, after: f64) -> AppResult<(Vec<String>, Vec<Value>)> {
+/// changes. Steps that are no longer kept are a plain error, "Missing steps", as today. `snapshot`
+/// is the version of the page's newest snapshot (see `deltas`).
+pub(crate) fn steps_after(r: &Read, doc_id: &str, after: f64, snapshot: f64) -> AppResult<(Vec<String>, Vec<Value>)> {
     let rows = rows(r, doc_id)?;
     let mut deltas: Vec<Delta> =
-        deltas(doc_id, &rows)?.into_iter().filter(|d| d.end as f64 > after).take(MAX_DELTA_FETCH).collect();
+        deltas(doc_id, &rows, snapshot)?.into_iter().filter(|d| d.end as f64 > after).take(MAX_DELTA_FETCH).collect();
     if let Some(first) = deltas.first_mut() {
         let start = (first.end - first.steps.len() as i64) as f64;
         if start > after {
@@ -267,6 +274,13 @@ fn insert(
         None => (YDoc::new(client_id()), Mapping::default(), 0),
     };
     let update = ydoc.write(doc, &mut mapping);
+    // review-330 finding 1: y-prosemirror's encoding keeps no marks on nodes other than text and
+    // leaves out attributes set to null (KOB-365). Stored anyway, the page would read back changed,
+    // and an editor that replays the accepted steps would hold a page the store does not. Until the
+    // encoding keeps them, such content is refused and nothing is written.
+    if !reads_back(&ydoc, doc) {
+        krnl_core::unported!("storing marks on inline nodes or null attributes (KOB-365)");
+    }
     let update = base64::engine::general_purpose::STANDARD.encode(update);
     let mut row = fields(json!({ "docId": doc_id, "workspaceId": workspace_id, "update": update, "steps": steps }));
     if let Some((sent, client_id)) = sent {
@@ -283,6 +297,11 @@ pub(crate) fn round_trips(doc: &Node) -> bool {
     let ydoc = YDoc::new(client_id());
     let mut mapping = Mapping::default();
     let _ = ydoc.write(doc, &mut mapping);
+    reads_back(&ydoc, doc)
+}
+
+/// Whether `ydoc` reads as `doc`.
+fn reads_back(ydoc: &YDoc, doc: &Node) -> bool {
     // TS: hub/convex/prosemirror.ts:82 liveDocument checks the final document.
     match check_document(ydoc.read().doc) {
         Ok(read) => read.to_json_string() == doc.to_json_string(),
