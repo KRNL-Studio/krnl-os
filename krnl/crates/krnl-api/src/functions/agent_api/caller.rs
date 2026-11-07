@@ -46,7 +46,7 @@ fn id(d: &Doc) -> &str {
 }
 
 /// `m.agent?.keyId`.
-fn key_id_of(m: &Doc) -> Option<&Value> {
+pub(crate) fn key_id_of(m: &Doc) -> Option<&Value> {
     m.get("agent").and_then(|a| a.get("keyId"))
 }
 

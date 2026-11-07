@@ -19,8 +19,11 @@ on:
       - 'krnl/**'
       - 'hub/**'
       - '.github/workflows/krnl-smoke.yml'
-  # The Mac run on demand, at a track's milestone: Actions, Desktop smoke, Run workflow.
+  # The Mac run on demand, at a track's milestone: Actions, Desktop smoke, Run workflow. And once a
+  # night on main (02:30 IST), instead of after every merge.
   workflow_dispatch:
+  schedule:
+    - cron: '0 21 * * *'
 
 permissions:
   contents: read
@@ -121,14 +124,15 @@ jobs:
   mac:
     name: desktop smoke (mac)
     needs: changes
-    # !cancelled(): run although `changes` was skipped, as it is on main and on demand.
+    # !cancelled(): run although `changes` was skipped, as it is at night and on demand. Not after
+    # each merge to main: Mac minutes are the dear ones.
     if: >-
       !cancelled() && (
-      github.event_name != 'pull_request' ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       (github.event.action != 'labeled' && needs.changes.outputs.mac == 'true') ||
       (contains(github.event.pull_request.labels.*.name, 'mac smoke') &&
       (github.event.action != 'labeled' || github.event.label.name == 'mac smoke')))
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     defaults:
       run:
         working-directory: krnl
