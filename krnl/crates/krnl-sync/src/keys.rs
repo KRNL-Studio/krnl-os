@@ -194,7 +194,7 @@ pub fn unwrap_key(r: &KeyRecord, device: &DeviceKeys) -> Result<Option<(Scope, S
 ///   device holds it on one of them, and no removed device holds it. Fresh means a current owner's
 ///   or admin's device made it for a log that already held the removal of every device removed
 ///   now: however incomplete this device's records are, no device removed so far was meant to get
-///   it.
+///   it, or got it passed on.
 pub struct KeyView {
     keys: BTreeMap<(Scope, KeyId), KeyFacts>,
     /// Records that count and seal a key to this device.
@@ -281,10 +281,12 @@ impl KeyView {
     }
 }
 
-/// Whether the log at `then` already held the removal of every device removed `now`, or did not
-/// know the device yet. Removing a person removes each of their devices, so this covers people too.
+/// Whether the log at `then` already held the removal of every device removed `now`. A device the
+/// log did not know yet does not pass: any member's device passes keys on to devices let in later,
+/// so a key made before a device came may have reached it, and this device may lack the record
+/// that shows so. Removing a person removes each of their devices, so this covers people too.
 fn held_every_removal(now: &State, then: &State) -> bool {
-    now.devices.iter().filter(|(_, d)| d.removed).all(|(id, _)| then.devices.get(id).is_none_or(|d| d.removed))
+    now.devices.iter().filter(|(_, d)| d.removed).all(|(id, _)| then.devices.get(id).is_some_and(|d| d.removed))
 }
 
 fn usable(facts: &KeyFacts, state: &State) -> bool {

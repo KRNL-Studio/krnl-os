@@ -211,8 +211,9 @@ pub fn open(batch: &Batch, state: &State, key_for: impl Fn(&KeyId) -> Option<Sco
 #[cfg(test)]
 mod tests {
     use super::*;
-    use krnl_identity::log::testkit::{person, Log};
-    use krnl_identity::Role;
+    use krnl_identity::log::genesis;
+    use krnl_identity::log::testkit::{card, person, Log};
+    use krnl_identity::{Origin, Role};
 
     /// An owner and a member, each on one device, and batches from the member's device that claim
     /// the owner's name or clock, or break the one written form.
@@ -285,6 +286,72 @@ mod tests {
                 Err(Refusal::Never(why)) => assert_eq!(why, expect),
                 other => panic!("{expect}: got through: {:?}", other.err()),
             }
+        }
+    }
+
+    /// Only the first device sends imported readings, in order per clock, and no device recreates the workspace row.
+    #[test]
+    fn the_first_device_alone_sends_the_rows_moved_in() {
+        const X: u64 = 0x1111_2222_3333_4444;
+        let owner = person("Rohit");
+        let member = person("Alex");
+        let w = krnl_core::new_id(krnl_core::Table::Workspaces);
+        let g =
+            genesis("KRNL", &owner.keys, owner.name, card(&owner), 0, None, Some(Origin { row: w.clone(), clock: X }));
+        let mut log = Log { ws: WorkspaceId(g.hash()), entries: vec![g] };
+        log.admit(&owner, &member, Role::Member);
+        let state = log.state();
+        let owner_clock = state.devices[&owner.device.id()].card.clock;
+        let member_clock = state.devices[&member.device.id()].card.clock;
+        let key = ScopeKey::create(1);
+        let op = |clock, millis, field: &str| Op {
+            hlc: krnl_core::Hlc { millis, counter: 0, device: clock }.encode(),
+            table: krnl_core::Table::Workspaces.number(),
+            id: w.clone(),
+            field: field.into(),
+            value: Some(if field == "_creationTime" { serde_json::json!(1) } else { serde_json::json!("KRNL") }),
+        };
+        let header = |state: &State, author| BatchHeader {
+            workspace: state.workspace,
+            scope: Scope::Workspace,
+            author,
+            seq: 1,
+            prev: None,
+            key: key.id,
+            log_heads: state.heads.clone(),
+            salt: [7; 32],
+        };
+
+        let honest = Batch::seal(
+            &header(&state, owner.device.id()),
+            &[op(X, 5, "_creationTime"), op(owner_clock, 3, "name"), op(X, 6, "name")],
+            &key,
+            &owner.device,
+        )
+        .unwrap();
+        if let Err(why) = open(&honest, &state, |_| Some(key.clone())) {
+            panic!("rising readings in each permitted clock must open: {why}");
+        }
+
+        for (author, ops, expect) in [
+            (&owner.device, vec![op(X, 6, "name"), op(X, 5, "name")], "changes whose clock readings do not rise"),
+            (&member.device, vec![op(X, 5, "name")], "a change stamped with another device's clock"),
+            (&owner.device, vec![op(owner_clock, 5, "_creationTime")], "a second creation of the workspace's row"),
+            (&member.device, vec![op(member_clock, 5, "_creationTime")], "a second creation of the workspace's row"),
+        ] {
+            let batch = Batch::seal(&header(&state, author.id()), &ops, &key, author).unwrap();
+            match open(&batch, &state, |_| Some(key.clone())) {
+                Err(Refusal::Never(why)) => assert_eq!(why, expect),
+                other => panic!("{expect}: got {:?}", other.err()),
+            }
+        }
+
+        let without_origin = Log::new(&owner).state();
+        let batch =
+            Batch::seal(&header(&without_origin, owner.device.id()), &[op(X, 5, "name")], &key, &owner.device).unwrap();
+        match open(&batch, &without_origin, |_| Some(key.clone())) {
+            Err(Refusal::Never(why)) => assert_eq!(why, "a change stamped with another device's clock"),
+            other => panic!("an unclaimed import clock must be refused: got {:?}", other.err()),
         }
     }
 }

@@ -60,7 +60,7 @@ impl InviteLink {
         // Sized once, so the text is never moved to a larger buffer, leaving a copy behind.
         let mut text = Zeroizing::new(String::with_capacity(PREFIX.len() + bytes.len().div_ceil(3) * 4));
         text.push_str(PREFIX);
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(&*bytes, &mut *text);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(&*bytes, &mut text);
         text
     }
 
