@@ -218,7 +218,7 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
     let mut out = Scopes::default();
     for (s, tables) in scopes {
         for t in tables {
-            out.add(s.clone(), crate::functions::table_name(&t));
+            out.add(s.clone(), t);
         }
     }
     Ok(Some((serde_json::from_str(&result).map_err(|e| AppError::Internal(e.into()))?, out)))
@@ -226,7 +226,8 @@ fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Val
 
 fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyhow::Result<()> {
     let scopes = w.writes();
-    let writes: BTreeMap<&String, Vec<&str>> = scopes.0.iter().map(|(s, t)| (s, t.iter().copied().collect())).collect();
+    let writes: BTreeMap<&String, Vec<&str>> =
+        scopes.0.iter().map(|(s, t)| (s, t.iter().map(String::as_str).collect())).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as f64;
     w.conn().execute(
         "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, ?4, ?5, ?6)",
