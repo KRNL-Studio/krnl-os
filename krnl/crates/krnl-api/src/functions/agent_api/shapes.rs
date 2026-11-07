@@ -16,9 +16,6 @@ use crate::functions::js::{js_len, js_slice, truthy};
 use crate::functions::people::mention_ids;
 use crate::functions::{now_ms, str_of};
 
-/// shared/claims.ts: a claim lasts this long after its holder was last heard from.
-const CLAIM_LAPSE_MS: f64 = 30.0 * 60_000.0;
-
 fn id(d: &Doc) -> &str {
     str_of(d, "_id")
 }
@@ -316,39 +313,10 @@ pub fn has_checklist(i: &Doc) -> bool {
     !checklist_of(i.get("description").and_then(Value::as_str)).is_empty()
 }
 
-/// When a claim lapses. In the past for a holder who has left, been archived or whose session has
-/// gone. TS: lib/claims.ts:19 claimLapsesAt
-fn claim_lapses_at(r: &Read, claim: &Value) -> AppResult<f64> {
-    let at = claim.get("at").and_then(Value::as_f64).unwrap_or(f64::NAN);
-    let holder = match claim.get("memberId").and_then(Value::as_str) {
-        Some(m) => r.get(Table::Members, m)?,
-        None => None,
-    };
-    let Some(_) = holder.filter(|h| !truthy(h.get("removed")) && !truthy(h.get("archivedAt"))) else { return Ok(at) };
-    let mut heard = at;
-    if truthy(claim.get("sessionId")) {
-        // The session's last call, from `liveSessions`: T4 adds that table and its writers come with it.
-        krnl_core::unported!("lib/claims:claimLapsesAt for a session's claim");
-    } else if let Some(run_id) = claim.get("runId").and_then(Value::as_str).filter(|r| !r.is_empty()) {
-        let Some(run) = r.get(Table::Runs, run_id)? else { return Ok(at) };
-        if let Some(ended) = run.get("endedAt").filter(|e| !e.is_null()) {
-            return Ok(at.max(ended.as_f64().unwrap_or(f64::NAN)));
-        }
-        heard = heard.max(number(&run, "heartbeatAt").unwrap_or(0.0));
-    } else {
-        let member = claim.get("memberId").cloned().unwrap_or(Value::Null);
-        let status = crate::access::unique(r, Table::AgentStatus, &[("memberId", member)])?;
-        if let Some(alone) = status.as_ref().and_then(|s| number(s, "aloneAt")).filter(|a| *a != 0.0) {
-            heard = heard.max(alone);
-        }
-    }
-    Ok(heard + CLAIM_LAPSE_MS)
-}
-
 /// Who holds an issue's claim and when it lapses (KOB-14). TS: agentApi.ts:632 claimOut, with
 /// lib/claims.ts claimHolder
 fn claim_out(r: &Read, claim: &Value) -> AppResult<Value> {
-    let lapses_at = claim_lapses_at(r, claim)?;
+    let lapses_at = crate::functions::claims::lapses_at(r, claim)?;
     let holder = match claim.get("memberId").and_then(Value::as_str) {
         Some(m) => r.get(Table::Members, m)?,
         None => None,

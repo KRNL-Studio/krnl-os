@@ -10,6 +10,8 @@ pub mod presence;
 pub mod realtime;
 pub mod rpc;
 pub mod scheduler;
+mod side_by_side;
+pub mod storage;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,6 +111,8 @@ pub struct App {
     pub(crate) errors: functions::client_errors::Reporting,
     /// Runs the functions scheduled for later (`scheduler`).
     pub(crate) scheduler: scheduler::Scheduler,
+    /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
+    pub(crate) stored_total: storage::StoredTotal,
 }
 
 impl App {
@@ -129,6 +133,7 @@ impl App {
             started: std::time::Instant::now(),
             errors: Default::default(),
             scheduler: Default::default(),
+            stored_total: Default::default(),
         }
     }
 }
@@ -328,10 +333,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
         .route("/api/client-error", post(functions::client_errors::handle))
+        // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
+        .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
+        .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
+        .merge(side_by_side::router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .with_state(app)
@@ -408,7 +417,12 @@ mod tests {
     async fn served(name: &str) -> Served {
         let app = Arc::new(app(name));
         let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
-        app.store.write(|w| w.insert(krnl_core::Table::Users, me)).unwrap();
+        app.store
+            .write(|w| {
+                let user = w.insert(krnl_core::Table::Users, me)?;
+                krnl_store::sign_in::bind(w, "local|me", &user, krnl_store::sign_in::Via::Ensure)
+            })
+            .unwrap();
         let (port, task) = serve(app.clone(), 0).await.unwrap();
         Served { app, port, task }
     }
@@ -469,6 +483,7 @@ mod tests {
                     krnl_core::Table::Users,
                     functions::fields(json!({ "tokenIdentifier": "test|bea", "name": "Bea" })),
                 )?;
+                krnl_store::sign_in::bind(w, "test|bea", &bea, krnl_store::sign_in::Via::Ensure)?;
                 let ws = w.insert(
                     krnl_core::Table::Workspaces,
                     functions::fields(json!({ "name": "Bea's", "color": "#000", "createdBy": bea })),

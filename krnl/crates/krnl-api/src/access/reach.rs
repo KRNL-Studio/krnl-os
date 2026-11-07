@@ -293,7 +293,9 @@ impl Access<'_> {
             }
         }
         if text(n, "boardId").is_some() {
-            unported!("seesNotice for a board");
+            // The store has no boards table until T7 (KOB-187), so the board is never here, and
+            // TS's `if (!b ...) return false` hides the item. T7 replaces this with the board check.
+            return Ok(false);
         }
         Ok(true)
     }

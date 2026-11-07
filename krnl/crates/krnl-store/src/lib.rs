@@ -12,13 +12,16 @@
 //! sends between devices.
 //!
 //! Listings walk rows with equal fields in creation order (`Read::scan`), or along a Convex index in
-//! its own order (`Read::walk`, `index`).
+//! its own order (`Read::walk`, `index`), or a search index's matches best first (`Read::search`,
+//! `search`).
 
 mod docs;
 mod index;
 mod numbers;
 mod ops;
 mod schema;
+mod search;
+pub mod sign_in;
 pub mod track;
 
 use std::cell::RefCell;
@@ -34,17 +37,33 @@ pub use docs::{Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
 pub use rusqlite;
+pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};
 pub use track::Scopes;
 
 /// A read-only snapshot of the database.
 pub struct Read<'c> {
     conn: &'c Connection,
     reads: RefCell<Scopes>,
+    /// The first error a walk met (a row it could not load), which ended that walk. The read or
+    /// write then fails with it, so nothing acts on a walk that stopped short (`Tracked`).
+    broken: RefCell<Option<anyhow::Error>>,
 }
 
 impl<'c> Read<'c> {
+    fn new(conn: &'c Connection) -> Read<'c> {
+        Read { conn, reads: RefCell::default(), broken: RefCell::default() }
+    }
+
     pub fn conn(&self) -> &Connection {
         self.conn
+    }
+
+    /// Keeps the first error a walk met; later ones are what followed from it.
+    pub(crate) fn walk_failed(&self, e: anyhow::Error) {
+        let mut broken = self.broken.borrow_mut();
+        if broken.is_none() {
+            *broken = Some(e);
+        }
     }
 
     /// What this snapshot has read so far, by scope and table.
@@ -58,6 +77,22 @@ pub struct Write<'c> {
     read: Read<'c>,
     store: &'c Store,
     writes: RefCell<Scopes>,
+    /// What to put back outside the database if the transaction does not commit (`on_rollback`).
+    undo: RefCell<Vec<Box<dyn FnOnce()>>>,
+    committed: std::cell::Cell<bool>,
+}
+
+impl Drop for Write<'_> {
+    /// A transaction that did not commit (its function failed or panicked, or the commit failed)
+    /// takes back what it changed outside the database.
+    fn drop(&mut self) {
+        if !self.committed.get() {
+            for undo in self.undo.take().into_iter().rev() {
+                // One that panics neither stops the rest nor, while a failed write unwinds, aborts.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo)).ok();
+            }
+        }
+    }
 }
 
 impl<'c> std::ops::Deref for Write<'c> {
@@ -68,9 +103,24 @@ impl<'c> std::ops::Deref for Write<'c> {
 }
 
 impl<'c> Write<'c> {
+    /// Tells the readers of `doc` that it changed, without writing it: a value worked out when the row is read (a
+    /// formula, a rollup) changes when what it reads changes. Shared store code: any module may call it.
+    /// TS: hub/server/engine/runtime.ts:1646 announceDatabaseRows and :1654 announceRelationSources.
+    pub fn announce(&self, table: Table, doc: &Doc) -> Result<()> {
+        track::note_write(self, table, None, Some(doc))
+    }
+
     /// What this transaction has written so far, by scope and table.
     pub fn writes(&self) -> Scopes {
         self.writes.borrow().clone()
+    }
+
+    /// Run `undo` if this transaction does not commit, for what a write keeps outside the database
+    /// (a total held in memory, say), so a rolled-back write leaves no trace there either. Each runs
+    /// once, the last one asked for first, while the writer lock is still held: so before any other
+    /// write can see what it puts back, and so it must not write to this store itself.
+    pub fn on_rollback(&self, undo: impl FnOnce() + 'static) {
+        self.undo.borrow_mut().push(Box::new(undo));
     }
 
     fn tick(&self) -> Hlc {
@@ -184,16 +234,22 @@ impl Store {
         self.read_tracked(f).map(|(v, _)| v)
     }
 
-    /// Run `f` in a read-only snapshot, and say what it read.
+    /// Run `f` in a read-only snapshot, and say what it read. A walk that met a row it could not load
+    /// fails the read with that error, whatever `f` made of the rows before it: a partial answer is
+    /// never given as the whole one. TS: a failed query throws.
     pub fn read_tracked<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = match self.readers.lock().unwrap().pop() {
             Some(c) => c,
             None => connect(&self.path, &self.key)?,
         };
         conn.execute_batch("begin deferred")?;
-        let read = Read { conn: &conn, reads: RefCell::default() };
+        let read = Read::new(&conn);
         let out = f(&read);
         let reads = read.reads.into_inner();
+        let out = match read.broken.into_inner() {
+            Some(e) => Err(e),
+            None => out,
+        };
         // A read transaction has nothing to keep, so it always ends with a rollback.
         let ended = conn.execute_batch("rollback");
         if ended.is_ok() {
@@ -210,7 +266,10 @@ impl Store {
         self.write_tracked(f).map(|(v, _)| v)
     }
 
-    /// Run `f` in a write transaction, and say what it wrote once it has committed.
+    /// Run `f` in a write transaction, and say what it wrote once it has committed. A walk inside it
+    /// that met a row it could not load rolls the whole write back with that error, even when `f`
+    /// returned Ok: what it changed was decided on a walk that stopped short (a removal that missed
+    /// a key, say). TS: a failed query throws and the mutation rolls back.
     pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         // A write that panicked or failed to commit can leave its transaction open: end it first.
@@ -218,12 +277,26 @@ impl Store {
             conn.execute_batch("rollback").ok();
         }
         conn.execute_batch("begin immediate")?;
-        let w =
-            Write { read: Read { conn: &conn, reads: RefCell::default() }, store: self, writes: RefCell::default() };
-        match f(&w) {
+        let w = Write {
+            read: Read::new(&conn),
+            store: self,
+            writes: RefCell::default(),
+            undo: RefCell::default(),
+            committed: std::cell::Cell::new(false),
+        };
+        let ran = f(&w);
+        let ran = match w.read.broken.take() {
+            Some(e) => Err(e),
+            None => ran,
+        };
+        match ran {
             Ok(v) => {
-                let writes = w.writes.into_inner();
+                let writes = w.writes.take();
+                // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back
+                // or leaves the transaction for the next write to roll back. Only a WAL hook could
+                // fail after committing, and the store installs none.
                 conn.execute_batch("commit")?;
+                w.committed.set(true);
                 Ok((v, writes))
             }
             Err(e) => {
@@ -250,6 +323,8 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
          pragma busy_timeout = 5000;
          pragma temp_store = memory;",
     )?;
+    // The search indexes' triggers call it on every write (search.rs).
+    search::register(&conn)?;
     Ok(conn)
 }
 
@@ -284,9 +359,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
         conn.execute_batch("begin immediate")?;
-        let done = conn
-            .execute_batch(m.sql)
-            .and_then(|_| conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms())));
+        let done = (|| -> Result<()> {
+            conn.execute_batch(m.sql)?;
+            sign_in::adopt(conn, m.name, !ran.is_empty())?;
+            conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
+            Ok(())
+        })();
         if let Err(e) = done {
             conn.execute_batch("rollback")?;
             return Err(e).with_context(|| format!("migration {}", m.name));
@@ -477,5 +555,47 @@ mod tests {
         assert!(r.is_err());
         let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn what_a_write_asks_to_undo_runs_only_when_it_does_not_commit_last_first() {
+        let store = Store::open(&temp_db("on-rollback"), &[1u8; 32]).unwrap();
+        let undone = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let note = |what: &'static str| {
+            let undone = std::sync::Arc::clone(&undone);
+            move || undone.lock().unwrap().push(what)
+        };
+        store
+            .write(|w| {
+                w.on_rollback(note("committed"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(undone.lock().unwrap().is_empty());
+        let failed: Result<()> = store.write(|w| {
+            w.on_rollback(note("first"));
+            w.on_rollback(note("second"));
+            bail!("no")
+        });
+        assert!(failed.is_err());
+        assert_eq!(*undone.lock().unwrap(), ["second", "first"]);
+        // A panic inside the write undoes too, and the next write still runs.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.write(|w| -> Result<()> {
+                w.on_rollback(note("panicked"));
+                panic!("in the write")
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(undone.lock().unwrap().last(), Some(&"panicked"));
+        // An undo that panics does not stop the ones asked for before it.
+        let failed: Result<()> = store.write(|w| {
+            w.on_rollback(note("before a panic"));
+            w.on_rollback(|| panic!("in an undo"));
+            bail!("no")
+        });
+        assert!(failed.is_err());
+        assert_eq!(undone.lock().unwrap().last(), Some(&"before a panic"));
+        store.write(|_| Ok(())).unwrap();
     }
 }

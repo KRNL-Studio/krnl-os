@@ -677,6 +677,12 @@ fn libc_space(c: char) -> bool {
     matches!(c as u32, 0x09..=0x0d | 0x20 | 0x85 | 0x2000..=0x2006 | 0x2008..=0x200a | 0x2028 | 0x2029 | 0x205f | 0x3000)
 }
 
+/// Postgres `lower(text)` on the reference server: musl `towlower` on each character (PG: formatting.c
+/// str_tolower with the libc provider). So `lower('İ')` is `i`, and a final sigma stays `σ`.
+pub fn pg_lower(text: &str) -> String {
+    text.chars().map(libc_tolower).collect()
+}
+
 /// musl `towlower`.
 fn libc_tolower(c: char) -> char {
     if c.is_ascii() {

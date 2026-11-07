@@ -8,9 +8,11 @@
 //!   whose row is left as it is.
 //! - A row of a table that names a workspace names this one, and nothing in any row points at a row
 //!   this database already has, other than a person. A link to a member, project, folder, channel,
-//!   grant or workspace, and a person a text mentions (`<@memberId>`), must be to a row of the file
-//!   itself, so nothing arriving later (by sync) can complete it. So a file can add a workspace, and
-//!   never add to, change or reach into another.
+//!   grant or workspace, a row's link to its parent (a description's issue, a board op's board: the
+//!   links of the hosted app's cascade map), and a person a text mentions (`<@memberId>`), must be to
+//!   a row of the file itself, so nothing arriving later (by sync) can complete it. A row that names
+//!   no workspace is of its parent's, so it must have one. So a file can add a workspace, and never
+//!   add to, change or reach into another.
 //!
 //! Where the rows go:
 //! - Rows of the tables the core has go into them through the change log (`Write::apply`), with their
@@ -27,10 +29,10 @@
 //!   issue's work queue job that was still open, for the same reason (the issue moves in without it);
 //!   and a scheduled job, which the export never carries and which would run here again.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
-//!   their email: their account becomes this device's (`tokenIdentifier` `local|<device>`), written
-//!   on this device's own clock after the rows. An account the app made for them at an earlier launch
-//!   is replaced only when nothing names it. An account that was here already becomes this device's
-//!   only if it was already: an email in a file proves nothing.
+//!   their email: their account becomes this device's through a local sign-in binding, made after
+//!   the rows. A binding to an account the app made at an earlier launch gives way only when no
+//!   local rows name that account; the account stays for other devices. An account already here
+//!   becomes this device's only if it was already: an email in a file proves nothing.
 //!
 //! The file is checked from its header to its footer: its format, version and time, each row once,
 //! no field the export never carries, each table's count against the footer's, each file's bytes. Then
@@ -47,6 +49,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use krnl_core::{table_number_of, Hlc, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
+use krnl_store::sign_in::{self, Binding, Via};
 use krnl_store::{Op, Store, Write};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -70,7 +73,7 @@ pub struct Report {
     /// The account that is now this device's person.
     pub me: String,
     pub email: String,
-    /// An account the app had made before, replaced by `me`.
+    /// The account this device signed in as before its binding moved to `me`. The account stays.
     pub replaced: Option<String>,
     pub tables: BTreeMap<String, Count>,
     pub files: u64,
@@ -186,7 +189,8 @@ struct Run<'a, 'c> {
     header: Option<Header>,
     footer: Option<Value>,
     seq: u64,
-    ids: HashSet<String>,
+    /// Each row of the file so far, and its table.
+    ids: HashMap<String, String>,
     placed: Vec<(Place, String, String)>,
     counts: BTreeMap<String, Count>,
     /// Each member's person, and whether they are still a member.
@@ -194,8 +198,9 @@ struct Run<'a, 'c> {
     me: Option<String>,
     /// Whether `me` was here before the import.
     me_here: bool,
-    /// Ids rows point at that must be among the file's own rows by its end: (which row, the id).
-    needed: Vec<(String, String)>,
+    /// Ids rows point at that must be among the file's own rows by its end: (which row, the id, and
+    /// the table it must be a row of when it is the row's parent).
+    needed: Vec<(String, String, Option<&'static str>)>,
     people_here: u64,
     queue_jobs: u64,
     /// `_storage` rows: their size and SHA-256, for their bytes to match.
@@ -217,7 +222,7 @@ impl<'a, 'c> Run<'a, 'c> {
             header: None,
             footer: None,
             seq: 0,
-            ids: HashSet::new(),
+            ids: HashMap::new(),
             placed: Vec::new(),
             counts: BTreeMap::new(),
             members: HashMap::new(),
@@ -304,6 +309,9 @@ impl<'a, 'c> Run<'a, 'c> {
              database (krnl-desktop --db NEW.db --import FILE --as EMAIL)."
         );
         let tables = h["tables"].as_array().context("the header lists no tables")?;
+        for table in tables.iter().filter_map(Value::as_str) {
+            table_of(table)?;
+        }
         let removed = h["removed"].as_array().into_iter().flatten().filter_map(|r| {
             let fields = r["fields"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             Some((r["table"].as_str()?.to_owned(), fields))
@@ -326,7 +334,7 @@ impl<'a, 'c> Run<'a, 'c> {
         let header = self.header.as_ref().expect("checked in take");
         let workspace = header.workspace.clone();
         ensure!(header.tables.contains(&table), "a row of {table}, which the header does not list");
-        ensure!(self.ids.insert(id.clone()), "{table} {id} is in the file twice");
+        ensure!(self.ids.insert(id.clone(), table.clone()).is_none(), "{table} {id} is in the file twice");
         ensure!(!doc.keys().any(|k| k.starts_with('_')), "{table} {id} has a field whose name starts with _");
         let removed = header.removed.get(&table);
         if let Some(field) = doc.keys().find(|f| never_carried(&table, f) || removed.is_some_and(|r| r.contains(*f))) {
@@ -334,7 +342,7 @@ impl<'a, 'c> Run<'a, 'c> {
             // export, and here it could act.
             bail!("{table} {id} has {field}, which an export never carries");
         }
-        let place = place(&table, &doc);
+        let place = place(&table, &doc)?;
         // Of this workspace, and no other.
         let named = doc.get("workspaceId");
         match place {
@@ -345,7 +353,19 @@ impl<'a, 'c> Run<'a, 'c> {
                 named.and_then(Value::as_str) == Some(workspace.as_str()),
                 "{table} {id} is not of workspace {workspace}"
             ),
-            _ => ensure!(named.is_none_or(|n| n == &workspace), "{table} {id} is not of workspace {workspace}"),
+            _ => {
+                ensure!(named.is_none_or(|n| n == &workspace), "{table} {id} is not of workspace {workspace}");
+                // A row that names no workspace is of its parent's: without one in the file, it could
+                // be of any workspace's, even one that arrives here later. A person, a file's row (its
+                // bytes are kept under this workspace) and a scheduled job (kept aside, never run) are
+                // no one's children.
+                let parent = || parents(&table).iter().any(|(field, _)| doc.get(*field).is_some_and(|v| !v.is_null()));
+                let unowned = matches!(table.as_str(), "users" | "_storage" | "_scheduled_functions");
+                ensure!(
+                    named.is_some() || unowned || parent(),
+                    "{table} {id} names no workspace and no parent: an import only adds a workspace of its own"
+                );
+            }
         }
         self.ensure_points_inside(&table, &id, &doc)?;
         let person_here = table == "users" && self.person_here(&id, &doc)?;
@@ -441,16 +461,24 @@ impl<'a, 'c> Run<'a, 'c> {
 
     /// Nothing in a row points at a row this database already has, other than a person. A row may
     /// point at one that is not here at all (the hosted app had deleted it), except a row that lets
-    /// someone in (a member, a project, a folder, a channel, a grant, a workspace), or a person a text
-    /// mentions (`<@memberId>`): those must be among the file's own rows by its end, so the import
-    /// never makes a link into a workspace that only another device has.
+    /// someone in (a member, a project, a folder, a channel, a grant, a workspace), the row's parent,
+    /// or a person a text mentions (`<@memberId>`): those must be among the file's own rows by its
+    /// end, so the import never makes a link into a workspace that only another device has. The
+    /// hosted app deletes a row's children with it (lib/purge.ts), so an export has every parent.
     fn ensure_points_inside(&mut self, table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
+        for &(field, parent) in parents(table) {
+            match doc.get(field) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(other)) => self.needed.push((format!("{table} {id}"), other.clone(), Some(parent))),
+                Some(_) => bail!("{table} {id}: its {field} is not an id"),
+            }
+        }
         let mut named = Vec::new();
         for v in doc.values() {
             ids_in(v, &mut named);
         }
         for (other, mentioned) in named {
-            if self.ids.contains(other) {
+            if self.ids.contains_key(other) {
                 continue;
             }
             let of = table_number_of(other).and_then(Table::from_number);
@@ -463,7 +491,7 @@ impl<'a, 'c> Run<'a, 'c> {
                  an import only adds a workspace of its own"
             );
             if mentioned || of.is_some_and(lets_in) {
-                self.needed.push((format!("{table} {id}"), other.to_owned()));
+                self.needed.push((format!("{table} {id}"), other.to_owned(), None));
             }
         }
         Ok(())
@@ -576,15 +604,20 @@ impl<'a, 'c> Run<'a, 'c> {
             header.workspace
         );
 
-        let outside: Vec<&(String, String)> =
-            self.needed.iter().filter(|(_, other)| !self.ids.contains(other)).collect();
-        if let Some((row, other)) = outside.first() {
+        let outside: Vec<_> = self.needed.iter().filter(|(_, other, _)| !self.ids.contains_key(other)).collect();
+        if let Some((row, other, _)) = outside.first() {
             bail!(
                 "{row} points at {other}, which is not in the export of {}: an import only adds a workspace \
                  of its own ({} such links)",
                 header.name,
                 outside.len()
             );
+        }
+        for (row, other, parent) in &self.needed {
+            if let Some(parent) = parent {
+                let of = &self.ids[other];
+                ensure!(of == parent, "{row} has {other} as its parent, which is a row of {of}, not of {parent}");
+            }
         }
 
         let me = self.me.clone().with_context(|| format!("no one in the export has the email {}", self.email))?;
@@ -611,18 +644,29 @@ impl<'a, 'c> Run<'a, 'c> {
         })
     }
 
-    /// The account the app made for this device's person before the import, if any, gives way to
-    /// theirs from the export, when nothing names it. When something does (they had started using
-    /// the app), the import stops rather than leave those rows pointing at no one.
+    /// The binding to an account the app made before may give way when no local rows name it.
+    /// The account stays: another device may rely on it while this one is offline.
     fn replace_earlier_account(&self, me: &str) -> Result<Option<String>> {
         let conn = self.w.conn();
-        let earlier: Option<String> = conn
-            .prepare_cached("select id from users where doc ->> '$.tokenIdentifier' = ?1 and id != ?2")?
-            .query_row(params![self.token, me], |r| r.get(0))
-            .optional()?;
+        let earlier = match sign_in::bound_user(self.w, &self.token)? {
+            Binding::Bound { user_id, via } if user_id != me => {
+                ensure!(
+                    via == Via::Ensure,
+                    "this device already signs in as another person from an earlier import. Import into a new \
+                     database (krnl-desktop --db NEW.db --import FILE --as EMAIL)."
+                );
+                Some(user_id)
+            }
+            Binding::Bound { .. } | Binding::Unbound => None,
+        };
         let Some(earlier) = earlier else { return Ok(None) };
         let mut naming = Vec::new();
-        let tables = Table::ALL.iter().map(|t| (t.name(), "id != ?1 and ")).chain([("importedRows", "")]);
+        // A binding's own reference does not count. Scheduled jobs still count as before.
+        let tables = Table::ALL
+            .iter()
+            .filter(|t| !t.is_local() || **t == Table::ScheduledFunctions)
+            .map(|t| (t.name(), "id != ?1 and "))
+            .chain([("importedRows", "")]);
         for (table, not_itself) in tables {
             let n: i64 = conn
                 .prepare_cached(&format!("select count(*) from {table} where {not_itself}instr(doc, ?1) > 0"))?
@@ -634,40 +678,38 @@ impl<'a, 'c> Run<'a, 'c> {
         ensure!(
             naming.is_empty(),
             "this app already has an account of its own, and {} name it. Import into a new database \
-             (krnl-desktop --db NEW.db --import FILE --as EMAIL), so nothing is left pointing at no one.",
+             (krnl-desktop --db NEW.db --import FILE --as EMAIL), so the earlier work is not left behind.",
             naming.join(", ")
         );
-        self.w.delete(Table::Users, &earlier)?;
         Ok(Some(earlier))
     }
 
-    /// This device's person becomes `me`. Written on this device's own clock, as any change made here
-    /// is, and not among the file's changes, which every device importing the file writes alike.
+    /// This device's person becomes `me` through its local binding. An existing binding to them
+    /// stays as it is, even when their row carries no tokenIdentifier.
     fn sign_in(&self, me: &str) -> Result<()> {
+        if matches!(sign_in::bound_user(self.w, &self.token)?, Binding::Bound { user_id, .. } if user_id == me) {
+            return Ok(());
+        }
+        // An email in a file proves nothing about a person already here, whatever their synced
+        // tokenIdentifier says. Only the device's binding can make them its person.
+        ensure!(
+            !self.me_here,
+            "{} is in this database already, and this device does not sign in as them: an import \
+             never makes an account that came from elsewhere this device's",
+            self.email
+        );
         let signs_in: Option<String> = self
             .w
             .conn()
             .prepare_cached("select doc ->> '$.tokenIdentifier' from users where id = ?1")?
             .query_row([me], |r| r.get(0))?;
         match signs_in {
-            Some(t) if t == self.token => Ok(()),
-            // An email in a file proves nothing: a person this database had already (from another
-            // workspace, or by sync) becomes this device's only if they were already.
-            None if self.me_here => bail!(
-                "{} is in this database already, and this device does not sign in as them: an import \
-                 never makes an account that came from elsewhere this device's",
-                self.email
-            ),
             Some(_) => bail!(
                 "{} signs in on another device already (their account came here by sync), and one person \
                  on two devices is not supported yet (KOB-18)",
                 self.email
             ),
-            None => {
-                let token = Map::from_iter([("tokenIdentifier".to_owned(), Value::String(self.token.clone()))]);
-                self.w.patch(Table::Users, me, token)?;
-                Ok(())
-            }
+            None => sign_in::bind(self.w, &self.token, me, Via::Import),
         }
     }
 
@@ -711,10 +753,54 @@ impl<'a, 'c> Run<'a, 'c> {
     }
 }
 
+/// A core table an export may name. Device-local bindings never come from a file, and nor does any
+/// other core table a workspace export never carries (a person's own rows, the core's own tables):
+/// a row of one would come from no export, and here it could change what another workspace shows.
+fn table_of(table: &str) -> Result<Option<Table>> {
+    let found = Table::ALL.into_iter().find(|t| t.name() == table);
+    ensure!(
+        found.is_none_or(|t| !t.is_local() || t == Table::ScheduledFunctions),
+        "{table} is a device-local table, which an export never carries"
+    );
+    ensure!(found.is_none_or(carried), "{table} is a table a workspace export never carries");
+    Ok(found)
+}
+
+/// The core's tables a workspace export carries: those of the hosted app's cascade map whose rows go
+/// in a workspace's export (TS: hub/convex/lib/purge.ts:106 `cascade`, `in: ['workspace']`), and the
+/// members' people and stored files (TS: krnl/tools/export/export.mts:276 the header's `tables`). A
+/// scheduled job is never carried either, but one is kept aside rather than refused (`place`). A core
+/// table the export starts to carry goes here too.
+fn carried(t: Table) -> bool {
+    matches!(
+        t,
+        Table::ApiKeys
+            | Table::Channels
+            | Table::DocLinks
+            | Table::DocRevisions
+            | Table::Docs
+            | Table::Folders
+            | Table::Grants
+            | Table::IssueActivity
+            | Table::IssueDescriptions
+            | Table::Issues
+            | Table::Members
+            | Table::Messages
+            | Table::Projects
+            | Table::RetiredKeys
+            | Table::RoomCodes
+            | Table::Runs
+            | Table::ScheduledFunctions
+            | Table::Storage
+            | Table::Users
+            | Table::Workspaces
+    )
+}
+
 /// Where a row of `table` goes: into the core's own table, or kept aside as it came.
-fn place(table: &str, doc: &Map<String, Value>) -> Place {
-    let Some(t) = Table::ALL.into_iter().find(|t| t.name() == table) else { return Place::Kept };
-    match t {
+fn place(table: &str, doc: &Map<String, Value>) -> Result<Place> {
+    let Some(t) = table_of(table)? else { return Ok(Place::Kept) };
+    Ok(match t {
         // Its secret stayed with the hosted app: a key here could never be used.
         Table::ApiKeys => Place::Kept,
         // Not ended: an agent here could claim it and do its work a second time.
@@ -722,8 +808,14 @@ fn place(table: &str, doc: &Map<String, Value>) -> Place {
         // A scheduled job runs when its time comes: here it would run a second time. The export
         // never carries one, so a file that does is kept aside rather than trusted.
         Table::ScheduledFunctions => Place::Kept,
+        // Its bytes go into `importedFiles`, which file storage does not read yet: the row stays
+        // beside them until both move into storage's own tables (KOB-181).
+        Table::Storage => Place::Kept,
+        // A page's claim on one of those files waits beside it, so no claim names a file storage
+        // does not have, and both move in together (KOB-181).
+        Table::DocMedia => Place::Kept,
         t => Place::Store(t),
-    }
+    })
 }
 
 /// A run that has ended: done, failed or cancelled, and saying when.
@@ -750,6 +842,47 @@ fn never_carried(table: &str, field: &str) -> bool {
         "whatsTrueLinks" => matches!(field, "credential" | "tokenId"),
         "databaseForms" => matches!(field, "token" | "tokenHash"),
         _ => false,
+    }
+}
+
+/// The fields that link a row of `table` to its parent, with the parent's table: the hosted app's
+/// cascade map (TS: hub/convex/lib/purge.ts:106 `cascade`, each table's `parents`) for the tables a
+/// workspace export carries, besides a row's workspace and its person, which are checked on their own.
+/// The export finds each row from its parent (TS: krnl/tools/export/export.mts:153 `walk`), and the
+/// hosted app deletes a row's children with it, so a real export holds every parent its rows name.
+/// The editor's copy of a page names the page as `id` (export.mts `EDITOR_TABLES`). Three links the map
+/// calls references count too, because the hosted app never leaves them pointing at a row that went,
+/// and the core writes through them: a reply's root, a sub-issue's parent and a sub-item's row (the
+/// map's `references` for messages, issues and databaseRows `parentId`).
+fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
+    const PROJECT: (&str, &str) = ("projectId", "projects");
+    const FOLDER: (&str, &str) = ("folderId", "folders");
+    const ISSUE: (&str, &str) = ("issueId", "issues");
+    const DATABASE: (&str, &str) = ("databaseId", "databases");
+    const ROW: (&str, &str) = ("rowId", "databaseRows");
+    const BOARD: (&str, &str) = ("boardId", "boards");
+    match table {
+        "roomCodes" | "grants" | "folders" | "retiredKeys" | "sites" | "githubRepos" | "workingRules"
+        | "changelogEntries" | "whatsTrueLinks" => &[PROJECT],
+        "channels" | "databases" | "boards" => &[PROJECT, FOLDER],
+        "issues" => &[PROJECT, FOLDER, ("parentId", "issues")],
+        "messages" => &[("channelId", "channels"), ("parentId", "messages")],
+        "issueDescriptions" | "issueActivity" | "issueMedia" | "reviews" | "issueMoves" => &[ISSUE],
+        "pins" => &[ISSUE, ("siteId", "sites")],
+        "githubLinks" => &[ISSUE, PROJECT],
+        "releaseFeeds" => &[PROJECT, ("githubRepoId", "githubRepos")],
+        "docs" => &[PROJECT, ("parentId", "docs"), FOLDER],
+        "docRevisions" | "docMedia" => &[("docId", "docs")],
+        "docLinks" => &[("fromId", "docs"), ("toId", "docs")],
+        "databaseRows" => &[DATABASE, ("parentId", "databaseRows")],
+        "databaseViews" | "databaseForms" | "databaseTemplates" => &[DATABASE],
+        "databaseComments" => &[ROW],
+        "databaseRelationEdges" => &[("sourceId", "databaseRows"), ("targetId", "databaseRows")],
+        "databaseChanges" => &[DATABASE, ROW],
+        "boardOps" | "boardComments" | "boardMedia" => &[BOARD],
+        "runs" => &[PROJECT, ISSUE, ("channelId", "channels"), ("threadId", "messages")],
+        "prosemirrorSync/snapshots" | "prosemirrorSync/deltas" => &[("id", "docs")],
+        _ => &[],
     }
 }
 
@@ -838,7 +971,7 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "moved in workspace \"{}\" ({}) as {} ({})", self.name, self.workspace, self.email, self.me)?;
         if let Some(earlier) = &self.replaced {
-            writeln!(f, "the account this app had made before ({earlier}) named nothing, and gave way to it")?;
+            writeln!(f, "this device's sign-in moved from its earlier account ({earlier}); the account was kept")?;
         }
         writeln!(f, "{:<28} {:>11} {:>12} {:>10}", "table", "in the file", "in the store", "kept aside")?;
         for (table, c) in &self.tables {

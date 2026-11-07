@@ -11,7 +11,8 @@ mod caller;
 mod checklist;
 mod names;
 mod reads;
-mod shapes;
+mod runner;
+pub(crate) mod shapes;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
@@ -19,8 +20,9 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Map, Value};
 
 pub use args::Args;
-use caller::{agent_for, caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
-pub(crate) use caller::{agent_key_label, existing_agent, read_only};
+pub(crate) use caller::read_agent_member;
+pub(crate) use caller::{agent_for, agent_key_label, existing_agent, read_only};
+use caller::{caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
 pub(crate) use shapes::template;
 
 use super::js::{js_number, js_number_text};
@@ -149,6 +151,9 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
+        "runner_poll" => Action::Write(runner::runner_poll),
+        "run_claim" => Action::Write(runner::run_claim),
+        "run_update" => Action::Write(runner::run_update),
         _ => {
             let at = ACTIONS.iter().position(|a| *a == name)?;
             Action::Unported(UNPORTED[at])

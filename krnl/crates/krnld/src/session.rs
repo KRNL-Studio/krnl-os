@@ -64,11 +64,28 @@ pub struct Command {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
     pub title: String,
     pub run: Option<RunRef>,
     pub key: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// Hears the output as it comes, beside the log (`Tap`).
+    pub tap: Option<Tap>,
+}
+
+/// Output as the terminal prints it, for a caller that must keep some of it whatever happens to
+/// the log on disk: the runner keeps a run's tail from it, so a full disk never loses a report.
+/// It is called under the session's lock, so it must be quick and take none of the session's.
+#[derive(Clone)]
+pub struct Tap(pub Arc<TapFn>);
+
+pub type TapFn = dyn Fn(&[u8]) + Send + Sync;
+
+impl std::fmt::Debug for Tap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tap")
+    }
 }
 
 pub struct Session {
@@ -84,6 +101,7 @@ pub struct Session {
     /// Whether the session has ended and that is saved: until then it counts as running, so a
     /// krnld is not replaced between its process exiting and its exit being kept.
     settled: AtomicBool,
+    tap: Option<Tap>,
 }
 
 struct Pty {
@@ -184,6 +202,7 @@ impl Session {
             pty: Mutex::new(None),
             saving: Mutex::new(()),
             settled: AtomicBool::new(false),
+            tap: cmd.tap.clone(),
         });
         // Nothing has started yet, so a session that cannot be saved is refused cleanly.
         session.persist()?;
@@ -197,14 +216,19 @@ impl Session {
             read_until_ended(reader, &s);
             let _ = drained.send(());
         })?;
-        std::thread::Builder::new().name(format!("krnld-input-{id}")).spawn(move || {
-            let mut writer = writer;
-            for data in input_rx {
-                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
-                    break;
+        // From here the reader holds the session, so a failure ends it before `spawn` removes its
+        // folder: output read after that is dropped, never written into the folder being removed.
+        std::thread::Builder::new()
+            .name(format!("krnld-input-{id}"))
+            .spawn(move || {
+                let mut writer = writer;
+                for data in input_rx {
+                    if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                        break;
+                    }
                 }
-            }
-        })?;
+            })
+            .map_err(|e| session.abandon(e.into()))?;
 
         let mut builder = CommandBuilder::new(&cmd.program);
         builder.args(&cmd.args);
@@ -212,11 +236,16 @@ impl Session {
         builder.env("TERM", "xterm-256color");
         builder.env("COLORTERM", "truecolor");
         builder.env("KRNL_SESSION", &id);
+        for name in &cmd.env_remove {
+            builder.env_remove(name);
+        }
         for (k, v) in &cmd.env {
             builder.env(k, v);
         }
-        let mut child =
-            pair.slave.spawn_command(builder).map_err(|e| anyhow::anyhow!("could not start {}: {e}", cmd.program))?;
+        let mut child = pair
+            .slave
+            .spawn_command(builder)
+            .map_err(|e| session.abandon(anyhow::anyhow!("could not start {}: {e}", cmd.program)))?;
         drop(pair.slave);
         let pid = child.process_id();
         *lock(&session.pty) = Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) });
@@ -243,14 +272,20 @@ impl Session {
             session.stop_now();
             reap(pid);
             *lock(&session.pty) = None;
-            lock(&session.inner).view.state = State::Ended;
-            return Err(e.into());
+            return Err(session.abandon(e.into()));
         }
         if let Err(e) = session.persist() {
             tracing::warn!(session = %id, "could not save the session: {e}");
         }
         let _ = session.changes.send(session.view());
         Ok(session)
+    }
+
+    /// Ends a session whose spawn failed, and returns why. It is ended under the lock output is
+    /// kept under, so once this returns nothing more is written into its folder.
+    fn abandon(&self, e: anyhow::Error) -> anyhow::Error {
+        lock(&self.inner).view.state = State::Ended;
+        e
     }
 
     /// Kills the session's process group at once (a spawn that failed part-way).
@@ -286,6 +321,7 @@ impl Session {
             pty: Mutex::new(None),
             saving: Mutex::new(()),
             settled: AtomicBool::new(true),
+            tap: None,
         });
         if cut_off {
             if let Err(e) = session.persist() {
@@ -347,6 +383,9 @@ impl Session {
         let mut inner = lock(&self.inner);
         if inner.view.state == State::Ended {
             return false;
+        }
+        if let Some(tap) = &self.tap {
+            (tap.0)(data);
         }
         let offset = inner.log.append(data);
         if let Some(screen) = inner.screen.as_mut() {
@@ -528,6 +567,12 @@ impl Session {
 
     pub fn running(&self) -> bool {
         lock(&self.pty).is_some()
+    }
+
+    /// Whether the process has exited. It is true before the session has ended, which waits up
+    /// to `DRAIN` for the last output (a process left behind can hold the terminal open).
+    pub fn exited(&self) -> bool {
+        lock(&self.pty).as_ref().is_none_or(|p| p.group.is_none())
     }
 
     /// Ends the session: hang up, then terminate after 5 s, then kill after 10 s, stopping as

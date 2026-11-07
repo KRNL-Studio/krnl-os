@@ -22,11 +22,17 @@
    (`issues.mjs` for convex/issues.ts), or one moment of the app's that crosses modules
    (`firstLaunch.mjs`). setup.mjs runs first, then the modules asked for (all of them
    by default), in name order. A call is counted under the module of the function it calls, so the
-   setup's calls count for theirs. The exit code is 0 when every call matched, 1 when any differed. */
+   setup's calls count for theirs. The exit code is 0 when every call matched, 1 when any differed.
+
+   A script's `jobs()` step waits until neither side has a scheduled job due or running. Today's
+   backend's are read from the verify skill's Postgres schema, or --ts-schema NAME in --ts-db URL
+   (the verify skill's database by default), which a run with --ts needs. The core's come from its
+   /api/test/jobs, which only a krnl-serve built with --features test-identities has. */
 
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +46,7 @@ const arg = (name, fallback) => {
   return i > 0 ? process.argv[i + 1] : fallback;
 };
 const usage = (why) => {
-  console.error(`${why}\nusage: run.mjs (--core PATH | --rust URL --rust-token TOKEN --person letters) [--ts URL] [--module a,b] [--out FILE]`);
+  console.error(`${why}\nusage: run.mjs (--core PATH | --rust URL --rust-token TOKEN --person letters) [--ts URL [--ts-schema NAME] [--ts-db URL]] [--module a,b] [--out FILE]`);
   process.exit(2);
 };
 
@@ -84,6 +90,67 @@ function tsUrl() {
   const info = JSON.parse(execFileSync('node', [verify, 'info'], { encoding: 'utf8' }));
   if (!info.url) usage('the verify skill has no instance running: start it with `node .claude/skills/verify/atlas-verify.mjs up`, or give --ts');
   return info.url;
+}
+
+/** How often `jobs()` looks at each side's jobs, and how long it waits for them at most. */
+const JOBS_POLL_MS = 25;
+const JOBS_TIMEOUT_MS = 60_000;
+
+/** `jobs()`: waits until neither side has a scheduled job that is running (`inProgress`) or due and
+ *  not yet started (`pending`, its time come), as both mark them (hub/server/engine/runtime.ts:1290
+ *  runJob, krnl-api scheduler.rs run_due). Today's backend's are read from its database, leaving out
+ *  jobs made before `since` (this run's start), so one an earlier server stopped mid-run cannot hold
+ *  this run up. The core's come from krnl-api side_by_side.rs. A side still busy after
+ *  JOBS_TIMEOUT_MS stops the run, naming what it was waiting for. */
+function scheduledJobs(since) {
+  const schema = arg('--ts-schema') ?? (arg('--ts') ? undefined : verifySchema());
+  if (!schema) usage('jobs() reads the scheduled functions of today\'s backend: with --ts, give --ts-schema (and --ts-db)');
+  if (!/^[a-z_][a-z0-9_]*$/.test(schema)) usage(`--ts-schema takes a Postgres schema name, not ${schema}`);
+  const db = arg('--ts-db', process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres');
+  let postgres;
+  try {
+    postgres = createRequire(path.resolve(HERE, '../../../hub/package.json'))('postgres');
+  } catch (e) {
+    if (e?.code !== 'MODULE_NOT_FOUND') throw e;
+    usage("jobs() reads the scheduled functions of today's backend with hub's postgres package: run npm ci in hub/ first");
+  }
+  const sql = postgres(db, { max: 1, onnotice: () => {} });
+  const busy = `select doc->>'name' as name, doc->'state'->>'kind' as kind from ${schema}.documents
+    where tbl = '_scheduled_functions' and creation_time >= $1
+      and (doc->'state'->>'kind' = 'inProgress' or (doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $2))`;
+  const tsBusy = async () => (await sql.unsafe(busy, [since, Date.now()])).map((r) => `${r.name} (${r.kind})`);
+  const rustBusy = async (core) => {
+    const res = await fetch(`${core.url}/api/test/jobs`, { headers: { authorization: `Bearer ${core.token}` } });
+    if (!res.ok) throw new Error(`jobs(): the core answered ${res.status} when asked for its jobs`);
+    const n = (await res.json()).busy;
+    if (typeof n !== 'number') throw new Error(`jobs(): the core gave no count of its jobs: ${JSON.stringify(n)}`);
+    return n ? [`${n} job${n === 1 ? '' : 's'}`] : [];
+  };
+  const quiet = async (side, look) => {
+    const started = Date.now();
+    for (;;) {
+      const busyNow = await look();
+      if (!busyNow.length) return Date.now() - started;
+      if (Date.now() - started > JOBS_TIMEOUT_MS) throw new Error(`jobs(): ${side} still has ${busyNow.join(', ')} due or running after ${JOBS_TIMEOUT_MS / 1000}s`);
+      await new Promise((r) => setTimeout(r, JOBS_POLL_MS));
+    }
+  };
+  return {
+    /** Resolves with how long each side took to be quiet: [today's backend, the core]. */
+    wait: (core) => Promise.all([quiet("today's backend", tsBusy), quiet('the core', () => rustBusy(core))]),
+    /** Whether the core can say what jobs it has (a krnl-serve built with test-identities). */
+    coreAnswers: async (core) => {
+      const res = await fetch(`${core.url}/api/test/jobs`, { headers: { authorization: `Bearer ${core.token}` } });
+      return res.ok && typeof (await res.json().catch(() => null))?.busy === 'number';
+    },
+    end: () => sql.end(),
+  };
+}
+
+/** The verify skill's Postgres schema for this checkout's instance. */
+function verifySchema() {
+  const verify = path.resolve(HERE, '../../../.claude/skills/verify/atlas-verify.mjs');
+  return JSON.parse(execFileSync('node', [verify, 'info'], { encoding: 'utf8' })).schema;
 }
 
 /** Starts krnl-serve on a new database as PERSON, and resolves with its address and token. Its
@@ -176,6 +243,34 @@ async function callAgent(side, kind, fn, made) {
   }
 }
 
+/** The headers a file served alike must carry alike. */
+const SERVED_HEADERS = ['content-type', 'content-length', 'content-range', 'content-disposition'];
+
+/** An `http` step (lib.mjs): one GET, with no sign-in, answered as { status, body }. A file served
+ *  (200 or 206) is compared as its bytes, in base64 behind a prefix the normaliser leaves alone
+ *  (never parsed as JSON, so `1.0` and `1e0` differ), with the headers that describe it. Any other
+ *  answer is compared as JSON or text, or as its bytes when it is not UTF-8. */
+async function callHttp(side, url) {
+  const res = await fetch(`${side.base}${url}`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  const raw = `base64:${bytes.toString('base64')}`;
+  if (res.status === 200 || res.status === 206) {
+    const headers = Object.fromEntries(SERVED_HEADERS.map((h) => [h, res.headers.get(h)]));
+    return { status: res.status, body: { headers, bytes: raw } };
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { status: res.status, body: raw };
+  }
+  try {
+    return { status: res.status, body: JSON.parse(text) };
+  } catch {
+    return { status: res.status, body: text };
+  }
+}
+
 /** Whether an agent step's answer is a success: HTTP 200, and no error in it. */
 const agentOk = (r) => r.status === 200 && !(r.body && typeof r.body === 'object' && ('error' in r.body || r.body.result?.isError));
 
@@ -186,6 +281,11 @@ for (const w of wanted) scripts.push([w, (await import(`./${w}.mjs`)).default]);
 
 // Every person the scripts name, checked before a core is started for them.
 for (const [, steps] of scripts) for (const s of steps) if (s[5] !== undefined) personOf(s[5]);
+// And where today's backend's jobs are, if a script waits for them.
+const RUN_STARTED = Date.now();
+const waits = scripts.some(([, steps]) => steps.some((s) => s[0] === 'jobs')) ? scheduledJobs(RUN_STARTED) : null;
+let jobWaits = 0;
+const longestJobWait = { ts: 0, rust: 0 };
 
 const core = CORE ? await startCore() : { url: arg('--rust'), token: arg('--rust-token'), stop: () => {} };
 const sides = {
@@ -205,6 +305,20 @@ if (people.size) {
     usage('these scripts sign other people in, and this core serves one person: build krnl-serve with --features test-identities');
   }
 }
+if (waits) {
+  let answers;
+  try {
+    answers = await waits.coreAnswers(core);
+  } catch (e) {
+    core.stop();
+    throw e;
+  }
+  if (!answers) {
+    core.stop();
+    await waits.end();
+    usage('these scripts wait for scheduled jobs, and this core cannot say what jobs it has: build krnl-serve with --features test-identities');
+  }
+}
 
 const state = { ts: { name: NAME, email: EMAIL }, rust: { name: NAME, email: EMAIL } };
 const names = { ts: namer(), rust: namer() };
@@ -215,6 +329,13 @@ const tablesDiffer = new Map();
 try {
   for (const [script, steps] of scripts) {
     for (const [kind, fn, makeArgs, keep, pick, who] of steps) {
+      if (kind === 'jobs') {
+        const [ts, rust] = await waits.wait(core);
+        jobWaits++;
+        longestJobWait.ts = Math.max(longestJobWait.ts, ts);
+        longestJobWait.rust = Math.max(longestJobWait.rust, rust);
+        continue;
+      }
       const answers = {};
       const envelopes = {};
       const tables = {};
@@ -222,8 +343,13 @@ try {
         const s = state[which];
         const { name, email } = personOf(who);
         s.caller = { name, email };
-        const agentStep = kind === 'agent' || kind === 'mcp';
-        const r = agentStep ? await callAgent(sides[which], kind, fn, makeArgs(s)) : await call(sides[which], kind, fn, makeArgs(s), who);
+        const agentStep = kind === 'agent' || kind === 'mcp' || kind === 'http';
+        const r =
+          kind === 'http'
+            ? await callHttp(sides[which], makeArgs(s))
+            : agentStep
+              ? await callAgent(sides[which], kind, fn, makeArgs(s))
+              : await call(sides[which], kind, fn, makeArgs(s), who);
         const ok = agentStep ? agentOk(r) : r.status === 'success';
         const value = agentStep ? r.body : r.value;
         // A step `mayFail` marks (`?name`) is kept only where it succeeded, and compared either way.
@@ -255,6 +381,7 @@ try {
   }
 } finally {
   core.stop();
+  await waits?.end();
 }
 
 const total = report.length;
@@ -266,6 +393,7 @@ for (const [module, t] of [...modules].sort(([a], [b]) => a.localeCompare(b))) {
 }
 console.log(`${'all'.padEnd(width)}  ${String(total).padStart(5)}  ${String(same).padStart(5)}`);
 console.log(`\n${same} of ${total} calls answered the same, as ${[PERSON, ...[...people.values()].map((p) => p.letters)].join(' and ')}.`);
+if (jobWaits) console.log(`Waited for scheduled jobs ${jobWaits} times: today's backend's for ${longestJobWait.ts} ms at most, the core's for ${longestJobWait.rust} ms.`);
 if (envelopeOrder) console.log(`The envelope's keys came in another order in ${envelopeOrder} calls (rpc.rs writes them sorted).`);
 if (tablesDiffer.size) {
   console.log(`Live-update tables differed in ${[...tablesDiffer.values()].reduce((a, b) => a + b, 0)} calls:`);

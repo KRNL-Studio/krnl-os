@@ -34,6 +34,8 @@ pub enum Domain {
     DeviceCard,
     /// A KRNL license's terms, signed by a license key.
     License,
+    /// The existing device's approval of one pairing exchange.
+    PairApproval,
     /// A batch of one device's changes in one scope, signed by that device (krnl-sync).
     Batch,
     /// A key record: a scope key sealed to member devices, signed by the device that sealed it
@@ -50,6 +52,7 @@ impl Domain {
             Domain::JoinStatement => b"krnl v1 join statement",
             Domain::DeviceCard => b"krnl v1 device card",
             Domain::License => b"krnl v1 license",
+            Domain::PairApproval => b"krnl v1 pairing approval",
             Domain::Batch => b"krnl v1 sync batch",
             Domain::KeyRecord => b"krnl v1 key record",
         }

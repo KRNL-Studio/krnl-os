@@ -8,13 +8,19 @@ name: Desktop release
 # installed app updates itself from a signed release and refuses one signed with another key
 # (krnl/tools/update-test.sh).
 #
-# A tag app-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: its builds also sign the
-# update packages with the release key, and once every check has passed, the publish job puts the
-# packages, their signatures and app.json on a release of that tag (krnl/tools/release-assets.mjs).
-# krnld's releases are tagged krnld-vX.Y.Z. While the release key is the throwaway (krnl-desktop's
-# update.rs), a release is a test build: always a prerelease, and the rolling `updates` release the
-# installed apps read is never pointed at it. That, and where releases are hosted, wait on
-# GATE-RELEASES.
+# Each build makes the update packages too (the .deb and the AppImage themselves, and the .app as a
+# .app.tar.gz), as a release needs them. Tauri makes those only when it can sign them, so a build
+# signs with a key made on its own runner and thrown away with it; that signature is never used.
+#
+# A tag app-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: once every package has been
+# built, opened and updated above, the sign job signs the three update packages with the release key
+# on a fresh runner where nothing of the build runs, and the publish job puts the packages, their
+# signatures and app.json on a release of that tag (krnl/tools/release-assets.mjs). No job that builds
+# or runs anything built ever has the release key.
+# krnld's releases are tagged krnld-vX.Y.Z (krnld-release.yml). While the release key is the
+# throwaway (krnl-desktop's update.rs), a release is a test build: always a prerelease, and the
+# rolling `updates` release the installed apps read is never pointed at it. That, and where releases
+# are hosted, wait on GATE-RELEASES.
 on:
   push:
     tags: ['app-v*']
@@ -45,6 +51,8 @@ env:
   CARGO_TERM_COLOR: always
   # Tauri's bundler, at the version matching the tauri crate's 2.12 line in krnl/Cargo.lock.
   TAURI_CLI: '@tauri-apps/cli@2.12.4'
+  # Each build's update packages, made with a key of that runner's own (see above).
+  UPDATER: '{"bundle":{"createUpdaterArtifacts":true}}'
 
 # Third-party actions are pinned to a commit, as in krnl-ci.yml.
 jobs:
@@ -77,6 +85,10 @@ jobs:
     # Ubuntu 22.04, so the packages need no newer system libraries than 22.04 has, and run there and
     # on everything since.
     runs-on: blacksmith-4vcpu-ubuntu-2204
+    # The packages' artifact by ID, for the jobs that open, sign and publish them: they take exactly
+    # what this job uploaded, and fail if it is gone, never another artifact uploaded under its name.
+    outputs:
+      packages: ${{ steps.packages.outputs.artifact-id }}
     defaults:
       run:
         working-directory: krnl
@@ -113,28 +125,24 @@ jobs:
           id=$(cargo pkgid -p krnl-desktop)
           version=${id##*[#@]}
           [ "$TAG" = "app-v$version" ] || { echo "the tag $TAG is not app-v$version, the version in krnl/Cargo.toml"; exit 1; }
-      # A release's build also signs its update packages (a .sig beside each), with the release key.
-      # Only a tag's run is given the key.
+      # The update packages are the .deb and the AppImage themselves. Their signatures, by this
+      # runner's own key, are left out: the sign job signs the packages again with the release key.
       - name: Build the .deb and the AppImage
         working-directory: krnl/crates/krnl-desktop
         env:
           # The AppImage tools are AppImages themselves, and a runner has no FUSE to mount them.
           APPIMAGE_EXTRACT_AND_RUN: '1'
-          RELEASE: ${{ startsWith(github.ref, 'refs/tags/app-v') }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
-          sign=()
-          [ "$RELEASE" = true ] && sign=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
-          npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage "${sign[@]}" -- --locked
+          npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
+          TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
+            npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" -- --locked
       - uses: actions/upload-artifact@v4
+        id: packages
         with:
           name: linux-packages
           path: |
             krnl/target/release/bundle/deb/*.deb
-            krnl/target/release/bundle/deb/*.deb.sig
             krnl/target/release/bundle/appimage/*.AppImage
-            krnl/target/release/bundle/appimage/*.AppImage.sig
           if-no-files-found: error
           retention-days: 30
       # Two more builds for the update test (the update-linux job): 0.0.1, and 0.0.2 signed with a key
@@ -155,6 +163,9 @@ jobs:
     name: build (mac)
     needs: ui
     runs-on: macos-15
+    # By ID, as on Linux.
+    outputs:
+      packages: ${{ steps.packages.outputs.artifact-id }}
     defaults:
       run:
         working-directory: krnl
@@ -179,25 +190,22 @@ jobs:
         with:
           name: ui
           path: hub/dist-desktop
-      # One app holding both builds, so one download works on any Mac. A release's build also makes
-      # the update package (the .app as a .app.tar.gz) and signs it, as on Linux.
+      # One app holding both builds, so one download works on any Mac, and its update package (the
+      # .app as a .app.tar.gz), made with this runner's own key as on Linux and signed again by the
+      # sign job.
       - name: Build the .dmg, for Apple silicon and Intel
         working-directory: krnl/crates/krnl-desktop
-        env:
-          RELEASE: ${{ startsWith(github.ref, 'refs/tags/app-v') }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/app-v') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
-          sign=()
-          [ "$RELEASE" = true ] && sign=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
-          npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg "${sign[@]}" -- --locked
+          npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
+          TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
+            npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg --config "$UPDATER" -- --locked
       - uses: actions/upload-artifact@v4
+        id: packages
         with:
           name: mac-packages
           path: |
             krnl/target/universal-apple-darwin/release/bundle/dmg/*.dmg
             krnl/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
-            krnl/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
           retention-days: 30
       # The update test's two builds for Apple silicon, as on Linux (the update-mac job).
@@ -234,10 +242,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+        run: |
+          for id in "$LINUX"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
       - uses: actions/download-artifact@v4
         with:
-          name: linux-packages
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
           path: packages
+          merge-multiple: true
       - name: Install what the test runs the app in
         run: |
           sudo apt-get update -q
@@ -290,19 +308,47 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          MAC: ${{ needs.mac.outputs.packages }}
+        run: |
+          for id in "$MAC"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
       - uses: actions/download-artifact@v4
         with:
-          name: mac-packages
+          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
           path: packages
+          merge-multiple: true
       - name: Install the .dmg into Applications
         id: install
         run: |
-          # The artifact keeps the folders below what its paths share: bundle/dmg/ on a release's
-          # run, which also uploads bundle/macos/, and none otherwise.
+          # The artifact keeps the folders below what its paths share: bundle/dmg/ and bundle/macos/.
           dmg=$(find packages -name '*.dmg')
           [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$dmg"
           app=$(ls -d "$RUNNER_TEMP"/dmg/*.app)
+          # The update package (the .app as a .app.tar.gz) is what installed apps update to, and what
+          # the sign job signs, so it must hold this same app: the same files, each with the same
+          # type, mode and bytes.
+          update=$(find packages -name '*.app.tar.gz')
+          [ "$(printf '%s\n' "$update" | grep -c .)" = 1 ] || { echo "expected one .app.tar.gz: $update"; exit 1; }
+          # The updater reads only the first gzip member, where tar reads them all, so the package
+          # must be exactly one member with nothing after it, or the two would see different apps.
+          python3 -I -c 'import sys, zlib
+          d = zlib.decompressobj(31)
+          d.decompress(open(sys.argv[1], "rb").read())
+          d.flush()
+          sys.exit(0 if d.eof and not d.unused_data else sys.argv[1] + " is not exactly one gzip member")' "$update"
+          mkdir "$RUNNER_TEMP/update"
+          tar -xzf "$update" -C "$RUNNER_TEMP/update"
+          [ "$(ls -A "$RUNNER_TEMP/update")" = "$(basename "$app")" ] || { echo "the update package holds:"; ls -A "$RUNNER_TEMP/update"; exit 1; }
+          listing() { (cd "$1" && find . -exec stat -f '%Sp %HT %N' {} + | LC_ALL=C sort); }
+          diff <(listing "$app") <(listing "$RUNNER_TEMP/update/$(basename "$app")")
+          diff -r "$app" "$RUNNER_TEMP/update/$(basename "$app")"
+          echo "the update package holds the .dmg's app"
           cp -R "$app" /Applications/
           hdiutil detach "$RUNNER_TEMP/dmg"
           app="/Applications/$(basename "$app")"
@@ -380,13 +426,89 @@ jobs:
           path: ${{ runner.temp }}/update-test/shots/
           if-no-files-found: warn
 
-  # A tag's release, once every package has been built, opened and updated above: the packages under
-  # names with no spaces, the update packages' signatures (each checked against the pinned key, this
-  # file and this version) and app.json, on a prerelease of the tag. Never the `updates` release.
+  # A tag's update packages, signed for its version with the release key, once every package has been
+  # built, opened and updated above: only the artifacts those runs checked are signed, taken by the
+  # IDs the builds uploaded them under. Not in a build, where build scripts, Tauri's bundler and its
+  # AppImage tools run and could read the key: here, on a fresh runner, nothing of the build runs.
+  # Linux's and the Mac's packages stay in folders of their own and must be exactly the four packages
+  # of this version, so nothing else a build left there is signed. The signer is installed at its
+  # pinned version, with no install scripts, before any step has the key, and only the step that
+  # signs has it in its environment. The runner holds the job's secrets for the whole job, though, so
+  # any code here could reach the key: each action is pinned to a commit, and the job runs nothing
+  # else but the signer.
+  sign:
+    name: sign
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: [linux, mac, open-linux, open-mac, update-linux, update-mac]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # The signatures' artifact by ID, for publish.
+    outputs:
+      signatures: ${{ steps.signatures.outputs.artifact-id }}
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install the signer
+        run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+          MAC: ${{ needs.mac.outputs.packages }}
+        run: |
+          for id in "$LINUX" "$MAC"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
+          path: packages/linux
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
+          path: packages/mac
+          merge-multiple: true
+      - name: Check the packages are this version's four, and nothing else
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#app-v}
+          expected=$(printf '%s\n' "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/linux/deb/KRNL OS_${v}_amd64.deb" \
+            "packages/mac/dmg/KRNL OS_${v}_universal.dmg" "packages/mac/macos/KRNL OS.app.tar.gz" | LC_ALL=C sort)
+          [ "$(find packages ! -type d | LC_ALL=C sort)" = "$expected" ] || { echo "the packages are:"; find packages ! -type d; exit 1; }
+          [ "$(find packages -type f | LC_ALL=C sort)" = "$expected" ] || { echo "not all regular files:"; find packages ! -type d ! -type f; exit 1; }
+      - name: Sign the update packages
+        env:
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          v=${TAG#app-v}
+          for f in "packages/linux/deb/KRNL OS_${v}_amd64.deb" "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/mac/macos/KRNL OS.app.tar.gz"; do
+            "$RUNNER_TEMP/signer/node_modules/.bin/tauri" signer sign --app-version "$v" "$f"
+          done
+      # Only the signatures, each in its package's folder (linux/deb/…, linux/appimage/…,
+      # mac/macos/…): the packages published are the ones the builds uploaded and the runs above
+      # checked.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: signatures
+        with:
+          name: signatures
+          path: packages/*/*/*.sig
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  # A tag's release, once every package has been built, opened, updated and signed above: the
+  # packages under names with no spaces, the update packages' signatures (each checked against the
+  # pinned key, this file and this version) and app.json, on a prerelease of the tag. Never the
+  # `updates` release.
   publish:
     name: publish (prerelease)
     if: startsWith(github.ref, 'refs/tags/app-v')
-    needs: [linux, mac, open-linux, open-mac, update-linux, update-mac]
+    needs: [linux, mac, open-linux, open-mac, update-linux, update-mac, sign]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -400,18 +522,45 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+          MAC: ${{ needs.mac.outputs.packages }}
+          SIGNATURES: ${{ needs.sign.outputs.signatures }}
+        run: |
+          for id in "$LINUX" "$MAC" "$SIGNATURES"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
       - uses: actions/download-artifact@v4
         with:
-          name: linux-packages
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
           path: packages/linux
+          merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
-          name: mac-packages
+          artifact-ids: ${{ needs.mac.outputs.packages || 'none' }}
           path: packages/mac
+          merge-multiple: true
+      # Each signature beside its package.
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signatures || 'none' }}
+          path: packages
+          merge-multiple: true
       - name: Lay out the release
         env:
           TAG: ${{ github.ref_name }}
-        run: node krnl/tools/release-assets.mjs --version "${TAG#app-v}" --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out release packages
+        run: |
+          v=${TAG#app-v}
+          expected=$(printf '%s\n' "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/linux/deb/KRNL OS_${v}_amd64.deb" \
+            "packages/mac/dmg/KRNL OS_${v}_universal.dmg" "packages/mac/macos/KRNL OS.app.tar.gz" \
+            "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage.sig" "packages/linux/deb/KRNL OS_${v}_amd64.deb.sig" \
+            "packages/mac/macos/KRNL OS.app.tar.gz.sig" | LC_ALL=C sort)
+          [ "$(find packages ! -type d | LC_ALL=C sort)" = "$expected" ] || { echo "the packages are:"; find packages ! -type d; exit 1; }
+          [ "$(find packages -type f | LC_ALL=C sort)" = "$expected" ] || { echo "not all regular files:"; find packages ! -type d ! -type f; exit 1; }
+          node krnl/tools/release-assets.mjs --version "${TAG#app-v}" --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out release packages
       - name: Publish it as a prerelease
         env:
           GH_TOKEN: ${{ github.token }}

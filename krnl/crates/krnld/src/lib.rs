@@ -13,6 +13,8 @@ pub mod known_hosts;
 mod output;
 pub mod paths;
 pub mod protocol;
+#[cfg(unix)]
+pub mod runner;
 mod screen;
 #[cfg(unix)]
 pub mod service;
@@ -22,4 +24,4 @@ pub mod ssh;
 #[cfg(unix)]
 pub mod update;
 
-pub use session::Command;
+pub use session::{Command, Tap};

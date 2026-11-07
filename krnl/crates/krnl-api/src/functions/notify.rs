@@ -1,9 +1,11 @@
-//! lib/notify.ts `notify`: dropping something in a member's inbox. Its `ownersOf`, the owners a
-//! digest goes to, comes with the digests' port, its only caller.
+//! lib/notify.ts: `notify`, dropping something in a member's inbox, and `ownersOf`, the owners a
+//! digest goes to.
 
-use krnl_core::access::Viewer;
+use std::collections::HashMap;
+
+use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppResult, Table};
-use krnl_store::Write;
+use krnl_store::{Doc, Order, Write};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -13,6 +15,27 @@ use super::session_route::{session_for, About};
 
 /// The longest preview an item keeps.
 pub(crate) const PREVIEW_MAX: usize = 280;
+
+/// `ownersOf`: a workspace's owners who are people and still members, everyone a digest goes to.
+/// Those never removed first, then those let back in with a room code (marked `removed: false`),
+/// each in the order they joined. Today reads them by `by_workspaceId_and_role_and_kind_and_removed`,
+/// an index that holds nobody else; the core has no such index on members (T1's table), so this
+/// walks the workspace's members once for each of today's two reads and keeps the same rows in the
+/// same order. TS: lib/notify.ts:9
+pub(crate) fn owners_of(w: &Write, workspace_id: &str) -> AppResult<Vec<Doc>> {
+    // A digest is the app's own: no one's access decides who hears it.
+    let nobody = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let mut owners = Vec::new();
+    for removed in [None, Some(json!(false))] {
+        let walk = w.scan(Table::Members, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?;
+        let all = walk.visible_take(&nobody, &|_: &Viewer, _: &Doc| true, usize::MAX);
+        owners.extend(all.into_iter().map(Visible::into_inner).filter(|m| {
+            let is = |field: &str, value: &str| m.get(field).and_then(Value::as_str) == Some(value);
+            is("role", "owner") && is("kind", "human") && m.get("removed") == removed.as_ref()
+        }));
+    }
+    Ok(owners)
+}
 
 /// What lands in the inbox (`notify`'s `n`), with today's field names. Ids are strings.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -55,7 +78,6 @@ pub(crate) struct Notice {
 
 /// `notify`: drop something in member `to`'s inbox. Never notifies you about yourself, or an
 /// archived agent, and agents only when a runner will act on it.
-#[allow(dead_code, reason = "T4's runs and workQueue ports are its first callers")]
 pub(crate) fn notify(w: &Write, viewer: &Viewer, to: &str, n: Notice) -> AppResult<()> {
     let sibling = n.session_id.is_some() && n.session_id != n.actor_session_id;
     let actor_is_to = n.actor_id.as_deref() == Some(to);
@@ -143,6 +165,7 @@ mod tests {
         tell(&db, &x.rohit, Notice { workspace_id: "elsewhere".into(), ..n(&x.agent) });
         assert!(inbox(&db, &x.rohit).is_empty(), "another workspace");
         tell(&db, "not-a-member", n(&x.rohit));
+        assert!(inbox(&db, "not-a-member").is_empty(), "someone who is not a member");
     }
 
     #[test]

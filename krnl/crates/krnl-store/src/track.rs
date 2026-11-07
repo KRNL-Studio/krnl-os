@@ -16,13 +16,15 @@ use serde_json::Value;
 
 use crate::{Doc, Read, Write};
 
-/// Tables, by scope.
+/// Tables, by scope. A table is a table's name, or one of the finer keys today's backend notes for databases:
+/// `databaseRow:<id>` (one row changed, so a window patches that row in place) and `databaseSchema` (a database's
+/// properties, name or place changed, so a window drops the view pages it holds).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Scopes(pub BTreeMap<String, BTreeSet<&'static str>>);
+pub struct Scopes(pub BTreeMap<String, BTreeSet<String>>);
 
 impl Scopes {
-    pub fn add(&mut self, scope: impl Into<String>, table: &'static str) {
-        self.0.entry(scope.into()).or_default().insert(table);
+    pub fn add(&mut self, scope: impl Into<String>, table: impl Into<String>) {
+        self.0.entry(scope.into()).or_default().insert(table.into());
     }
 
     pub fn merge(&mut self, other: Scopes) {
@@ -89,6 +91,12 @@ fn scopes_of(read: &Read, table: Table, doc: &Doc) -> Result<Vec<String>> {
 }
 
 pub(crate) fn note_doc_read(read: &Read, table: Table, doc: &Doc) -> Result<()> {
+    // A database or one of its rows is pinned to its own id. TS: runtime.ts:245
+    if matches!(table, Table::Databases | Table::DatabaseRows) {
+        let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default();
+        read.reads.borrow_mut().add(format!("id:{id}"), table.name());
+        return Ok(());
+    }
     let scope = scopes_of(read, table, doc)?.into_iter().next().unwrap_or_else(|| "global".into());
     read.reads.borrow_mut().add(scope, table.name());
     Ok(())
@@ -115,10 +123,33 @@ pub(crate) fn note_range_read(read: &Read, table: Table, eq: &[(String, Value)])
     Ok(false)
 }
 
+/// The fields of a database whose change makes its open views out of date. TS: runtime.ts:285
+const DATABASE_SCHEMA_FIELDS: [&str; 7] =
+    ["properties", "name", "description", "archived", "projectId", "folderId", "storedComputed"];
+
 pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: Option<&Doc>) -> Result<()> {
+    // Only a change of a database, before and after, can say its schema changed: today's insert and delete note
+    // one document. TS: runtime.ts:285
+    if let (Table::Databases, Some(b), Some(a)) = (table, before, after) {
+        if DATABASE_SCHEMA_FIELDS.iter().any(|k| b.get(*k) != a.get(*k)) {
+            let id = a.get("_id").and_then(Value::as_str).unwrap_or_default();
+            w.writes.borrow_mut().add(format!("id:{id}"), "databaseSchema");
+        }
+    }
     for doc in [before, after].into_iter().flatten() {
         let scopes = scopes_of(w, table, doc)?;
         let mut writes = w.writes.borrow_mut();
+        // TS: runtime.ts:288-289
+        let id = || doc.get("_id").and_then(Value::as_str).unwrap_or_default();
+        if table == Table::Databases {
+            writes.add(format!("id:{}", id()), table.name());
+        }
+        if table == Table::DatabaseRows {
+            // `${d.databaseId}`: a row that names no database is noted under "undefined", as JavaScript writes it.
+            let database = doc.get("databaseId").and_then(Value::as_str).unwrap_or("undefined");
+            writes.add(format!("id:{database}"), format!("databaseRow:{}", id()));
+            writes.add(format!("id:{}", id()), table.name());
+        }
         if scopes.is_empty() {
             writes.add("global", table.name());
         }
@@ -195,5 +226,86 @@ mod tests {
         let (again, nothing) = store.write_tracked(|w| w.delete(Table::Messages, &message)).unwrap();
         assert_eq!(again, None);
         assert!(nothing.is_empty());
+    }
+
+    /// A database and its rows are pinned to their own ids, a row's write is announced to its database by the
+    /// row's id, and only a change of what a view shows of a database is a schema change. TS: runtime.ts:245, :285
+    #[test]
+    fn database_reads_and_writes_are_pinned_to_their_ids() {
+        let store = Store::open(&temp_db("track-databases"), &[4u8; 32]).unwrap();
+        let (db, row) = store
+            .write(|w| {
+                let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
+                let db =
+                    w.insert(Table::Databases, obj(json!({"workspaceId": ws, "name": "Leads", "properties": []})))?;
+                let row =
+                    w.insert(Table::DatabaseRows, obj(json!({"workspaceId": ws, "databaseId": db, "values": {}})))?;
+                Ok((db, row))
+            })
+            .unwrap();
+        let (_, read) = store
+            .read_tracked(|r| {
+                r.get(Table::DatabaseRows, &row)?;
+                r.get(Table::Databases, &db)?;
+                Ok(())
+            })
+            .unwrap();
+        let scopes = |s: &Scopes| {
+            s.0.iter().map(|(k, v)| (k.clone(), v.iter().cloned().collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let mut want = vec![
+            (format!("id:{db}"), vec!["databases".to_owned()]),
+            (format!("id:{row}"), vec!["databaseRows".to_owned()]),
+        ];
+        want.sort();
+        assert_eq!(scopes(&read), want);
+
+        let (_, wrote) =
+            store.write_tracked(|w| w.patch(Table::DatabaseRows, &row, obj(json!({"values": {"a": 1}})))).unwrap();
+        assert!(wrote.0[&format!("id:{db}")].contains(&format!("databaseRow:{row}")));
+        assert!(wrote.0[&format!("id:{row}")].contains("databaseRows"));
+        assert!(!wrote.0[&format!("id:{db}")].contains("databaseSchema"));
+
+        let (_, renamed) =
+            store.write_tracked(|w| w.patch(Table::Databases, &db, obj(json!({"name": "Deals"})))).unwrap();
+        assert!(renamed.0[&format!("id:{db}")].contains("databaseSchema"));
+        assert!(renamed.0[&format!("id:{db}")].contains("databases"));
+        let (_, iconed) = store.write_tracked(|w| w.patch(Table::Databases, &db, obj(json!({"icon": "x"})))).unwrap();
+        assert!(!iconed.0[&format!("id:{db}")].contains("databaseSchema"));
+        assert!(iconed.0[&format!("id:{db}")].contains("databases"));
+    }
+
+    /// A row that names no database is announced under "undefined", as JavaScript writes `${d.databaseId}`.
+    #[test]
+    fn a_row_without_a_database_is_announced_under_undefined() {
+        let store = Store::open(&temp_db("track-row-undefined"), &[4u8; 32]).unwrap();
+        let (row, wrote) = store
+            .write_tracked(|w| {
+                let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
+                w.insert(Table::DatabaseRows, obj(json!({"workspaceId": ws, "values": {}})))
+            })
+            .unwrap();
+        assert!(wrote.0["id:undefined"].contains(&format!("databaseRow:{row}")));
+    }
+
+    /// Announcing a row, as a computed value that changed does, wakes its database by the row's id and the row's
+    /// own readers, and writes nothing. TS: runtime.ts:1646 announceDatabaseRows
+    #[test]
+    fn announcing_a_row_wakes_its_database_and_its_readers() {
+        let store = Store::open(&temp_db("track-announce"), &[4u8; 32]).unwrap();
+        let (db, row) = store
+            .write(|w| {
+                let ws = w.insert(Table::Workspaces, obj(json!({"name": "S"})))?;
+                let db = w.insert(Table::Databases, obj(json!({"workspaceId": ws, "name": "Leads"})))?;
+                let row =
+                    w.insert(Table::DatabaseRows, obj(json!({"workspaceId": ws, "databaseId": db, "values": {}})))?;
+                Ok((db, row))
+            })
+            .unwrap();
+        let before = store.read(|r| r.get(Table::DatabaseRows, &row)).unwrap().unwrap();
+        let ((), announced) = store.write_tracked(|w| w.announce(Table::DatabaseRows, &before)).unwrap();
+        assert!(announced.0[&format!("id:{db}")].contains(&format!("databaseRow:{row}")));
+        assert!(announced.0[&format!("id:{row}")].contains("databaseRows"));
+        assert_eq!(store.read(|r| r.get(Table::DatabaseRows, &row)).unwrap(), Some(before));
     }
 }
