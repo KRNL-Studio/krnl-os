@@ -1308,6 +1308,29 @@ pub(crate) struct UpdateIssueArgs {
     /// Closes a parent whose sub-issues are still open. Without it, that is refused.
     #[serde(default, deserialize_with = "optional")]
     pub(crate) close_with_open_children: Option<bool>,
+    /// The agent session making the change, for its claim. Only the agent API sets it; a caller's
+    /// arguments never do.
+    #[serde(skip)]
+    pub(crate) session_id: Option<String>,
+}
+
+/// Refuses an agent marking an issue done while its latest review round has blocking findings.
+/// Findings that do not block never stop it, and a person may always decide.
+/// TS: hub/convex/reviews.ts:128 assertNoBlockingFindings
+fn assert_no_blocking_findings(me: &Doc, issue: &Doc, key: &str) -> AppResult<()> {
+    let blocking = issue.get("review").filter(|r| truthy(Some(*r))).and_then(|r| r.get("blocking"));
+    let n = match blocking.and_then(Value::as_f64) {
+        Some(n) if n != 0.0 => n,
+        _ => return Ok(()),
+    };
+    if str_of(me, "kind") == "human" {
+        return Ok(());
+    }
+    // reviews.ts `plural`: `${n} blocking finding(s)`.
+    let findings = format!("{} blocking finding{}", js_number_text(n), if n == 1.0 { "" } else { "s" });
+    Err(conflict(format!(
+        "{key}'s latest review round left {findings}. Fix them and record a round that approves, or ask a person to mark it done."
+    )))
 }
 
 pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
@@ -1368,9 +1391,12 @@ pub(crate) fn update_issue(
     if open_queue_job(&issue) && !from_queue && (new_status.is_some() || reassigns) {
         return Err(conflict("Use Work queue to claim, review or cancel this issue"));
     }
-    // A live claim lets only its holder or a person move the issue (lib/claims.ts assertMayMoveClaimed). A person
-    // always may. For an agent it asks when the claim lapses, which needs the liveSessions and agentStatus tables this
-    // store does not have yet, so an agent is let through as before. TS: hub/convex/issues.ts:701
+    // A live claim lets only its holder or a person move the issue. TS: hub/convex/issues.ts:701
+    if new_status.is_some() || reassigns {
+        if let Some(claim) = issue.get("claim").filter(|c| truthy(Some(*c))) {
+            crate::functions::claims::assert_may_move(w, me, claim, a.session_id.as_deref())?;
+        }
+    }
     let rescopes = a.title.as_ref().is_some_and(|t| t != str_of(&issue, "title"))
         || a.description.as_ref().is_some_and(|d| d != str_of(&issue, "description"));
     if (open_queue_job(&issue) || queue_state(&issue) == Some("accepted")) && rescopes {
@@ -1401,8 +1427,10 @@ pub(crate) fn update_issue(
             )));
         }
     }
-    // An agent may not close an issue whose latest review round left blocking findings (reviews.ts
-    // assertNoBlockingFindings). Review rounds come with the reviews module's port. TS: hub/convex/issues.ts:717
+    // TS: hub/convex/issues.ts:717
+    if to_status == Some("done") && was != "done" {
+        assert_no_blocking_findings(me, &issue, &key)?;
+    }
     // The work queue closes what its review accepted, whatever the sub-issues say.
     if new_status.is_some_and(is_closed)
         && !is_closed(was)
@@ -2344,5 +2372,32 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    // TS: reviews.ts:128 assertNoBlockingFindings
+    #[test]
+    fn an_agent_cannot_mark_done_what_its_latest_review_round_blocked() {
+        let doc = |v: Value| -> Doc { v.as_object().unwrap().clone().into_iter().collect() };
+        let (agent, person) = (doc(json!({ "kind": "agent" })), doc(json!({ "kind": "human" })));
+        let blocked = doc(json!({ "review": { "round": 1, "blocking": 2, "verdict": "changes" } }));
+        let refused = assert_no_blocking_findings(&agent, &blocked, "KOB-1").unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            AppError::app("conflict", "KOB-1's latest review round left 2 blocking findings. Fix them and record a round that approves, or ask a person to mark it done.").to_string()
+        );
+        let one = doc(json!({ "review": { "round": 1, "blocking": 1 } }));
+        assert!(assert_no_blocking_findings(&agent, &one, "KOB-1")
+            .unwrap_err()
+            .to_string()
+            .contains("left 1 blocking finding."));
+        assert!(assert_no_blocking_findings(&person, &blocked, "KOB-1").is_ok());
+        let approved = doc(json!({ "review": { "round": 2, "blocking": 0 } }));
+        assert!(assert_no_blocking_findings(&agent, &approved, "KOB-1").is_ok());
+        assert!(assert_no_blocking_findings(&agent, &doc(json!({})), "KOB-1").is_ok());
     }
 }

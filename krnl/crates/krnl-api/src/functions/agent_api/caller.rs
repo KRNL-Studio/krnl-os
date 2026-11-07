@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read, Write};
+use krnl_store::{Doc, Order, Read, Write};
 use serde_json::{json, Value};
 
 use crate::access::{
@@ -283,14 +283,15 @@ fn assert_may_name(r: &Read, key: &Doc, name: &str) -> AppResult<()> {
         }
         return Ok(());
     }
-    // TS reads the key's pairing first (`pairings` by keyId). A key here is never paired: pairing a
-    // device is T4's /api/pair, and this store has no pairings table yet, so a key has no device of
-    // its own and takes it from its agents' names, as a key made by hand does.
-    let paired: Option<String> = None;
+    // A paired device's key is that device (keys:redeemPairing writes `device` on its pairing).
+    let pairing = decide(r.scan(Table::Pairings, &[("keyId", json!(id(key)))], Order::Asc, None)?, 1).pop();
+    let paired: Option<String> = pairing.as_ref().and_then(|p| p.get("device")?.as_str().map(str::to_owned));
     let known: Vec<String> =
         decide(key_agents(r, id(key), workspace)?, 10).iter().map(|m| str_of(m, "name").to_owned()).collect();
+    // `paired ?? ...`: an empty device stays empty rather than falling back, as in TS.
     let device = paired.clone().or_else(|| known.iter().find_map(|n| device_of(n).map(str::to_owned)));
-    if paired.is_none() && known.is_empty() {
+    let device = device.filter(|d| !d.is_empty());
+    if paired.as_deref().is_none_or(str::is_empty) && known.is_empty() {
         return Ok(());
     }
     if let Some(d) = &device {

@@ -23,6 +23,7 @@ mod agents;
 mod boot;
 mod channels;
 mod chat;
+mod claims;
 pub(crate) mod client_errors;
 mod colors;
 mod folders;

@@ -3,8 +3,8 @@
 //! changes, so an idle workspace costs nothing.
 //!
 //! These are public queries that take the device key itself; it is hashed here and checked exactly
-//! as the agent API checks it. Nothing in them writes. `runnerWatch` is T4's, with the runner's other
-//! functions.
+//! as the agent API checks it. Nothing in them writes. `runnerWatch` checks its key and is unported
+//! until KOB-359.
 
 use krnl_core::{unported, AppError, AppResult};
 use krnl_store::{Doc, Read};
@@ -19,8 +19,11 @@ use super::{Functions, Run};
 use crate::access::WORKSPACE_KEY_NO_DEVICE;
 use crate::rpc::{Ctx, Reply};
 
-pub const FUNCTIONS: Functions =
-    &[("agentLive:feed", Run::Query(feed)), ("agentLive:sessionPush", Run::Query(session_push))];
+pub const FUNCTIONS: Functions = &[
+    ("agentLive:feed", Run::Query(feed)),
+    ("agentLive:runnerWatch", Run::Query(runner_watch)),
+    ("agentLive:sessionPush", Run::Query(session_push)),
+];
 
 /// The key and the member a live query's token and agent name are. The member must have called
 /// before. TS: agentLive.ts:16 liveAgent
@@ -32,6 +35,23 @@ pub(crate) fn live_agent(r: &Read, token: &str, agent: &str, runner: bool) -> Ap
     let me =
         me.ok_or_else(|| AppError::app("not_found", format!("Call checkin once as \"{agent}\" before subscribing")))?;
     Ok((key, me))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerWatchArgs {
+    token: String,
+    agent: String,
+    #[allow(dead_code, reason = "runnerWork ignores it today too (`_device`)")]
+    device: String,
+}
+
+/// Work waiting for this device. The key is checked as today, so a bad or workspace key is refused
+/// the same way; the work itself (runnerWork) is unported until KOB-359. TS: agentLive.ts:37 runnerWatch
+fn runner_watch(_: &Ctx, r: &Read, a: Value) -> Reply {
+    let RunnerWatchArgs { token, agent, .. } = args(a)?;
+    live_agent(r, &token, &agent, true)?;
+    unported!("agentLive:runnerWatch (KOB-359)");
 }
 
 #[derive(Deserialize)]

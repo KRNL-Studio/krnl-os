@@ -130,7 +130,7 @@ fn describe(r: &Read, look: &Lookups, n: &Doc) -> AppResult<Doc> {
     let message = look.of(r, Table::Messages, n, "messageId")?;
     let doc = look.of(r, Table::Docs, n, "docId")?;
     if text(n, "boardId").is_some() {
-        // seesNotice refuses a board's item before it gets here, until boards are ported.
+        // seesNotice hides a board's item before it gets here, until boards are ported (KOB-187).
         unported!("inbox describe for a board");
     }
     let via = match (&channel, &message) {

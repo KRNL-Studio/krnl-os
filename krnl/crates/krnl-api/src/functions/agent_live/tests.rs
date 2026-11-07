@@ -169,3 +169,20 @@ fn session_push_checks_the_key_then_says_it_is_not_ported() {
     assert_eq!(refusal(push("atlas_wrong")), ("unauthorized".to_owned(), "That key is not valid".to_owned()));
     assert!(matches!(push(&token), Err(AppError::Unported(what)) if what.starts_with("agentLive:sessionPush")));
 }
+
+// agentLive.ts:37 runnerWatch: the runner subscribes to it. Its work (runnerWork) comes with KOB-359;
+// until then the key is checked as today, and then it says it is not ported rather than that the
+// function does not exist.
+#[test]
+fn runner_watch_checks_the_key_then_says_it_is_not_ported() {
+    let w = World::new("feed-runner");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    let token = w.raw_key("Test device");
+    w.ok(&key, "claude-code@rog", "checkin", json!({}));
+    let watch = |token: &str| {
+        live(&w, "agentLive:runnerWatch", json!({ "token": token, "agent": "claude-code@rog", "device": "rog" }))
+    };
+    assert_eq!(refusal(watch("atlas_wrong")), ("unauthorized".to_owned(), "That key is not valid".to_owned()));
+    assert!(matches!(watch(&token), Err(AppError::Unported(what)) if what.starts_with("agentLive:runnerWatch")));
+}
