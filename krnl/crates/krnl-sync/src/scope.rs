@@ -46,7 +46,6 @@ impl Scope {
             Table::AgentSessions
             | Table::Grants
             | Table::Members
-            | Table::Notifications
             | Table::Projects
             | Table::RoomCodes
             | Table::RunRefusals
@@ -65,6 +64,9 @@ impl Scope {
             | Table::LiveSessions
             | Table::McpGrants
             | Table::McpTokens
+            // Each is for one person, and every member's device opens the workspace's scopes
+            // (review-309). A person hears on their own devices once places are scopes: KOB-445.
+            | Table::Notifications
             | Table::Pairings
             | Table::RetiredKeys
             | Table::ScheduledFunctions => None,

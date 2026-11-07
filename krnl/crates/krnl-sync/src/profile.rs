@@ -27,7 +27,7 @@ use krnl_identity::{
     Asking, Body, DeviceCard, DeviceId, DeviceKeys, DeviceRoot, Hash32, Join, License, Origin, PairApproval, Pending,
     RecoveryWords, Role, SignedCard, SignedEntry, State, UserId, UserKeys, WorkspaceId,
 };
-use krnl_store::rusqlite::{self, params};
+use krnl_store::rusqlite::{self, params, OptionalExtension};
 use krnl_store::sign_in::{self, Binding, Via};
 use krnl_store::{Op, Store};
 use serde::{Deserialize, Serialize};
@@ -130,6 +130,28 @@ fn same_origin(conn: &rusqlite::Connection, state: &State) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Refuses when this store holds the app's row of a workspace other than `own`: its rows would
+/// travel under this workspace's keys, to people never let into it (review-309).
+fn no_other_workspace(conn: &rusqlite::Connection, own: Option<&str>) -> Result<()> {
+    let other: Option<String> = conn
+        .query_row(
+            "select id from ops where tbl = ?1 and (?2 is null or id != ?2) limit 1",
+            params![krnl_core::Table::Workspaces.number(), own],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match other {
+        Some(id) => Err(anyhow!("this device holds another workspace ({id}), whose rows must not travel here")),
+        None => Ok(()),
+    }
+}
+
+/// The store's last change number: changes up to it were made before this device was in the
+/// workspace, so sealing starts after them.
+fn last_change(conn: &rusqlite::Connection) -> Result<i64> {
+    Ok(conn.query_row("select coalesce(max(seq), 0) from ops", [], |r| r.get(0))?)
 }
 
 impl Profile {
@@ -356,12 +378,23 @@ impl Profile {
             Some(row) => Some(self.origin_of(row)?),
             None => None,
         };
+        // With no row of its own, the workspace starts empty: what the store held before stays here.
+        let from = self.store.read(|r| {
+            no_other_workspace(r.conn(), row)?;
+            match row {
+                Some(_) => Ok(0),
+                None => last_change(r.conn()),
+            }
+        })?;
         let (user, words) = UserKeys::create();
         let first = genesis(name, &user, person, self.card(user.id(), device_name)?, now_ms(), license, origin);
         drop(user);
         let ws = WorkspaceId(first.hash());
-        self.db
-            .kv_set_all(&[("pending_words", words.phrase().as_bytes()), ("workspace", &postcard::to_stdvec(&ws)?)])?;
+        self.db.kv_set_all(&[
+            ("pending_words", words.phrase().as_bytes()),
+            ("sealed_through", &from.to_le_bytes()),
+            ("workspace", &postcard::to_stdvec(&ws)?),
+        ])?;
         self.add_entries(std::slice::from_ref(&first))?;
         self.rotate(&self.state()?, &Scope::ALL)?;
         Ok(words)
@@ -427,6 +460,10 @@ impl Profile {
         if invite.device != self.device.id() {
             return Err(anyhow!("this invite was made on another device"));
         }
+        // Only the first device sends the readings rows moved in carry (`seal::clocks_of`).
+        if state.origin.as_ref().is_some_and(|o| o.clock == join.device.card.clock) {
+            return Err(anyhow!("a join request whose clock is the one the workspace's rows came with"));
+        }
         let again = invite.used_by == Some(join.user.user)
             && join.check(&state.workspace).is_ok()
             && state
@@ -465,7 +502,8 @@ impl Profile {
     /// own binding (`deviceSignIns`, via "sync"): a binding the app made by itself (via "ensure")
     /// gives way, but one to another person made by an import or an earlier join refuses the
     /// welcome, so nothing is kept. Then keep the log and the key records, and open the keys sealed
-    /// to this device.
+    /// to this device. The first time, this device must hold no other workspace's rows, and what
+    /// it changed before stays here: only changes made from now on are sealed.
     fn accept(&self, workspace: WorkspaceId, welcome: &Welcome) -> Result<State> {
         let state = replay(&workspace, &welcome.entries)?;
         let (device, _) =
@@ -473,14 +511,23 @@ impl Profile {
         if device.card.endpoint != self.endpoint_id() || device.card.clock != self.clock()? {
             return Err(anyhow!("the welcome lets in another card under this device's name"));
         }
-        self.store.write(|w| {
+        let first = self.workspace()?.is_none();
+        let from = self.store.write(|w| {
             same_origin(w.conn(), &state)?;
-            match &welcome.user {
-                Some(user) => sign_in::bind(w, &self.token, user, Via::Sync),
-                None => Ok(()),
+            if first {
+                no_other_workspace(w.conn(), state.origin.as_ref().map(|o| o.row.as_str()))?;
             }
+            if let Some(user) = &welcome.user {
+                sign_in::bind(w, &self.token, user, Via::Sync)?;
+            }
+            last_change(w.conn())
         })?;
-        self.db.kv_set("workspace", &postcard::to_stdvec(&workspace)?)?;
+        let ws = postcard::to_stdvec(&workspace)?;
+        if first {
+            self.db.kv_set_all(&[("sealed_through", &from.to_le_bytes()), ("workspace", &ws)])?;
+        } else {
+            self.db.kv_set("workspace", &ws)?;
+        }
         self.add_entries(&welcome.entries)?;
         self.add_key_records(&welcome.keys)?;
         let state = self.state()?;
@@ -592,7 +639,7 @@ impl Profile {
         let from =
             self.db.kv_get("sealed_through")?.map_or(0, |b| i64::from_le_bytes(b[..].try_into().unwrap_or([0; 8])));
         let clocks = seal::clocks_of(state, &self.device.id(), card);
-        let own = format!("{:016x}", clocks[0]);
+        let Some(own) = clocks.first().map(|c| format!("{c:016x}")) else { return Ok((vec![], from)) };
         let also = clocks.get(1).map_or_else(|| own.clone(), |c| format!("{c:016x}"));
         self.store.read(|r| {
             same_origin(r.conn(), state)?;
@@ -692,7 +739,7 @@ impl Profile {
                 salt: *random32(),
             };
             let batch = Batch::seal(&header, ops, key, &self.device)?;
-            self.db.keep_batch(&header, &batch.hash(), &batch)?;
+            self.db.keep_batch(&header, &batch.hash(), &batch, true)?;
             sealed += 1;
         }
         self.db.kv_set("sealed_through", &last.to_le_bytes())?;
@@ -753,6 +800,7 @@ impl Profile {
             report.not_yet += pack.batches.len();
             return Ok(report);
         }
+        report.rows_changed += self.apply_kept(&state)?;
         let mut batches: Vec<(BatchHeader, &Batch)> = Vec::new();
         for b in &pack.batches {
             match b.peek() {
@@ -799,11 +847,15 @@ impl Profile {
                         ));
                         continue;
                     }
+                    // Kept first: a crash before the store takes it leaves a batch `apply_kept`
+                    // applies, never changes held only in the store, which this device could not
+                    // pass on (they carry the author's clock, not this device's).
+                    self.db.keep_batch(&opened.header, &opened.hash, batch, false)?;
                     report.rows_changed += self.store.write(|w| {
                         same_origin(w.conn(), &state)?;
                         w.apply(&opened.ops)
                     })?;
-                    self.db.keep_batch(&opened.header, &opened.hash, batch)?;
+                    self.db.mark_applied(&opened.hash)?;
                     report.batches += 1;
                 }
                 Err(Refusal::Later(_)) => report.not_yet += 1,
@@ -814,6 +866,21 @@ impl Profile {
             }
         }
         Ok(report)
+    }
+
+    /// Apply the batches kept but not yet applied (a crash came between the two), returning the
+    /// rows changed. Each passed every check when it was kept; applying it twice changes nothing.
+    fn apply_kept(&self, state: &State) -> Result<usize> {
+        let mut changed = 0;
+        for batch in self.db.unapplied()? {
+            let ops = seal::reopen(&batch, |id| self.key_by_id(id))?;
+            changed += self.store.write(|w| {
+                same_origin(w.conn(), state)?;
+                w.apply(&ops)
+            })?;
+            self.db.mark_applied(&batch.hash())?;
+        }
+        Ok(changed)
     }
 
     /// The batches in `batches` that a removed device may still have counted: walking back from its

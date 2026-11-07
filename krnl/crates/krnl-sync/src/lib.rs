@@ -4,8 +4,8 @@
 //! one device's side of the protocol (`profile`). See the track spec (KRNL OS doc "T3: sharing a
 //! workspace with no KRNL server", KOB-183).
 //!
-//! DRAFT. Built against the recommended answers to the GATE-SYNC questions; nothing here merges
-//! until GATE-SYNC clears. Each answer sits in one place, named in the draft PR.
+//! Built on the GATE-SYNC answers (the track spec names where each sits). Nothing turns sync on:
+//! the desktop app and krnld do not use this crate yet, and the blockers left are on KOB-183.
 
 mod aead;
 pub mod invite;

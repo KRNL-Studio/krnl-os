@@ -486,6 +486,10 @@ pub struct Device {
     /// Removed on its own, or with its person. A removed device never comes back: its person
     /// enrols a new one.
     pub removed: bool,
+    /// The removal in effect, if removed: what someone who must know the removal had seen
+    /// (krnl-sync's fresh keys) checks for, since a removal voided later may have let the device
+    /// back in for a while.
+    pub removed_by: Option<Hash32>,
     /// Enrolled by the person's words (a recovery), not by one of their devices. The app tells the
     /// person's other devices, since whoever holds leaked words can enrol a device.
     pub by_words: bool,
@@ -1146,7 +1150,9 @@ impl Run {
                 state.members.insert(*user, m.clone());
             }
             for d in &taken.devices {
-                state.devices.get_mut(d).expect("removed, so known").removed = false;
+                let device = state.devices.get_mut(d).expect("removed, so known");
+                device.removed = false;
+                device.removed_by = None;
             }
         }
         Some((state, undid))
@@ -1334,6 +1340,7 @@ impl Run {
                 let mut gone = vec![];
                 for (id, d) in state.devices.iter_mut().filter(|(_, d)| d.card.user == *target && !d.removed) {
                     d.removed = true;
+                    d.removed_by = Some(*hash);
                     gone.push(*id);
                 }
                 state.removals.entry(*target).or_default().push(*hash);
@@ -1357,7 +1364,9 @@ impl Run {
                     ));
                 }
                 check_cuts(state, cuts, |d| d.card.device == *device)?;
-                state.devices.get_mut(device).expect("checked above").removed = true;
+                let gone = state.devices.get_mut(device).expect("checked above");
+                gone.removed = true;
+                gone.removed_by = Some(*hash);
                 keep_cuts(state, cuts);
                 self.took.insert(*hash);
                 self.before.insert(*hash, Taken { member: None, devices: vec![*device] });
@@ -1411,7 +1420,10 @@ fn enrol(graph: &Graph, state: &mut State, card: &DeviceCard, by: Hash32, by_wor
     if card.device.0 == card.user.0 || state.members.keys().any(|u| u.0 == card.device.0) {
         return Err(anyhow!("a device whose key is a person's key"));
     }
-    state.devices.insert(card.device, Device { card: card.clone(), enrolled_by: by, removed: false, by_words });
+    state.devices.insert(
+        card.device,
+        Device { card: card.clone(), enrolled_by: by, removed: false, removed_by: None, by_words },
+    );
     Ok(())
 }
 

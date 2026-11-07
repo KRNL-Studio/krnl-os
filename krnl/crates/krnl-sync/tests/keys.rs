@@ -287,3 +287,40 @@ fn a_record_waits_for_the_entries_it_follows() {
     assert_eq!(held.len(), 1);
     assert_eq!(ready_view.current(SCOPE, &state, &held).map(|k| k.id), Some(key.id));
 }
+
+/// A removal voided since (its admin made a member at the same time) and a later one: between the
+/// two the device was live and a key made after the first may have reached it, so that key is never
+/// used once the second removal is in (review-309).
+#[test]
+fn a_key_made_after_a_removal_voided_since_is_never_used_after_the_next_removal() {
+    let owner = person("Rohit");
+    let admin = person("Alex");
+    let gone = person("Sam");
+    let mut log = Log::new(&owner);
+    log.admit(&owner, &admin, Role::Admin);
+    log.admit(&owner, &gone, Role::Member);
+    let heads = log.state().heads;
+    log.write(&admin, heads.clone(), 1_000, removal(&gone));
+    let then = log.state();
+    assert!(then.live_device(&gone.device.id()).is_none());
+    let key = ScopeKey::create(1);
+    let records = vec![wrap_key(&then, SCOPE, &key, Made::New, then.sealing_to(), &owner.device).unwrap()];
+
+    log.write(&owner, heads, 1_001, Body::SetRole { user: admin.keys.id(), role: Role::Member });
+    let voided = log.state();
+    assert!(voided.live_device(&gone.device.id()).is_some(), "the admin's removal is void");
+    let entries = opened(&log);
+    let live_view = view(&voided, &entries, &records, &owner.device.id());
+    assert!(
+        live_view.lacking(SCOPE, &key.id, &voided).iter().any(|(d, _)| **d == gone.device.id()),
+        "while the removal is void, passing the key on reaches the device"
+    );
+
+    log.add(&owner, removal(&gone));
+    let now = log.state();
+    assert!(now.live_device(&gone.device.id()).is_none());
+    let entries = opened(&log);
+    let now_view = view(&now, &entries, &records, &owner.device.id());
+    let now_held = held(&now_view, &owner.device);
+    assert!(now_view.current(SCOPE, &now, &now_held).is_none(), "the key may have reached the removed device");
+}

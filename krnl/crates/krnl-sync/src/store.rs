@@ -40,7 +40,7 @@ impl SyncDb {
              create table if not exists scope_keys (id blob primary key, scope blob not null, version integer not null, body blob not null);
              create table if not exists batches (
                hash blob primary key, scope blob not null, author blob not null, seq integer not null, body blob not null,
-               unique (scope, author, seq));
+               applied integer not null default 1, unique (scope, author, seq));
              create table if not exists refused (hash blob primary key, why text not null);",
         )
         .context("opening the sync database")?;
@@ -170,19 +170,35 @@ impl SyncDb {
         rows.map(|b| Ok(postcard::from_bytes(&b?)?)).collect()
     }
 
-    /// Keep a batch at a free number; a clash is an error, never a silent skip.
-    pub fn keep_batch(&self, header: &BatchHeader, hash: &Hash32, batch: &Batch) -> Result<()> {
+    /// Keep a batch at a free number; a clash is an error, never a silent skip. `applied` says
+    /// whether the app's store already holds its changes (`mark_applied` once it does).
+    pub fn keep_batch(&self, header: &BatchHeader, hash: &Hash32, batch: &Batch, applied: bool) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "insert into batches (hash, scope, author, seq, body) values (?1, ?2, ?3, ?4, ?5)",
+            "insert into batches (hash, scope, author, seq, body, applied) values (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 hash.0.as_slice(),
                 postcard::to_stdvec(&header.scope)?,
                 postcard::to_stdvec(&header.author)?,
                 header.seq as i64,
-                postcard::to_stdvec(batch)?
+                postcard::to_stdvec(batch)?,
+                applied
             ],
         )?;
         Ok(())
+    }
+
+    /// Record that the app's store holds a kept batch's changes.
+    pub fn mark_applied(&self, hash: &Hash32) -> Result<()> {
+        self.db.lock().unwrap().execute("update batches set applied = 1 where hash = ?1", [hash.0.as_slice()])?;
+        Ok(())
+    }
+
+    /// Read the kept batches whose changes the app's store may not hold yet, in order per author.
+    pub fn unapplied(&self) -> Result<Vec<Batch>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare("select body from batches where applied = 0 order by scope, author, seq")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| Ok(postcard::from_bytes(&b?)?)).collect()
     }
 
     /// Read the hash of the batch held at this number, if any.
@@ -303,7 +319,7 @@ mod tests {
 
         assert!(db.heads().unwrap().is_empty());
         assert!(db.batch_at(Scope::Issues, &owner.device.id(), 1).unwrap().is_none());
-        db.keep_batch(&header, &batch.hash(), &batch).unwrap();
+        db.keep_batch(&header, &batch.hash(), &batch, true).unwrap();
         assert_eq!(db.batch_at(Scope::Issues, &owner.device.id(), 1).unwrap(), Some(batch.hash()));
         assert_eq!(db.batches_after(Scope::Issues, &owner.device.id(), 0).unwrap(), vec![batch.clone()]);
         assert!(db.batches_after(Scope::Issues, &owner.device.id(), 1).unwrap().is_empty());
@@ -326,10 +342,10 @@ mod tests {
         let (second_header, second) = batch(&log, &owner.device, &key, Scope::Issues, 2, Some(first.hash()));
         let (fourth_header, fourth) =
             batch(&log, &owner.device, &key, Scope::Issues, 4, Some(Hash32::of(b"missing third batch")));
-        db.keep_batch(&fourth_header, &fourth.hash(), &fourth).unwrap();
+        db.keep_batch(&fourth_header, &fourth.hash(), &fourth, true).unwrap();
         assert!(db.heads().unwrap().is_empty());
-        db.keep_batch(&second_header, &second.hash(), &second).unwrap();
-        db.keep_batch(&first_header, &first.hash(), &first).unwrap();
+        db.keep_batch(&second_header, &second.hash(), &second, true).unwrap();
+        db.keep_batch(&first_header, &first.hash(), &first, true).unwrap();
         assert_eq!(db.heads().unwrap(), vec![(Scope::Issues, owner.device.id(), 2, second.hash())]);
         assert_eq!(db.batches_after(Scope::Issues, &owner.device.id(), 1).unwrap(), vec![second, fourth]);
     }
@@ -344,9 +360,9 @@ mod tests {
         let key = ScopeKey::create(1);
         let (header, first) = batch(&log, &owner.device, &key, Scope::Issues, 1, None);
         let (other_header, other) = batch(&log, &owner.device, &key, Scope::Issues, 1, None);
-        db.keep_batch(&header, &first.hash(), &first).unwrap();
-        assert!(db.keep_batch(&header, &first.hash(), &first).is_err());
-        assert!(db.keep_batch(&other_header, &other.hash(), &other).is_err());
+        db.keep_batch(&header, &first.hash(), &first, true).unwrap();
+        assert!(db.keep_batch(&header, &first.hash(), &first, true).is_err());
+        assert!(db.keep_batch(&other_header, &other.hash(), &other, true).is_err());
         assert_eq!(db.batch_at(Scope::Issues, &owner.device.id(), 1).unwrap(), Some(first.hash()));
     }
 
@@ -408,5 +424,20 @@ mod tests {
         assert_eq!(stored[0].0, Scope::Issues);
         assert_eq!(stored[0].1.id, key.id);
         assert_eq!(stored[0].1.version, key.version);
+    }
+
+    /// A batch kept before the app's store takes it stays listed until it is marked applied.
+    #[test]
+    fn a_batch_kept_unapplied_is_listed_until_marked() {
+        let dir = TestDir::new();
+        let owner = person("Rohit");
+        let log = Log::new(&owner);
+        let db = SyncDb::open(&dir.0.join("sync.db"), &owner.device.sync_database_key()).unwrap();
+        let (header, batch) = batch(&log, &owner.device, &ScopeKey::create(1), Scope::Issues, 1, None);
+        db.keep_batch(&header, &batch.hash(), &batch, false).unwrap();
+        assert_eq!(db.unapplied().unwrap().iter().map(Batch::hash).collect::<Vec<_>>(), vec![batch.hash()]);
+        db.mark_applied(&batch.hash()).unwrap();
+        assert!(db.unapplied().unwrap().is_empty());
+        assert_eq!(db.batch_at(header.scope, &header.author, 1).unwrap(), Some(batch.hash()));
     }
 }

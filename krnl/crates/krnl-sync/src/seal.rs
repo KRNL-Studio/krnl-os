@@ -115,6 +115,11 @@ pub fn may_write<'s>(
     let device = state.devices.get(author).ok_or_else(|| anyhow!("a batch from a device not in the workspace"))?;
     let member =
         state.members.get(&device.card.user).ok_or_else(|| anyhow!("a batch from someone not in the workspace"))?;
+    // Before the cut: a guest who removes their own device must not make their batches count by
+    // naming them in the removal's cut (review-309).
+    if !scope.may_write(member.role) {
+        return Err(anyhow!("a batch from someone who may not write in its scope"));
+    }
     if let Some(cut) = state.cuts.get(&(*author, scope.stream())) {
         if seq > cut.seq || (seq == cut.seq && hash != &cut.head) {
             return Err(anyhow!("a batch after its author was removed"));
@@ -124,23 +129,21 @@ pub fn may_write<'s>(
     if device.removed || member.removed {
         return Err(anyhow!("a batch from a removed device"));
     }
-    if !scope.may_write(member.role) {
-        return Err(anyhow!("a batch from someone who may not write in its scope"));
-    }
     Ok(&device.card)
 }
 
 /// The device numbers `author`'s changes may carry in their clock readings: its own (its card's),
 /// and, on the workspace's first device, the number of the readings the workspace's rows came with
 /// (`State::origin`). That is how rows moved in from the hosted app, stamped by the import, reach the
-/// other devices as they are (KOB-298). No other device may send them.
+/// other devices as they are (KOB-298). No other device may send them, not even one whose card
+/// claims that number as its own: it gets none (review-309).
 pub fn clocks_of(state: &State, author: &DeviceId, card: &DeviceCard) -> Vec<u64> {
-    let mut clocks = vec![card.clock];
     let first = state.devices.get(author).is_some_and(|d| d.enrolled_by == state.workspace.0);
-    if let Some(origin) = state.origin.as_ref().filter(|o| first && o.clock != card.clock) {
-        clocks.push(origin.clock);
+    match &state.origin {
+        Some(origin) if first && origin.clock != card.clock => vec![card.clock, origin.clock],
+        Some(origin) if !first && origin.clock == card.clock => vec![],
+        _ => vec![card.clock],
     }
-    clocks
 }
 
 /// Check a batch against the replayed log and open it. This is the only way from received bytes to
@@ -208,11 +211,20 @@ pub fn open(batch: &Batch, state: &State, key_for: impl Fn(&KeyId) -> Option<Sco
     Ok(Opened { header, hash, ops })
 }
 
+/// The changes of a batch this device kept after it passed `open`: they are opened again, without
+/// the checks, which the log may no longer pass (its author removed since, say).
+pub fn reopen(batch: &Batch, key_for: impl Fn(&KeyId) -> Option<ScopeKey>) -> anyhow::Result<Vec<Op>> {
+    let header = batch.peek()?;
+    let key = key_for(&header.key).ok_or_else(|| anyhow!("this device no longer holds the key of a batch it kept"))?;
+    let plain = open_once(&batch_key(&key, &batch.header), &batch.header, &batch.ct)?;
+    Ok(serde_json::from_slice(&plain)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use krnl_identity::log::genesis;
     use krnl_identity::log::testkit::{card, person, Log};
+    use krnl_identity::log::{genesis, Cut};
     use krnl_identity::{Origin, Role};
 
     /// An owner and a member, each on one device, and batches from the member's device that claim
@@ -352,6 +364,97 @@ mod tests {
         match open(&batch, &without_origin, |_| Some(key.clone())) {
             Err(Refusal::Never(why)) => assert_eq!(why, "a change stamped with another device's clock"),
             other => panic!("an unclaimed import clock must be refused: got {:?}", other.err()),
+        }
+    }
+
+    /// A joining device whose card claims the import's clock number as its own gets no clock at
+    /// all: it cannot send changes stamped as the import, nor any other (review-309).
+    #[test]
+    fn a_device_that_claims_the_imports_clock_sends_nothing() {
+        let owner = person("Rohit");
+        let member = person("Alex");
+        let claimed = card(&member).card.clock;
+        let w = krnl_core::new_id(krnl_core::Table::Workspaces);
+        let g = genesis(
+            "KRNL",
+            &owner.keys,
+            owner.name,
+            card(&owner),
+            0,
+            None,
+            Some(Origin { row: w.clone(), clock: claimed }),
+        );
+        let mut log = Log { ws: WorkspaceId(g.hash()), entries: vec![g] };
+        log.admit(&owner, &member, Role::Member);
+        let state = log.state();
+        let card = &state.devices[&member.device.id()].card;
+        assert_eq!(card.clock, claimed);
+        assert!(clocks_of(&state, &member.device.id(), card).is_empty());
+        let key = ScopeKey::create(1);
+        let op = Op {
+            hlc: krnl_core::Hlc { millis: 5, counter: 0, device: claimed }.encode(),
+            table: krnl_core::Table::Workspaces.number(),
+            id: w,
+            field: "name".into(),
+            value: Some(serde_json::json!("renamed as the import")),
+        };
+        let header = BatchHeader {
+            workspace: state.workspace,
+            scope: Scope::Workspace,
+            author: member.device.id(),
+            seq: 1,
+            prev: None,
+            key: key.id,
+            log_heads: state.heads.clone(),
+            salt: [7; 32],
+        };
+        let batch = Batch::seal(&header, &[op], &key, &member.device).unwrap();
+        match open(&batch, &state, |_| Some(key.clone())) {
+            Err(Refusal::Never(why)) => assert_eq!(why, "a change stamped with another device's clock"),
+            other => panic!("the import's clock on a joiner must be refused: got {:?}", other.err()),
+        }
+    }
+
+    /// A guest who removes their own device, naming their batch in the removal's cut, still may
+    /// not write: the role is checked before the cut (review-309).
+    #[test]
+    fn a_guest_cannot_make_a_batch_count_by_removing_their_own_device() {
+        let owner = person("Rohit");
+        let guest = person("Sam");
+        let mut log = Log::new(&owner);
+        log.admit(&owner, &guest, Role::Guest);
+        let state = log.state();
+        let key = ScopeKey::create(1);
+        let op = Op {
+            hlc: krnl_core::Hlc { millis: 5, counter: 0, device: state.devices[&guest.device.id()].card.clock }
+                .encode(),
+            table: krnl_core::Table::Issues.number(),
+            id: krnl_core::new_id(krnl_core::Table::Issues),
+            field: "title".into(),
+            value: Some(serde_json::json!("written by a guest")),
+        };
+        let header = BatchHeader {
+            workspace: log.ws,
+            scope: Scope::Issues,
+            author: guest.device.id(),
+            seq: 1,
+            prev: None,
+            key: key.id,
+            log_heads: state.heads.clone(),
+            salt: [7; 32],
+        };
+        let batch = Batch::seal(&header, &[op], &key, &guest.device).unwrap();
+        match open(&batch, &state, |_| Some(key.clone())) {
+            Err(Refusal::Never(why)) => assert_eq!(why, "a batch from someone who may not write in its scope"),
+            other => panic!("a guest's batch must be refused: got {:?}", other.err()),
+        }
+        let cut = Cut { device: guest.device.id(), stream: Scope::Issues.stream(), seq: 1, head: batch.hash() };
+        log.add(&guest, krnl_identity::Body::RemoveDevice { device: guest.device.id(), cuts: vec![cut] });
+        let after = log.state();
+        assert!(after.cuts.contains_key(&(guest.device.id(), Scope::Issues.stream())), "the guest's cut must count");
+        match open(&batch, &after, |_| Some(key.clone())) {
+            Err(Refusal::Never(why)) => assert_eq!(why, "a batch from someone who may not write in its scope"),
+            other => panic!("a guest's cut must not let their batch in: got {:?}", other.err()),
         }
     }
 }

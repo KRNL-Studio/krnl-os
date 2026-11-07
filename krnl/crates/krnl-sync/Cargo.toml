@@ -1,6 +1,6 @@
 [package]
 name = "krnl-sync"
-description = "KRNL OS sync without a KRNL server: scope keys sealed to member devices, sealed change batches, and catch-up through any member device, on krnl-identity's keys and membership log. Draft: nothing merges until GATE-SYNC clears."
+description = "KRNL OS sync without a KRNL server: scope keys sealed to member devices, sealed change batches, and catch-up through any member device, on krnl-identity's keys and membership log. Not turned on in the app or krnld yet."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
