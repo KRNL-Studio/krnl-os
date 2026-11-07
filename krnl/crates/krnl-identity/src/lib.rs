@@ -28,7 +28,7 @@ pub use crypto::{Domain, Hash32, KemPub, Sig, SignPub};
 pub use device::{DeviceId, DeviceKeys, DeviceRoot};
 pub use license::{License, LicenseTerms};
 pub use log::{
-    replay, Body, DeviceCard, Entry, Join, Role, SignedCard, SignedEntry, Signer, State, UserCard, WorkspaceId,
+    replay, Body, DeviceCard, Entry, Join, Origin, Role, SignedCard, SignedEntry, Signer, State, UserCard, WorkspaceId,
 };
 pub use pairing::{recover, Asking, Challenged, PairAnswer, PairApproval, PairRequest, Pairing, PairingOffer, Pending};
 pub use user::{RecoveryWords, UserId, UserKeys};

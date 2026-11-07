@@ -3194,6 +3194,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "krnl-sync"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.22.1",
+ "hex",
+ "hkdf 0.13.0",
+ "krnl-core",
+ "krnl-identity",
+ "krnl-store",
+ "postcard",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "zeroize",
+]
+
+[[package]]
 name = "krnld"
 version = "0.1.0"
 dependencies = [
