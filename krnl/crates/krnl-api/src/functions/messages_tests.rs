@@ -1,7 +1,6 @@
 //! hub/convex/messages.test.ts and messagesDeleteMany.test.ts, using the shared test world.
 //! Not here: messagesDeleteMany.test.ts:59, an agent's bulk delete, which needs `runs:start` and the agent API's
-//! `run_claim` (T4's runs port). Room-code joins use the same membership and grant rows as World::join, and an
-//! issue's assignee is told by a row written as `tellAssignee` would (issues' full port).
+//! `run_claim` (T4's runs port). Room-code joins use the same membership and grant rows as World::join.
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::Doc;
@@ -196,12 +195,9 @@ fn an_inbox_item_goes_once_its_channel_or_issue_feature_is_no_longer_open_to_the
     );
     let issue =
         w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Pricing", "assigneeId": client_id }));
-    w.put(
-        Table::Notifications,
-        json!({ "workspaceId": w.ws, "recipientId": client_id, "kind": "assigned", "actorId": w.me,
-                "title": "VAL-1 Pricing", "issueId": issue["id"] }),
-    );
     let items = inbox(&w, &guest);
+    let assigned = items.iter().find(|i| i["n"]["kind"] == "assigned").unwrap();
+    assert_eq!((&assigned["n"]["title"], &assigned["n"]["issueId"]), (&json!("VAL-1 Pricing"), &issue["id"]));
     let mut both = kinds(&items);
     both.sort();
     assert_eq!(both, ["assigned", "mention"]);

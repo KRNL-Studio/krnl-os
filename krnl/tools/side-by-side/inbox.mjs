@@ -1,7 +1,9 @@
 /* inbox: the listings and the badge, every change a person makes to their items, and the refusals.
    An item comes from someone else's mention, reply or assignment (lib/notify.ts), in a workspace two
-   people share. The core has neither notify nor a way to join a workspace yet, so here the lists are
-   empty on both sides and the changes find nothing of the caller's to change. */
+   people share. In the setup's workspace the lists are empty on both sides and the changes find
+   nothing of the caller's to change. Then two people share a workspace of their own, and the items an
+   issue's changes and comments leave each of them (issues.ts tellAssignee, the notice that an issue is
+   done, and commentOn) are listed. */
 
 import { by, m, missing, NO_PROJECT, q, signIn } from './lib.mjs';
 
@@ -12,6 +14,11 @@ const DAY = 24 * HOUR;
 // One time for both sides, read once, so a snooze ends at the same moment on each.
 const SOON = Date.now() + HOUR;
 const many = (n) => Array.from({ length: n }, () => NO_NOTICE);
+const tia = (s) => by('tia', s);
+const uma = (s) => by('uma', s);
+/** Who's member id in Tia's workspace, from her list kept as `npeople`. */
+const idIn = (who) => (s) => s.npeople.find((p) => p.member.name.toLowerCase().endsWith(who)).member._id;
+const umaId = idIn('uma');
 
 export default [
   // The listings and the badge, as the shell and the inbox page ask for them.
@@ -78,4 +85,29 @@ export default [
   by('bea', m('inbox:snooze', (s) => ({ workspaceId: s.ws, ids: [], until: 0 }))),
   by('bea', m('inbox:unsnooze', (s) => ({ workspaceId: s.ws, ids: many(201) }))),
   by('bea', m('inbox:markRead', () => ({ id: NO_NOTICE }))),
+
+  // Tia's workspace, which Uma joins with a code: what an issue's changes and comments tell each.
+  signIn('tia'),
+  tia(m('workspaces:create', () => ({ name: 'Notices' }), 'nws')),
+  tia(m('projects:create', (s) => ({ workspaceId: s.nws, name: 'Vale' }), 'nvale')),
+  tia(m('rooms:createCode', (s) => ({ workspaceId: s.nws }), 'ncode')),
+  signIn('uma'),
+  uma(m('rooms:enter', (s) => ({ code: s.ncode.display }))),
+  tia(q('members:list', (s) => ({ workspaceId: s.nws }), 'npeople')),
+  // Given an issue: Uma hears; Tia, giving one to herself, does not.
+  tia(m('issues:create', (s) => ({ projectId: s.nvale, title: 'Ship it', assigneeId: umaId(s) }), 'ship')),
+  tia(m('issues:create', (s) => ({ projectId: s.nvale, title: 'Mine', assigneeId: idIn('tia')(s) }))),
+  uma(q('inbox:list', (s) => ({ workspaceId: s.nws }))),
+  // Done: whoever filed it hears, unless they marked it done themselves.
+  uma(m('issues:create', (s) => ({ projectId: s.nvale, title: 'Logo' }), 'logo')),
+  tia(m('issues:update', (s) => ({ issueId: s.logo.id, status: 'done' }))),
+  // Comments: whom one mentions hears it as a mention, and its assignee and creator as a comment, once each.
+  tia(m('issues:comment', (s) => ({ issueId: s.ship.id, body: `Looks good, <@${umaId(s)}>` }))),
+  tia(m('issues:comment', (s) => ({ issueId: s.logo.id, body: 'Thanks for the logo' }))),
+  uma(q('inbox:list', (s) => ({ workspaceId: s.nws }))),
+  uma(q('inbox:unreadCount', (s) => ({ workspaceId: s.nws }))),
+  uma(m('issues:update', (s) => ({ issueId: s.ship.id, status: 'done' }))),
+  uma(m('issues:comment', (s) => ({ issueId: s.ship.id, body: 'Shipped' }))),
+  tia(q('inbox:list', (s) => ({ workspaceId: s.nws }))),
+  tia(q('inbox:unreadCount', (s) => ({ workspaceId: s.nws }))),
 ];

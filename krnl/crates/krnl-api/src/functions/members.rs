@@ -2,22 +2,23 @@
 //! access, removing them and leaving. A port of hub/convex/members.ts with lib/many.ts `eachOnce`.
 //!
 //! Ending a membership revokes everything that acted for the person. What of that lives in tables
-//! the store does not have yet is marked where it would go; a queued run it would fail is not
-//! ported (KOB-199), so a removal that would leave one waiting stops instead.
+//! the store does not have yet is marked where it would go. A run waiting on one of their device keys
+//! stops with the key (keys.rs `disconnect_key`), which is not ported for a queued run yet (KOB-199):
+//! a removal that would leave one waiting there stops instead.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use krnl_core::access::{Viewer, Visible, Walk};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional, required};
-use super::js::truthy;
+use super::js::{js_number, truthy};
 use super::keys::disconnect_key;
-use super::{fields, str_of, Functions, Run};
+use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     agent_in_project, ask_page, clear_grants, current_members, decider_for, directory_of, is_admin, key_agents,
     perms_for, require_member, seen_member, unique, visible_project_ids, workspace_key_of, Decision, Level, Perms,
@@ -43,6 +44,8 @@ const LISTED: usize = 500;
 const GRANTS_SHOWN: usize = 100;
 /// The most people one change takes (lib/many.ts `MANY_MAX`).
 const MANY_MAX: usize = 100;
+/// What a queued run says when whoever asked for it leaves. TS: hub/convex/members.ts:308
+const ASKER_LEFT: &str = "Not started: whoever asked for it left the workspace.";
 
 pub const NOT_SELF: &str = "An agent cannot change its own role, access or membership, or its device owner’s";
 
@@ -719,13 +722,24 @@ fn end_membership(w: &Write, m: &Doc) -> AppResult<()> {
     // TS: hub/convex/members.ts:411 revokes their MCP connections (`mcpGrants`) and :421 their dev mode
     // sign-ins (`siteConnections`), tables the store does not have yet.
     // TS: hub/convex/members.ts:430 fails the runs they asked for that have not started.
-    let queued =
-        w.scan(Table::Runs, &[("workspaceId", json!(workspace_id)), ("status", json!("queued"))], Order::Asc, None)?;
-    let asked = for_change(queued, 1, |run| {
-        set(run, "requestedBy") == Some(member_id) || set(run, "starterId") == Some(member_id)
-    });
-    if !asked.is_empty() {
-        unported!("failQueued (KOB-199)");
+    let now = js_number(now_ms());
+    loop {
+        let queued = w.scan(
+            Table::Runs,
+            &[("workspaceId", json!(workspace_id)), ("status", json!("queued"))],
+            Order::Asc,
+            None,
+        )?;
+        let asked = for_change(queued, 200, |run| {
+            set(run, "requestedBy") == Some(member_id) || set(run, "starterId") == Some(member_id)
+        });
+        if asked.is_empty() {
+            break;
+        }
+        // Whoever asked is the one leaving, so there is nobody to tell.
+        for run in &asked {
+            w.patch(Table::Runs, id(run), fields(json!({ "status": "failed", "endedAt": now, "tail": ASKER_LEFT })))?;
+        }
     }
     Ok(())
 }

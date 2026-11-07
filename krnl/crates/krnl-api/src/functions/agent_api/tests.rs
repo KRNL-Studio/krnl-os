@@ -173,16 +173,16 @@ impl World {
         id
     }
 
-    /// issues.ts `create`, then `tellAssignee`, as the inbox port will.
+    /// issues.ts `create`. It tells the assignee itself (`tellAssignee`), once.
     pub(crate) fn issue(&self, s: &Studio, args: Value) -> Value {
         let made = self.ui("issues:create", args.clone());
-        if let Some(to) = args["assigneeId"].as_str() {
-            self.put(
-                Table::Notifications,
-                json!({ "recipientId": to, "workspaceId": s.ws, "kind": "assigned", "actorId": s.owner,
-                        "title": format!("{} {}", made["key"].as_str().unwrap(), args["title"].as_str().unwrap()),
-                        "preview": "Rohit assigned this to you", "issueId": made["id"] }),
-            );
+        if let Some(to) = args["assigneeId"].as_str().filter(|to| *to != s.owner) {
+            let eq = [("recipientId", json!(to)), ("issueId", made["id"].clone()), ("kind", json!("assigned"))];
+            let told =
+                self.app.store.read(|r| r.first(Table::Notifications, &eq)).unwrap().expect("the assignee is told");
+            let title = format!("{} {}", made["key"].as_str().unwrap(), args["title"].as_str().unwrap());
+            assert_eq!((&told["title"], &told["actorId"]), (&json!(title), &json!(s.owner)));
+            assert_eq!(self.app.store.read(|r| r.count(Table::Notifications, &eq)).unwrap(), 1, "{to} is told once");
         }
         made
     }
