@@ -75,7 +75,7 @@ impl Answer {
 }
 
 /// `f` of a visible thing, which may fail.
-fn try_map<T, U>(v: Visible<T>, f: impl FnOnce(T) -> AppResult<U>) -> AppResult<Visible<U>> {
+pub(crate) fn try_map<T, U>(v: Visible<T>, f: impl FnOnce(T) -> AppResult<U>) -> AppResult<Visible<U>> {
     let mut failed = None;
     let out = v.map(|t| match f(t) {
         Ok(u) => Some(u),
@@ -105,7 +105,7 @@ fn allowed(viewer: &Viewer, row: Doc, yes: bool) -> Option<Visible<Doc>> {
 
 /// lib/scan.ts takeVisible across one or more walks: keep the rows `keep` accepts, up to `limit`. A
 /// row past the limit that `keep` accepts, or a read past `budget`, ends it, truncated.
-struct Take<'v> {
+pub(crate) struct Take<'v> {
     viewer: &'v Viewer,
     limit: usize,
     budget: usize,
@@ -115,7 +115,7 @@ struct Take<'v> {
 }
 
 impl<'v> Take<'v> {
-    fn new(viewer: &'v Viewer, limit: usize, budget: usize) -> Self {
+    pub(crate) fn new(viewer: &'v Viewer, limit: usize, budget: usize) -> Self {
         Take { viewer, limit, budget, read: 0, rows: Vec::new(), truncated: None }
     }
 
@@ -124,7 +124,7 @@ impl<'v> Take<'v> {
         self.truncated.is_some()
     }
 
-    fn feed<I: Iterator<Item = Doc>>(
+    pub(crate) fn feed<I: Iterator<Item = Doc>>(
         &mut self,
         walk: Walk<I>,
         keep: &dyn Fn(&Doc) -> AppResult<bool>,
@@ -175,7 +175,7 @@ impl<'v> Take<'v> {
         Ok(())
     }
 
-    fn finish(self) -> (Vec<Visible<Doc>>, bool) {
+    pub(crate) fn finish(self) -> (Vec<Visible<Doc>>, bool) {
         (self.rows, self.truncated.unwrap_or(false))
     }
 }
@@ -396,7 +396,8 @@ const HOW_TO: &str = "Follow the working rules in `rules`: people write them for
 /// `Date.parse` for the date-time strings JavaScript defines (`2026-11-06`, `2026-11-06T05:36:00.123Z`,
 /// `+002026-11-06T05:36+01:00`), as V8 reads them: a day up to 31 in any month runs on into the next,
 /// and 24:00 is the end of the day. A time with no offset is read as UTC, the time zone today's
-/// backend runs in. V8's other, older formats ("Nov 6 2026") are not read here: NaN.
+/// backend runs in. Of V8's other, older formats only a bare number is read (see `legacy_number`), as
+/// the live feed hands `messages` its `since` as `String(since)`; the rest ("Nov 6 2026") are NaN.
 fn date_parse(s: &str) -> f64 {
     fn digits(s: &[u8], at: &mut usize, n: usize) -> Option<i64> {
         let part = s.get(*at..*at + n)?;
@@ -492,18 +493,63 @@ fn date_parse(s: &str) -> f64 {
         if at != b.len() {
             return None;
         }
-        // Days since 1970 from a civil date (Howard Hinnant's `days_from_civil`), letting the day run on.
-        let y = if month <= 2 { year - 1 } else { year };
-        let era = y.div_euclid(400);
-        let yoe = y.rem_euclid(400);
-        let mp = (month + 9) % 12;
-        let doy = (153 * mp + 2) / 5;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468 + (day - 1);
-        let t = days as f64 * 86_400_000.0 + ((h * 60 + m - offset) * 60 + sec) as f64 * 1000.0 + ms;
+        let t = days_from_civil(year, month, day) as f64 * 86_400_000.0
+            + ((h * 60 + m - offset) * 60 + sec) as f64 * 1000.0
+            + ms;
         (t.abs() <= 8.64e15).then_some(t)
     };
-    parse().unwrap_or(f64::NAN)
+    parse().or_else(|| legacy_number(s)).unwrap_or(f64::NAN)
+}
+
+/// Days since 1970 from a civil date (Howard Hinnant's `days_from_civil`), letting the day run on.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468 + (day - 1)
+}
+
+/// A bare number as `String(n)` writes one ("0", "12", "-3", "1.5"), the way V8's older date parser
+/// reads it (dateparser.cc `DayComposer::Write`): its parts are a month and a day of 2001 when the first
+/// could be a day, else a year and a month; a year under 100 is 19xx from 50, 20xx below; a sign is a
+/// separator. So "0" is 1 January 2000 and "1.5" is 5 January 2001. Read as UTC, as today's backend runs.
+fn legacy_number(s: &str) -> Option<f64> {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (first, second) = match s.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let part = |p: &str| -> Option<i64> {
+        if p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let p = p.trim_start_matches('0');
+        // Past nine digits a part is no day, month or year a date can have.
+        if p.len() > 9 {
+            return None;
+        }
+        Some(if p.is_empty() { 0 } else { p.parse().ok()? })
+    };
+    let first = part(first)?;
+    let second = match second {
+        Some(p) => part(p)?,
+        None => 1,
+    };
+    let is_day = |n: i64| (1..=31).contains(&n);
+    let (mut year, month, day) = if is_day(first) { (1, first, second) } else { (first, second, 1) };
+    if (0..=49).contains(&year) {
+        year += 2000;
+    } else if (50..=99).contains(&year) {
+        year += 1900;
+    }
+    if !(1..=12).contains(&month) || !is_day(day) {
+        return None;
+    }
+    let t = days_from_civil(year, month, day) as f64 * 86_400_000.0;
+    (t.abs() <= 8.64e15).then_some(t)
 }
 
 /// Convex's `take(n)` refuses a count that is not a whole number.
@@ -1008,6 +1054,53 @@ mod tests {
         assert!(date_parse("2026-13-01").is_nan());
         assert!(date_parse("2026-11-06T05:60").is_nan());
         assert!(date_parse("1762400000000").is_nan());
+    }
+
+    /// What `Date.parse` answered for each in Node (V8), with TZ=UTC.
+    #[test]
+    fn bare_numbers_parse_as_v8s_older_parser_reads_them() {
+        let v8 = [
+            ("0", 946684800000.0),
+            ("1", 978307200000.0),
+            ("12", 1007164800000.0),
+            ("13", f64::NAN),
+            ("31", f64::NAN),
+            ("32", 1956528000000.0),
+            ("49", 2493072000000.0),
+            ("50", -631152000000.0),
+            ("99", 915148800000.0),
+            ("100", -59011459200000.0),
+            ("2024", 1704067200000.0),
+            ("-1", 978307200000.0),
+            ("-12", 1007164800000.0),
+            ("-13", f64::NAN),
+            ("-50", -631152000000.0),
+            ("-12345", 327403382400000.0),
+            ("0.5", 957139200000.0),
+            ("1.5", 978652800000.0),
+            ("1.05", 978652800000.0),
+            ("1.32", f64::NAN),
+            ("2.31", 983577600000.0),
+            ("12.5", 1007510400000.0),
+            ("13.5", f64::NAN),
+            ("32.5", 1966982400000.0),
+            ("32.13", f64::NAN),
+            ("0.0", f64::NAN),
+            ("50.12", -602294400000.0),
+            ("100.5", -59001091200000.0),
+            ("123456789", f64::NAN),
+            ("275760", 8639977881600000.0),
+            ("275760.9", 8639998963200000.0),
+            ("275761", f64::NAN),
+            ("1762400000000", f64::NAN),
+            ("1762400000000.5", f64::NAN),
+            ("1e+21", f64::NAN),
+            ("5e-7", f64::NAN),
+        ];
+        for (s, want) in v8 {
+            let got = date_parse(s);
+            assert!(got == want || (got.is_nan() && want.is_nan()), "{s}: {got}, V8 {want}");
+        }
     }
 
     #[test]

@@ -3,6 +3,9 @@ name: Core CI
 # The Rust core in krnl/. A pull request that changes nothing here does not run it.
 on:
   pull_request:
+    # labeled: adding the "mac windows" label runs the Mac and Windows jobs on that pull request. A
+    # label event runs nothing else, and no other label runs anything.
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
@@ -13,13 +16,20 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+  # Mac and Windows build main once a night (02:00 IST) and on demand: Actions, Core CI, Run
+  # workflow. Running them on every push to every pull request used up the organisation's GitHub
+  # minutes in two days (5-6 Nov 2026).
+  schedule:
+    - cron: '30 20 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request replaces its run still in progress. Runs on main all finish.
+# A new push to a pull request replaces its run still in progress. Runs on main all finish. A label's
+# run is in a group of its own, so labelling a pull request never cancels the run for its code.
 concurrency:
-  group: krnl-ci-${{ github.event.pull_request.number || github.sha }}
+  group: krnl-ci-${{ github.event.pull_request.number || github.sha }}-${{ github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -30,6 +40,7 @@ env:
 jobs:
   core:
     name: core (fmt, clippy, test)
+    if: github.event.action != 'labeled' && github.event_name != 'schedule'
     runs-on: blacksmith-2vcpu-ubuntu-2604
     defaults:
       run:
@@ -66,6 +77,7 @@ jobs:
   # does not wait for those packages.
   desktop:
     name: desktop shell (clippy)
+    if: github.event.action != 'labeled' && github.event_name != 'schedule'
     runs-on: blacksmith-2vcpu-ubuntu-2604
     defaults:
       run:
@@ -105,11 +117,16 @@ jobs:
           fi
           grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
 
-  # The Mac app is built from this job's runner until GATE-APPLE gives us signing. Mac minutes cost
-  # ten Linux minutes, so it builds and tests once, without clippy.
+  # The Mac app is built from this job's runner until it is signed. A Mac minute costs twenty Linux
+  # minutes, so it builds and tests once, without clippy. Blacksmith's M4 runner, like the Linux jobs.
   mac:
     name: mac (build, test)
-    runs-on: macos-15
+    # Every night on main, on demand, and on a pull request labelled "mac windows".
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
+    runs-on: blacksmith-6vcpu-macos-15
     defaults:
       run:
         working-directory: krnl
@@ -138,7 +155,12 @@ jobs:
   # requests can land.
   windows:
     name: windows (check)
-    runs-on: windows-2025
+    # Every night on main, on demand, and on a pull request labelled "mac windows".
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
+    runs-on: blacksmith-2vcpu-windows-2025
     defaults:
       run:
         working-directory: krnl

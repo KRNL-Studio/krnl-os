@@ -1,0 +1,197 @@
+//! lib/notify.ts: `notify`, dropping something in a member's inbox, and `ownersOf`, the owners a
+//! digest goes to.
+
+use std::collections::HashMap;
+
+use krnl_core::access::{Viewer, Visible};
+use krnl_core::{AppResult, Table};
+use krnl_store::{Doc, Order, Write};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::fields;
+use super::js::{js_slice, truthy};
+use super::session_route::{session_for, About};
+
+/// The longest preview an item keeps.
+pub(crate) const PREVIEW_MAX: usize = 280;
+
+/// `ownersOf`: a workspace's owners who are people and still members, everyone a digest goes to.
+/// Those never removed first, then those let back in with a room code (marked `removed: false`),
+/// each in the order they joined. Today reads them by `by_workspaceId_and_role_and_kind_and_removed`,
+/// an index that holds nobody else; the core has no such index on members (T1's table), so this
+/// walks the workspace's members once for each of today's two reads and keeps the same rows in the
+/// same order. TS: lib/notify.ts:9
+pub(crate) fn owners_of(w: &Write, workspace_id: &str) -> AppResult<Vec<Doc>> {
+    // A digest is the app's own: no one's access decides who hears it.
+    let nobody = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let mut owners = Vec::new();
+    for removed in [None, Some(json!(false))] {
+        let walk = w.scan(Table::Members, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?;
+        let all = walk.visible_take(&nobody, &|_: &Viewer, _: &Doc| true, usize::MAX);
+        owners.extend(all.into_iter().map(Visible::into_inner).filter(|m| {
+            let is = |field: &str, value: &str| m.get(field).and_then(Value::as_str) == Some(value);
+            is("role", "owner") && is("kind", "human") && m.get("removed") == removed.as_ref()
+        }));
+    }
+    Ok(owners)
+}
+
+/// What lands in the inbox (`notify`'s `n`), with today's field names. Ids are strings.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Notice {
+    pub workspace_id: String,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board_comment_id: Option<String>,
+    /// The session a mention named (`@claude-code@rog#7f3a`). It is used only while that session is live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The session acting. One session of an agent may name another of the same agent; nothing else reaches yourself.
+    #[serde(skip)]
+    pub actor_session_id: Option<String>,
+}
+
+/// `notify`: drop something in member `to`'s inbox. Never notifies you about yourself, or an
+/// archived agent, and agents only when a runner will act on it.
+pub(crate) fn notify(w: &Write, viewer: &Viewer, to: &str, n: Notice) -> AppResult<()> {
+    let sibling = n.session_id.is_some() && n.session_id != n.actor_session_id;
+    let actor_is_to = n.actor_id.as_deref() == Some(to);
+    if actor_is_to && !to.is_empty() && !sibling {
+        return Ok(());
+    }
+    let Some(target) = w.get(Table::Members, to)? else { return Ok(()) };
+    // An archived agent hears nothing until it is restored, however it was reached: a mention, an assignment or a thread.
+    if truthy(target.get("removed"))
+        || truthy(target.get("archivedAt"))
+        || target.get("workspaceId") != Some(&json!(n.workspace_id))
+    {
+        return Ok(());
+    }
+    let session_id = match target.get("kind").and_then(Value::as_str) {
+        Some("agent") => {
+            let about = About {
+                session_id: n.session_id.as_deref(),
+                issue_id: n.issue_id.as_deref(),
+                message_id: n.message_id.as_deref(),
+            };
+            session_for(w, viewer, to, about)?
+        }
+        _ => None,
+    };
+    // A sibling session that has gone: the agent would only be telling itself.
+    if actor_is_to && session_id.is_none() {
+        return Ok(());
+    }
+    let preview = n.preview.as_deref().filter(|p| !p.is_empty()).map(|p| js_slice(p, PREVIEW_MAX).to_string());
+    let mut doc = fields(serde_json::to_value(Notice { session_id, preview, ..n }).map_err(anyhow::Error::from)?);
+    doc.insert("recipientId".into(), json!(to));
+    w.insert(Table::Notifications, doc)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::functions::session_route::tests::{room, viewer, Db};
+
+    fn tell(db: &Db, to: &str, n: Notice) {
+        db.write(|w| notify(w, &viewer(), to, n));
+    }
+
+    fn inbox(db: &Db, member: &str) -> Vec<krnl_store::Doc> {
+        db.rows(Table::Notifications, "recipientId", member)
+    }
+
+    #[test]
+    fn an_item_lands_in_the_inbox_with_its_preview_cut() {
+        let db = Db::new("notify-inbox");
+        let x = room(&db);
+        let long = "é".repeat(300);
+        let n = Notice {
+            workspace_id: x.ws.clone(),
+            kind: "mention",
+            actor_id: Some(x.agent.clone()),
+            title: "claude-code@rog mentioned you".into(),
+            preview: Some(long),
+            channel_id: Some(x.channel.clone()),
+            ..Notice::default()
+        };
+        tell(&db, &x.rohit, n);
+        let got = inbox(&db, &x.rohit);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["preview"].as_str().unwrap().chars().count(), PREVIEW_MAX);
+        assert_eq!(got[0]["kind"], "mention");
+        assert_eq!(got[0]["channelId"], json!(x.channel));
+        assert!(got[0].get("sessionId").is_none() && got[0].get("actorSessionId").is_none());
+        tell(&db, &x.rohit, Notice { workspace_id: x.ws.clone(), preview: Some(String::new()), ..Notice::default() });
+        assert!(inbox(&db, &x.rohit)[1].get("preview").is_none(), "an empty preview is none");
+    }
+
+    #[test]
+    fn nobody_is_told_about_themselves_nor_an_archived_agent_nor_outside_the_workspace() {
+        let db = Db::new("notify-skip");
+        let x = room(&db);
+        let n = |actor: &str| Notice { workspace_id: x.ws.clone(), actor_id: Some(actor.into()), ..Notice::default() };
+        tell(&db, &x.rohit, n(&x.rohit));
+        assert!(inbox(&db, &x.rohit).is_empty(), "yourself");
+        db.patch(Table::Members, &x.agent, json!({ "archivedAt": 1 }));
+        tell(&db, &x.agent, n(&x.rohit));
+        assert!(inbox(&db, &x.agent).is_empty(), "an archived agent");
+        tell(&db, &x.rohit, Notice { workspace_id: "elsewhere".into(), ..n(&x.agent) });
+        assert!(inbox(&db, &x.rohit).is_empty(), "another workspace");
+        tell(&db, "not-a-member", n(&x.rohit));
+        assert!(inbox(&db, "not-a-member").is_empty(), "someone who is not a member");
+    }
+
+    #[test]
+    fn an_agents_item_names_the_session_it_is_for_and_a_sibling_may_name_another() {
+        let db = Db::new("notify-session");
+        let x = room(&db);
+        let to_session = |actor: &str, session: &str, acting: Option<&str>| Notice {
+            workspace_id: x.ws.clone(),
+            actor_id: Some(actor.into()),
+            session_id: Some(session.into()),
+            actor_session_id: acting.map(str::to_string),
+            ..Notice::default()
+        };
+        tell(&db, &x.agent, to_session(&x.rohit, &x.session, None));
+        assert_eq!(inbox(&db, &x.agent)[0]["sessionId"], json!(x.session));
+        tell(&db, &x.agent, to_session(&x.agent, &x.other, Some(&x.session)));
+        assert_eq!(inbox(&db, &x.agent).len(), 2, "one session of an agent may name another");
+        assert_eq!(inbox(&db, &x.agent)[1]["sessionId"], json!(x.other));
+        tell(&db, &x.agent, to_session(&x.agent, &x.session, Some(&x.session)));
+        assert_eq!(inbox(&db, &x.agent).len(), 2, "but not itself");
+        db.patch(Table::LiveSessions, &x.other, json!({ "endedAt": now() }));
+        tell(&db, &x.agent, to_session(&x.agent, &x.other, Some(&x.session)));
+        assert_eq!(inbox(&db, &x.agent).len(), 2, "nor a sibling that has gone");
+    }
+
+    fn now() -> f64 {
+        crate::functions::now_ms()
+    }
+}

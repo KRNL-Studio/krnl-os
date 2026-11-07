@@ -12,13 +12,16 @@
 //! sends between devices.
 //!
 //! Listings walk rows with equal fields in creation order (`Read::scan`), or along a Convex index in
-//! its own order (`Read::walk`, `index`).
+//! its own order (`Read::walk`, `index`), or a search index's matches best first (`Read::search`,
+//! `search`).
 
 mod docs;
 mod index;
 mod numbers;
 mod ops;
 mod schema;
+mod search;
+pub mod sign_in;
 pub mod track;
 
 use std::cell::RefCell;
@@ -34,6 +37,7 @@ pub use docs::{Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
 pub use rusqlite;
+pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};
 pub use track::Scopes;
 
 /// A read-only snapshot of the database.
@@ -250,6 +254,8 @@ fn connect(path: &Path, key: &[u8; 32]) -> Result<Connection> {
          pragma busy_timeout = 5000;
          pragma temp_store = memory;",
     )?;
+    // The search indexes' triggers call it on every write (search.rs).
+    search::register(&conn)?;
     Ok(conn)
 }
 
@@ -284,9 +290,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     for m in schema::migrations().filter(|m| !ran.contains(m.name)) {
         conn.execute_batch("begin immediate")?;
-        let done = conn
-            .execute_batch(m.sql)
-            .and_then(|_| conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms())));
+        let done = (|| -> Result<()> {
+            conn.execute_batch(m.sql)?;
+            sign_in::adopt(conn, m.name, !ran.is_empty())?;
+            conn.execute("insert into migrations (name, at) values (?1, ?2)", (m.name, now_ms()))?;
+            Ok(())
+        })();
         if let Err(e) = done {
             conn.execute_batch("rollback")?;
             return Err(e).with_context(|| format!("migration {}", m.name));

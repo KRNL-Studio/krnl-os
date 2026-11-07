@@ -11,18 +11,22 @@ mod caller;
 mod checklist;
 mod names;
 mod reads;
-mod shapes;
+mod runner;
+pub(crate) mod shapes;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
 use krnl_store::{Doc, Read, Write};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 pub use args::Args;
-use caller::{agent_for, caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
-pub(crate) use caller::{agent_key_label, read_only};
+#[allow(unused_imports, reason = "T1's filesAccess and T6's documentAccess are its first callers")]
+pub(crate) use caller::read_agent_member;
+pub(crate) use caller::{agent_for, agent_key_label, existing_agent, read_only};
+use caller::{caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
 pub(crate) use shapes::template;
 
+use super::js::{js_number, js_number_text};
 use crate::access::{in_workspace, viewer_for};
 use crate::rpc::Ctx;
 
@@ -148,6 +152,9 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
+        "runner_poll" => Action::Write(runner::runner_poll),
+        "run_claim" => Action::Write(runner::run_claim),
+        "run_update" => Action::Write(runner::run_update),
         _ => {
             let at = ACTIONS.iter().position(|a| *a == name)?;
             Action::Unported(UNPORTED[at])
@@ -224,6 +231,28 @@ pub fn handle_call(
         Action::Write(f) => f(ctx, w, &me, &args, &verified),
         Action::Unported(what) => Err(AppError::Unported(what)),
     }
+}
+
+/// What the live feed asks `messages` for (TS feedMessages's `a`).
+pub(crate) struct Feed<'a> {
+    pub project: Option<&'a str>,
+    pub since: f64,
+    pub limit: f64,
+    pub max_text: f64,
+}
+
+/// Board messages for the live feed (agentLive.ts), with the same access rules as `messages`.
+/// TS: agentApi.ts:3137 feedMessages
+pub(crate) fn feed_messages(ctx: &Ctx, r: &Read, me: &Doc, a: &Feed) -> AppResult<Visible<Value>> {
+    let mut args = Args::new();
+    if let Some(p) = a.project {
+        args.insert("project".into(), json!(p));
+    }
+    // `String(a.since)`, which `messages` reads back as a time.
+    args.insert("since".into(), json!(js_number_text(a.since)));
+    args.insert("limit".into(), js_number(a.limit));
+    args.insert("max_text".into(), js_number(a.max_text));
+    reads::messages(ctx, r, me, &args)
 }
 
 /// The viewer an agent's answers are shown to, and the agent itself as the first thing it may see.

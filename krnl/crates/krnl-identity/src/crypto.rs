@@ -26,6 +26,16 @@ pub enum Domain {
     LogEntry,
     /// A scope key, sealed to one member device.
     ScopeKey,
+    /// A joiner's proof they hold an invite's secret, signed by the invite key.
+    InviteProof,
+    /// A joiner's own signature over what they send, so no one carrying it can swap a part.
+    JoinStatement,
+    /// A device's own signature over its card: only the device can say whose device it is.
+    DeviceCard,
+    /// A KRNL license's terms, signed by a license key.
+    License,
+    /// The existing device's approval of one pairing exchange.
+    PairApproval,
 }
 
 impl Domain {
@@ -33,6 +43,11 @@ impl Domain {
         match self {
             Domain::LogEntry => b"krnl v1 log entry",
             Domain::ScopeKey => b"krnl v1 scope key",
+            Domain::InviteProof => b"krnl v1 invite proof",
+            Domain::JoinStatement => b"krnl v1 join statement",
+            Domain::DeviceCard => b"krnl v1 device card",
+            Domain::License => b"krnl v1 license",
+            Domain::PairApproval => b"krnl v1 pairing approval",
         }
     }
 }
@@ -50,6 +65,30 @@ pub fn derive(ikm: &[u8], label: &str) -> Zeroizing<[u8; 32]> {
         .expand(label.as_bytes(), out.as_mut())
         .expect("32 bytes is a valid HKDF length");
     out
+}
+
+/// A BLAKE3 hash: what names a log entry, and a workspace (the hash of its first entry).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Hash32(pub [u8; 32]);
+
+impl Hash32 {
+    pub fn of(bytes: &[u8]) -> Hash32 {
+        Hash32(*blake3::hash(bytes).as_bytes())
+    }
+
+    pub fn hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn short(&self) -> String {
+        hex::encode(&self.0[..4])
+    }
+}
+
+impl std::fmt::Debug for Hash32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.short())
+    }
 }
 
 /// An Ed25519 public key.
@@ -122,6 +161,18 @@ pub struct KemPub(pub [u8; 32]);
 impl std::fmt::Debug for KemPub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "kem:{}", hex::encode(&self.0[..4]))
+    }
+}
+
+impl KemPub {
+    /// The key a seal to this one comes down to. X25519 ignores a key's top bit and its small-order
+    /// part, so keys in other bytes (u and 1/u, for one) seal to the same secret and open with the
+    /// same secret key: such keys share this value. None for a key of small order, whose seals
+    /// anyone can open.
+    pub fn effective(&self) -> Option<[u8; 32]> {
+        // Any fixed scalar does: X25519 clears its low three bits, which drops the small-order part.
+        let out = x25519_dalek::x25519(*b"krnl: one sealing key per device", self.0);
+        (out != [0; 32]).then_some(out)
     }
 }
 

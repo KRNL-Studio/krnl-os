@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read, Write};
+use krnl_store::{Doc, Order, Read, Write};
 use serde_json::{json, Value};
 
 use crate::access::{
@@ -46,7 +46,7 @@ fn id(d: &Doc) -> &str {
 }
 
 /// `m.agent?.keyId`.
-fn key_id_of(m: &Doc) -> Option<&Value> {
+pub(crate) fn key_id_of(m: &Doc) -> Option<&Value> {
     m.get("agent").and_then(|a| a.get("keyId"))
 }
 
@@ -113,6 +113,15 @@ pub struct Caller {
 /// A name as an agent gives it: trimmed and cut to 60. TS `name.trim().slice(0, 60)`
 fn clean_name(name: &str) -> &str {
     js_slice(js_trim(name), 60)
+}
+
+/// The calling agent on a device key, read-only: None when the name has never called before. A run's
+/// token is not a key here. `runner` lets an archived name through, for the device's runner only (see
+/// agent_on_key). TS: agentApi.ts:181 existingAgent
+pub fn existing_agent(r: &Read, token_hash: &str, name: &str, runner: bool) -> AppResult<(Doc, Option<Doc>)> {
+    let key = key_for(r, token_hash)?.ok_or_else(|| fail("unauthorized", NOT_VALID))?;
+    let (_, me) = agent_on_key(r, &key, name, runner)?;
+    Ok((key, me))
 }
 
 /// The agent a device key names. An archived one is refused, except to the device's runner (`runner`).
@@ -192,6 +201,13 @@ pub fn caller_for(ctx: &Ctx, r: &Read, token_hash: &str, name: &str, runner: boo
     }
     seal_to(ctx, &me, &run);
     Ok(Caller { key: device.key.clone(), clean: str_of(&me, "name").to_owned(), me: Some(me), run: Some(run) })
+}
+
+/// The verified member, read without a heartbeat write; a run's seal stays on it for this call.
+/// TS: agentApi.ts:242 readAgentMember
+#[allow(dead_code, reason = "T1's filesAccess and T6's documentAccess are its first callers")]
+pub fn read_agent_member(ctx: &Ctx, r: &Read, token_hash: &str, name: &str) -> AppResult<Doc> {
+    caller_for(ctx, r, token_hash, name, false)?.me.ok_or_else(|| fail("unauthorized", "Check in before reading files"))
 }
 
 /// A run's token never drives the runner, and a chat run's never uploads what its device holds
@@ -274,14 +290,15 @@ fn assert_may_name(r: &Read, key: &Doc, name: &str) -> AppResult<()> {
         }
         return Ok(());
     }
-    // TS reads the key's pairing first (`pairings` by keyId). A key here is never paired: pairing a
-    // device is T4's /api/pair, and this store has no pairings table yet, so a key has no device of
-    // its own and takes it from its agents' names, as a key made by hand does.
-    let paired: Option<String> = None;
+    // A paired device's key is that device (keys:redeemPairing writes `device` on its pairing).
+    let pairing = decide(r.scan(Table::Pairings, &[("keyId", json!(id(key)))], Order::Asc, None)?, 1).pop();
+    let paired: Option<String> = pairing.as_ref().and_then(|p| p.get("device")?.as_str().map(str::to_owned));
     let known: Vec<String> =
         decide(key_agents(r, id(key), workspace)?, 10).iter().map(|m| str_of(m, "name").to_owned()).collect();
+    // `paired ?? ...`: an empty device stays empty rather than falling back, as in TS.
     let device = paired.clone().or_else(|| known.iter().find_map(|n| device_of(n).map(str::to_owned)));
-    if paired.is_none() && known.is_empty() {
+    let device = device.filter(|d| !d.is_empty());
+    if paired.as_deref().is_none_or(str::is_empty) && known.is_empty() {
         return Ok(());
     }
     if let Some(d) = &device {

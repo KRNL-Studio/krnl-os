@@ -2,9 +2,11 @@
 //! the access proofs every reply to a client must carry, and the errors the UI understands.
 
 pub mod access;
+pub mod collate;
 pub mod error;
 pub mod hlc;
 pub mod id;
+pub mod text_search;
 
 pub use access::{Viewer, Visible};
 pub use error::{AppError, AppResult};

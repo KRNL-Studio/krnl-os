@@ -13,3 +13,5 @@ thiserror.workspace = true
 anyhow.workspace = true
 uuid.workspace = true
 rand.workspace = true
+# localeCompare as V8 and ICU run it (collate.rs).
+icu_collator = "2.4"

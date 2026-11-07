@@ -1,0 +1,892 @@
+//! Moving in: a workspace exported from os.krnl.studio (`krnl/tools/export`) into this device's
+//! database, in one transaction, with every row counted on both sides.
+//!
+//! A workspace moves in once, and only as new rows of its own:
+//! - A database that has held the workspace before (moved in, or synced from another device) refuses
+//!   it. To move in a newer export, import it into a new database.
+//! - Every row's id is new here, except a person already here (the same person in another workspace),
+//!   whose row is left as it is.
+//! - A row of a table that names a workspace names this one, and nothing in any row points at a row
+//!   this database already has, other than a person. A link to a member, project, folder, channel,
+//!   grant or workspace, and a person a text mentions (`<@memberId>`), must be to a row of the file
+//!   itself, so nothing arriving later (by sync) can complete it. So a file can add a workspace, and
+//!   never add to, change or reach into another.
+//!
+//! Where the rows go:
+//! - Rows of the tables the core has go into them through the change log (`Write::apply`), with their
+//!   own ids and creation times, so sync sends them on like any other change. Their clock readings
+//!   come from the export's time and their place in the file, under a device id made from the file's
+//!   own bytes: two devices importing the same file write the same changes, and two different files
+//!   never share a reading.
+//! - Rows of tables the core has not ported yet go into `importedRows` as they came, and the bytes of
+//!   the files they name into `importedFiles`, each checked against its size and SHA-256. A module that
+//!   ports one of those tables moves its rows out (krnl-store's `schema/import.rs`).
+//! - Some rows and fields the core does have a table for are kept aside instead: agent keys, whose
+//!   secrets stayed with the hosted app (the export leaves them out), so they could never be used here;
+//!   runs that had not ended, which an agent here could otherwise claim and run a second time; an
+//!   issue's work queue job that was still open, for the same reason (the issue moves in without it);
+//!   and a scheduled job, which the export never carries and which would run here again.
+//! - The person running the app is one of the workspace's people (a member not removed), named by
+//!   their email: their account becomes this device's through a local sign-in binding, made after
+//!   the rows. A binding to an account the app made at an earlier launch gives way only when no
+//!   local rows name that account; the account stays for other devices. An account already here
+//!   becomes this device's only if it was already: an email in a file proves nothing.
+//!
+//! The file is checked from its header to its footer: its format, version and time, each row once,
+//! no field the export never carries, each table's count against the footer's, each file's bytes. Then
+//! each row is looked for where it went. Anything wrong rolls the whole import back.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::Engine as _;
+use krnl_core::{table_number_of, Hlc, Table};
+use krnl_store::rusqlite::{params, OptionalExtension};
+use krnl_store::sign_in::{self, Binding, Via};
+use krnl_store::{Op, Store, Write};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+const FORMAT: &str = "krnl-os-workspace";
+const VERSION: u64 = 1;
+/// The clock readings one millisecond holds: the counter's six digits.
+const PER_MILLI: u64 = 1_000_000;
+/// 2024-01-01, before the hosted app could export anything.
+const EARLIEST: u64 = 1_704_067_200_000;
+/// How far ahead of this device's clock an export's time may be: another computer's clock running fast.
+const AHEAD: u64 = 5 * 60 * 1000;
+/// The table under which `importedRows` keeps an issue's open work queue job.
+pub const QUEUE_JOBS: &str = "issues.workQueue";
+
+/// What an import did, table by table.
+#[derive(Debug)]
+pub struct Report {
+    pub workspace: String,
+    pub name: String,
+    /// The account that is now this device's person.
+    pub me: String,
+    pub email: String,
+    /// The account this device signed in as before its binding moved to `me`. The account stays.
+    pub replaced: Option<String>,
+    pub tables: BTreeMap<String, Count>,
+    pub files: u64,
+    pub bytes: u64,
+    /// Files rows name that the hosted app no longer had (the export's footer).
+    pub missing_files: u64,
+    /// People this database had already (from another workspace), whose rows were left as they were.
+    pub people_here: u64,
+    /// Issues whose work queue job was still open, moved in without it (kept aside under `QUEUE_JOBS`).
+    pub queue_jobs: u64,
+}
+
+/// One table's rows: in the file, and where each went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    pub in_file: u64,
+    pub in_store: u64,
+    pub kept: u64,
+}
+
+/// Move the workspace exported to `file` into `store`, as the person with this email.
+pub fn import(store: &Store, file: &Path, email: &str) -> Result<Report> {
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let token = format!("local|{}", store.device());
+    let mut opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    // The file is read twice: first for the device id of its clock readings, then to import it. The
+    // second reading is hashed too and must match, so what moves in is what the id was made from.
+    let digest = digest_of(&mut opened).with_context(|| format!("reading {}", file.display()))?;
+    opened.seek(SeekFrom::Start(0))?;
+    let device = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+    store.write(|w| {
+        let mut reader = BufReader::new(flate2::read::MultiGzDecoder::new(Hashing::new(opened)));
+        let mut run = Run::new(w, token, email, device, now);
+        for (n, line) in (&mut reader).lines().enumerate() {
+            let at = || format!("line {} of {}", n + 1, file.display());
+            let line = line.with_context(at)?;
+            let value: Value = serde_json::from_str(&line).with_context(at)?;
+            run.take(value).with_context(at)?;
+        }
+        let report = run.finish().with_context(|| format!("importing {}", file.display()))?;
+        let mut rest = reader.into_inner().into_inner();
+        io::copy(&mut rest, &mut io::sink()).with_context(|| format!("reading {}", file.display()))?;
+        ensure!(rest.finish() == digest, "{} changed while it was being imported", file.display());
+        Ok(report)
+    })
+}
+
+/// A reader that hashes what it reads, under the import's own tag. The first eight bytes of the
+/// file's hash are the device id of the import's clock readings: the same file always writes the
+/// same changes, wherever it is imported, and two different files never share a reading.
+struct Hashing<R> {
+    inner: R,
+    hash: Sha256,
+}
+
+impl<R> Hashing<R> {
+    fn new(inner: R) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"krnl-import\0");
+        Hashing { inner, hash }
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.hash.finalize().into()
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn digest_of(file: &mut File) -> io::Result<[u8; 32]> {
+    let mut hashing = Hashing::new(file);
+    io::copy(&mut hashing, &mut io::sink())?;
+    Ok(hashing.finish())
+}
+
+/// Where a row goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Store(Table),
+    Kept,
+}
+
+struct Header {
+    workspace: String,
+    name: String,
+    tables: HashSet<String>,
+    /// The fields the export left out of each table (its header's `removed`).
+    removed: HashMap<String, HashSet<String>>,
+    millis: u64,
+}
+
+/// A file whose bytes are arriving.
+struct Pending {
+    id: String,
+    size: u64,
+    sha256: Option<String>,
+    content_type: Option<String>,
+    data: Vec<u8>,
+}
+
+struct Run<'a, 'c> {
+    w: &'a Write<'c>,
+    token: String,
+    email: String,
+    device: u64,
+    now: u64,
+    header: Option<Header>,
+    footer: Option<Value>,
+    seq: u64,
+    ids: HashSet<String>,
+    placed: Vec<(Place, String, String)>,
+    counts: BTreeMap<String, Count>,
+    /// Each member's person, and whether they are still a member.
+    members: HashMap<String, bool>,
+    me: Option<String>,
+    /// Whether `me` was here before the import.
+    me_here: bool,
+    /// Ids rows point at that must be among the file's own rows by its end: (which row, the id).
+    needed: Vec<(String, String)>,
+    people_here: u64,
+    queue_jobs: u64,
+    /// `_storage` rows: their size and SHA-256, for their bytes to match.
+    storage: BTreeMap<String, (Option<u64>, Option<String>)>,
+    files_seen: HashSet<String>,
+    pending: Option<Pending>,
+    files: u64,
+    bytes: u64,
+}
+
+impl<'a, 'c> Run<'a, 'c> {
+    fn new(w: &'a Write<'c>, token: String, email: &str, device: u64, now: u64) -> Self {
+        Run {
+            w,
+            token,
+            email: email.trim().to_lowercase(),
+            device,
+            now,
+            header: None,
+            footer: None,
+            seq: 0,
+            ids: HashSet::new(),
+            placed: Vec::new(),
+            counts: BTreeMap::new(),
+            members: HashMap::new(),
+            me: None,
+            me_here: false,
+            needed: Vec::new(),
+            people_here: 0,
+            queue_jobs: 0,
+            storage: BTreeMap::new(),
+            files_seen: HashSet::new(),
+            pending: None,
+            files: 0,
+            bytes: 0,
+        }
+    }
+
+    fn take(&mut self, line: Value) -> Result<()> {
+        let kind = line.get("kind").and_then(Value::as_str).context("a line with no kind")?.to_owned();
+        if kind != "bytes" {
+            self.end_file()?;
+        }
+        if kind == "header" {
+            ensure!(self.header.is_none(), "a second header");
+            return self.header(&line);
+        }
+        ensure!(self.header.is_some(), "the file does not start with its header: is it a workspace export?");
+        ensure!(self.footer.is_none(), "a {kind} line after the footer");
+        match kind.as_str() {
+            "row" => self.row(line),
+            "file" => self.file(&line),
+            "bytes" => self.bytes(&line),
+            "footer" => {
+                self.footer = Some(line);
+                Ok(())
+            }
+            other => bail!("a line of kind {other}, which this version of the app does not know"),
+        }
+    }
+
+    fn header(&mut self, h: &Value) -> Result<()> {
+        ensure!(h["format"] == FORMAT, "this is not a KRNL OS workspace export (its format is {})", h["format"]);
+        ensure!(
+            h["version"].as_u64() == Some(VERSION),
+            "the export is of version {}, and this app reads version {VERSION}",
+            h["version"]
+        );
+        let exported = text(h, "exportedAt")?;
+        let millis = millis_of(exported).with_context(|| format!("exportedAt {exported} is not a time"))?;
+        // A time that can't be right is refused. One a little ahead (another computer's clock running
+        // fast) is taken, but the rows' clock readings start no later than this computer's clock: this
+        // device's clock never goes back behind a reading it has seen, even from an import that is
+        // then refused, so a reading ahead would stamp every change made here after with it.
+        ensure!(
+            (EARLIEST..=self.now + AHEAD).contains(&millis),
+            "the export says it was made at {exported}, which is not a time it could have been made \
+             (this computer's clock says {})",
+            iso_of(self.now)
+        );
+        let workspace = text(&h["workspace"], "id")?.to_owned();
+        let name = text(&h["workspace"], "name")?.to_owned();
+        ensure!(table_number_of(&workspace) == Some(Table::Workspaces.number()), "{workspace} is not a workspace id");
+        // Anything of it here, its own row or a row that names it, arrived by sync or not.
+        let as_value = Value::String(workspace.clone()).to_string();
+        let mut checks = vec![
+            ("select 1 from ops where id = ?1 limit 1".to_owned(), &workspace),
+            ("select 1 from ops where field = 'workspaceId' and value = ?1 limit 1".to_owned(), &as_value),
+            ("select 1 from workspaces where id = ?1".to_owned(), &workspace),
+            ("select 1 from importedRows where workspaceId = ?1 limit 1".to_owned(), &workspace),
+            ("select 1 from importedFiles where workspaceId = ?1 limit 1".to_owned(), &workspace),
+        ];
+        for t in Table::ALL.into_iter().filter(|t| t.in_workspace()) {
+            let sql = format!("select 1 from {} where doc ->> '$.workspaceId' = ?1 limit 1", t.name());
+            checks.push((sql, &workspace));
+        }
+        let conn = self.w.conn();
+        let mut before = false;
+        for (sql, param) in &checks {
+            before |= conn.prepare_cached(sql)?.query_row([param], |_| Ok(())).optional()?.is_some();
+        }
+        ensure!(
+            !before,
+            "workspace \"{name}\" ({workspace}) has been in this database before: a workspace moves in once, \
+             so nothing changed here since is undone. To move in a newer export, import it into a new \
+             database (krnl-desktop --db NEW.db --import FILE --as EMAIL)."
+        );
+        let tables = h["tables"].as_array().context("the header lists no tables")?;
+        for table in tables.iter().filter_map(Value::as_str) {
+            table_of(table)?;
+        }
+        let removed = h["removed"].as_array().into_iter().flatten().filter_map(|r| {
+            let fields = r["fields"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            Some((r["table"].as_str()?.to_owned(), fields))
+        });
+        self.header = Some(Header {
+            name,
+            workspace,
+            tables: tables.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            removed: removed.collect(),
+            millis: millis.min(self.now),
+        });
+        Ok(())
+    }
+
+    fn row(&mut self, r: Value) -> Result<()> {
+        let table = text(&r, "table")?.to_owned();
+        let id = text(&r, "id")?.to_owned();
+        let created = r["creationTime"].as_f64().with_context(|| format!("{table} {id} has no creation time"))?;
+        let Some(Value::Object(mut doc)) = r.get("doc").cloned() else { bail!("{table} {id} has no fields") };
+        let header = self.header.as_ref().expect("checked in take");
+        let workspace = header.workspace.clone();
+        ensure!(header.tables.contains(&table), "a row of {table}, which the header does not list");
+        ensure!(self.ids.insert(id.clone()), "{table} {id} is in the file twice");
+        ensure!(!doc.keys().any(|k| k.starts_with('_')), "{table} {id} has a field whose name starts with _");
+        let removed = header.removed.get(&table);
+        if let Some(field) = doc.keys().find(|f| never_carried(&table, f) || removed.is_some_and(|r| r.contains(*f))) {
+            // A person's sign-in, a run's claim, a key's hash: a row carrying one did not come from an
+            // export, and here it could act.
+            bail!("{table} {id} has {field}, which an export never carries");
+        }
+        let place = place(&table, &doc)?;
+        // Of this workspace, and no other.
+        let named = doc.get("workspaceId");
+        match place {
+            Place::Store(Table::Workspaces) => {
+                ensure!(id == workspace, "a second workspace, {id}, in the export of {workspace}")
+            }
+            Place::Store(t) if t.in_workspace() => ensure!(
+                named.and_then(Value::as_str) == Some(workspace.as_str()),
+                "{table} {id} is not of workspace {workspace}"
+            ),
+            _ => ensure!(named.is_none_or(|n| n == &workspace), "{table} {id} is not of workspace {workspace}"),
+        }
+        self.ensure_points_inside(&table, &id, &doc)?;
+        let person_here = table == "users" && self.person_here(&id, &doc)?;
+        if !person_here {
+            ensure!(!self.here(&id)?, "{table} {id} is in this database already: an import only adds rows");
+        }
+        self.counts.entry(table.clone()).or_default().in_file += 1;
+        match table.as_str() {
+            "members" => {
+                if let Some(user) = doc.get("userId").and_then(Value::as_str) {
+                    let active = doc.get("removed").and_then(Value::as_bool) != Some(true);
+                    *self.members.entry(user.to_owned()).or_default() |= active;
+                }
+            }
+            "users" => {
+                let email = doc.get("email").and_then(Value::as_str).map(|e| e.trim().to_lowercase());
+                if email.as_deref() == Some(self.email.as_str()) {
+                    ensure!(self.me.is_none(), "two people in the export have the email {}", self.email);
+                    self.me = Some(id.clone());
+                    self.me_here = person_here;
+                }
+            }
+            "issues" if open_queue_job(&doc) => {
+                let job = doc.remove("workQueue").expect("an open job");
+                self.keep(&id, QUEUE_JOBS, created, &Map::from_iter([("workQueue".to_owned(), job)]))?;
+                self.queue_jobs += 1;
+            }
+            "_storage" => {
+                let size = doc.get("size").and_then(Value::as_u64);
+                let sha256 = doc.get("sha256").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                self.storage.insert(id.clone(), (size, sha256));
+            }
+            _ => {}
+        }
+        match place {
+            Place::Store(t) => {
+                ensure!(table_number_of(&id) == Some(t.number()), "{table} {id} is not an id of that table");
+                // A person here already keeps their row, but their fields still take their clock
+                // readings: every device importing the file gives each reading to the same change,
+                // whoever it had already.
+                let mut ops = vec![self.op(t, &id, "_creationTime", Value::from(created))];
+                for (field, value) in doc {
+                    ops.push(self.op(t, &id, &field, value));
+                }
+                if person_here {
+                    self.people_here += 1;
+                } else {
+                    self.w.apply(&ops)?;
+                }
+            }
+            Place::Kept => self.keep(&id, &table, created, &doc)?,
+        }
+        self.placed.push((place, table, id));
+        Ok(())
+    }
+
+    /// Whether this database has a row, or had one, with this id: in the core's tables or their change
+    /// log, or kept aside by an earlier import.
+    fn here(&self, id: &str) -> Result<bool> {
+        let mut queries = vec![
+            "select 1 from ops where id = ?1 limit 1".to_owned(),
+            "select 1 from importedRows where id = ?1".to_owned(),
+            "select 1 from importedFiles where id = ?1".to_owned(),
+        ];
+        if let Some(t) = table_number_of(id).and_then(Table::from_number) {
+            queries.push(format!("select 1 from {} where id = ?1", t.name()));
+        }
+        for sql in &queries {
+            if self.w.conn().prepare_cached(sql)?.query_row([id], |_| Ok(())).optional()?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether this person is here already, from another workspace: then their row stays as it is. It
+    /// must be the same person, by email.
+    fn person_here(&self, id: &str, doc: &Map<String, Value>) -> Result<bool> {
+        let here: Option<Option<String>> = self
+            .w
+            .conn()
+            .prepare_cached("select doc ->> '$.email' from users where id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        let Some(email) = here else { return Ok(false) };
+        let lower = |e: Option<&str>| e.map(|e| e.trim().to_lowercase());
+        ensure!(
+            lower(email.as_deref()) == lower(doc.get("email").and_then(Value::as_str)),
+            "users {id} is in this database already, with another email"
+        );
+        Ok(true)
+    }
+
+    /// Nothing in a row points at a row this database already has, other than a person. A row may
+    /// point at one that is not here at all (the hosted app had deleted it), except a row that lets
+    /// someone in (a member, a project, a folder, a channel, a grant, a workspace), or a person a text
+    /// mentions (`<@memberId>`): those must be among the file's own rows by its end, so the import
+    /// never makes a link into a workspace that only another device has.
+    fn ensure_points_inside(&mut self, table: &str, id: &str, doc: &Map<String, Value>) -> Result<()> {
+        let mut named = Vec::new();
+        for v in doc.values() {
+            ids_in(v, &mut named);
+        }
+        for (other, mentioned) in named {
+            if self.ids.contains(other) {
+                continue;
+            }
+            let of = table_number_of(other).and_then(Table::from_number);
+            if !mentioned && of == Some(Table::Users) {
+                continue;
+            }
+            ensure!(
+                !self.here(other)?,
+                "{table} {id} points at {other}, which is in this database already and not in the file: \
+                 an import only adds a workspace of its own"
+            );
+            if mentioned || of.is_some_and(lets_in) {
+                self.needed.push((format!("{table} {id}"), other.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// A row kept aside as it came, in `importedRows`.
+    fn keep(&self, id: &str, table: &str, created: f64, doc: &Map<String, Value>) -> Result<()> {
+        let workspace = &self.header.as_ref().expect("checked in take").workspace;
+        self.w
+            .conn()
+            .prepare_cached(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![id, table, created, Value::Object(doc.clone()).to_string(), workspace])?;
+        Ok(())
+    }
+
+    /// One field of a row, stamped with the import's next clock reading.
+    fn op(&mut self, table: Table, id: &str, field: &str, value: Value) -> Op {
+        let header = self.header.as_ref().expect("checked in take");
+        let n = self.seq;
+        self.seq += 1;
+        let hlc = Hlc { millis: header.millis + n / PER_MILLI, counter: (n % PER_MILLI) as u32, device: self.device };
+        Op { hlc: hlc.encode(), table: table.number(), id: id.to_owned(), field: field.to_owned(), value: Some(value) }
+    }
+
+    fn file(&mut self, f: &Value) -> Result<()> {
+        let id = text(f, "id")?.to_owned();
+        ensure!(self.storage.contains_key(&id), "bytes of {id}, which no _storage row before them names");
+        ensure!(self.files_seen.insert(id.clone()), "the bytes of {id} are in the file twice");
+        self.pending = Some(Pending {
+            size: f["size"].as_u64().with_context(|| format!("file {id} has no size"))?,
+            // The hosted app records a file's SHA-256 when it stores it; files from before then have none.
+            sha256: f.get("sha256").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            content_type: f.get("contentType").and_then(Value::as_str).map(str::to_owned),
+            data: Vec::new(),
+            id,
+        });
+        Ok(())
+    }
+
+    fn bytes(&mut self, b: &Value) -> Result<()> {
+        let pending = self.pending.as_mut().context("bytes with no file before them")?;
+        let id = text(b, "id")?;
+        ensure!(id == pending.id, "bytes of {id} among those of {}", pending.id);
+        ensure!(b["at"].as_u64() == Some(pending.data.len() as u64), "the bytes of {id} are out of order");
+        let chunk = base64::engine::general_purpose::STANDARD
+            .decode(text(b, "data")?)
+            .with_context(|| format!("the bytes of {id} are not base64"))?;
+        ensure!(pending.data.len() as u64 + chunk.len() as u64 <= pending.size, "{id} has more bytes than its size");
+        pending.data.extend_from_slice(&chunk);
+        Ok(())
+    }
+
+    /// The file whose bytes were arriving is whole: checked, and kept.
+    fn end_file(&mut self) -> Result<()> {
+        let Some(p) = self.pending.take() else { return Ok(()) };
+        let size = p.data.len() as u64;
+        ensure!(size == p.size, "file {} has {size} bytes of its {}", p.id, p.size);
+        let digest = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&p.data));
+        ensure!(p.sha256.is_none_or(|s| s == digest), "the bytes of file {} are not the ones exported (SHA-256)", p.id);
+        let (row_size, row_sha256) = &self.storage[&p.id];
+        ensure!(row_size.is_none_or(|s| s == size), "file {} is not the size its row says", p.id);
+        ensure!(row_sha256.as_ref().is_none_or(|s| *s == digest), "file {} is not the one its row names", p.id);
+        let workspace = &self.header.as_ref().expect("checked in take").workspace;
+        self.w
+            .conn()
+            .prepare_cached(
+                "insert into importedFiles (id, workspaceId, contentType, size, sha256, content) values (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![p.id, workspace, p.content_type, size as i64, digest, p.data])?;
+        self.files += 1;
+        self.bytes += size;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Report> {
+        self.end_file()?;
+        let footer = self.footer.take().context("the file ends before its footer: it was cut short")?;
+        let header = self.header.take().context("the file is empty")?;
+        let rows = footer["rows"].as_object().context("the footer counts no rows")?;
+        for (table, n) in rows {
+            let here = self.counts.get(table).map_or(0, |c| c.in_file);
+            ensure!(n.as_u64() == Some(here), "the footer counts {n} rows of {table}, and the file holds {here}");
+        }
+        for (table, c) in &self.counts {
+            ensure!(
+                rows.contains_key(table),
+                "the file holds {} rows of {table}, which the footer does not count",
+                c.in_file
+            );
+        }
+        ensure!(
+            footer["files"].as_u64() == Some(self.files),
+            "the footer counts {} files, and the file holds {}",
+            footer["files"],
+            self.files
+        );
+        ensure!(
+            footer["bytes"].as_u64() == Some(self.bytes),
+            "the footer counts {} bytes of files, and the file holds {}",
+            footer["bytes"],
+            self.bytes
+        );
+        let without: Vec<&String> = self.storage.keys().filter(|id| !self.files_seen.contains(*id)).collect();
+        ensure!(without.is_empty(), "{} files have a row but no bytes, the first {}", without.len(), without[0]);
+        ensure!(
+            self.counts.get("workspaces").is_some_and(|c| c.in_file == 1),
+            "the file holds no row of workspace {}",
+            header.workspace
+        );
+
+        let outside: Vec<&(String, String)> =
+            self.needed.iter().filter(|(_, other)| !self.ids.contains(other)).collect();
+        if let Some((row, other)) = outside.first() {
+            bail!(
+                "{row} points at {other}, which is not in the export of {}: an import only adds a workspace \
+                 of its own ({} such links)",
+                header.name,
+                outside.len()
+            );
+        }
+
+        let me = self.me.clone().with_context(|| format!("no one in the export has the email {}", self.email))?;
+        match self.members.get(&me) {
+            None => bail!("{} is not a member of {}", self.email, header.name),
+            Some(false) => bail!("{} was removed from {}", self.email, header.name),
+            Some(true) => {}
+        }
+        let replaced = self.replace_earlier_account(&me)?;
+        self.check_landed()?;
+        self.sign_in(&me)?;
+        Ok(Report {
+            workspace: header.workspace,
+            name: header.name,
+            me,
+            email: self.email,
+            replaced,
+            tables: self.counts,
+            files: self.files,
+            bytes: self.bytes,
+            missing_files: footer["missingFiles"].as_array().map_or(0, |m| m.len() as u64),
+            people_here: self.people_here,
+            queue_jobs: self.queue_jobs,
+        })
+    }
+
+    /// The binding to an account the app made before may give way when no local rows name it.
+    /// The account stays: another device may rely on it while this one is offline.
+    fn replace_earlier_account(&self, me: &str) -> Result<Option<String>> {
+        let conn = self.w.conn();
+        let earlier = match sign_in::bound_user(self.w, &self.token)? {
+            Binding::Bound { user_id, via } if user_id != me => {
+                ensure!(
+                    via == Via::Ensure,
+                    "this device already signs in as another person from an earlier import. Import into a new \
+                     database (krnl-desktop --db NEW.db --import FILE --as EMAIL)."
+                );
+                Some(user_id)
+            }
+            Binding::Bound { .. } | Binding::Unbound => None,
+        };
+        let Some(earlier) = earlier else { return Ok(None) };
+        let mut naming = Vec::new();
+        // A binding's own reference does not count. Scheduled jobs still count as before.
+        let tables = Table::ALL
+            .iter()
+            .filter(|t| !t.is_local() || **t == Table::ScheduledFunctions)
+            .map(|t| (t.name(), "id != ?1 and "))
+            .chain([("importedRows", "")]);
+        for (table, not_itself) in tables {
+            let n: i64 = conn
+                .prepare_cached(&format!("select count(*) from {table} where {not_itself}instr(doc, ?1) > 0"))?
+                .query_row([&earlier], |r| r.get(0))?;
+            if n > 0 {
+                naming.push(format!("{n} {table}"));
+            }
+        }
+        ensure!(
+            naming.is_empty(),
+            "this app already has an account of its own, and {} name it. Import into a new database \
+             (krnl-desktop --db NEW.db --import FILE --as EMAIL), so the earlier work is not left behind.",
+            naming.join(", ")
+        );
+        Ok(Some(earlier))
+    }
+
+    /// This device's person becomes `me` through its local binding. An existing binding to them
+    /// stays as it is, even when their row carries no tokenIdentifier.
+    fn sign_in(&self, me: &str) -> Result<()> {
+        if matches!(sign_in::bound_user(self.w, &self.token)?, Binding::Bound { user_id, .. } if user_id == me) {
+            return Ok(());
+        }
+        // An email in a file proves nothing about a person already here, whatever their synced
+        // tokenIdentifier says. Only the device's binding can make them its person.
+        ensure!(
+            !self.me_here,
+            "{} is in this database already, and this device does not sign in as them: an import \
+             never makes an account that came from elsewhere this device's",
+            self.email
+        );
+        let signs_in: Option<String> = self
+            .w
+            .conn()
+            .prepare_cached("select doc ->> '$.tokenIdentifier' from users where id = ?1")?
+            .query_row([me], |r| r.get(0))?;
+        match signs_in {
+            Some(_) => bail!(
+                "{} signs in on another device already (their account came here by sync), and one person \
+                 on two devices is not supported yet (KOB-18)",
+                self.email
+            ),
+            None => sign_in::bind(self.w, &self.token, me, Via::Import),
+        }
+    }
+
+    /// Each row of the file, looked for where it went, and each table's rows counted.
+    fn check_landed(&mut self) -> Result<()> {
+        let conn = self.w.conn();
+        let mut lost = Vec::new();
+        for (place, table, id) in &self.placed {
+            let found: Option<i64> = match place {
+                Place::Store(t) => conn
+                    .prepare_cached(&format!("select 1 from {} where id = ?1", t.name()))?
+                    .query_row([id], |r| r.get(0))
+                    .optional()?,
+                Place::Kept => conn
+                    .prepare_cached("select 1 from importedRows where id = ?1 and tbl = ?2")?
+                    .query_row([id, table], |r| r.get(0))
+                    .optional()?,
+            };
+            let count = self.counts.get_mut(table).expect("counted when read");
+            match (found, place) {
+                (Some(_), Place::Store(_)) => count.in_store += 1,
+                (Some(_), Place::Kept) => count.kept += 1,
+                (None, _) => lost.push(format!("{table} {id}")),
+            }
+        }
+        ensure!(
+            lost.is_empty(),
+            "{} rows did not land (deleted on this device before?), the first {}",
+            lost.len(),
+            lost[0]
+        );
+        for (table, c) in &self.counts {
+            ensure!(
+                c.in_store + c.kept == c.in_file,
+                "{table}: {} in the file, {} found",
+                c.in_file,
+                c.in_store + c.kept
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A core table an export may name. Device-local bindings never come from a file.
+fn table_of(table: &str) -> Result<Option<Table>> {
+    let found = Table::ALL.into_iter().find(|t| t.name() == table);
+    ensure!(
+        found.is_none_or(|t| !t.is_local() || t == Table::ScheduledFunctions),
+        "{table} is a device-local table, which an export never carries"
+    );
+    Ok(found)
+}
+
+/// Where a row of `table` goes: into the core's own table, or kept aside as it came.
+fn place(table: &str, doc: &Map<String, Value>) -> Result<Place> {
+    let Some(t) = table_of(table)? else { return Ok(Place::Kept) };
+    Ok(match t {
+        // Its secret stayed with the hosted app: a key here could never be used.
+        Table::ApiKeys => Place::Kept,
+        // Not ended: an agent here could claim it and do its work a second time.
+        Table::Runs if !ended(doc) => Place::Kept,
+        // A scheduled job runs when its time comes: here it would run a second time. The export
+        // never carries one, so a file that does is kept aside rather than trusted.
+        Table::ScheduledFunctions => Place::Kept,
+        // Its bytes go into `importedFiles`, which file storage does not read yet: the row stays
+        // beside them until both move into storage's own tables (KOB-181).
+        Table::Storage => Place::Kept,
+        t => Place::Store(t),
+    })
+}
+
+/// A run that has ended: done, failed or cancelled, and saying when.
+fn ended(run: &Map<String, Value>) -> bool {
+    matches!(run.get("status").and_then(Value::as_str), Some("done" | "failed" | "cancelled"))
+        && run.get("endedAt").is_some_and(|t| !t.is_null())
+}
+
+/// An issue's work queue job that still controls it (krnl-api's issues.rs `open_queue_job`).
+fn open_queue_job(issue: &Map<String, Value>) -> bool {
+    let state = issue.get("workQueue").and_then(|q| q.get("state")).and_then(Value::as_str);
+    matches!(state, Some("queued" | "working" | "in_review"))
+}
+
+/// Fields the export never carries (the `never` lists of hub/convex/lib/purge.ts, and of a person only
+/// their name, email and picture), for the core's tables whatever the header says.
+fn never_carried(table: &str, field: &str) -> bool {
+    match table {
+        "users" => !matches!(field, "name" | "email" | "avatarUrl"),
+        "apiKeys" => matches!(field, "tokenHash" | "hint"),
+        "projects" => matches!(field, "whatChanged" | "whatChangedLease" | "whatChangedOpen" | "whatsTrueLease"),
+        "runs" => matches!(field, "tokenHash" | "releaseHash" | "claimNonceHash" | "heldOn" | "audience" | "resume"),
+        "roomCodes" => matches!(field, "code" | "display"),
+        "whatsTrueLinks" => matches!(field, "credential" | "tokenId"),
+        "databaseForms" => matches!(field, "token" | "tokenHash"),
+        _ => false,
+    }
+}
+
+/// Tables whose rows let someone in, or say where something is.
+fn lets_in(t: Table) -> bool {
+    matches!(t, Table::Members | Table::Projects | Table::Folders | Table::Channels | Table::Grants | Table::Workspaces)
+}
+
+/// The ids in a field's value, at any depth: a value that is an id, and each id a text mentions
+/// (`<@memberId>`, as krnl-api's `mention_ids` reads them), marked as mentioned.
+fn ids_in<'v>(v: &'v Value, out: &mut Vec<(&'v str, bool)>) {
+    match v {
+        Value::String(s) => {
+            if table_number_of(s).is_some() {
+                out.push((s, false));
+            }
+            let mut rest = s.as_str();
+            while let Some(at) = rest.find("<@") {
+                let after = &rest[at + 2..];
+                let n = after.bytes().take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit()).count();
+                if after.as_bytes().get(n) == Some(&b'>') && table_number_of(&after[..n]).is_some() {
+                    out.push((&after[..n], true));
+                }
+                rest = after;
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| ids_in(v, out)),
+        Value::Object(o) => o.values().for_each(|v| ids_in(v, out)),
+        _ => {}
+    }
+}
+
+fn text<'v>(v: &'v Value, field: &str) -> Result<&'v str> {
+    v.get(field).and_then(Value::as_str).ok_or_else(|| anyhow!("no {field}"))
+}
+
+/// Milliseconds since 1970 of a time as JavaScript's `toISOString` writes it: `2026-11-06T01:07:28.299Z`.
+fn millis_of(iso: &str) -> Option<u64> {
+    let b = iso.as_bytes();
+    let shape = b.len() == 24
+        && [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':'), (19, b'.'), (23, b'Z')]
+            .iter()
+            .all(|&(i, c)| b[i] == c);
+    if !shape {
+        return None;
+    }
+    let num = |from: usize, to: usize| iso.get(from..to)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, min, s, ms) = (num(11, 13)?, num(14, 16)?, num(17, 19)?, num(20, 23)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || min > 59 || s > 60 {
+        return None;
+    }
+    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from((((days * 24 + h) * 60 + min) * 60 + s) * 1000 + ms).ok()
+}
+
+/// A time as JavaScript's `toISOString` writes it (Howard Hinnant's civil_from_days).
+fn iso_of(millis: u64) -> String {
+    let (days, ms) = ((millis / 86_400_000) as i64, millis % 86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, min, sec) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{:03}Z", ms % 1000)
+}
+
+impl Report {
+    pub fn rows(&self) -> u64 {
+        self.tables.values().map(|c| c.in_file).sum()
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "moved in workspace \"{}\" ({}) as {} ({})", self.name, self.workspace, self.email, self.me)?;
+        if let Some(earlier) = &self.replaced {
+            writeln!(f, "this device's sign-in moved from its earlier account ({earlier}); the account was kept")?;
+        }
+        writeln!(f, "{:<28} {:>11} {:>12} {:>10}", "table", "in the file", "in the store", "kept aside")?;
+        for (table, c) in &self.tables {
+            writeln!(f, "{table:<28} {:>11} {:>12} {:>10}", c.in_file, c.in_store, c.kept)?;
+        }
+        writeln!(f, "files: {} ({} bytes), each matching its size and SHA-256, kept aside", self.files, self.bytes)?;
+        if self.missing_files > 0 {
+            writeln!(f, "files rows name that the hosted app no longer had: {}", self.missing_files)?;
+        }
+        if self.people_here > 0 {
+            writeln!(f, "people this database had already, left as they were: {}", self.people_here)?;
+        }
+        if self.queue_jobs > 0 {
+            writeln!(
+                f,
+                "issues moved in without their open work queue job, kept aside so it never runs twice: {}",
+                self.queue_jobs
+            )?;
+        }
+        writeln!(f, "every row accounted for: {} rows", self.rows())
+    }
+}
+
+#[cfg(test)]
+mod tests;

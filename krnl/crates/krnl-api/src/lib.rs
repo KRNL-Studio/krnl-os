@@ -10,6 +10,8 @@ pub mod presence;
 pub mod realtime;
 pub mod rpc;
 pub mod scheduler;
+mod side_by_side;
+pub mod storage;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,8 +107,12 @@ pub struct App {
     pub port: std::sync::OnceLock<u16>,
     /// When the program started, for the first-answer timing in the log.
     pub started: std::time::Instant,
+    /// What error reports keep between calls (`functions::client_errors`).
+    pub(crate) errors: functions::client_errors::Reporting,
     /// Runs the functions scheduled for later (`scheduler`).
     pub(crate) scheduler: scheduler::Scheduler,
+    /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
+    pub(crate) stored_total: storage::StoredTotal,
 }
 
 impl App {
@@ -125,7 +131,9 @@ impl App {
             ui,
             port: std::sync::OnceLock::new(),
             started: std::time::Instant::now(),
+            errors: Default::default(),
             scheduler: Default::default(),
+            stored_total: Default::default(),
         }
     }
 }
@@ -324,20 +332,13 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
-        // A crash a page's error boundary caught. The hosted app keeps these; here they go to the
-        // log, where the person running the app can see them.
-        .route(
-            "/api/client-error",
-            post(|body: String| async move {
-                let end = body.char_indices().nth(800).map_or(body.len(), |(i, _)| i);
-                tracing::warn!(target: "krnl::client", "{}", &body[..end]);
-                StatusCode::NO_CONTENT
-            }),
-        )
+        .route("/api/client-error", post(functions::client_errors::handle))
+        .route("/api/storage/upload", post(storage::handle_upload))
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
+        .merge(side_by_side::router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .with_state(app)
@@ -414,7 +415,12 @@ mod tests {
     async fn served(name: &str) -> Served {
         let app = Arc::new(app(name));
         let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
-        app.store.write(|w| w.insert(krnl_core::Table::Users, me)).unwrap();
+        app.store
+            .write(|w| {
+                let user = w.insert(krnl_core::Table::Users, me)?;
+                krnl_store::sign_in::bind(w, "local|me", &user, krnl_store::sign_in::Via::Ensure)
+            })
+            .unwrap();
         let (port, task) = serve(app.clone(), 0).await.unwrap();
         Served { app, port, task }
     }
@@ -475,6 +481,7 @@ mod tests {
                     krnl_core::Table::Users,
                     functions::fields(json!({ "tokenIdentifier": "test|bea", "name": "Bea" })),
                 )?;
+                krnl_store::sign_in::bind(w, "test|bea", &bea, krnl_store::sign_in::Via::Ensure)?;
                 let ws = w.insert(
                     krnl_core::Table::Workspaces,
                     functions::fields(json!({ "name": "Bea's", "color": "#000", "createdBy": bea })),

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
+use krnl_store::sign_in::{self, Binding};
 use krnl_store::{Read, Scopes, Write};
 use serde_json::{json, Value};
 
@@ -40,7 +41,10 @@ impl<'a> Ctx<'a> {
 
     /// The caller's `users` row, if they have one yet.
     pub fn user(&self, r: &Read) -> AppResult<Option<krnl_store::Doc>> {
-        crate::access::unique(r, krnl_core::Table::Users, &[("tokenIdentifier", json!(self.identity.token_identifier))])
+        match sign_in::bound_user(r, &self.identity.token_identifier)? {
+            Binding::Bound { user_id, .. } => Ok(r.get(krnl_core::Table::Users, &user_id)?),
+            Binding::Unbound => Ok(None),
+        }
     }
 
     /// The caller with their memberships. Fails for a caller with no `users` row.
@@ -105,6 +109,15 @@ fn result_of_error(path: &str, e: &AppError) -> Value {
     e.to_result()
 }
 
+/// A call that ran and failed. A failure the function did not mean (arguments a validator refused, a
+/// bug, an outage) is also kept in the app's own error reports. TS: server/handler.ts:120
+fn failed(app: &App, path: &str, e: &AppError) -> Done {
+    if matches!(e, AppError::BadArgs(_) | AppError::Internal(_)) {
+        functions::client_errors::report_server_error(app, path, e);
+    }
+    Done::Failed(result_of_error(path, e))
+}
+
 /// An `opId` as the handler takes it: `/^[A-Za-z0-9_-]{16,64}$/`.
 fn op_id_ok(op: &str) -> bool {
     (16..=64).contains(&op.len()) && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -147,8 +160,8 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
     match f {
         Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
             Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
-            Ok((Err(e), _)) => Done::Failed(result_of_error(path, &e)),
-            Err(e) => Done::Failed(result_of_error(path, &AppError::Internal(e))),
+            Ok((Err(e), _)) => failed(app, path, &e),
+            Err(e) => failed(app, path, &AppError::Internal(e)),
         },
         Run::Mutation(m) => {
             let owner = &caller.token_identifier;
@@ -171,7 +184,7 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
                     // The receipt holds the scopes so a replay can tell the writer what changed.
                     Done::Mutation(v, writes)
                 }
-                Err(e) => Done::Failed(result_of_error(path, &app_error(e))),
+                Err(e) => failed(app, path, &app_error(e)),
             }
         }
         // Answered as a mutation is: its value, and what its mutations wrote. TS: server/handler.ts:117
@@ -179,7 +192,7 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
             let actx = ActionCtx::new(app, Some(caller));
             match a(&actx, args) {
                 Ok(v) => Done::Action(v, actx.writes()),
-                Err(e) => Done::Failed(result_of_error(path, &e)),
+                Err(e) => failed(app, path, &e),
             }
         }
     }
@@ -303,3 +316,122 @@ fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
 
 /// A query's reply: only something that passed an access check can be one.
 pub type Reply = AppResult<Visible<Value>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krnl_core::{new_id, Hlc, Table};
+    use krnl_store::sign_in::Via;
+    use krnl_store::{Op, Store};
+
+    fn app(name: &str) -> App {
+        let dir =
+            std::env::temp_dir().join(format!("krnl-sign-in-{}-{name}-{}", std::process::id(), new_id(Table::Users)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[10u8; 32]).unwrap();
+        let identity =
+            Identity { token_identifier: format!("local|{}", store.device()), name: "Me".into(), email: String::new() };
+        App::new(store, identity, None)
+    }
+
+    fn user(app: &App) -> Option<krnl_store::Doc> {
+        app.store.read(|r| Ok(Ctx::new(app, &app.identity).user(r).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn sign_in_follows_the_binding_and_a_missing_person_stays_missing() {
+        let app = app("binding");
+        let me = app
+            .store
+            .write(|w| {
+                let me = w.insert(Table::Users, crate::functions::fields(json!({ "name": "Me" })))?;
+                sign_in::bind(w, &app.identity.token_identifier, &me, Via::Import)?;
+                Ok(me)
+            })
+            .unwrap();
+        assert_eq!(user(&app).unwrap()["_id"], me);
+        app.store.write(|w| w.delete(Table::Users, &me)).unwrap();
+        assert!(user(&app).is_none());
+    }
+
+    #[test]
+    fn a_synced_users_token_cannot_choose_who_this_device_signs_in_as() {
+        let app = app("synced-token");
+        let me = app
+            .store
+            .write(|w| {
+                let me = w.insert(
+                    Table::Users,
+                    crate::functions::fields(json!({
+                        "tokenIdentifier": app.identity.token_identifier, "name": "Me"
+                    })),
+                )?;
+                sign_in::bind(w, &app.identity.token_identifier, &me, Via::Ensure)?;
+                Ok(me)
+            })
+            .unwrap();
+        let attacker = new_id(Table::Users);
+        let fields = [
+            ("_creationTime", json!(1)),
+            ("name", json!("Someone else")),
+            ("tokenIdentifier", json!(app.identity.token_identifier)),
+        ];
+        let ops: Vec<_> = fields
+            .into_iter()
+            .enumerate()
+            .map(|(n, (field, value))| Op {
+                hlc: Hlc { millis: 1, counter: n as u32, device: 42 }.encode(),
+                table: Table::Users.number(),
+                id: attacker.clone(),
+                field: field.into(),
+                value: Some(value),
+            })
+            .collect();
+        assert_eq!(app.store.write(|w| w.apply(&ops)).unwrap(), 3);
+        assert_eq!(user(&app).unwrap()["_id"], me);
+        // Even after the bound row is gone, the synced claim cannot become a fallback.
+        app.store.write(|w| w.delete(Table::Users, &me)).unwrap();
+        assert!(user(&app).is_none());
+    }
+
+    #[test]
+    fn a_users_token_without_a_binding_never_signs_in() {
+        let app = app("legacy");
+        app.store
+            .write(|w| {
+                w.insert(
+                    Table::Users,
+                    crate::functions::fields(json!({
+                        "tokenIdentifier": app.identity.token_identifier, "name": "Me"
+                    })),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(),
+            Binding::Unbound
+        );
+        assert!(user(&app).is_none());
+    }
+
+    #[test]
+    fn another_tokens_binding_does_not_sign_in_an_unbound_token() {
+        let app = app("other-binding");
+        app.store
+            .write(|w| {
+                w.insert(
+                    Table::Users,
+                    crate::functions::fields(json!({
+                        "tokenIdentifier": app.identity.token_identifier, "name": "Me"
+                    })),
+                )?;
+                sign_in::bind(w, "test|someone", &new_id(Table::Users), Via::Ensure)
+            })
+            .unwrap();
+        assert_eq!(
+            app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(),
+            Binding::Unbound
+        );
+        assert!(user(&app).is_none());
+    }
+}

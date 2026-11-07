@@ -1,0 +1,606 @@
+//! The inbox: what needs me, newest first, each item with the source it came from. A port of
+//! hub/convex/inbox.ts, with the rules it shares with the page from hub/shared/inbox.ts.
+//!
+//! Items with the same source key are one row in the inbox and one dot in the badge. `describe`
+//! decides the source for the list and the badge both, so the two cannot disagree.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use krnl_core::access::{Viewer, Visible, Walk};
+use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_store::{Doc, Index, Order, Read, Write};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::args::{args, id_arg, optional};
+use super::js::{js_number, truthy};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
+use crate::access::{access, in_workspace, require_member, seen_member, Access};
+use crate::rpc::{Ctx, Reply};
+use crate::App;
+
+pub const FUNCTIONS: Functions = &[
+    ("inbox:list", Run::Query(list)),
+    ("inbox:snoozed", Run::Query(snoozed)),
+    ("inbox:unreadCount", Run::Query(unread_count)),
+    ("inbox:markRead", Run::Mutation(mark_read)),
+    ("inbox:setDone", Run::Mutation(set_done)),
+    ("inbox:markManyDone", Run::Mutation(mark_many_done)),
+    ("inbox:reopenMany", Run::Mutation(reopen_many)),
+    ("inbox:markManyRead", Run::Mutation(mark_many_read)),
+    ("inbox:restoreDone", Run::Mutation(restore_done)),
+    ("inbox:snooze", Run::Mutation(snooze)),
+    ("inbox:unsnooze", Run::Mutation(unsnooze)),
+];
+
+/// The most open items one listing returns (shared/inbox.ts `OPEN_LIMIT`).
+pub const OPEN_LIMIT: usize = 300;
+/// How many ids one bulk call takes (shared/inbox.ts `BULK_LIMIT`).
+pub const BULK_LIMIT: usize = 200;
+/// A question nobody has touched for this long moves to Older (shared/inbox.ts `STALE_AFTER_MS`).
+pub const STALE_AFTER_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
+/// The furthest ahead an item can be snoozed (shared/inbox.ts `SNOOZE_LIMIT_MS`).
+pub const SNOOZE_LIMIT_MS: f64 = 366.0 * 24.0 * 60.0 * 60_000.0;
+/// How many unread items the badge looks at.
+const PAGE: usize = 500;
+/// How many rows a listing reads while it looks for ones it can show.
+const BUDGET: usize = 2000;
+/// How long after moving items to Done they can still be moved back in one go.
+const UNDO_MS: f64 = 10.0 * 60_000.0;
+const RESPONSE: &str = "New response to ";
+
+const INDEX: &str = "by_recipientId_and_doneAt";
+
+fn number(d: &Doc, field: &str) -> Option<f64> {
+    d.get(field).and_then(Value::as_f64)
+}
+
+fn text<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
+    d.get(field).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// The name of the form a notice is a response to, or None. Responses from before the
+/// form_response kind are kind 'comment' on a page with nothing else to point at.
+/// TS: shared/inbox.ts:27
+pub fn form_of(n: &Doc) -> Option<String> {
+    let title = str_of(n, "title");
+    let kind = str_of(n, "kind");
+    if kind == "form_response" {
+        return Some(title.strip_prefix(RESPONSE).unwrap_or(title).to_owned());
+    }
+    let old = kind == "comment"
+        && truthy(n.get("docId"))
+        && !truthy(n.get("issueId"))
+        && !truthy(n.get("messageId"))
+        && !truthy(n.get("channelId"))
+        && !truthy(n.get("runId"))
+        && title.starts_with(RESPONSE);
+    old.then(|| title[RESPONSE.len()..].to_owned())
+}
+
+/// Whether a snooze is still running at `now`. TS: shared/inbox.ts:39
+pub fn is_snoozed(n: &Doc, now: f64) -> bool {
+    number(n, "snoozedUntil").is_some_and(|u| u > now)
+}
+
+/// When an item last had life in it: it arrived, or it came back from a snooze. A snooze that has
+/// run out but has not been woken yet counts. TS: shared/inbox.ts:43
+fn last_active(n: &Doc, now: f64) -> f64 {
+    let back = number(n, "snoozedUntil").filter(|u| *u <= now).unwrap_or(0.0);
+    number(n, "_creationTime").unwrap_or(0.0).max(number(n, "returnedAt").unwrap_or(0.0)).max(back)
+}
+
+/// Whether a question has waited too long with nothing happening. TS: shared/inbox.ts:50
+pub fn is_older(n: &Doc, now: f64) -> bool {
+    str_of(n, "kind") == "question" && now - last_active(n, now) > STALE_AFTER_MS
+}
+
+/// Documents many items share (people, channels, issues), read once per call. TS: inbox.ts:56
+#[derive(Default)]
+struct Lookups {
+    memo: RefCell<HashMap<String, Option<Doc>>>,
+}
+
+impl Lookups {
+    fn get(&self, r: &Read, table: Table, id: &str) -> AppResult<Option<Doc>> {
+        if let Some(d) = self.memo.borrow().get(id) {
+            return Ok(d.clone());
+        }
+        let d = r.get(table, id)?;
+        self.memo.borrow_mut().insert(id.to_owned(), d.clone());
+        Ok(d)
+    }
+
+    fn of(&self, r: &Read, table: Table, n: &Doc, field: &str) -> AppResult<Option<Doc>> {
+        match text(n, field) {
+            Some(id) => self.get(r, table, id),
+            None => Ok(None),
+        }
+    }
+}
+
+/// What an item is and where it came from, for the list and the badge both: a form first, then an
+/// issue, a board, an agent, a thread, a channel, a doc. A question never shares a row with other
+/// kinds. TS: inbox.ts:81
+fn describe(r: &Read, look: &Lookups, n: &Doc) -> AppResult<Doc> {
+    let actor = look.of(r, Table::Members, n, "actorId")?;
+    let issue = look.of(r, Table::Issues, n, "issueId")?;
+    let channel = look.of(r, Table::Channels, n, "channelId")?;
+    let message = look.of(r, Table::Messages, n, "messageId")?;
+    let doc = look.of(r, Table::Docs, n, "docId")?;
+    if text(n, "boardId").is_some() {
+        // seesNotice hides a board's item before it gets here, until boards are ported (KOB-187).
+        unported!("inbox describe for a board");
+    }
+    let via = match (&channel, &message) {
+        (None, Some(m)) => look.of(r, Table::Channels, m, "channelId")?,
+        _ => channel.clone(),
+    };
+
+    let id = str_of(n, "_id");
+    let title = str_of(n, "title");
+    let (mut key, kind, name) = if let Some(form) = form_of(n) {
+        (format!("form:{form}"), "form", form)
+    } else if let Some(issue_id) = text(n, "issueId") {
+        let name = issue.as_ref().map(|i| str_of(i, "title")).unwrap_or(title);
+        (format!("issue:{issue_id}"), "issue", name.to_owned())
+    } else if let Some(a) = actor.as_ref().filter(|a| str_of(a, "kind") == "agent") {
+        (format!("agent:{}", str_of(a, "_id")), "agent", str_of(a, "name").to_owned())
+    } else if let Some(parent) = message.as_ref().and_then(|m| text(m, "parentId")) {
+        let place = via.as_ref().map(|c| str_of(c, "name")).unwrap_or("chat");
+        (format!("thread:{parent}"), "thread", format!("Thread in #{place}"))
+    } else if let Some(c) = &via {
+        (format!("channel:{}", str_of(c, "_id")), "channel", format!("#{}", str_of(c, "name")))
+    } else if let Some(doc_id) = text(n, "docId") {
+        let name = doc.as_ref().map(|d| str_of(d, "title")).unwrap_or(title);
+        (format!("doc:{doc_id}"), "doc", name.to_owned())
+    } else {
+        (format!("item:{id}"), "item", title.to_owned())
+    };
+    if str_of(n, "kind") == "question" {
+        key.push_str(":question");
+    }
+
+    let project_id = if let Some(i) = &issue {
+        i.get("projectId").cloned()
+    } else if let Some(c) = &channel {
+        c.get("projectId").cloned()
+    } else if let Some(d) = &doc {
+        d.get("projectId").cloned()
+    } else if let Some(first) = n.get("issueIds").and_then(Value::as_array).and_then(|a| a.first()) {
+        // A notice for several issues (KOB-52) opens where the first is.
+        match first.as_str() {
+            Some(i) => look.get(r, Table::Issues, i)?.and_then(|i| i.get("projectId").cloned()),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let mut item = fields(json!({ "n": n, "source": { "key": key, "kind": kind, "name": name } }));
+    if let Some(a) = &actor {
+        item.insert("actor".into(), json!({ "name": a.get("name"), "kind": a.get("kind") }));
+    }
+    if let Some(p) = project_id {
+        item.insert("projectId".into(), p);
+    }
+    if let Some(m) = &message {
+        let thread = m.get("parentId").or_else(|| m.get("_id"));
+        item.insert("threadId".into(), thread.cloned().unwrap_or(Value::Null));
+    }
+    Ok(item)
+}
+
+/// lib/scan.ts takeVisible with a budget: up to `limit` rows `keep` accepts, reading at most
+/// `budget`. Refused rows never use up the page. `keep` asks the access model, which can fail:
+/// then the call fails with it, and no row is shown on a check that did not finish.
+fn take_visible(
+    walk: Walk<impl Iterator<Item = Doc>>,
+    viewer: &Viewer,
+    limit: usize,
+    budget: usize,
+    keep: impl Fn(&Doc) -> AppResult<bool>,
+) -> AppResult<Vec<Visible<Doc>>> {
+    let read = Cell::new(0usize);
+    let failed: RefCell<Option<AppError>> = RefCell::new(None);
+    // The walk ends once `budget` rows are read, or at the first check that fails, as a thrown error
+    // ends `takeVisible`. A full page still checks the rows after it until one passes, as today's does.
+    let walk = walk.take_while(|_| {
+        let n = read.get();
+        read.set(n + 1);
+        failed.borrow().is_none() && n < budget
+    });
+    let (rows, _) = walk.visible_page(
+        viewer,
+        &|v: &Viewer, d: &Doc| {
+            in_workspace(v, d)
+                && keep(d).unwrap_or_else(|e| {
+                    *failed.borrow_mut() = Some(e);
+                    false
+                })
+        },
+        limit,
+    );
+    match failed.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(rows),
+    }
+}
+
+/// Items of `walk`, newest first, that the caller can still see and `also` accepts. Items about
+/// what is now in a folder they cannot reach are skipped as the walk goes. TS: inbox.ts:120
+fn visible(
+    ac: &Access,
+    viewer: &Viewer,
+    walk: Walk<impl Iterator<Item = Doc>>,
+    limit: usize,
+    also: impl Fn(&Doc) -> bool,
+) -> AppResult<Vec<Visible<Doc>>> {
+    take_visible(walk, viewer, limit, BUDGET, |n| Ok(also(n) && ac.sees_notice(n)?))
+}
+
+fn index() -> AppResult<&'static Index> {
+    Ok(Index::get(Table::Notifications, INDEX)?)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkspaceArgs {
+    workspace_id: String,
+}
+
+fn workspace_args(a: Value) -> AppResult<String> {
+    let WorkspaceArgs { workspace_id } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    Ok(workspace_id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListArgs {
+    workspace_id: String,
+    #[serde(default, deserialize_with = "optional")]
+    done: Option<bool>,
+}
+
+fn none_listed() -> Reply {
+    Ok(Visible::empty().map(|_: Value| json!([])))
+}
+
+/// What needs me: open items first, newest first, each with its source. Done items on request.
+/// A snoozed item is not here until its time has passed. TS: inbox.ts:128
+pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let ListArgs { workspace_id, done } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return none_listed() };
+    let now = now_ms();
+    let look = Lookups::default();
+    let ac = access(ctx, r, me.get());
+    let mine = me.get()["_id"].clone();
+    let done = done.unwrap_or(false);
+    let rows = if done {
+        let range = index()?.eq("recipientId", mine).gt("doneAt", 0);
+        visible(&ac, &viewer, r.walk(&range, Order::Desc, None)?, 100, |_| true)?
+    } else {
+        let range = index()?.eq("recipientId", mine).eq("doneAt", Value::Null);
+        visible(&ac, &viewer, r.walk(&range, Order::Desc, None)?, OPEN_LIMIT, |n| !is_snoozed(n, now))?
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for n in rows {
+        let mut item = describe(r, &look, n.get())?;
+        item.insert("older".into(), json!(!done && is_older(n.get(), now)));
+        out.push(n.map(|_| Value::Object(item)));
+    }
+    Ok(Visible::from_rows(out).flatten().map(Value::Array))
+}
+
+/// What I have put off, soonest first. TS: inbox.ts:155
+pub fn snoozed(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let workspace_id = workspace_args(a)?;
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return none_listed() };
+    let now = now_ms();
+    let ac = access(ctx, r, me.get());
+    let range = index()?.eq("recipientId", me.get()["_id"].clone()).eq("doneAt", Value::Null);
+    let mut rows = visible(&ac, &viewer, r.walk(&range, Order::Desc, None)?, OPEN_LIMIT, |n| is_snoozed(n, now))?;
+    rows.sort_by(|a, b| {
+        let at = |n: &Visible<Doc>| number(n.get(), "snoozedUntil").unwrap_or(0.0);
+        at(a).total_cmp(&at(b))
+    });
+    let look = Lookups::default();
+    let mut out = Vec::with_capacity(rows.len());
+    for n in rows {
+        let mut item = describe(r, &look, n.get())?;
+        item.insert("older".into(), json!(false));
+        out.push(n.map(|_| Value::Object(item)));
+    }
+    Ok(Visible::from_rows(out).flatten().map(Value::Array))
+}
+
+/// The number the badge shows: how many rows of the inbox have something unread. It looks only at
+/// unread items, so a long run of read ones cannot hide a new one. TS: inbox.ts:173
+pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let workspace_id = workspace_args(a)?;
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!(0)));
+    };
+    let now = now_ms();
+    let look = Lookups::default();
+    let ac = access(ctx, r, me.get());
+    let range = index()?.eq("recipientId", me.get()["_id"].clone()).eq("doneAt", Value::Null);
+    // The query's own `.filter`: read items never reach the page, nor use up its budget.
+    let unread = r.walk(&range, Order::Desc, None)?.filter(|n: &Doc| !n.contains_key("readAt"));
+    let rows = visible(&ac, &viewer, unread, PAGE, |n| !is_snoozed(n, now))?;
+    let mut sources = BTreeSet::new();
+    for n in &rows {
+        if !is_older(n.get(), now) {
+            let item = describe(r, &look, n.get())?;
+            sources.insert(item["source"]["key"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    Ok(Visible::from_rows(rows).map(|_| json!(sources.len())))
+}
+
+/// The caller's own item, or a refusal. TS: inbox.ts:188
+fn mine(ctx: &Ctx, w: &Write, id: &str) -> AppResult<Doc> {
+    let Some(n) = w.get(Table::Notifications, id)? else {
+        return Err(AppError::app("not_found", "Already gone"));
+    };
+    let me = require_member(ctx, w, str_of(&n, "workspaceId"))?;
+    if str_of(&n, "recipientId") != str_of(&me, "_id") {
+        return Err(AppError::app("forbidden", "Not yours"));
+    }
+    Ok(n)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdArgs {
+    id: String,
+}
+
+pub fn mark_read(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let IdArgs { id } = args(a)?;
+    id_arg(&id, Table::Notifications, "id")?;
+    let n = mine(ctx, w, &id)?;
+    if !truthy(n.get("readAt")) {
+        w.patch(Table::Notifications, &id, fields(json!({ "readAt": js_number(now_ms()) })))?;
+    }
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoneArgs {
+    id: String,
+    done: bool,
+}
+
+pub fn set_done(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let DoneArgs { id, done } = args(a)?;
+    id_arg(&id, Table::Notifications, "id")?;
+    mine(ctx, w, &id)?;
+    let now = js_number(now_ms());
+    let patch =
+        if done { json!({ "doneAt": now, "readAt": now, "snoozedUntil": null }) } else { json!({ "doneAt": null }) };
+    w.patch(Table::Notifications, &id, fields(patch))?;
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ManyArgs {
+    workspace_id: String,
+    ids: Vec<String>,
+}
+
+fn many_args(a: Value) -> AppResult<(String, Vec<String>)> {
+    let ManyArgs { workspace_id, ids } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    for id in &ids {
+        id_arg(id, Table::Notifications, "ids")?;
+    }
+    Ok((workspace_id, ids))
+}
+
+fn bulk_limit(ids: &[String]) -> AppResult<()> {
+    if ids.len() > BULK_LIMIT {
+        return Err(AppError::app("bad_request", format!("At most {BULK_LIMIT} items at once")));
+    }
+    Ok(())
+}
+
+/// The ids once each, in the order first given (`new Set(ids)`).
+fn once(ids: &[String]) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    ids.iter().map(String::as_str).filter(|id| seen.insert(*id)).collect()
+}
+
+/// Move up to 200 of the caller's items to Done at once. Returns the stamp to undo it by.
+/// TS: inbox.ts:228
+pub fn mark_many_done(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let (workspace_id, ids) = many_args(a)?;
+    let me = require_member(ctx, w, &workspace_id)?;
+    Ok(mark_many_done_for(w, &me, &ids)?.0)
+}
+
+/// markManyDone for the app and the agent API's done: the stamp to undo it by, and how many moved.
+/// TS: inbox.ts:235
+pub(crate) fn mark_many_done_for(w: &Write, me: &Doc, ids: &[String]) -> AppResult<(Value, usize)> {
+    bulk_limit(ids)?;
+    let at = js_number(now_ms());
+    let mut moved = 0;
+    for id in ids {
+        let Some(n) = w.get(Table::Notifications, id)? else { continue };
+        if str_of(&n, "recipientId") == str_of(me, "_id") && !truthy(n.get("doneAt")) {
+            // An unread item is read at the same moment, so restoreDone can tell which to make
+            // unread again. A snooze it was under ends.
+            let read = n.get("readAt").cloned().unwrap_or_else(|| at.clone());
+            w.patch(Table::Notifications, id, fields(json!({ "doneAt": at, "readAt": read, "snoozedUntil": null })))?;
+            moved += 1;
+        }
+    }
+    Ok((at, moved))
+}
+
+/// Move up to 200 of the caller's items from Done back to open (KOB-52). TS: inbox.ts:251
+pub fn reopen_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let (workspace_id, ids) = many_args(a)?;
+    let me = require_member(ctx, w, &workspace_id)?;
+    Ok(json!(reopen_many_for(w, &me, &ids)?))
+}
+
+/// reopenMany for the app and the agent API's done with done: false. TS: inbox.ts:258
+pub(crate) fn reopen_many_for(w: &Write, me: &Doc, ids: &[String]) -> AppResult<usize> {
+    bulk_limit(ids)?;
+    let mut moved = 0;
+    for id in once(ids) {
+        let Some(n) = w.get(Table::Notifications, id)? else { continue };
+        if str_of(&n, "recipientId") == str_of(me, "_id") && truthy(n.get("doneAt")) {
+            w.patch(Table::Notifications, id, fields(json!({ "doneAt": null })))?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+/// Mark up to 200 of the caller's items read at once. TS: inbox.ts:272
+pub fn mark_many_read(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let (workspace_id, ids) = many_args(a)?;
+    let me = require_member(ctx, w, &workspace_id)?;
+    bulk_limit(&ids)?;
+    let now = js_number(now_ms());
+    for id in &ids {
+        let Some(n) = w.get(Table::Notifications, id)? else { continue };
+        if str_of(&n, "recipientId") == str_of(&me, "_id") && !truthy(n.get("readAt")) {
+            w.patch(Table::Notifications, id, fields(json!({ "readAt": now })))?;
+        }
+    }
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreArgs {
+    workspace_id: String,
+    at: f64,
+}
+
+/// Undo markManyDone: the caller's items stamped `at` back to open, the ones that were unread
+/// unread again. Up to 200 a call; true when more remain. TS: inbox.ts:290
+pub fn restore_done(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let RestoreArgs { workspace_id, at } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let me = require_member(ctx, w, &workspace_id)?;
+    if now_ms() - at > UNDO_MS {
+        return Err(AppError::app("bad_request", "Too late to undo. Move items back from the Done tab."));
+    }
+    let range = index()?.eq("recipientId", me["_id"].clone()).eq("doneAt", js_number(at));
+    let decides = Viewer { user_id: String::new(), memberships: HashMap::new() };
+    let (page, more) =
+        w.walk(&range, Order::Asc, None)?.visible_page(&decides, &|_: &Viewer, _: &Doc| true, BULK_LIMIT);
+    for n in page {
+        let n = n.into_inner();
+        let patch = if number(&n, "readAt") == Some(at) {
+            json!({ "doneAt": null, "readAt": null })
+        } else {
+            json!({ "doneAt": null })
+        };
+        w.patch(Table::Notifications, str_of(&n, "_id"), fields(patch))?;
+    }
+    Ok(json!(more))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SnoozeArgs {
+    workspace_id: String,
+    ids: Vec<String>,
+    until: f64,
+}
+
+/// Put up to 200 of the caller's open items away until `until`. They come back by themselves,
+/// unread. Returns how many were snoozed. TS: inbox.ts:320
+pub fn snooze(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let SnoozeArgs { workspace_id, ids, until } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    for id in &ids {
+        id_arg(id, Table::Notifications, "ids")?;
+    }
+    let me = require_member(ctx, w, &workspace_id)?;
+    bulk_limit(&ids)?;
+    let now = now_ms();
+    if until <= now {
+        return Err(AppError::app("bad_request", "Snooze until a time in the future"));
+    }
+    if until - now > SNOOZE_LIMIT_MS {
+        return Err(AppError::app("bad_request", "Snooze for a year at most"));
+    }
+    let mut asleep = Vec::new();
+    for id in once(&ids) {
+        let Some(n) = w.get(Table::Notifications, id)? else { continue };
+        if str_of(&n, "recipientId") != str_of(&me, "_id") || truthy(n.get("doneAt")) {
+            continue;
+        }
+        w.patch(
+            Table::Notifications,
+            id,
+            fields(json!({ "snoozedUntil": js_number(until), "returnedAt": null, "readAt": null })),
+        )?;
+        asleep.push(id.to_owned());
+    }
+    if !asleep.is_empty() {
+        crate::scheduler::run_at(w, until, "inbox:wake", json!({ "ids": asleep }))?;
+    }
+    Ok(json!(asleep.len()))
+}
+
+/// Bring up to 200 snoozed items back now. Like `wake`, it counts as a return. TS: inbox.ts:342
+pub fn unsnooze(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let (workspace_id, ids) = many_args(a)?;
+    let me = require_member(ctx, w, &workspace_id)?;
+    bulk_limit(&ids)?;
+    let now = js_number(now_ms());
+    for id in once(&ids) {
+        let Some(n) = w.get(Table::Notifications, id)? else { continue };
+        if str_of(&n, "recipientId") == str_of(&me, "_id") && n.contains_key("snoozedUntil") {
+            w.patch(Table::Notifications, id, fields(json!({ "snoozedUntil": null, "returnedAt": now })))?;
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// The functions only the scheduler runs.
+pub(crate) const JOBS: Jobs = &[("inbox:wake", Job::Mutation(wake_job))];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeArgs {
+    ids: Vec<String>,
+}
+
+/// `inbox:wake` as the scheduler runs it, with the arguments `snooze` gave it. TS: inbox.ts:359
+fn wake_job(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let WakeArgs { ids } = args(a)?;
+    for id in &ids {
+        id_arg(id, Table::Notifications, "ids")?;
+    }
+    wake(w, &ids)
+}
+
+/// End the snooze of items whose time has come (scheduled by `snooze`). An item snoozed again for
+/// later, brought back early or finished meanwhile is left as it is. TS: inbox.ts:359
+pub(crate) fn wake(w: &Write, ids: &[String]) -> AppResult<Value> {
+    let now = now_ms();
+    for id in ids {
+        let Some(n) = w.get(Table::Notifications, id)? else { continue };
+        if number(&n, "snoozedUntil").is_some_and(|u| u <= now) {
+            let back = n["snoozedUntil"].clone();
+            w.patch(Table::Notifications, id, fields(json!({ "snoozedUntil": null, "returnedAt": back })))?;
+        }
+    }
+    Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests;

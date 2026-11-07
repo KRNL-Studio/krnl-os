@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,7 +15,7 @@ use super::*;
 use crate::access::Perms;
 use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply};
 use crate::functions::{self as f, fields, Run};
-use crate::rpc::Ctx;
+use crate::rpc::{ActionCtx, Ctx};
 use crate::{App, Identity};
 
 /// The app on a new database, for tests here and in the modules beside this one (agents.rs).
@@ -47,7 +48,17 @@ impl World {
     }
 
     pub(crate) fn put(&self, table: Table, v: Value) -> String {
-        self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
+        self.app
+            .store
+            .write(|w| {
+                let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                let id = w.insert(table, fields(v))?;
+                if let (Table::Users, Some(token)) = (table, token) {
+                    sign_in::bind(w, &token, &id, Via::Ensure)?;
+                }
+                Ok(id)
+            })
+            .unwrap()
     }
 
     pub(crate) fn patch(&self, table: Table, id: &str, v: Value) {
@@ -64,14 +75,23 @@ impl World {
 
     /// A function the UI calls, as the app's own person.
     pub(crate) fn ui(&self, path: &str, args: Value) -> Value {
-        let ctx = Ctx::new(&self.app, &self.app.identity);
-        match f::find(path, "mutation").or_else(|| f::find(path, "query")).expect(path) {
-            Run::Mutation(m) => self.app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)).unwrap(),
-            Run::Query(q) => {
-                self.app.store.read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from)).unwrap()
+        self.ui_as(&self.app.identity, path, args).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    /// A UI call by another person, including actions such as runs:start.
+    pub(crate) fn ui_as(&self, who: &Identity, path: &str, args: Value) -> AppResult<Value> {
+        let ctx = Ctx::new(&self.app, who);
+        let run = ["mutation", "query", "action"].into_iter().find_map(|kind| f::find(path, kind)).expect(path);
+        match run {
+            Run::Mutation(m) => {
+                self.app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)).map_err(crate::rpc::app_error)
             }
-            // Only a mutation or a query is looked for above.
-            Run::Action(_) => unreachable!("{path} is an action"),
+            Run::Query(q) => self
+                .app
+                .store
+                .read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from))
+                .map_err(crate::rpc::app_error),
+            Run::Action(action) => action(&ActionCtx::new(&self.app, Some(who)), args),
         }
     }
 
@@ -151,16 +171,13 @@ impl World {
             .unwrap();
     }
 
-    /// messages.ts `send`, then `tellMentioned` for each member named, as the inbox port will.
+    /// messages.ts `send`. It tells the members it mentions itself (`tellMentioned`); `told` are the
+    /// ones the test expects it to tell, each once.
     pub(crate) fn send(&self, s: &Studio, channel: &str, body: &str, told: &[&str]) -> String {
         let id = self.ui("messages:send", json!({ "channelId": channel, "body": body })).as_str().unwrap().to_owned();
         for to in told {
-            self.put(
-                Table::Notifications,
-                json!({ "recipientId": to, "workspaceId": s.ws, "kind": "mention", "actorId": s.owner,
-                        "title": "Rohit mentioned you", "preview": body.chars().take(140).collect::<String>(),
-                        "messageId": id, "channelId": channel }),
-            );
+            let eq = [("recipientId", json!(to)), ("workspaceId", json!(s.ws)), ("messageId", json!(id))];
+            assert_eq!(self.app.store.read(|r| r.count(Table::Notifications, &eq)).unwrap(), 1, "{to} is told once");
         }
         id
     }
@@ -245,10 +262,9 @@ fn a_key_cannot_impersonate_a_person_or_read_another_workspace() {
     assert_eq!(w.ok(&key, "codex@test", "projects", json!({})), json!([]));
 }
 
-// TS: agentApi.test.ts:134, for `messages`: posting as an agent and the live feed are not ported
-// yet, so the owner posts the mentions.
+// TS: agentApi.test.ts:134. Posting as an agent is not ported yet, so the owner posts the mentions.
 #[test]
-fn messages_show_mentioned_names_and_leave_them_out_when_there_are_none() {
+fn messages_and_the_live_feed_show_mentioned_names_and_leave_them_out_when_there_are_none() {
     let w = World::new("mentions");
     let s = w.studio("Atlas");
     let (_, key) = w.key(&s, "Test device");
@@ -263,6 +279,9 @@ fn messages_show_mentioned_names_and_leave_them_out_when_there_are_none() {
     assert_eq!(m["mentions"], json!(["codex@test"]));
     assert_eq!(m["text"], json!("@codex@test please reply, @codex@test"));
     assert!(find(&unrelated).get("mentions").is_none());
+    let feed = w.ui("agentLive:feed", json!({ "token": w.raw_key("Test device"), "agent": "codex@test", "since": 1 }));
+    let fed = feed.as_array().unwrap().iter().find(|m| m["id"] == json!(mentioned)).unwrap();
+    assert_eq!(fed["mentions"], json!(["codex@test"]));
 }
 
 // TS: agentApi.test.ts:151
@@ -705,4 +724,54 @@ async fn an_agent_checks_in_over_mcp_with_its_key() {
         call("tools/call", Some("issue"), format!(r#"{{"name":"issue","arguments":{{"key":"NOPE-1"}},{meta}}}"#)).await;
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     task.abort();
+}
+
+// TS: agentApi.ts:299 assertMayName. A paired device's key may name only its own tool agents, even
+// before it has any (KOB-13); a key made by hand takes its device from its first agent.
+#[test]
+fn a_paired_device_names_only_its_own_agents() {
+    let w = World::new("paired");
+    let s = w.studio("Atlas");
+    let (paired_key, paired) = w.key(&s, "MacBook");
+    w.put(
+        Table::Pairings,
+        json!({ "workspaceId": s.ws, "createdBy": s.owner, "codeHash": "h", "label": "MacBook",
+                "expiresAt": 1.0e13, "keyId": paired_key, "device": "macbook" }),
+    );
+    let refused = message(w.call(&paired, "codex@ubuntu", "issues", json!({})).unwrap_err());
+    assert!(refused.starts_with("codex@ubuntu is not an agent on this device"), "{refused}");
+    assert!(refused.contains("like claude-code@macbook"), "{refused}");
+    assert!(w.first(Table::Members, &[("name", json!("codex@ubuntu"))]).is_none());
+    w.ok(&paired, "codex@MacBook", "issues", json!({}));
+
+    // A key made by hand: its first name is its own, then the device comes from it.
+    let (_, by_hand) = w.key(&s, "Desk");
+    w.ok(&by_hand, "codex@desk", "issues", json!({}));
+    w.ok(&by_hand, "claude-code@desk", "issues", json!({}));
+    let refused = message(w.call(&by_hand, "codex@other", "issues", json!({})).unwrap_err());
+    assert!(refused.contains("It speaks as codex@desk"), "{refused}");
+}
+
+// TS: agentApi.ts:242 readAgentMember reads the checked-in member without making a new one.
+#[test]
+fn read_agent_member_gives_the_checked_in_agent_and_refuses_a_new_name_a_wrong_key_and_an_ended_run() {
+    let w = World::new("read-agent-member");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let codex = w.member(&s, "codex@test");
+    let ctx = Ctx::new(&w.app, &w.app.identity);
+    let read = |hash: &str, name: &str| w.app.store.read(|r| Ok(read_agent_member(&ctx, r, hash, name))).unwrap();
+    let member = read(&key, "codex@test").unwrap();
+    assert_eq!(member["_id"], json!(codex));
+    assert_eq!(member["name"], json!("codex@test"));
+    assert!(matches!(read(&key, "codex@new"), Err(AppError::App { code: "unauthorized", message })
+        if message == "Check in before reading files"));
+    assert!(w.first(Table::Members, &[("workspaceId", json!(s.ws)), ("name", json!("codex@new"))]).is_none());
+    assert!(matches!(read(&sha256("atlas_wrong"), "codex@test"), Err(AppError::App { code: "unauthorized", message })
+        if message == "That key is not valid"));
+    let run_hash = sha256("atlas_run_token");
+    w.put(Table::Runs, json!({ "workspaceId": s.ws, "agentId": codex, "status": "done", "tokenHash": run_hash }));
+    assert!(matches!(read(&run_hash, "codex@test"), Err(AppError::App { code: "unauthorized", message })
+        if message == "This run has ended; its token no longer works"));
 }

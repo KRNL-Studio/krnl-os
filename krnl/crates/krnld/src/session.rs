@@ -198,14 +198,19 @@ impl Session {
             read_until_ended(reader, &s);
             let _ = drained.send(());
         })?;
-        std::thread::Builder::new().name(format!("krnld-input-{id}")).spawn(move || {
-            let mut writer = writer;
-            for data in input_rx {
-                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
-                    break;
+        // From here the reader holds the session, so a failure ends it before `spawn` removes its
+        // folder: output read after that is dropped, never written into the folder being removed.
+        std::thread::Builder::new()
+            .name(format!("krnld-input-{id}"))
+            .spawn(move || {
+                let mut writer = writer;
+                for data in input_rx {
+                    if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                        break;
+                    }
                 }
-            }
-        })?;
+            })
+            .map_err(|e| session.abandon(e.into()))?;
 
         let mut builder = CommandBuilder::new(&cmd.program);
         builder.args(&cmd.args);
@@ -219,8 +224,10 @@ impl Session {
         for (k, v) in &cmd.env {
             builder.env(k, v);
         }
-        let mut child =
-            pair.slave.spawn_command(builder).map_err(|e| anyhow::anyhow!("could not start {}: {e}", cmd.program))?;
+        let mut child = pair
+            .slave
+            .spawn_command(builder)
+            .map_err(|e| session.abandon(anyhow::anyhow!("could not start {}: {e}", cmd.program)))?;
         drop(pair.slave);
         let pid = child.process_id();
         *lock(&session.pty) = Some(Pty { master: pair.master, input, group: pid.map(|p| p as i32) });
@@ -247,14 +254,20 @@ impl Session {
             session.stop_now();
             reap(pid);
             *lock(&session.pty) = None;
-            lock(&session.inner).view.state = State::Ended;
-            return Err(e.into());
+            return Err(session.abandon(e.into()));
         }
         if let Err(e) = session.persist() {
             tracing::warn!(session = %id, "could not save the session: {e}");
         }
         let _ = session.changes.send(session.view());
         Ok(session)
+    }
+
+    /// Ends a session whose spawn failed, and returns why. It is ended under the lock output is
+    /// kept under, so once this returns nothing more is written into its folder.
+    fn abandon(&self, e: anyhow::Error) -> anyhow::Error {
+        lock(&self.inner).view.state = State::Ended;
+        e
     }
 
     /// Kills the session's process group at once (a spawn that failed part-way).
