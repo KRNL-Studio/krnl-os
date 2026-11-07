@@ -1134,8 +1134,19 @@ mod tests {
                 (who("local|rohit", "Rohit"), who("test|priya", "Priya"), who("test|stranger", "Stranger"));
             let app = App::new(store, rohit.clone(), None);
             let put = |table: Table, v: Value| app.store.write(|w| w.insert(table, fields(v))).unwrap();
-            let user =
-                |i: &Identity| put(Table::Users, json!({ "tokenIdentifier": i.token_identifier, "name": i.name }));
+            // Each person's sign-in is this device's binding of their token (KOB-299).
+            let user = |i: &Identity| {
+                app.store
+                    .write(|w| {
+                        let user = w.insert(
+                            Table::Users,
+                            fields(json!({ "tokenIdentifier": i.token_identifier, "name": i.name })),
+                        )?;
+                        krnl_store::sign_in::bind(w, &i.token_identifier, &user, krnl_store::sign_in::Via::Ensure)?;
+                        Ok(user)
+                    })
+                    .unwrap()
+            };
             let (rohit_user, priya_user) = (user(&rohit), user(&priya));
             user(&stranger);
             let ws = put(Table::Workspaces, json!({ "name": "Atlas", "color": "#000", "createdBy": rohit_user }));

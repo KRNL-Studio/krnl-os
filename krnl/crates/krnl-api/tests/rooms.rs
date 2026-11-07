@@ -2,9 +2,8 @@
 //! people entering a workspace or a project with one. Ports of hub/convex/rooms.test.ts (all 11
 //! cases), then the refusals and the answers' shapes.
 //!
-//! The app serves one sign-in. Whoever's users row holds its token is the one calling, so a test
-//! signs people in by moving the token from row to row, as `signIn` gives today's tests a client
-//! per person.
+//! The app serves one sign-in. A test binds its token to the person calling, as `signIn` gives
+//! today's tests a client per person.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,6 +11,7 @@ use std::sync::Arc;
 use krnl_api::{rpc, App, Identity};
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{new_id, Table};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Index, Order, Store, Write};
 use serde_json::{json, Value};
 
@@ -55,30 +55,31 @@ impl World {
         self.app.store.read(|r| r.get(table, id)).unwrap().unwrap()
     }
 
-    /// Nobody holds the token, so what follows is called signed out.
+    /// No binding holds the token, so what follows is called signed out.
     fn sign_out(&self) {
         self.write(|w| {
-            if let Some(holder) = w.first(Table::Users, &[("tokenIdentifier", json!(TOKEN))])? {
-                let id = text(&holder["_id"]);
-                w.patch(Table::Users, &id, doc(json!({ "tokenIdentifier": format!("away|{id}") })))?;
+            if let Some(binding) = w.first(Table::DeviceSignIns, &[("tokenIdentifier", json!(TOKEN))])? {
+                w.delete(Table::DeviceSignIns, &text(&binding["_id"]))?;
             }
             Ok(())
         })
     }
 
-    /// `name` holds the token, with an account made the first time, as today's `signIn` makes one.
+    /// Bind `name` to the token, making the account the first time, as today's `signIn` does.
     fn sign_in(&self, name: &str) -> String {
         self.sign_out();
-        self.write(|w| match w.first(Table::Users, &[("name", json!(name))])? {
-            Some(u) => {
-                let id = text(&u["_id"]);
-                w.patch(Table::Users, &id, doc(json!({ "tokenIdentifier": TOKEN })))?;
-                Ok(id)
-            }
-            None => w.insert(
-                Table::Users,
-                doc(json!({ "tokenIdentifier": TOKEN, "name": name, "email": format!("{}@example.com", name.to_lowercase()) })),
-            ),
+        self.write(|w| {
+            let id = match w.first(Table::Users, &[("name", json!(name))])? {
+                Some(u) => text(&u["_id"]),
+                None => w.insert(
+                    Table::Users,
+                    doc(json!({
+                        "tokenIdentifier": TOKEN, "name": name, "email": format!("{}@example.com", name.to_lowercase())
+                    })),
+                )?,
+            };
+            sign_in::bind(w, TOKEN, &id, Via::Ensure)?;
+            Ok(id)
         })
     }
 
@@ -344,9 +345,27 @@ async fn removing_a_member_clears_all_their_grants_so_rejoining_gets_only_the_ne
         Ok(())
     });
     assert_eq!(w.grants_of(&priya).len(), 202);
+    // A device code she made and never used goes with her (TS members.ts:393); a used one stays.
+    let (unused, used) = w.write(|wr| {
+        let p = |extra: serde_json::Value| {
+            let mut d = json!({ "workspaceId": ws, "createdBy": priya, "codeHash": format!("h{extra}"),
+                                "label": "Mac", "expiresAt": 1.0e13 });
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        Ok((
+            wr.insert(Table::Pairings, doc(p(json!({}))))?,
+            wr.insert(Table::Pairings, doc(p(json!({ "keyId": "k1" }))))?,
+        ))
+    });
 
     w.mutation("Rohit", "members:remove", json!({ "memberId": priya })).await;
     assert!(w.grants_of(&priya).is_empty());
+    let left = w
+        .app
+        .store
+        .read(|r| Ok((r.get(Table::Pairings, &unused)?.is_some(), r.get(Table::Pairings, &used)?.is_some())));
+    assert_eq!(left.unwrap(), (false, true));
 
     // Back in with a view-only code for Vale: that is all she has.
     let view = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });

@@ -167,17 +167,10 @@ impl World {
     /// Someone entering a room code: their account, then the member and grant `rooms.enter` makes.
     fn join(&self, name: &str, role: &str, project: Option<&str>) -> (Identity, String) {
         let who = person(name);
-        self.l.m(&who, "users:ensure", json!({}));
-        let user = self
-            .l
-            .app
-            .store
-            .read(|r| r.first(Table::Users, &[("tokenIdentifier", json!(who.token_identifier))]))
-            .unwrap()
-            .unwrap();
+        let user = self.l.m(&who, "users:ensure", json!({}));
         let id = self.l.put(
             Table::Members,
-            json!({ "workspaceId": self.ws, "kind": "human", "userId": user["_id"], "name": name, "role": role }),
+            json!({ "workspaceId": self.ws, "kind": "human", "userId": user, "name": name, "role": role }),
         );
         let mut grant = json!({ "workspaceId": self.ws, "memberId": id, "perms": all_edit() });
         if let Some(p) = project {

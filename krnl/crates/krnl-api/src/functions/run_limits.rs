@@ -467,6 +467,7 @@ pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 mod tests {
     use krnl_core::access::Viewer;
     use krnl_core::new_id;
+    use krnl_store::sign_in::{self, Via};
     use krnl_store::Store;
 
     use super::super::run_policy::{notify_refusal, DAY};
@@ -496,7 +497,18 @@ mod tests {
             let manmeet =
                 Identity { token_identifier: "test|manmeet".into(), name: "Manmeet".into(), email: String::new() };
             let app = App::new(store, rohit.clone(), None);
-            let put = |table: Table, v: Value| app.store.write(|w| w.insert(table, fields(v))).unwrap();
+            let put = |table: Table, v: Value| {
+                app.store
+                    .write(|w| {
+                        let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                        let id = w.insert(table, fields(v))?;
+                        if let (Table::Users, Some(token)) = (table, token) {
+                            sign_in::bind(w, &token, &id, Via::Ensure)?;
+                        }
+                        Ok(id)
+                    })
+                    .unwrap()
+            };
             let rohit_user = put(Table::Users, json!({ "tokenIdentifier": rohit.token_identifier, "name": "Rohit" }));
             let manmeet_user =
                 put(Table::Users, json!({ "tokenIdentifier": manmeet.token_identifier, "name": "Manmeet" }));
@@ -531,7 +543,17 @@ mod tests {
         }
 
         fn put(&self, table: Table, v: Value) -> String {
-            self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
+            self.app
+                .store
+                .write(|w| {
+                    let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                    let id = w.insert(table, fields(v))?;
+                    if let (Table::Users, Some(token)) = (table, token) {
+                        sign_in::bind(w, &token, &id, Via::Ensure)?;
+                    }
+                    Ok(id)
+                })
+                .unwrap()
         }
 
         fn patch(&self, table: Table, id: &str, v: Value) {
