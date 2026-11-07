@@ -21,6 +21,10 @@ aes-gcm = "0.11"
 hkdf = "0.13"
 sha2 = { version = "0.11", features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
+# The network side (`net`): QUIC between devices' own keys, n0's relays and address lookup.
+iroh = "1.4"
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 krnl-identity = { path = "../krnl-identity", features = ["testkit"] }

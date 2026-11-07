@@ -267,7 +267,20 @@ impl Profile {
     /// Keep the entries for this workspace whose signer signed them; a copy with a bad signature is
     /// never kept, so it cannot stand in for the real one.
     fn add_entries(&self, entries: &[SignedEntry]) -> Result<usize> {
-        let ws = self.workspace_id()?;
+        self.add_entries_to(self.workspace_id()?, entries)
+    }
+
+    /// Forget the log entries and key records of a workspace this device never got into (a start
+    /// or join that stopped before naming it), so none reach another workspace's members.
+    fn forget_log(&self) -> Result<()> {
+        self.db.forget_log()?;
+        *self.opened.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// `add_entries` for `ws`, which a device starting or joining keeps before it names the
+    /// workspace its own: a crash between the two leaves it in no workspace, free to try again.
+    fn add_entries_to(&self, ws: WorkspaceId, entries: &[SignedEntry]) -> Result<usize> {
         let mut cache = self.opened.lock().unwrap();
         let mut added = 0;
         for e in entries {
@@ -408,9 +421,10 @@ impl Profile {
         let first = genesis(name, &user, person, self.card(user.id(), device_name)?, now_ms(), license, origin);
         drop(user);
         let ws = WorkspaceId(first.hash());
+        self.forget_log()?;
+        self.add_entries_to(ws, std::slice::from_ref(&first))?;
         self.db
             .kv_set_all(&[("pending_words", words.phrase().as_bytes()), ("workspace", &postcard::to_stdvec(&ws)?)])?;
-        self.add_entries(std::slice::from_ref(&first))?;
         self.rotate(&self.state()?, &Scope::ALL)?;
         Ok(words)
     }
@@ -465,11 +479,59 @@ impl Profile {
     /// left undone.
     pub fn admit(&self, join: &Join, from: &[u8; 32], user: &str) -> Result<Welcome> {
         let _busy = self.busy.lock().unwrap();
+        let state = self.state()?;
+        let again = self.join_checks(&state, join, from)?;
+        if !again {
+            // Kept before the admit, so a crash between the two still answers a retry the same way.
+            if self.db.kv_get(&user_row_key(&join.user.user))?.is_none() {
+                self.db.kv_set(&user_row_key(&join.user.user), user.as_bytes())?;
+            }
+            self.append(Body::Admit { join: Box::new(join.clone()) })?;
+        }
+        let state = self.state()?;
+        if state.live_device(&join.device.card.device).is_none() {
+            return Err(anyhow!("the admit did not take"));
+        }
+        self.pass_on(&state)?;
+        let kept = self.db.kv_get(&user_row_key(&join.user.user))?;
+        let user = kept.map(|b| String::from_utf8(b.to_vec())).transpose()?.unwrap_or_else(|| user.to_owned());
+        self.welcome(Some(user))
+    }
+
+    /// Whether `admit` would take this request, without admitting: so the app makes the joiner's
+    /// `users` row only for a request it lets in (`net`). Asking again gets the same answer.
+    /// A new request is tried against the log as it would be with the admit added (signed, never
+    /// kept), so every rule the log applies (a device key used twice, an admitter demoted
+    /// meanwhile) answers here too.
+    pub fn check_join(&self, join: &Join, from: &[u8; 32]) -> Result<()> {
+        let _busy = self.busy.lock().unwrap();
+        let state = self.state()?;
+        if self.join_checks(&state, join, from)? {
+            return Ok(());
+        }
+        let at = now_ms();
+        let Following { mut merges, parents } = state.follow_all(&self.device, at);
+        let body = Body::Admit { join: Box::new(join.clone()) };
+        merges.push(SignedEntry::sign(Some(state.workspace), parents, at, &body, &self.device));
+        let mut entries = self.db.entries()?;
+        entries.extend(merges);
+        match replay(&state.workspace, &entries)?.live_device(&join.device.card.device) {
+            Some((d, m)) if d.card == join.device.card && m.card == join.user => Ok(()),
+            _ => Err(anyhow!("the log would not let this request in")),
+        }
+    }
+
+    /// The `users` row kept for `user` by an earlier admit on this device, if any.
+    pub fn kept_user_row(&self, user: &UserId) -> Result<Option<String>> {
+        self.db.kv_get(&user_row_key(user))?.map(|b| Ok(String::from_utf8(b.to_vec())?)).transpose()
+    }
+
+    /// `admit`'s checks: whether the request may be admitted, and whether it was already (a retry).
+    fn join_checks(&self, state: &State, join: &Join, from: &[u8; 32]) -> Result<bool> {
         if &join.device.card.endpoint != from {
             return Err(anyhow!("a join request must come from the device it enrols"));
         }
-        let state = self.state()?;
-        self.may_act(&state)?;
+        self.may_act(state)?;
         let invite =
             state.invites.get(&join.invite).ok_or_else(|| anyhow!("this invite is not one this device knows"))?;
         if invite.device != self.device.id() {
@@ -491,20 +553,14 @@ impl Profile {
             if now_ms() > invite.expires_ms {
                 return Err(anyhow!("this invite has expired"));
             }
-            // Kept before the admit, so a crash between the two still answers a retry the same way.
-            if self.db.kv_get(&user_row_key(&join.user.user))?.is_none() {
-                self.db.kv_set(&user_row_key(&join.user.user), user.as_bytes())?;
+            if state.live_device(&join.device.card.device).is_some()
+                || state.member(&join.user.user).is_some_and(|m| !m.removed)
+            {
+                return Err(anyhow!("this device or person is in the workspace already"));
             }
-            self.append(Body::Admit { join: Box::new(join.clone()) })?;
+            join.check(&state.workspace)?;
         }
-        let state = self.state()?;
-        if state.live_device(&join.device.card.device).is_none() {
-            return Err(anyhow!("the admit did not take"));
-        }
-        self.pass_on(&state)?;
-        let kept = self.db.kv_get(&user_row_key(&join.user.user))?;
-        let user = kept.map(|b| String::from_utf8(b.to_vec())).transpose()?.unwrap_or_else(|| user.to_owned());
-        self.welcome(Some(user))
+        Ok(again)
     }
 
     fn welcome(&self, user: Option<String>) -> Result<Welcome> {
@@ -537,8 +593,11 @@ impl Profile {
                 None => Ok(()),
             }
         })?;
+        if first {
+            self.forget_log()?;
+        }
+        self.add_entries_to(workspace, &welcome.entries)?;
         self.db.kv_set("workspace", &postcard::to_stdvec(&workspace)?)?;
-        self.add_entries(&welcome.entries)?;
         self.add_key_records(&welcome.keys)?;
         let state = self.state()?;
         self.refresh_keys(&state)?;

@@ -5,6 +5,7 @@
 
 use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use krnl_core::Table;
 use krnl_identity::crypto::random32;
@@ -20,7 +21,7 @@ pub struct Device {
     pub dir: PathBuf,
     root_bytes: Zeroizing<[u8; 32]>,
     store_key: Zeroizing<[u8; 32]>,
-    profile: Option<Profile>,
+    profile: Option<Arc<Profile>>,
 }
 
 fn dir(name: &str) -> PathBuf {
@@ -37,14 +38,21 @@ impl Device {
         device
     }
 
+    /// Close the profile, once every node holding it has stopped.
     pub fn close(&mut self) {
         drop(self.profile.take());
+    }
+
+    /// The open profile, to hand to a node.
+    pub fn shared(&self) -> Arc<Profile> {
+        self.profile.clone().expect("the device's profile is open")
     }
 
     pub fn reopen(&mut self) {
         assert!(self.profile.is_none(), "close the profile before opening it again");
         let store = Store::open(&self.dir.join("krnl.db"), &self.store_key).unwrap();
-        self.profile = Some(Profile::open(&self.dir, DeviceRoot::from_bytes(*self.root_bytes), store).unwrap());
+        self.profile =
+            Some(Arc::new(Profile::open(&self.dir, DeviceRoot::from_bytes(*self.root_bytes), store).unwrap()));
     }
 
     pub fn copy(&self, name: &str) -> Self {
