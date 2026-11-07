@@ -19,6 +19,26 @@ use crate::{track, Store, Write};
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
 pub const TOMBSTONE: &str = "_deleted";
 
+/// Whether `field` of `table` holds an object of separate cells, each merged on its own: a change
+/// to one key never carries the others with it. A database row's `values` holds one cell per
+/// property, and the app writes the whole object back whenever one cell changes, by hand or in a
+/// relation or computed refresh (krnl-api database_relations.rs, database_computed.rs). Merged as
+/// one field, a refresh on one device would bring back a cell another device edited (KOB-433).
+pub fn merged_per_key(table: Table, field: &str) -> bool {
+    table == Table::DatabaseRows && field == "values"
+}
+
+/// The change log's name for one key of a field merged per key: the field, a dot, then the key.
+pub fn key_field(field: &str, key: &str) -> String {
+    format!("{field}.{key}")
+}
+
+/// The field merged per key that a change of `field` (the whole field, or one key's) belongs to.
+fn per_key_field(table: Table, field: &str) -> Option<&str> {
+    let whole = field.split_once('.').map_or(field, |(f, _)| f);
+    merged_per_key(table, whole).then_some(whole)
+}
+
 /// One field set (or removed, when `value` is None) on one row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Op {
@@ -85,6 +105,12 @@ impl<'c> Write<'c> {
                 }
                 continue;
             }
+            if let Some(field) = per_key_field(table, &op.field) {
+                if self.settle_per_key(table, &op.id, field)? {
+                    changed += 1;
+                }
+                continue;
+            }
             if newest.is_some_and(|n| n > op.hlc) {
                 continue;
             }
@@ -92,6 +118,54 @@ impl<'c> Write<'c> {
             changed += 1;
         }
         Ok(changed)
+    }
+
+    /// Set a field merged per key to what its logged changes make it, whatever order they came in:
+    /// the newest change of the whole field, then, for each key, its newest change after that one.
+    /// Returns whether the row changed.
+    fn settle_per_key(&self, table: Table, id: &str, field: &str) -> Result<bool> {
+        let lo = key_field(field, "");
+        // Every key's name sorts between `field.` and `field/`, so the change log's index finds them.
+        let hi = format!("{field}/");
+        let changes: Vec<(String, String, Option<String>)> = self
+            .conn
+            .prepare_cached(
+                "select hlc, field, value from ops where id = ?1 and (field = ?2 or (field >= ?3 and field < ?4))",
+            )?
+            .query_map(rusqlite::params![id, field, lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let parse = |v: &Option<String>| v.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok());
+        let whole = changes.iter().filter(|(_, f, _)| f == field).max_by(|a, b| a.0.cmp(&b.0));
+        let since = whole.map_or("", |(hlc, _, _)| hlc.as_str());
+        let mut keys: std::collections::BTreeMap<&str, (&str, &Option<String>)> = Default::default();
+        for (hlc, f, v) in &changes {
+            let Some(key) = f.strip_prefix(lo.as_str()) else { continue };
+            if hlc.as_str() > since && keys.get(key).is_none_or(|(h, _)| *h < hlc.as_str()) {
+                keys.insert(key, (hlc, v));
+            }
+        }
+        let base = whole.and_then(|(_, _, v)| parse(v));
+        let value = if keys.is_empty() {
+            base
+        } else {
+            let mut cells = match base {
+                Some(Value::Object(cells)) => cells,
+                _ => serde_json::Map::new(),
+            };
+            for (key, (_, v)) in keys {
+                match parse(v) {
+                    Some(v) => cells.insert(key.to_owned(), v),
+                    None => cells.remove(key),
+                };
+            }
+            Some(Value::Object(cells))
+        };
+        let now = self.read_untracked(table, id)?.and_then(|mut d| d.remove(field));
+        if now == value {
+            return Ok(false);
+        }
+        self.set_field(table, id, field, value.as_ref())?;
+        Ok(true)
     }
 
     fn set_field(&self, table: Table, id: &str, field: &str, value: Option<&Value>) -> Result<()> {
@@ -275,5 +349,117 @@ mod tests {
         sync(&early, &third);
         assert_eq!(third.read(|r| r.get(Table::Issues, &id)).unwrap(), None);
         assert_eq!(third.ops_since(0, 1000).unwrap().0.len(), rest.len() + 1);
+    }
+
+    fn row_values(store: &Store, id: &str) -> Option<Value> {
+        store.read(|r| r.get(Table::DatabaseRows, id)).unwrap().unwrap().get("values").cloned()
+    }
+
+    /// What a relation or computed refresh writes: the row's whole `values`, as this device holds
+    /// it, with one cell set (krnl-api database_relations.rs, database_computed.rs).
+    fn refresh(store: &Store, id: &str, cell: &str, value: Value) {
+        let mut values = row_values(store, id).unwrap().as_object().unwrap().clone();
+        values.insert(cell.into(), value);
+        store.write(|w| w.patch(Table::DatabaseRows, id, obj(json!({ "values": values })))).unwrap();
+    }
+
+    /// Two devices change different cells of one database row offline: A edits the title by hand,
+    /// and later B, still holding the old title, refreshes a computed cell by writing the row's
+    /// whole values back. Whichever way the changes travel, both keep both cells (KOB-433).
+    #[test]
+    fn a_refresh_on_one_device_never_undoes_a_cell_edited_on_another() {
+        for a_sends_first in [false, true] {
+            let a = Store::open(&temp_db("cells-a"), &[5u8; 32]).unwrap();
+            let b = Store::open(&temp_db("cells-b"), &[6u8; 32]).unwrap();
+            let id = a
+                .write(|w| {
+                    w.insert(Table::DatabaseRows, obj(json!({"values": {"title": "Acme", "amount": 1}, "order": 1})))
+                })
+                .unwrap();
+            sync(&a, &b);
+
+            refresh(&a, &id, "title", json!("Acme Ltd"));
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            refresh(&b, &id, "total", json!(100));
+
+            if a_sends_first {
+                sync(&a, &b);
+                sync(&b, &a);
+            } else {
+                sync(&b, &a);
+                sync(&a, &b);
+            }
+            for device in [&a, &b] {
+                assert_eq!(
+                    row_values(device, &id),
+                    Some(json!({"title": "Acme Ltd", "amount": 1, "total": 100})),
+                    "A first: {a_sends_first}"
+                );
+            }
+        }
+    }
+
+    /// One cell edited on two devices: the later edit wins, as any field does. A cell removed on
+    /// one device goes everywhere, and an empty values object reaches the other device as one.
+    #[test]
+    fn each_cell_is_merged_on_its_own() {
+        let a = Store::open(&temp_db("cell-a"), &[5u8; 32]).unwrap();
+        let b = Store::open(&temp_db("cell-b"), &[6u8; 32]).unwrap();
+        let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {}})))).unwrap();
+        sync(&a, &b);
+        assert_eq!(row_values(&b, &id), Some(json!({})));
+
+        refresh(&a, &id, "status", json!("open"));
+        refresh(&a, &id, "owner", json!("Bea"));
+        sync(&a, &b);
+        refresh(&a, &id, "status", json!("won"));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        refresh(&b, &id, "status", json!("lost"));
+        let mut values = row_values(&b, &id).unwrap().as_object().unwrap().clone();
+        values.remove("owner");
+        b.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({ "values": values })))).unwrap();
+        sync(&a, &b);
+        sync(&b, &a);
+        for device in [&a, &b] {
+            assert_eq!(row_values(device, &id), Some(json!({"status": "lost"})));
+        }
+
+        // A whole values removed, then set again, travels as it was written.
+        a.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values": null})))).unwrap();
+        sync(&a, &b);
+        assert_eq!(row_values(&b, &id), None);
+        a.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values": {"status": "open"}})))).unwrap();
+        sync(&a, &b);
+        assert_eq!(row_values(&b, &id), Some(json!({"status": "open"})));
+    }
+
+    /// A whole values change (as an import writes one) and later changes of single cells settle the
+    /// same whatever order they arrive in: the whole value first, then each cell changed after it.
+    #[test]
+    fn a_whole_values_change_and_cell_changes_settle_the_same_in_any_order() {
+        let id = krnl_core::new_id(Table::DatabaseRows);
+        let op = |millis: u64, field: &str, value: Option<Value>| Op {
+            hlc: krnl_core::Hlc { millis, counter: 0, device: 0xabc }.encode(),
+            table: Table::DatabaseRows.number(),
+            id: id.clone(),
+            field: field.into(),
+            value,
+        };
+        let ops = [
+            op(1, "_creationTime", Some(json!(1))),
+            op(2, "values", Some(json!({"title": "old", "amount": 1}))),
+            op(3, "values.title", Some(json!("before the import"))),
+            op(4, "values", Some(json!({"title": "imported", "amount": 2}))),
+            op(5, "values.amount", None),
+            op(6, "values.total", Some(json!(9))),
+        ];
+        let orders: [[usize; 6]; 4] = [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [0, 4, 2, 5, 3, 1], [3, 5, 0, 1, 4, 2]];
+        for order in orders {
+            let store = Store::open(&temp_db("cells-order"), &[7u8; 32]).unwrap();
+            for i in order {
+                store.write(|w| w.apply(std::slice::from_ref(&ops[i]))).unwrap();
+            }
+            assert_eq!(row_values(&store, &id), Some(json!({"title": "imported", "total": 9})), "{order:?}");
+        }
     }
 }

@@ -9,7 +9,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{Map, Value};
 
 use crate::index::IndexScan;
-use crate::ops::TOMBSTONE;
+use crate::ops::{key_field, merged_per_key, TOMBSTONE};
 use crate::{track, Read, Write};
 
 pub type Doc = Map<String, Value>;
@@ -286,8 +286,7 @@ impl<'c> Write<'c> {
         let hlc = self.tick();
         self.log(&hlc, table, &id, "_creationTime", Some(&created_value(created)))?;
         for (k, v) in &body {
-            let hlc = self.tick();
-            self.log(&hlc, table, &id, k, Some(v))?;
+            self.log_change(table, &id, k, None, Some(v))?;
         }
         let doc = row_to_doc(id.clone(), created, &Value::Object(body).to_string())?;
         track::note_write(self, table, None, Some(&doc))?;
@@ -314,14 +313,52 @@ impl<'c> Write<'c> {
         self.conn
             .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
             .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
-        for (k, v) in &fields {
+        for k in fields.keys() {
             if before.get(k) != after.get(k) {
-                let hlc = self.tick();
-                self.log(&hlc, table, id, k, (!v.is_null()).then_some(v))?;
+                self.log_change(table, id, k, before.get(k), after.get(k))?;
             }
         }
         track::note_write(self, table, Some(&before), Some(&after))?;
         Ok(after)
+    }
+
+    /// Log `field` changing from `before` to `after` (None: not there). A field merged per key
+    /// (`ops::merged_per_key`) is logged one key at a time, only the keys that changed, so a write
+    /// that carries the other keys unchanged changes nothing of theirs on another device. Its whole
+    /// value is logged only where it starts being an object (as an empty one, then each key) or
+    /// stops being one.
+    fn log_change(
+        &self,
+        table: Table,
+        id: &str,
+        field: &str,
+        before: Option<&Value>,
+        after: Option<&Value>,
+    ) -> Result<()> {
+        if let (true, Some(Value::Object(new))) = (merged_per_key(table, field), after) {
+            let empty = Map::new();
+            let old = match before {
+                Some(Value::Object(old)) => old,
+                _ => {
+                    let hlc = self.tick();
+                    self.log(&hlc, table, id, field, Some(&Value::Object(Map::new())))?;
+                    &empty
+                }
+            };
+            for (k, v) in new {
+                if old.get(k) != Some(v) {
+                    let hlc = self.tick();
+                    self.log(&hlc, table, id, &key_field(field, k), Some(v))?;
+                }
+            }
+            for k in old.keys().filter(|k| !new.contains_key(*k)) {
+                let hlc = self.tick();
+                self.log(&hlc, table, id, &key_field(field, k), None)?;
+            }
+            return Ok(());
+        }
+        let hlc = self.tick();
+        self.log(&hlc, table, id, field, after)
     }
 
     /// Remove a row. Returns it as it was, or None when there was no such row. The change log keeps a
