@@ -32,6 +32,8 @@ mod database_formula;
 #[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_query;
 #[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_runtime;
+#[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_shared;
 #[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_values;
