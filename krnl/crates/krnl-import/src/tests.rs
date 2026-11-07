@@ -776,7 +776,8 @@ fn a_second_workspace_keeps_the_binding_adopted_from_a_legacy_import() {
     let store = t.store();
     let token = format!("local|{}", store.device());
     // A database from before bindings: its first import kept the exported person, then patched
-    // their tokenIdentifier locally. The upgrade adopts that local change once.
+    // their tokenIdentifier locally. The upgrade adopts that local change once, via "import": the
+    // row came from elsewhere, so a sync join may never take its place.
     store
         .write(|w| {
             w.conn().execute_batch(
@@ -803,7 +804,7 @@ fn a_second_workspace_keeps_the_binding_adopted_from_a_legacy_import() {
     let adopted = binding_row(&store, &token);
     assert_eq!(
         store.read(|r| sign_in::bound_user(r, &token)).unwrap(),
-        Binding::Bound { user_id: a.me.clone(), via: Via::Ensure }
+        Binding::Bound { user_id: a.me.clone(), via: Via::Import }
     );
     let b = sample_of(a.me.clone(), a.bea.clone());
     let report = import(&store, &t.file(&b.lines), "verify@atlas.test").unwrap();
@@ -813,7 +814,7 @@ fn a_second_workspace_keeps_the_binding_adopted_from_a_legacy_import() {
     store
         .read(|r| {
             assert_eq!(r.get(Table::Users, &a.me)?, before);
-            assert_eq!(sign_in::bound_user(r, &token)?, Binding::Bound { user_id: a.me, via: Via::Ensure });
+            assert_eq!(sign_in::bound_user(r, &token)?, Binding::Bound { user_id: a.me, via: Via::Import });
             assert_eq!(r.count(Table::DeviceSignIns, &[])?, 1);
             assert_eq!(r.count(Table::Workspaces, &[])?, 2);
             Ok(())
