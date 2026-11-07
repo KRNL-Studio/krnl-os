@@ -1,0 +1,35 @@
+//! The indexes runs.ts walks on the runs table: a workspace's runs by status, an issue's, a
+//! thread's and a chain's runs, and the runs a device is held to or running. The `heldOn`,
+//! `deviceKeyId` and `status` key columns come from access/002-held-runs.
+
+use super::{Migration, Schema};
+use crate::Index;
+use krnl_core::Table;
+
+pub(super) static SCHEMA: Schema = Schema {
+    migrations: &[Migration {
+        name: "runs/001-indexes",
+        sql: concat!(
+            key!("runs", "workspaceId"),
+            key!("runs", "issueId"),
+            key!("runs", "threadId"),
+            key!("runs", "chainRootId"),
+            "create index runs_by_workspaceId_and_status on runs",
+            " (ix_workspaceId_t, ix_workspaceId_v, ix_status_t, ix_status_v, created, id);\n",
+            "create index runs_by_heldOn on runs (ix_heldOn_t, ix_heldOn_v, created, id);\n",
+            "create index runs_by_deviceKeyId_and_status on runs",
+            " (ix_deviceKeyId_t, ix_deviceKeyId_v, ix_status_t, ix_status_v, created, id);\n",
+            "create index runs_by_issueId on runs (ix_issueId_t, ix_issueId_v, created, id);\n",
+            "create index runs_by_threadId on runs (ix_threadId_t, ix_threadId_v, created, id);\n",
+            "create index runs_by_chainRootId on runs (ix_chainRootId_t, ix_chainRootId_v, created, id)",
+        ),
+    }],
+    indexes: &[
+        Index::new(Table::Runs, "by_workspaceId_and_status", &["workspaceId", "status"]),
+        Index::new(Table::Runs, "by_heldOn", &["heldOn"]),
+        Index::new(Table::Runs, "by_deviceKeyId_and_status", &["deviceKeyId", "status"]),
+        Index::new(Table::Runs, "by_issueId", &["issueId"]),
+        Index::new(Table::Runs, "by_threadId", &["threadId"]),
+        Index::new(Table::Runs, "by_chainRootId", &["chainRootId"]),
+    ],
+};
