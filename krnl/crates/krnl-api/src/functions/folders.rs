@@ -7,8 +7,8 @@
 //! into the folders they can see. Only owners and admins restrict a folder, or make a move that
 //! changes who can see something. Who a folder lets in is the access model's (`crate::access`).
 //!
-//! The store has no boards or databases yet (another track's tables): filing one is `unported!`,
-//! and what a folder holds is what the store has, each place saying so.
+//! The store has no boards yet (T7's table), and filing a database is not ported yet: each is
+//! `unported!`, and what a folder holds is what the store has, each place saying so.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -551,9 +551,10 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
     let issues = filed_in(w, Table::Issues, id(&f), FOLDER_CONTENTS + 1)?;
     let channels = filed_in(w, Table::Channels, id(&f), FOLDER_CONTENTS + 1)?;
     let docs = filed_in(w, Table::Docs, id(&f), FOLDER_CONTENTS + 1)?;
-    // TS: folders.ts:259-271 also moves the folder's boards and databases up. The store has no Boards or
-    // Databases table yet (another track's), so none can be filed here to move.
-    if [&issues, &channels, &docs].iter().any(|rows| rows.len() > FOLDER_CONTENTS) {
+    let databases = filed_in(w, Table::Databases, id(&f), FOLDER_CONTENTS + 1)?;
+    // TS: folders.ts:259-271 also moves the folder's boards up. The store has no Boards table yet (T7's),
+    // so none can be filed here to move.
+    if [&issues, &channels, &docs, &databases].iter().any(|rows| rows.len() > FOLDER_CONTENTS) {
         return Err(bad("This folder holds too much to delete at once; move some of it out first"));
     }
     let folder = up.map_or(Value::Null, |p| json!(p));
@@ -567,7 +568,10 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
     for d in &docs {
         w.patch(Table::Docs, id(d), fields(json!({ "folderId": folder })))?;
     }
-    moved += issues.len() + channels.len() + docs.len();
+    for d in &databases {
+        w.patch(Table::Databases, id(d), fields(json!({ "folderId": folder })))?;
+    }
+    moved += issues.len() + channels.len() + docs.len() + databases.len();
     w.delete(Table::Folders, id(&f))?;
     Ok(moved)
 }
@@ -864,7 +868,17 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                     o
                 }));
             }
-            // TS: folders.ts:430 also lists the folder's databases; the store has no Databases table yet.
+            // TS: folders.ts:430
+            for d in listed_in(r, &viewer, Table::Databases, folder_id)? {
+                if truthy(d.get().get("archived")) {
+                    continue;
+                }
+                out.push(d.map(|d| {
+                    let mut o = item("database", &d);
+                    copy(&mut o, &d, &[("title", "name"), ("icon", "icon"), ("rowCount", "rowCount")]);
+                    o
+                }));
+            }
         }
         // TS: folders.ts:433 also lists the folder's boards when boards are not none; the store has no Boards
         // table yet.
