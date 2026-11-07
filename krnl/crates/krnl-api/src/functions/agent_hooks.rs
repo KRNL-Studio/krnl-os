@@ -1,14 +1,19 @@
-//! The port of lib/agentHooks.ts, so far only what the runner calls; cover, batchLeft, tellLeft and onAgentAddressed are T5's to port here.
+//! The port of lib/agentHooks.ts, so far what the runner and the queue call: liveRunOf, onIssueOfAnother,
+//! batchLeft and tellLeft. cover and onAgentAddressed come with the mention hooks (KOB-329).
 
 use std::cell::{Cell, RefCell};
 
 use krnl_core::access::Viewer;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Write};
+use serde_json::Value;
 
-use super::js::js_number;
+use super::js::{js_number, truthy};
+use super::notify::{notify, Notice};
 use super::runs::{anyone, comes_before, id, order_of, text};
 use super::str_of;
+use crate::access::{access, Feature, Level, Place};
+use crate::rpc::Ctx;
 
 // TS: hub/shared/bulk.ts:2
 const BULK_MAX: usize = 500;
@@ -95,6 +100,126 @@ pub(crate) fn on_issue_of_another(w: &Write, run: &Doc) -> AppResult<bool> {
         }
     }
     Ok(false)
+}
+
+/// The issues a run about several was given besides its first that are left with no run: still its
+/// agent's, on no other run of it, and seen by its requester. Called once the run has ended.
+/// TS: hub/convex/lib/agentHooks.ts:249
+fn batch_left(ctx: &Ctx, w: &Write, run: &Doc, by: &Doc) -> AppResult<Vec<Doc>> {
+    let theirs = access(ctx, w, by);
+    // Every row is read: a run is given at most BULK_MAX issues (cover).
+    let range = Index::get(Table::RunIssues, "by_runId")?.eq("runId", id(run));
+    let rows: Vec<Doc> = w
+        .walk(&range, Order::Asc, None)?
+        .visible_take(&anyone(), &|_: &Viewer, _: &Doc| true, usize::MAX)
+        .into_iter()
+        .map(|x| x.into_inner())
+        .collect();
+    let mut out = Vec::new();
+    for x in rows {
+        let Some(issue) = w.get(Table::Issues, str_of(&x, "issueId"))? else { continue };
+        let assignee = issue.get("assigneeId").and_then(Value::as_str);
+        if assignee != Some(str_of(run, "agentId")) || text(run, "issueId") == Some(id(&issue)) {
+            continue;
+        }
+        if !theirs.can(&Place::of(&issue), Feature::Issues, Level::View)?
+            || on_any_run(w, str_of(run, "agentId"), id(&issue))?
+        {
+            continue;
+        }
+        out.push(issue);
+    }
+    Ok(out)
+}
+
+/// Whether a run of this agent waits or goes on this issue, as its first or another of a batch. One
+/// past the read budget counts as none: the issue is named as left, since a run given it again only
+/// waits behind one there, and an issue left unsaid is lost. TS: hub/convex/lib/agentHooks.ts:265
+fn on_any_run(w: &Write, agent_id: &str, issue_id: &str) -> AppResult<bool> {
+    let all = |_: &Viewer, _: &Doc| true;
+    for status in ["queued", "running"] {
+        let runs = Index::get(Table::Runs, "by_issueId_and_agentId_and_status_and_order")?
+            .eq("issueId", issue_id)
+            .eq("agentId", agent_id)
+            .eq("status", status);
+        if !w.walk(&runs, Order::Asc, None)?.visible_take(&anyone(), &all, 1).is_empty() {
+            return Ok(true);
+        }
+    }
+    // takeVisible(rows, 1, liveRunOf, 500): at most 500 rows are read, and the first live one ends it.
+    let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
+        .eq("issueId", issue_id)
+        .eq("agentId", agent_id);
+    let (read, found, failed) = (Cell::new(0), Cell::new(false), RefCell::new(None));
+    let stop = |_: &Viewer, x: &Doc| {
+        if read.get() >= 500 {
+            return true;
+        }
+        read.set(read.get() + 1);
+        match live_run_of(w, x) {
+            Ok(Some(_)) => {
+                found.set(true);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                *failed.borrow_mut() = Some(e);
+                true
+            }
+        }
+    };
+    w.walk(&range, Order::Asc, None)?.visible_take(&anyone(), &stop, 1);
+    if let Some(e) = failed.into_inner() {
+        return Err(e);
+    }
+    Ok(found.get())
+}
+
+/// Tells whoever gave a batch run that ended before it started which of its other issues are left
+/// with no run, apart from the run, which follows its first issue and may be out of their sight.
+/// Starting runs here would start more than they agreed to, as them. Nothing for a run about one
+/// issue. TS: hub/convex/lib/agentHooks.ts:286
+pub(crate) fn tell_left(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
+    let by = w.get(Table::Members, str_of(run, "requestedBy"))?;
+    let agent = w.get(Table::Members, str_of(run, "agentId"))?;
+    let (Some(by), Some(agent)) = (by.filter(|b| !truthy(b.get("removed"))), agent) else { return Ok(()) };
+    let left = batch_left(ctx, w, run, &by)?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    // The notice names five, and goes out of sight with any of them, as a notice about an issue does.
+    let named = &left[..left.len().min(5)];
+    let mut keys = Vec::with_capacity(named.len());
+    for i in named {
+        // TS reads `(await ctx.db.get('projects', i.projectId))!.key`: an issue's project is always there.
+        let project = w
+            .get(Table::Projects, str_of(i, "projectId"))?
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("TypeError: Cannot read properties of null")))?;
+        let number = i.get("number").and_then(Value::as_f64).map(super::js::js_number_text).unwrap_or_default();
+        keys.push(format!("{}-{number}", str_of(&project, "key")));
+    }
+    let one = left.len() == 1;
+    let it = if one { "it" } else { "them" };
+    let more = if left.len() > keys.len() { format!(" and {} more", left.len() - keys.len()) } else { String::new() };
+    let title = if one { keys[0].clone() } else { format!("{} issues", left.len()) };
+    // One opens its issue; several, their project's issues.
+    let (issue_id, issue_ids) = if one {
+        (Some(id(&named[0]).to_owned()), None)
+    } else {
+        (None, Some(named.iter().map(|i| id(i).to_owned()).collect()))
+    };
+    let notice = Notice {
+        workspace_id: str_of(run, "workspaceId").to_owned(),
+        kind: "run",
+        actor_id: Some(id(&agent).to_owned()),
+        title: format!("{} has no run for {title}", str_of(&agent, "name")),
+        // The way to start one first: a long list is what a preview cuts.
+        preview: Some(format!("To start one, unassign {it} and assign {it} again: {}{more}", keys.join(", "))),
+        issue_id,
+        issue_ids,
+        ..Notice::default()
+    };
+    notify(w, &anyone(), str_of(run, "requestedBy"), notice)
 }
 
 #[cfg(test)]

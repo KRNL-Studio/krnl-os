@@ -236,12 +236,12 @@ fn release_unstarted(w: &Write, key: &Doc) -> AppResult<()> {
 }
 
 // TS: hub/convex/agentApi.ts:1145
-fn expire_run(w: &Write, run: &Doc) -> AppResult<()> {
-    fail_queued(w, run, EXPIRED)
+fn expire_run(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
+    fail_queued(ctx, w, run, EXPIRED)
 }
 
 // TS: hub/convex/agentApi.ts:1149
-fn withhold(w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
+fn withhold(ctx: &Ctx, w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
     w.patch(
         Table::Runs,
         id(run),
@@ -261,7 +261,9 @@ fn withhold(w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
             ..Notice::default()
         },
     )?;
-    krnl_core::unported!("agentHooks:tellLeft");
+    // A run given several issues is held to its first. The others are told of apart, in the middle of
+    // a device's poll.
+    crate::functions::agent_hooks::tell_left(ctx, w, run)
 }
 
 // TS: hub/convex/agentApi.ts:1159
@@ -333,7 +335,7 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
                 .filter(|r| r.get("expiresAt").is_none_or(|at| at.as_f64().is_some_and(|at| at <= now)))
                 .visible_take(&viewer, &in_workspace, 20);
             for run in expired {
-                expire_run(w, run.get())?;
+                expire_run(ctx, w, run.get())?;
             }
             let query = w
                 .walk(&queued, Order::Asc, None)?
@@ -342,7 +344,7 @@ pub fn runner_poll(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
             take.feed(query, &|run| {
                 let folders = folders_of(ctx, w, str_of(me, "workspaceId"))?;
                 if !still_visible(ctx, w, run, &agent, &folders)? {
-                    withhold(w, run, &agent)?;
+                    withhold(ctx, w, run, &agent)?;
                     return Ok(false);
                 }
                 if refuse_moved_run(w, &viewer, &key, run)? {
@@ -446,12 +448,12 @@ pub fn run_claim(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppR
         return Ok(shown.map(|_| json!({ "won": false, "status": "cancelled" })));
     }
     if run.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at <= now_ms()) {
-        expire_run(w, &run)?;
+        expire_run(ctx, w, &run)?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "failed" })));
     }
     let folders = folders_of(ctx, w, str_of(&run, "workspaceId"))?;
     if !still_visible(ctx, w, &run, &agent, &folders)? {
-        withhold(w, &run, &agent)?;
+        withhold(ctx, w, &run, &agent)?;
         return Ok(shown.map(|_| json!({ "won": false, "status": "failed" })));
     }
     let key = get(w, Table::ApiKeys, key_id_of(me).and_then(Value::as_str))?
