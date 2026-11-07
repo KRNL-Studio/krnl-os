@@ -117,8 +117,9 @@ impl Default for Limits {
     }
 }
 
+/// Shared with the writes that reserved part of it, so one that rolls back can take its part back.
 #[derive(Default)]
-pub(crate) struct StoredTotal(Mutex<Option<Total>>);
+pub(crate) struct StoredTotal(Arc<Mutex<Option<Total>>>);
 
 struct Total {
     bytes: u64,
@@ -364,19 +365,33 @@ pub fn stored_files_in(r: &Read, workspace_id: &str, limit: f64) -> Result<Vec<S
 
 // TS: hub/server/blobs.ts:223
 pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> Result<()> {
+    // A write that does not commit stored nothing, so the total forgets it and the next upload reads
+    // it afresh: once this write has added its bytes, and once it has read the total itself, since
+    // that read counts this write's own changes, which a rollback takes back. A refusal against a
+    // total read before keeps it, as today's backend does. Today's backend keeps rolled-back bytes in
+    // its total until its next read, up to 30 seconds on.
+    let forget = || {
+        let cache = Arc::clone(&app.stored_total.0);
+        w.on_rollback(move || *cache.lock().unwrap_or_else(|e| e.into_inner()) = None);
+    };
     let mut total = app.stored_total.0.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
-    if total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS) {
+    let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
+    if read_here {
         let stored = w.conn().query_row(
             "select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage",
             [],
             |r| r.get(0),
         )?;
         *total = Some(Total { bytes: stored, read_at: now_ms() });
+        forget();
     }
     let total = total.as_mut().expect("stored total was read");
     if u128::from(total.bytes) + u128::from(bytes) > u128::from(ceiling_bytes) {
         return Err(AppError::app("storage_full", STORAGE_FULL).into());
+    }
+    if !read_here {
+        forget();
     }
     total.bytes += bytes;
     Ok(())
@@ -816,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_ceiling_caches_reservations_and_only_refreshes_after_the_ttl() {
+    fn storage_ceiling_caches_reservations_refreshes_after_the_ttl_and_forgets_a_rolled_back_one() {
         let test = app("total-ttl");
         let app = &test.app;
         let id = app
@@ -848,9 +863,82 @@ mod tests {
             bail!("test rollback")
         });
         assert!(rolled_back.is_err());
-        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
         assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 0);
-        assert!(app.store.write(|w| reserve_ceiling(w, app, 1, 3)).is_err());
+        // The rolled-back write stored nothing, so its 3 bytes are not held against the ceiling.
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
+    }
+
+    #[test]
+    fn storage_a_refused_reservation_forgets_a_total_that_counted_its_own_rolled_back_changes() {
+        let test = app("refused");
+        let app = &test.app;
+        let upload = |w: &Write, path: &str, size: u64| {
+            record_upload(
+                w,
+                &UploadRecord {
+                    path: path.into(),
+                    store: "postgres".into(),
+                    key: path.into(),
+                    workspace_id: "workspace".into(),
+                    owner: "owner".into(),
+                    size,
+                    sha256: String::new(),
+                    content_type: None,
+                    grant: None,
+                },
+            )
+        };
+        let small = app.store.write(|w| upload(w, "small", 1)).unwrap();
+        app.store.write(|w| upload(w, "big", 8)).unwrap();
+        // 9 of 10 bytes are stored. One write takes the small file off, so the total it reads is 8,
+        // and its 8 more are refused, which rolls the write back.
+        let refused = app.store.write(|w| {
+            delete(w, &small)?;
+            reserve_ceiling(w, app, 8, 10)
+        });
+        assert_eq!(refused.unwrap_err().to_string(), STORAGE_FULL);
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 2);
+        // So the total it read is forgotten, and 2 more bytes are refused against the 9 still stored.
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        let error = app.store.write(|w| reserve_ceiling(w, app, 2, 10)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
+    }
+
+    #[test]
+    fn storage_a_failed_upload_write_releases_its_ceiling_reservation_and_keeps_the_others() {
+        let test = app("release");
+        let app = &test.app;
+        let limits = Limits { quota_bytes: 100, ceiling_bytes: 10 };
+        let file = |w: &Write, size: usize| {
+            store_new(
+                w,
+                app,
+                NewFile {
+                    workspace_id: "workspace",
+                    owner: "owner",
+                    sha256: &digest(&vec![1; size]),
+                    content_type: "application/octet-stream",
+                    upload_id: "",
+                    grant: None,
+                },
+                &vec![1; size],
+                limits,
+            )
+        };
+        app.store.write(|w| file(w, 4)).unwrap();
+        // The bytes and their row are written, then the write fails after its reservation.
+        let failed: Result<String> = app.store.write(|w| {
+            file(w, 6)?;
+            bail!("the attachment was refused")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the attachment was refused");
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 1);
+        // Without the release, 4 + 6 reserved would leave no room under 10 until the total is read again.
+        app.store.write(|w| file(w, 6)).unwrap();
+        let error = app.store.write(|w| file(w, 1)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
     }
 
     #[test]
