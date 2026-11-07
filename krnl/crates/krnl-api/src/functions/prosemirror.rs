@@ -279,7 +279,6 @@ fn snapshot(_w: &Write, _doc_id: &str, _doc: &Node, _version: i64) {
     // Nothing to prune in Yjs. See doc_content.rs's header for the snapshot and step mapping.
 }
 
-#[allow(dead_code, reason = "knowledge.ts updateMetadata (knowledge.ts:775) reads the settled revision and author")]
 pub(crate) struct Settled {
     pub before: i64,
     pub by: String,
@@ -454,7 +453,6 @@ pub(crate) fn replace_step(doc: &Node, incoming: &Node, append: bool) -> AppResu
 }
 
 // TS: hub/convex/prosemirror.ts:373 commitPreparedDocument
-#[allow(dead_code, reason = "Source import transactions are ported in a later unit")]
 pub(crate) fn commit_prepared_document(ctx: &Ctx, w: &Write, me: &Doc, a: Value) -> AppResult<DocumentResult> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]

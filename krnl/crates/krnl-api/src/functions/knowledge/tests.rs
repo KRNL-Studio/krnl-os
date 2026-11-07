@@ -1,20 +1,10 @@
 //! refreshLinksFor tests on a real store. knowledge.test.ts has no direct call of the helper.
-//! Lines 774 and 787 supply its link-limit and accepted-link assertions below. Their import, PM,
-//! history and readable-backlink endpoint assertions await the rest of knowledge.ts and docsNode.
+//! Lines 774 and 787 supply its link-limit and accepted-link assertions below. Their import,
+//! history and readable-backlink assertions are in write_tests.rs.
 //! Search, fetch, the library list and the agent API's knowledge reads are in search_tests.rs.
 //!
-//! Unported hub tests, identified by their source lines:
-//! - 153 live board search. The store has no boards table until T7 (KOB-187).
-//! - 235 rich import/export, 685 source baselines, 718 concurrent import deduplication,
-//!   760 hidden source collisions, 1243 identical reimport. These need import/export and live PM.
-//! - 300 attached file access. This needs the files endpoint.
-//! - 388 remote OAuth. This needs the OAuth knowledge caller (KOB-325).
-//! - 647 final create access. This needs the knowledge creation transaction.
-//! - 1098 stale details save. This needs the details mutation and its revision guard.
-//! - 807 review transitions. This needs the review mutations and revision recording.
-//! - 865 successor cycles, 887 hierarchy reads and moves, 1112 database parents and removed templates.
-//!   These need document metadata, hierarchy and database placement, outside this port.
-//! - 1266 formatting within words is krnl-docs' (knowledge.rs, rich_text).
+//! The other knowledge.test.ts tests are in search_tests.rs and write_tests.rs, which list what is
+//! still unported. 1266 (formatting within words) is krnl-docs' (knowledge.rs, rich_text).
 
 use super::*;
 use crate::functions::world::World;

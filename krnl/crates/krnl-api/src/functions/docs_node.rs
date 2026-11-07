@@ -77,7 +77,6 @@ fn describe(ctx: &Ctx, w: &Write, doc_id: &str, caller: &DocumentCaller, blocks:
 }
 
 // TS: hub/convex/docsNode.ts:25 readDocument
-#[allow(dead_code, reason = "The agent document read API is ported in a later unit")]
 pub(crate) fn read_document(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a: ReadArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
