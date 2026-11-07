@@ -15,7 +15,7 @@ use super::*;
 use crate::access::Perms;
 use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply};
 use crate::functions::{self as f, fields, Run};
-use crate::rpc::Ctx;
+use crate::rpc::{ActionCtx, Ctx};
 use crate::{App, Identity};
 
 /// The app on a new database, for tests here and in the modules beside this one (agents.rs).
@@ -75,14 +75,23 @@ impl World {
 
     /// A function the UI calls, as the app's own person.
     pub(crate) fn ui(&self, path: &str, args: Value) -> Value {
-        let ctx = Ctx::new(&self.app, &self.app.identity);
-        match f::find(path, "mutation").or_else(|| f::find(path, "query")).expect(path) {
-            Run::Mutation(m) => self.app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)).unwrap(),
-            Run::Query(q) => {
-                self.app.store.read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from)).unwrap()
+        self.ui_as(&self.app.identity, path, args).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    /// A UI call by another person, including actions such as runs:start.
+    pub(crate) fn ui_as(&self, who: &Identity, path: &str, args: Value) -> AppResult<Value> {
+        let ctx = Ctx::new(&self.app, who);
+        let run = ["mutation", "query", "action"].into_iter().find_map(|kind| f::find(path, kind)).expect(path);
+        match run {
+            Run::Mutation(m) => {
+                self.app.store.write(|w| m(&ctx, w, args).map_err(anyhow::Error::from)).map_err(crate::rpc::app_error)
             }
-            // Only a mutation or a query is looked for above.
-            Run::Action(_) => unreachable!("{path} is an action"),
+            Run::Query(q) => self
+                .app
+                .store
+                .read(|r| q(&ctx, r, args).map(Visible::into_inner).map_err(anyhow::Error::from))
+                .map_err(crate::rpc::app_error),
+            Run::Action(action) => action(&ActionCtx::new(&self.app, Some(who)), args),
         }
     }
 

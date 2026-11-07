@@ -95,6 +95,7 @@ mod live_sessions;
 mod mcp_oauth;
 mod projects;
 mod rooms;
+mod run_issues;
 mod run_limits;
 mod run_refusals;
 mod runs;
@@ -149,6 +150,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &mcp_oauth::SCHEMA,
     &device_sign_ins::SCHEMA,
     &docs::SCHEMA,
+    &run_issues::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

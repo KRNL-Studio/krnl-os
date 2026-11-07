@@ -7,23 +7,41 @@ use crate::Index;
 use krnl_core::Table;
 
 pub(super) static SCHEMA: Schema = Schema {
-    migrations: &[Migration {
-        name: "runs/001-indexes",
-        sql: concat!(
-            key!("runs", "workspaceId"),
-            key!("runs", "issueId"),
-            key!("runs", "threadId"),
-            key!("runs", "chainRootId"),
-            "create index runs_by_workspaceId_and_status on runs",
-            " (ix_workspaceId_t, ix_workspaceId_v, ix_status_t, ix_status_v, created, id);\n",
-            "create index runs_by_heldOn on runs (ix_heldOn_t, ix_heldOn_v, created, id);\n",
-            "create index runs_by_deviceKeyId_and_status on runs",
-            " (ix_deviceKeyId_t, ix_deviceKeyId_v, ix_status_t, ix_status_v, created, id);\n",
-            "create index runs_by_issueId on runs (ix_issueId_t, ix_issueId_v, created, id);\n",
-            "create index runs_by_threadId on runs (ix_threadId_t, ix_threadId_v, created, id);\n",
-            "create index runs_by_chainRootId on runs (ix_chainRootId_t, ix_chainRootId_v, created, id)",
-        ),
-    }],
+    migrations: &[
+        Migration {
+            name: "runs/001-indexes",
+            sql: concat!(
+                key!("runs", "workspaceId"),
+                key!("runs", "issueId"),
+                key!("runs", "threadId"),
+                key!("runs", "chainRootId"),
+                "create index runs_by_workspaceId_and_status on runs",
+                " (ix_workspaceId_t, ix_workspaceId_v, ix_status_t, ix_status_v, created, id);\n",
+                "create index runs_by_heldOn on runs (ix_heldOn_t, ix_heldOn_v, created, id);\n",
+                "create index runs_by_deviceKeyId_and_status on runs",
+                " (ix_deviceKeyId_t, ix_deviceKeyId_v, ix_status_t, ix_status_v, created, id);\n",
+                "create index runs_by_issueId on runs (ix_issueId_t, ix_issueId_v, created, id);\n",
+                "create index runs_by_threadId on runs (ix_threadId_t, ix_threadId_v, created, id);\n",
+                "create index runs_by_chainRootId on runs (ix_chainRootId_t, ix_chainRootId_v, created, id)",
+            ),
+        },
+        Migration {
+            name: "runs/002-runner-indexes",
+            sql: concat!(
+                key!("runs", "agentId"),
+                key!("runs", "heartbeatAt"),
+                key!("runs", "order"),
+                "create index runs_by_agentId_and_status on runs",
+                " (ix_agentId_t, ix_agentId_v, ix_status_t, ix_status_v, created, id);\n",
+                "create index runs_by_deviceKeyId_and_status_and_starterId_and_heartbeatAt on runs",
+                " (ix_deviceKeyId_t, ix_deviceKeyId_v, ix_status_t, ix_status_v, ix_starterId_t, ix_starterId_v,",
+                " ix_heartbeatAt_t, ix_heartbeatAt_v, created, id);\n",
+                "create index runs_by_issueId_and_agentId_and_status_and_order on runs",
+                " (ix_issueId_t, ix_issueId_v, ix_agentId_t, ix_agentId_v, ix_status_t, ix_status_v,",
+                " ix_order_t, ix_order_v, created, id)",
+            ),
+        },
+    ],
     indexes: &[
         Index::new(Table::Runs, "by_workspaceId_and_status", &["workspaceId", "status"]),
         Index::new(Table::Runs, "by_heldOn", &["heldOn"]),
@@ -31,5 +49,16 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::Runs, "by_issueId", &["issueId"]),
         Index::new(Table::Runs, "by_threadId", &["threadId"]),
         Index::new(Table::Runs, "by_chainRootId", &["chainRootId"]),
+        Index::new(Table::Runs, "by_agentId_and_status", &["agentId", "status"]),
+        Index::new(
+            Table::Runs,
+            "by_deviceKeyId_and_status_and_starterId_and_heartbeatAt",
+            &["deviceKeyId", "status", "starterId", "heartbeatAt"],
+        ),
+        Index::new(
+            Table::Runs,
+            "by_issueId_and_agentId_and_status_and_order",
+            &["issueId", "agentId", "status", "order"],
+        ),
     ],
 };
