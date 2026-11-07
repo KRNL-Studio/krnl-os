@@ -2,11 +2,14 @@
 /* The side-by-side job's verdict (.github/workflows/side-by-side.yml): every call answered the same,
    apart from the calls known.json lists as known to differ, each under the KOB issue that clears it.
 
-     node krnl/tools/side-by-side/gate/gate.mjs REPORT [--known FILE] [--before FILE]
+     node krnl/tools/side-by-side/gate/gate.mjs REPORT [--known FILE] [--before FILE] [--fixed FILE]
 
    REPORT is what run.mjs wrote with --out. --known is known.json beside this file unless given.
    --before is the list as it was before this change (the base branch's), to name the entries this
-   change adds. A call is named by its script, its function, and which call of that function it is
+   change adds. --fixed is where to write the list without its stale entries (those answering the
+   same, and those not called), when it has any: the job turns it into a patch, so a merge that
+   leaves the list behind main is fixed by applying it. A call that differs and isn't listed is never
+   in it: it needs the KOB issue that clears it. A call is named by its script, its function, and which call of that function it is
    in that script: `agents agents:createAgent #2` is the second call of agents:createAgent in
    agents.mjs.
 
@@ -24,7 +27,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const stop = (why) => {
-  console.error(`${why}\nusage: gate.mjs REPORT [--known FILE] [--before FILE]`);
+  console.error(`${why}\nusage: gate.mjs REPORT [--known FILE] [--before FILE] [--fixed FILE]`);
   process.exit(2);
 };
 const args = process.argv.slice(2);
@@ -36,6 +39,7 @@ const option = (name) => {
 };
 const knownFile = option('--known') ?? path.join(path.dirname(fileURLToPath(import.meta.url)), 'known.json');
 const beforeFile = option('--before');
+const fixedFile = option('--fixed');
 if (args.length !== 1 || args[0].startsWith('--')) stop('give the report run.mjs wrote with --out, and nothing else but the options');
 const [reportFile] = args;
 
@@ -95,6 +99,17 @@ for (const [name, issue] of nowSame) console.log(`SAME     ${name}  answers the 
 for (const [name, issue] of notMade) console.log(`GONE     ${name}  was not called: its script changed, so update known.json (${issue})`);
 for (const [name, issue] of added) console.log(`ADDED    ${name}  (${issue}): added to known.json by this change`);
 for (const [name, issue] of removed) console.log(`REMOVED  ${name}  (${issue}): removed from known.json by this change`);
+
+if (fixedFile && nowSame.length + notMade.length) {
+  const stale = new Set([...nowSame, ...notMade].map(([name]) => name));
+  const list = read(knownFile, 'the list of known differences');
+  for (const [issue, group] of Object.entries(list.known)) {
+    group.calls = group.calls.filter((call) => !stale.has(call));
+    if (!group.calls.length) delete list.known[issue];
+  }
+  fs.writeFileSync(fixedFile, `${JSON.stringify(list, null, 2)}\n`);
+  console.log(`\nWrote ${fixedFile}: the list without its ${stale.size} stale entries.`);
+}
 
 const tally = `${made.size} calls, ${differ} differing; ${listed.size} listed in known.json as known to differ.`;
 console.log(`\n${tally}`);
