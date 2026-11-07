@@ -537,8 +537,10 @@ async fn the_tail_is_reported_when_the_disk_keeps_none_of_the_output() {
 
 #[tokio::test]
 async fn an_unheld_run_leaves_its_background_process_running_and_a_late_cancel_leaves_it() {
+    // It does not ignore hangups itself: the run's process exiting hangs up its terminal's
+    // group, which the leftover is in, and the run must not pass that on (KOB-410).
     let r = Rig::new(
-        "trap '' HUP; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; printf child-done",
+        "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; printf child-done",
         true,
         Options::default(),
         answer,
@@ -549,6 +551,8 @@ async fn an_unheld_run_leaves_its_background_process_running_and_a_late_cancel_l
     let control = started.run.clone();
     ended(started).await;
     let pid: i32 = std::fs::read_to_string(r.code.join("left.pid")).unwrap().trim().parse().unwrap();
+    // A hangup would have reached it by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(pid_alive(pid));
     control.terminate(Stop::Cancelled);
     assert!(pid_alive(pid));
@@ -557,6 +561,46 @@ async fn an_unheld_run_leaves_its_background_process_running_and_a_late_cancel_l
     unsafe { libc::kill(pid, libc::SIGKILL) };
     eventually(|| !pid_alive(pid)).await;
     std::fs::remove_file(r.code.join("left.pid")).unwrap();
+}
+
+// A leftover that prints, such as a dev server logging each request, can go on printing after
+// the run has ended, as it can into the pipes of today's runner (KOB-410). Only Linux: macOS
+// revokes a terminal once the process that leads it exits, so there it gets an error instead.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unheld_runs_leftover_can_still_print_once_the_run_has_ended() {
+    let r = Rig::new(
+        "(while /bin/echo tick; do sleep 0.1; done) </dev/null 2>/dev/null & echo $! > left.pid; printf child-done",
+        true,
+        Options::default(),
+        answer,
+    )
+    .await;
+    let run = r.run("p");
+    ended(r.start(&run, claim()).await).await;
+    let pid: i32 = std::fs::read_to_string(r.code.join("left.pid")).unwrap().trim().parse().unwrap();
+    // Past the second a session waits for its last output, after which a closed terminal would
+    // have failed its next write and ended the loop.
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(pid_alive(pid), "the leftover stopped once it could no longer print");
+    assert_eq!(r.reports().len(), 1);
+}
+
+#[tokio::test]
+async fn a_run_that_ignores_no_hangup_of_its_own_still_ends_with_its_session() {
+    let r = Rig::new("touch ready; exec sleep 60", true, Options::default(), answer).await;
+    let run = r.run("p");
+    let started = r.start(&run, claim()).await;
+    eventually(|| r.code.join("ready").exists()).await;
+    let id = r.daemon.list().into_iter().find(|v| v.state == State::Running).unwrap().id;
+    let at = std::time::Instant::now();
+    r.daemon.session(&id).unwrap().end().await;
+    ended(started).await;
+    // The hangup it ignores, then the terminate 5 s later.
+    assert!(at.elapsed() >= Duration::from_secs(5));
+    let reports = r.reports();
+    assert_eq!(reports[0]["status"], "failed");
+    assert!(reports[0]["tail"].as_str().unwrap().starts_with("[atlas-runner] killed by "), "{}", reports[0]["tail"]);
 }
 
 #[tokio::test]

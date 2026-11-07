@@ -160,24 +160,27 @@ impl Runner {
         });
     }
 
-    /// TS: atlas-runner.mjs sweepScratch, keeping the folders of the runs going.
-    fn sweep(&self) {
-        let ids: Vec<String> = self.lock().active.keys().cloned().collect();
-        sweep_scratch(&self.hub.cfg, ids.iter().map(String::as_str));
+    /// TS: atlas-runner.mjs sweepScratch, keeping the folders of the runs going. `starting`:
+    /// the first sweep, before anything has been claimed.
+    fn sweep(&self, starting: bool) {
+        let going: Vec<_> = self.lock().active.iter().map(|(id, e)| (id.clone(), e.clone())).collect();
+        let going: Vec<_> = going.into_iter().map(|(id, e)| (id, e.cwd())).collect();
+        sweep_scratch(&self.hub.cfg, going.iter().map(|(id, cwd)| (id.as_str(), cwd.as_deref())), starting);
     }
 
     /// TS: atlas-runner.mjs loop. Returns once the runner is stopped (or, with `once`, after one
     /// cycle and the runs it started), and with an error when the hub rejects the key.
     pub async fn run_loop(self: &Arc<Self>) -> anyhow::Result<()> {
         let mut backoff = Duration::ZERO;
-        self.sweep();
+        self.sweep(true);
+        self.resend_reports();
         let mut swept = tokio::time::Instant::now();
         loop {
             if self.stopping() {
                 return Ok(());
             }
             if !self.once && swept.elapsed() >= SWEEP_EVERY {
-                self.sweep();
+                self.sweep(false);
                 swept = tokio::time::Instant::now();
             }
             match self.cycle().await {

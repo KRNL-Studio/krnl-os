@@ -33,6 +33,7 @@ mod cwd;
 mod cycle;
 mod js;
 mod launch;
+mod outbox;
 mod plan;
 mod resume;
 mod tools;
@@ -126,7 +127,8 @@ struct State {
     /// TS: starting, runs being claimed or started that are not in `active` yet.
     starting: usize,
     /// Runs claimed and handed to the launcher whose last report has not gone yet: those in
-    /// `active`, and those refused or ended whose report is still being sent (TS: `reporting`).
+    /// `active`, those refused or ended whose report is still being sent (TS: `reporting`), and
+    /// those a runner that stopped left unreported, being sent again (`resend_reports`).
     launched: usize,
 }
 
@@ -180,7 +182,8 @@ impl Runner {
     }
 
     /// TS: atlas-runner.mjs shutdown. Claims nothing more, stops every run going, and waits for
-    /// their last reports, for at most twice the kill grace and 5 s more.
+    /// their last reports, for at most twice the kill grace and 5 s more. A report still unsent
+    /// then is on disk, and goes when the runner next starts (outbox.rs, KOB-415).
     pub async fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;

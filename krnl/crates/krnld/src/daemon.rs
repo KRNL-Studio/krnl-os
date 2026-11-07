@@ -326,6 +326,7 @@ fn command_for(s: Spawn) -> Result<Command, ProtoError> {
         run: None,
         key: s.key,
         tap: None,
+        keep_open: false,
         cols: s.cols,
         rows: s.rows,
     })

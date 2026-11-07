@@ -7,8 +7,9 @@
 //! (and the screen), so what it is shown and what it hears next meet exactly.
 //!
 //! A session's output ends with its `Exited` event: once the process has exited and its last
-//! output has drained, krnld stops reading and closes the terminal, so a process left behind
-//! hears a hangup and nothing it prints afterwards is kept or shown.
+//! output has drained, krnld stops keeping it. A person's terminal is then closed, so a process
+//! left behind hears a hangup. A run's terminal (`Command::keep_open`) is read until nothing
+//! holds it, and what is printed after `Exited` is dropped, as a pipe nobody reads would be.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -72,6 +73,10 @@ pub struct Command {
     pub rows: u16,
     /// Hears the output as it comes, beside the log (`Tap`).
     pub tap: Option<Tap>,
+    /// Keeps the terminal open, read and its output dropped, after the process has exited, for as
+    /// long as something it left holds the terminal: a run's dev server can then go on writing,
+    /// as it could to the pipes today's runner gives it (KOB-410). Off for a person's terminal.
+    pub keep_open: bool,
 }
 
 /// Output as the terminal prints it, for a caller that must keep some of it whatever happens to
@@ -212,8 +217,9 @@ impl Session {
         // cannot be reused, so that failure can kill the whole group and reap it safely.
         let (drained, drained_rx) = std_mpsc::channel::<()>();
         let s = session.clone();
+        let keep_open = cmd.keep_open;
         std::thread::Builder::new().name(format!("krnld-read-{id}")).spawn(move || {
-            read_until_ended(reader, &s);
+            read_until_ended(reader, &s, keep_open);
             let _ = drained.send(());
         })?;
         // From here the reader holds the session, so a failure ends it before `spawn` removes its
@@ -606,16 +612,17 @@ fn terminal_reader(master: &(dyn MasterPty + Send)) -> anyhow::Result<Box<dyn Re
 
 /// Feeds the terminal's output to the session until the terminal closes or the session ends.
 /// It never blocks for longer than `POLL_MS`, so a terminal a leftover process keeps open is
-/// still let go of once the session has ended.
+/// still let go of once the session has ended, unless `keep_open`: then it reads on, dropping
+/// what comes, until nothing holds the terminal.
 #[cfg(unix)]
-fn read_until_ended(mut reader: fs::File, s: &Session) {
+fn read_until_ended(mut reader: fs::File, s: &Session, keep_open: bool) {
     use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; READ_CHUNK];
     loop {
         let mut fds = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: poll(2) reads and writes only `fds`, which we own.
         match unsafe { libc::poll(&mut fds, 1, POLL_MS) } {
-            0 if s.ended() => return,
+            0 if s.ended() && !keep_open => return,
             0 => continue,
             n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
             n if n < 0 => return,
@@ -624,7 +631,7 @@ fn read_until_ended(mut reader: fs::File, s: &Session) {
         match reader.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
-                if !s.on_output(&buf[..n]) {
+                if !s.on_output(&buf[..n]) && !keep_open {
                     return;
                 }
             }
@@ -635,7 +642,7 @@ fn read_until_ended(mut reader: fs::File, s: &Session) {
 }
 
 #[cfg(not(unix))]
-fn read_until_ended(mut reader: Box<dyn Read + Send>, s: &Session) {
+fn read_until_ended(mut reader: Box<dyn Read + Send>, s: &Session, _keep_open: bool) {
     let mut buf = vec![0u8; READ_CHUNK];
     while let Ok(n @ 1..) = reader.read(&mut buf) {
         if !s.on_output(&buf[..n]) {
