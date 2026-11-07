@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::Store;
 use serde_json::{json, Value};
 
@@ -79,7 +80,17 @@ impl World {
     }
 
     pub(crate) fn put(&self, table: Table, v: Value) -> String {
-        self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
+        self.app
+            .store
+            .write(|w| {
+                let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                let id = w.insert(table, fields(v))?;
+                if let (Table::Users, Some(token)) = (table, token) {
+                    sign_in::bind(w, &token, &id, Via::Ensure)?;
+                }
+                Ok(id)
+            })
+            .unwrap()
     }
 
     pub(crate) fn patch(&self, table: Table, id: &str, v: Value) {

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sign_in::{self, Via};
 use krnl_store::{Doc, Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -47,7 +48,17 @@ impl World {
     }
 
     pub(crate) fn put(&self, table: Table, v: Value) -> String {
-        self.app.store.write(|w| w.insert(table, fields(v))).unwrap()
+        self.app
+            .store
+            .write(|w| {
+                let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                let id = w.insert(table, fields(v))?;
+                if let (Table::Users, Some(token)) = (table, token) {
+                    sign_in::bind(w, &token, &id, Via::Ensure)?;
+                }
+                Ok(id)
+            })
+            .unwrap()
     }
 
     pub(crate) fn patch(&self, table: Table, id: &str, v: Value) {
@@ -713,6 +724,32 @@ async fn an_agent_checks_in_over_mcp_with_its_key() {
         call("tools/call", Some("issue"), format!(r#"{{"name":"issue","arguments":{{"key":"NOPE-1"}},{meta}}}"#)).await;
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     task.abort();
+}
+
+// TS: agentApi.ts:299 assertMayName. A paired device's key may name only its own tool agents, even
+// before it has any (KOB-13); a key made by hand takes its device from its first agent.
+#[test]
+fn a_paired_device_names_only_its_own_agents() {
+    let w = World::new("paired");
+    let s = w.studio("Atlas");
+    let (paired_key, paired) = w.key(&s, "MacBook");
+    w.put(
+        Table::Pairings,
+        json!({ "workspaceId": s.ws, "createdBy": s.owner, "codeHash": "h", "label": "MacBook",
+                "expiresAt": 1.0e13, "keyId": paired_key, "device": "macbook" }),
+    );
+    let refused = message(w.call(&paired, "codex@ubuntu", "issues", json!({})).unwrap_err());
+    assert!(refused.starts_with("codex@ubuntu is not an agent on this device"), "{refused}");
+    assert!(refused.contains("like claude-code@macbook"), "{refused}");
+    assert!(w.first(Table::Members, &[("name", json!("codex@ubuntu"))]).is_none());
+    w.ok(&paired, "codex@MacBook", "issues", json!({}));
+
+    // A key made by hand: its first name is its own, then the device comes from it.
+    let (_, by_hand) = w.key(&s, "Desk");
+    w.ok(&by_hand, "codex@desk", "issues", json!({}));
+    w.ok(&by_hand, "claude-code@desk", "issues", json!({}));
+    let refused = message(w.call(&by_hand, "codex@other", "issues", json!({})).unwrap_err());
+    assert!(refused.contains("It speaks as codex@desk"), "{refused}");
 }
 
 // TS: agentApi.ts:242 readAgentMember reads the checked-in member without making a new one.

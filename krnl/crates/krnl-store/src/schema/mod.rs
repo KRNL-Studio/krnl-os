@@ -84,6 +84,7 @@ mod access;
 mod agent_api;
 mod agent_sessions;
 mod client_errors;
+mod device_sign_ins;
 mod history;
 mod import;
 mod inbox;
@@ -146,6 +147,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &agent_sessions::SCHEMA,
     &runs::SCHEMA,
     &mcp_oauth::SCHEMA,
+    &device_sign_ins::SCHEMA,
     &run_issues::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
