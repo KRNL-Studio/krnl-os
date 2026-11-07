@@ -100,53 +100,93 @@ jobs:
       - name: Install Chromium for the verify skill
         working-directory: hub
         run: npx playwright install --with-deps chromium
+      # The verify skill writes its state and server.log into .verify/, which no commit has. One that
+      # does (a symlink, say) would have that writing reach whatever it points to.
+      - name: Refuse a .verify folder from the commit
+        run: |
+          if [ -e .verify ] || [ -L .verify ]; then
+            echo "::error::.verify is in the commit; the verify skill makes it, so remove it from the pull request"
+            exit 1
+          fi
       - name: Start today's backend, signed in and seeded
         run: node .claude/skills/verify/atlas-verify.mjs up
+      # The report is written to a folder this run makes, never into the checkout: a pull request can
+      # commit a file there as a symlink, and writing to it or uploading it would reach whatever it
+      # points to (a file of the runner's, or /proc/self/environ with the job's runtime token).
+      - name: Make a fresh folder for the report
+        run: |
+          rm -rf "$RUNNER_TEMP/side-by-side-report"
+          mkdir "$RUNNER_TEMP/side-by-side-report"
       - name: Run every script against both
         run: |
           # run.mjs exits 1 when any call differs, and the next step says whether each was known to.
           # Any other exit is the run itself failing.
           status=0
-          node krnl/tools/side-by-side/run.mjs --core krnl/target/debug/krnl-serve --out side-by-side.json || status=$?
+          node krnl/tools/side-by-side/run.mjs --core krnl/target/debug/krnl-serve \
+            --out "$RUNNER_TEMP/side-by-side-report/side-by-side.json" || status=$?
           [ "$status" -le 1 ] || exit "$status"
       - name: Fail on any difference not known to happen
         run: |
+          report="$RUNNER_TEMP/side-by-side-report"
+          # A folder of the gate's own, new this run, so the patch is made only from what the gate
+          # writes now and never from a file left there before.
+          work=$(mktemp -d "$RUNNER_TEMP/gate.XXXXXX")
           # known.json as it was before this change, so the gate names the entries it adds. The first
           # parent is the base branch on a pull request (whose checkout is a merge commit), and the
           # commit before on main. A list not there yet is empty: every entry counts as added.
-          git show HEAD^1:krnl/tools/side-by-side/gate/known.json > "$RUNNER_TEMP/known-before.json" 2>/dev/null \
-            || echo '{"known":{}}' > "$RUNNER_TEMP/known-before.json"
+          git show HEAD^1:krnl/tools/side-by-side/gate/known.json > "$work/known-before.json" 2>/dev/null \
+            || echo '{"known":{}}' > "$work/known-before.json"
+          # And as it is now, read from git rather than the checkout, so a symlink committed there is
+          # never followed.
+          git show HEAD:krnl/tools/side-by-side/gate/known.json > "$work/known.json"
           status=0
-          node krnl/tools/side-by-side/gate/gate.mjs side-by-side.json --before "$RUNNER_TEMP/known-before.json" \
-            --fixed "$RUNNER_TEMP/known-fixed.json" || status=$?
+          node krnl/tools/side-by-side/gate/gate.mjs "$report/side-by-side.json" --known "$work/known.json" \
+            --before "$work/known-before.json" --fixed "$work/known-fixed.json" || status=$?
           # A list with stale entries (two merges racing, say) becomes a patch that drops them, printed
           # here and in the summary and kept in the artifact: `git apply known.patch` is the fix.
-          if [ -f "$RUNNER_TEMP/known-fixed.json" ]; then
+          if [ -f "$work/known-fixed.json" ]; then
             diff -u --label a/krnl/tools/side-by-side/gate/known.json --label b/krnl/tools/side-by-side/gate/known.json \
-              krnl/tools/side-by-side/gate/known.json "$RUNNER_TEMP/known-fixed.json" > known.patch || true
+              "$work/known.json" "$work/known-fixed.json" > "$report/known.patch" || true
             echo; echo 'known.json without its stale entries (known.patch in the side-by-side-report artifact):'
-            cat known.patch
+            # The patch holds each group's `why` text: printed with the runner's commands turned off,
+            # so no line of it can act as one.
+            token=$(openssl rand -hex 16)
+            echo "::stop-commands::$token"
+            cat "$report/known.patch"
+            echo "::$token::"
             {
               echo '**known.json without its stale entries.** `git apply known.patch`, from the side-by-side-report artifact, or apply this:'
-              echo; echo '```diff'; cat known.patch; echo '```'
+              echo; echo '```diff'; cat "$report/known.patch"; echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
-      # Out of .verify/, which some gh versions refuse to download into.
+      # Copied only when it is a regular file inside the checkout, which today's backend writes: .verify/
+      # or server.log committed as a symlink is not followed out of it.
       - name: Keep today's backend's log
         if: always()
-        run: cp .verify/server.log server.log || true
+        run: |
+          log=$(realpath -e -- .verify/server.log 2>/dev/null) || exit 0
+          case "$log" in
+            "$GITHUB_WORKSPACE"/*) if [ -f "$log" ]; then cp -- "$log" "$RUNNER_TEMP/side-by-side-report/server.log"; fi ;;
+            *) echo "::warning::.verify/server.log leads out of the checkout, to $log: not kept" ;;
+          esac
+      # Before the upload, so nothing it started is left running to change the report meanwhile.
+      - name: Stop today's backend
+        if: always()
+        run: node .claude/skills/verify/atlas-verify.mjs down
+      # Only regular files go up: anything else in the folder (a symlink, say) is removed and named.
+      - name: Check the report holds only regular files
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/side-by-side-report"
+          [ -d "$report" ] && [ ! -L "$report" ] || exit 0
+          find "$report" -mindepth 1 ! -type f -prune -printf '::warning::not uploaded, not a regular file: %P\n' \
+            -exec rm -rf -- {} +
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: side-by-side-report
-          # Both under the checkout, so the artifact keeps short paths a download can write back.
-          path: |
-            side-by-side.json
-            server.log
-            known.patch
+          # The folder's files at its top, so the artifact keeps short paths a download can write back.
+          path: ${{ runner.temp }}/side-by-side-report/
           if-no-files-found: warn
           retention-days: 14
-      - name: Stop today's backend
-        if: always()
-        run: node .claude/skills/verify/atlas-verify.mjs down
