@@ -295,6 +295,7 @@ jobs:
           umask 022
           # notarytool waits for Apple's answer; a rejection prints Apple's log of why.
           notarise() {
+            local out id status
             out=$(xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" \
               --wait --timeout 45m --output-format json) || true
             echo "$out"
@@ -324,12 +325,12 @@ jobs:
           # The .dmg again, around the signed app, signed, notarised and stapled itself.
           ln -s /Applications "$RUNNER_TEMP/stage/Applications"
           mkdir -p signed/dmg signed/macos
-          out="signed/dmg/$(basename "$dmg")"
-          hdiutil create -volname "${name%.app}" -srcfolder "$RUNNER_TEMP/stage" -fs HFS+ -format UDZO -ov "$out"
-          codesign --force --timestamp --sign "$IDENTITY" "$out"
-          notarise "$out"
-          xcrun stapler staple "$out"
-          xcrun stapler validate "$out"
+          signed_dmg="signed/dmg/$(basename "$dmg")"
+          hdiutil create -volname "${name%.app}" -srcfolder "$RUNNER_TEMP/stage" -fs HFS+ -format UDZO -ov "$signed_dmg"
+          codesign --force --timestamp --sign "$IDENTITY" "$signed_dmg"
+          notarise "$signed_dmg"
+          xcrun stapler staple "$signed_dmg"
+          xcrun stapler validate "$signed_dmg"
           # The update package from the same signed app, one gzip member as the bundler makes it, with
           # no AppleDouble files.
           (cd "$RUNNER_TEMP/stage" && COPYFILE_DISABLE=1 tar -czf "$GITHUB_WORKSPACE/signed/macos/$name.tar.gz" "$name")
