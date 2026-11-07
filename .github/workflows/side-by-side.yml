@@ -100,6 +100,14 @@ jobs:
       - name: Install Chromium for the verify skill
         working-directory: hub
         run: npx playwright install --with-deps chromium
+      # The report is written to a folder this run makes, never into the checkout: a pull request can
+      # commit a file there as a symlink, and writing to it or uploading it would reach whatever it
+      # points to (a file of the runner's, or /proc/self/environ with the job's runtime token).
+      # Made before today's backend starts, so its log is kept even when it fails to start.
+      - name: Make a fresh folder for the report
+        run: |
+          rm -rf "$RUNNER_TEMP/side-by-side-report"
+          mkdir "$RUNNER_TEMP/side-by-side-report"
       # The verify skill writes its state and server.log into .verify/, which no commit has. One that
       # does (a symlink, say) would have that writing reach whatever it points to.
       - name: Refuse a .verify folder from the commit
@@ -110,13 +118,6 @@ jobs:
           fi
       - name: Start today's backend, signed in and seeded
         run: node .claude/skills/verify/atlas-verify.mjs up
-      # The report is written to a folder this run makes, never into the checkout: a pull request can
-      # commit a file there as a symlink, and writing to it or uploading it would reach whatever it
-      # points to (a file of the runner's, or /proc/self/environ with the job's runtime token).
-      - name: Make a fresh folder for the report
-        run: |
-          rm -rf "$RUNNER_TEMP/side-by-side-report"
-          mkdir "$RUNNER_TEMP/side-by-side-report"
       - name: Run every script against both
         run: |
           # run.mjs exits 1 when any call differs, and the next step says whether each was known to.
@@ -165,9 +166,11 @@ jobs:
       - name: Keep today's backend's log
         if: always()
         run: |
+          report="$RUNNER_TEMP/side-by-side-report"
+          if [ -L "$report" ] || [ ! -d "$report" ]; then exit 0; fi
           log=$(realpath -e -- .verify/server.log 2>/dev/null) || exit 0
           case "$log" in
-            "$GITHUB_WORKSPACE"/*) if [ -f "$log" ]; then cp -- "$log" "$RUNNER_TEMP/side-by-side-report/server.log"; fi ;;
+            "$GITHUB_WORKSPACE"/*) if [ -f "$log" ]; then cp -- "$log" "$report/server.log"; fi ;;
             *) echo "::warning::.verify/server.log leads out of the checkout, to $log: not kept" ;;
           esac
       # Before the upload, so nothing it started is left running to change the report meanwhile.
@@ -175,15 +178,21 @@ jobs:
         if: always()
         run: node .claude/skills/verify/atlas-verify.mjs down
       # Only regular files go up: anything else in the folder (a symlink, say) is removed and named.
+      # The upload runs only when this step has found the folder itself a real one.
       - name: Check the report holds only regular files
+        id: report
         if: always()
         run: |
           report="$RUNNER_TEMP/side-by-side-report"
-          [ -d "$report" ] && [ ! -L "$report" ] || exit 0
+          if [ -L "$report" ] || [ ! -d "$report" ]; then
+            echo "::warning::$report is not a folder this run made: no report uploaded"
+            exit 0
+          fi
           find "$report" -mindepth 1 ! -type f -prune -printf '::warning::not uploaded, not a regular file: %P\n' \
             -exec rm -rf -- {} +
+          echo "checked=yes" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.report.outputs.checked == 'yes'
         with:
           name: side-by-side-report
           # The folder's files at its top, so the artifact keeps short paths a download can write back.
