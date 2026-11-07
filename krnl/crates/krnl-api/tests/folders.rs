@@ -4,10 +4,9 @@
 //! row and a grant), agents as an agent's first check-in does (a member on its device's key and a grant), and
 //! rows the core cannot make yet (pages) are put in the store as `docs.create` would make them.
 //!
-//! 13 of the 21 cases are ported; parts of a case that need a module the core does not have yet are left out
+//! 14 of the 21 cases are ported; parts of a case that need a module the core does not have yet are left out
 //! where they stand, saying so. Skipped:
 //! - folders.test.ts "agents list folders and file things into them": the agent API (T5).
-//! - folders.test.ts "a database filed in a folder is listed there": no Databases table yet.
 //! - folders.security.test.ts "an agent outside a folder is kept out by every route": the agent API, runs and
 //!   boards (T4, T5).
 //! - "run results land only where the issue could be seen": runs and `reportChannel` (T4).
@@ -230,6 +229,33 @@ impl World {
             d["folderId"] = json!(f);
         }
         self.l.put(Table::Docs, d)
+    }
+
+    /// A database as `databases.create` makes one (the core has no databases:create yet).
+    fn database(&self, by: &str, project: &str, folder: Option<&str>, name: &str) -> String {
+        let mut d = json!({ "workspaceId": self.ws, "projectId": project, "name": name, "description": "",
+                            "properties": [{ "id": "title", "name": "Name", "type": "title" }], "rowCount": 0,
+                            "nextSequence": 1, "createdBy": by, "archived": false });
+        if let Some(f) = folder {
+            d["folderId"] = json!(f);
+        }
+        self.l.put(Table::Databases, d)
+    }
+
+    /// A row of a database and its page, as `databases.addRow` makes them.
+    fn row_page(&self, by: &str, database: &str, title: &str) -> String {
+        let row = self.l.put(
+            Table::DatabaseRows,
+            json!({ "workspaceId": self.ws, "databaseId": database, "sequence": 1, "values": {}, "createdBy": by,
+                    "archived": false }),
+        );
+        let page = self.l.put(
+            Table::Docs,
+            json!({ "workspaceId": self.ws, "projectId": self.res, "title": title, "markdown": "", "createdBy": by,
+                    "updatedBy": by, "updatedAt": now(), "archived": false, "databaseRowId": row }),
+        );
+        self.l.app.store.write(|w| w.patch(Table::DatabaseRows, &row, doc(json!({ "pageId": page })))).unwrap();
+        page
     }
 
     fn get(&self, who: &Identity) -> Value {
@@ -550,16 +576,91 @@ fn a_folder_lists_its_pages_with_their_type_status_and_update_time() {
     let p = &w.priya;
     let folder = w.make(p, &w.res, None, "Playbooks");
     let page = w.page(&w.priya_id, &w.res, None, Some(&folder), "Bounce handling");
-    // TS also files a database and lists its row count: the store has no Databases table yet.
+    let database = w.database(&w.priya_id, &w.res, Some(&folder), "Leads");
     let inside: Vec<Value> =
         w.contents(p).as_array().unwrap().iter().filter(|i| i["folderId"] == folder.as_str()).cloned().collect();
-    assert_eq!(inside.len(), 1);
+    assert_eq!(inside.len(), 2);
     let listed = &inside[0];
     assert_eq!(
         (&listed["kind"], &listed["id"], &listed["docType"], &listed["status"], &listed["title"]),
         (&json!("doc"), &json!(page), &json!("note"), &json!("draft"), &json!("Bounce handling"))
     );
     assert!(listed["updatedAt"].is_number(), "{listed}");
+    assert_eq!(
+        inside[1],
+        json!({ "kind": "database", "id": database, "folderId": folder, "title": "Leads", "rowCount": 0 })
+    );
+}
+
+/// folders.test.ts "a database filed in a folder is listed there, and moves up with the folder when it is
+/// deleted", and a member still reaching a row's page afterwards (KOB-461).
+#[test]
+fn a_database_filed_in_a_folder_is_listed_there_and_moves_up_with_the_folder_when_it_is_deleted() {
+    let w = world("database");
+    let p = &w.priya;
+    let folder = w.make(p, &w.res, None, "Pipeline");
+    let database = w.database(&w.priya_id, &w.res, Some(&folder), "Leads");
+    let archived = w.database(&w.priya_id, &w.res, Some(&folder), "Old leads");
+    w.l.app.store.write(|tx| tx.patch(Table::Databases, &archived, doc(json!({ "archived": true })))).unwrap();
+    let page = w.row_page(&w.priya_id, &database, "Acme");
+    let databases_in = || -> Vec<Value> {
+        w.contents(p).as_array().unwrap().iter().filter(|i| i["kind"] == "database").cloned().collect()
+    };
+    let listed = databases_in();
+    assert_eq!(listed.len(), 1, "an archived database is not listed: {listed:?}");
+    assert_eq!(
+        (&listed[0]["id"], &listed[0]["folderId"], &listed[0]["title"]),
+        (&json!(database), &json!(folder), &json!("Leads"))
+    );
+    let reads_page = || w.l.q(p, "docs:get", json!({ "docId": page }))["doc"]["_id"] == page.as_str();
+    assert!(reads_page());
+
+    // The archived one is filed there too, so it moves up with the other.
+    assert_eq!(w.l.m(p, "folders:remove", json!({ "folderId": folder })), json!({ "moved": 2 }));
+    assert_eq!(databases_in(), Vec::<Value>::new());
+    assert_eq!(w.l.row(Table::Databases, &database).get("folderId"), None);
+    assert_eq!(w.l.row(Table::Databases, &archived).get("folderId"), None);
+    // A member still reaches the row's page, which is filed where its database is.
+    assert!(reads_page());
+}
+
+/// fileItem for a database (folders.ts:318): governed by the docs feature like its pages, and its row pages
+/// go where it goes. Not a case of its own in folders.test.ts (KOB-463).
+#[test]
+fn a_database_is_filed_like_a_page_and_its_row_pages_go_with_it() {
+    let w = world("file-database");
+    let (o, p) = (&w.rohit, &w.priya);
+    let open = w.make(o, &w.res, None, "Pipeline");
+    let closed = w.make(o, &w.res, None, "Owners only");
+    w.set_access(&closed, json!([w.rohit_id]));
+    let database = w.database(&w.priya_id, &w.res, None, "Leads");
+    let page = w.row_page(&w.priya_id, &database, "Acme");
+    let reads_page = || w.l.q(p, "docs:get", json!({ "docId": page })) != Value::Null;
+
+    w.file(p, "database", &database, Some(&open)).unwrap();
+    assert_eq!(w.l.row(Table::Databases, &database)["folderId"], open.as_str());
+    assert!(reads_page());
+    // A member cannot change who sees it, nor file it where she cannot see; an owner can, and its row page
+    // goes with it.
+    let shared = w.make(o, &w.res, None, "Shared");
+    w.set_access(&shared, json!([w.rohit_id, w.priya_id]));
+    let refused = |folder: &str| match w.file(p, "database", &database, Some(folder)) {
+        Err(AppError::App { message, .. }) => message,
+        other => panic!("not refused: {other:?}"),
+    };
+    assert_eq!(refused(&shared), ASK_AN_ADMIN);
+    assert_eq!(refused(&closed), "No such folder");
+    w.file(o, "database", &database, Some(&closed)).unwrap();
+    assert!(!reads_page());
+    w.file(o, "database", &database, None).unwrap();
+    assert_eq!(w.l.row(Table::Databases, &database).get("folderId"), None);
+    assert!(reads_page());
+    // An archived one is not there to file.
+    w.l.app.store.write(|tx| tx.patch(Table::Databases, &database, doc(json!({ "archived": true })))).unwrap();
+    match w.file(p, "database", &database, Some(&open)) {
+        Err(AppError::App { code, message }) => assert_eq!((code, message.as_str()), ("not_found", "No such database")),
+        other => panic!("not refused: {other:?}"),
+    }
 }
 
 #[test]
