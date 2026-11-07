@@ -11,6 +11,7 @@ mod caller;
 mod checklist;
 mod names;
 mod reads;
+mod runner;
 pub(crate) mod shapes;
 
 use krnl_core::access::{Viewer, Visible};
@@ -151,6 +152,9 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
+        "runner_poll" => Action::Write(runner::runner_poll),
+        "run_claim" => Action::Write(runner::run_claim),
+        "run_update" => Action::Write(runner::run_update),
         _ => {
             let at = ACTIONS.iter().position(|a| *a == name)?;
             Action::Unported(UNPORTED[at])
