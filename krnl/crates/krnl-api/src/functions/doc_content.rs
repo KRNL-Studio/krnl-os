@@ -80,7 +80,8 @@ pub(crate) fn live_content(r: &Read, doc_id: &str) -> AppResult<Option<Live>> {
     let mut updates = Vec::with_capacity(rows.len());
     let mut version = 0i64;
     for row in &rows {
-        let text = row.get("update").and_then(Value::as_str).ok_or_else(|| broken(doc_id, "a row without an update"))?;
+        let text =
+            row.get("update").and_then(Value::as_str).ok_or_else(|| broken(doc_id, "a row without an update"))?;
         updates.push(engine.decode(text).map_err(|e| broken(doc_id, e))?);
         version += steps_of(doc_id, row)?;
     }
