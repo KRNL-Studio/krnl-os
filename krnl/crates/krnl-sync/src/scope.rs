@@ -1,0 +1,106 @@
+//! Which key a row's changes are sealed under. KOB-18 keys a scope by where (the workspace, a
+//! project, a restricted folder) and by kind (chat, issues, docs, boards), because grants are per
+//! kind and per place. The draft has one place, the workspace, and the kinds its tables need.
+
+use krnl_core::Table;
+use krnl_identity::Role;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Debug)]
+pub enum Scope {
+    /// The workspace's structure: projects, folders, views, members.
+    Workspace,
+    Chat,
+    Issues,
+    Docs,
+}
+
+impl Scope {
+    pub const ALL: [Scope; 4] = [Scope::Workspace, Scope::Chat, Scope::Issues, Scope::Docs];
+
+    /// The scope a table's rows sync in, or None for a table sync never sends: a device's own
+    /// records (its API keys, errors, live sessions, scheduled work, agent status). A new table
+    /// fails to build here until someone decides which it is.
+    pub fn of(table: Table) -> Option<Scope> {
+        match table {
+            Table::Issues | Table::IssueActivity | Table::IssueDescriptions | Table::IssueViews | Table::RunIssues => {
+                Some(Scope::Issues)
+            }
+            Table::Channels | Table::Messages => Some(Scope::Chat),
+            // Pages, their history and content, and databases, which live in pages.
+            Table::DatabaseChanges
+            | Table::DatabaseComments
+            | Table::DatabaseConfirmations
+            | Table::DatabaseRelationEdges
+            | Table::DatabaseRows
+            | Table::DatabaseViews
+            | Table::Databases
+            | Table::DocEdits
+            | Table::DocLinks
+            | Table::DocMedia
+            | Table::DocRevisions
+            | Table::DocUpdates
+            | Table::Docs => Some(Scope::Docs),
+            // A stored file's row. Its bytes (`fileChunks`) do not travel yet: KOB-349.
+            Table::Storage => Some(Scope::Workspace),
+            Table::AgentSessions
+            | Table::Grants
+            | Table::Members
+            | Table::Projects
+            | Table::RoomCodes
+            | Table::RunRefusals
+            | Table::Runs
+            | Table::Users
+            | Table::Workspaces
+            | Table::Folders => Some(Scope::Workspace),
+            // A device's own records and keys: its API keys and the codes that make them, OAuth
+            // connections to this device, errors, live sessions, scheduled work, agent status, and
+            // who it signs in as (KOB-299).
+            Table::ApiKeys
+            | Table::AgentStatus
+            | Table::ClientErrors
+            | Table::DeviceSignIns
+            | Table::ErrorDigests
+            | Table::LiveSessions
+            | Table::McpGrants
+            | Table::McpTokens
+            // Each is for one person, and every member's device opens the workspace's scopes
+            // (review-309). A person hears on their own devices once places are scopes: KOB-445.
+            | Table::Notifications
+            | Table::Pairings
+            | Table::RetiredKeys
+            | Table::ScheduledFunctions => None,
+            // A person's own transcripts, private to the `userId` each row names. Every member's
+            // device opens the workspace's scopes, so these stay on the device until a scope of
+            // one person's own exists.
+            Table::HistoryItems | Table::HistoryMessages | Table::HistoryNodes | Table::HistorySessions => None,
+        }
+    }
+
+    /// The name of this scope's stream of a device's batches, as the membership log's removal cuts
+    /// name it.
+    pub fn stream(self) -> Vec<u8> {
+        postcard::to_stdvec(&self).expect("serialises")
+    }
+
+    /// Whether someone with `role` may write in this scope. Until places and grants are scopes
+    /// (build item 5), a guest writes nowhere: nothing yet says where they may.
+    pub fn may_write(self, role: Role) -> bool {
+        !matches!(role, Role::Guest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table whose rows stay on their device (krnl-store never logs their changes) is in no scope,
+    /// so sync never seals or takes one: who a device signs in as, and what it has scheduled.
+    #[test]
+    fn a_table_that_stays_on_its_device_is_in_no_scope() {
+        for table in Table::ALL.into_iter().filter(|t| t.is_local()) {
+            assert_eq!(Scope::of(table), None, "{}", table.name());
+        }
+        assert_eq!(Scope::of(Table::DeviceSignIns), None);
+    }
+}

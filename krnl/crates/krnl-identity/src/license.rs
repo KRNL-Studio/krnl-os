@@ -59,7 +59,7 @@ mod tests {
         let device = DeviceKeys::from_root(DeviceRoot::from_bytes([7; 32]));
         let card = SignedCard::new(&device, owner.id(), "laptop");
         let terms = LicenseTerms { workspace: None, owner: owner.id(), seats: 10, ends_ms: 1_800_000_000_000 };
-        let g = genesis("KRNL", &owner, "Rohit", card.clone(), 0, Some(License::issue(&terms, &license_key)));
+        let g = genesis("KRNL", &owner, "Rohit", card.clone(), 0, Some(License::issue(&terms, &license_key)), None);
         let ws = WorkspaceId(g.hash());
         let more = LicenseTerms { workspace: Some(ws), seats: 20, ..terms.clone() };
         let invite_key = SignSecret::from_seed(&[44; 32]).public();
@@ -80,7 +80,7 @@ mod tests {
         assert!(state.refused.is_empty(), "{:?}", state.refused);
 
         let (owner, _) = UserKeys::create();
-        let bare = genesis("KRNL", &owner, "Rohit", SignedCard::new(&device, owner.id(), "laptop"), 0, None);
+        let bare = genesis("KRNL", &owner, "Rohit", SignedCard::new(&device, owner.id(), "laptop"), 0, None, None);
         let state = replay(&WorkspaceId(bare.hash()), &[bare]).unwrap();
         assert!(state.license.is_none() && state.member(&owner.id()).is_some(), "no license refuses nothing");
     }

@@ -51,6 +51,7 @@ mod folders;
 mod history;
 mod history_web;
 mod knowledge;
+mod knowledge_transport;
 mod many;
 mod mcp_oauth;
 mod notify;
