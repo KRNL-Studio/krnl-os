@@ -39,14 +39,22 @@ fn per_key_field(table: Table, field: &str) -> Option<&str> {
     merged_per_key(table, whole).then_some(whole)
 }
 
-/// One field set (or removed, when `value` is None) on one row.
+/// One field set (or removed, when `value` is None) on one row. Written as JSON, a removal leaves
+/// `value` out and a null is written as null, so a cell set to null stays a null on every device
+/// and never reads back as a removal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Op {
     pub hlc: String,
     pub table: u32,
     pub id: String,
     pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub value: Option<Value>,
+}
+
+/// A `value` that is there, null included, is a value.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 impl Op {
@@ -120,9 +128,12 @@ impl<'c> Write<'c> {
         Ok(changed)
     }
 
-    /// Set a field merged per key to what its logged changes make it, whatever order they came in:
-    /// the newest change of the whole field, then, for each key, its newest change after that one.
-    /// Returns whether the row changed.
+    /// Set a field merged per key to what its logged changes make it, whatever order they came in.
+    /// Only a whole change to something that is not an object (a removal, say) clears the keys
+    /// before it. A whole change to an object sets the keys it holds and no others, so a device
+    /// that writes a cell before the row's other cells reach it never clears them. After the newest
+    /// clearing change, each key takes its newest change; with none, the field is what that
+    /// clearing change made it. Returns whether the row changed.
     fn settle_per_key(&self, table: Table, id: &str, field: &str) -> Result<bool> {
         let lo = key_field(field, "");
         // Every key's name sorts between `field.` and `field/`, so the change log's index finds them.
@@ -135,30 +146,38 @@ impl<'c> Write<'c> {
             .query_map(rusqlite::params![id, field, lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let parse = |v: &Option<String>| v.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok());
-        let whole = changes.iter().filter(|(_, f, _)| f == field).max_by(|a, b| a.0.cmp(&b.0));
-        let since = whole.map_or("", |(hlc, _, _)| hlc.as_str());
-        let mut keys: std::collections::BTreeMap<&str, (&str, &Option<String>)> = Default::default();
-        for (hlc, f, v) in &changes {
-            let Some(key) = f.strip_prefix(lo.as_str()) else { continue };
-            if hlc.as_str() > since && keys.get(key).is_none_or(|(h, _)| *h < hlc.as_str()) {
-                keys.insert(key, (hlc, v));
+        let changes: Vec<(&str, &str, Option<Value>)> =
+            changes.iter().map(|(hlc, f, v)| (hlc.as_str(), f.as_str(), parse(v))).collect();
+        let clearing = changes
+            .iter()
+            .filter(|(_, f, v)| *f == field && !matches!(v, Some(Value::Object(_))))
+            .max_by_key(|(hlc, _, _)| *hlc);
+        let since = clearing.map_or("", |(hlc, _, _)| *hlc);
+        // Each key's newest change after the clearing one: a change of the key itself, or a whole
+        // change to an object that holds it.
+        let mut keys: std::collections::BTreeMap<&str, (&str, Option<&Value>)> = Default::default();
+        let mut object = false;
+        for (hlc, f, v) in changes.iter().filter(|(hlc, _, _)| *hlc > since) {
+            let mut take = |key, v| {
+                if keys.get(key).is_none_or(|(h, _)| h < hlc) {
+                    keys.insert(key, (*hlc, v));
+                }
+            };
+            if let Some(key) = f.strip_prefix(lo.as_str()) {
+                object = true;
+                take(key, v.as_ref());
+            } else if let Some(Value::Object(cells)) = v {
+                object = true;
+                for (key, v) in cells {
+                    take(key.as_str(), Some(v));
+                }
             }
         }
-        let base = whole.and_then(|(_, _, v)| parse(v));
-        let value = if keys.is_empty() {
-            base
-        } else {
-            let mut cells = match base {
-                Some(Value::Object(cells)) => cells,
-                _ => serde_json::Map::new(),
-            };
-            for (key, (_, v)) in keys {
-                match parse(v) {
-                    Some(v) => cells.insert(key.to_owned(), v),
-                    None => cells.remove(key),
-                };
-            }
+        let value = if object {
+            let cells = keys.into_iter().filter_map(|(key, (_, v))| Some((key.to_owned(), v?.clone()))).collect();
             Some(Value::Object(cells))
+        } else {
+            clearing.and_then(|(_, _, v)| v.clone())
         };
         let now = self.read_untracked(table, id)?.and_then(|mut d| d.remove(field));
         if now == value {
@@ -433,10 +452,11 @@ mod tests {
         assert_eq!(row_values(&b, &id), Some(json!({"status": "open"})));
     }
 
-    /// A whole values change (as an import writes one) and later changes of single cells settle the
-    /// same whatever order they arrive in: the whole value first, then each cell changed after it.
+    /// A whole values change (as an import writes one), a removal of the whole field, and changes
+    /// of single cells settle the same whatever order they arrive in. A whole change to an object
+    /// sets the cells it holds; only the removal clears the cells before it.
     #[test]
-    fn a_whole_values_change_and_cell_changes_settle_the_same_in_any_order() {
+    fn whole_values_changes_and_cell_changes_settle_the_same_in_any_order() {
         let id = krnl_core::new_id(Table::DatabaseRows);
         let op = |millis: u64, field: &str, value: Option<Value>| Op {
             hlc: krnl_core::Hlc { millis, counter: 0, device: 0xabc }.encode(),
@@ -447,13 +467,16 @@ mod tests {
         };
         let ops = [
             op(1, "_creationTime", Some(json!(1))),
-            op(2, "values", Some(json!({"title": "old", "amount": 1}))),
-            op(3, "values.title", Some(json!("before the import"))),
-            op(4, "values", Some(json!({"title": "imported", "amount": 2}))),
-            op(5, "values.amount", None),
-            op(6, "values.total", Some(json!(9))),
+            op(2, "values", Some(json!({"title": "old", "amount": 1, "gone": true}))),
+            op(3, "values", None),
+            op(4, "values.title", Some(json!("before the import"))),
+            op(5, "values", Some(json!({"title": "imported", "amount": 2}))),
+            op(6, "values.amount", None),
+            op(7, "values.total", Some(json!(9))),
+            op(8, "values", Some(json!({}))),
         ];
-        let orders: [[usize; 6]; 4] = [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [0, 4, 2, 5, 3, 1], [3, 5, 0, 1, 4, 2]];
+        let orders: [[usize; 8]; 4] =
+            [[0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [0, 4, 2, 7, 5, 3, 6, 1], [3, 5, 0, 7, 1, 6, 4, 2]];
         for order in orders {
             let store = Store::open(&temp_db("cells-order"), &[7u8; 32]).unwrap();
             for i in order {
@@ -461,5 +484,54 @@ mod tests {
             }
             assert_eq!(row_values(&store, &id), Some(json!({"title": "imported", "total": 9})), "{order:?}");
         }
+    }
+
+    /// A device that holds a row but none of its cells yet writes one cell (a refresh, say). The
+    /// cells another device wrote earlier still count once they arrive (review-327).
+    #[test]
+    fn a_cell_written_before_the_others_arrive_keeps_them() {
+        let a = Store::open(&temp_db("early-a"), &[5u8; 32]).unwrap();
+        let b = Store::open(&temp_db("early-b"), &[6u8; 32]).unwrap();
+        let id =
+            a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"title": "Acme"}, "order": 1})))).unwrap();
+        let (ops, _) = a.ops_since(0, 1000).unwrap();
+        let (cells, rest): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(|op| op.field.starts_with("values"));
+        b.write(|w| w.apply(&rest)).unwrap();
+        assert_eq!(row_values(&b, &id), None);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        b.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values": {"total": 5}})))).unwrap();
+        b.write(|w| w.apply(&cells)).unwrap();
+        sync(&b, &a);
+        for device in [&a, &b] {
+            assert_eq!(row_values(device, &id), Some(json!({"title": "Acme", "total": 5})));
+        }
+    }
+
+    /// A cell set to null travels as a null, not as its removal, however the change is carried:
+    /// sync seals changes as JSON (review-327).
+    #[test]
+    fn a_null_cell_stays_a_null_after_travelling_as_json() {
+        let a = Store::open(&temp_db("null-a"), &[5u8; 32]).unwrap();
+        let b = Store::open(&temp_db("null-b"), &[6u8; 32]).unwrap();
+        let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"amount": 1}})))).unwrap();
+        a.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values": {"amount": null}})))).unwrap();
+        let (ops, _) = a.ops_since(0, 1000).unwrap();
+        let carried: Vec<Op> = serde_json::from_slice(&serde_json::to_vec(&ops).unwrap()).unwrap();
+        assert_eq!(carried, ops);
+        b.write(|w| w.apply(&carried)).unwrap();
+        assert_eq!(row_values(&a, &id), Some(json!({"amount": null})));
+        assert_eq!(row_values(&b, &id), row_values(&a, &id));
+    }
+
+    /// A row may not have a field the change log would read as one of its cells.
+    #[test]
+    fn a_field_named_like_a_cell_is_refused() {
+        let a = Store::open(&temp_db("cell-name"), &[5u8; 32]).unwrap();
+        assert!(a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values.title": "x"})))).is_err());
+        let id = a.write(|w| w.insert(Table::DatabaseRows, obj(json!({"values": {"title": "Acme"}})))).unwrap();
+        assert!(a.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values.title": "x"})))).is_err());
+        assert_eq!(row_values(&a, &id), Some(json!({"title": "Acme"})));
+        // Other tables keep any field name they had.
+        a.write(|w| w.insert(Table::Issues, obj(json!({"values.title": "x"})))).unwrap();
     }
 }
