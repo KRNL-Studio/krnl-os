@@ -85,7 +85,6 @@ pub(crate) fn session_for(r: &Read, viewer: &Viewer, agent_id: &str, n: About) -
 /// `mayPush`: whether an item's sender may push into the device owner's running sessions (KOB-15):
 /// the owner, the owner's own agents, or someone the owner turned push on for. Anyone else's items
 /// wait in the inbox.
-#[allow(dead_code, reason = "T4's workQueue port (lib/workQueueState.ts) is its first caller")]
 pub(crate) fn may_push(r: &Read, key: &Doc, actor_id: Option<&str>) -> AppResult<bool> {
     let Some(actor_id) = given(actor_id) else { return Ok(false) };
     let pushed = key.get("runSettings").and_then(|s| s.get("push")).and_then(Value::as_array);

@@ -187,10 +187,30 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
             Err(e) => Err(reply_of(AppError::Internal(e))),
         }
     };
-    if d.session.is_some() {
-        // T4's liveSessions table is not in the store yet.
-        return Ok(reply_of(AppError::Unported("liveSessions:seen")));
-    }
+    let session_id = if let Some(session) = &d.session {
+        let nobody = nobody();
+        let ctx = Ctx::new(app, &nobody);
+        let ran = app.store.write_tracked(|w| {
+            super::live_sessions::seen(&ctx, w, token_hash, d.agent, session).map_err(anyhow::Error::from)
+        });
+        let (session_id, writes) = match ran {
+            Ok(done) => done,
+            Err(e) => {
+                return Ok(reply_of(match e.downcast::<AppError>() {
+                    Ok(app) => app,
+                    Err(other) => AppError::Internal(other),
+                }));
+            }
+        };
+        // Open windows hear of what the agent changed, as they hear of a person's changes.
+        match app.store.read(|r| app.topics.deps(r, &writes, None)) {
+            Ok(topics) => app.hub.changed(&topics),
+            Err(e) => tracing::error!("agent API: announcing {action}: {e:#}"),
+        }
+        session_id
+    } else {
+        None
+    };
     if action == "db_import_sheet" {
         take(Limit::AgentWrite, token_hash, false)?;
         read_only_refusal()?;
@@ -237,7 +257,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     // is given back when the change does not happen.
     let limit = if action == "runner_poll" { Limit::RunnerPoll } else { Limit::AgentWrite };
     let took = Cell::new(false);
-    let call = Call { token_hash, agent: d.agent, action, args: d.args, session_id: None };
+    let call = Call { token_hash, agent: d.agent, action, args: d.args, session_id: session_id.as_deref() };
     let ran = app.store.write_tracked(|w| {
         let budget = || match agent_limits::limit(limit, token_hash) {
             Ok(()) => {

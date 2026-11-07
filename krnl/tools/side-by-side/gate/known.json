@@ -2,12 +2,11 @@
   "_": "Calls the side-by-side job (.github/workflows/side-by-side.yml) lets differ, each under the KOB issue that clears it; gate.mjs explains the rules. Any other call that differs fails the job, and so does a listed call that answers the same: the change that makes it match removes it here. The list only shrinks by default: a pull request that adds a call lists it in its description with the reason, and needs the coordinator's OK. A call is its script, its function, and which call of that function it is in that script.",
   "known": {
     "KOB-181": {
-      "why": "Agent keys are in the core now (#283), and every call that differed for want of them matches. These still differ, in T4's and T5's scripts: agentLive:feed gives each event an \"at\" time a few milliseconds apart on each side; agentLive:sessionPush and agentApi:runner_poll are unported; runLimits:devices and runLimits:availability leave out the codex@rog agent, as members:mentionable does under KOB-361.",
+      "why": "Agent keys are in the core now (#283), and every call that differed for want of them matches. These still differ, in T4's and T5's scripts: agentLive:feed gives each event an \"at\" time a few milliseconds apart on each side; agentApi:runner_poll is unported; runLimits:devices and runLimits:availability leave out the codex@rog agent, as members:mentionable does under KOB-361.",
       "calls": [
         "agentLive agentLive:feed #3",
         "agentLive agentLive:feed #4",
-        "agentLive agentLive:feed #5",
-        "agentLive agentLive:sessionPush #2"
+        "agentLive agentLive:feed #5"
       ]
     },
     "KOB-348": {

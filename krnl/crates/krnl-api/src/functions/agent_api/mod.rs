@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 
 pub use args::Args;
 pub(crate) use caller::read_agent_member;
-pub(crate) use caller::{agent_for, agent_key_label, existing_agent, read_only};
+pub(crate) use caller::{agent_for, agent_key_label, existing_agent, read_only, HEARTBEAT_MS};
 use caller::{caller_for, refuse, set_status, Status, RUNNER_ACTIONS};
 pub(crate) use shapes::template;
 
@@ -151,6 +151,7 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
+        "folders" => Action::Read(reads::folders),
         "runner_poll" => Action::Write(runner::runner_poll),
         "run_claim" => Action::Write(runner::run_claim),
         "run_update" => Action::Write(runner::run_update),

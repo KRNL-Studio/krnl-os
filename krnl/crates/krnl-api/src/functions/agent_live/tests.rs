@@ -1,7 +1,7 @@
 //! hub/convex/agentLive.ts's feed: the feed parts of the TypeScript tests that read it
 //! (agentApi.test.ts:134 is with the rest of that test in agent_api/tests.rs), and agentLive.ts's
-//! own rules. Rows the core has no function for yet (keys, folders, runs) are put in the store as
-//! today's functions write them, as the TypeScript tests do with `t.run`.
+//! own rules, with the sessionPush parts of sessionPush.test.ts. Setup for actions not yet ported
+//! is put in the store as today's functions write it, as the TypeScript tests do with `t.run`.
 
 use std::time::Duration;
 
@@ -9,9 +9,10 @@ use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
 use serde_json::{json, Value};
 
-use crate::functions::agent_api::tests::{sha256, World};
-use crate::functions::{self as f, Run};
-use crate::rpc::Ctx;
+use crate::functions::agent_api::tests::{sha256, Studio, World};
+use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply, Session};
+use crate::functions::{self as f, now_ms, Run};
+use crate::rpc::{Ctx, Identity};
 
 /// A live query, as a device's client calls it.
 fn live(w: &World, path: &str, args: Value) -> AppResult<Value> {
@@ -150,24 +151,164 @@ fn the_feed_reads_what_is_newer_in_the_project_named_with_long_texts_cut() {
     assert_eq!(ids(&from_zero)[0], before);
 }
 
-// agentLive.ts:85 sessionPush reads `liveSessions` by session, which comes with KOB-237. Until then the
-// key is still checked as today, and then it says it is not ported.
-#[test]
-fn session_push_checks_the_key_then_says_it_is_not_ported() {
-    let w = World::new("feed-push");
-    let s = w.studio("Atlas");
-    let (_, key) = w.key(&s, "Test device");
-    let token = w.raw_key("Test device");
-    w.ok(&key, "claude-code@rog", "checkin", json!({}));
-    let push = |token: &str| {
+const A: &str = "7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40";
+const B: &str = "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
+const AGENT: &str = "claude-code@rog";
+
+/// A check-in carrying the CLI's own session through the dispatcher.
+fn session_checkin(w: &World, key: &str, id: &str) -> Value {
+    let answer = dispatch(
+        &w.app,
+        &Dispatch {
+            token_hash: key,
+            agent: AGENT,
+            action: "checkin",
+            args: &json!({}),
+            arg_keys: Vec::new(),
+            grant_token_hash: None,
+            session: Some(Session { cli: "claude".into(), id: id.into(), cwd: None }),
+        },
+    );
+    let Reply::Result(value) = answer else { panic!("checkin: {answer:?}") };
+    value
+}
+
+struct Push {
+    w: World,
+    s: Studio,
+    key_id: String,
+    key: String,
+    token: String,
+    agent: String,
+    channel: String,
+}
+
+impl Push {
+    fn new() -> Self {
+        let w = World::new("session-push");
+        let s = w.studio("KRNL");
+        let project = w.project(&s, "Push");
+        let (key_id, key) = w.key(&s, "ROG");
+        let token = w.raw_key("ROG");
+        session_checkin(&w, &key, A);
+        session_checkin(&w, &key, B);
+        let agent = w.member(&s, AGENT);
+        let channel = w.channel(&s, Some(&project));
+        Self { w, s, key_id, key, token, agent, channel }
+    }
+
+    fn pushed(&self, id: &str, since: f64) -> Value {
         live(
-            &w,
+            &self.w,
             "agentLive:sessionPush",
-            json!({ "token": token, "agent": "claude-code@rog", "session": "A", "since": 0 }),
+            json!({ "token": self.token, "agent": AGENT, "session": id, "since": since }),
         )
-    };
-    assert_eq!(refusal(push("atlas_wrong")), ("unauthorized".to_owned(), "That key is not valid".to_owned()));
-    assert!(matches!(push(&token), Err(AppError::Unported(what)) if what.starts_with("agentLive:sessionPush")));
+        .unwrap()
+    }
+
+    fn say(&self, text: &str) -> String {
+        self.w.send(&self.s, &self.channel, &format!("<@{}>#7f3a {text}", self.agent), &[&self.agent])
+    }
+}
+
+fn previews(pushed: &Value) -> Vec<&str> {
+    pushed.as_array().unwrap().iter().map(|n| n["preview"].as_str().unwrap()).collect()
+}
+
+// TS: sessionPush.test.ts:48
+#[test]
+fn the_owners_message_is_pushed_only_into_its_named_session_and_a_shared_mention_pushes_nowhere() {
+    let p = Push::new();
+    p.say("rebase onto main, please");
+    assert_eq!(previews(&p.pushed(A, 0.0)), ["@claude-code@rog#7f3a rebase onto main, please"]);
+    assert_eq!(p.pushed(B, 0.0), json!([]));
+    // A mention of the agent as a whole is shared: it waits for check-in, and pushes nowhere.
+    p.w.send(&p.s, &p.channel, &format!("<@{}> anyone free?", p.agent), &[&p.agent]);
+    assert_eq!(p.pushed(A, 0.0).as_array().unwrap().len(), 1);
+    assert_eq!(p.pushed(B, 0.0), json!([]));
+}
+
+// TS: sessionPush.test.ts:62. runLimits.update stores its settings on the key as runSettings.
+#[test]
+fn another_persons_message_waits_in_the_inbox_until_the_owner_lets_them_push() {
+    let p = Push::new();
+    let user = p.w.put(Table::Users, json!({ "tokenIdentifier": "local|priya", "name": "Priya" }));
+    let priya = p.w.put(
+        Table::Members,
+        json!({ "workspaceId": p.s.ws, "userId": user, "kind": "human", "name": "Priya", "role": "member" }),
+    );
+    // rooms.enter gives a member a workspace-wide grant.
+    p.w.put(
+        Table::Grants,
+        json!({ "workspaceId": p.s.ws, "memberId": priya, "perms": crate::access::Perms::ALL_EDIT }),
+    );
+    let identity = Identity { token_identifier: "local|priya".into(), name: "Priya".into(), email: String::new() };
+    p.w.ui_as(
+        &identity,
+        "messages:send",
+        json!({ "channelId": p.channel, "body": format!("<@{}>#7f3a can you look at my branch?", p.agent) }),
+    )
+    .unwrap();
+    assert_eq!(p.pushed(A, 0.0), json!([]));
+    // It is still in the session's inbox.
+    let checkin = session_checkin(&p.w, &p.key, A);
+    let waiting = checkin["waiting"].as_array().unwrap();
+    assert_eq!(waiting.iter().map(|n| n["for"].as_str().unwrap()).collect::<Vec<_>>(), ["this session"]);
+    p.w.patch(Table::ApiKeys, &p.key_id, json!({ "runSettings": { "push": [priya] } }));
+    assert_eq!(previews(&p.pushed(A, 0.0)), ["@claude-code@rog#7f3a can you look at my branch?"]);
+}
+
+// TS: sessionPush.test.ts:80
+#[test]
+fn the_owners_agent_can_push_a_message_into_its_sibling_session() {
+    let p = Push::new();
+    let message = p.say("the migration is merged");
+    let notice =
+        p.w.first(Table::Notifications, &[("messageId", json!(message)), ("recipientId", json!(p.agent))]).unwrap();
+    let other = p.w.first(Table::LiveSessions, &[("agentId", json!(p.agent)), ("cliSessionId", json!(B))]).unwrap();
+    // agentApi:post is not ported yet. The mention has routed through messages:send; set its sender
+    // fields as postMessage writes a sibling session's message and notify writes its notice.
+    p.w.patch(Table::Messages, &message, json!({ "authorId": p.agent, "sessionId": other["_id"] }));
+    p.w.patch(Table::Notifications, notice["_id"].as_str().unwrap(), json!({ "actorId": p.agent }));
+    assert_eq!(previews(&p.pushed(A, 0.0)), ["@claude-code@rog#7f3a the migration is merged"]);
+    assert_eq!(p.pushed(B, 0.0), json!([]));
+}
+
+// TS: sessionPush.test.ts:86. agentApi:done is unported; its doneAt patch is put in directly.
+#[test]
+fn only_new_undone_items_are_pushed_and_the_device_key_is_required() {
+    let p = Push::new();
+    p.say("first");
+    let first = p.pushed(A, 0.0)[0].clone();
+    std::thread::sleep(Duration::from_millis(2));
+    p.say("second");
+    assert_eq!(previews(&p.pushed(A, first["at"].as_f64().unwrap())), ["@claude-code@rog#7f3a second"]);
+    p.w.patch(Table::Notifications, first["id"].as_str().unwrap(), json!({ "doneAt": now_ms() }));
+    assert_eq!(previews(&p.pushed(A, 0.0)), ["@claude-code@rog#7f3a second"]);
+    let wrong = live(
+        &p.w,
+        "agentLive:sessionPush",
+        json!({ "token": "atlas_wrong", "agent": AGENT, "session": A, "since": 0 }),
+    );
+    assert_eq!(refusal(wrong), ("unauthorized".to_owned(), "That key is not valid".to_owned()));
+}
+
+// TS: sessionPush.test.ts:131, for sessionPush. session_waiting is a separate action.
+#[test]
+fn an_item_in_an_archived_channel_is_no_longer_pushed() {
+    let p = Push::new();
+    p.say("in a channel about to close");
+    assert_eq!(p.pushed(A, 0.0).as_array().unwrap().len(), 1);
+    p.w.patch(Table::Channels, &p.channel, json!({ "archivedAt": now_ms() }));
+    assert_eq!(p.pushed(A, 0.0), json!([]));
+}
+
+// TS: agentLive.ts:104 sessionPush
+#[test]
+fn a_session_id_the_agent_never_called_with_has_nothing_to_push() {
+    let p = Push::new();
+    p.say("for the known session");
+    assert_eq!(p.pushed("019a1801-50a0-7df2-89f5-c10200fb2e06", 0.0), json!([]));
 }
 
 // agentLive.ts:37 runnerWatch: the runner subscribes to it. Its work (runnerWork) comes with KOB-359;
