@@ -172,7 +172,7 @@ fn with_parent(f: &Doc, parent_id: Option<&str>) -> Doc {
 /// Refuses a change to a project's folders while docs, databases and boards move through it
 /// (lib/moves.ts `assertFoldersSettled`): a folder changed half way would leave what is still to
 /// move in the wrong one.
-fn folders_settled(r: &Read, project_id: &str) -> AppResult<()> {
+pub(super) fn folders_settled(r: &Read, project_id: &str) -> AppResult<()> {
     let project = r.get(Table::Projects, project_id)?;
     if project.is_some_and(|p| truthy(p.get("moving")) || truthy(p.get("movingIn"))) {
         return Err(AppError::app(
