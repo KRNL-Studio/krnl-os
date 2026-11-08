@@ -110,7 +110,7 @@ fn a_comment_tells_those_it_mentions_and_then_the_rest() {
     assert_eq!(kinds(&hers), ["mention"]);
     assert_eq!(hers[0]["preview"], "@Priya and @Sam, see @claude@mac's draft; not @someone");
     assert_eq!(kinds(&inbox(&w, &sam)), ["mention"]);
-    // The agent hears in its inbox; starting its run waits for agentHooks (KOB-329).
+    // The agent runs no runner, so it hears in its inbox only (lib/agentHooks.ts onAgentAddressed).
     let n = w.app.store.read(|r| r.count(krnl_core::Table::Notifications, &[("recipientId", json!(agent))])).unwrap();
     assert_eq!(n, 1);
 
