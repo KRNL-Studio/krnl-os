@@ -56,6 +56,14 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index databaseConfirmations_by_databaseId on databaseConfirmations",
             " (ix_databaseId_t, ix_databaseId_v, created, id)",
         ),
+    }, Migration {
+        name: "databases/002-templates",
+        // TS: hub/convex/schema.ts:199-206
+        sql: concat!(
+            "create table databaseTemplates (id text primary key, created real not null, doc text not null) without rowid;\n",
+            key!("databaseTemplates", "databaseId"),
+            "create index databaseTemplates_by_databaseId on databaseTemplates (ix_databaseId_t, ix_databaseId_v, created, id);\n",
+        ),
     }],
     indexes: &[
         Index::new(Table::Databases, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
@@ -64,6 +72,7 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::DatabaseRows, "by_databaseId", &["databaseId"]),
         Index::new(Table::DatabaseRows, "by_databaseId_and_parentId", &["databaseId", "parentId"]),
         Index::new(Table::DatabaseRows, "by_databaseId_and_sequence", &["databaseId", "sequence"]),
+        Index::new(Table::DatabaseTemplates, "by_databaseId", &["databaseId"]),
         Index::new(Table::DatabaseViews, "by_databaseId", &["databaseId"]),
         Index::new(Table::DatabaseChanges, "by_rowId", &["rowId"]),
         Index::new(Table::DatabaseChanges, "by_databaseId_and_batchId", &["databaseId", "batchId"]),

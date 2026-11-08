@@ -20,6 +20,17 @@ pub fn keys_in_order(raw: &[u8], path: &[&str]) -> Option<Vec<String>> {
     found
 }
 
+/// The keys of an object as an action run through `ctx.runAction` sees them: convexToJson sorts them
+/// as `<` compares strings (by UTF-16 code units), and the object made from them lists the array
+/// index keys first, smallest first. So the agent API names several unknown arguments in this order,
+/// not the order they were sent. TS: convex/values value.ts `convexToJsonInternal`
+pub fn keys_as_run<'k>(keys: impl IntoIterator<Item = &'k String>) -> Vec<String> {
+    let mut keys: Vec<String> = keys.into_iter().cloned().collect();
+    keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    keys.sort_by_key(|k| index_of(k).map_or((1, 0), |i| (0, i)));
+    keys
+}
+
 /// A key that is an array index: "0", or digits with no leading zero, below 2^32 - 1.
 fn index_of(key: &str) -> Option<u64> {
     let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) && (key == "0" || !key.starts_with('0'));
@@ -115,6 +126,14 @@ mod tests {
         // As node lists them.
         let raw = br#"{"b":1,"10":1,"a":1,"2":1,"01":1,"4294967295":1,"4294967294":1,"0":1}"#;
         assert_eq!(keys_in_order(raw, &[]).unwrap(), ["0", "2", "10", "4294967294", "b", "a", "01", "4294967295"]);
+    }
+
+    #[test]
+    fn keys_as_run_are_sorted_with_index_keys_first() {
+        let keys: Vec<String> =
+            ["text", "member", "id", "10", "b", "2", "01", "\u{ff61}", "\u{1f600}"].map(String::from).into();
+        // U+1F600 is the pair D83D DE00 in UTF-16, so it sorts before U+FF61, as JavaScript sorts it.
+        assert_eq!(keys_as_run(&keys), ["2", "10", "01", "b", "id", "member", "text", "\u{1f600}", "\u{ff61}"]);
     }
 
     #[test]

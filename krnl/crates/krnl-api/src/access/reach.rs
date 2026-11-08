@@ -156,9 +156,30 @@ impl Access<'_> {
             depth += 1;
         }
         if truthy(&top, "databaseTemplateId") {
-            // The store has no databaseTemplates table until database templates are ported
-            // (KOB-187), so no template is here, and TS's `!template` refuses the page.
-            return Err(AppError::app("not_found", "No such template page"));
+            // TS: lib/access.ts:570-575: a template page is filed where its database is.
+            let template =
+                self.r.get(Table::DatabaseTemplates, text(&top, "databaseTemplateId").unwrap_or_default())?;
+            let database = match &template {
+                Some(template) => self.r.get(Table::Databases, text(template, "databaseId").unwrap_or_default())?,
+                None => None,
+            };
+            let placed = match (&template, &database) {
+                (Some(template), Some(db)) => {
+                    text(template, "pageId") == text(&top, "_id")
+                        && !truthy(db, "archived")
+                        && text(db, "workspaceId") == text(doc, "workspaceId")
+                        // Not in TS: a page in another project cannot read past its database's (review-332).
+                        && text(db, "projectId") == text(doc, "projectId")
+                }
+                _ => false,
+            };
+            let Some(database) = database.filter(|_| placed) else {
+                return Err(AppError::app("not_found", "No such template page"));
+            };
+            return Ok(Place {
+                project_id: text(&database, "projectId").map(str::to_owned),
+                folder_id: text(&database, "folderId").map(str::to_owned),
+            });
         }
         if truthy(&top, "databaseRowId") {
             // A row's page is filed where its database is. TS: lib/access.ts:576

@@ -69,7 +69,8 @@ pub struct Dispatch<'a> {
     pub agent: &'a str,
     pub action: &'a str,
     pub args: &'a Value,
-    /// The keys of `args`, in the order they were sent, for a refusal that names several.
+    /// The keys of `args`, in the order the action sees them (`krnl_mcp::keys_as_run`), for a refusal
+    /// that names several.
     pub arg_keys: Vec<String>,
     /// The OAuth connection an agent acts through, when it does.
     pub grant_token_hash: Option<&'a str>,
@@ -415,11 +416,8 @@ async fn agent_route(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         return api_error(400, "bad_request", "session must be { cli: \"claude\" or \"codex\", id, cwd? }");
     };
     let args = b.get("args").filter(|a| !a.is_null()).cloned().unwrap_or_else(|| json!({}));
-    let arg_keys = if args.is_object() {
-        krnl_mcp::keys_in_order(text.as_bytes(), &["args"]).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    // http.ts hands the arguments on through ctx.runAction, which sorts their keys.
+    let arg_keys = args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
     let call = Owned {
         token_hash: sha256_hex(&token),
         agent: agent.and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -468,7 +466,7 @@ impl Agents {
             token_hash: token_hash.clone(),
             agent: agent.clone(),
             action: action.to_owned(),
-            arg_keys: args.keys().cloned().collect(),
+            arg_keys: krnl_mcp::keys_as_run(args.keys()),
             args: Value::Object(args),
             grant_token_hash: grant_token_hash.clone(),
             session: None,

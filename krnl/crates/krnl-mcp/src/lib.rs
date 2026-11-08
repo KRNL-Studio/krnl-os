@@ -16,5 +16,5 @@ mod order;
 mod protocol;
 
 pub use catalog::*;
-pub use order::keys_in_order;
+pub use order::{keys_as_run, keys_in_order};
 pub use protocol::*;
