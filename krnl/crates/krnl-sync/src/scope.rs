@@ -74,6 +74,10 @@ impl Scope {
             // device opens the workspace's scopes, so these stay on the device until a scope of
             // one person's own exists.
             Table::HistoryItems | Table::HistoryMessages | Table::HistoryNodes | Table::HistorySessions => None,
+            // The log of what this device deleted for good, and the job carrying each deletion on. The
+            // rows a deletion removes travel as deletes of their own; whether the log travels too waits
+            // for sync to decide who may delete what on another device (KOB-183).
+            Table::Deletions => None,
         }
     }
 

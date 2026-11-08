@@ -1,22 +1,380 @@
-//! The port of lib/agentHooks.ts, so far what the runner and the queue call: liveRunOf, onIssueOfAnother,
-//! batchLeft and tellLeft. cover and onAgentAddressed come with the mention hooks (KOB-329).
+//! The port of lib/agentHooks.ts: onAgentAddressed, which puts an agent to work when it is mentioned or given an
+//! issue, and what the runner and the queue call: liveRunOf, onIssueOfAnother, batchLeft and tellLeft. A batch of
+//! issues given at once (onAgentGivenIssues, cover) comes with issueBulk.ts, its only caller.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use krnl_core::access::Viewer;
+use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Write};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::js::{js_number, truthy};
+use super::agent_api::shapes::plain;
+use super::chat::note_reply;
+use super::folders::channel_within;
+use super::js::{js_len, js_number, js_number_text, js_trim, truthy};
 use super::notify::{notify, Notice};
-use super::runs::{anyone, comes_before, id, order_of, text};
-use super::str_of;
-use crate::access::{access, Feature, Level, Place};
+use super::people::mention_ids;
+use super::runs::{anyone, comes_before, id, order_of, summon, text, SummonArgs};
+use super::scan::take_visible;
+use super::session_route::may_push;
+use super::sessions::RESUME_QUIET_MS;
+use super::{fields, now_ms, str_of};
+use crate::access::{access, device_for, folders_of, lets, perms_for, unique, viewer_for, Feature, Level, Place};
 use crate::rpc::Ctx;
 
 // TS: hub/shared/bulk.ts:2
 const BULK_MAX: usize = 500;
+
+/// The longest prompt a waiting run grows to as more is added to it.
+// TS: hub/convex/lib/agentHooks.ts:152
+const JOINED_MAX: usize = 40_000;
+
+/// Where and how an agent was addressed (`onAgentAddressed`'s `a`, without `batch`).
+#[derive(Default)]
+pub(crate) struct Addressed<'a> {
+    pub agent: Option<&'a Doc>,
+    pub by: Option<&'a Doc>,
+    pub message_id: Option<&'a str>,
+    pub channel: Option<&'a Doc>,
+    pub root_id: Option<&'a str>,
+    pub issue_id: Option<&'a str>,
+    /// The comment on the issue that mentioned it, when it was one.
+    pub comment: Option<&'a str>,
+    /// The session the mention named, `@claude-code@rog#7f3a` (KOB-15).
+    pub session: Option<&'a str>,
+}
+
+/// An agent was mentioned or given an issue. Put it to work: if its device runs a runner (for a named agent, the
+/// device of the agent it runs as), it gets a queued run; otherwise the inbox item is the hand-off, read at its next
+/// check-in. Only people who may use agents here can set one going.
+// TS: hub/convex/lib/agentHooks.ts:20
+pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResult<()> {
+    let (Some(agent), Some(by)) = (a.agent, a.by) else { return Ok(()) };
+    // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off, and summon refuses
+    // a chain that has handed off too often (runs.ts, chainFor).
+    if id(by) == id(agent) {
+        return Ok(());
+    }
+    // An archived agent hears nothing new and starts nothing, wherever its name still comes up.
+    if truthy(agent.get("archivedAt")) {
+        return Ok(());
+    }
+    let issue = match a.issue_id {
+        Some(issue_id) => w.get(Table::Issues, issue_id)?,
+        None => None,
+    };
+    let project_id: Option<String> = a
+        .channel
+        .and_then(|c| text(c, "projectId"))
+        .or_else(|| issue.as_ref().and_then(|i| text(i, "projectId")))
+        .map(str::to_owned);
+    if perms_for(ctx, w, by, project_id.as_deref())?.agents < Level::Edit {
+        return Ok(());
+    }
+    // An agent that cannot see where it was addressed (a folder it is not in) is not handed the words. Whoever
+    // addressed it is the run's starter, so the run reaches no more than they can (lib/access.ts).
+    if let Some(place) = a.channel.or(issue.as_ref()) {
+        let folders = folders_of(ctx, w, str_of(agent, "workspaceId"))?;
+        if !lets(ctx, w, &folders, text(place, "folderId"), agent)? {
+            return Ok(());
+        }
+    }
+
+    // A named session that may still be open hears it there, pushed or at its next check-in, when its owner lets this
+    // sender push into it (lib/sessionRoute.ts): a run as well would do the same work twice. One that has ended is
+    // resumed by the run (runs.ts summon), for its owner only.
+    if let Some(session) = a.session {
+        if let Some(s) = w.get(Table::LiveSessions, session)? {
+            let device = if s.get("agentId") == Some(&json!(id(agent))) { device_for(ctx, w, agent)? } else { None };
+            if let Some(device) = device {
+                let last_seen = s.get("lastSeenAt").and_then(Value::as_f64).unwrap_or(f64::NAN);
+                if !s.contains_key("endedAt")
+                    && now_ms() - last_seen < RESUME_QUIET_MS
+                    && may_push(w, &device.key, Some(id(by)))?
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let host = agent.get("agent").and_then(|g| g.get("hostId")).filter(|h| !h.is_null()).cloned();
+    let runs_on = host.unwrap_or_else(|| json!(id(agent)));
+    let status = unique(w, Table::AgentStatus, &[("memberId", runs_on)])?;
+    if !status.is_some_and(|s| truthy(s.get("runner"))) {
+        return Ok(());
+    }
+
+    // What was said, and the prompt a new run would get.
+    let by_name = str_of(by, "name");
+    let mut prompt = String::new();
+    let mut said = String::new();
+    let mut fresh = false;
+    if let Some(message_id) = a.message_id {
+        let m = w.get(Table::Messages, message_id)?;
+        let mut names = HashMap::new();
+        let mentions = m.as_ref().and_then(|m| m.get("mentions")).and_then(Value::as_array);
+        for x in mentions.into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(member) = w.get(Table::Members, x)? {
+                names.insert(x.to_owned(), str_of(&member, "name").to_owned());
+            }
+        }
+        // "@agent /new …" starts the agent's conversation in this thread afresh (lib/sessions.ts).
+        let body = m.as_ref().map_or("", |m| str_of(m, "body"));
+        let restart = restart_at(body, id(agent));
+        fresh = restart.is_some();
+        let kept = match restart {
+            Some((end_of_mention, end)) => format!("{}{}", &body[..end_of_mention], &body[end..]),
+            None => body.to_owned(),
+        };
+        said = plain(&kept, &names);
+        let channel_name = a.channel.and_then(|c| text(c, "name")).unwrap_or("chat");
+        let root = a.root_id.unwrap_or("undefined");
+        prompt = format!(
+            "{by_name} wrote to you in #{channel_name} (thread {root}):\n\n{said}\n\nReply in that thread with post {{reply_to: \"{root}\"}}."
+        );
+    } else if let Some(issue) = &issue {
+        // TS reads `(await ctx.db.get('projects', issue.projectId))!`: an issue's project is always there.
+        let project = w
+            .get(Table::Projects, str_of(issue, "projectId"))?
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("TypeError: Cannot read properties of null")))?;
+        let number = issue.get("number").and_then(Value::as_f64).map_or_else(|| "undefined".into(), js_number_text);
+        let key = format!("{}-{number}", str_of(&project, "key"));
+        let title = str_of(issue, "title");
+        if let Some(comment) = a.comment {
+            let mut names = HashMap::new();
+            for raw in mention_ids(comment) {
+                if !is_id_of(&raw, Table::Members) {
+                    continue;
+                }
+                if let Some(x) = w.get(Table::Members, &raw)? {
+                    names.insert(raw, str_of(&x, "name").to_owned());
+                }
+            }
+            said = plain(comment, &names);
+            let description = issue.get("description").and_then(Value::as_str).unwrap_or("(no description)");
+            prompt = format!(
+                "{by_name} mentioned you in a comment on {key}: {title}\n\n{said}\n\nThe issue says:\n{description}\n\nReply with issue_comment {{id: \"{key}\"}}."
+            );
+        } else {
+            said = format!("{key}: {title}");
+            let description = issue.get("description").and_then(Value::as_str).unwrap_or("");
+            prompt = js_trim(&format!("{by_name} assigned you {key}: {title}\n\n{description}")).to_owned();
+        }
+    }
+
+    // One run at a time per agent per conversation. A mention while one waits to start joins it; one while it is
+    // running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
+    let issue_ids: Vec<&str> = a.issue_id.into_iter().collect();
+    let channel_id = a.channel.map(id);
+    let live = conversation_runs(w, id(agent), &issue_ids, a.root_id, channel_id)?;
+    // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their
+    // order.
+    let newest = |status: &str| {
+        live.iter().filter(|r| str_of(r, "status") == status).fold(None::<&Doc>, |best, r| match best {
+            Some(b) if !comes_before(b, r) => Some(b),
+            _ => Some(r),
+        })
+    };
+    let waiting = newest("queued");
+    let running = newest("running");
+    // Words join a waiting run only about its own issue or thread. A run about several issues is seen by its first
+    // one's folder, and words about another of them would stay there after that one moved out of sight; so a batch
+    // never joins one either. Those get a run of their own, which waits, and a run never starts while an older one of
+    // its agent is on one of its issues (stillBehind, agentApi.ts), however many runs there are.
+    let queued = waiting.filter(|q| a.issue_id.is_none_or(|i| text(q, "issueId") == Some(i)));
+    let heard = |run_id: &str, preview: &str| {
+        let notice = Notice {
+            workspace_id: str_of(by, "workspaceId").to_owned(),
+            kind: "run",
+            actor_id: Some(id(agent).to_owned()),
+            title: format!("{} has your message", str_of(agent, "name")),
+            preview: Some(preview.to_owned()),
+            run_id: Some(run_id.to_owned()),
+            issue_id: a.issue_id.map(str::to_owned),
+            channel_id: channel_id.map(str::to_owned),
+            message_id: a.message_id.map(str::to_owned),
+            ..Notice::default()
+        };
+        notify(w, &viewer_for(by), id(by), notice)
+    };
+    if let Some(queued) = queued {
+        // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
+        let was = str_of(queued, "prompt");
+        let joined = if !said.is_empty() && !was.ends_with(said.as_str()) {
+            format!("{was}\n\n{by_name} added:\n\n{said}")
+        } else {
+            was.to_owned()
+        };
+        if js_len(&joined) <= JOINED_MAX {
+            if joined != was {
+                w.patch(Table::Runs, id(queued), fields(json!({ "prompt": joined })))?;
+            }
+            return heard(id(queued), "It was added to the run waiting to start.");
+        }
+    }
+    if prompt.is_empty() {
+        return Ok(());
+    }
+    // It waits for the run before it in this conversation: the one waiting, or the one running.
+    let result = summon(
+        ctx,
+        w,
+        by,
+        &SummonArgs {
+            agent_id: id(agent).to_owned(),
+            prompt,
+            project_id: project_id.clone(),
+            issue_id: a.issue_id.map(str::to_owned),
+            channel_id: channel_id.map(str::to_owned),
+            thread_id: a.root_id.map(str::to_owned),
+            fresh,
+            after_run_id: waiting.or(running).map(|r| id(r).to_owned()),
+            session: a.session.map(str::to_owned),
+            ..SummonArgs::default()
+        },
+    )?;
+    let refused = match result {
+        Ok(run_id) => {
+            if running.is_some() {
+                heard(&run_id, "It is busy here, so it picks this up when its current run ends.")?;
+            }
+            return Ok(());
+        }
+        Err(refused) => refused,
+    };
+    // Never wider than the issue it is about (see folders.ts, channelWithin).
+    let workspace_id = str_of(by, "workspaceId");
+    let channel_id = match channel_id {
+        Some(c) => Some(c.to_owned()),
+        None => {
+            let folder = issue.as_ref().and_then(|i| text(i, "folderId"));
+            channel_within(ctx, w, workspace_id, project_id.as_deref(), &[folder], None)?
+        }
+    };
+    // A trusted system reply needs no posting grant on the target agent. The person's original message has already
+    // passed the channel's access check.
+    let message_id = match &channel_id {
+        Some(channel_id) => {
+            let mut doc = fields(json!({
+                "workspaceId": workspace_id, "authorId": id(agent), "mentions": [], "channelId": channel_id,
+                "kind": "system", "body": format!("Run not started: {}", refused.message),
+            }));
+            if let Some(root_id) = a.root_id {
+                doc.insert("parentId".into(), json!(root_id));
+            }
+            if let Some(issue_id) = a.issue_id {
+                doc.insert("issueId".into(), json!(issue_id));
+            }
+            Some(w.insert(Table::Messages, doc)?)
+        }
+        None => None,
+    };
+    if let (Some(root_id), Some(_)) = (a.root_id, &message_id) {
+        if let Some(root) = w.get(Table::Messages, root_id)? {
+            note_reply(w, &viewer_for(by), &root, id(agent), now_ms() as i64)?;
+        }
+    }
+    let notice = Notice {
+        workspace_id: workspace_id.to_owned(),
+        kind: "run",
+        actor_id: Some(id(agent).to_owned()),
+        title: format!("{} could not start", str_of(agent, "name")),
+        preview: Some(refused.message),
+        channel_id,
+        message_id,
+        issue_id: a.issue_id.map(str::to_owned),
+        ..Notice::default()
+    };
+    notify(w, &viewer_for(by), id(by), notice)
+}
+
+/// Where `(<@agent>)\s*/new\b` first matches in a body: the end of the mention and the end of the match, so the
+/// words between them can be dropped as `body.replace(restart, '$1')` does. `\s` is JavaScript's whitespace, and
+/// `\b` an ASCII word boundary.
+// TS: hub/convex/lib/agentHooks.ts:79
+pub(crate) fn restart_at(body: &str, agent_id: &str) -> Option<(usize, usize)> {
+    let mention = format!("<@{agent_id}>");
+    body.match_indices(mention.as_str()).find_map(|(at, m)| {
+        let end_of_mention = at + m.len();
+        let rest = &body[end_of_mention..];
+        let spaces = rest.len()
+            - rest.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}').len();
+        let after = rest[spaces..].strip_prefix("/new")?;
+        let word = after.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+        (!word).then_some((end_of_mention, end_of_mention + spaces + 4))
+    })
+}
+
+/// This agent's runs waiting or going in a conversation: about one of these issues (as its first or another of a
+/// batch), or in this thread. Read by index, newest first, so however many other runs the agent has, none is missed.
+// TS: hub/convex/lib/agentHooks.ts:156
+fn conversation_runs(
+    w: &Write,
+    agent_id: &str,
+    issue_ids: &[&str],
+    root_id: Option<&str>,
+    channel_id: Option<&str>,
+) -> AppResult<Vec<Doc>> {
+    let viewer = anyone();
+    let all = |_: &Viewer, _: &Doc| true;
+    let mut found: Vec<Doc> = Vec::new();
+    let mut add = |r: Doc| {
+        if !found.iter().any(|x| id(x) == id(&r)) {
+            found.push(r);
+        }
+    };
+    let live = |r: &Doc| str_of(r, "agentId") == agent_id && matches!(str_of(r, "status"), "queued" | "running");
+    for issue_id in issue_ids {
+        for status in ["queued", "running"] {
+            let runs = Index::get(Table::Runs, "by_issueId_and_agentId_and_status_and_order")?
+                .eq("issueId", *issue_id)
+                .eq("agentId", agent_id)
+                .eq("status", status);
+            for r in w.walk(&runs, Order::Desc, None)?.visible_take(&viewer, &all, 50) {
+                add(r.into_inner());
+            }
+        }
+        let range = Index::get(Table::RunIssues, "by_issueId_and_agentId_and_runOrder")?
+            .eq("issueId", *issue_id)
+            .eq("agentId", agent_id);
+        let failed = RefCell::new(None);
+        let keep = |_: &Viewer, x: &Doc| match live_run_of(w, x) {
+            Ok(r) => r.is_some(),
+            Err(e) => {
+                failed.borrow_mut().get_or_insert(e);
+                false
+            }
+        };
+        let (rows, _) = take_visible(w.walk(&range, Order::Desc, None)?, &viewer, 50, &keep, Some(500));
+        if let Some(e) = failed.into_inner() {
+            return Err(e);
+        }
+        for x in rows {
+            if let Some(r) = w.get(Table::Runs, str_of(x.get(), "runId"))? {
+                add(r);
+            }
+        }
+    }
+    if let Some(root_id) = root_id {
+        let range = Index::get(Table::Runs, "by_threadId")?.eq("threadId", root_id);
+        let keep = |_: &Viewer, r: &Doc| live(r);
+        let (rows, _) = take_visible(w.walk(&range, Order::Desc, None)?, &viewer, 50, &keep, Some(500));
+        rows.into_iter().for_each(|r| add(r.into_inner()));
+        // A run the summon tool started names its thread only in its prompt.
+        for status in ["queued", "running"] {
+            let range = Index::get(Table::Runs, "by_agentId_and_status")?.eq("agentId", agent_id).eq("status", status);
+            let named =
+                |_: &Viewer, r: &Doc| text(r, "channelId") == channel_id && str_of(r, "prompt").contains(root_id);
+            let (rows, _) = take_visible(w.walk(&range, Order::Asc, None)?, &viewer, 50, &named, Some(50));
+            rows.into_iter().for_each(|r| add(r.into_inner()));
+        }
+    }
+    Ok(found)
+}
 
 // Remove a row once its run ends or disappears, so later walks only have live runs to read.
 // TS: hub/convex/lib/agentHooks.ts:200

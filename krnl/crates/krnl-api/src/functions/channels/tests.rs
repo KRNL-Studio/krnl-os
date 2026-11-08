@@ -1,6 +1,6 @@
-//! The channel parts of hub/convex/collab.test.ts (8: #general) and deleteForever.test.ts (archive and
-//! restore), ported, without the steps that delete for good, which come with deleteForever's port.
-//! channels.test.ts's one test deletes a channel in batches, so it waits for the purge.
+//! The channel parts of hub/convex/collab.test.ts (8: #general) and deleteForever.test.ts (archive,
+//! restore and delete for good), ported, and channels.test.ts's one test, which deletes a channel in
+//! batches.
 
 use serde_json::{json, Value};
 
@@ -94,4 +94,76 @@ fn owners_and_admins_archive_and_restore_channels_and_an_archived_one_is_out_of_
     w.ok(&owner, "channels:setArchived", json!({ "channelId": chan, "archived": false }));
     assert!(listed().contains(&chan.as_str().unwrap().to_owned()));
     w.ok(&owner, "channels:update", json!({ "channelId": chan, "name": "places" }));
+
+    // Delete forever: owners and admins only, never general, and the name is typed with its #.
+    let general = json!({ "channelId": w.general, "confirm": "#general" });
+    assert!(w.refused(&owner, "channels:remove", general).contains("general"));
+    let refusal = w.refused(&owner, "channels:remove", json!({ "channelId": chan, "confirm": "places" }));
+    assert!(refusal.contains("Type #places"), "{refusal}");
+    let refusal = w.refused(&priya, "channels:remove", json!({ "channelId": chan, "confirm": "#places" }));
+    assert!(refusal.contains("Only an owner or admin can delete a channel"), "{refusal}");
+    assert_eq!(w.ok(&owner, "channels:remove", json!({ "channelId": chan, "confirm": " #places " })), Value::Null);
+    settle(&w);
+    let gone = w.app.store.read(|r| r.get(krnl_core::Table::Channels, chan.as_str().unwrap())).unwrap();
+    assert_eq!(gone, None);
+    let refusal = w.refused(&owner, "channels:remove", json!({ "channelId": chan, "confirm": "#places" }));
+    assert!(refusal.contains("No such channel"), "{refusal}");
+}
+
+/// Every job due, and the ones they schedule, as `t.finishAllScheduledFunctions` runs them.
+fn settle(w: &World) {
+    for _ in 0..50 {
+        for action in crate::scheduler::run_due(&w.app, crate::functions::now_ms() + 1.0).unwrap().actions {
+            action.join().unwrap();
+        }
+    }
+}
+
+// TS: hub/convex/deleteForever.test.ts:73, its folder part: in a folder Sam is not let into, a channel is
+// simply not there for him.
+#[test]
+fn a_channel_in_a_folder_someone_is_not_let_into_is_not_there_for_them() {
+    let w = World::new("remove-hidden");
+    let owner = w.owner.clone();
+    let (sam, _) = w.join("sam");
+    let vale = w.ok(&owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+    let vale = vale.get("id").unwrap_or(&vale).as_str().unwrap().to_owned();
+    let hr = w.ok(&owner, "folders:create", json!({ "projectId": vale, "name": "HR" }));
+    w.ok(&owner, "folders:setAccess", json!({ "folderId": hr, "members": [w.me] }));
+    let chan = w.ok(
+        &owner,
+        "channels:create",
+        json!({ "workspaceId": w.ws, "projectId": vale, "folderId": hr, "name": "pay" }),
+    );
+    let refusal = w.refused(&sam, "channels:remove", json!({ "channelId": chan, "confirm": "#pay" }));
+    assert!(refusal.contains("No such channel"), "{refusal}");
+    w.ok(&owner, "channels:remove", json!({ "channelId": chan, "confirm": "#pay" }));
+}
+
+// TS: hub/convex/channels.test.ts:5
+#[test]
+fn a_channel_with_more_than_500_messages_is_deleted_in_batches_and_the_first_call_does_not_fail() {
+    let w = World::new("remove-batches");
+    let owner = w.owner.clone();
+    let channel = w.ok(&owner, "channels:create", json!({ "workspaceId": w.ws, "name": "Busy" }));
+    let channel = channel.as_str().unwrap().to_owned();
+    let (ws, me) = (w.ws.clone(), w.me.clone());
+    w.app
+        .store
+        .write(|tx| {
+            for i in 0..1200 {
+                let m = json!({ "workspaceId": ws, "channelId": channel, "authorId": me, "body": format!("Message {i}"),
+                                "kind": "note", "mentions": [] });
+                tx.insert(krnl_core::Table::Messages, crate::functions::fields(m))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(w.ok(&owner, "channels:remove", json!({ "channelId": channel, "confirm": "#busy" })), Value::Null);
+    let there = |table, field: &str| w.app.store.read(|r| r.count(table, &[(field, json!(channel))])).unwrap();
+    // The rest is scheduled after each batch; the channel goes once it is empty.
+    assert!(there(krnl_core::Table::Messages, "channelId") > 0);
+    settle(&w);
+    assert_eq!(there(krnl_core::Table::Messages, "channelId"), 0);
+    assert_eq!(w.app.store.read(|r| r.get(krnl_core::Table::Channels, &channel)).unwrap(), None);
 }
