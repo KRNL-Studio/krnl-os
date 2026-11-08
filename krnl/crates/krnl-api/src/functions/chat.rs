@@ -479,7 +479,7 @@ fn need_comment(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, noun: &str) -> Ap
 }
 
 /// Nothing changes in an archived channel (`archivedText`). Its messages can still be deleted.
-fn not_archived(channel: &Doc) -> AppResult<()> {
+pub(crate) fn not_archived(channel: &Doc) -> AppResult<()> {
     if truthy(channel.get("archivedAt")) {
         return Err(AppError::app(
             "bad_request",
