@@ -1,6 +1,6 @@
 //! hub/convex/issueBulk.test.ts's cases for changing many issues at once and Undo (KOB-52), and the agent API's
 //! issue_update with ids and issue_undo (agentDecisions.test.ts, triage.test.ts), including background jobs
-//! (KOB-153). Moving issues is not ported yet.
+//! (KOB-153). Moving issues is in issue_bulk_move_tests.rs.
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::Table;

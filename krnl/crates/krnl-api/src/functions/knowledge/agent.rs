@@ -51,7 +51,7 @@ pub(crate) fn knowledge_text<'a>(a: &'a Args, key: &str, max: usize, required: b
 }
 
 /// TS: agentApi.ts:1178 knowledgeEnum.
-fn knowledge_enum<'a>(a: &'a Args, key: &str, values: &[&str]) -> AppResult<Option<&'a str>> {
+pub(crate) fn knowledge_enum<'a>(a: &'a Args, key: &str, values: &[&str]) -> AppResult<Option<&'a str>> {
     match a.get(key) {
         None => Ok(None),
         Some(Value::String(s)) if values.contains(&s.as_str()) => Ok(Some(s)),

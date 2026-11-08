@@ -4,8 +4,8 @@
 
    The knowledge writes doc_metadata and doc_move change pages of that project only. The writes about
    work (issue_update, issue_comment, post and done) change issues of a project of their own too, and
-   post in its channels. issue_update with ids changes several of them at once (issueBulk.ts), and
-   issue_undo puts back what it changed.
+   post in its channels. issue_update with ids changes several of them at once (issueBulk.ts),
+   issue_undo puts back what it changed, and issue_move moves one to another project of its own.
    summon asks for runs of an agent whose key is revoked, so each is refused and none is queued.
 
    A search, fetch or library hit carries a link, which today's backend in the verify instance makes
@@ -169,6 +169,16 @@ export default [
   call('issue_undo', () => ({ undo: [] })),
   call('issue_undo', (s) => ({ undo: [{ issueId: s.agentIssue2, before: {}, after: {}, seen: 0 }] })),
   call('issues', () => ({ project: 'Agent work' })),
+  // Moving one to another project: its old key still finds it, and one it cannot find, or already there, stays.
+  m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Agent moved' }), 'agentMoved'),
+  agent('issue', (s) => ({ key: s.agentKey, agent: BOT, args: { id: s.agentIssue2 } }), 'agentIssue2Key', (v) => v.result.key),
+  call('issue_move', (s) => ({ ids: [s.agentIssue2, 'NOPE-1'], project: 'Agent moved' })),
+  call('issue', (s) => ({ id: s.agentIssue2Key })),
+  call('issue_move', (s) => ({ ids: [s.agentIssue2Key], project: 'Agent moved' })),
+  call('issue_move', (s) => ({ ids: [s.agentIssue2], project: 'Nowhere' })),
+  call('issue_move', () => ({ ids: 'NOPE-1', project: 'Agent moved' })),
+  call('issue_move', (s) => ({ ids: [s.agentIssue2] })),
+  call('issues', () => ({ project: 'Agent moved' })),
   // An inbox item of the agent's own: the person mentions it.
   // members:mentionable, not members:list: the core's list has no agent status yet (members.rs).
   q('members:mentionable', (s) => ({ workspaceId: s.ws }), 'botMember', (v) => v.find((x) => x.name === BOT).id),

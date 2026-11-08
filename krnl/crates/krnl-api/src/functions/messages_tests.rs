@@ -1,6 +1,6 @@
 //! hub/convex/messages.test.ts and messagesDeleteMany.test.ts, using the shared test world.
-//! Not here: messagesDeleteMany.test.ts:59, an agent's bulk delete, which needs `runs:start` and the agent API's
-//! `run_claim` (T4's runs port). Room-code joins use the same membership and grant rows as World::join.
+//! messagesDeleteMany.test.ts:59, an agent's bulk delete, is in agent_api/messages_tests.rs.
+//! Room-code joins use the same membership and grant rows as World::join.
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::Doc;

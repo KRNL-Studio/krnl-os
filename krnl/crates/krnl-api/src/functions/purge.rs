@@ -336,8 +336,10 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Docs, "by_parentId", "parentId"),
             IN_FOLDER,
             Link::Held { parent: Table::DatabaseRows, held: "pageId" },
+            Link::Held { parent: Table::DatabaseTemplates, held: "pageId" },
         ],
         references: &[
+            ("databaseTemplateId", "the template holds its page by pageId, and the page goes with it"),
             ("databaseRowId", "the row holds its page by pageId, and the page goes with it"),
             ("archivedWith", "it names the page it was archived with; a page that is gone is not restored with"),
             ("supersededBy", "it names the page that replaced this one; the pointer is left as it was"),
@@ -384,6 +386,8 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::DatabaseViews, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
+    // TS: hub/convex/lib/purge.ts:392
+    Entry { table: Table::DatabaseTemplates, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
     Entry {
         table: Table::DatabaseConfirmations,
         parents: &[under!(Databases, "by_databaseId", "databaseId")],
@@ -413,6 +417,13 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Channels, "by_channelId", "channelId"),
             under!(Messages, "by_threadId", "threadId"),
         ],
+        ..ENTRY
+    },
+    // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the
+    // key still holds a pull request that only refers to it (github.ts).
+    Entry {
+        table: Table::IssueMoves,
+        parents: &[under!(Issues, "by_issueId", "issueId")],
         ..ENTRY
     },
     Entry {

@@ -794,6 +794,7 @@ fn carried(t: Table) -> bool {
             | Table::DatabaseComments
             | Table::DatabaseRelationEdges
             | Table::DatabaseRows
+            | Table::DatabaseTemplates
             | Table::DatabaseViews
             | Table::Databases
             | Table::DocLinks

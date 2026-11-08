@@ -15,7 +15,7 @@
 //! a relation, so a round waits for the databases it reads.
 //!
 //! A bulk edit waiting to be confirmed (`databaseConfirmations`) is never in an export, and a database's
-//! forms and templates wait for their own port.
+//! forms wait for their own port.
 
 use krnl_core::{table_number_of, AppResult, Table};
 use krnl_store::rusqlite::{params, ToSql};
@@ -34,6 +34,7 @@ const TIME_REFRESH: &str = "databases.timeRefresh";
 
 /// A database's rows in other tables, with the field that names it, in the order they move in.
 const CHILDREN: &[(Table, &str)] = &[
+    (Table::DatabaseTemplates, "databaseId"),
     (Table::DatabaseViews, "databaseId"),
     (Table::DatabaseRows, "databaseId"),
     (Table::DatabaseRelationEdges, "databaseId"),
