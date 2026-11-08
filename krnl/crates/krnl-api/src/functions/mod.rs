@@ -30,11 +30,13 @@ mod chat;
 mod claims;
 pub(crate) mod client_errors;
 mod colors;
+mod database_agent;
 mod database_computed;
 mod database_formula;
 mod database_move_in;
 mod database_query;
 mod database_relations;
+mod database_row_copies;
 mod database_runtime;
 mod database_shared;
 mod database_subitems;
@@ -155,6 +157,7 @@ const MODULES: &[Functions] = &[
     chat::FUNCTIONS,
     database_relations::FUNCTIONS,
     database_templates::FUNCTIONS,
+    database_row_copies::FUNCTIONS,
     databases::FUNCTIONS,
     docs::FUNCTIONS,
     files_access::FUNCTIONS,
@@ -189,6 +192,7 @@ const MODULES: &[Functions] = &[
 const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
     client_errors::JOBS,
+    database_agent::JOBS,
     database_move_in::JOBS,
     databases::JOBS,
     deletions::JOBS,
