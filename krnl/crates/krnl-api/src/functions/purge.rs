@@ -1,0 +1,940 @@
+//! hub/convex/lib/purge.ts: deleting for good. Nothing here is reachable from a client: `purge` runs
+//! inside the jobs in deletions.rs and inside the calls that delete something for good
+//! (`channels:remove`, `messages:remove`).
+//!
+//! Two parts. `CASCADE` says, for every table the core stores, how its rows hang off a parent. The
+//! walk (`purge`) follows it from one root (a doc, a project, a workspace, an account...) and removes
+//! everything beneath, children before parents, the root last. The tests fail when a table is missing
+//! from the map, and when a link fixes fields its index does not start with.
+//!
+//! Only the core's tables are here. Today's map also has boards, issue media, reviews, sites, GitHub,
+//! releases, what's true?, bulk issue jobs, database forms, templates and imports: each comes into the
+//! map with its table. So there is no board root yet, and the census the confirm dialog reads
+//! (`census`) comes with deleteForever.ts's `whatGoes`.
+//!
+//! The core finds a link's rows by the fields it fixes (`Read::scan`), not through the named index;
+//! the index name says which of today's indexes the link walks. The rows come in creation order
+//! rather than the index's, which changes only which rows a batch takes first, never which go.
+
+use std::collections::HashSet;
+
+use krnl_core::id::is_id_of;
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::{Doc, Index, Order, Read, Write};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::chat::is_deleted;
+use super::files_access::claims_of;
+use super::js::js_number;
+use super::prosemirror::take_rows;
+use super::{fields, now_ms, str_of};
+use crate::{scheduler, storage};
+
+/// What a purge can start from. TS: lib/purge.ts:22 ROOTS. A board root comes with the boards table
+/// (KOB-187).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RootKind {
+    Doc,
+    Database,
+    Row,
+    Channel,
+    Message,
+    Issue,
+    Project,
+    Workspace,
+    User,
+}
+
+impl RootKind {
+    #[cfg(test)]
+    pub(crate) const ALL: [RootKind; 9] = [
+        RootKind::Doc,
+        RootKind::Database,
+        RootKind::Row,
+        RootKind::Channel,
+        RootKind::Message,
+        RootKind::Issue,
+        RootKind::Project,
+        RootKind::Workspace,
+        RootKind::User,
+    ];
+
+    /// The table a root of this kind is a row of.
+    pub(crate) fn table(self) -> Table {
+        match self {
+            RootKind::Doc => Table::Docs,
+            RootKind::Database => Table::Databases,
+            RootKind::Row => Table::DatabaseRows,
+            RootKind::Channel => Table::Channels,
+            RootKind::Message => Table::Messages,
+            RootKind::Issue => Table::Issues,
+            RootKind::Project => Table::Projects,
+            RootKind::Workspace => Table::Workspaces,
+            RootKind::User => Table::Users,
+        }
+    }
+}
+
+/// A root: its kind and its row's id. TS: lib/purge.ts:35 PurgeRoot
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Root {
+    pub kind: RootKind,
+    pub id: String,
+}
+
+/// The most rows (and files) one call removes. A call that stops short schedules the next.
+pub(crate) const PURGE_BATCH: i64 = 500;
+/// The most children read at once from a table that has none of its own.
+const READ_BATCH: i64 = 100;
+
+/// How a table's rows are found from a parent. TS: lib/purge.ts:49 Link
+/// - `Under`: `eq` names the fields to fix, each with the parent field that supplies the value (`_id`
+///   is the parent's own id). A link with `keep` is followed for reachability only: those rows stay
+///   when the parent goes, and the reason is the text.
+/// - `Held`: the other direction. The parent holds the child's id in that field (a database row holds
+///   its page).
+#[cfg_attr(not(test), allow(dead_code, reason = "the index a link names is checked by the tests"))]
+pub(crate) enum Link {
+    Under {
+        parent: Table,
+        index: &'static str,
+        eq: &'static [(&'static str, &'static str)],
+        keep: Option<&'static str>,
+    },
+    Held {
+        parent: Table,
+        held: &'static str,
+    },
+}
+
+impl Link {
+    pub(crate) fn parent(&self) -> Table {
+        match self {
+            Link::Under { parent, .. } | Link::Held { parent, .. } => *parent,
+        }
+    }
+
+    fn keeps(&self) -> bool {
+        matches!(self, Link::Under { keep: Some(_), .. })
+    }
+}
+
+/// One table of the map. TS: lib/purge.ts:76 Entry. What an export does with a table (`export`) is
+/// krnl-import's and the export's, and is not repeated here.
+#[cfg_attr(not(test), allow(dead_code, reason = "roots, references and reasons are checked by the tests"))]
+pub(crate) struct Entry {
+    pub table: Table,
+    /// The kind of purge that can start at this table.
+    pub root: Option<RootKind>,
+    /// The ways its rows are found from a parent. Every one is walked, in this order.
+    pub parents: &'static [Link],
+    /// Fields that hold a stored file. The file goes with the row, unless another row still claims it.
+    pub files: &'static [&'static str],
+    /// Fields that point at something deletable and are not a link, each with what happens to the pointer.
+    pub references: &'static [(&'static str, &'static str)],
+    /// Why no root reaches this table: it belongs to no workspace and no person.
+    pub unowned: Option<&'static str>,
+}
+
+const ENTRY: Entry =
+    Entry { table: Table::Workspaces, root: None, parents: &[], files: &[], references: &[], unowned: None };
+
+/// Rows whose `field` holds the parent's id. TS: lib/purge.ts:92 under
+macro_rules! under {
+    ($parent:ident, $index:literal, $field:literal) => {
+        Link::Under { parent: Table::$parent, index: $index, eq: &[($field, "_id")], keep: None }
+    };
+}
+/// TS: lib/purge.ts:93 inWorkspace
+macro_rules! in_workspace {
+    ($index:literal) => {
+        under!(Workspaces, $index, "workspaceId")
+    };
+}
+/// Rows found through an index that starts with the workspace and then the project. TS: lib/purge.ts:95
+macro_rules! in_project {
+    ($index:literal) => {
+        Link::Under {
+            parent: Table::Projects,
+            index: $index,
+            eq: &[("workspaceId", "workspaceId"), ("projectId", "_id")],
+            keep: None,
+        }
+    };
+}
+/// Everything filed in a folder stays in its project, so a project's folders reach it too. TS: lib/purge.ts:101
+const IN_FOLDER: Link = under!(Folders, "by_folderId", "folderId");
+
+/// Every table, in the order a walk visits them under one parent. Ways in come first, so a purge cuts
+/// access before it removes what that access led to. TS: lib/purge.ts:107 cascade
+pub(crate) static CASCADE: &[Entry] = &[
+    // Ways in: keys, connections, codes and grants.
+    Entry {
+        table: Table::ApiKeys,
+        parents: &[in_workspace!("by_workspaceId")],
+        references: &[(
+            "scope",
+            "a workspace API key's projects (KOB-144); one that is gone gives its agent nothing there (access.ts, ownPerms checks the project is live) and Settings leaves it out",
+        )],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::RunRefusals,
+        parents: &[under!(ApiKeys, "by_deviceKeyId_and_starterId", "deviceKeyId")],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::McpGrants,
+        parents: &[under!(Users, "by_userId", "userId"), in_workspace!("by_workspaceId")],
+        ..ENTRY
+    },
+    Entry { table: Table::McpTokens, parents: &[under!(McpGrants, "by_grantId", "grantId")], ..ENTRY },
+    Entry { table: Table::Pairings, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    Entry {
+        table: Table::RoomCodes,
+        parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId")],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::Grants,
+        parents: &[in_workspace!("by_workspaceId_and_projectId"), in_project!("by_workspaceId_and_projectId")],
+        ..ENTRY
+    },
+    // People and their devices.
+    Entry {
+        table: Table::Members,
+        parents: &[
+            in_workspace!("by_workspaceId_and_kind"),
+            Link::Under {
+                parent: Table::Users,
+                index: "by_userId_and_workspaceId",
+                eq: &[("userId", "_id")],
+                keep: Some(
+                    "what a person wrote stays in a shared workspace; deleting an account anonymises the member instead",
+                ),
+            },
+        ],
+        ..ENTRY
+    },
+    Entry { table: Table::AgentStatus, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    Entry {
+        table: Table::AgentSessions,
+        parents: &[under!(Members, "by_agentId_and_conversation_and_audience", "agentId")],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::LiveSessions,
+        parents: &[under!(Members, "by_agentId_and_cliSessionId", "agentId")],
+        references: &[(
+            "issueId",
+            "the issue it last claimed, shown only while that claim is still its own; one that is gone shows nothing (liveSessions.ts, claimedBy)",
+        )],
+        ..ENTRY
+    },
+    // The inbox. An item goes with whatever it points at, as well as with the person it was for. Today's
+    // links from a board and a board comment come with boards.
+    Entry {
+        table: Table::Notifications,
+        parents: &[
+            under!(Members, "by_recipientId_and_doneAt", "recipientId"),
+            under!(Messages, "by_messageId", "messageId"),
+            under!(Issues, "by_issueId", "issueId"),
+            under!(Docs, "by_docId", "docId"),
+            under!(Runs, "by_runId", "runId"),
+            under!(Channels, "by_channelId", "channelId"),
+        ],
+        references: &[(
+            "issueIds",
+            "the issues a grouped notice names (KOB-52); one that is gone hides it from the inbox (access.ts, seesNotice), and it goes with its recipient",
+        )],
+        ..ENTRY
+    },
+    // Projects, and the folders that group what is in them.
+    Entry {
+        table: Table::Projects,
+        root: Some(RootKind::Project),
+        parents: &[in_workspace!("by_workspaceId_and_order")],
+        references: &[
+            ("moving", "where its docs, databases and boards are moving (moveKnowledge.ts); neither project can be deleted until they are there"),
+            ("movingIn", "the project moving its docs, databases and boards into this one; neither can be deleted until they are here"),
+        ],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::Folders,
+        parents: &[
+            in_workspace!("by_workspaceId_and_projectId_and_order"),
+            in_project!("by_workspaceId_and_projectId_and_order"),
+        ],
+        ..ENTRY
+    },
+    // Chat.
+    Entry {
+        table: Table::Channels,
+        root: Some(RootKind::Channel),
+        parents: &[
+            in_workspace!("by_workspaceId_and_projectId"),
+            in_project!("by_workspaceId_and_projectId"),
+            IN_FOLDER,
+        ],
+        ..ENTRY
+    },
+    // No link from a thread root to its replies: purging one message must not take other people's
+    // replies with it. A root that still has replies is refused (see `refusal_for`). A channel or a
+    // workspace takes every message, replies included, through its own link.
+    Entry {
+        table: Table::Messages,
+        root: Some(RootKind::Message),
+        parents: &[in_workspace!("by_workspaceId"), under!(Channels, "by_channelId", "channelId")],
+        references: &[
+            ("issueId", "a chat line about an issue stays in its channel when the issue goes"),
+            ("parentId", "a root with replies is refused, so no reply is left pointing at a root that went"),
+        ],
+        ..ENTRY
+    },
+    // Issues, and what is filed against them.
+    Entry {
+        table: Table::Issues,
+        root: Some(RootKind::Issue),
+        parents: &[
+            in_workspace!("by_workspaceId"),
+            under!(Projects, "by_projectId_and_status_and_rank", "projectId"),
+            IN_FOLDER,
+        ],
+        references: &[
+            ("workQueue", "it lists the issues it waits on; one that is gone is simply not waited for"),
+            ("parentId", "an issue deleted for good leaves its family first (deleteForever.ts), and a project takes parent and sub-issues together"),
+            ("duplicateOf", "the issue it was closed as a duplicate of; one that is gone is simply not linked"),
+        ],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::IssueDescriptions,
+        parents: &[under!(Issues, "by_issueId_and_revision", "issueId")],
+        ..ENTRY
+    },
+    Entry { table: Table::IssueActivity, parents: &[under!(Issues, "by_issueId", "issueId")], ..ENTRY },
+    Entry { table: Table::RetiredKeys, parents: &[under!(Projects, "by_projectId_and_key", "projectId")], ..ENTRY },
+    // A person's saved filters go with their project; they point at no issue.
+    Entry {
+        table: Table::IssueViews,
+        parents: &[under!(Projects, "by_projectId_and_memberId", "projectId")],
+        ..ENTRY
+    },
+    // Docs. A page is also found from the database row that holds it (and, once they are here, from a
+    // database template).
+    Entry {
+        table: Table::Docs,
+        root: Some(RootKind::Doc),
+        parents: &[
+            in_workspace!("by_workspaceId"),
+            in_project!("by_workspaceId_and_projectId"),
+            under!(Docs, "by_parentId", "parentId"),
+            IN_FOLDER,
+            Link::Held { parent: Table::DatabaseRows, held: "pageId" },
+        ],
+        references: &[
+            ("databaseRowId", "the row holds its page by pageId, and the page goes with it"),
+            ("archivedWith", "it names the page it was archived with; a page that is gone is not restored with"),
+            ("supersededBy", "it names the page that replaced this one; the pointer is left as it was"),
+        ],
+        ..ENTRY
+    },
+    Entry { table: Table::DocEdits, parents: &[under!(Docs, "by_docId", "docId")], ..ENTRY },
+    Entry { table: Table::DocRevisions, parents: &[under!(Docs, "by_docId_and_revision", "docId")], ..ENTRY },
+    Entry {
+        table: Table::DocLinks,
+        parents: &[under!(Docs, "by_fromId", "fromId"), under!(Docs, "by_toId", "toId")],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::DocMedia,
+        files: &["storageId"],
+        parents: &[in_workspace!("by_workspaceId"), under!(Docs, "by_docId", "docId")],
+        ..ENTRY
+    },
+    // Databases.
+    Entry {
+        table: Table::Databases,
+        root: Some(RootKind::Database),
+        parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::DatabaseRows,
+        root: Some(RootKind::Row),
+        parents: &[under!(Databases, "by_databaseId", "databaseId")],
+        references: &[
+            ("parentId", "a sub-item is deleted with its row by deleteForever.ts (deleteRow), deepest first, each a purge of its own"),
+            ("ancestors", "the rows above a sub-item, which deleteRow deletes from the bottom up"),
+        ],
+        ..ENTRY
+    },
+    Entry { table: Table::DatabaseComments, parents: &[under!(DatabaseRows, "by_rowId", "rowId")], ..ENTRY },
+    Entry {
+        table: Table::DatabaseRelationEdges,
+        parents: &[
+            under!(DatabaseRows, "by_sourceId_and_propertyId", "sourceId"),
+            under!(DatabaseRows, "by_targetId", "targetId"),
+        ],
+        ..ENTRY
+    },
+    Entry { table: Table::DatabaseViews, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
+    Entry {
+        table: Table::DatabaseConfirmations,
+        parents: &[under!(Databases, "by_databaseId", "databaseId")],
+        references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
+        ..ENTRY
+    },
+    // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
+    Entry {
+        table: Table::DatabaseChanges,
+        parents: &[
+            under!(Databases, "by_databaseId_and_batchId", "databaseId"),
+            under!(DatabaseRows, "by_rowId", "rowId"),
+        ],
+        references: &[(
+            "undoDatabaseId",
+            "it can name another database, for a change made here to a row there; that row keeps its own history, as the rest of that database does",
+        )],
+        ..ENTRY
+    },
+    // Runs: found from the workspace, the project, and each thing a run was started from.
+    Entry {
+        table: Table::Runs,
+        parents: &[
+            in_workspace!("by_workspaceId_and_status"),
+            under!(Projects, "by_projectId", "projectId"),
+            under!(Issues, "by_issueId", "issueId"),
+            under!(Channels, "by_channelId", "channelId"),
+            under!(Messages, "by_threadId", "threadId"),
+        ],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::RunIssues,
+        parents: &[
+            under!(Runs, "by_runId", "runId"),
+            under!(Issues, "by_issueId_and_agentId_and_runOrder", "issueId"),
+        ],
+        ..ENTRY
+    },
+    // A person's own History: nothing in it belongs to a workspace.
+    Entry {
+        table: Table::HistorySessions,
+        parents: &[under!(Users, "by_userId_and_endedAt", "userId")],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::HistoryNodes,
+        parents: &[
+            under!(Users, "by_userId_and_endedAt", "userId"),
+            under!(HistorySessions, "by_sessionId", "sessionId"),
+        ],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::HistoryMessages,
+        parents: &[under!(HistorySessions, "by_sessionId_and_seq", "sessionId")],
+        ..ENTRY
+    },
+    Entry { table: Table::HistoryItems, parents: &[under!(HistorySessions, "by_sessionId", "sessionId")], ..ENTRY },
+    // Errors the app reported (KOB-39). One that names a workspace goes with it; the rest name no one.
+    Entry { table: Table::ClientErrors, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    Entry {
+        table: Table::ErrorDigests,
+        unowned: Some("the days the error digest ran, for every workspace at once; a row names no person"),
+        references: &[(
+            "told",
+            "the workspaces told that day; one that is gone was told already, and the day goes after 90 days",
+        )],
+        ..ENTRY
+    },
+    // The log of what was deleted: a workspace's own rows go with it.
+    Entry {
+        table: Table::Deletions,
+        parents: &[in_workspace!("by_workspaceId")],
+        references: &[("by", "who asked is kept as an id, even once that person or workspace is gone")],
+        ..ENTRY
+    },
+    // The roots at the top: a workspace, and a person.
+    Entry {
+        table: Table::Workspaces,
+        root: Some(RootKind::Workspace),
+        references: &[
+            ("createdBy", "it names the person who made the workspace, for the cap on making them; once their account is deleted it names nobody"),
+            ("deletion", "it names the owner who asked for the deletion; the workspace goes before that person could"),
+        ],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::Users,
+        root: Some(RootKind::User),
+        references: &[("lastWorkspaceId", "a hint about which workspace to open first; sign-in falls back to another")],
+        ..ENTRY
+    },
+    // The core's own: who this device signs in as. Today's sign-ins name no one; a binding here names
+    // the person it signs in, so it goes with them.
+    Entry { table: Table::DeviceSignIns, parents: &[under!(Users, "by_userId", "userId")], ..ENTRY },
+];
+
+/// Tables the walk does not read as rows of their own, and what becomes of each. TS: lib/purge.ts:521
+/// engineTables, with the editor component's text as the core keeps it.
+#[cfg(test)]
+pub(crate) const ENGINE_TABLES: &[(Table, &str)] = &[
+    (
+        Table::Storage,
+        "stored files: removed with storage::delete, with their bytes, when the last row claiming one goes",
+    ),
+    (Table::ScheduledFunctions, "scheduled calls: run, then swept by the scheduler's purge"),
+    (
+        Table::DocUpdates,
+        "the editor text of a page (doc_content.rs), as the prosemirror-sync component keeps it: removed with the page",
+    ),
+];
+
+/* ------------------------------------------------------------------ the map as a graph */
+
+/// The map's entry for a table.
+pub(crate) fn entry(table: Table) -> Option<&'static Entry> {
+    CASCADE.iter().find(|e| e.table == table)
+}
+
+/// What is found under a table: the links followed when a parent goes, in map order. TS: lib/purge.ts:534
+pub(crate) fn edges_of(table: Table) -> Vec<(Table, &'static Link)> {
+    CASCADE
+        .iter()
+        .flat_map(|e| e.parents.iter().map(move |l| (e.table, l)))
+        .filter(|(_, l)| l.parent() == table && !l.keeps())
+        .collect()
+}
+
+fn is_leaf(table: Table) -> bool {
+    edges_of(table).is_empty()
+}
+
+/// Every table a purge from `table` reaches, itself included. TS: lib/purge.ts:557
+pub(crate) fn reachable_from(table: Table) -> Vec<Table> {
+    let mut seen = vec![table];
+    let mut i = 0;
+    while i < seen.len() {
+        for (child, _) in edges_of(seen[i]) {
+            if !seen.contains(&child) {
+                seen.push(child);
+            }
+        }
+        i += 1;
+    }
+    seen
+}
+
+/* ------------------------------------------------------------------ the walk */
+
+/// What a purge removed. TS: lib/purge.ts:567 Counts
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Counts {
+    pub rows: i64,
+    pub files: i64,
+    pub bytes: f64,
+}
+
+impl Counts {
+    fn room(&self, batch: i64) -> i64 {
+        batch - self.rows - self.files
+    }
+
+    pub(crate) fn to_json(self) -> Value {
+        json!({ "rows": self.rows, "files": self.files, "bytes": js_number(self.bytes) })
+    }
+}
+
+/// A row whose children are being removed. `edge` is the next link under it to walk.
+struct Frame {
+    table: Table,
+    id: String,
+    row: Option<Doc>,
+    edge: usize,
+}
+
+fn cost(table: Table) -> i64 {
+    1 + entry(table).map_or(0, |e| e.files.len() as i64)
+}
+
+/// The rows a link finds under a frame, at most `take`. Purge is internal: no member is asking, so
+/// access refuses nothing, and it reads every row. TS: lib/purge.ts:586 children
+fn children(r: &Read, child: Table, eq: &[(&str, &str)], frame: &Frame, take: i64) -> AppResult<Vec<Doc>> {
+    let mut fixed: Vec<(&str, Value)> = Vec::new();
+    for (field, from) in eq {
+        let value = if *from == "_id" {
+            Value::from(frame.id.as_str())
+        } else {
+            match frame.row.as_ref().and_then(|row| row.get(*from)) {
+                Some(v) if !v.is_null() => v.clone(),
+                // The parent row is already gone (a purge started again after its root went): this link needs it.
+                _ => return Ok(Vec::new()),
+            }
+        };
+        fixed.push((*field, value));
+    }
+    Ok(take_rows(r.scan(child, &fixed, Order::Asc, None)?, take.max(0) as usize))
+}
+
+fn id_of(row: &Doc) -> String {
+    str_of(row, "_id").to_owned()
+}
+
+/// A file goes when the last row that claims it does. TS: lib/purge.ts:606 dropFile
+fn drop_file(w: &Write, storage_id: &str, counts: &mut Counts) -> AppResult<()> {
+    if claims_of(w, storage_id)?.count > 0 {
+        return Ok(());
+    }
+    let Some(file) = w.get(Table::Storage, storage_id)? else { return Ok(()) };
+    storage::delete(w, storage_id)?;
+    counts.files += 1;
+    counts.bytes += file.get("size").and_then(Value::as_f64).unwrap_or(0.0);
+    Ok(())
+}
+
+/// The text a page is being edited into, kept apart from the page row as the editor component keeps
+/// it (`deleteDocument`). Like today's, it is not counted in what the purge removed.
+fn remove_editor_text(w: &Write, doc_id: &str) -> AppResult<()> {
+    let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", doc_id);
+    for update in take_rows(w.walk(&range, Order::Asc, None)?, usize::MAX) {
+        w.delete(Table::DocUpdates, str_of(&update, "_id"))?;
+    }
+    Ok(())
+}
+
+/// TS: lib/purge.ts:617 removeRow
+fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppResult<()> {
+    w.delete(table, str_of(row, "_id"))?;
+    counts.rows += 1;
+    if table == Table::Docs {
+        remove_editor_text(w, str_of(row, "_id"))?;
+    }
+    for field in entry(table).map_or(&[][..], |e| e.files) {
+        if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            drop_file(w, id, counts)?;
+        }
+    }
+    Ok(())
+}
+
+/// Files recorded against a workspace that no media row claims: uploaded and never attached. They are
+/// in none of the tables the walk goes through. True when there are none left. TS: lib/purge.ts:631
+fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
+    let files = storage::stored_files_in(w, workspace_id, room as f64)?;
+    for file in &files {
+        storage::delete(w, &file.id)?;
+        counts.files += 1;
+        counts.bytes += file.size as f64;
+    }
+    Ok((files.len() as i64) < room)
+}
+
+/// One pass over everything beneath the root: depth first, children before parents, stopping when the
+/// call's room is used up. Nothing is remembered between passes. The data is the cursor: what has gone
+/// is gone, and the next pass walks the same links and finds what is left. So the root is only removed
+/// by a pass that found every link beneath it empty, and a row written under it meanwhile is caught by
+/// the pass that comes after. True when the root has been removed. TS: lib/purge.ts:650 pass
+fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bool> {
+    let root_table = root.kind.table();
+    let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: w.get(root_table, &root.id)?, edge: 0 }];
+    // The rows on the stack, so a row that is its own ancestor is walked once rather than for ever.
+    let mut open: HashSet<(Table, String)> = HashSet::from([(root_table, root.id.clone())]);
+    let push = |stack: &mut Vec<Frame>, open: &mut HashSet<(Table, String)>, table: Table, row: Doc| {
+        open.insert((table, id_of(&row)));
+        stack.push(Frame { table, id: id_of(&row), row: Some(row), edge: 0 });
+    };
+
+    while let Some(frame) = stack.last() {
+        let below = edges_of(frame.table);
+        if frame.edge >= below.len() {
+            // Everything beneath is gone: the row goes too.
+            if counts.room(batch) < cost(frame.table) {
+                return Ok(false);
+            }
+            if frame.table == Table::Workspaces
+                && frame.row.is_some()
+                && !drop_unclaimed_files(w, &frame.id, counts, counts.room(batch) - 1)?
+            {
+                return Ok(false);
+            }
+            if let Some(row) = &frame.row {
+                remove_row(w, frame.table, row, counts)?;
+            }
+            open.remove(&(frame.table, frame.id.clone()));
+            stack.pop();
+            continue;
+        }
+        if counts.room(batch) < 1 {
+            return Ok(false);
+        }
+        let (child, link) = below[frame.edge];
+        let last = stack.len() - 1;
+
+        match link {
+            Link::Held { held, .. } => {
+                let found = match frame.row.as_ref().and_then(|row| row.get(*held)).and_then(Value::as_str) {
+                    Some(id) => w.get(child, id)?,
+                    None => None,
+                };
+                match found {
+                    Some(row) if !open.contains(&(child, id_of(&row))) => push(&mut stack, &mut open, child, row),
+                    _ => stack[last].edge += 1,
+                }
+            }
+            Link::Under { eq, .. } if is_leaf(child) => {
+                // Nothing hangs off these rows: take a batch and remove it.
+                let take = (counts.room(batch) / cost(child)).clamp(1, READ_BATCH);
+                let rows = children(w, child, eq, frame, take)?;
+                if rows.is_empty() {
+                    stack[last].edge += 1;
+                    continue;
+                }
+                for row in &rows {
+                    if counts.room(batch) < cost(child) {
+                        return Ok(false);
+                    }
+                    remove_row(w, child, row, counts)?;
+                }
+            }
+            Link::Under { eq, .. } => {
+                // Rows with children of their own are walked one at a time. Enough are read that one is not on the stack.
+                let rows = children(w, child, eq, frame, stack.len() as i64 + 1)?;
+                match rows.into_iter().find(|row| !open.contains(&(child, id_of(row)))) {
+                    Some(next) => push(&mut stack, &mut open, child, next),
+                    None => stack[last].edge += 1,
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/* ------------------------------------------------------------------ what a purge refuses */
+
+/// The states in which a run is still wanted by a device's runner.
+const LIVE_RUNS: [&str; 2] = ["queued", "running"];
+/// How many live runs are counted before the answer is "that many or more".
+pub(crate) const LIVE_RUNS_SHOWN: usize = 100;
+
+/// Whether a row hangs beneath the root. It follows the row's own links upward, through the same map
+/// the walk goes down: a link where the row holds its parent's id in a field. Links that point down
+/// from a parent (held) are not followed. The workspace link is skipped unless the root is a workspace,
+/// since every row is in one. TS: lib/purge.ts:799 isBeneath
+fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet<(Table, String)>) -> AppResult<bool> {
+    if !seen.insert((table, id_of(row))) {
+        return Ok(false);
+    }
+    for link in entry(table).map_or(&[][..], |e| e.parents) {
+        let Link::Under { parent, eq, keep: None, .. } = link else { continue };
+        let Some((field, _)) = eq.iter().find(|(_, from)| *from == "_id") else { continue };
+        let Some(id) = row.get(*field).and_then(Value::as_str) else { continue };
+        if *parent == root.kind.table() && id == root.id {
+            return Ok(true);
+        }
+        if *parent == Table::Workspaces {
+            continue;
+        }
+        if let Some(above) = r.get(*parent, id)? {
+            if is_beneath(r, *parent, &above, root, seen)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The queued and running runs beneath the root, and whether there are more than were counted. Purge
+/// deletes runs with everything else, and a run that a device is working on would vanish under its
+/// runner. Reading every run of the workspace in those two states is bounded by what can be live at
+/// once; each is then placed under the root or not. TS: lib/purge.ts:823 liveRunsUnder
+fn live_runs_under(r: &Read, root: &Root) -> AppResult<(usize, bool)> {
+    let table = root.kind.table();
+    // An account, a doc and a database have no run beneath them.
+    if !reachable_from(table).contains(&Table::Runs) {
+        return Ok((0, false));
+    }
+    let workspace_id = match root.kind {
+        RootKind::Workspace => Some(root.id.clone()),
+        _ => r.get(table, &root.id)?.and_then(|row| row.get("workspaceId").and_then(Value::as_str).map(str::to_owned)),
+    };
+    // The root is already gone: this purge was started before and checked then.
+    let Some(workspace_id) = workspace_id else { return Ok((0, false)) };
+    let (mut count, mut more) = (0, false);
+    for status in LIVE_RUNS {
+        let limit = LIVE_RUNS_SHOWN - count;
+        let range = Index::get(Table::Runs, "by_workspaceId_and_status")?
+            .eq("workspaceId", workspace_id.as_str())
+            .eq("status", status);
+        let mut found = 0;
+        for run in take_rows(r.walk(&range, Order::Asc, None)?, usize::MAX) {
+            if !is_beneath(r, Table::Runs, &run, root, &mut HashSet::new())? {
+                continue;
+            }
+            if found == limit {
+                more = true;
+                break;
+            }
+            found += 1;
+        }
+        count += found;
+    }
+    Ok((count, more))
+}
+
+/// Why this root cannot be purged now, or None. Checked when a purge starts, before anything is
+/// written, so a refusal changes nothing. TS: lib/purge.ts:858 refusalFor
+/// - A message with replies: its replies are other people's, and are not taken with it. Step 2 leaves
+///   an empty "deleted" line there instead. Once the last reply is gone, the message can be purged.
+/// - A live run beneath the root: stop it first.
+pub(crate) fn refusal_for(r: &Read, root: &Root) -> AppResult<Option<String>> {
+    if root.kind == RootKind::Message && !replies_to(r, &root.id)?.is_empty() {
+        return Ok(Some("This message has replies; step 2 replaces it with a deleted line instead".into()));
+    }
+    let (count, more) = live_runs_under(r, root)?;
+    if count > 0 {
+        let more = if more { "+" } else { "" };
+        return Ok(Some(format!("Stop the runs on this first ({count}{more} running or queued)")));
+    }
+    Ok(None)
+}
+
+/// The first reply to a message, if it has one.
+fn replies_to(r: &Read, id: &str) -> AppResult<Vec<Doc>> {
+    Ok(take_rows(r.scan(Table::Messages, &[("parentId", json!(id))], Order::Asc, None)?, 1))
+}
+
+/* ------------------------------------------------------------------ calls */
+
+/// How far a purge got. TS: lib/purge.ts:873 PurgeProgress
+#[derive(Debug)]
+pub(crate) struct Progress {
+    pub deletion_id: String,
+    /// The root and everything beneath it is gone.
+    pub done: bool,
+    /// What this call removed.
+    pub removed: Counts,
+}
+
+impl Progress {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({ "deletionId": self.deletion_id, "done": self.done, "removed": self.removed.to_json() })
+    }
+}
+
+/// Who asked for a purge, and the log of one already under way.
+#[derive(Default)]
+pub(crate) struct Options {
+    /// The member or person who asked: absent when the service started it.
+    pub by: Option<String>,
+    pub deletion_id: Option<String>,
+}
+
+fn number(d: &Doc, field: &str) -> f64 {
+    d.get(field).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+/// Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
+/// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
+/// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
+/// kind and id, who asked, and how much went. TS: lib/purge.ts:888 purge
+///
+/// Sharing one call's batch between several things (`budget`, KOB-146) comes with deleteForever.ts's
+/// removeMany.
+pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
+    let found = match &options.deletion_id {
+        Some(id) => w.get(Table::Deletions, id)?,
+        None => None,
+    };
+    // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
+    if let (Some(id), None) = (&options.deletion_id, &found) {
+        return Ok(Progress { deletion_id: id.clone(), done: true, removed: Counts::default() });
+    }
+    let log = match found {
+        Some(log) => log,
+        None => {
+            if let Some(why) = refusal_for(w, root)? {
+                return Err(AppError::app("conflict", why));
+            }
+            let table = root.kind.table();
+            // A workspace or an account is logged apart from any workspace, so its row outlasts it.
+            let workspace_id = match root.kind {
+                RootKind::Workspace | RootKind::User => None,
+                _ => w.get(table, &root.id)?.and_then(|row| row.get("workspaceId").cloned()),
+            };
+            let mut row = json!({
+                "kind": root.kind, "rootId": root.id, "startedAt": js_number(now_ms()),
+                "rows": 0, "files": 0, "bytes": 0,
+            });
+            if let Some(ws) = workspace_id {
+                row["workspaceId"] = ws;
+            }
+            if let Some(by) = &options.by {
+                row["by"] = json!(by);
+            }
+            let id = w.insert(Table::Deletions, fields(row))?;
+            w.get(Table::Deletions, &id)?
+                .ok_or_else(|| AppError::Internal(anyhow::anyhow!("the deletion log is gone")))?
+        }
+    };
+    let log_id = id_of(&log);
+    // A reply's row goes last, in whichever call finishes it; its thread is seen to then (`reply_gone`).
+    let parent_id = match root.kind {
+        RootKind::Message => w
+            .get(Table::Messages, &root.id)?
+            .and_then(|m| m.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_owned)),
+        _ => None,
+    };
+    let mut removed = Counts::default();
+    let done = pass(w, root, &mut removed, PURGE_BATCH)?;
+    // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
+    let next = match done {
+        true => Value::Null,
+        false => json!(scheduler::run_after(w, 0.0, "deletions:step", json!({ "deletionId": log_id }))?),
+    };
+    let mut patch = json!({
+        "rows": js_number(number(&log, "rows") + removed.rows as f64),
+        "files": js_number(number(&log, "files") + removed.files as f64),
+        "bytes": js_number(number(&log, "bytes") + removed.bytes),
+        "next": next,
+    });
+    if done {
+        patch["finishedAt"] = js_number(now_ms());
+    }
+    w.patch(Table::Deletions, &log_id, fields(patch))?;
+    if let (true, Some(parent)) = (done, parent_id) {
+        let by = options.by.or_else(|| log.get("by").and_then(Value::as_str).map(str::to_owned));
+        reply_gone(w, &parent, by)?;
+    }
+    Ok(Progress { deletion_id: log_id, done, removed })
+}
+
+/// A reply has gone for good: its thread counts one fewer, and a deleted root left with no replies goes
+/// too (KOB-35). TS: lib/purge.ts:917 replyGone
+fn reply_gone(w: &Write, root_id: &str, by: Option<String>) -> AppResult<()> {
+    let Some(root) = w.get(Table::Messages, root_id)? else { return Ok(()) };
+    let empty = is_deleted(&root) && replies_to(w, root_id)?.is_empty();
+    let message = Root { kind: RootKind::Message, id: root_id.to_owned() };
+    if empty && refusal_for(w, &message)?.is_none() {
+        purge(w, &message, Options { by, deletion_id: None })?;
+        return Ok(());
+    }
+    let count = root.get("replyCount").and_then(Value::as_f64).unwrap_or(1.0);
+    w.patch(Table::Messages, root_id, fields(json!({ "replyCount": js_number((count - 1.0).max(0.0)) })))?;
+    Ok(())
+}
+
+/// The root a log row started from. TS: lib/purge.ts:932 rootOf
+pub(crate) fn root_of(log: &Doc) -> Option<Root> {
+    let kind: RootKind = serde_json::from_value(log.get("kind")?.clone()).ok()?;
+    let id = log.get("rootId").and_then(Value::as_str)?;
+    is_id_of(id, kind.table()).then(|| Root { kind, id: id.to_owned() })
+}
+
+#[cfg(test)]
+mod tests;

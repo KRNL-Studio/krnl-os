@@ -1,8 +1,8 @@
-//! Channels: adding one, renaming it or setting its topic, archiving and restoring it, and the
-//! archived ones an owner or admin can bring back. A port of hub/convex/channels.ts.
+//! Channels: adding one, renaming it or setting its topic, archiving and restoring it, the archived
+//! ones an owner or admin can bring back, and deleting one for good. A port of hub/convex/channels.ts.
 //!
-//! Deleting a channel for good (`channels:remove`) goes through deleteForever.ts and the purge, and
-//! comes with their port.
+//! Deleting a channel for good (`channels:remove`) goes through deleteForever.ts's rule
+//! (delete_forever.rs) and the purge (purge.rs).
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
+use super::delete_forever::{delete_forever_for, Target};
 use super::js::{js_number, js_slice, js_trim, truthy};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
@@ -22,6 +23,7 @@ use crate::rpc::{Ctx, Reply};
 pub const FUNCTIONS: Functions = &[
     ("channels:create", Run::Mutation(create)),
     ("channels:update", Run::Mutation(update)),
+    ("channels:remove", Run::Mutation(remove)),
     ("channels:setArchived", Run::Mutation(set_archived)),
     ("channels:archived", Run::Query(archived)),
 ];
@@ -215,6 +217,24 @@ pub fn update_channel(
     }
     w.patch(Table::Channels, str_of(c, "_id"), patch)?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoveArgs {
+    channel_id: String,
+    confirm: String,
+}
+
+/// Delete a channel for good, with everything said in it, once its name is typed with its #. Owners and
+/// admins only; general stays. TS: channels.ts:93
+pub fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let RemoveArgs { channel_id, confirm } = args(a)?;
+    id_arg(&channel_id, Table::Channels, "channelId")?;
+    let c = channel(w, &channel_id)?;
+    let me = require_member(ctx, w, str_of(&c, "workspaceId"))?;
+    delete_forever_for(ctx, w, &me, &Target::Channel(channel_id), &confirm)?;
+    Ok(Value::Null)
 }
 
 #[derive(Deserialize)]
