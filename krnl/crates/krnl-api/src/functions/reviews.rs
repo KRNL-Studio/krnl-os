@@ -255,7 +255,7 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         json!({
             "rounds": rounds,
             "maxRounds": rules["maxRounds"],
-        "extraRounds": issue.get("extraRounds").filter(|n| !n.is_null()).cloned().unwrap_or(json!(0)),
+            "extraRounds": issue.get("extraRounds").filter(|n| !n.is_null()).cloned().unwrap_or(json!(0)),
             "blocking": rules["blocking"],
             "canRecord": level >= Level::Comment,
             "canDecide": person && level >= Level::Edit,
