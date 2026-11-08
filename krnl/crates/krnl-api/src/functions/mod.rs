@@ -84,6 +84,9 @@ pub(crate) use chat::is_deleted;
 mod duplicates;
 mod inbox;
 mod issue_bulk;
+mod issue_bulk_move;
+#[cfg(test)]
+mod issue_bulk_move_tests;
 #[cfg(test)]
 mod issue_bulk_tests;
 mod issue_views;
@@ -153,6 +156,7 @@ const MODULES: &[Functions] = &[
     history_web::FUNCTIONS,
     inbox::FUNCTIONS,
     issue_bulk::FUNCTIONS,
+    issue_bulk_move::FUNCTIONS,
     issue_views::FUNCTIONS,
     issues::FUNCTIONS,
     keys::FUNCTIONS,
