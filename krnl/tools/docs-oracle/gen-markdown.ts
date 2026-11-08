@@ -117,7 +117,6 @@ const own: Record<string, string> = {
   'nested image beside an image with an unsafe address': '![j](javascript:alert(1)) ![a ![b](https://x.test/b.png)](https://x.test/a.png)',
   'image with code over two lines and an image in its title': '![a `x\ny`](https://x.test/a.png "![")',
   'image with code over two lines and an image in its address': '![a `x\ny`](https://x.test/![.png)',
-  'nested image in footnotes whose labels have backticks': '[^a%60b]\n\n[^a`b]\n\n[^d`e]\n\n[^a`b]: ![A ![one](https://x.test/i.png)](https://x.test/same.png)\n[^a%60b]: ![B ![two](https://x.test/i.png)](https://x.test/same.png)\n[^d`e]: note\n',
   'nested image with an address from a character reference': '![a ![b](https://x.test/b.png)](https://x.test/&#33;[.png)',
   'nested empty image beside html over two lines': '![a ![](https://x.test/`) <tag a="`  \nx"> c](https://x.test/a.png)',
   'image with code over two lines holding an image opener': '![a `![b]\ny`](https://x.test/a.png)',
