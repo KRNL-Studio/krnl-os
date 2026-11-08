@@ -1,8 +1,10 @@
 /* The agent API's message changes. The agent posts first, then edits, resolves and deletes its
-   messages. Hidden and archived channels, another author, a run and bad arguments keep the same
-   refusals and their order. Each fixture belongs to this script. */
+   messages. Hidden and archived channels, another author and bad arguments keep the same refusals
+   and their order. Each fixture belongs to this script. It starts no run: a run here would be listed,
+   with its clock readings, by runs.mjs and runLimits.mjs, which run later. The refusals in a run are
+   messages_tests.rs's. */
 
-import { agent, by, m, mayFail, NO_MESSAGE, q, signIn, step } from './lib.mjs';
+import { agent, by, m, mayFail, NO_MESSAGE, q, signIn } from './lib.mjs';
 
 const BOT = 'Message Bot';
 const OTHER = 'Other Message Bot';
@@ -11,7 +13,6 @@ const call = (action, args = () => ({}), { name = BOT, key = (s) => s.agentKey, 
   agent(action, (s) => ({ key: key(s), agent: name, args: args(s) }), keep, pick);
 const post = (text, keep, extra = () => ({}), name = BOT) =>
   call('post', (s) => ({ text, ...extra(s) }), { name, keep, pick: (v) => v.result.id });
-const inRun = { key: (s) => s.msgRunToken };
 
 export default [
   mayFail(m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Message actions' }), 'agentKey', (v) => v.key)),
@@ -117,13 +118,7 @@ export default [
   call('mention_share', (s) => ({ message: s.msgPrivate, member: OTHER })),
   call('delete_message', (s) => ({ id: s.msgPrivate })),
 
-  // A run cannot delete for good or share channel access. The device's ordinary token still can.
-  post('Kept during a run', 'msgKept'),
-  step('action', 'runs:start', (s) => ({ agentId: s.msgBot, prompt: 'Check the message tests' }), 'msgRun'),
-  call('run_claim', (s) => ({ id: s.msgRun, device: 'messages', runner: 'sbs', hold: true, levels: true }), { keep: 'msgRunToken', pick: (v) => v.result.token }),
-  call('delete_message', (s) => ({ id: s.msgKept }), inRun),
-  call('delete_message', (s) => ({ ids: [s.msgKept] }), inRun),
-  call('mention_share', (s) => ({ message: s.msgGeneralMention, member: s.name }), inRun),
-  call('run_update', (s) => ({ id: s.msgRun, status: 'done' })),
+  // Several of its own at once.
+  post('Kept for the end', 'msgKept'),
   call('delete_message', (s) => ({ ids: [s.msgKept, s.msgGeneralMention] })),
 ];
