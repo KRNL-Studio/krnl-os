@@ -82,7 +82,8 @@ pub(super) fn issue_add(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) 
     for (n, item) in items.iter().enumerate() {
         let item = item.as_object().ok_or_else(|| bad(format!("issues[{n}] must be an object")))?;
         if batch.is_some() {
-            let odd: Vec<_> = item.keys().filter(|k| !ISSUE_ENTRY.contains(&k.as_str())).map(String::as_str).collect();
+            // TS names them in Object.keys order, as convexToJson left the entry: index keys first.
+            let odd = krnl_mcp::keys_as_run(item.keys().filter(|k| !ISSUE_ENTRY.contains(&k.as_str())));
             if !odd.is_empty() {
                 return Err(bad(format!("issues[{n}] takes {}; not {}", ISSUE_ENTRY.join(", "), odd.join(", "))));
             }

@@ -407,6 +407,12 @@ fn filing_argument_refusals_keep_their_words_and_order() {
         (json!({ "project": "Vale", "title": " " }), "Give the issue a title".to_owned()),
         (json!({ "project": "Vale", "issues": [null] }), "issues[0] must be an object".to_owned()),
         (json!({ "project": "Vale", "issues": [{ "typo": 1 }] }), format!("issues[0] takes {}; not typo", "project, title, description, assignee, priority, due, labels, status, folder, create_project, parent, not_duplicate")),
+        // An entry reaches today's backend through convexToJson, which sorts its keys by code unit,
+        // and Object.keys then puts index keys first (checked with convex/values).
+        (
+            json!({ "project": "Vale", "issues": [{ "zeta": 1, "title": "T", "Zed": 1, "10": 1, "_x": 1, "2": 1, "b": 1, "01": 1 }] }),
+            format!("issues[0] takes {}; not 2, 10, 01, Zed, _x, b, zeta", "project, title, description, assignee, priority, due, labels, status, folder, create_project, parent, not_duplicate"),
+        ),
         (json!({ "project": "Vale", "title": "New", "not_duplicate": "yes" }), "not_duplicate must be true or false; got \"yes\"".to_owned()),
         (json!({ "project": "Vale", "title": "New", "parent": null }), "parent must name one; leave it out to name none".to_owned()),
         (json!({ "project": "Vale", "title": "New", "source": 5 }), "source must be text".to_owned()),
