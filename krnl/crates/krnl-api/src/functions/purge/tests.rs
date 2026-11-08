@@ -374,10 +374,8 @@ fn set(x: &mut Atlas, label: &str, project: Option<&str>) -> Set {
     }
     let family = |name: &str| format!("{name}:{label}");
     let with = |more: &[String]| base.iter().chain(more).cloned().collect::<Vec<_>>();
-    let mut out = Set::default();
-
     // Files first; the rows below claim them.
-    out.shared = x.file(&with(&[family("shared")]), "shared bytes");
+    let mut out = Set { shared: x.file(&with(&[family("shared")]), "shared bytes"), ..Set::default() };
     let f_doc = x.file(&with(&[family("doc")]), "doc bytes");
     let f_child = x.file(&with(&[family("doc")]), "child bytes");
     let f_row_page = x.file(&with(&[family("database")]), "row page bytes");
