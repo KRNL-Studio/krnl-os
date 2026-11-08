@@ -1,7 +1,8 @@
 /* Agent filing and session wrappers, in a project of their own.
    Stored attachment successes stay in Rust tests: filesAccess.mjs documents that the common
    upload routes are not ported. Calls below cover the attachment wrappers' input refusals.
-   A board call reaches the core's explicit Unported refusal; the TS side finds no such board.
+   Boards are left out: the core files a board as unported until the boards port, whose script
+   (boards.mjs) files them.
    No verified session accompanies these calls, so session_waiting is empty and session_end is null. */
 import { agent, idOf, jobs, m, mayFail, missing } from './lib.mjs';
 
@@ -47,9 +48,6 @@ export default [
   call('file', (s) => ({ channel: 'nope', project: s.filesProject, folder: '' })),
   call('file', (s) => ({ channel: s.general, project: s.filesProject, folder: '' })),
   call('file', (s) => ({ database: s.filesDatabase, project: s.project, folder: '' })),
-  // A missing board needs no board setup, and cannot change the shared workspace.
-  call('file', () => ({ board: missing(10003), folder: '' })),
-  call('file', () => ({ items: [{ kind: 'board', id: missing(10003) }], folder: '' })),
   m('folders:create', (s) => ({ projectId: s.filesProject, name: 'Private papers' }), 'filesPrivate'),
   m('folders:setAccess', (s) => ({ folderId: s.filesPrivate, members: [s.me] }), 'filesPrivateShut'),
   m('channels:create', (s) => ({ workspaceId: s.ws, projectId: s.filesProject, folderId: s.filesPrivate, name: 'private-filing' }), 'filesHidden'),

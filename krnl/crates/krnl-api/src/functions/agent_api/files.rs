@@ -2,7 +2,7 @@
 
 use krnl_core::access::Visible;
 use krnl_core::id::is_id_of;
-use krnl_core::{AppError, AppResult, Table};
+use krnl_core::{unported, AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
 
@@ -179,10 +179,8 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
             }
             str_of(&doc_for(ctx, w, me, &args, false)?.into_inner(), "_id").to_owned()
         }
-        ItemKind::Board => {
-            table_of(parsed)?;
-            unreachable!()
-        }
+        // TS boardFor(ctx, me, {id, project}, 'view'), once the boards unit ports it.
+        ItemKind::Board => unported!("folders:file for a board (no Boards table yet)"),
         ItemKind::Database => {
             if !is_id_of(reference, Table::Databases) {
                 return Err(AppError::app("not_found", "No such database"));
