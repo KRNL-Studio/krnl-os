@@ -211,7 +211,7 @@ fn short_words_strangers_archived_channels_and_row_pages_find_nothing() {
     assert!(x.search(&stranger, "owl").is_empty());
 }
 
-// TS: hub/convex/databaseAgent.test.ts:203
+// TS: hub/convex/databaseAgent.test.ts:203, for a database in a project (lib/databaseComputed.ts:169 the url).
 #[test]
 fn a_database_row_is_found_with_its_url() {
     let x = atlas("search-row");
@@ -230,6 +230,6 @@ fn a_database_row_is_found_with_its_url() {
     assert_eq!(
         found,
         &json!({ "kind": "row", "id": row, "title": "Riverboat", "sub": "Vale", "projectId": x.project,
-                 "url": format!("/w/{}/databases/{database}/rows/{row}", x.w.ws) })
+                 "url": format!("/w/{}/p/{}/databases/{database}/rows/{row}", x.w.ws, x.project) })
     );
 }
