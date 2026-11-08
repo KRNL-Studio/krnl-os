@@ -12,6 +12,7 @@ mod caller;
 mod checklist;
 mod history;
 pub(crate) mod names;
+mod organise;
 mod reads;
 mod runner;
 pub(crate) mod shapes;
@@ -163,6 +164,12 @@ fn action_of(name: &str) -> Option<Action> {
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
         "folders" => Action::Read(reads::folders),
+        "folder_add" => Action::Write(organise::folder_add),
+        "folder_update" => Action::Write(organise::folder_update),
+        "folder_delete" => Action::Write(organise::folder_delete),
+        "channel_add" => Action::Write(organise::channel_add),
+        "channel_update" => Action::Write(organise::channel_update),
+        "folder_access" => Action::Write(organise::folder_access),
         "knowledge_search" => Action::Read(knowledge::knowledge_search),
         "knowledge_fetch" => Action::Read(knowledge::knowledge_fetch),
         "docs_page" => Action::Read(knowledge::docs_page),
@@ -286,6 +293,8 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
     Ok((viewer, me))
 }
 
+#[cfg(test)]
+mod organise_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
