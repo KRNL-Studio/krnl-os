@@ -276,6 +276,14 @@ fn atlas(name: &str) -> Atlas {
         json!({ "kind": "doc", "rootId": "older", "workspaceId": ws, "startedAt": now, "finishedAt": now, "rows": 3, "files": 0, "bytes": 0 }),
         &w_,
     );
+    // TS: hub/convex/lib/purge.ts:398-405
+    let bulk_job = x.insert(
+        Table::IssueBulkJobs,
+        json!({ "workspaceId": ws, "by": me, "kind": "update", "total": 0, "pieces": 1,
+                "phase": "done", "next": 0, "processed": 0, "updated": 0, "kept": 0, "skipped": 0, "updatedAt": now }),
+        &w_,
+    );
+    x.insert(Table::IssueBulkPieces, json!({ "jobId": bulk_job, "index": 0, "issueIds": [] }), &w_);
     // Connections: Rohit's in two workspaces, Priya's in one.
     let side_member =
         x.w.app.store.read(|r| Ok(r.first(Table::Members, &[("workspaceId", json!(side))])?.unwrap())).unwrap();

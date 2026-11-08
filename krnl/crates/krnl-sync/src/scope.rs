@@ -23,9 +23,12 @@ impl Scope {
     /// fails to build here until someone decides which it is.
     pub fn of(table: Table) -> Option<Scope> {
         match table {
-            Table::Issues | Table::IssueActivity | Table::IssueDescriptions | Table::IssueViews | Table::RunIssues => {
-                Some(Scope::Issues)
-            }
+            Table::Issues
+            | Table::IssueActivity
+            | Table::IssueDescriptions
+            | Table::IssueMoves
+            | Table::IssueViews
+            | Table::RunIssues => Some(Scope::Issues),
             Table::Channels | Table::Messages => Some(Scope::Chat),
             // Pages, their history and content, and databases, which live in pages.
             Table::DatabaseChanges
@@ -79,6 +82,9 @@ impl Scope {
             // rows a deletion removes travel as deletes of their own; whether the log travels too waits
             // for sync to decide who may delete what on another device (KOB-183).
             Table::Deletions => None,
+            // Like deletion jobs, these carry local scheduled work; their issue changes travel.
+            // TS: hub/convex/issueBulk.ts:234-255
+            Table::IssueBulkJobs | Table::IssueBulkPieces => None,
         }
     }
 
