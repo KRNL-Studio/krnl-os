@@ -190,7 +190,7 @@ fn keys(list: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_match_todays_backend() {
     let l = local();
-    let (_, project, me) = l.launch().await;
+    let (workspace, project, me) = l.launch().await;
     l.file(&project, "Write the launch checklist", json!({ "priority": 2, "status": "todo" })).await;
     let made = l
         .mutation(
@@ -238,6 +238,30 @@ async fn answers_match_todays_backend() {
     assert_eq!(shape(&l.issue(&id).await), captured(GET_PRIORITY));
     assert_eq!(shape(&l.activity(&id).await), captured(ACTIVITY_PRIORITY));
     assert_eq!(shape(&l.list(&project, json!({})).await), captured(LIST_AFTER_PRIORITY));
+
+    // The captured empty page still holds before a round exists. Now read saved rules and a real round too.
+    l.mutation(
+        "workingRules:saveReview",
+        json!({
+            "workspaceId": workspace, "projectId": project, "maxRounds": 3, "blocking": ["data loss"],
+            "expectedRevision": 0
+        }),
+    )
+    .await;
+    l.mutation(
+        "reviews:add",
+        json!({
+            "issueId": id, "reviewer": "Sol", "verdict": "approve",
+            "findings": [{ "text": "Name the helper better", "blocking": false }]
+        }),
+    )
+    .await;
+    let reviews = l.query("reviews:list", json!({ "issueId": id })).await;
+    assert_eq!(reviews["maxRounds"].as_f64(), Some(3.0));
+    assert_eq!(reviews["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(reviews["rounds"][0]["reviewer"], "Sol");
+    assert_eq!(reviews["rounds"][0]["verdict"], "approve");
+    assert_eq!(l.list(&project, json!({})).await["reviewRounds"].as_f64(), Some(3.0));
 }
 
 /// Each change writes the line today's backend writes, raises the revision once per line, and a change that changes

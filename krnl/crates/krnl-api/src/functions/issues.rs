@@ -1,7 +1,7 @@
 //! Issues: a project's list and board, one issue with its family, activity, "Done when" list and earlier
 //! descriptions, and making, changing, moving and triaging them. Ports of hub/convex/issues.ts with
 //! lib/issueActivity.ts, lib/subIssues.ts, lib/scan.ts and shared/checklist.ts, plus the empty answers the issue pages
-//! need from GitHub, reviews and dev mode.
+//! need from GitHub and dev mode.
 //!
 //! Who may read and change an issue is the access model's answer (crate::access): the project's perms, and nothing
 //! at all inside a folder that shuts the caller out. Who hears of a change is told in their inbox (notify.rs): a
@@ -31,9 +31,10 @@ use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
+use super::reviews::{assert_no_blocking_findings, review_rules_of};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, is_admin, perms_at, require_member,
+    access, ask_page, assert_can_at, current_members, directory_of, in_workspace, is_admin, require_member,
     seen_member, viewer_for, visible_folder, Access, Feature, Level, Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
@@ -54,12 +55,10 @@ pub const FUNCTIONS: Functions = &[
     ("issues:check", Run::Mutation(check_done_when)),
     ("issues:triage", Run::Mutation(triage)),
     ("issues:comment", Run::Mutation(comment)),
-    // Parts of the issue pages that are empty in a local, offline workspace: no GitHub, no review rounds
-    // recorded, no dev mode pins.
+    // Parts of the issue pages that are empty in a local, offline workspace: no GitHub or dev mode pins.
     ("github:forProject", Run::Query(github_for_project)),
     ("github:proposals", Run::Query(github_proposals)),
     ("github:issueLinks", Run::Query(empty_for_issue)),
-    ("reviews:list", Run::Query(reviews_list)),
     ("devmode:issuePins", Run::Query(issue_pins)),
 ];
 
@@ -90,10 +89,6 @@ const ASSIGNABLE_READ: usize = 1000;
 const DESCRIPTIONS_KEPT: usize = 50;
 /// Cards renumbered when a column runs out of room between ranks.
 const COLUMN_MAX: usize = 5000;
-/// What a project allows until someone sets its own (reviews.ts REVIEW_DEFAULTS).
-pub(crate) const REVIEW_MAX_ROUNDS: i64 = 2;
-pub(crate) const REVIEW_BLOCKING: [&str; 3] =
-    ["data loss", "access leaked to someone who should not have it", "one issue's work running twice"];
 
 fn status_label(s: &str) -> &'static str {
     match s {
@@ -541,14 +536,14 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let labels: Vec<Value> =
         labels.into_iter().map(|(label, count)| json!({ "count": count, "label": label })).collect();
     let level = p.perms.issues;
+    let review = review_rules_of(r, str_of(p.project.get(), "workspaceId"), &project_id)?;
     Ok(Visible::from_rows(rows).flatten().zip(p.project).map(|(rows, _)| {
         json!({
             "canComment": level >= Level::Comment,
             "canEdit": level >= Level::Edit,
             "columns": columns,
             "labels": labels,
-            // A project's own review rules are a workingRules row, which this store does not have yet.
-            "reviewRounds": REVIEW_MAX_ROUNDS,
+            "reviewRounds": review["maxRounds"],
             "rows": rows,
             "triage": triage,
             "truncated": truncated,
@@ -1517,25 +1512,6 @@ pub(crate) struct UpdateIssueArgs {
     pub(crate) session_id: Option<String>,
 }
 
-/// Refuses an agent marking an issue done while its latest review round has blocking findings.
-/// Findings that do not block never stop it, and a person may always decide.
-/// TS: hub/convex/reviews.ts:128 assertNoBlockingFindings
-fn assert_no_blocking_findings(me: &Doc, issue: &Doc, key: &str) -> AppResult<()> {
-    let blocking = issue.get("review").filter(|r| truthy(Some(*r))).and_then(|r| r.get("blocking"));
-    let n = match blocking.and_then(Value::as_f64) {
-        Some(n) if n != 0.0 => n,
-        _ => return Ok(()),
-    };
-    if str_of(me, "kind") == "human" {
-        return Ok(());
-    }
-    // reviews.ts `plural`: `${n} blocking finding(s)`.
-    let findings = format!("{} blocking finding{}", js_number_text(n), if n == 1.0 { "" } else { "s" });
-    Err(conflict(format!(
-        "{key}'s latest review round left {findings}. Fix them and record a round that approves, or ask a person to mark it done."
-    )))
-}
-
 pub fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: UpdateIssueArgs = args(a)?;
     id_arg(&a.issue_id, Table::Issues, "issueId")?;
@@ -2433,32 +2409,6 @@ pub fn empty_for_issue(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Ok(Visible::empty().map(|_: Value| json!([])));
     };
     Ok(issue.map(|_| json!([])))
-}
-
-/// reviews:list: an issue's review rounds and the rules they run under. The rounds live in a reviews table, and a
-/// project's own rules in workingRules, which this store does not have yet: there are no rounds, and the defaults hold.
-// TS: hub/convex/reviews.ts:182
-pub fn reviews_list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let issue_id = issue_args(a)?;
-    let Some(issue) = r.get(Table::Issues, &issue_id)? else { return Ok(Visible::empty()) };
-    let Some((viewer, me)) = seen_member(ctx, r, str_of(&issue, "workspaceId"))? else { return Ok(Visible::empty()) };
-    // Its perms where it is filed: none inside a folder that shuts the reader out.
-    let level = perms_at(ctx, r, me.get(), &Place::of(&issue))?.issues;
-    if level < Level::View {
-        return Ok(Visible::empty());
-    }
-    let Some(issue) = check(&viewer, issue, &in_workspace) else { return Ok(Visible::empty()) };
-    let person = str_of(me.get(), "kind") == "human";
-    Ok(issue.zip(me).map(|(issue, _)| {
-        json!({
-            "blocking": REVIEW_BLOCKING,
-            "canDecide": person && level >= Level::Edit,
-            "canRecord": level >= Level::Comment,
-            "extraRounds": issue.get("extraRounds").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0)),
-            "maxRounds": REVIEW_MAX_ROUNDS,
-            "rounds": [],
-        })
-    }))
 }
 
 /// devmode:issuePins: where an issue was pinned on a site, and its screenshots, which dev mode's port brings.

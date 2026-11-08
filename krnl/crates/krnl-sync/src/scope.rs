@@ -26,6 +26,7 @@ impl Scope {
         match table {
             Table::Boards | Table::BoardOps | Table::BoardMedia => Some(Scope::Boards),
             Table::Issues
+            | Table::Reviews
             | Table::IssueActivity
             | Table::IssueDescriptions
             | Table::IssueMoves
@@ -57,6 +58,7 @@ impl Scope {
             | Table::RunRefusals
             | Table::Runs
             | Table::Users
+            | Table::WorkingRules
             | Table::Workspaces
             | Table::Folders => Some(Scope::Workspace),
             // A device's own records and keys: its API keys and the codes that make them, OAuth

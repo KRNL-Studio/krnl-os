@@ -32,11 +32,13 @@ mod chat;
 mod claims;
 pub(crate) mod client_errors;
 mod colors;
+mod database_agent;
 mod database_computed;
 mod database_formula;
 mod database_move_in;
 mod database_query;
 mod database_relations;
+mod database_row_copies;
 mod database_runtime;
 mod database_shared;
 mod database_subitems;
@@ -73,6 +75,9 @@ mod text_merge;
 mod users;
 mod work_queue;
 mod work_queue_state;
+mod working_rules;
+#[cfg(test)]
+mod working_rules_tests;
 mod workspaces;
 
 /// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
@@ -104,6 +109,9 @@ mod members;
 mod messages_tests;
 mod presence;
 mod prosemirror;
+mod reviews;
+#[cfg(test)]
+mod reviews_tests;
 mod revision_maintenance;
 mod rooms;
 #[cfg(test)]
@@ -153,6 +161,7 @@ const MODULES: &[Functions] = &[
     chat::FUNCTIONS,
     database_relations::FUNCTIONS,
     database_templates::FUNCTIONS,
+    database_row_copies::FUNCTIONS,
     databases::FUNCTIONS,
     docs::FUNCTIONS,
     files_access::FUNCTIONS,
@@ -172,12 +181,14 @@ const MODULES: &[Functions] = &[
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
+    reviews::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
     search::FUNCTIONS,
     users::FUNCTIONS,
     work_queue::FUNCTIONS,
+    working_rules::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
@@ -185,6 +196,7 @@ const MODULES: &[Functions] = &[
 const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
     client_errors::JOBS,
+    database_agent::JOBS,
     database_move_in::JOBS,
     databases::JOBS,
     deletions::JOBS,
