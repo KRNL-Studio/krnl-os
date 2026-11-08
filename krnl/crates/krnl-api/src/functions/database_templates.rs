@@ -357,9 +357,13 @@ pub(crate) fn save_template_for(ctx: &Ctx, w: &Write, me: &Doc, database: &Value
     if rows.len() >= 100 {
         return Err(AppError::app("bad_request", "Use at most 100 templates"));
     }
-    let id = w.insert(Table::DatabaseTemplates, fields(json!({
-        "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "values": a.values, "order": rows.len()
-    })))?;
+    let id = w.insert(
+        Table::DatabaseTemplates,
+        fields(json!({
+            "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "values": a.values,
+            "order": rows.len()
+        })),
+    )?;
     let mut page = fields(json!({
         "workspaceId": me["workspaceId"], "databaseTemplateId": id, "title": name, "markdown": "",
         "createdBy": me["_id"], "updatedBy": me["_id"], "updatedAt": js_number(now_ms()), "archived": false
@@ -494,9 +498,13 @@ pub(crate) fn duplicate_template_for(
         name = format!("{prefix} copy {i}");
         i += 1;
     }
-    let id = w.insert(Table::DatabaseTemplates, fields(json!({
-        "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "values": source["values"], "order": rows.len()
-    })))?;
+    let id = w.insert(
+        Table::DatabaseTemplates,
+        fields(json!({
+            "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "values": source["values"],
+            "order": rows.len()
+        })),
+    )?;
     if let Some(source_page) = source.get("pageId").and_then(Value::as_str) {
         let doc = w.get(Table::Docs, source_page)?.expect("template page");
         let mut page = fields(json!({
