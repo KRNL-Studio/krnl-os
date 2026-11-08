@@ -6,6 +6,7 @@
 pub mod access;
 pub mod functions;
 pub mod live;
+mod pair;
 pub mod presence;
 pub mod realtime;
 pub mod rpc;
@@ -340,6 +341,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
+        .merge(pair::router())
         .merge(side_by_side::router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
@@ -355,6 +357,8 @@ pub async fn serve(app: Arc<App>, port: u16) -> anyhow::Result<(u16, tokio::task
     scheduler::start(&app);
     let router = router(app);
     let task = tokio::spawn(async move {
+        // Each request carries its caller's address, for the per-client limits (POST /api/pair).
+        let router = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
         if let Err(e) = axum::serve(listener, router).await {
             tracing::error!("server stopped: {e}");
         }

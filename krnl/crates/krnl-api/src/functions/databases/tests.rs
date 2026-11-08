@@ -6,6 +6,7 @@
 //! no SQL text to inject into.
 
 use super::*;
+use crate::functions::purge::{self, Options, Root, RootKind};
 use crate::functions::world::{person, World};
 use crate::storage::{self, UploadRecord};
 use crate::Identity;
@@ -1719,4 +1720,208 @@ fn archiving_clears_relations_in_the_schemas_order() {
         .collect();
     // Newest first: `a` was cleared after `z`.
     assert_eq!(cleared, ["a", "z"]);
+}
+
+// Deleting for good (purge.rs), over what these calls write rather than rows put in by hand.
+
+type Rows = std::collections::BTreeMap<String, (Table, Value)>;
+
+/// Every row, without the scheduler's own.
+fn snapshot(w: &World) -> Rows {
+    w.app
+        .store
+        .read(|r| {
+            let mut out = Rows::new();
+            for table in Table::ALL.into_iter().filter(|t| *t != Table::ScheduledFunctions) {
+                let mut stmt = r.conn().prepare(&format!("select id, doc from {}", table.name()))?;
+                let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+                for row in rows {
+                    let (id, doc) = row?;
+                    out.insert(id, (table, serde_json::from_str(&doc)?));
+                }
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// Purge a root to the end, one call after another, as deletions:step carries it on.
+fn purge_all(w: &World, root: Root) {
+    let mut deletion_id = None;
+    for _ in 0..100 {
+        let progress = w
+            .app
+            .store
+            .write(|tx| {
+                purge::purge(tx, &root, Options { by: None, deletion_id: deletion_id.clone() })
+                    .map_err(anyhow::Error::from)
+            })
+            .unwrap();
+        if progress.done {
+            return;
+        }
+        deletion_id = Some(progress.deletion_id);
+    }
+    panic!("the purge never finished");
+}
+
+/// The tables a database's rows are in, with the page a row holds and the files on it.
+const DATABASE_TABLES: [Table; 7] = [
+    Table::Databases,
+    Table::DatabaseRows,
+    Table::DatabaseViews,
+    Table::DatabaseRelationEdges,
+    Table::DatabaseChanges,
+    Table::DatabaseComments,
+    Table::DatabaseConfirmations,
+];
+
+/// A database made through the calls, at `place`: rows (one with a page and a file on it), an edit, a
+/// view, a comment. Returns its id and its rows.
+fn filled(w: &World, ws: &str, place: Value, name: &str) -> (String, Vec<Value>) {
+    let mut a = json!({ "workspaceId": ws, "name": name, "properties": [
+        { "id": "title", "name": "Name", "type": "title" },
+        { "id": "docs", "name": "Docs", "type": "files" },
+    ] });
+    a.as_object_mut().unwrap().extend(place.as_object().unwrap().clone());
+    let db = w.ok(&w.owner, "databases:create", a).as_str().unwrap().to_owned();
+    let call = |path: &str, more: Value| {
+        let mut a = json!({ "databaseId": db });
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        w.ok(&w.owner, path, a)
+    };
+    let rows = ids(&call("databases:rowsAdd", json!({ "rows": [{ "title": "One" }, { "title": "Two" }] })));
+    call("databases:rowsUpdate", json!({ "edits": [{ "rowId": rows[1], "values": { "title": "Two, edited" } }] }));
+    call("databases:saveView", json!({ "name": "Board", "type": "board", "config": {} }));
+    let page = call("databases:ensurePage", json!({ "rowId": rows[0] }));
+    let key = format!("{name}-file");
+    let file = w
+        .app
+        .store
+        .write(|tx| {
+            storage::put_bytes(tx, &key, b"img")?;
+            let id = storage::record_upload(
+                tx,
+                &UploadRecord {
+                    path: key.clone(),
+                    store: "postgres".into(),
+                    key: key.clone(),
+                    workspace_id: ws.to_owned(),
+                    owner: "unused-owner".into(),
+                    size: 3,
+                    sha256: "test".into(),
+                    content_type: Some("image/png".into()),
+                    grant: None,
+                },
+            )?;
+            tx.insert(
+                Table::DocMedia,
+                fields(json!({ "workspaceId": ws, "docId": page, "storageId": id, "name": key, "size": 3,
+                    "contentType": "image/png", "createdBy": w.me })),
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+    call("databases:appendFiles", json!({ "rowId": rows[0], "propertyId": "docs", "storageIds": [file] }));
+    // No call writes a row's comment on the core yet: put in as databaseComments.ts writes one.
+    w.put(
+        Table::DatabaseComments,
+        json!({ "workspaceId": ws, "databaseId": db, "rowId": rows[1], "body": "a note", "by": w.me }),
+    );
+    (db, rows)
+}
+
+/// Purging a project takes the databases filed in it and in its folders, with their rows, row pages and
+/// files, views, comments, relation edges and history; a database of the workspace outside the project
+/// stays, and so does every row of another workspace. Purging the workspace then takes the rest of its
+/// databases. TS: hub/convex/lib/purge.ts:364 (the databases' part of the map)
+#[test]
+fn purging_a_project_or_a_workspace_takes_its_databases_and_nothing_of_another_workspace() {
+    let w = World::new("purge-databases");
+    let base = snapshot(&w);
+    let side = w.ok(&w.owner, "workspaces:create", json!({ "name": "Side" })).as_str().unwrap().to_owned();
+    filled(&w, &side, json!({}), "Side leads");
+    let side_rows: Rows = snapshot(&w).into_iter().filter(|(id, _)| !base.contains_key(id)).collect();
+    let (outside, outside_rows) = filled(&w, &w.ws, json!({}), "Outside");
+    let keep = snapshot(&w);
+
+    let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+    let folder = w.ok(&w.owner, "folders:create", json!({ "projectId": project, "name": "Specs" }));
+    let (filed, _) = filled(&w, &w.ws, json!({ "projectId": project, "folderId": folder }), "Filed");
+    let (loose, loose_rows) = filled(&w, &w.ws, json!({ "projectId": project }), "Loose");
+    // A two-way relation inside the project, and a one-way one from outside it to one of its rows.
+    w.ok(
+        &w.owner,
+        "databases:properties",
+        json!({ "databaseId": filed, "properties": [
+            { "id": "title", "name": "Name", "type": "title" },
+            { "id": "docs", "name": "Docs", "type": "files" },
+            { "id": "loose", "name": "Loose", "type": "relation", "settings": { "relation": { "databaseId": loose } } },
+        ] }),
+    );
+    let filed_rows = ids(&w.ok(
+        &w.owner,
+        "databases:rowsAdd",
+        json!({ "databaseId": filed, "rows": [{ "title": "Linked", "loose": [loose_rows[0]] }] }),
+    ));
+    w.ok(
+        &w.owner,
+        "databases:properties",
+        json!({ "databaseId": outside, "properties": [
+            { "id": "title", "name": "Name", "type": "title" },
+            { "id": "docs", "name": "Docs", "type": "files" },
+            { "id": "in", "name": "In", "type": "relation", "settings": { "relation": { "databaseId": loose, "twoWay": false } } },
+        ] }),
+    );
+    w.ok(
+        &w.owner,
+        "databases:rowsUpdate",
+        json!({ "databaseId": outside, "edits": [{ "rowId": outside_rows[0], "values": { "in": [loose_rows[1]] } }] }),
+    );
+    let all = snapshot(&w);
+    let edges = |rows: &Rows| rows.values().filter(|(t, _)| *t == Table::DatabaseRelationEdges).count();
+    assert!(edges(&all) >= 3, "the relations wrote their edges");
+    let linked = filed_rows[0].as_str().unwrap();
+    assert_eq!(all[linked].1["databaseId"], json!(filed), "the linked row is the filed database's");
+
+    purge_all(&w, Root { kind: RootKind::Project, id: project.as_str().unwrap().to_owned() });
+    let after = snapshot(&w);
+    // Everything written since `keep` went, bar the history of the outside row's edit, which is that row's.
+    let left: Vec<String> = all
+        .iter()
+        .filter(|(id, _)| !keep.contains_key(*id) && after.contains_key(*id))
+        .filter(|(_, (t, row))| !(*t == Table::DatabaseChanges && row["databaseId"] == json!(outside)))
+        .map(|(id, (t, row))| format!("{} {id} {row}", t.name()))
+        .collect();
+    assert!(left.is_empty(), "the project left rows behind: {left:#?}");
+    // What stays is as it was, the outside row's cell that named a row that went included.
+    for (id, row) in keep.iter().filter(|(_, (t, _))| *t != Table::Deletions) {
+        let was = &all[id];
+        assert_eq!(after.get(id), Some(was), "{} {id} changed", row.0.name());
+    }
+    // The database outside the project is among what stayed, in every table it has rows in.
+    for table in
+        [Table::Databases, Table::DatabaseRows, Table::DatabaseViews, Table::DatabaseChanges, Table::DatabaseComments]
+    {
+        let of_outside = |(id, (t, row)): (&String, &(Table, Value))| {
+            *t == table && (*id == outside || row["databaseId"] == json!(outside))
+        };
+        assert!(keep.iter().any(of_outside) && after.iter().any(of_outside), "{}", table.name());
+    }
+
+    purge_all(&w, Root { kind: RootKind::Workspace, id: w.ws.clone() });
+    let after = snapshot(&w);
+    for (id, (table, row)) in &after {
+        if DATABASE_TABLES.contains(table)
+            || *table == Table::Docs
+            || *table == Table::DocMedia
+            || *table == Table::Storage
+        {
+            assert!(side_rows.contains_key(id), "{} {id} of the purged workspace is left: {row}", table.name());
+        }
+    }
+    for (id, row) in &side_rows {
+        assert_eq!(after.get(id), Some(row), "{} {id} of the other workspace changed", row.0.name());
+    }
+    assert!(side_rows.values().any(|(t, _)| *t == Table::DatabaseRows), "the other workspace has rows to keep");
 }

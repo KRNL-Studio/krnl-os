@@ -290,7 +290,6 @@ struct RedeemArgs {
 /// The device side of pairing, which POST /api/pair calls with the caller's network address. Its
 /// arguments are `{ code, device, found }`, and it answers `{ ok: true, key, workspace, label,
 /// invited }` or `{ ok: false, error }`. TS: keys.ts:95
-#[allow(dead_code, reason = "T5's agent API is its first caller")]
 pub(crate) fn redeem_pairing(ctx: &Ctx, w: &Write, client_ip: Option<&str>, a: Value) -> AppResult<Value> {
     redeem_at(ctx, w, client_ip, a, now_ms())
 }
