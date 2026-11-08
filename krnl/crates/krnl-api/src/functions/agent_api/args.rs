@@ -31,7 +31,7 @@ fn count(n: usize) -> String {
 }
 
 /// TS `fits`: `max` in UTF-16 units, as `length` counts.
-fn fits<'s>(k: &str, x: &'s str, max: usize) -> AppResult<&'s str> {
+pub(super) fn fits<'s>(k: &str, x: &'s str, max: usize) -> AppResult<&'s str> {
     let n = js_len(x);
     if n > max {
         return Err(bad(format!("{k} is {} characters; the limit is {}", count(n), count(max))));
