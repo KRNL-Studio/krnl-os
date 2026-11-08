@@ -198,11 +198,21 @@ function startCore() {
 }
 
 async function call(side, kind, fn, args, who) {
-  const res = await fetch(`${side.base}/api/rpc`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...side.signIn(who && personOf(who).letters) },
-    body: JSON.stringify({ calls: [{ kind, path: fn, args }] }),
-  });
+  const send = () =>
+    fetch(`${side.base}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...side.signIn(who && personOf(who).letters) },
+      body: JSON.stringify({ calls: [{ kind, path: fn, args }] }),
+    });
+  let res = await send();
+  // Today's backend allows each caller so many calls a minute (hub/server/rpcLimit.ts), and the
+  // whole run signs in as a few people. A refused batch ran nothing, so wait as it asks and send
+  // it again; the scripts compare answers, not that limit.
+  for (let tries = 0; res.status === 429 && tries < 3; tries++) {
+    const wait = Number(res.headers.get('retry-after')) || 1;
+    await new Promise((done) => setTimeout(done, Math.min(wait, 61) * 1000));
+    res = await send();
+  }
   if (!res.ok) throw new Error(`${fn}: HTTP ${res.status}`);
   const { results } = await res.json();
   return results[0];

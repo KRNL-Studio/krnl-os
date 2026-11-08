@@ -8,6 +8,10 @@ use serde_json::{json, Value};
 pub enum AppError {
     #[error("{message}")]
     App { code: &'static str, message: String },
+    /// An `App` error whose data carries more than its code and message, in the order today's
+    /// ConvexError writes them (`{ code, message, docId, revision }` from knowledge.ts:1147).
+    #[error("{message}")]
+    AppWithData { code: &'static str, message: String, data: Vec<(&'static str, Value)> },
     #[error("Not signed in")]
     Unauthenticated,
     #[error("Could not find public function for '{0}'")]
@@ -44,6 +48,17 @@ impl AppError {
             AppError::App { code, message } => {
                 let data = json!({ "code": code, "message": message });
                 json!({ "status": "error", "errorMessage": data.to_string(), "errorData": data })
+            }
+            AppError::AppWithData { code, message, data } => {
+                // JSON.stringify keeps the data's own key order, which serde_json's maps would sort.
+                let mut text = format!("{{\"code\":{},\"message\":{}", json!(code), json!(message));
+                let mut all = json!({ "code": code, "message": message });
+                for (key, value) in data {
+                    text.push_str(&format!(",{}:{}", json!(key), value));
+                    all[*key] = value.clone();
+                }
+                text.push('}');
+                json!({ "status": "error", "errorMessage": text, "errorData": all })
             }
             AppError::Unauthenticated => {
                 json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" })
@@ -98,5 +113,21 @@ mod tests {
         assert_eq!(reply["errorData"], json!({ "code": "unported", "message": "Not in the desktop app yet" }));
         let e = not_yet_anyhow().unwrap_err().downcast::<AppError>().unwrap();
         assert!(matches!(e, AppError::Unported("runs:failQueued")));
+    }
+
+    #[test]
+    fn data_beyond_the_code_and_message_keeps_its_order_in_the_message() {
+        let e = AppError::AppWithData {
+            code: "conflict",
+            message: "Changed".into(),
+            data: vec![("docId", json!("k1")), ("revision", json!(2))],
+        };
+        assert_eq!(e.to_string(), "Changed");
+        let reply = e.to_result();
+        assert_eq!(reply["errorMessage"], r#"{"code":"conflict","message":"Changed","docId":"k1","revision":2}"#);
+        assert_eq!(
+            reply["errorData"],
+            json!({ "code": "conflict", "message": "Changed", "docId": "k1", "revision": 2 })
+        );
     }
 }
