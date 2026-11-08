@@ -11,6 +11,7 @@ pub(crate) mod args;
 mod bulk;
 mod caller;
 mod checklist;
+mod databases;
 mod history;
 mod messages;
 pub(crate) mod names;
@@ -62,6 +63,8 @@ type WriteAction = fn(&Ctx, &Write, &Doc, &Args, &Verified) -> AppResult<Visible
 #[derive(Clone, Copy)]
 enum Action {
     Read(ReadAction),
+    /// A read that can prepare a query or change a page body in a mutation.
+    ReadThatWrites(ReadAction, WriteAction),
     Write(WriteAction),
     /// An action today's backend has that the core has not ported yet.
     Unported(&'static str),
@@ -206,6 +209,31 @@ fn action_of(name: &str) -> Option<Action> {
         "runner_poll" => Action::Write(runner::runner_poll),
         "run_claim" => Action::Write(runner::run_claim),
         "run_update" => Action::Write(runner::run_update),
+        "db_list" => Action::Read(databases::db_list),
+        "db_create" => Action::Write(databases::db_create),
+        "db_templates" => Action::Read(databases::db_templates),
+        "db_schema" => Action::Read(databases::db_schema),
+        "db_query" => Action::ReadThatWrites(databases::db_query, databases::db_query_write),
+        "db_update" => Action::Write(databases::db_update),
+        "db_rows_add" => Action::Write(databases::db_rows_add),
+        "db_rows_duplicate" => Action::Write(databases::db_rows_duplicate),
+        "db_rows_update" => Action::Write(databases::db_rows_update),
+        "db_row_move" => Action::Write(databases::db_row_move),
+        "db_row_page" => Action::ReadThatWrites(databases::db_row_page, databases::db_row_page_write),
+        "db_property_add" => Action::Write(databases::db_property_add),
+        "db_property_update" => Action::Write(databases::db_property_update),
+        "db_properties_update" => Action::Write(databases::db_properties_update),
+        "db_property_remove" => Action::Write(databases::db_property_remove),
+        "db_properties_order" => Action::Write(databases::db_properties_order),
+        "db_property_convert" => Action::Write(databases::db_property_convert),
+        "db_property_convert_cancel" => Action::Write(databases::db_property_convert_cancel),
+        "db_row_files" => Action::Write(databases::db_row_files),
+        "db_view_save" => Action::Write(databases::db_view_save),
+        "db_view_delete" => Action::Write(databases::db_view_delete),
+        "db_template_save" => Action::Write(databases::db_template_save),
+        "db_template_duplicate" => Action::Write(databases::db_template_duplicate),
+        "db_template_delete" => Action::Write(databases::db_template_delete),
+        "db_templates_set" => Action::Write(databases::db_templates_set),
         _ => {
             let at = ACTIONS.iter().position(|a| *a == name)?;
             Action::Unported(UNPORTED[at])
@@ -242,7 +270,7 @@ pub fn handle_read(ctx: &Ctx, r: &Read, call: &Call) -> AppResult<Answered> {
     // The read actions share code with the writes but never write.
     let args = args_of(call.args);
     match action_of(call.action) {
-        Some(Action::Read(f)) => Ok(Answered::Done(f(ctx, r, &me, &args)?)),
+        Some(Action::Read(f) | Action::ReadThatWrites(f, _)) => Ok(Answered::Done(f(ctx, r, &me, &args)?)),
         Some(Action::Unported(what)) => Err(AppError::Unported(what)),
         // Every read action reads; a write here would be a mistake in the tables above.
         Some(Action::Write(_)) | None => {
@@ -279,7 +307,7 @@ pub fn handle_call(
     let args = args_of(call.args);
     match f {
         Action::Read(f) => f(ctx, w, &me, &args),
-        Action::Write(f) => f(ctx, w, &me, &args, &verified),
+        Action::Write(f) | Action::ReadThatWrites(_, f) => f(ctx, w, &me, &args, &verified),
         Action::Unported(what) => Err(AppError::Unported(what)),
     }
 }

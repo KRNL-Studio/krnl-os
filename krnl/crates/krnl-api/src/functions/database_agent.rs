@@ -1,0 +1,1566 @@
+//! Agent database actions and preview expiry. TS: hub/convex/databaseAgent.ts:1-1098.
+//! Forms and row comments wait for databaseForms.ts and databasePages.ts.
+
+use super::agent_api::{
+    args::{js_to_number, Args},
+    names::decide,
+};
+use super::database_computed::{computed_references, prepare_local_computed, properties};
+use super::database_relations::{random_uuid, resolve_relations};
+use super::database_runtime::{database_descendants, database_rows_for, RowSelector};
+use super::database_shared::{automatic, field, join_known, parse_cell, stable_serialize};
+use super::database_subitems::set_parent_for;
+use super::database_templates as templates;
+use super::database_values::validate_values;
+use super::databases::*;
+use super::js::{date_parse, js_len, js_trim, truthy};
+use super::keys::sha256;
+use super::prosemirror::{commit_prepared_document, live_document, replace_step, settle_edits};
+use super::{fields, now_ms, str_of, Job, Jobs};
+use crate::access::{access, Feature, Level, Place};
+use crate::rpc::Ctx;
+use crate::App;
+use krnl_core::{id::is_id_of, AppError, AppResult, Table};
+use krnl_docs::{
+    blocknote::markdown_to_blocks,
+    document::{blocks_node, document_blocks, document_markdown},
+};
+use krnl_store::{Doc, Index, Order, Read, Write};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+pub const JOBS: Jobs = &[("databaseAgent:expire", Job::Mutation(expire))];
+fn fail(code: &'static str, message: impl Into<String>) -> AppError {
+    AppError::app(code, message)
+}
+fn bad(message: impl Into<String>) -> AppError {
+    fail("bad_request", message)
+}
+fn text<'a>(v: Option<&'a Value>, label: &str) -> AppResult<&'a str> {
+    v.and_then(Value::as_str).filter(|s| js_len(s) <= 200).ok_or_else(|| bad(format!("{label} must be text")))
+}
+fn words<'a>(v: Option<&'a Value>, label: &str) -> AppResult<&'a str> {
+    v.and_then(Value::as_str).ok_or_else(|| bad(format!("{label} must be text")))
+}
+fn yes_no(v: &Value, label: &str) -> AppResult<bool> {
+    v.as_bool().ok_or_else(|| bad(format!("{label} must be true or false")))
+}
+fn object(v: Option<&Value>) -> AppResult<&Args> {
+    v.and_then(Value::as_object).ok_or_else(|| bad("Expected an object"))
+}
+fn only_known<'a>(v: &'a Value, what: &str, known: &[&str]) -> AppResult<&'a Args> {
+    let o = object(Some(v))?;
+    let odd: Vec<_> = o.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+    if !odd.is_empty() {
+        return Err(bad(format!("{what} takes {}; not {}", known.join(", "), odd.join(", "))));
+    }
+    Ok(o)
+}
+fn find_ref<'a>(
+    all: &'a [Value],
+    reference: &str,
+    key: &str,
+    what: &str,
+    list: &str,
+    escape: &str,
+) -> AppResult<Option<&'a Value>> {
+    let by_id = all.iter().find(|x| field(x, key) == reference);
+    let by_name: Vec<_> = all
+        .iter()
+        .filter(|x| field(x, "name").as_str().unwrap_or_default().to_lowercase() == reference.to_lowercase())
+        .collect();
+    if let Some(id) = by_id {
+        if by_name.iter().any(|x| !std::ptr::eq(*x, id)) {
+            let name = field(id, "name").as_str().unwrap_or_default();
+            return Err(bad(format!("{reference} is the ID of {name} and the name of another {what}. Use {name}'s name, or the other's ID from {list}.{escape}")));
+        }
+    }
+    if by_name.len() > 1 && by_id.is_none() {
+        let (first, rest) = what.split_once(' ').unwrap_or((what, ""));
+        let plural = if rest.is_empty() { format!("{first}s") } else { format!("{first}s {rest}") };
+        return Err(bad(format!("{} {plural} are called {reference}. Use its ID from {list}.{escape}", by_name.len())));
+    }
+    Ok(by_id.or_else(|| by_name.first().copied()))
+}
+fn by_ref<'a>(
+    all: &'a [Value],
+    reference: &str,
+    key: &str,
+    what: &str,
+    list: &str,
+    escape: &str,
+) -> AppResult<&'a Value> {
+    find_ref(all, reference, key, what, list, escape)?
+        .ok_or_else(|| fail("not_found", format!("No {what} {reference}")))
+}
+fn property_for<'a>(p: &'a [Value], reference: Option<&Value>) -> AppResult<&'a Value> {
+    by_ref(
+        p,
+        text(reference, "Property")?,
+        "id",
+        "property",
+        "db_schema",
+        " If both are taken, rename one with db_property_update and property_id.",
+    )
+}
+fn target_for<'a>(p: &'a [Value], a: &Args) -> AppResult<&'a Value> {
+    let Some(v) = a.get("property_id") else { return property_for(p, a.get("property")) };
+    if a.contains_key("property") {
+        return Err(bad("Give property or property_id, not both"));
+    }
+    let id = text(Some(v), "property_id")?;
+    p.iter().find(|p| field(p, "id") == id).ok_or_else(|| fail("not_found", format!("No property with the ID {id}")))
+}
+fn selected_property<'a>(p: &'a [Value], o: &Args, what: &str) -> AppResult<&'a Value> {
+    if ["property", "propertyId"].iter().any(|k| o.get(*k) == Some(&Value::Null)) {
+        return Err(bad(format!("{what}: property and propertyId are text; leave one out rather than null")));
+    }
+    let by_id = o
+        .get("propertyId")
+        .map(|id| -> AppResult<&Value> {
+            let id = text(Some(id), "Property ID")?;
+            p.iter().find(|p| field(p, "id") == id).ok_or_else(|| bad(format!("No property with the ID {id}")))
+        })
+        .transpose()?;
+    let property = if o.contains_key("property") { Some(property_for(p, o.get("property"))?) } else { by_id };
+    let property = property.ok_or_else(|| bad(format!("{what} needs property or propertyId")))?;
+    if by_id.is_some_and(|id| field(id, "id") != field(property, "id")) {
+        return Err(bad(format!(
+            "{what} names two properties: {} and {}",
+            text(o.get("property"), "Property")?,
+            field(by_id.unwrap(), "id").as_str().unwrap_or_default()
+        )));
+    }
+    Ok(property)
+}
+fn person_ref(members: &[Value], reference: &str) -> AppResult<Option<String>> {
+    let live: Vec<_> = members.iter().filter(|m| !truthy(m.get("removed"))).cloned().collect();
+    Ok(find_ref(&live, reference, "_id", "person", "members", "")?.and_then(|m| m["_id"].as_str()).map(str::to_owned))
+}
+fn option_ref(p: &Value, reference: &str) -> AppResult<Option<String>> {
+    let options = p["settings"]["options"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Ok(find_ref(
+        options,
+        reference,
+        "id",
+        &format!("option of {}", p["name"].as_str().unwrap_or_default()),
+        "db_schema",
+        "",
+    )?
+    .and_then(|o| o["id"].as_str())
+    .map(str::to_owned))
+}
+fn value_for(p: &Value, value: &Value, members: &[Value]) -> AppResult<Value> {
+    let ty = p["type"].as_str().unwrap_or_default();
+    let member = |s: &str| -> AppResult<Value> { Ok(json!(person_ref(members, s)?.unwrap_or_else(|| s.into()))) };
+    let option = |s: &str| -> AppResult<Value> { Ok(json!(option_ref(p, s)?.unwrap_or_else(|| s.into()))) };
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    if ty == "title" && value.as_str().is_some_and(|s| js_trim(s).is_empty()) {
+        return Err(bad(format!("{} is required: give the row a title", p["name"].as_str().unwrap_or_default())));
+    }
+    if let Some(s) = value.as_str() {
+        if ["created_time", "edited_time"].contains(&ty) {
+            return Ok(json!(date_parse(s)));
+        }
+        if ["created_by", "edited_by"].contains(&ty) {
+            return member(s);
+        }
+        if ["select", "status"].contains(&ty) && !js_trim(s).is_empty() {
+            return option(js_trim(s));
+        }
+        if ty == "multi_select" {
+            let pieces = s.split(',').map(str::to_owned).collect::<Vec<_>>();
+            let options = p["settings"]["options"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let picked = join_known(
+                &pieces,
+                |s| {
+                    options.iter().any(|o| {
+                        o["id"] == s || o["name"].as_str().is_some_and(|n| n.to_lowercase() == s.to_lowercase())
+                    })
+                },
+                ",",
+            );
+            let out = picked.iter().map(|s| option(js_trim(s))).collect::<AppResult<Vec<_>>>()?;
+            return Ok(if out.is_empty() { Value::Null } else { json!(out) });
+        }
+    }
+    let parsed = if let Some(s) = value.as_str() {
+        parse_cell(s, p, &json!({"strict":true})).map_err(bad)?
+    } else {
+        value.clone()
+    };
+    if ty == "person" {
+        if let Some(a) = parsed.as_array() {
+            return a
+                .iter()
+                .map(|v| member(v.as_str().unwrap_or_default()))
+                .collect::<AppResult<Vec<_>>>()
+                .map(Value::Array);
+        }
+    }
+    if ["select", "status"].contains(&ty) {
+        if let Some(s) = parsed.as_str() {
+            return option(s);
+        }
+    }
+    if ty == "multi_select" {
+        if let Some(a) = parsed.as_array() {
+            return a
+                .iter()
+                .map(|v| option(v.as_str().unwrap_or_default()))
+                .collect::<AppResult<Vec<_>>>()
+                .map(Value::Array);
+        }
+    }
+    Ok(parsed)
+}
+fn once(values: &Args, p: &Value, key: &str) -> AppResult<()> {
+    if values.contains_key(p["id"].as_str().unwrap_or_default()) {
+        return Err(bad(format!(
+            "{key} names {}, which has a value already in this row; give it once",
+            p["name"].as_str().unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+fn values_for(p: &[Value], input: Option<&Value>, members: &[Value], presets: bool) -> AppResult<Value> {
+    let mut values = Map::new();
+    for (name, value) in object(input)? {
+        let property = property_for(p, Some(&json!(name)))?;
+        once(&values, property, name)?;
+        if automatic(&property["type"]) {
+            return Err(bad(if presets {
+                "Automatic properties cannot be preset"
+            } else {
+                "Automatic properties cannot be written"
+            }));
+        }
+        let v = if presets && value.as_str().is_some_and(templates::has_token) {
+            match property["type"].as_str().unwrap_or_default() {
+                "date" => json!({"start":js_trim(value.as_str().unwrap())}),
+                "person" if js_trim(value.as_str().unwrap()) == "@me" => json!(["@me"]),
+                _ => value.clone(),
+            }
+        } else {
+            value_for(property, value, members)?
+        };
+        values.insert(property["id"].as_str().unwrap_or_default().into(), v);
+    }
+    if presets {
+        Ok(json!(values))
+    } else {
+        validate_values(&json!(p), &json!(values))
+    }
+}
+fn choice_for(p: &Value, entry: &Value, members: &[Value]) -> AppResult<Value> {
+    let name = js_trim(text(Some(entry), "Filter value")?);
+    let ty = p["type"].as_str().unwrap_or_default();
+    if ["person", "created_by", "edited_by"].contains(&ty) {
+        return person_ref(members, name)?.map(|v| json!(v)).ok_or_else(|| bad(format!("No person {name}")));
+    }
+    if ["select", "status", "multi_select"].contains(&ty) {
+        return option_ref(p, name)?
+            .map(|v| json!(v))
+            .ok_or_else(|| bad(format!("No option {name} in {}", p["name"].as_str().unwrap_or_default())));
+    }
+    Ok(json!(name))
+}
+fn filter_for(p: &[Value], raw: &Value, members: &[Value], depth: usize) -> AppResult<Value> {
+    if depth > 8 {
+        return Err(bad("Too many filter groups"));
+    }
+    let filter = object(Some(raw))?;
+    if filter.get("op").is_some_and(|v| v == "and" || v == "or") {
+        only_known(raw, "A filter group", &["op", "filters"])?;
+        let filters = filter
+            .get("filters")
+            .and_then(Value::as_array)
+            .filter(|f| f.len() <= 100)
+            .ok_or_else(|| bad("Invalid filter group"))?;
+        return Ok(
+            json!({"op":filter["op"],"filters":filters.iter().map(|f|filter_for(p,f,members,depth+1)).collect::<AppResult<Vec<_>>>()?}),
+        );
+    }
+    only_known(raw, "A filter", &["property", "propertyId", "op", "value"])?;
+    let property = selected_property(p, filter, "A filter")?;
+    let op = text(filter.get("op"), "Filter condition")?;
+    if op == "any_of" || op == "none_of" {
+        let raw = match filter.get("value") {
+            Some(Value::Array(a)) => a.clone(),
+            Some(Value::String(s)) => s.split(',').map(|s| json!(s)).collect(),
+            _ => return Err(bad(format!("{op} needs a list of values"))),
+        };
+        return Ok(
+            json!({"propertyId":property["id"],"op":op,"value":raw.iter().map(|v|choice_for(property,v,members)).collect::<AppResult<Vec<_>>>()?}),
+        );
+    }
+    let ty = property["type"].as_str().unwrap_or_default();
+    let mut out = json!({"propertyId":property["id"],"op":op});
+    if ["empty", "not_empty"].contains(&op) {
+        return Ok(out);
+    }
+    let Some(v) = filter.get("value") else { return Ok(out) };
+    let mut value = if ["select", "status", "multi_select"].contains(&ty) && ty != "multi_select" && v.is_string() {
+        choice_for(property, v, members)?
+    } else {
+        value_for(property, v, members)?
+    };
+    if op.contains("contains") {
+        if let Some(a) = value.as_array() {
+            value = a.first().cloned().unwrap_or(json!(""));
+        }
+    }
+    if ty == "multi_select"
+        && value.is_string()
+        && !property["settings"]["options"].as_array().is_some_and(|a| a.iter().any(|o| o["id"] == value))
+    {
+        return Err(bad(format!(
+            "No option {} in {}",
+            value.as_str().unwrap(),
+            property["name"].as_str().unwrap_or_default()
+        )));
+    }
+    out["value"] = value;
+    Ok(out)
+}
+fn request_for(p: &[Value], a: &Args, members: &[Value]) -> AppResult<Value> {
+    let sorts=a.get("sorts").map(|v| -> AppResult<Value> {
+        let a=v.as_array().filter(|a|a.len()<=10).ok_or_else(||bad("Use at most ten sorts"))?;
+        a.iter().map(|s|{let s=only_known(s,"A sort",&["property","propertyId","direction"])?;
+ Ok(json!({"propertyId":selected_property(p,s,"A sort")?["id"],"direction":text(s.get("direction"),"Sort direction")?}))}).collect::<AppResult<Vec<_>>>().map(Value::Array)
+    }).transpose()?;
+    let totals = a
+        .get("totals")
+        .map(|v| -> AppResult<Value> {
+            let mut out = Map::new();
+            for (name, op) in object(Some(v))? {
+                out.insert(property_for(p, Some(&json!(name)))?["id"].as_str().unwrap_or_default().into(), op.clone());
+            }
+            Ok(json!(out))
+        })
+        .transpose()?;
+    let mut out = Map::new();
+    if let Some(v) = a.get("filters") {
+        out.insert("filters".into(), filter_for(p, v, members, 0)?);
+    }
+    if let Some(v) = sorts {
+        out.insert("sorts".into(), v);
+    }
+    if let Some(v) = totals {
+        out.insert("totals".into(), v);
+    }
+    if let Some(v) = a.get("group_by") {
+        out.insert("groupBy".into(), property_for(p, Some(v))?["id"].clone());
+    }
+    if let Some(v) = a.get("search") {
+        out.insert("search".into(), json!(text(Some(v), "Search")?));
+    }
+    if let Some(v) = a.get("cursor") {
+        out.insert(
+            "cursor".into(),
+            json!(v.as_str().filter(|s| js_len(s) <= 2_000_000).ok_or_else(|| bad("Invalid cursor"))?),
+        );
+    }
+    out.insert("limit".into(), json!(if a.contains_key("limit") { js_to_number(a.get("limit")) } else { 100.0 }));
+    Ok(json!(out))
+}
+const VIEW_TYPES: &[&str] = &["table", "board", "list", "gallery", "calendar", "timeline"];
+const PROPERTY_SETTINGS: &[&str] = &["swimlane", "dateProperty", "coverProperty", "endDateProperty"];
+const VIEW_SETTINGS: &[&str] = &[
+    "swimlane",
+    "dateProperty",
+    "coverProperty",
+    "endDateProperty",
+    "cardSize",
+    "calendarMode",
+    "timelineZoom",
+    "timelineTable",
+    "showEmptyGroups",
+];
+const OPTION_KEYS: &[&str] = &["id", "name", "color", "group"];
+fn settings_input(v: &Value) -> AppResult<&Args> {
+    let s = only_known(
+        v,
+        "settings",
+        &[
+            "formula",
+            "rollup",
+            "relation",
+            "format",
+            "currency",
+            "min",
+            "max",
+            "prefix",
+            "relative",
+            "hideWhenEmpty",
+            "options",
+            "pinned",
+        ],
+    )?;
+    for (key, known) in [
+        ("formula", &["expression", "resultType", "bindings", "relatedBindings"][..]),
+        ("rollup", &["relationId", "propertyId", "operation"][..]),
+        ("relation", &["databaseId", "pairedPropertyId", "twoWay"][..]),
+    ] {
+        if let Some(v) = s.get(key).filter(|v| !v.is_null()) {
+            only_known(v, &format!("settings.{key}"), known)?;
+        }
+    }
+    Ok(s)
+}
+fn view_config_for(p: &[Value], a: &Args, members: &[Value], base: &Value) -> AppResult<Value> {
+    let request_args: Args = ["filters", "sorts", "totals", "group_by"]
+        .into_iter()
+        .filter_map(|k| a.get(k).filter(|v| !v.is_null()).map(|v| (k.into(), v.clone())))
+        .collect();
+    let request = request_for(p, &request_args, members)?;
+    let mut config = base.as_object().cloned().unwrap_or_default();
+    for key in ["settings", "widths"] {
+        if a.get(key) == Some(&Value::Null) {
+            return Err(bad(format!("{key} takes the ones to change; set one to null to clear it")));
+        }
+    }
+    for (arg, key) in [
+        ("filters", "filters"),
+        ("sorts", "sorts"),
+        ("totals", "totals"),
+        ("group_by", "groupBy"),
+        ("properties", "visibleProperties"),
+        ("frozen", "frozen"),
+        ("widths", "widths"),
+    ] {
+        let Some(value) = a.get(arg) else { continue };
+        if value.is_null() {
+            config.remove(key);
+            continue;
+        }
+        let value = match arg {
+            "properties" => json!(value
+                .as_array()
+                .ok_or_else(|| bad("properties must be a list"))?
+                .iter()
+                .map(|v| property_for(p, Some(v)).map(|p| p["id"].clone()))
+                .collect::<AppResult<Vec<_>>>()?),
+            "frozen" => {
+                if !value.is_number() {
+                    return Err(bad("frozen must be a number"));
+                }
+                value.clone()
+            }
+            "widths" => {
+                let mut widths = base["widths"].as_object().cloned().unwrap_or_default();
+                for (reference, width) in object(Some(value))? {
+                    let prop = property_for(p, Some(&json!(reference)))?;
+                    let id = prop["id"].as_str().unwrap_or_default();
+                    if width.is_null() {
+                        widths.remove(id);
+                    } else {
+                        if !width.is_number() {
+                            return Err(bad("A column width is a number of pixels"));
+                        }
+                        widths.insert(id.into(), width.clone());
+                    }
+                }
+                json!(widths)
+            }
+            _ => request[key].clone(),
+        };
+        config.insert(key.into(), value);
+    }
+    if let Some(value) = a.get("settings").filter(|v| !v.is_null()) {
+        let mut settings = base["settings"].as_object().cloned().unwrap_or_default();
+        for (key, value) in only_known(value, "settings", VIEW_SETTINGS)? {
+            if value.is_null() {
+                settings.remove(key);
+            } else {
+                settings.insert(
+                    key.clone(),
+                    if PROPERTY_SETTINGS.contains(&key.as_str()) {
+                        property_for(p, Some(value))?["id"].clone()
+                    } else {
+                        value.clone()
+                    },
+                );
+            }
+        }
+        config.insert("settings".into(), json!(settings));
+    }
+    Ok(json!(config))
+}
+fn view_name(value: &Value) -> AppResult<&str> {
+    let name = words(Some(value), "View name")?;
+    if js_len(name) > 100 {
+        return Err(bad(format!("A view name is at most 100 characters; this one is {}", js_len(name))));
+    }
+    Ok(name)
+}
+fn view_shown(view: &Value) -> Value {
+    json!({"id":view["_id"],"name":view["name"],"type":view["type"],"config":view["config"],"visibility":view.get("visibility").filter(|v|!v.is_null()).unwrap_or(&json!("shared"))})
+}
+fn property_input(raw: &Value) -> AppResult<Value> {
+    let p = only_known(raw, "A property", &["id", "name", "type", "settings"])?;
+    let settings = p.get("settings").map(settings_input).transpose()?;
+    let mut out = json!({"id":match p.get("id"){Some(v)=>text(Some(v),"Property ID")?.into(),None=>format!("p_{}",random_uuid().replace('-',""))},"name":text(p.get("name"),"Property name")?,"type":text(p.get("type"),"Property type")?});
+    if let Some(settings) = settings {
+        let mut s = settings.clone();
+        if let Some(options) = settings.get("options").and_then(Value::as_array) {
+            s.insert(
+                "options".into(),
+                json!(options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| -> AppResult<Value> {
+                        if let Some(name) = o.as_str() {
+                            let mut opt = json!({"id":format!("o{i}"),"name":name,"color":"#3b82f6"});
+                            if p.get("type") == Some(&json!("status")) {
+                                opt["group"] = json!("todo");
+                            }
+                            Ok(opt)
+                        } else {
+                            Ok(json!(only_known(o, "An option", OPTION_KEYS)?))
+                        }
+                    })
+                    .collect::<AppResult<Vec<_>>>()?),
+            );
+        }
+        out["settings"] = json!(s);
+    }
+    Ok(out)
+}
+fn changed_property(p: &Value, a: &Args) -> AppResult<Value> {
+    if a.get("type").is_some_and(|v| v != &p["type"]) {
+        return Err(bad("A property’s type is changed with db_property_convert, which converts its values"));
+    }
+    if !a.contains_key("name") && !a.contains_key("settings") {
+        return Err(bad("Give a new name or settings"));
+    }
+    let settings = a.get("settings").map(settings_input).transpose()?;
+    if settings.and_then(|s| s.get("options")).is_some_and(|v| !v.is_array()) {
+        return Err(bad("options must be a list"));
+    }
+    let had = p["settings"]["options"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut out = p.clone();
+    if let Some(v) = a.get("name") {
+        out["name"] = json!(text(Some(v), "Property name")?);
+    }
+    if let Some(settings) = settings {
+        let mut s = p["settings"].as_object().cloned().unwrap_or_default();
+        s.extend(settings.clone());
+        if let Some(options) = settings.get("options").and_then(Value::as_array) {
+            let options=options.iter().map(|o| -> AppResult<Value> {
+                let given=if o.is_string(){fields(json!({"name":o}))}else{only_known(o,"An option",OPTION_KEYS)?.clone()};
+                let name=text(given.get("name"),"Option name")?;
+                let id=given.get("id").map(|v|text(Some(v),"Option ID")).transpose()?;
+                let alike:Vec<_>=had.iter().filter(|x|x["name"].as_str().is_some_and(|n|n.to_lowercase()==name.to_lowercase())).collect();
+                let same=match id.and_then(|id|had.iter().find(|x|x["id"]==id)) {Some(x)=>Some(x),None=>{if alike.len()>1{return Err(bad(format!("{} options of {} are called {name}. Give each as {{id, name}}, with its ID from db_schema.",alike.len(),p["name"].as_str().unwrap_or_default())));
+}alike.first().copied()}};
+                if let (Some(id),Some(same))=(id,same){if same["id"]!=id{return Err(bad(format!("The option {} has the id {}, not {id}",same["name"].as_str().unwrap_or_default(),same["id"].as_str().unwrap_or_default())));
+}}
+                let mut option=same.cloned().unwrap_or_else(||{let mut o=json!({"id":format!("o_{}",random_uuid().replace('-',"")),"color":"#3b82f6"});
+if p["type"]=="status"{o["group"]=json!("todo");
+}o});
+                option.as_object_mut().unwrap().extend(given.clone());
+option["name"]=json!(name);
+if let Some(same)=same{option["id"]=same["id"].clone();
+}Ok(option)
+            }).collect::<AppResult<Vec<_>>>()?;
+            s.insert("options".into(), json!(options));
+        }
+        out["settings"] = json!(s);
+    }
+    Ok(out)
+}
+fn shown(p: Option<&Value>, value: Option<&Value>) -> Value {
+    let Some(p) = p else { return value.cloned().unwrap_or(Value::Null) };
+    let label = |v: &Value| {
+        p["settings"]["options"]
+            .as_array()
+            .and_then(|a| a.iter().find(|o| o["id"] == *v))
+            .map_or_else(|| v.clone(), |o| o["name"].clone())
+    };
+    match (p["type"].as_str(), value) {
+        (Some("select" | "status"), Some(v)) if v.is_string() => label(v),
+        (Some("multi_select"), Some(Value::Array(a))) => json!(a.iter().map(label).collect::<Vec<_>>()),
+        _ => value.cloned().unwrap_or(Value::Null),
+    }
+}
+fn row_snapshot(row: &Value) -> String {
+    let o: Args = ["values", "order", "editedAt", "archived", "pageId"]
+        .into_iter()
+        .filter_map(|k| row.get(k).map(|v| (k.into(), v.clone())))
+        .collect();
+    sha256(&stable_serialize(&json!(o)))
+}
+fn target_snapshot(r: &Read, row: &Value, reaches: bool) -> AppResult<String> {
+    if !reaches {
+        return Ok(row_snapshot(row));
+    }
+    let mut below = database_descendants(
+        r,
+        row["databaseId"].as_str().unwrap_or_default(),
+        row["_id"].as_str().unwrap_or_default(),
+    )?;
+    below.sort_by(|x, y| x["_id"].as_str().cmp(&y["_id"].as_str()));
+    Ok(sha256(&stable_serialize(
+        &json!({"row":row_snapshot(row),"parentId":row.get("parentId").unwrap_or(&Value::Null),"below":below.iter().map(|r|json!([r["_id"],r.get("parentId").unwrap_or(&Value::Null),row_snapshot(r)])).collect::<Vec<_>>()}),
+    )))
+}
+fn row_in(value: &str) -> AppResult<&str> {
+    if is_id_of(value, Table::DatabaseRows) {
+        Ok(value)
+    } else {
+        Err(fail("not_found", "No such row"))
+    }
+}
+
+// TS: hub/convex/databaseAgent.ts:483 (databaseAction)
+pub(crate) fn database_action(
+    ctx: &Ctx,
+    r: &Read,
+    w: Option<&Write>,
+    me: &Doc,
+    action: &str,
+    a: &Args,
+) -> AppResult<Value> {
+    if action == "db_list" {
+        let ac = access(ctx, r, me);
+        let range = if let Some(project) = a.get("projectId").filter(|v| truthy(Some(v))) {
+            Index::get(Table::Databases, "by_workspaceId_and_projectId")?
+                .eq("workspaceId", me["workspaceId"].clone())
+                .eq("projectId", project.clone())
+        } else {
+            Index::get(Table::Databases, "by_workspaceId")?.eq("workspaceId", me["workspaceId"].clone())
+        };
+        let mut failed = None;
+        let rows = decide(r.walk(&range, Order::Asc, None)?, 5001);
+        let mut out = Vec::new();
+        for (i, d) in rows.iter().enumerate() {
+            if i >= 5000 {
+                return Err(bad(
+                    "There are too many databases here to list them all at once. Give a project to list its own.",
+                ));
+            }
+            let can = if truthy(d.get("archived")) {
+                false
+            } else {
+                match ac.can(&Place::of(d), Feature::Docs, Level::View) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                }
+            };
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
+            if can {
+                if out.len() >= 1000 {
+                    return Err(bad(
+                        "There are too many databases here to list them all at once. Give a project to list its own.",
+                    ));
+                }
+                let item: Args = [
+                    ("_id", "id"),
+                    ("name", "name"),
+                    ("rowCount", "rowCount"),
+                    ("projectId", "projectId"),
+                    ("folderId", "folderId"),
+                ]
+                .into_iter()
+                .filter_map(|(from, to)| d.get(from).map(|v| (to.into(), v.clone())))
+                .collect();
+                out.push(json!(item));
+            }
+        }
+        return Ok(json!(out));
+    }
+    if action == "db_create" {
+        let properties = a
+            .get("properties")
+            .map(|v| {
+                v.as_array()
+                    .ok_or_else(|| bad("Properties must be a list"))?
+                    .iter()
+                    .map(property_input)
+                    .collect::<AppResult<Vec<_>>>()
+                    .map(Value::Array)
+            })
+            .transpose()?;
+        return Ok(
+            json!({"id":create_for(ctx,writing(w)?,me,NewDatabase{name:text(a.get("name"),"Name")?.into(),project_id:a.get("projectId").and_then(Value::as_str).map(str::to_owned),folder_id:a.get("folderId").and_then(Value::as_str).map(str::to_owned),properties})?}),
+        );
+    }
+    let write = [
+        "db_update",
+        "db_rows_add",
+        "db_rows_duplicate",
+        "db_rows_update",
+        "db_row_move",
+        "db_property_add",
+        "db_property_update",
+        "db_properties_update",
+        "db_property_remove",
+        "db_properties_order",
+        "db_property_convert",
+        "db_property_convert_cancel",
+        "db_form_save",
+        "db_form_delete",
+        "db_template_save",
+        "db_template_duplicate",
+        "db_template_delete",
+        "db_templates_set",
+    ]
+    .contains(&action)
+        || (action == "db_row_page" && (a.contains_key("markdown") || a.contains_key("blocks")))
+        || (action == "db_row_files" && a.contains_key("files"));
+    let id = text(a.get("database"), "Database")?;
+    if !is_id_of(id, Table::Databases) {
+        return Err(fail("not_found", "No such database"));
+    }
+    let database = Value::Object(database_for(ctx, r, me, id, if write { Level::Edit } else { Level::View })?);
+    // The core has no kind index. Its two kinds scanned in index order keep the same first 1000.
+    let mut members = Vec::new();
+    for kind in ["agent", "human"] {
+        members.extend(
+            decide(
+                r.scan(
+                    Table::Members,
+                    &[("workspaceId", me["workspaceId"].clone()), ("kind", json!(kind))],
+                    Order::Asc,
+                    None,
+                )?,
+                1000 - members.len(),
+            )
+            .into_iter()
+            .map(Value::Object),
+        );
+        if members.len() == 1000 {
+            break;
+        }
+    }
+
+    let p = properties(&database);
+    if action == "db_templates" {
+        return Ok(json!(templates::list_templates_for(ctx,r,me,id)?.iter().map(|t| {
+            let presets:Args=t.get("values").and_then(Value::as_object).into_iter().flatten().map(|(key,v)|(p.iter().find(|p|p["id"]==*key).and_then(|p|p["name"].as_str()).unwrap_or(key).into(),v.clone())).collect();
+            let mut out=json!({"id":t["_id"],"name":t["name"],"default":database.get("defaultTemplateId")==t.get("_id"),"presets":presets});
+if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
+}out
+        }).collect::<Vec<_>>()));
+    }
+    if ["db_template_save", "db_template_duplicate", "db_template_delete", "db_templates_set"].contains(&action) {
+        let w = writing(w)?;
+        let rows = templates::list_templates_for(ctx, r, me, id)?.into_iter().map(Value::Object).collect::<Vec<_>>();
+        let pick = |reference: Option<&Value>| -> AppResult<&Value> {
+            if let Some(value) = a.get("template_id") {
+                if a.contains_key("template") {
+                    return Err(bad("Give template or template_id, not both"));
+                }
+                let id = text(Some(value), "template_id")?;
+                rows.iter()
+                    .find(|t| t["_id"] == id)
+                    .ok_or_else(|| fail("not_found", format!("No template with the ID {id}")))
+            } else {
+                by_ref(
+                    &rows,
+                    text(reference, "Template")?,
+                    "_id",
+                    "template",
+                    "db_templates",
+                    " Or name it by template_id.",
+                )
+            }
+        };
+        if action == "db_template_save" {
+            let existing = if a.contains_key("template") || a.contains_key("template_id") {
+                Some(pick(a.get("template"))?)
+            } else {
+                None
+            };
+            let values = match a.get("values") {
+                Some(v) => values_for(p, Some(v), &members, true)?,
+                None => existing.and_then(|t| t.get("values")).cloned().unwrap_or(json!({})),
+            };
+            let name = match a.get("name") {
+                Some(v) => words(Some(v), "Name")?,
+                None => existing.and_then(|t| t["name"].as_str()).ok_or_else(|| bad("Give the template a name"))?,
+            };
+            return Ok(
+                json!({"id":templates::save_template_for(ctx,w,me,&database,templates::SaveArgs{template_id:existing.and_then(|t|t["_id"].as_str()).map(str::to_owned),name:name.into(),values})?}),
+            );
+        }
+        if action == "db_template_duplicate" {
+            let copy_id = templates::duplicate_template_for(
+                ctx,
+                w,
+                me,
+                &database,
+                pick(a.get("template"))?["_id"].as_str().unwrap_or_default(),
+            )?;
+            let copy = w.get(Table::DatabaseTemplates, &copy_id)?.expect("copy");
+            return Ok(json!({"id":copy_id,"name":copy["name"],"pageId":copy["pageId"]}));
+        }
+        if action == "db_template_delete" {
+            templates::remove_template_for(
+                ctx,
+                w,
+                me,
+                &database,
+                pick(a.get("template"))?["_id"].as_str().unwrap_or_default(),
+            )?;
+            return Ok(json!({"ok":true}));
+        }
+        let default_id = a
+            .get("default")
+            .map(|v| if v.is_null() { Ok(None) } else { pick(Some(v)).map(|t| t["_id"].as_str().map(str::to_owned)) })
+            .transpose()?;
+        let order = a
+            .get("order")
+            .map(|v| -> AppResult<Vec<String>> {
+                v.as_array()
+                    .ok_or_else(|| bad("order must be a list of template names"))?
+                    .iter()
+                    .map(|v| pick(Some(v)).map(|t| t["_id"].as_str().unwrap_or_default().into()))
+                    .collect()
+            })
+            .transpose()?;
+        if default_id.is_none() && order.is_none() {
+            return Err(bad("Give default or order"));
+        }
+        templates::configure_templates_for(ctx, w, me, &database, templates::ConfigureArgs { default_id, order })?;
+        return Ok(json!({"ok":true}));
+    }
+    if action == "db_schema" {
+        let views = views_of(r, id)?;
+        let mut out = json!({"id":id,"name":database["name"],"properties":database["properties"],"rowCount":database["rowCount"],"views":views.iter().filter(|v|visible_view(v,me)).map(view_shown).collect::<Vec<_>>()});
+        if let Some(c) = database.get("conversion").filter(|v| truthy(Some(v))) {
+            let mut conversion = json!({"type":c["target"]["type"],"batch_id":c["batchId"],"cursor":c["cursor"]});
+            if let Some(prop) = p.iter().find(|p| p["id"] == c["propertyId"]) {
+                conversion["property"] = prop["name"].clone();
+            }
+            out["conversion"] = conversion;
+        }
+        return Ok(out);
+    }
+    if action == "db_query" {
+        let request = request_for(p, a, &members)?;
+        if a.get("prepare").map(|v| yes_no(v, "prepare")).transpose()?.unwrap_or(false) {
+            prepare_local_computed(ctx, writing(w)?, me, &database, &request)?;
+        } else {
+            let unstored = computed_references(p, &request)
+                .into_iter()
+                .filter(|id| !database["storedComputed"].as_array().is_some_and(|a| a.contains(id)))
+                .collect::<Vec<_>>();
+            if !unstored.is_empty() {
+                return Err(bad(format!(
+                    "{} must be stored before a query can use it. {}",
+                    unstored
+                        .iter()
+                        .filter_map(|id| p.iter().find(|p| p["id"] == *id))
+                        .filter_map(|p| p["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if me.get("kind") == Some(&json!("human")) {
+                        "Open a view with this filter in KRNL OS once, which stores them."
+                    } else {
+                        "Call db_query again with prepare: true."
+                    }
+                )));
+            }
+        }
+        let mut result = query_for(ctx, r, me, id, request.clone())?;
+        result["aggregates"] = named_values(p, result.get("aggregates"));
+        if let Some(groups) = result["groups"].as_array_mut() {
+            for g in groups {
+                g["value"] = shown(p.iter().find(|p| p["id"] == request["groupBy"]), g.get("value"));
+            }
+        }
+        let rows=result["rows"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|row|{
+            let values:Args=p.iter().map(|p|(p["name"].as_str().unwrap_or_default().into(),shown(Some(p),row["values"].get(p["id"].as_str().unwrap_or_default())))).collect();
+            let mut out=json!({"id":row["_id"],"values":values,"relations":named_values(p,row.get("relations")),"errors":named_values(p,row.get("computedErrors"))});
+for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
+}}out
+        }).collect::<Vec<_>>();
+        result["rows"] = json!(rows);
+        return Ok(result);
+    }
+    if action == "db_rows_add" {
+        let rows = a
+            .get("rows")
+            .and_then(Value::as_array)
+            .filter(|r| r.len() <= 500)
+            .ok_or_else(|| bad("Add up to 500 rows"))?;
+        let parent = a.get("parent").map(|v| row_in(text(Some(v), "Parent")?)).transpose()?;
+        let reference = a.get("template").map(|v| text(Some(v), "Template")).transpose()?;
+        let template = if let Some(reference) = reference.filter(|s| !s.is_empty()) {
+            let rows =
+                templates::list_templates_for(ctx, r, me, id)?.into_iter().map(Value::Object).collect::<Vec<_>>();
+            Some(
+                by_ref(&rows, reference, "_id", "template", "db_templates", "")?["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        } else {
+            reference.map(str::to_owned)
+        };
+        let rows =
+            json!(rows.iter().map(|v| values_for(p, Some(v), &members, false)).collect::<AppResult<Vec<_>>>()?);
+        let key_property = a
+            .get("key_property")
+            .map(|v| property_for(p, Some(v)).map(|p| p["id"].as_str().unwrap_or_default()))
+            .transpose()?;
+        let batch_id = a.get("batch_id").map(|v| text(Some(v), "Batch ID").map(str::to_owned)).transpose()?;
+        let added = add_for(
+            ctx,
+            writing(w)?,
+            me,
+            id,
+            &rows,
+            AddRows { key_property, batch_id, template: template.as_deref(), actor_id: None },
+        )?;
+        if let Some(parent) = parent {
+            for row in added["ids"].as_array().into_iter().flatten() {
+                set_parent_for(
+                    ctx,
+                    writing(w)?,
+                    me,
+                    id,
+                    row.as_str().unwrap_or_default(),
+                    Some(parent),
+                    added["batchId"].as_str().unwrap_or_default(),
+                )?;
+            }
+        }
+        return Ok(added);
+    }
+    if action == "db_row_move" {
+        let batch_id = random_uuid();
+        let parent =
+            if a.get("parent") == Some(&Value::Null) { None } else { Some(row_in(text(a.get("parent"), "Parent")?)?) };
+        set_parent_for(ctx, writing(w)?, me, id, row_in(text(a.get("row"), "Row")?)?, parent, &batch_id)?;
+        return Ok(json!({"batchId":batch_id}));
+    }
+    if action == "db_update" {
+        let optional = |key, label| a.get(key).map(|v| words(Some(v), label).map(str::to_owned)).transpose();
+        update_database(
+            ctx,
+            writing(w)?,
+            me,
+            &database,
+            optional("name", "Name")?,
+            optional("icon", "Icon")?,
+            optional("description", "Description")?,
+        )?;
+        let after = r.get(Table::Databases, id)?.expect("database");
+        let mut out = json!({"id":after["_id"],"name":after["name"],"icon":after.get("icon").unwrap_or(&Value::Null)});
+        if let Some(v) = after.get("description") {
+            out["description"] = v.clone();
+        }
+        return Ok(out);
+    }
+    if action == "db_row_files" {
+        let row = row_in(text(a.get("row"), "Row")?)?;
+        if !a.contains_key("files") {
+            if let Some(v) = a.get("property") {
+                if property_for(p, Some(v))?["type"] != "files" {
+                    return Err(bad("Choose a files property"));
+                }
+            }
+            return Ok(json!({"pageId":ensure_page_for(ctx,writing(w)?,me,id,row)?}));
+        }
+        let property = property_for(p, a.get("property"))?;
+        let files = a["files"]
+            .as_array()
+            .ok_or_else(|| bad("files must be a list of storage IDs"))?
+            .iter()
+            .map(|v| text(Some(v), "Storage ID").map(str::to_owned))
+            .collect::<AppResult<Vec<_>>>()?;
+        return append_files_for(
+            ctx,
+            writing(w)?,
+            me,
+            &database,
+            row,
+            property["id"].as_str().unwrap_or_default(),
+            &files,
+            None,
+        );
+    }
+    if action == "db_property_convert" {
+        let going = database.get("conversion");
+        let asked = |going: Option<&Value>| -> AppResult<Value> {
+            let old = property_for(p, a.get("property"))?;
+            let ty = text(a.get("type"), "Property type")?;
+            if old["type"] == ty {
+                return Err(bad(format!("{} is a {ty} property already", old["name"].as_str().unwrap_or_default())));
+            }
+            let typed = if going.is_some_and(|g| g["id"] == old["id"] && g["type"] == ty) {
+                going.unwrap().clone()
+            } else {
+                let mut o = old.clone();
+                o["type"] = json!(ty);
+                o
+            };
+            if !a.contains_key("name") && !a.contains_key("settings") {
+                Ok(typed)
+            } else {
+                let mut a = a.clone();
+                a.remove("type");
+                changed_property(&typed, &a)
+            }
+        };
+        let (target, batch_id) = if a.contains_key("cursor") {
+            let going = going
+                .filter(|g| g.get("batchId") == a.get("batch_id"))
+                .ok_or_else(|| fail("conflict", "No such conversion is going; start it again"))?;
+            let target = going["target"].clone();
+            let batch = going["batchId"].as_str().unwrap_or_default().to_owned();
+            if ["property", "type", "name", "settings"].iter().any(|k| a.contains_key(*k))
+                && (!a.contains_key("property")
+                    || !a.contains_key("type")
+                    || stable_serialize(&asked(Some(&target))?) != stable_serialize(&target))
+            {
+                return Err(fail("conflict",format!("This conversion makes {} a {} property. Carry it on with only its cursor and batch_id, or cancel it first.",target["name"].as_str().unwrap_or_default(),target["type"].as_str().unwrap_or_default())));
+            }
+            (target, batch)
+        } else {
+            if a.contains_key("batch_id") {
+                return Err(bad("batch_id carries on a conversion with its cursor. Leave both out to start one."));
+            }
+            (asked(None)?, random_uuid())
+        };
+        let cursor = a.get("cursor").map(|v| text(Some(v), "Cursor").map(str::to_owned)).transpose()?;
+        let page = convert_property_for(ctx, writing(w)?, me, &database, target, cursor, &batch_id)?;
+        return Ok(
+            json!({"done":page["cursor"].is_null(),"cursor":page["cursor"],"batch_id":batch_id,"cleared":page["cleared"]}),
+        );
+    }
+    if action == "db_property_convert_cancel" {
+        let cancelled = truthy(database.get("conversion"));
+        if cancelled {
+            cancel_conversion_for(writing(w)?, &database)?;
+        }
+        return Ok(json!({"ok":true,"cancelled":cancelled}));
+    }
+    if action == "db_view_save" || action == "db_view_delete" {
+        let views = views_of(r, id)?.into_iter().filter(|v| visible_view(v, me)).collect::<Vec<_>>();
+        let reference = a.get("view").map(|v| text(Some(v), "View")).transpose()?;
+        let view = reference.map(|s| by_ref(&views, s, "_id", "view", "db_schema", "")).transpose()?;
+        if action == "db_view_delete" {
+            let view = view.ok_or_else(|| bad("Name the view to delete"))?;
+            delete_view_for(ctx, writing(w)?, me, &database, view["_id"].as_str().unwrap_or_default())?;
+            return Ok(json!({"ok":true}));
+        }
+        let ty = match a.get("type") {
+            Some(v) => text(Some(v), "View type")?,
+            None => view.and_then(|v| v["type"].as_str()).unwrap_or("table"),
+        };
+        if !VIEW_TYPES.contains(&ty) {
+            return Err(bad(format!("A view is one of {}", VIEW_TYPES.join(", "))));
+        }
+        if a.get("visibility").is_some_and(|v| v != "shared" && v != "personal") {
+            return Err(bad("visibility is shared or personal"));
+        }
+        let name = match a.get("name") {
+            Some(v) => view_name(v)?,
+            None => view.and_then(|v| v["name"].as_str()).unwrap_or(ty),
+        };
+        let config = view_config_for(p, a, &members, view.map(|v| &v["config"]).unwrap_or(&json!({})))?;
+        let view_id = save_view_for(
+            ctx,
+            writing(w)?,
+            me,
+            &database,
+            ViewInput {
+                view_id: view.and_then(|v| v["_id"].as_str()).map(str::to_owned),
+                name: name.into(),
+                r#type: ty.into(),
+                config,
+                visibility: a.get("visibility").and_then(Value::as_str).map(str::to_owned),
+            },
+        )?;
+        return Ok(view_shown(&json!(r.get(Table::DatabaseViews, &view_id)?.expect("view"))));
+    }
+    if ["db_property_update", "db_property_remove", "db_properties_order"].contains(&action) {
+        let next = if action == "db_properties_order" {
+            let order = a
+                .get("order")
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad("order must be a list of property names"))?;
+            let next = order.iter().map(|v| property_for(p, Some(v)).cloned()).collect::<AppResult<Vec<_>>>()?;
+            if next.len() != p.len() || next.iter().map(|p| &p["id"]).collect::<HashSet<_>>().len() != p.len() {
+                return Err(bad("Order every property once"));
+            }
+            next
+        } else {
+            let target = target_for(p, a)?;
+            if action == "db_property_remove" {
+                if target["type"] == "title" {
+                    return Err(bad("Keep the title property"));
+                }
+                p.iter().filter(|p| p["id"] != target["id"]).cloned().collect()
+            } else {
+                p.iter()
+                    .map(|p| if p["id"] == target["id"] { changed_property(p, a) } else { Ok(p.clone()) })
+                    .collect::<AppResult<Vec<_>>>()?
+            }
+        };
+        properties_for(ctx, writing(w)?, me, id, json!(next))?;
+        return Ok(r.get(Table::Databases, id)?.expect("database")["properties"].clone());
+    }
+    if action == "db_properties_update" {
+        let changes = a
+            .get("changes")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| bad("changes must be a list of property changes"))?;
+        if changes.len() > 200 {
+            return Err(bad(format!("changes has {} items; the limit is 200", changes.len())));
+        }
+        let mut next = p.to_vec();
+        let mut seen = HashSet::new();
+        for (i, raw) in changes.iter().enumerate() {
+            let change = only_known(raw, &format!("changes[{i}]"), &["property", "property_id", "name", "settings"])?;
+            let target = target_for(p, change)?;
+            if !seen.insert(&target["id"]) {
+                return Err(bad(format!(
+                    "changes[{i}]: {} is changed twice. Give each property once.",
+                    target["name"].as_str().unwrap_or_default()
+                )));
+            }
+            let at = p.iter().position(|p| p["id"] == target["id"]).unwrap();
+            next[at] = changed_property(target, change)?;
+        }
+        properties_for(ctx, writing(w)?, me, id, json!(next))?;
+        return Ok(r.get(Table::Databases, id)?.expect("database")["properties"].clone());
+    }
+    if action == "db_property_add" {
+        let property = property_input(a.get("property").unwrap_or(&Value::Null))?;
+        let mut next = p.to_vec();
+        next.push(property.clone());
+        properties_for(ctx, writing(w)?, me, id, json!(next))?;
+        return Ok(r.get(Table::Databases, id)?.expect("database")["properties"]
+            .as_array()
+            .and_then(|p| p.iter().find(|p| p["id"] == property["id"]))
+            .cloned()
+            .expect("added property"));
+    }
+    if action == "db_row_page" {
+        return row_page(ctx, r, w, me, &database, a, write);
+    }
+    if action == "db_rows_duplicate" {
+        let rows = a
+            .get("rows")
+            .and_then(Value::as_array)
+            .filter(|a| a.iter().all(Value::is_string))
+            .ok_or_else(|| bad("rows must be a list of row IDs"))?;
+        let ids = rows
+            .iter()
+            .map(|v| {
+                let s = v.as_str().unwrap();
+                if is_id_of(s, Table::DatabaseRows) {
+                    Ok(s.to_owned())
+                } else {
+                    Err(fail("not_found", format!("No such row {s}")))
+                }
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        let result = super::database_row_copies::duplicate_rows_for(ctx, writing(w)?, me, id, &ids)?;
+        return Ok(
+            json!({"duplicated":result["done"],"ids":result["ids"],"skipped":result["skipped"],"batch_id":result["batchId"]}),
+        );
+    }
+    if action != "db_rows_update" {
+        return Err(bad("Unknown database action"));
+    }
+    rows_update(ctx, writing(w)?, me, &database, a, &members)
+}
+fn writing<'a, 'c>(w: Option<&'a Write<'c>>) -> AppResult<&'a Write<'c>> {
+    w.ok_or_else(|| AppError::Internal(anyhow::anyhow!("a database write needs a write transaction")))
+}
+fn named_values(p: &[Value], value: Option<&Value>) -> Value {
+    json!(value
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(id, v)| (
+            p.iter().find(|p| p["id"] == *id).and_then(|p| p["name"].as_str()).unwrap_or(id).to_owned(),
+            v.clone()
+        ))
+        .collect::<Args>())
+}
+fn row_page(
+    ctx: &Ctx,
+    r: &Read,
+    w: Option<&Write>,
+    me: &Doc,
+    database: &Value,
+    a: &Args,
+    write: bool,
+) -> AppResult<Value> {
+    let row_id = text(a.get("row"), "Row")?;
+    let row = if is_id_of(row_id, Table::DatabaseRows) { r.get(Table::DatabaseRows, row_id)? } else { None };
+    let row = row
+        .filter(|r| !truthy(r.get("archived")) && Some(&r["databaseId"]) == database.get("_id"))
+        .ok_or_else(|| fail("not_found", "No such row"))?;
+    if !write {
+        let Some(page) = row.get("pageId").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+            return Ok(json!({"pageId":null,"revision":0,"baseVersion":0,"markdown":"","blocks":[]}));
+        };
+        if let Some(w) = w {
+            settle_edits(ctx, w, page)?;
+        } else {
+            // Today's query also fails when settleEdits reaches a write.
+            let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", page);
+            if !decide(r.walk(&range, Order::Asc, None)?, 10).is_empty() {
+                return Err(AppError::Internal(anyhow::anyhow!("settleEdits cannot write in a query")));
+            }
+        }
+        let doc = r
+            .get(Table::Docs, page)?
+            .filter(|d| d.get("databaseRowId") == row.get("_id"))
+            .ok_or_else(|| fail("not_found", "No such row page"))?;
+        let live = live_document(r, page)?;
+        return Ok(
+            json!({"pageId":page,"revision":doc.get("revision").unwrap_or(&json!(0)),"baseVersion":live.version,"markdown":document_markdown(&live.doc)?,"blocks":document_blocks(&live.doc)?}),
+        );
+    }
+    if a.get("mode").is_some_and(|v| v != "append" && v != "replace") {
+        return Err(bad("Use append or replace"));
+    }
+    if a.contains_key("markdown") == a.contains_key("blocks") {
+        return Err(bad("Provide markdown or blocks"));
+    }
+    if a.get("markdown").is_some_and(|v| v.as_str().is_none_or(|s| js_len(s) > 900_000)) {
+        return Err(bad("Invalid page body"));
+    }
+    if a.get("blocks").is_some_and(|v| !v.is_array()) {
+        return Err(bad("Blocks must be a list"));
+    }
+    if a.get("mode") != Some(&json!("append")) && !a.contains_key("expectedRevision") && !a.contains_key("baseVersion")
+    {
+        return Err(bad("Read the page first and supply expectedRevision or baseVersion"));
+    }
+    let w = writing(w)?;
+    let page = ensure_page_for(ctx, w, me, database["_id"].as_str().unwrap_or_default(), row_id)?;
+    settle_edits(ctx, w, &page)?;
+    let doc = w.get(Table::Docs, &page)?.expect("page");
+    let live = live_document(w, &page)?;
+    let blocks = match a.get("blocks") {
+        Some(v) => v.clone(),
+        None => json!(markdown_to_blocks(a["markdown"].as_str().unwrap_or_default())?),
+    };
+    let incoming = blocks_node(&blocks)?;
+    let (_, content) = replace_step(&live.doc, &incoming, a.get("mode") == Some(&json!("append")))?;
+    let revision = a.get("expectedRevision").map(|v| js_to_number(Some(v)));
+    let version = a.get("baseVersion").map(|v| js_to_number(Some(v)));
+    let fresh = !truthy(row.get("pageId"));
+    let expected = if fresh && revision == Some(0.0) {
+        doc.get("revision").cloned()
+    } else {
+        revision.map(|v| json!(v)).or_else(|| doc.get("revision").cloned())
+    };
+    let base = if fresh && version == Some(0.0) { Some(json!(live.version)) } else { version.map(|v| json!(v)) };
+    let mut prepared = fields(json!({"docId":page,"content":content.to_json_string(),"reason":"database agent edit"}));
+    if let Some(v) = expected {
+        prepared.insert("expectedRevision".into(), v);
+    }
+    if let Some(v) = base {
+        prepared.insert("baseVersion".into(), v);
+    }
+    let mut result = serde_json::to_value(commit_prepared_document(ctx, w, me, json!(prepared))?)
+        .map_err(|e| AppError::Internal(e.into()))?;
+    result["pageId"] = json!(page);
+    Ok(result)
+}
+fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, members: &[Value]) -> AppResult<Value> {
+    let dry_run = a.get("dry_run").map(|v| yes_no(v, "dry_run")).transpose()?.unwrap_or(false);
+    if dry_run && a.contains_key("confirmation") {
+        return Err(bad("dry_run previews and confirmation applies; give one of them"));
+    }
+    let ways = ["edits", "row_ids", "filters"].into_iter().filter(|k| a.contains_key(*k)).collect::<Vec<_>>();
+    if ways.len() > 1 {
+        return Err(bad(format!("Choose rows with one of edits, row_ids or filters; not {}", ways.join(" and "))));
+    }
+    let narrowing = ["search", "sorts", "cursor", "limit", "group_by", "totals"]
+        .into_iter()
+        .filter(|k| a.contains_key(*k))
+        .collect::<Vec<_>>();
+    if !a.contains_key("filters") && !narrowing.is_empty() {
+        return Err(bad(format!(
+            "{} {} with filters; rows named by edits or row_ids are those rows",
+            narrowing.join(" and "),
+            if narrowing.len() > 1 { "go" } else { "goes" }
+        )));
+    }
+    if a.contains_key("edits") && a.contains_key("values") {
+        return Err(bad("Each edit has its own values; give values only with row_ids or filters"));
+    }
+    let p = properties(database);
+    let mut per_row = a
+        .get("edits")
+        .map(|v| -> AppResult<Vec<Value>> {
+            v.as_array()
+                .filter(|a| a.len() <= 500)
+                .ok_or_else(|| bad("Edit up to 500 rows"))?
+                .iter()
+                .map(|e| {
+                    let e = only_known(e, "An edit", &["id", "values", "order", "archived", "archive_children"])?;
+                    let id = text(e.get("id"), "Row ID")?;
+                    if !is_id_of(id, Table::DatabaseRows) {
+                        return Err(bad("Invalid row ID"));
+                    }
+                    let order =
+                        e.get("order").map(|v| v.as_f64().ok_or_else(|| bad("order must be a number"))).transpose()?;
+                    let archived = e.get("archived").map(|v| yes_no(v, "archived")).transpose()?;
+                    if e.contains_key("archive_children") && archived != Some(true) {
+                        return Err(bad("archive_children goes with archived: true. Restore each sub-item by its ID."));
+                    }
+                    let values = if e.contains_key("values") {
+                        values_for(p, e.get("values"), members, false)?
+                    } else {
+                        json!({})
+                    };
+                    let children = e.get("archive_children").map(|v| yes_no(v, "archive_children")).transpose()?;
+                    let mut out = json!({"id":id,"values":values});
+                    if let Some(v) = order {
+                        out["order"] = json!(v);
+                    }
+                    if let Some(v) = archived {
+                        out["archived"] = json!(v);
+                    }
+                    if let Some(v) = children {
+                        out["archiveChildren"] = json!(v);
+                    }
+                    Ok(out)
+                })
+                .collect()
+        })
+        .transpose()?;
+    let resolve =
+        |v: &Value| resolve_relations(ctx, w, me, p, v.as_object().expect("values"), &Map::new()).map(Value::Object);
+    if let Some(edits) = &mut per_row {
+        for e in edits {
+            e["values"] = resolve(&e["values"])?;
+        }
+    }
+    let common =
+        if per_row.is_some() { None } else { Some(resolve(&values_for(p, a.get("values"), members, false)?)?) };
+    let ids = if let Some(edits) = &per_row {
+        Some(edits.iter().map(|e| e["id"].clone()).collect::<Vec<_>>())
+    } else {
+        a.get("row_ids")
+            .map(|v| -> AppResult<Vec<Value>> {
+                v.as_array()
+                    .filter(|a| a.len() <= 500)
+                    .ok_or_else(|| bad("Use up to 500 row IDs"))?
+                    .iter()
+                    .map(|v| {
+                        let id = text(Some(v), "Row ID")?;
+                        if is_id_of(id, Table::DatabaseRows) {
+                            Ok(json!(id))
+                        } else {
+                            Err(bad("Invalid row ID"))
+                        }
+                    })
+                    .collect()
+            })
+            .transpose()?
+    };
+    if ids.as_ref().is_some_and(|ids| ids.iter().collect::<HashSet<_>>().len() != ids.len()) {
+        return Err(bad("Use each row once"));
+    }
+    let with_archived =
+        per_row.as_ref().is_some_and(|edits| edits.iter().any(|e| e.get("archived") == Some(&json!(false))));
+    let edit = |id: &Value| per_row.as_ref().and_then(|es| es.iter().find(|e| e["id"] == *id));
+    let reaches = |id: &Value| edit(id).is_some_and(|e| e["archived"] == true || e.get("order").is_some());
+    let database_id = database["_id"].as_str().unwrap_or_default();
+    let apply = |found: &[Value], batch_id: &str| -> AppResult<Args> {
+        let mut rows = found.iter().collect::<Vec<_>>();
+        if let Some(ids) = &ids {
+            rows.sort_by_key(|row| ids.iter().position(|id| id == &row["_id"]).unwrap_or(usize::MAX));
+        }
+        let mut children = Vec::new();
+        for row in rows {
+            let e = edit(&row["_id"]);
+            if e.is_some_and(|e| e["archived"] == true && e["archiveChildren"] == true) {
+                children.extend(
+                    database_descendants(w, database_id, row["_id"].as_str().unwrap_or_default())?
+                        .into_iter()
+                        .filter(|r| !truthy(r.get("archived")))
+                        .map(|r| r["_id"].clone()),
+                );
+            }
+            let values = e.map(|e| &e["values"]).or(common.as_ref()).expect("per row or common");
+            update_for(
+                ctx,
+                w,
+                me,
+                database,
+                row["_id"].as_str().unwrap_or_default(),
+                values,
+                batch_id,
+                RowEdit {
+                    order: e.and_then(|e| e.get("order")).and_then(Value::as_f64),
+                    archived: e.and_then(|e| e.get("archived")).and_then(Value::as_bool),
+                    archive_children: e.and_then(|e| e.get("archiveChildren")).and_then(Value::as_bool),
+                },
+            )?;
+        }
+        Ok(if children.is_empty() { Map::new() } else { fields(json!({"archivedSubitems":children})) })
+    };
+    if ids.is_none() && !a.contains_key("filters") {
+        return Err(bad("Choose row_ids, edits, or filters"));
+    }
+    let request = if ids.is_some() {
+        None
+    } else {
+        let mut r = request_for(p, a, members)?;
+        if !a.contains_key("limit") {
+            r["limit"] = json!(500);
+        }
+        Some(r)
+    };
+    let mut signature = fields(json!({"databaseId":database_id,"properties":database["properties"]}));
+    if let Some(v) = &ids {
+        signature.insert("ids".into(), json!(v));
+    }
+    if let Some(v) = &request {
+        signature.insert("request".into(), v.clone());
+    }
+    if let Some(v) = &common {
+        signature.insert("common".into(), v.clone());
+    }
+    if let Some(v) = &per_row {
+        signature.insert("perRow".into(), json!(v));
+    }
+    if let Some(v) = a.get("batch_id") {
+        signature.insert("batchId".into(), v.clone());
+    }
+    let signature = sha256(&stable_serialize(&json!(signature)));
+    let lookup = |ids: &[Value]| {
+        database_rows_for(
+            w,
+            database_id,
+            &database["properties"],
+            &RowSelector { row_ids: Some(ids), key_property: None, key_values: None, with_archived },
+        )
+    };
+    if let Some(confirmation) = a.get("confirmation") {
+        let id = text(Some(confirmation), "Confirmation")?;
+        let approval =
+            if is_id_of(id, Table::DatabaseConfirmations) { w.get(Table::DatabaseConfirmations, id)? } else { None };
+        let approval = approval
+            .filter(|ap| {
+                ap.get("by") == me.get("_id")
+                    && ap["databaseId"] == database_id
+                    && ap["signature"] == signature
+                    && ap["expiresAt"].as_f64().is_some_and(|n| n >= now_ms())
+            })
+            .ok_or_else(|| fail("conflict", "Preview this exact update again"))?;
+        let targets = approval["targets"].as_array().expect("targets");
+        let target_ids = targets.iter().map(|t| t["rowId"].clone()).collect::<Vec<_>>();
+        let current = lookup(&target_ids)?;
+        let snapshots = current
+            .iter()
+            .map(|row| target_snapshot(w, row, reaches(&row["_id"])).map(|snapshot| (row["_id"].clone(), snapshot)))
+            .collect::<AppResult<HashMap<_, _>>>()?;
+        if current.len() != targets.len()
+            || targets.iter().any(|t| snapshots.get(&t["rowId"]).map(|s| json!(s)) != t.get("snapshot").cloned())
+        {
+            return Err(fail("conflict", "Rows changed after the preview; preview again"));
+        }
+        let subitems = apply(&current, approval["batchId"].as_str().unwrap_or_default())?;
+        w.delete(Table::DatabaseConfirmations, str_of(&approval, "_id"))?;
+        let mut out = fields(
+            json!({"updated":current.len(),"batchId":approval["batchId"],"cursor":approval["cursor"],"totalMatched":approval["totalMatched"]}),
+        );
+        out.extend(subitems);
+        return Ok(json!(out));
+    }
+    if let Some(request) = &request {
+        prepare_local_computed(ctx, w, me, database, request)?;
+    }
+    let page = if let Some(ids) = &ids {
+        json!({"rows":lookup(ids)?,"cursor":null,"total":ids.len()})
+    } else {
+        query_for(ctx, w, me, database_id, request.clone().expect("request"))?
+    };
+    let rows = page["rows"].as_array().expect("rows");
+    if ids.as_ref().is_some_and(|ids| rows.len() != ids.len()) {
+        return Err(fail("not_found", "A row is unavailable in this database"));
+    }
+    let paired = common
+        .as_ref()
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, _)| p.iter().find(|p| p["id"] == *id && p["type"] == "relation"))
+        .map(|p| &p["settings"]["relation"])
+        .filter(|r| r["databaseId"] == database_id && truthy(r.get("pairedPropertyId")))
+        .map(|r| r["pairedPropertyId"].clone())
+        .collect::<HashSet<_>>();
+    let moves = |id: &Value| {
+        common.as_ref().is_some_and(|c| c.get(id.as_str().unwrap_or_default()).is_some())
+            || paired.contains(id)
+            || p.iter().find(|p| p["id"] == *id).is_some_and(|p| {
+                ["edited_time", "edited_by", "formula", "rollup"].contains(&p["type"].as_str().unwrap_or_default())
+            })
+    };
+    if request.as_ref().is_some_and(|r| {
+        !page["cursor"].is_null() && r["sorts"].as_array().is_some_and(|ss| ss.iter().any(|s| moves(&s["propertyId"])))
+    }) {
+        return Err(bad("This update changes the sort of more rows than one page holds. Sort by another property or update fewer rows."));
+    }
+    let batch_id = match a.get("batch_id") {
+        None => random_uuid(),
+        Some(v) => text(Some(v), "Batch ID")?.into(),
+    };
+    if dry_run || rows.len() > 50 {
+        let expires_at = now_ms() + 15.0 * 60_000.0;
+        let row_ids = rows.iter().map(|r| r["_id"].clone()).collect::<Vec<_>>();
+        let stored = lookup(&row_ids)?;
+        let targets = rows
+            .iter()
+            .map(|row| -> AppResult<Value> {
+                let raw = stored
+                    .iter()
+                    .find(|r| r["_id"] == row["_id"])
+                    .ok_or_else(|| fail("not_found", "A row is unavailable in this database"))?;
+                Ok(json!({"rowId":row["_id"],"snapshot":target_snapshot(w,raw,reaches(&row["_id"]))?}))
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        let confirmation=w.insert(Table::DatabaseConfirmations,fields(json!({"workspaceId":me["workspaceId"],"databaseId":database_id,"by":me["_id"],"signature":signature,"targets":targets,"totalMatched":page["total"],"cursor":page["cursor"],"batchId":batch_id,"expiresAt":expires_at})))?;
+        crate::scheduler::run_after(w, 15.0 * 60_000.0, "databaseAgent:expire", json!({"confirmation":confirmation}))?;
+        return Ok(
+            json!({"dryRun":true,"count":rows.len(),"totalMatched":page["total"],"cursor":page["cursor"],"confirmation":confirmation,"expiresAt":expires_at}),
+        );
+    }
+    let mut out =
+        fields(json!({"updated":rows.len(),"totalMatched":page["total"],"cursor":page["cursor"],"batchId":batch_id}));
+    out.extend(apply(rows, &batch_id)?);
+    Ok(json!(out))
+}
+
+// TS: hub/convex/databaseAgent.ts:1090 (expire)
+fn expire(_: &App, w: &Write, a: Value) -> AppResult<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExpireArgs {
+        confirmation: String,
+    }
+    let a: ExpireArgs = super::args::args(a)?;
+    super::args::id_arg(&a.confirmation, Table::DatabaseConfirmations, "confirmation")?;
+    let id = a.confirmation;
+    if let Some(row) = w.get(Table::DatabaseConfirmations, &id)? {
+        if row["expiresAt"].as_f64().is_some_and(|n| n <= now_ms()) {
+            w.delete(Table::DatabaseConfirmations, &id)?;
+        }
+    }
+    Ok(Value::Null)
+}
+#[cfg(test)]
+mod tests;
