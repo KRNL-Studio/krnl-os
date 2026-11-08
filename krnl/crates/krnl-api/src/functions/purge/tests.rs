@@ -9,7 +9,7 @@
 //!   - one log row says what kind of thing, which, who asked and how much, and nothing else.
 //!
 //! Left out with their tables: boards, issue media, sites and pins, GitHub, releases, database forms
-//! and templates (TS: purge.test.ts:540-760, the rows of tables the core does not have yet).
+//! (TS: purge.test.ts:540-760, the rows of tables the core does not have yet).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1165,6 +1165,7 @@ fn every_other_root_reaches_what_the_design_lists() {
             &[
                 Table::DatabaseRows,
                 Table::DatabaseViews,
+                Table::DatabaseTemplates,
                 Table::DatabaseComments,
                 Table::DatabaseChanges,
                 Table::DatabaseConfirmations,
@@ -1197,4 +1198,30 @@ fn a_message_does_not_take_its_replies_and_every_root_has_something_beneath_it()
     for kind in RootKind::ALL {
         assert!(!edges_of(kind.table()).is_empty(), "{kind:?}");
     }
+}
+
+// TS: lib/purge.ts:341,392: a project's database takes its templates and their held pages.
+#[test]
+fn purging_a_databases_project_takes_its_templates() {
+    let w = World::new("purge-templates");
+    let project = w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Templates"}));
+    let database = w.ok(&w.owner, "databases:create", json!({"workspaceId":w.ws,"projectId":project,"name":"Leads"}));
+    let template =
+        w.ok(&w.owner, "databaseTemplates:save", json!({"databaseId":database,"name":"Inbound","values":{}}));
+    let page = w.ok(&w.owner, "databaseTemplates:list", json!({"databaseId":database}))[0]["pageId"].clone();
+    w.app
+        .store
+        .write(|tx| {
+            purge(tx, &root(RootKind::Project, project.as_str().unwrap()), Options::default())
+                .map_err(anyhow::Error::from)
+        })
+        .unwrap();
+    w.app
+        .store
+        .read(|r| {
+            assert!(r.get(Table::DatabaseTemplates, template.as_str().unwrap())?.is_none());
+            assert!(r.get(Table::Docs, page.as_str().unwrap())?.is_none());
+            Ok(())
+        })
+        .unwrap();
 }

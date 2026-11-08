@@ -142,6 +142,7 @@ const MODULES: &[Functions] = &[
     channels::FUNCTIONS,
     chat::FUNCTIONS,
     database_relations::FUNCTIONS,
+    database_templates::FUNCTIONS,
     databases::FUNCTIONS,
     docs::FUNCTIONS,
     files_access::FUNCTIONS,

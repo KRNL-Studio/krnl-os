@@ -33,6 +33,7 @@ impl Scope {
             | Table::DatabaseConfirmations
             | Table::DatabaseRelationEdges
             | Table::DatabaseRows
+            | Table::DatabaseTemplates
             | Table::DatabaseViews
             | Table::Databases
             | Table::DocEdits

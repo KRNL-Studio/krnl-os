@@ -490,3 +490,53 @@ fn purging_a_workspace_takes_its_kept_rows_and_files_and_no_other_workspaces() {
     assert_eq!(kept_of(&w, &w.ws), (0, 0));
     assert_eq!(kept_of(&w, &side), (4, 1));
 }
+
+// Not in TS: a kept database's templates move in with it (lib/purge.ts:392).
+#[test]
+fn database_move_in_takes_kept_templates() {
+    let world = World::new("move-in-templates");
+    let db = new_id(Table::Databases);
+    let template = new_id(Table::DatabaseTemplates);
+    world
+        .app
+        .store
+        .write(|w| {
+            for (table, id, doc) in [
+                (
+                    "databases",
+                    &db,
+                    json!({
+                        "workspaceId": world.ws,
+                        "name": "Leads",
+                        "properties": [],
+                        "rowCount": 0,
+                        "nextSequence": 0,
+                        "createdBy": world.me,
+                    }),
+                ),
+                (
+                    "databaseTemplates",
+                    &template,
+                    json!({
+                        "workspaceId": world.ws,
+                        "databaseId": db,
+                        "name": "Inbound",
+                        "values": {},
+                        "order": 0,
+                    }),
+                ),
+            ] {
+                w.conn().execute(
+                    "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,?2,1,?3,?4)",
+                    params![id, table, doc.to_string(), world.ws],
+                )?;
+            }
+            move_in(&world.app, w, json!({}))?;
+            assert!(w.get(Table::DatabaseTemplates, &template)?.is_some());
+            let kept: i64 =
+                w.conn().query_row("select count(*) from importedRows where id = ?1", [&template], |r| r.get(0))?;
+            assert_eq!(kept, 0);
+            Ok(())
+        })
+        .unwrap();
+}
