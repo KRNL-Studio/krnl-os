@@ -11,6 +11,7 @@ pub(crate) mod args;
 mod bulk;
 mod caller;
 mod checklist;
+mod files;
 mod filing;
 mod history;
 mod messages;
@@ -204,6 +205,11 @@ fn action_of(name: &str) -> Option<Action> {
         "doc_revisions" => Action::Read(knowledge::doc_revisions),
         "doc_metadata" => Action::Write(knowledge::doc_metadata),
         "doc_move" => Action::Write(knowledge::doc_move),
+        "doc_file_remove" => Action::Write(files::doc_file_remove),
+        "file_read" => Action::Read(files::file_read),
+        "session_waiting" => Action::Write(files::session_waiting),
+        "session_end" => Action::Write(files::session_end),
+        "file" => Action::Write(files::file),
         "history_search" => Action::Read(history::history_search),
         "history_session" => Action::Read(history::history_session),
         "runner_poll" => Action::Write(runner::runner_poll),
@@ -319,6 +325,8 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
 
 #[cfg(test)]
 mod admin_tests;
+#[cfg(test)]
+mod files_tests;
 #[cfg(test)]
 mod filing_tests;
 #[cfg(test)]

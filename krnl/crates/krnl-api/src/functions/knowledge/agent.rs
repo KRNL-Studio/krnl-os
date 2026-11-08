@@ -38,7 +38,7 @@ const KNOWLEDGE_DOC_TYPES: [&str; 5] = ["note", "brief", "decision", "procedure"
 const KNOWLEDGE_STATUSES: [&str; 4] = ["draft", "in_review", "approved", "superseded"];
 
 /// TS: agentApi.ts:1170 knowledgeText.
-fn knowledge_text<'a>(a: &'a Args, key: &str, max: usize, required: bool) -> AppResult<Option<&'a str>> {
+pub(crate) fn knowledge_text<'a>(a: &'a Args, key: &str, max: usize, required: bool) -> AppResult<Option<&'a str>> {
     let Some(value) = a.get(key) else {
         return if required { Err(bad(format!("{key} is required"))) } else { Ok(None) };
     };
