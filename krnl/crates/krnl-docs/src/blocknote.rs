@@ -489,8 +489,8 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
             stack.extend(children.iter_mut().rev().map(|c| (c, in_note)));
         }
     }
-    // Only an image whose label may hold another is changed: the HTML's caption differs from
-    // today's in other ways (a hard line break in it is a line ending, which today leaves out).
+    // Only an image whose label may hold another is changed: the HTML's caption could differ
+    // from today's in ways not met here.
     let nested = |node: &Node| {
         node.position()
             .and_then(|p| source.get(p.start.offset + 2..p.end.offset))
@@ -503,8 +503,15 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         notes.clear();
         notes_named.clear();
     }
+    let spans: Vec<(usize, usize)> = page
+        .iter()
+        .chain(&notes)
+        .filter(|n| nested(n))
+        .filter_map(|n| n.position().map(|p| (p.start.offset, p.end.offset)))
+        .collect();
+    let (marked, mark) = marked_breaks(source, &spans);
     let calls: Vec<String> = notes_named.iter().map(|id| format!("[^{id}]")).collect();
-    let text = if calls.is_empty() { source.to_owned() } else { format!("{}\n\n{source}", calls.join(" ")) };
+    let text = if calls.is_empty() { marked } else { format!("{}\n\n{marked}", calls.join(" ")) };
     // It fails only on MDX, which these options leave off.
     let Ok(html) = markdown::to_html_with_options(&text, &Options::gfm()) else { return };
     let (page_html, notes_html) = html.split_once("<section data-footnotes=").unwrap_or((&html, ""));
@@ -526,6 +533,7 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         }
         for (node, caption) in images.into_iter().zip(captions) {
             let Some(caption) = caption.filter(|_| nested(node)) else { continue };
+            let caption = unmarked(&caption, mark);
             match node {
                 Node::Image(i) => i.alt = caption,
                 Node::ImageReference(r) => r.alt = caption,
@@ -541,6 +549,95 @@ fn html_alt(img: &str) -> Option<String> {
     let (_, rest) = img.split_once("\" alt=\"")?;
     let (alt, _) = rest.split_once('"')?;
     Some(alt.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+/// The text with the line ending of each hard line break inside `spans` (images with images in
+/// them) written as a lone carriage return, or a lone line feed in a text whose line endings are
+/// carriage returns, and that mark. In a caption remark leaves a hard break out with its line
+/// ending (mdast-util-to-string of a `break` is nothing), where markdown-rs's HTML keeps the line
+/// ending: marked, those are the ones `unmarked` takes out. The breaks are found by reading the
+/// text again with each `![` in the spans as `\[`, the same length, so the images' labels read as
+/// plain text and their breaks are in the tree. A text with both a lone carriage return and a lone
+/// line feed has no mark to spare, and is left as it is.
+fn marked_breaks(source: &str, spans: &[(usize, usize)]) -> (String, Option<u8>) {
+    let unchanged = || (source.to_owned(), None);
+    let candidate = |&(start, end): &(usize, usize)| {
+        source
+            .get(start..end)
+            .is_some_and(|s| s.contains("\\\n") || s.contains("\\\r") || s.contains("  \n") || s.contains("  \r"))
+    };
+    if !spans.iter().any(candidate) {
+        return unchanged();
+    }
+    let text = source.as_bytes();
+    let lone = |mark: u8| {
+        (0..text.len()).any(|i| {
+            text[i] == mark
+                && if mark == b'\r' { text.get(i + 1) != Some(&b'\n') } else { i == 0 || text[i - 1] != b'\r' }
+        })
+    };
+    let mark = if !lone(b'\r') {
+        b'\r'
+    } else if !lone(b'\n') {
+        b'\n'
+    } else {
+        return unchanged();
+    };
+    let mut bytes = text.to_vec();
+    for &(start, end) in spans {
+        for i in start..end.min(bytes.len() - 1) {
+            if bytes[i] != b'!' || bytes[i + 1] != b'[' {
+                continue;
+            }
+            // `\![` is text, `\\![` an image.
+            if bytes[..i].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 0 {
+                bytes[i] = b'\\';
+            }
+        }
+    }
+    let Ok(plain) = String::from_utf8(bytes) else { return unchanged() };
+    let Ok(tree) = markdown::to_mdast(&plain, &ParseOptions::gfm()) else { return unchanged() };
+    // Each break's line ending, which markdown-rs counts as part of the break.
+    let mut endings = Vec::new();
+    let mut stack = vec![&tree];
+    while let Some(node) = stack.pop() {
+        if let (Node::Break(_), Some(p)) = (node, node.position()) {
+            let (start, end) = (p.start.offset, p.end.offset);
+            if spans.iter().any(|&(from, to)| from <= start && end <= to) {
+                if text.get(end.wrapping_sub(2)..end) == Some(b"\r\n") {
+                    endings.push((end - 2, end));
+                } else if matches!(text.get(end.wrapping_sub(1)), Some(b'\n' | b'\r')) {
+                    endings.push((end - 1, end));
+                }
+            }
+        }
+        stack.extend(node.children().into_iter().flatten());
+    }
+    dismantle(tree);
+    endings.sort_unstable();
+    let mut out = Vec::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in endings {
+        out.extend_from_slice(&text[at..start]);
+        out.push(mark);
+        at = end;
+    }
+    out.extend_from_slice(&text[at..]);
+    match String::from_utf8(out) {
+        Ok(marked) => (marked, Some(mark)),
+        Err(_) => unchanged(),
+    }
+}
+
+/// A caption without `marked_breaks`' marks: each lone carriage return, or lone line feed.
+fn unmarked(caption: &str, mark: Option<u8>) -> String {
+    let Some(mark) = mark.map(char::from) else { return caption.to_owned() };
+    let chars: Vec<char> = caption.chars().collect();
+    let lone = |i: usize| match mark {
+        '\r' => chars.get(i + 1) != Some(&'\n'),
+        _ => i == 0 || chars[i - 1] != '\r',
+    };
+    chars.iter().enumerate().filter(|&(i, c)| *c != mark || !lone(i)).map(|(_, c)| c).collect()
 }
 
 fn read_markdown(markdown: &str) -> AppResult<Vec<Value>> {
