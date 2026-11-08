@@ -10,18 +10,16 @@ use serde_json::{json, Value};
 
 use super::args::{fewer, flag, issue_ref, need_max, optional_ref, shown, status_arg, str, Args, TEXT_MAX};
 use super::checklist::checklist_of;
-use super::names::{folder_for, issue_for, member_for, project_for, workspace_projects};
+use super::names::{folder_for, issue_for, member_for, project_or_new};
 use super::shapes::{checklist_out, iso};
 use super::writes::{labels_arg, plain, priority_arg};
 use super::Verified;
 use crate::access::access;
-use crate::functions::colors::pick_color;
 use crate::functions::duplicates::{duplicates_of, open_titles, words_of, Candidate};
 use crate::functions::issues::{
     add_activity, check_item, create_issue, key_of_issue, lands_in, triage_is_on, CheckItemArgs, CreateIssueArgs,
 };
-use crate::functions::js::{js_slice, js_trim};
-use crate::functions::project_keys::{insert_project, NewProject};
+use crate::functions::js::js_trim;
 use crate::functions::{now_ms, str_of};
 use crate::rpc::Ctx;
 
@@ -49,36 +47,6 @@ const ISSUE_ENTRY: [&str; 12] = [
     "not_duplicate",
 ];
 const AUDIT_LOOSE_MAX: usize = 5;
-
-/// The existing finder handles names, visibility and suggestions. Only an unknown name may create.
-// TS: hub/convex/agentApi.ts:443 (projectFor, create branch)
-fn project_with_create(ctx: &Ctx, w: &Write, me: &Doc, reference: &str, create: bool) -> AppResult<Doc> {
-    match project_for(ctx, w, me, Some(reference)) {
-        Ok(Some(project)) => return Ok(project),
-        Err(e @ AppError::App { code: "not_found", .. }) if create => {
-            let lower = js_trim(reference).to_lowercase();
-            if workspace_projects(w, str_of(me, "workspaceId"), 500)?.iter().any(|p| {
-                id(p) == reference
-                    || str_of(p, "name").to_lowercase() == lower
-                    || str_of(p, "key").to_lowercase() == lower
-            }) {
-                return Err(e);
-            }
-        }
-        Err(e) => return Err(e),
-        Ok(None) => unreachable!("a required project reference is non-empty"),
-    }
-    if str_of(me, "role") == "guest" {
-        return Err(AppError::app("forbidden", "This agent cannot create projects"));
-    }
-    insert_project(
-        w,
-        str_of(me, "workspaceId"),
-        js_slice(js_trim(reference), 80),
-        pick_color(reference),
-        NewProject::default(),
-    )
-}
 
 /// Only application refusals get a batch prefix; internal errors retain their cause.
 fn about<T>(batch: bool, n: usize, result: AppResult<T>) -> AppResult<T> {
@@ -126,7 +94,7 @@ pub(super) fn issue_add(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) 
             n,
             (|| {
                 let reference = str(&merged, "project", TEXT_MAX)?.ok_or_else(|| bad("project is required"))?;
-                let project = project_with_create(ctx, w, me, reference, flag(&merged, "create_project", false)?)?;
+                let project = project_or_new(ctx, w, me, reference, flag(&merged, "create_project", false)?)?;
                 let folder = folder_for(&ac, Some(&project), str(&merged, "folder", 200)?)?;
                 let assignee = member_for(w, me, str(&merged, "assignee", TEXT_MAX)?)?;
                 let parent_ref = optional_ref(&merged, "parent", 200)?;
