@@ -99,6 +99,8 @@ impl Table {
         !matches!(
             self,
             Table::ScheduledFunctions
+                | Table::BoardMedia
+                | Table::BoardOps
                 | Table::DatabaseRelationEdges
                 | Table::DeviceSignIns
                 | Table::ErrorDigests
