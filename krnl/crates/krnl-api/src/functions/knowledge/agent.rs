@@ -1,12 +1,7 @@
 //! The agent API's knowledge actions (agentApi.ts): the reads `docs`, `doc_read`,
 //! `knowledge_search`, `knowledge_fetch`, `docs_page`, `doc_details` and `doc_revisions`, and the
-//! writes `doc_metadata` and `doc_move`, each with the signature of an agent API action.
-//!
-//! The agent API's action table (agent_api/mod.rs `action_of`) is another track's, so these are
-//! not wired in yet: each is one line there, `"docs" => Action::Read(knowledge::agent::docs)` and
-//! so on. The reads up to `doc_read` are wired; `doc_details`, `doc_revisions`, `doc_metadata` and
-//! `doc_move` are not yet, and the coordinator adds them. Until then the agent API answers those
-//! four unported, as before.
+//! writes `doc_metadata` and `doc_move`, each with the signature of an agent API action. The agent
+//! API's action table (agent_api/mod.rs `action_of`) names each of them.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -380,7 +375,6 @@ pub(crate) fn doc_for(ctx: &Ctx, r: &Read, me: &Doc, a: &Args, creating: bool) -
 }
 
 /// TS: agentApi.ts:1265 doc_details: a page's details, metadata only (doc_read returns the content).
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
 pub fn doc_details(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let doc = doc_for(ctx, r, me, a, false)?;
     let result =
@@ -395,13 +389,11 @@ pub fn doc_details(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible
 }
 
 /// `Number.isSafeInteger(v) && v >= min` for an untyped argument.
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
 fn whole_at_least(v: &Value, min: f64) -> bool {
     v.as_f64().is_some_and(|n| super::safe_integer(n) && n >= min)
 }
 
 /// TS: agentApi.ts:1318 doc_revisions: a page's revisions, or one with its content, and a cursor alias.
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
 pub fn doc_revisions(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let doc = doc_for(ctx, r, me, a, false)?;
     let revision = match a.get("revision") {
@@ -420,7 +412,6 @@ pub fn doc_revisions(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visib
 }
 
 /// A page named by id, or by title in a project: the `{ id, project }` docFor is given.
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
 fn named(reference: &str, project: Option<&Value>) -> Args {
     let mut out = Args::new();
     out.insert("id".into(), json!(reference));
@@ -432,7 +423,6 @@ fn named(reference: &str, project: Option<&Value>) -> Args {
 
 /// TS: agentApi.ts:1275 doc_metadata: a page's details and review status, as the details panel
 /// saves them.
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
 pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let doc = doc_for(ctx, w, me, a, false)?;
     let expected_revision = match a.get("expectedRevision") {
@@ -492,7 +482,6 @@ pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> A
 }
 
 /// TS: agentApi.ts:1307 doc_move: a page under another page, or a top page in a folder.
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
 pub fn doc_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let doc = doc_for(ctx, w, me, a, false)?;
     let parent = match a.get("parentId") {

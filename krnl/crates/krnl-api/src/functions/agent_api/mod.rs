@@ -161,6 +161,10 @@ fn action_of(name: &str) -> Option<Action> {
         "docs" => Action::Read(knowledge::docs),
         // The dispatcher sends doc_read to knowledgeTransport, as today; this answers a read of it here.
         "doc_read" => Action::Read(knowledge::doc_read),
+        "doc_details" => Action::Read(knowledge::doc_details),
+        "doc_revisions" => Action::Read(knowledge::doc_revisions),
+        "doc_metadata" => Action::Write(knowledge::doc_metadata),
+        "doc_move" => Action::Write(knowledge::doc_move),
         "history_search" => Action::Read(history::history_search),
         "history_session" => Action::Read(history::history_session),
         "runner_poll" => Action::Write(runner::runner_poll),

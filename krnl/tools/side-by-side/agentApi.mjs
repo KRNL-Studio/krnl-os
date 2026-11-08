@@ -2,6 +2,8 @@
    the run's person made. The folder steps cover a nested path, the project filter and a folder only
    the person is let into. The knowledge steps read a page in a project of their own.
 
+   The knowledge writes doc_metadata and doc_move change pages of that project only.
+
    A search, fetch or library hit carries a link, which today's backend in the verify instance makes
    absolute (ATLAS_PUBLIC_URL is set) and the core leaves relative until it has a public address
    (KOB-325), so knowledge_search, knowledge_fetch and docs_page are called here only where they find
@@ -76,6 +78,35 @@ export default [
   call('docs_page', () => ({ project: 'Agent empty' })),
   call('docs_page', () => ({ limit: '100' })),
   call('docs_page', () => ({ status: 'published' })),
+  // A page's details and history, then its metadata and place, each with what it refuses.
+  call('doc_details', (s) => ({ id: s.agentDoc })),
+  call('doc_details', () => ({ id: 'Narwhal rota', project: 'Agent knowledge' })),
+  call('doc_details', () => ({ id: 'No such page', project: 'Agent knowledge' })),
+  call('doc_revisions', (s) => ({ id: s.agentDoc })),
+  call('doc_revisions', (s) => ({ id: s.agentDoc, revision: 1 })),
+  call('doc_revisions', (s) => ({ id: s.agentDoc, revision: '1' })),
+  call('doc_revisions', (s) => ({ id: s.agentDoc, limit: 0 })),
+  call('doc_metadata', (s) => ({ id: s.agentDoc, tags: ['good', 42] })),
+  call('doc_metadata', (s) => ({ id: s.agentDoc, status: 'published' })),
+  call('doc_metadata', (s) => ({ id: s.agentDoc, expectedRevision: -1 })),
+  call('doc_metadata', (s) => ({ id: s.agentDoc, tags: ['rota'], docType: 'procedure', status: 'in_review' })),
+  call('doc_metadata', (s) => ({ id: s.agentDoc, status: 'approved' })),
+  call('doc_details', (s) => ({ id: s.agentDoc })),
+  m('docs:create', (s) => ({ workspaceId: s.ws, projectId: s.agentKnowledge, title: 'Narwhal handover' }), 'agentDoc2'),
+  jobs(),
+  call('doc_move', (s) => ({ id: s.agentDoc2 })),
+  call('doc_move', (s) => ({ id: s.agentDoc2, parentId: 'Narwhal rota' })),
+  call('doc_move', (s) => ({ id: s.agentDoc, parentId: 'Narwhal handover' })),
+  // A folder of another project is not this page's; one of its own is.
+  call('doc_move', (s) => ({ id: s.agentDoc2, parentId: null, folder: 'Agent notes' })),
+  call('doc_details', (s) => ({ id: s.agentDoc })),
+  m('folders:create', (s) => ({ projectId: s.agentKnowledge, name: 'Narwhal folder' }), 'agentKnowFolder'),
+  call('doc_move', (s) => ({ id: s.agentDoc2, parentId: null, folder: 'Narwhal folder' })),
+  call('doc_details', (s) => ({ id: s.agentDoc2 })),
+  call('docs', () => ({ project: 'Agent knowledge', folder: 'Narwhal folder' })),
+  call('doc_move', (s) => ({ id: s.agentDoc2, parentId: null })),
+  call('doc_metadata', (s) => ({ id: s.agentDoc2, supersededBy: 'Narwhal rota', project: 'Agent knowledge' })),
+  call('doc_details', (s) => ({ id: s.agentDoc2 })),
   call('history_search', () => ({ query: 'narwhal' })),
   call('history_search', () => ({})),
   call('history_session', () => ({ id: 'bogus' })),
