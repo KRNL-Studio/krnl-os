@@ -44,6 +44,12 @@ impl Fixture {
                 Err(e) => AppError::Internal(e),
             })
     }
+    fn routed(&self, action: &str, more: Value) -> Value {
+        match self.w.dispatch(&self.key, AS, action, self.args(more)) {
+            crate::functions::agent_dispatch::Reply::Result(value) => value,
+            other => panic!("{action}: {other:?}"),
+        }
+    }
     fn args(&self, more: Value) -> Value {
         let mut a = more.as_object().unwrap().clone();
         a.entry("database").or_insert_with(|| self.db.clone());
@@ -77,12 +83,15 @@ fn typed_databases_paging_and_guarded_rich_pages() {
     let t = d.call("db_template_save", json!({"name":"Agent lead","values":{"Notes":"From template","Amount":30}}));
     let templates = d.call("db_templates", json!({}));
     assert_eq!(templates[0]["id"], t["id"]);
+    assert_eq!(templates[0]["name"], "Agent lead");
+    assert_eq!(d.call("db_list", json!({}))[0]["id"], d.db);
     assert_eq!(templates[0]["default"], false);
     assert_eq!(d.call("db_list", json!({}))[0]["rowCount"], 0);
     let ids=d.add(json!([{"Name":"Acme","Amount":"25","Status":"New","Notes":"quoted"},{"Name":"Bee","Amount":100,"Status":"Done"}]));
     let request = json!({"sorts":[{"property":"Amount","direction":"asc"}],"totals":{"Amount":"sum"},"limit":1});
     let first = d.call("db_query", request.clone());
     assert_eq!(first["rows"][0]["id"], ids[0]);
+    assert_eq!(first["rows"][0]["values"]["Name"], "Acme");
     assert_eq!(first["rows"][0]["values"]["Amount"], 25);
     assert_eq!(first["rows"][0]["values"]["Status"], "New");
     assert_eq!(first["aggregates"]["Amount"], 125);
@@ -237,10 +246,13 @@ fn relation_titles_computed_values_and_archive_links() {
             .collect::<Vec<_>>(),
         vec![json!("Invoice A"), json!("Invoice B")]
     );
-    assert_eq!(d.call("db_rows_update", json!({"row_ids":ids,"values":{"Invoices":["Invoice B"]}}))["updated"], 1);
+    let dispatched = d.routed("db_query", json!({}));
+    assert_eq!(dispatched["rows"][0]["values"]["Total"], 10);
+    assert_eq!(dispatched["rows"][0]["values"]["Score"], 20);
+    assert_eq!(d.routed("db_rows_update", json!({"row_ids":ids,"values":{"Invoices":["Invoice B"]}}))["updated"], 1);
     assert_eq!(d.rows()[0]["values"]["Total"], 6);
-    d.call("db_row_page", json!({"row":ids[0],"markdown":"Shared dispatch append","mode":"append"}));
-    assert!(d.call("db_row_page", json!({"row":ids[0]}))["markdown"]
+    d.routed("db_row_page", json!({"row":ids[0],"markdown":"Shared dispatch append","mode":"append"}));
+    assert!(d.routed("db_row_page", json!({"row":ids[0]}))["markdown"]
         .as_str()
         .unwrap()
         .contains("Shared dispatch append"));
@@ -378,6 +390,7 @@ fn groups_show_option_labels() {
     d.add(json!([{"Name":"A","Status":"New"},{"Name":"B","Status":"New"},{"Name":"C","Status":"Done"},{"Name":"D"}]));
     let result = d.call("db_query", json!({"group_by":"Status"}));
     let groups = result["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
     for (value, count) in [(json!("New"), 2), (json!("Done"), 1), (Value::Null, 1)] {
         assert_eq!(groups.iter().find(|g| g["value"] == value).unwrap()["count"], count);
     }
@@ -470,6 +483,10 @@ fn template_crud_presets_tokens_order_and_acl() {
         .clone();
     d.call("db_template_save", json!({"name":"Idea","values":{}}));
     let listed = d.call("db_templates", json!({}));
+    assert_eq!(
+        listed.as_array().unwrap().iter().map(|t| t["name"].clone()).collect::<Vec<_>>(),
+        vec![json!("Bug report"), json!("Idea")]
+    );
     assert_eq!(listed[0]["presets"], json!({"Name":"Bug: ","Due":{"start":"@today"},"Owner":["@me"]}));
     assert_eq!(listed[1]["presets"], json!({}));
     d.call("db_templates_set", json!({"default":"Bug report","order":["Idea","Bug report"]}));
@@ -488,6 +505,8 @@ fn template_crud_presets_tokens_order_and_acl() {
     assert_eq!(d.get(Table::DatabaseRows, &row)["values"][&due_id], json!({"start":today}));
     let listed = d.call("db_templates", json!({}));
     assert_eq!(listed[0]["name"], "Idea");
+    assert_eq!(listed[0]["default"], false);
+    assert_eq!(listed[1]["name"], "Bug report");
     assert_eq!(listed[1]["default"], true);
     assert_eq!(d.call("db_template_save", json!({"template":bug,"name":"Bug"})), json!({"id":bug}));
     assert_eq!(d.call("db_template_duplicate", json!({"template":"Bug"}))["name"], "Bug copy");
@@ -513,6 +532,11 @@ fn property_changes_keep_option_ids_and_remove_stale_values() {
     let renamed=d.call("db_property_update",json!({"property":"Stage","name":"State","settings":{"options":["Open",{"name":"Won’t fix","color":"#ef4444"}]}}));
     let state = renamed.as_array().unwrap().iter().find(|p| p["id"] == stage["id"]).unwrap();
     assert_eq!(state["name"], "State");
+    assert_eq!(
+        state["settings"]["options"].as_array().unwrap().iter().map(|o| o["name"].clone()).collect::<Vec<_>>(),
+        vec![json!("Open"), json!("Won’t fix")]
+    );
+    assert_eq!(state["settings"]["options"][1]["color"], "#ef4444");
     assert_eq!(state["settings"]["options"][0]["id"], stage["settings"]["options"][0]["id"]);
     assert!(state["settings"]["options"][1]["id"].as_str().unwrap().starts_with("o_"));
     assert_eq!(
@@ -525,13 +549,24 @@ fn property_changes_keep_option_ids_and_remove_stale_values() {
         updated.as_array().unwrap().iter().find(|p| p["id"] == stage["id"]).unwrap()["settings"]["options"][0]["name"],
         "To do"
     );
+    assert_eq!(
+        updated.as_array().unwrap().iter().find(|p| p["id"] == stage["id"]).unwrap()["settings"]["options"][0]["id"],
+        stage["settings"]["options"][0]["id"]
+    );
     d.refuses("db_property_update", json!({"property":"State","type":"text"}), "changed with db_property_convert");
     d.refuses("db_property_update", json!({"property":"Missing","name":"X"}), "No property Missing");
     let order = d.call("db_properties_order", json!({"order":["Notes","Name","State","Amount","Status"]}));
-    assert_eq!(order[0]["name"], "Notes");
+    assert_eq!(
+        order.as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>(),
+        vec![json!("Notes"), json!("Name"), json!("State"), json!("Amount"), json!("Status")]
+    );
     d.refuses("db_properties_order", json!({"order":["Notes","Name"]}), "every property once");
     d.refuses("db_property_remove", json!({"property":"Name"}), "title property");
-    d.call("db_property_remove", json!({"property":"Notes"}));
+    let remaining = d.call("db_property_remove", json!({"property":"Notes"}));
+    assert_eq!(
+        remaining.as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>(),
+        vec![json!("Name"), json!("State"), json!("Amount"), json!("Status")]
+    );
     assert!(d.get(Table::DatabaseRows, &ids[0])["values"].get("notes").is_none());
     docs_access(&d, "comment");
     d.refuses("db_property_update", json!({"property":"State","name":"S"}), "edit access to docs");
@@ -544,6 +579,9 @@ fn saved_views_merge_named_config_and_keep_personal_views_private() {
     let board=d.call("db_view_save",json!({"name":"Open by stage","type":"board","filters":{"property":"Status","op":"equals","value":"New"},"sorts":[{"property":"Due","direction":"asc"}],"group_by":"Status","properties":["Name","Due"],"settings":{"cardSize":"large","dateProperty":"Due"}}));
     assert_eq!(board["config"]["filters"], json!({"propertyId":"status","op":"equals","value":"new"}));
     assert_eq!(board["config"]["visibleProperties"], json!(["title", due["id"]]));
+    assert_eq!(board["name"], "Open by stage");
+    assert_eq!(board["config"]["sorts"], json!([{"propertyId":due["id"],"direction":"asc"}]));
+    assert_eq!(board["config"]["settings"], json!({"cardSize":"large","dateProperty":due["id"]}));
     let changed = d.call(
         "db_view_save",
         json!({"view":"open by stage","name":"Open","group_by":null,"settings":{"cardSize":"small"}}),
@@ -558,6 +596,8 @@ fn saved_views_merge_named_config_and_keep_personal_views_private() {
     d.refuses("db_view_save", json!({"type":"map"}), "one of table");
     d.refuses("db_view_save", json!({"view":"Nope"}), "No view Nope");
     d.refuses("db_view_save", json!({"group_by":"Missing"}), "No property Missing");
+    let opened = d.w.ui("databases:open", json!({"databaseId":d.db}));
+    assert_eq!(opened["views"].as_array().unwrap().iter().find(|v| v["_id"] == board["id"]).unwrap()["name"], "Open");
     docs_access(&d, "comment");
     let mine = d.call("db_view_save", json!({"name":"Mine","visibility":"personal"}));
     assert_eq!(mine["visibility"], "personal");
@@ -567,6 +607,7 @@ fn saved_views_merge_named_config_and_keep_personal_views_private() {
     d.refuses("db_view_save", json!({"view":"Open","name":"Closed"}), "edit access to docs");
     d.refuses("db_view_delete", json!({"view":"Open"}), "edit access to docs");
     assert_eq!(d.call("db_view_delete", json!({"view":"Mine"})), json!({"ok":true}));
+    assert!(!d.call("db_schema", json!({}))["views"].as_array().unwrap().iter().any(|v| v["name"] == "Mine"));
     assert_eq!(d.w.ok(&d.key, "claude@test", "db_view_delete", d.args(json!({"view":"Open"}))), json!({"ok":true}));
     let last = d.w.ok(&d.key, "claude@test", "db_schema", d.args(json!({})))["views"][0]["id"].clone();
     assert!(d
@@ -589,6 +630,8 @@ fn conversion_pages_schema_and_cancel() {
         json!({"property":"Stage","type":"select","settings":{"options":["Open","Closed"]}}),
     );
     assert_eq!(first["done"], false);
+    assert!(first["cursor"].is_string());
+    assert!(first["batch_id"].is_string());
     assert_eq!(
         d.call("db_schema", json!({}))["conversion"],
         json!({"property":"Stage","type":"select","batch_id":first["batch_id"],"cursor":first["cursor"]})
@@ -597,6 +640,12 @@ fn conversion_pages_schema_and_cancel() {
     d.refuses("db_property_convert", json!({"batch_id":"another","cursor":first["cursor"]}), "No such conversion");
     let last = d.call("db_property_convert", json!({"batch_id":first["batch_id"],"cursor":first["cursor"]}));
     assert_eq!(last["done"], true);
+    assert!(last["cursor"].is_null());
+    assert_eq!(
+        d.call("db_schema", json!({}))["properties"].as_array().unwrap().iter().find(|p| p["name"] == "Stage").unwrap()
+            ["type"],
+        "select"
+    );
     assert_eq!(first["cleared"].as_u64().unwrap() + last["cleared"].as_u64().unwrap(), 50);
     assert!(d.call("db_schema", json!({})).get("conversion").is_none());
     assert_eq!(
@@ -606,6 +655,12 @@ fn conversion_pages_schema_and_cancel() {
     d.refuses("db_property_convert", json!({"property":"Stage","type":"select"}), "select property already");
     assert_eq!(d.call("db_property_convert", json!({"property":"Stage","type":"text"}))["done"], false);
     assert_eq!(d.call("db_property_convert_cancel", json!({})), json!({"ok":true,"cancelled":true}));
+    let schema = d.call("db_schema", json!({}));
+    assert!(schema.get("conversion").is_none());
+    assert_eq!(
+        schema["properties"].as_array().unwrap().iter().find(|p| p["name"] == "Stage").unwrap()["type"],
+        "select"
+    );
     assert_eq!(d.call("db_query", json!({"filters":{"property":"Stage","op":"equals","value":"Open"}}))["total"], 100);
     assert_eq!(d.call("db_property_convert_cancel", json!({}))["cancelled"], false);
     docs_access(&d, "comment");
@@ -1008,6 +1063,15 @@ fn property_settings_and_option_ids_are_never_ignored() {
         "relative is true or false",
     );
     d.refuses("db_property_add",json!({"property":{"name":"Total","type":"formula","settings":{"formula":{"expression":"1","resultType":"number","bindings":{"x":5}}}}}),"Total: formula.bindings maps names to property IDs, each as text");
+    let mut invalid_pinned = d.call("db_schema", json!({}))["properties"].clone();
+    invalid_pinned.as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "Stage").unwrap()["settings"]["pinned"] =
+        json!(1);
+    assert!(d
+        .w
+        .ui_as(&d.w.app.identity, "databases:properties", json!({"databaseId":d.db,"properties":invalid_pinned}))
+        .unwrap_err()
+        .to_string()
+        .contains("pinned is true or false"));
     let updated = d.call("db_property_update", json!({"property":"Stage","settings":{"hideWhenEmpty":false}}));
     let s = updated.as_array().unwrap().iter().find(|p| p["name"] == "Stage").unwrap();
     assert_eq!(s["settings"]["hideWhenEmpty"], false);
@@ -1136,7 +1200,7 @@ fn undo_waits_for_conversion() {
         .to_string()
         .contains("convert"));
     d.call("db_property_convert_cancel", json!({}));
-    d.w.ui("databases:undo", json!({"databaseId":d.db,"batchId":"kind-2","undoId":"undo"}));
+    assert_eq!(d.w.ui("databases:undo", json!({"databaseId":d.db,"batchId":"kind-2","undoId":"undo"}))["restored"], 1);
 }
 // TS: hub/convex/agentParity.test.ts:1679. Channel/file actions left out as outside this unit.
 #[test]
@@ -1197,11 +1261,19 @@ fn template_and_option_id_collisions_and_null_selectors_are_refused() {
         json!({"template":b,"rows":[{"Name":"From a template"}]}),
         "is the ID of B and the name of another template",
     );
-    assert_eq!(d.call("db_templates", json!({})).as_array().unwrap().len(), 2);
+    let templates = d.call("db_templates", json!({}));
+    assert_eq!(templates.as_array().unwrap().len(), 2);
+    assert_eq!(
+        templates.as_array().unwrap().iter().map(|t| t["id"].clone()).collect::<HashSet<_>>(),
+        HashSet::from([a.clone(), b.clone()])
+    );
     d.call("db_template_save", json!({"template_id":a,"name":"A again"}));
     d.refuses("db_template_delete", json!({"template":"B","template_id":b}), "template or template_id, not both");
     d.call("db_template_delete", json!({"template":"B"}));
-    assert_eq!(d.call("db_templates", json!({}))[0]["id"], a);
+    assert_eq!(
+        d.call("db_templates", json!({})).as_array().unwrap().iter().map(|t| t["id"].clone()).collect::<Vec<_>>(),
+        vec![a]
+    );
     let crossed = json!({"options":[{"id":"o_done","name":"o_open","color":"gray"},{"id":"o_open","name":"Open","color":"blue"}]});
     d.refuses(
         "db_property_add",
@@ -1278,6 +1350,7 @@ fn explicit_property_ids_and_ambiguous_comma_options() {
         "names Title, which has a value already",
     );
     d.refuses("db_template_save", json!({"name":"T","values":values}), "give it once");
+    assert_eq!(d.get(Table::DatabaseRows, &one)["values"]["alpha"], "g");
     let colour=d.prop(json!({"name":"Colour","type":"select","settings":{"options":[{"id":"o_first","name":"Red","color":"red"},{"id":"o_second","name":"Red","color":"pink"}]}}));
     let pink = d.add(json!([{"Name":"Pink","Colour":"o_second"}]))[0].clone();
     d.refuses(
@@ -1285,6 +1358,7 @@ fn explicit_property_ids_and_ambiguous_comma_options() {
         json!({"property":"Colour","settings":{"options":["Red"]}}),
         "2 options of Colour are called Red. Give each as {id, name}",
     );
+    assert_eq!(d.get(Table::DatabaseRows, &pink)["values"][colour["id"].as_str().unwrap()], "o_second");
     d.call("db_property_update", json!({"property":"Colour","settings":{"options":[{"id":"o_second","name":"Pink"}]}}));
     assert_eq!(d.get(Table::DatabaseRows, &pink)["values"][colour["id"].as_str().unwrap()], "o_second");
     let tags=d.prop(json!({"name":"Tags","type":"multi_select","settings":{"options":[{"id":"o_rg","name":"Red, green","color":"red"},{"id":"o_red","name":"Red","color":"red"},{"id":"o_blue","name":"Blue","color":"blue"}]}}));
@@ -1625,6 +1699,9 @@ fn prepared_query_through_agent_route_writes_and_plain_query_uses_read_path() {
     let ids = d.add(json!([{"Name":"Low","Amount":1},{"Name":"High","Amount":5}]));
     let (_, key) = d.w.key(&d.s, "Query route");
     let mut args = d.args(json!({"filters":{"property":"Double","op":"gt","value":4}}));
+    assert!(!d.get(Table::Databases, &d.db)["storedComputed"]
+        .as_array()
+        .is_some_and(|ids| ids.contains(&formula["id"])));
     args["prepare"] = json!(true);
     let Reply::Result(prepared) = d.w.dispatch(&key, "query-route", "db_query", args.clone()) else {
         panic!("prepared query was refused")
