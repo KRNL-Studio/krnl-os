@@ -279,7 +279,7 @@ fn a_key_cannot_impersonate_a_person_or_read_another_workspace() {
     assert_eq!(w.ok(&key, "codex@test", "projects", json!({})), json!([]));
 }
 
-// TS: agentApi.test.ts:134. Posting as an agent is not ported yet, so the owner posts the mentions.
+// TS: agentApi.test.ts:134, with the owner posting the mentions. writes_tests.rs has it with the agent posting.
 #[test]
 fn messages_and_the_live_feed_show_mentioned_names_and_leave_them_out_when_there_are_none() {
     let w = World::new("mentions");
@@ -573,13 +573,14 @@ fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
     assert_eq!((code.as_str(), status), ("bad_request", 400));
     assert!(message.starts_with("Unknown action \"nonsense\". Known: db_list, db_create,"), "{message}");
     assert!(message.ends_with(", doc_update, doc_write"), "{message}");
-    let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", "post", json!({ "text": "hi" }))
+    let Reply::Refused { code, status, message, .. } =
+        w.dispatch(&key, "codex@test", "board_create", json!({ "name": "Plan" }))
     else {
         panic!()
     };
     assert_eq!(
         (code.as_str(), status, message.as_str()),
-        ("unported", 501, "agentApi:post is not in the desktop app yet")
+        ("unported", 501, "agentApi:board_create is not in the desktop app yet")
     );
 }
 

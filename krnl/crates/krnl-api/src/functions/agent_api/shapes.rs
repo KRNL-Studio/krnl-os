@@ -221,7 +221,7 @@ pub fn issue_summary(i: &Doc) -> Value {
 }
 
 /// An issue's key: `${project?.key}-${number}`, "undefined" for a project that is gone.
-fn key_text(project: Option<&Doc>, i: &Doc) -> String {
+pub(crate) fn key_text(project: Option<&Doc>, i: &Doc) -> String {
     format!("{}-{}", template(project.and_then(|p| p.get("key"))), template(i.get("number")))
 }
 

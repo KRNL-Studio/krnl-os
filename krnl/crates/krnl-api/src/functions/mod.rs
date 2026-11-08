@@ -24,6 +24,7 @@ mod agent_limits;
 mod agent_live;
 mod agents;
 mod boot;
+mod branch_name;
 mod channels;
 mod chat;
 mod claims;

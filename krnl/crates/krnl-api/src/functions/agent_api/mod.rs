@@ -14,6 +14,7 @@ pub(crate) mod names;
 mod reads;
 mod runner;
 pub(crate) mod shapes;
+mod writes;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
@@ -148,10 +149,14 @@ fn action_of(name: &str) -> Option<Action> {
     Some(match name {
         "heartbeat" => Action::Read(reads::heartbeat),
         "checkin" => Action::Write(reads::checkin),
+        "done" => Action::Write(writes::done),
+        "post" => Action::Write(writes::post),
         "messages" => Action::Read(reads::messages),
         "thread" => Action::Read(reads::thread),
         "issues" => Action::Read(reads::issues),
         "issue" => Action::Read(reads::issue),
+        "issue_update" => Action::Write(writes::issue_update),
+        "issue_comment" => Action::Write(writes::issue_comment),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
         "folders" => Action::Read(reads::folders),
@@ -280,3 +285,5 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod writes_tests;
