@@ -289,6 +289,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [releases-token, build, sign, check, release-files]
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # One krnld release published at a time, as for the app (krnl-release.yml).
+    concurrency:
+      group: krnl-os-releases-krnld
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:

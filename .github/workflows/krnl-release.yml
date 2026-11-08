@@ -727,6 +727,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/app-v')
     needs: [releases-token, linux, mac, apple, open-linux, open-mac, update-linux, update-mac, sign]
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # One app release published at a time, so release-publish.sh's check that `updates` offers nothing
+    # newer holds until it has written. GitHub keeps at most one waiting: a third tag's publish cancels
+    # the one waiting, which is then re-run by hand.
+    concurrency:
+      group: krnl-os-releases-app
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -804,7 +810,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: krnl/tools
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -836,7 +844,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: krnl/tools
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
