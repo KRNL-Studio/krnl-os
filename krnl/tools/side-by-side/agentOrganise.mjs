@@ -1,8 +1,9 @@
 /* Agent folder and channel writes (agentApi.ts:2184-2356). This script owns its device,
    agent and project, and compares each success and refusal without changing shared fixtures.
-   Decisions in a run use the run's own bearer, which lib.mjs names <run secret>. */
+   It starts no run: a run here would be listed, with its clock readings, by runs.mjs and runLimits.mjs,
+   which run later. The refusals in a run are organise_tests.rs's. */
 
-import { agent, by, m, mayFail, q, signIn, step } from './lib.mjs';
+import { agent, by, m, mayFail, q, signIn } from './lib.mjs';
 
 const BOT = 'codex@organise';
 const OTHER = 'claude@organise';
@@ -10,7 +11,6 @@ const PROJECT = 'Agent organise';
 const call = (action, args = () => ({}), keep, pick) =>
   agent(action, (s) => ({ key: s.agentKey, agent: BOT, args: args(s) }), keep, pick);
 const other = (action, args) => agent(action, (s) => ({ key: s.organiseOther.key, agent: OTHER, args: args(s) }));
-const run = (action, args) => agent(action, (s) => ({ key: s.organiseRunToken, args: args(s) }));
 const add = (name, parent, keep) => call('folder_add', () => ({ project: PROJECT, name, ...(parent === undefined ? {} : { parent }) }), keep, (v) => v.result.id);
 const folder = (args) => ({ project: PROJECT, folder: 'Notes', ...args });
 
@@ -118,12 +118,4 @@ export default [
   call('folder_update', () => ({ project: PROJECT, folder: 'Notes / Hiring', parent: '' })),
   call('folder_delete', () => folder({})),
   call('folder_access', () => folder({ members: null })),
-  // An active run can edit but cannot archive a channel or change a folder's audience.
-  q('members:mentionable', (s) => ({ workspaceId: s.ws }), 'organiseBot', (v) => v.find((x) => x.name === BOT).id),
-  step('action', 'runs:start', (s) => ({ agentId: s.organiseBot, prompt: 'Tidy the folders' }), 'organiseRun'),
-  call('run_claim', (s) => ({ id: s.organiseRun, device: 'organise', runner: 'r1', hold: true, levels: true }), 'organiseRunToken', (v) => v.result.token),
-  run('channel_update', (s) => ({ channel: s.organiseNewChannel, topic: 'From a run' })),
-  run('channel_update', (s) => ({ channel: s.organiseNewChannel, archived: true })),
-  run('folder_access', () => folder({ members: null })),
-  call('run_update', (s) => ({ id: s.organiseRun, status: 'done' })),
 ];
