@@ -229,12 +229,15 @@ impl Runner {
             }
             let wait = if !backoff.is_zero() {
                 backoff
-            } else if link.as_ref().is_some_and(super::Live::is_open) {
-                HEARTBEAT
-            } else if self.active() > 0 {
-                self.timing.poll
             } else {
-                self.timing.idle_poll
+                let poll = if self.active() > 0 { self.timing.poll } else { self.timing.idle_poll };
+                match &link {
+                    Some(live) if live.is_open() => HEARTBEAT,
+                    // Live, but its socket is not open now: poll, though never less often than it
+                    // would while open.
+                    Some(_) => poll.min(HEARTBEAT),
+                    None => poll,
+                }
             };
             // A wake ends the wait, but not an error's backoff: a watch that keeps failing while the
             // hub does would otherwise poll it as often as the watch fails. stop() still ends it.

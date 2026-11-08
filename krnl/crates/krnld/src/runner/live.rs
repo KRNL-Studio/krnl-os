@@ -164,12 +164,23 @@ fn uri_component(s: &str) -> String {
     out
 }
 
+/// Whether a pass may go to the realtime server at `realtime`, which is told it in the socket's
+/// frames: over https or wss always, and in the clear only to the host the hub itself is reached
+/// at in the clear, where the key already goes. TS connects to whatever it is told (KOB-505).
+fn may_send_pass(hub: &str, realtime: &str) -> bool {
+    let (Ok(hub), Ok(rt)) = (reqwest::Url::parse(hub), reqwest::Url::parse(realtime)) else { return false };
+    match rt.scheme() {
+        "https" | "wss" => true,
+        "http" | "ws" => hub.scheme() == "http" && hub.host_str() == rt.host_str(),
+        _ => false,
+    }
+}
+
 impl Live {
     /// A connection to the hub this runner answers to, or None when live updates are unavailable
     /// there, saying why. TS: atlas-live.mjs live
     pub async fn start(hub: &Hub) -> Option<Live> {
         let base = hub.cfg.url.trim_end_matches('/').to_owned();
-        let https = base.starts_with("https:");
         // As the agent API's calls: no proxy from the environment. Nor a redirect, which would send
         // the key in a query's arguments on to wherever it pointed (TS's fetch follows it; KOB-505).
         let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
@@ -197,9 +208,7 @@ impl Live {
             tracing::info!("this KRNL OS server has no live updates; polling instead");
             return None;
         };
-        // The pass goes in the socket's frames: not in the clear to a server reached over https
-        // (TS connects to whatever it is told; KOB-505).
-        if https && !(url.starts_with("https:") || url.starts_with("wss:")) {
+        if !may_send_pass(&http.base, url) {
             tracing::info!("this KRNL OS server's live updates are not over https; polling instead");
             return None;
         }
@@ -301,6 +310,7 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.open.store(false, Ordering::Relaxed);
         for w in &self.watches {
             if let Some(q) = &w.asking {
                 q.abort();
@@ -550,6 +560,18 @@ mod tests {
         assert_eq!(uri_component("local"), "local");
         assert_eq!(uri_component("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
         assert_eq!(uri_component("-_.!~*'()"), "-_.!~*'()");
+    }
+
+    #[test]
+    fn a_pass_goes_in_the_clear_only_where_the_key_already_does() {
+        assert!(may_send_pass("https://os.krnl.studio", "https://abc.supabase.co"));
+        assert!(may_send_pass("http://127.0.0.1:4000", "wss://abc.supabase.co"));
+        assert!(may_send_pass("http://127.0.0.1:4000", "http://127.0.0.1:4000"));
+        assert!(may_send_pass("http://lab.local:4000", "ws://lab.local:4001"));
+        assert!(!may_send_pass("https://os.krnl.studio", "http://os.krnl.studio"));
+        assert!(!may_send_pass("http://127.0.0.1:4000", "http://realtime.example"));
+        assert!(!may_send_pass("http://127.0.0.1:4000", "ftp://127.0.0.1"));
+        assert!(!may_send_pass("http://127.0.0.1:4000", "not a url"));
     }
 
     #[test]
