@@ -187,6 +187,7 @@ const MODULE_JOBS: &[Jobs] = &[
     docs_node::JOBS,
     history::JOBS,
     inbox::JOBS,
+    issue_bulk::JOBS,
     prosemirror::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,

@@ -81,6 +81,9 @@ impl Scope {
             // rows a deletion removes travel as deletes of their own; whether the log travels too waits
             // for sync to decide who may delete what on another device (KOB-183).
             Table::Deletions => None,
+            // Like deletion jobs, these carry local scheduled work; their issue changes travel.
+            // TS: hub/convex/issueBulk.ts:234-255
+            Table::IssueBulkJobs | Table::IssueBulkPieces => None,
         }
     }
 

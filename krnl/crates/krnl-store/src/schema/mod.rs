@@ -94,6 +94,7 @@ mod files_access;
 mod history;
 mod import;
 mod inbox;
+mod issue_bulk;
 mod issue_moves;
 mod issue_views;
 mod issues;
@@ -146,6 +147,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &import::SCHEMA,
     &run_refusals::SCHEMA,
     &run_limits::SCHEMA,
+    &issue_bulk::SCHEMA,
     &issue_views::SCHEMA,
     &history::SCHEMA,
     &projects::SCHEMA,
