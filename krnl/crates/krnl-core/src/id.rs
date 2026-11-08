@@ -113,6 +113,7 @@ impl Table {
                 | Table::IssueActivity
                 | Table::IssueBulkPieces
                 | Table::IssueDescriptions
+                | Table::McpTokens
                 | Table::Users
                 | Table::Workspaces
         )

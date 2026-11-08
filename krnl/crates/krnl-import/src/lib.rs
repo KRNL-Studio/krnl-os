@@ -784,7 +784,8 @@ fn table_of(table: &str) -> Result<Option<Table>> {
 /// in a workspace's export (TS: hub/convex/lib/purge.ts:106 `cascade`, `in: ['workspace']`), and the
 /// members' people and stored files (TS: krnl/tools/export/export.mts:276 the header's `tables`). A
 /// scheduled job is never carried either, but one is kept aside rather than refused (`place`). A core
-/// table the export starts to carry goes here too.
+/// table the export starts to carry goes here too: `carried_follows_the_cascade_maps_export_rules` fails
+/// until it does.
 fn carried(t: Table) -> bool {
     matches!(
         t,
@@ -801,22 +802,26 @@ fn carried(t: Table) -> bool {
             | Table::DatabaseViews
             | Table::Databases
             | Table::DocLinks
+            | Table::DocMedia
             | Table::DocRevisions
             | Table::Docs
             | Table::Folders
             | Table::Grants
             | Table::IssueActivity
             | Table::IssueDescriptions
+            | Table::IssueMoves
             | Table::Issues
             | Table::Members
             | Table::Messages
             | Table::Projects
             | Table::RetiredKeys
+            | Table::Reviews
             | Table::RoomCodes
             | Table::Runs
             | Table::ScheduledFunctions
             | Table::Storage
             | Table::Users
+            | Table::WorkingRules
             | Table::Workspaces
     )
 }
