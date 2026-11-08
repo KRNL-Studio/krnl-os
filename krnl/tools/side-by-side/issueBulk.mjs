@@ -1,0 +1,52 @@
+/* issueBulk: changing many issues at once and Undo (KOB-52), with the refusals. setup.mjs makes far, in the other
+   workspace, which is skipped as one the person cannot edit here. Parents go last, so a parent closes together with
+   its sub-issue. The background job (start, work, undoJob, job) and moving issues (move) are not ported yet, so they
+   are not called. */
+
+import { idOf, m, q } from './lib.mjs';
+
+/** issueBulk:update in the first workspace. */
+const update = (args, keep, pick) => m('issueBulk:update', (s) => ({ workspaceId: s.ws, ...args(s) }), keep, pick);
+const undo = (items) => m('issueBulk:undo', (s) => ({ workspaceId: s.ws, items: items(s) }));
+const activity = (k) => q('issues:activity', (s) => ({ issueId: s[k], paginationOpts: { cursor: null, numItems: 50 } }));
+
+export default [
+  m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Bulk' }), 'bulk'),
+  m('issues:create', (s) => ({ projectId: s.bulk, title: 'One' }), 'b1', idOf),
+  m('issues:create', (s) => ({ projectId: s.bulk, title: 'Two', labels: ['web', 'ios'] }), 'b2', idOf),
+  m('issues:create', (s) => ({ projectId: s.bulk, title: 'Parent' }), 'b3', idOf),
+  m('issues:create', (s) => ({ projectId: s.bulk, title: 'Child', parentId: s.b3 }), 'b4', idOf),
+
+  // Each issue once, changed as if alone; one from another workspace is skipped.
+  update(
+    (s) => ({ issueIds: [s.b1, s.b2, s.b1, s.far], status: 'in_progress', priority: 2, addLabels: ['Launch'], removeLabels: ['ios'] }),
+    'setUndo',
+    (v) => v.undo,
+  ),
+  q('issues:get', (s) => ({ issueId: s.b2 })),
+  activity('b1'),
+  // Given to the person, who is told nothing of their own change.
+  update((s) => ({ issueIds: [s.b1, s.b2], assigneeId: s.me, dueDate: '2026-12-01' }), 'mineUndo', (v) => v.undo),
+  update((s) => ({ issueIds: [s.b1], assigneeId: null, dueDate: null })),
+  // A parent alone is refused while its sub-issue is open, and skipped; with it, it goes last.
+  update((s) => ({ issueIds: [s.b3], status: 'done' })),
+  update((s) => ({ issueIds: [s.b3, s.b4], status: 'done' }), 'doneUndo', (v) => v.undo),
+  q('issues:children', (s) => ({ issueId: s.b3 })),
+
+  // Undo puts back what nobody has touched since, and keeps the rest.
+  m('issues:update', (s) => ({ issueId: s.b2, priority: 1 })),
+  undo((s) => s.setUndo),
+  undo((s) => s.doneUndo),
+  undo((s) => s.mineUndo),
+  q('issues:list', (s) => ({ projectId: s.bulk, closedLimit: 200 })),
+  activity('b2'),
+  undo(() => []),
+
+  // Refusals: nothing to change, a status there is not, an undo list that is not one it gave.
+  update((s) => ({ issueIds: [s.b1] })),
+  update((s) => ({ issueIds: [s.b1], addLabels: [], removeLabels: [] })),
+  update((s) => ({ issueIds: [s.b1], status: 'blocked' })),
+  update((s) => ({ issueIds: [s.b1], priority: 9 })),
+  undo((s) => [{ issueId: s.b1, before: { status: 'nope', priority: 0, assigneeId: null, dueDate: null, labels: [] }, after: { status: 'todo', priority: 0, assigneeId: null, dueDate: null, labels: [] }, seen: 0 }]),
+  undo((s) => [{ issueId: s.b1, before: { status: 'todo', priority: 0, labels: [] }, after: { status: 'todo', priority: 1, assigneeId: null, dueDate: null, labels: [] }, seen: 0 }]),
+];
