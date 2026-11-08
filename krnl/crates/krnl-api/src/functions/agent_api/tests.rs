@@ -1107,3 +1107,140 @@ fn doc_read_gives_the_live_page_and_its_guards() {
     // A key nobody made.
     assert_eq!(refusal(w.dispatch(&sha256("atlas_nobody"), "transport@rog", "doc_read", json!({ "id": plan }))).0, 401);
 }
+
+/* ------------------------------------------------------------------ knowledge details and changes */
+
+fn doc_row(w: &World, id: &str) -> Doc {
+    w.app.store.read(|r| r.get(Table::Docs, id)).unwrap().unwrap()
+}
+
+/// doc_details and doc_revisions are reads, doc_metadata and doc_move writes, and each answers over
+/// /api/agent rather than as unported. What each answers in full is write_tests.rs's.
+/// TS: knowledge.test.ts:374 and :376, agentParity.test.ts:1718
+#[test]
+fn the_knowledge_details_and_changes_answer_through_the_dispatcher() {
+    let w = World::new("knowledge-changes");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let ops = w.project(&s, "Ops");
+    let old = written_page(&w, &s, &vale, None, "Old plan", "Ship on Friday");
+    let next = written_page(&w, &s, &ops, None, "New plan", "Ship on Monday");
+    let (_, key) = w.key(&s, "Test device");
+    let call = |action: &str, args: Value| w.dispatch(&key, "codex@test", action, args);
+
+    // The reads. A first read under a new name makes the member, then reads.
+    let details = answered(call("doc_details", json!({ "id": old })));
+    assert!(w.first(Table::Members, &[("name", json!("codex@test"))]).is_some());
+    assert_eq!((&details["doc"]["_id"], &details["doc"]["title"]), (&json!(old), &json!("Old plan")));
+    assert!(details["doc"].get("markdown").is_none() && details["doc"].get("blocks").is_none(), "{details}");
+    assert_eq!(answered(call("doc_details", json!({ "id": "Old plan", "project": "Vale" })))["doc"]["_id"], json!(old));
+    let revisions = answered(call("doc_revisions", json!({ "id": old })));
+    let listed = revisions["revisions"].as_array().unwrap();
+    assert!(!listed.is_empty(), "{revisions}");
+    assert_eq!((&revisions["revisions"], &revisions["nextCursor"]), (&revisions["page"], &Value::Null));
+    assert_eq!(refusal(call("doc_revisions", json!({ "id": old, "revision": "1" }))), (400, "Invalid revision".into()));
+
+    // The writes.
+    let (status, message) = refusal(call("doc_metadata", json!({ "id": old, "tags": ["good", 42] })));
+    assert_eq!((status, message.as_str()), (400, "tags must be an array of text"));
+    // A successor by id may be in another project than the one the call names.
+    let saved = answered(call("doc_metadata", json!({ "id": old, "project": "Vale", "supersededBy": next })));
+    assert_eq!(saved, json!({ "ok": true, "docId": old }));
+    assert_eq!(doc_row(&w, &old)["supersededBy"], json!(next));
+    // A misspelt field is refused before anything runs.
+    let (status, message) = refusal(call("doc_metadata", json!({ "id": old, "tag": ["x"] })));
+    assert_eq!(status, 400);
+    assert!(message.starts_with("doc_metadata does not take \"tag\""), "{message}");
+    let (status, message) = refusal(call("doc_move", json!({ "id": next })));
+    assert_eq!((status, message.as_str()), (400, "parentId is required; use null for a top page"));
+    let under = written_page(&w, &s, &vale, None, "Launch notes", "Notes");
+    let moved = answered(call("doc_move", json!({ "id": under, "parentId": "Old plan" })));
+    assert_eq!(moved, json!({ "ok": true, "docId": under, "parentId": old }));
+    assert_eq!(doc_row(&w, &under)["parentId"], json!(old));
+    let top = answered(call("doc_move", json!({ "id": under, "parentId": null })));
+    assert_eq!(top, json!({ "ok": true, "docId": under, "parentId": null }));
+}
+
+/// A page in a folder the agent is not let into reads as missing to all four, and changes nothing.
+#[test]
+fn the_knowledge_details_and_changes_leave_out_a_page_the_agent_cannot_open() {
+    let w = World::new("knowledge-hidden");
+    let s = w.studio("Atlas");
+    let project = w.project(&s, "Launch");
+    let private =
+        w.ui("folders:create", json!({ "projectId": project, "name": "Private" })).as_str().unwrap().to_owned();
+    w.ui("folders:setAccess", json!({ "folderId": private, "members": [s.owner] }));
+    let secret = written_page(&w, &s, &project, Some(&private), "Salaries", "Pay bands");
+    let (_, key) = w.key(&s, "Test device");
+    let missing = format!("No doc \"{secret}\". The docs tool lists them.");
+    for (action, args) in [
+        ("doc_details", json!({ "id": secret })),
+        ("doc_revisions", json!({ "id": secret })),
+        ("doc_metadata", json!({ "id": secret, "tags": ["leaked"] })),
+        ("doc_move", json!({ "id": secret, "parentId": null })),
+    ] {
+        assert_eq!(refusal(w.dispatch(&key, "codex@test", action, args)), (404, missing.clone()), "{action}");
+    }
+    assert!(doc_row(&w, &secret).get("tags").is_none());
+    assert_eq!(doc_row(&w, &secret)["folderId"], json!(private));
+}
+
+/// A read-only key reads a page's details and revisions but cannot change them.
+#[test]
+fn a_read_only_key_reads_knowledge_details_but_cannot_change_them() {
+    let w = World::new("knowledge-readonly");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let page = written_page(&w, &s, &vale, None, "Plan", "Ship on Friday");
+    let (id, key) = w.key(&s, "Reader");
+    w.patch(Table::ApiKeys, &id, json!({ "scope": { "projects": [vale], "level": "read", "expiresAt": 4.0e12 } }));
+    w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "agent", "name": "reader", "role": "member",
+                "agent": { "runtime": "local", "keyId": id, "createdBy": s.owner } }),
+    );
+    assert_eq!(answered(w.dispatch(&key, "reader", "doc_details", json!({ "id": page })))["doc"]["_id"], json!(page));
+    assert!(answered(w.dispatch(&key, "reader", "doc_revisions", json!({ "id": page })))["revisions"].is_array());
+    for (action, args) in
+        [("doc_metadata", json!({ "id": page, "tags": ["x"] })), ("doc_move", json!({ "id": page, "parentId": null }))]
+    {
+        let Reply::Refused { code, message, status, .. } = w.dispatch(&key, "reader", action, args) else {
+            panic!("{action} not refused")
+        };
+        assert_eq!((code.as_str(), status), ("forbidden", 403));
+        assert_eq!(message, format!("level: this workspace API key is read-only, so it cannot use {action}"));
+    }
+    assert!(doc_row(&w, &page).get("tags").is_none());
+}
+
+/// TS: knowledgeReview.test.ts:75. The agent's own page writes (doc_write) go through
+/// knowledgeTransport, not ported yet, so here the editor replaces the page.
+#[test]
+fn approval_names_the_revision_the_person_read_so_content_an_agent_replaced_is_not_approved_unseen() {
+    let w = World::new("knowledge-review");
+    let s = w.studio("Knowledge");
+    let project = w.project(&s, "Policies");
+    let doc = written_page(&w, &s, &project, None, "Refund policy", "Refunds within 30 days");
+    let (_, key) = w.key(&s, "Review tests");
+    let review = || answered(w.dispatch(&key, "writer", "doc_metadata", json!({ "id": doc, "status": "in_review" })));
+    assert_eq!(review(), json!({ "ok": true, "docId": doc }));
+    let reviewed = doc_row(&w, &doc)["revision"].clone();
+    // While the reviewer reads, the page is replaced and the agent asks for review again.
+    w.ui("docs:write", json!({ "docId": doc, "markdown": "Refunds are never given", "expectedRevision": reviewed }));
+    assert_eq!(doc_row(&w, &doc)["status"], "draft");
+    review();
+    let approve = |extra: Value| {
+        let mut a = json!({ "docId": doc, "status": "approved" });
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        w.ui_as(&w.app.identity, "knowledge:updateMetadata", a)
+    };
+    let refused = message(approve(json!({})).unwrap_err());
+    assert!(refused.contains("Approve the revision you reviewed"), "{refused}");
+    let refused = message(approve(json!({ "expectedRevision": reviewed })).unwrap_err());
+    assert!(refused.contains("Document changed"), "{refused}");
+    assert_eq!(doc_row(&w, &doc)["status"], "in_review");
+    let current = doc_row(&w, &doc)["revision"].clone();
+    assert!(current.as_f64() > reviewed.as_f64(), "{current} after {reviewed}");
+    approve(json!({ "expectedRevision": current })).unwrap();
+    assert_eq!(doc_row(&w, &doc)["status"], "approved");
+}
