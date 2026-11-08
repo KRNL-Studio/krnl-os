@@ -18,6 +18,8 @@ pub mod people;
 pub(crate) mod agent_api;
 mod agent_dispatch;
 mod agent_hooks;
+#[cfg(test)]
+mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
 mod agents;

@@ -2,8 +2,8 @@
 //! Ports of hub/convex/messages.ts, with the thread bookkeeping of lib/threads.ts, the mention parsing
 //! of lib/mentions.ts and what lib/purge.ts does to one message.
 //!
-//! Posting and editing tell the people they reach through lib/notify.ts.
-//! `addressAgents` is left out because `onAgentAddressed` belongs to the runs port.
+//! Posting and editing tell the people they reach through lib/notify.ts, and put the agents they address to work
+//! (`addressAgents`, through lib/agentHooks.ts `onAgentAddressed`).
 //!
 //! The agent API writes through the same member-level helpers as the app (`post_message`, `edit_message`,
 //! `assert_can_write`, `remove_message`, `remove_many_for`), each taking the acting member, so an agent gets
@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::agent_api::shapes::plain;
+use super::agent_hooks::{on_agent_addressed, Addressed};
 use super::args::{args, id_arg, optional};
 use super::folders::folders_settled;
 use super::js::{js_len, js_number, js_trim, truthy};
@@ -370,7 +371,7 @@ fn push_once(list: &mut Vec<String>, id: &str) {
 /// Record a reply in its thread (`noteReply`): the count, when it was last replied to, and everyone
 /// who has spoken in it. Returns those voices. A root from before `voices` existed is read once,
 /// from its first 200 replies, and kept from then on.
-fn note_reply(w: &Write, viewer: &Viewer, root: &Doc, author_id: &str, at: i64) -> AppResult<Vec<String>> {
+pub(crate) fn note_reply(w: &Write, viewer: &Viewer, root: &Doc, author_id: &str, at: i64) -> AppResult<Vec<String>> {
     let root_id = str_of(root, "_id");
     let mut voices: Vec<String> = Vec::new();
     match root.get("voices").and_then(Value::as_array) {
@@ -395,6 +396,37 @@ fn note_reply(w: &Write, viewer: &Viewer, root: &Doc, author_id: &str, at: i64) 
         fields(json!({ "replyCount": js_number(count), "lastReplyAt": at, "voices": voices })),
     )?;
     Ok(voices)
+}
+
+/// Agents that were addressed get to work (`addressAgents`). An agent's result is its report, not a hand-off: the
+/// agents it names hear in their inbox, but no run starts ("@lead done" spends nothing).
+// TS: hub/convex/messages.ts:227
+fn address_agents(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    channel: &Doc,
+    message: &Doc,
+    to: &[Doc],
+    sessions: &HashMap<String, String>,
+) -> AppResult<()> {
+    if str_of(me, "kind") == "agent" && str_of(message, "kind") == "result" {
+        return Ok(());
+    }
+    let root_id = message.get("parentId").and_then(Value::as_str).unwrap_or(str_of(message, "_id"));
+    for x in to.iter().filter(|x| str_of(x, "kind") == "agent") {
+        let addressed = Addressed {
+            agent: Some(x),
+            by: Some(me),
+            message_id: Some(str_of(message, "_id")),
+            channel: Some(channel),
+            root_id: Some(root_id),
+            session: sessions.get(str_of(x, "_id")).map(String::as_str),
+            ..Addressed::default()
+        };
+        on_agent_addressed(ctx, w, addressed)?;
+    }
+    Ok(())
 }
 
 /// Who hears a question that mentions nobody who can see it (`askees`): everyone else in the thread
@@ -613,8 +645,7 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
             },
         )?;
     }
-    // TS: messages.ts:349 `addressAgents`: agents among `found.hear` start work. Left for T4's runs port
-    // (`onAgentAddressed`), as before this port; they are told in their inbox above.
+    address_agents(ctx, w, me, channel, &message, &found.hear, &found.sessions)?;
     Ok(Posted { id, reach: Reach { not_told: found.not_told, nobody_told } })
 }
 
@@ -740,7 +771,7 @@ pub(crate) fn edit_message(ctx: &Ctx, w: &Write, me: &Doc, m: &Doc, channel: &Do
     if truthy(m.get("noOneAsked")) && !fresh.is_empty() {
         w.patch(Table::Messages, id, fields(json!({ "noOneAsked": null })))?;
     }
-    // TS: messages.ts:437 `addressAgents` for the fresh mentions: left for T4's runs port, as in a post.
+    address_agents(ctx, w, me, channel, &message, &fresh, &found.sessions)?;
     let not_told: Vec<Value> =
         found.not_told.into_iter().filter(|x| !before.contains(&x["id"].as_str().unwrap_or_default())).collect();
     Ok(Reach { not_told, nobody_told: false })
