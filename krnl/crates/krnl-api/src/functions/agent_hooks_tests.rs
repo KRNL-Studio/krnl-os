@@ -39,7 +39,6 @@ struct Runs {
     res: String,
     hash: String,
     lead: String,
-    scout: String,
     general: String,
 }
 
@@ -57,12 +56,11 @@ impl Runs {
             json!({ "device": "mac", "agents": [LEAD, SCOUT, CODEX], "sealed": true, "levels": true }),
         );
         let lead = w.member(&s, LEAD);
-        let scout = w.member(&s, SCOUT);
         let general = w.id_of(
             Table::Channels,
             &[("workspaceId", json!(s.ws)), ("projectId", json!(res)), ("name", json!("general"))],
         );
-        Runs { w, s, res, hash, lead, scout, general }
+        Runs { w, s, res, hash, lead, general }
     }
 
     fn row(&self, table: Table, id: &str) -> Doc {
