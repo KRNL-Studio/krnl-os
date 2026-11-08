@@ -1,5 +1,8 @@
 //! lib/agentHooks.ts `onAgentAddressed`, as messages and issues reach it: the cases of agentRuns.test.ts and
 //! runLimits.test.ts where a mention, a comment or an assignment puts an agent to work.
+//!
+//! Not ported: agentRuns.test.ts:51, a hand-off from a run, which an agent makes with the agent API's
+//! `summon` action. That action is not on the core yet (agent_api `actions!`, runner_tests.rs).
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::Table;
@@ -119,34 +122,6 @@ impl Runs {
 
 fn id(d: &Doc) -> &str {
     d["_id"].as_str().unwrap()
-}
-
-// TS: hub/convex/agentRuns.test.ts:51
-#[test]
-fn a_hand_off_from_a_run_stays_inside_the_folders_the_run_is_in() {
-    let x = Runs::new("hooks-hand-off");
-    let admin = x.w.ui("folders:create", json!({ "projectId": x.res, "name": "Admin" }));
-    x.w.ui("folders:setAccess", json!({ "folderId": admin, "members": [x.lead] }));
-    let channel = x.w.ui(
-        "channels:create",
-        json!({ "workspaceId": x.s.ws, "projectId": x.res, "folderId": admin, "name": "admin" }),
-    );
-    x.send(json!({ "channelId": channel, "body": format!("<@{}> the salary bands are in the sheet", x.lead) }));
-    let run = x.last_run(&x.lead);
-    let token = x.claim(&run);
-
-    // scout is not in Admin, so lead cannot hand it work from there.
-    let summon =
-        || x.w.call(&sha256(&token), "", "summon", json!({ "to": SCOUT, "prompt": "Summarise the salary bands" }));
-    let Err(krnl_core::AppError::App { code, .. }) = summon() else { panic!("the hand-off was not refused") };
-    assert_eq!(code, "forbidden");
-    assert!(x.runs_of(&x.scout).is_empty());
-
-    // Let in, scout gets the run, filed where lead's run is, so it reports nowhere wider.
-    x.w.ui("folders:setAccess", json!({ "folderId": admin, "members": [x.lead, x.scout] }));
-    assert!(summon().unwrap().get("run").is_some());
-    let theirs = x.last_run(&x.scout);
-    assert_eq!((&theirs["channelId"], &theirs["threadId"]), (&channel, &run["threadId"]));
 }
 
 // TS: hub/convex/agentRuns.test.ts:71
