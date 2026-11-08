@@ -14,6 +14,7 @@ use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Map, Value};
 
 use super::args::{flag, given, issue_ref, need, need_max, optional_ref, shown, status_arg, str, Args, TEXT_MAX};
+use super::bulk::update_many;
 use super::caller::{set_status, Status};
 use super::names::{decide, issue_for, member_for, project_for};
 use super::shapes::{after_merge, issue_out, key_text};
@@ -51,7 +52,7 @@ fn opt<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
 }
 
 /// Nothing (`{ ok: true }` and the like) reveals nothing, so the agent may always be shown it.
-fn plain(v: Value) -> Visible<Value> {
+pub(super) fn plain(v: Value) -> Visible<Value> {
     Visible::<Value>::empty().map(|_| v)
 }
 
@@ -66,7 +67,7 @@ fn bool(a: &Args, k: &str) -> AppResult<Option<bool>> {
 }
 
 /// TS `priorityArg`. TS: agentApi.ts:141
-fn priority_arg(a: &Args) -> AppResult<Option<f64>> {
+pub(super) fn priority_arg(a: &Args) -> AppResult<Option<f64>> {
     if !given(a.get("priority")) {
         return Ok(None);
     }
@@ -85,7 +86,7 @@ fn labels_arg(a: &Args) -> AppResult<Option<Vec<String>>> {
 }
 
 /// `${project.key}-${issue.number}`. TS: agentApi.ts:394 issueKey
-fn issue_key(r: &Read, i: &Doc) -> AppResult<String> {
+pub(super) fn issue_key(r: &Read, i: &Doc) -> AppResult<String> {
     let project = r.get(Table::Projects, str_of(i, "projectId"))?;
     Ok(key_text(project.as_ref(), i))
 }
@@ -180,7 +181,7 @@ fn link_name(text: &str, name: &str, member_id: &str) -> String {
 
 /// "@Rohit" and "@codex@rog" in an agent's text become real mentions: each current member's name,
 /// longest first. TS: agentApi.ts:558 linkMentions
-fn link_mentions(r: &Read, me: &Doc, text: &str) -> AppResult<String> {
+pub(super) fn link_mentions(r: &Read, me: &Doc, text: &str) -> AppResult<String> {
     if !text.contains('@') {
         return Ok(text.to_owned());
     }
@@ -370,8 +371,7 @@ pub fn post(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> Ap
 pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) -> AppResult<Visible<Value>> {
     let r: &Read = w;
     if a.contains_key("ids") {
-        // Many at once goes through issueBulk.ts updateManyFor, which is its own port (KOB-511).
-        return Err(AppError::Unported("agentApi:issue_update with ids (issueBulk:updateManyFor)"));
+        return update_many(ctx, w, me, a, verified);
     }
     let i = issue_for(r, &access(ctx, r, me), me, issue_ref(a)?)?;
     let issue_id = id(&i).to_owned();

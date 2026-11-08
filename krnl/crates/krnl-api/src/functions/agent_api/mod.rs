@@ -7,6 +7,7 @@
 //! yet stop with `unported!`, by today's name.
 
 pub(crate) mod args;
+mod bulk;
 mod caller;
 mod checklist;
 mod history;
@@ -157,6 +158,7 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "issue_update" => Action::Write(writes::issue_update),
         "issue_comment" => Action::Write(writes::issue_comment),
+        "issue_undo" => Action::Write(bulk::issue_undo),
         "summon" => Action::Write(writes::summon),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
