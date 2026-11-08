@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use krnl_core::{AppError, AppResult};
 use markdown::mdast::{AlignKind, InlineCode, List, Node};
-use markdown::ParseOptions;
+use markdown::{Options, ParseOptions};
 use regex::{Captures, Regex};
 use serde_json::{json, Value};
 
@@ -453,6 +453,96 @@ fn dismantle(root: Node) {
     }
 }
 
+/// An image's caption with the captions of the images inside it. remark's caption is the text of
+/// the image's label with each image in it by its own caption (mdast-util-to-string), so
+/// `![foo ![bar](/url)](/url2)` is "foo bar"; markdown-rs's tree leaves the inner images out
+/// ("foo "). Its HTML writes the whole caption as the `alt` attribute, so when an image may have
+/// another inside, the text is written as HTML once and each such image takes the alt of its own
+/// `<img>`. The HTML lists the page's images in page order, then the footnotes' at the end, in the
+/// order they are first called: a call to each footnote ahead of the text puts them in the order
+/// they are written, which the footnotes' ids then confirm. Where the order could still differ (a
+/// footnote inside another, or a label a call might not read as one) or the counts do (two
+/// footnotes with one label), that part is left as markdown-rs reads it.
+/// TS: lib/blocknote.ts:161 (`only.alt`, from mdast-util-from-markdown's `resume`)
+fn restore_nested_captions(tree: &mut Node, source: &str) {
+    let mut page = Vec::new();
+    let mut notes = Vec::new();
+    let mut notes_named = Vec::new();
+    let mut notes_in_order = true;
+    let mut stack = vec![(tree, false)];
+    while let Some((node, in_note)) = stack.pop() {
+        if matches!(node, Node::Image(_) | Node::ImageReference(_)) {
+            if in_note {
+                notes.push(node)
+            } else {
+                page.push(node)
+            }
+            continue;
+        }
+        if let Node::FootnoteDefinition(d) = &*node {
+            let plain = |c: char| !c.is_whitespace() && !matches!(c, '[' | ']' | '\\' | '^');
+            notes_in_order &= !in_note && !d.identifier.is_empty() && d.identifier.chars().all(plain);
+            notes_named.push(d.identifier.clone());
+        }
+        let in_note = in_note || matches!(node, Node::FootnoteDefinition(_));
+        if let Some(children) = node.children_mut() {
+            stack.extend(children.iter_mut().rev().map(|c| (c, in_note)));
+        }
+    }
+    // Only an image whose label may hold another is changed: the HTML's caption differs from
+    // today's in other ways (a hard line break in it is a line ending, which today leaves out).
+    let nested = |node: &Node| {
+        node.position()
+            .and_then(|p| source.get(p.start.offset + 2..p.end.offset))
+            .is_some_and(|label| label.contains("!["))
+    };
+    if !page.iter().chain(&notes).any(|n| nested(n)) {
+        return;
+    }
+    if !notes_in_order {
+        notes.clear();
+        notes_named.clear();
+    }
+    let calls: Vec<String> = notes_named.iter().map(|id| format!("[^{id}]")).collect();
+    let text = if calls.is_empty() { source.to_owned() } else { format!("{}\n\n{source}", calls.join(" ")) };
+    // It fails only on MDX, which these options leave off.
+    let Ok(html) = markdown::to_html_with_options(&text, &Options::gfm()) else { return };
+    let (page_html, notes_html) = html.split_once("<section data-footnotes=").unwrap_or((&html, ""));
+    // The footnotes as the HTML lists them, by the id markdown-rs's generate_footnote_item writes.
+    let listed: Vec<&str> = notes_html
+        .split("<li id=\"user-content-fn-")
+        .skip(1)
+        .filter_map(|li| li.split_once('"'))
+        .map(|(id, _)| id)
+        .collect();
+    let wanted: Vec<String> = notes_named.iter().map(|id| markdown::sanitize(&id.to_lowercase())).collect();
+    if listed != wanted {
+        notes.clear();
+    }
+    for (images, html) in [(page, page_html), (notes, notes_html)] {
+        let captions: Vec<Option<String>> = html.split("<img src=\"").skip(1).map(html_alt).collect();
+        if captions.len() != images.len() {
+            continue;
+        }
+        for (node, caption) in images.into_iter().zip(captions) {
+            let Some(caption) = caption.filter(|_| nested(node)) else { continue };
+            match node {
+                Node::Image(i) => i.alt = caption,
+                Node::ImageReference(r) => r.alt = caption,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The `alt` of an `<img>` as markdown-rs writes it, `src="…" alt="…"`, from just after `src="`.
+/// It escapes `&`, `"`, `<` and `>` in both.
+fn html_alt(img: &str) -> Option<String> {
+    let (_, rest) = img.split_once("\" alt=\"")?;
+    let (alt, _) = rest.split_once('"')?;
+    Some(alt.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
 fn read_markdown(markdown: &str) -> AppResult<Vec<Value>> {
     static KEY: OnceLock<Regex> = OnceLock::new();
     let mut header = Vec::new();
@@ -467,12 +557,13 @@ fn read_markdown(markdown: &str) -> AppResult<Vec<Value>> {
     // micromark reads NUL as U+FFFD; markdown-rs keeps it.
     // TS: micromark/lib/preprocess.js (codes.nul)
     let body = body.replace('\0', "\u{FFFD}");
-    let tree = markdown::to_mdast(&body, &ParseOptions::gfm())
+    let mut tree = markdown::to_mdast(&body, &ParseOptions::gfm())
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Markdown: {e}")))?;
     if depth_within(&tree, MAX_MARKDOWN_DEPTH).is_none() {
         dismantle(tree);
         return Err(AppError::Internal(anyhow::anyhow!("Markdown nests deeper than {MAX_MARKDOWN_DEPTH}")));
     }
+    restore_nested_captions(&mut tree, &body);
     let mut reader = Reader { definitions: HashMap::new(), source: &body };
     reader.collect(&tree);
     let mut blocks = header;
