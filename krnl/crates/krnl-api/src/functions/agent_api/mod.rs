@@ -14,6 +14,9 @@ mod checklist;
 mod history;
 pub(crate) mod names;
 mod reads;
+mod reviews;
+#[cfg(test)]
+mod reviews_tests;
 mod runner;
 pub(crate) mod shapes;
 mod work;
@@ -160,6 +163,8 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "issue_update" => Action::Write(writes::issue_update),
         "issue_comment" => Action::Write(writes::issue_comment),
+        "review_add" => Action::Write(reviews::review_add),
+        "review_list" => Action::Read(reviews::review_list),
         "issue_undo" => Action::Write(bulk::issue_undo),
         "summon" => Action::Write(writes::summon),
         "work_queue" => Action::Read(work::work_queue),

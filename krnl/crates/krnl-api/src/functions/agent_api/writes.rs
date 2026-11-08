@@ -25,13 +25,13 @@ use crate::functions::chat::{post_message, Kind, PostArgs};
 use crate::functions::claims::{assert_may_move, CLAIM_LAPSE_MS};
 use crate::functions::folders::channel_within;
 use crate::functions::inbox::{mark_many_done_for, reopen_many_for};
-use crate::functions::issues::{
-    comment_on, move_issue_for, update_issue, valid_priority_of, UpdateIssueArgs, REVIEW_BLOCKING, REVIEW_MAX_ROUNDS,
-};
+use crate::functions::issues::{comment_on, move_issue_for, update_issue, valid_priority_of, UpdateIssueArgs};
 use crate::functions::js::{js_len, js_number, js_number_text, truthy};
+use crate::functions::reviews::{review_rules_of, review_rules_out};
 use crate::functions::runs::{self, default_channel, SummonArgs};
 use crate::functions::work_queue::claim_work;
 use crate::functions::work_queue_state::open_queue_job;
+use crate::functions::working_rules::{rules_of, rules_out};
 use crate::functions::{fields, now_ms, str_of};
 use crate::rpc::Ctx;
 
@@ -532,6 +532,15 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
     let where_ = r.get(Table::Projects, str_of(&i, "projectId"))?.unwrap_or_default();
     // lib/mergeMoves.ts mergesMove reads the project's connected GitHub repositories. Connecting one is the
     // GitHub module's port; until then no project here has one, so a merge moves nothing (as checkin says).
+    let workspace = str_of(&i, "workspaceId");
+    let project = str_of(&i, "projectId");
+    let wr = rules_out(rules_of(r, workspace, None)?.as_ref());
+    let mut pr = rules_out(rules_of(r, workspace, Some(project))?.as_ref()).unwrap_or(json!({}));
+    pr["review"] = review_rules_out(&review_rules_of(r, workspace, project)?);
+    let mut rules = json!({ "project": pr });
+    if let Some(wr) = wr {
+        rules["workspace"] = wr;
+    }
     Ok(out.map(|mut o| {
         let key = o["key"].as_str().unwrap_or_default().to_owned();
         let title = o["title"].as_str().unwrap_or_default().to_owned();
@@ -539,11 +548,6 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
             "Put {key} at the start of the PR title, so the PR links to the issue. {} If the PR is only part of it, write \"Part of {key}\" in the title and leave the status.",
             after_merge(&[str_of(&where_, "name").to_owned()])
         );
-        // KOB-124: the rules it works under here, with the project's limit on review rounds (KOB-125), which
-        // holds even when nobody has written any rules. workingRules.ts is not ported and this store has no
-        // workingRules table, so no workspace or project has written rules yet, and no project has its own
-        // review rules: the defaults hold.
-        let rules = json!({ "project": { "review": { "max_rounds": REVIEW_MAX_ROUNDS, "blocking": REVIEW_BLOCKING } } });
         if let Value::Object(m) = &mut o {
             m.insert("suggested_branch".into(), json!(branch_name(&key, &title)));
             m.insert("reminder".into(), json!(reminder));

@@ -187,6 +187,11 @@ fn claiming_returns_a_branch_the_rules_and_what_merging_will_not_do() {
     let vale = w.project(&s, "Vale");
     let (_, key) = w.key(&s, "MacBook");
     w.ok(&key, AS, "checkin", json!({}));
+    w.ui(
+        "workingRules:save",
+        json!({ "workspaceId": s.ws, "projectId": vale, "text": "Check retries.", "expectedRevision": 0 }),
+    );
+    w.ui("workingRules:saveReview", json!({ "workspaceId": s.ws, "projectId": vale, "maxRounds": 3, "blocking": ["data loss"], "expectedRevision": 1 }));
     let issue = w.issue(&s, json!({ "projectId": vale, "title": "Fix the login bug" }));
     let claimed = w.ok(&key, AS, "issue_update", json!({ "id": issue["key"], "claim": true }));
     assert_eq!(claimed["suggested_branch"], "val-1-fix-login-bug");
@@ -196,9 +201,7 @@ fn claiming_returns_a_branch_the_rules_and_what_merging_will_not_do() {
     );
     assert_eq!(
         claimed["rules"],
-        json!({ "project": { "review": { "max_rounds": 2, "blocking": [
-            "data loss", "access leaked to someone who should not have it", "one issue's work running twice"
-        ] } } })
+        json!({ "project": { "text": "Check retries.", "revision": 2.0, "review": { "max_rounds": 3.0, "blocking": ["data loss"] } } })
     );
     let agent = w.member(&s, AS);
     let row = w.app.store.read(|r| r.get(Table::Issues, issue["id"].as_str().unwrap())).unwrap().unwrap();

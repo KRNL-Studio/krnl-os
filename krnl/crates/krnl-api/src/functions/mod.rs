@@ -70,6 +70,9 @@ mod sessions;
 mod users;
 mod work_queue;
 mod work_queue_state;
+mod working_rules;
+#[cfg(test)]
+mod working_rules_tests;
 mod workspaces;
 
 /// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
@@ -98,6 +101,9 @@ mod members;
 mod messages_tests;
 mod presence;
 mod prosemirror;
+mod reviews;
+#[cfg(test)]
+mod reviews_tests;
 mod revision_maintenance;
 mod rooms;
 #[cfg(test)]
@@ -163,12 +169,14 @@ const MODULES: &[Functions] = &[
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
+    reviews::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
     search::FUNCTIONS,
     users::FUNCTIONS,
     work_queue::FUNCTIONS,
+    working_rules::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];

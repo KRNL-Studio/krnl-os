@@ -23,7 +23,7 @@ impl Scope {
     /// fails to build here until someone decides which it is.
     pub fn of(table: Table) -> Option<Scope> {
         match table {
-            Table::Issues | Table::IssueActivity | Table::IssueDescriptions | Table::IssueViews | Table::RunIssues => {
+            Table::Reviews | Table::Issues | Table::IssueActivity | Table::IssueDescriptions | Table::IssueViews | Table::RunIssues => {
                 Some(Scope::Issues)
             }
             Table::Channels | Table::Messages => Some(Scope::Chat),
@@ -51,6 +51,7 @@ impl Scope {
             | Table::RunRefusals
             | Table::Runs
             | Table::Users
+            | Table::WorkingRules
             | Table::Workspaces
             | Table::Folders => Some(Scope::Workspace),
             // A device's own records and keys: its API keys and the codes that make them, OAuth
