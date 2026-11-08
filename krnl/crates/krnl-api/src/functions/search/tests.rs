@@ -162,7 +162,7 @@ fn each_hit_says_where_it_is() {
     x.w.patch(Table::Messages, &root, json!({ "mentions": [sam_id] }));
     // Its author has gone since.
     let gone = x.w.add_agent("gone@mac");
-    x.w.app.store.write(|w| Ok(w.delete(Table::Members, &gone)?)).unwrap();
+    x.w.app.store.write(|w| w.delete(Table::Members, &gone)).unwrap();
     let reply = x.w.put(
         Table::Messages,
         json!({ "workspaceId": x.w.ws, "authorId": gone, "kind": "note", "mentions": [], "channelId": x.w.general,
