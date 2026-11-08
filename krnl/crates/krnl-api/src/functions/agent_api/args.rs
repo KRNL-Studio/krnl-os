@@ -66,6 +66,11 @@ pub fn need<'a>(a: &'a Args, k: &str) -> AppResult<&'a str> {
     str(a, k, TEXT_MAX)?.ok_or_else(|| bad(format!("{k} is required")))
 }
 
+/// TS `need` with its `max`.
+pub fn need_max<'a>(a: &'a Args, k: &str, max: usize) -> AppResult<&'a str> {
+    str(a, k, max)?.ok_or_else(|| bad(format!("{k} is required")))
+}
+
 /// TS `given`: absent, null and "" are not given.
 pub fn given(x: Option<&Value>) -> bool {
     !matches!(x, None | Some(Value::Null)) && x != Some(&Value::String(String::new()))

@@ -5,6 +5,7 @@
    The knowledge writes doc_metadata and doc_move change pages of that project only. The writes about
    work (issue_update, issue_comment, post and done) change issues of a project of their own too, and
    post in its channels. issue_update with ids is issueBulk.ts, not ported yet, so it is not called.
+   summon asks for runs that no runner can take, so each is refused.
 
    A search, fetch or library hit carries a link, which today's backend in the verify instance makes
    absolute (ATLAS_PUBLIC_URL is set) and the core leaves relative until it has a public address
@@ -161,6 +162,19 @@ export default [
   call('done', (s) => ({ id: s.botItem, ids: [s.botItem] })),
   call('done', () => ({ ids: [5] })),
   call('done', (s) => ({ id: s.botItem, done: null })),
+
+  // summon: a hand-off to another agent on the same key. Nothing runs a runner for this key, so each
+  // run is refused, as a result the dispatcher answers with its status.
+  call('checkin', () => ({}), 'Side Scout'),
+  call('summon', () => ({ to: 'Side Scout', prompt: 'Tidy the notes' })),
+  call('summon', (s) => ({ to: 'Side Scout', prompt: 'Look at this one', issue: s.agentIssue })),
+  call('summon', () => ({ to: 'Side Scout', prompt: 'Tidy the notes', project: 'Agent work', cwd: '/tmp' })),
+  call('summon', (s) => ({ to: s.name, prompt: 'Tidy the notes' })),
+  call('summon', () => ({ to: BOT, prompt: 'Tidy the notes' })),
+  call('summon', () => ({ to: 'Nobody here', prompt: 'Tidy the notes' })),
+  call('summon', () => ({ to: 'Side Scout' })),
+  call('summon', () => ({ prompt: 'Tidy the notes' })),
+  call('summon', () => ({ to: 'Side Scout', prompt: 'Tidy the notes', project: 'No such project' })),
 
   // Refusals: a misspelt argument, an action nobody knows.
   call('issues', () => ({ projcet: 'Launch' })),

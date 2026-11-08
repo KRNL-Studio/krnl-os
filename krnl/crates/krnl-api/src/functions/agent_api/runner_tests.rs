@@ -37,7 +37,6 @@ struct Claimed {
 struct SamDevice {
     id: String,
     key: String,
-    agent: String,
 }
 
 struct Sealed {
@@ -183,7 +182,7 @@ impl Sealed {
             .unwrap();
         assert_eq!(claimed["won"], true);
         assert!(claimed["release"].as_str().unwrap().starts_with("atlasrel_"));
-        SamDevice { id, key, agent }
+        SamDevice { id, key }
     }
 }
 
@@ -372,16 +371,8 @@ fn a_run_token_stays_sealed_to_its_run_for_the_whole_request() {
 fn foreign_holds_remain_indexed_when_the_quota_starter_becomes_the_device_owner() {
     let f = Sealed::new("runner-foreign-index");
     let source = f.sams_device();
-    // agentApi:summon is unported. Set up its queued request with the same accountable people.
-    let run = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "go" }));
-    f.w.patch(
-        Table::Runs,
-        &run,
-        json!({
-            "requestedBy": source.agent, "starterId": f.ids.sam, "requesterOwnerId": f.ids.sam,
-            "accountableStarterIds": [f.ids.sam, f.ids.rohit],
-        }),
-    );
+    let summoned = f.raw(&source.key, "summon", json!({ "to": SCOUT, "prompt": "go" }), Some("codex@sam")).unwrap();
+    let run = summoned["run"].as_str().unwrap().to_owned();
     let mut agent = f.w.app.store.read(|r| r.get(Table::Members, &f.ids.scout)).unwrap().unwrap()["agent"].clone();
     agent["keyId"] = json!(source.id);
     f.w.patch(Table::Members, &f.ids.scout, json!({ "agent": agent }));
@@ -421,6 +412,22 @@ fn foreign_holds_remain_indexed_when_the_quota_starter_becomes_the_device_owner(
     assert_eq!(held["status"], "running");
     assert_eq!(held["foreignHold"], true);
     assert_eq!(held["heldOn"], source.id);
+}
+
+// TS: hub/convex/sealedRuns.test.ts:519. Its last line, that scout still reads the Admin doc, is left out:
+// docs:create is not ported, so there is no doc here to read.
+#[test]
+fn an_owners_agent_summoning_another_of_their_agents_stays_an_owner_run() {
+    let f = Sealed::new("runner-owner-summon");
+    let queued = f.w.ok(&f.hash, SCOUT, "summon", json!({ "to": CODEX, "prompt": "tidy up" }));
+    let run = queued["run"].as_str().unwrap().to_owned();
+    let row = f.run_of(&run);
+    assert_eq!(
+        (&row["requestedBy"], &row["starterId"], &row["requesterOwnerId"], &row["accountableStarterIds"]),
+        (&json!(f.ids.scout), &json!(f.ids.rohit), &json!(f.ids.rohit), &json!([f.ids.rohit]))
+    );
+    assert!(f.claim(&run).release.is_none());
+    assert!(!f.run_of(&run).contains_key("heldOn"));
 }
 
 // TS: hub/convex/sealedRuns.test.ts:552
