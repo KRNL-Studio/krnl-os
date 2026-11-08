@@ -53,16 +53,19 @@ fn sign(secret: &[u8], msg: &str) -> String {
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
-/// A pass for `user` in `workspaces`: an HS256 JWT in today's shape (wire notes, section 8).
-pub fn pass(secret: &[u8], user: &str, workspaces: &[String]) -> Value {
+/// A pass for `user` in `workspaces`: an HS256 JWT in today's shape (wire notes, section 8). An
+/// agent key's pass has no user (`atlas_user` is left out), so it hears no person's own topics.
+/// TS: hub/server/realtime.ts:17 realtimePass
+pub fn pass(secret: &[u8], user: Option<&str>, workspaces: &[String]) -> Value {
     let iat = now();
     let exp = iat + PASS_SECONDS;
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
     let ws: serde_json::Map<String, Value> = workspaces.iter().map(|w| (w.clone(), Value::Bool(true))).collect();
-    let payload = URL_SAFE_NO_PAD.encode(
-        json!({ "role": "anon", "atlas": "1", "atlas_user": user, "atlas_workspaces": ws, "iat": iat, "exp": exp })
-            .to_string(),
-    );
+    let mut claims = json!({ "role": "anon", "atlas": "1", "atlas_workspaces": ws, "iat": iat, "exp": exp });
+    if let Some(user) = user {
+        claims["atlas_user"] = json!(user);
+    }
+    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
     let body = format!("{header}.{payload}");
     let sig = sign(secret, &body);
     json!({ "pass": { "token": format!("{body}.{sig}"), "expiresAt": exp * 1000 } })
@@ -93,12 +96,39 @@ pub fn verify(secret: &[u8], token: &str) -> Option<Claims> {
 
 static SOCKETS: AtomicU64 = AtomicU64::new(1);
 
-fn frame(join_ref: Option<&str>, r#ref: Option<&str>, topic: &str, event: &str, payload: Value) -> Message {
-    Message::Text(json!([join_ref, r#ref, topic, event, payload]).to_string().into())
+/// How a socket's frames are written, by the `vsn` it connected with. realtime-js (the UI) speaks
+/// Phoenix's 2.0.0 arrays, `[join_ref, ref, topic, event, payload]`; the agent kit's live client
+/// (hub/public/agent/atlas-live.mjs) asks for `vsn=1.0.0`, Phoenix's first serializer, whose frames
+/// are objects `{topic, event, payload, ref}` and which has no binary frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vsn {
+    V1,
+    V2,
 }
 
-fn reply(join_ref: Option<&str>, r#ref: Option<&str>, topic: &str, status: &str, response: Value) -> Message {
-    frame(join_ref, r#ref, topic, "phx_reply", json!({ "status": status, "response": response }))
+impl Vsn {
+    /// The serializer a connection's query string asks for: 1.0.0 by name, 2.0.0 otherwise.
+    pub fn of_query(query: Option<&str>) -> Vsn {
+        let asks = |pair: &str| pair.split_once('=').is_some_and(|(k, v)| k == "vsn" && v == "1.0.0");
+        if query.unwrap_or_default().split('&').any(asks) {
+            Vsn::V1
+        } else {
+            Vsn::V2
+        }
+    }
+}
+
+fn frame(vsn: Vsn, join_ref: Option<&str>, r#ref: Option<&str>, topic: &str, event: &str, payload: Value) -> Message {
+    let text = match vsn {
+        Vsn::V2 => json!([join_ref, r#ref, topic, event, payload]),
+        // Phoenix's V1 JSON serializer writes no join ref.
+        Vsn::V1 => json!({ "topic": topic, "event": event, "payload": payload, "ref": r#ref }),
+    };
+    Message::Text(text.to_string().into())
+}
+
+fn reply(vsn: Vsn, join_ref: Option<&str>, r#ref: Option<&str>, topic: &str, status: &str, response: Value) -> Message {
+    frame(vsn, join_ref, r#ref, topic, "phx_reply", json!({ "status": status, "response": response }))
 }
 
 /// A broadcast a window sent as a binary frame (kind 3): join ref, ref, topic, event and payload.
@@ -118,8 +148,8 @@ fn parse_binary(b: &[u8]) -> Option<(String, String, String, String, Value)> {
     Some((jr, r, topic, event, payload))
 }
 
-/// One window's socket.
-pub async fn socket(app: Arc<App>, mut ws: WebSocket) {
+/// One window's socket, or an agent kit's.
+pub async fn socket(app: Arc<App>, mut ws: WebSocket, vsn: Vsn) {
     let me = SOCKETS.fetch_add(1, Ordering::Relaxed);
     let mut rx = app.hub.subscribe();
     let mut claims: Option<Claims> = None;
@@ -131,8 +161,8 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket) {
             incoming = ws.recv() => {
                 let Some(Ok(msg)) = incoming else { break };
                 let out = match msg {
-                    Message::Text(t) => on_text(&app, me, &t, &mut claims, &mut joined),
-                    Message::Binary(b) => on_binary(&app, me, &b, &claims, &joined),
+                    Message::Text(t) => on_text(&app, me, vsn, &t, &mut claims, &mut joined),
+                    Message::Binary(b) if vsn == Vsn::V2 => on_binary(&app, me, &b, &claims, &joined),
                     Message::Close(_) => break,
                     _ => Vec::new(),
                 };
@@ -152,7 +182,7 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket) {
                         if !claims.as_ref().is_some_and(|c| c.may_hear(&n.topic)) {
                             continue;
                         }
-                        let m = frame(join_ref.as_deref(), None, &format!("realtime:{}", n.topic), "broadcast", json!({ "type": "broadcast", "event": n.event, "payload": n.payload }));
+                        let m = frame(vsn, join_ref.as_deref(), None, &format!("realtime:{}", n.topic), "broadcast", json!({ "type": "broadcast", "event": n.event, "payload": n.payload }));
                         if ws.send(m).await.is_err() {
                             return;
                         }
@@ -162,7 +192,7 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket) {
                         for (topic, join_ref) in &joined {
                             // Every table, not null: the UI reads a missing list as no tables at all.
                             let tables: Vec<&str> = krnl_core::Table::ALL.iter().map(|t| t.name()).collect();
-                            let m = frame(join_ref.as_deref(), None, &format!("realtime:{topic}"), "broadcast", json!({ "type": "broadcast", "event": "changed", "payload": { "tables": tables } }));
+                            let m = frame(vsn, join_ref.as_deref(), None, &format!("realtime:{topic}"), "broadcast", json!({ "type": "broadcast", "event": "changed", "payload": { "tables": tables } }));
                             if ws.send(m).await.is_err() {
                                 return;
                             }
@@ -175,24 +205,34 @@ pub async fn socket(app: Arc<App>, mut ws: WebSocket) {
     }
 }
 
+/// A text frame's join ref, ref, topic, event and payload, in the socket's serializer.
+fn parse_text(vsn: Vsn, text: &str) -> Option<[Value; 5]> {
+    match (vsn, serde_json::from_str::<Value>(text).ok()?) {
+        (Vsn::V2, Value::Array(m)) => <[Value; 5]>::try_from(m).ok(),
+        (Vsn::V1, Value::Object(mut m)) => {
+            let mut take = |k: &str| m.remove(k).unwrap_or(Value::Null);
+            Some([take("join_ref"), take("ref"), take("topic"), take("event"), take("payload")])
+        }
+        _ => None,
+    }
+}
+
 fn on_text(
     app: &App,
     me: u64,
+    vsn: Vsn,
     text: &str,
     claims: &mut Option<Claims>,
     joined: &mut HashMap<String, Option<String>>,
 ) -> Vec<Message> {
-    let Ok(Value::Array(m)) = serde_json::from_str::<Value>(text) else { return Vec::new() };
-    if m.len() != 5 {
-        return Vec::new();
-    }
+    let Some(m) = parse_text(vsn, text) else { return Vec::new() };
     let join_ref = m[0].as_str();
     let r = m[1].as_str();
     let full = m[2].as_str().unwrap_or_default();
     let event = m[3].as_str().unwrap_or_default();
     let payload = &m[4];
     if full == "phoenix" && event == "heartbeat" {
-        return vec![reply(None, r, "phoenix", "ok", json!({}))];
+        return vec![reply(vsn, None, r, "phoenix", "ok", json!({}))];
     }
     let topic = full.strip_prefix("realtime:").unwrap_or(full).to_owned();
     match event {
@@ -205,9 +245,10 @@ fn on_text(
             let private = payload["config"]["private"] == true;
             if private && claims.as_ref().is_some_and(|c| c.may_hear(&topic)) {
                 joined.insert(topic, join_ref.map(str::to_owned));
-                vec![reply(join_ref, r, full, "ok", json!({ "postgres_changes": [] }))]
+                vec![reply(vsn, join_ref, r, full, "ok", json!({ "postgres_changes": [] }))]
             } else {
                 vec![reply(
+                    vsn,
                     join_ref,
                     r,
                     full,
@@ -224,7 +265,7 @@ fn on_text(
         }
         "phx_leave" => {
             joined.remove(&topic);
-            vec![reply(join_ref, r, full, "ok", json!({}))]
+            vec![reply(vsn, join_ref, r, full, "ok", json!({}))]
         }
         "broadcast" => {
             let sent = relay(
@@ -237,7 +278,7 @@ fn on_text(
                 joined,
             );
             if r.is_some() && sent {
-                vec![reply(join_ref, r, full, "ok", json!({}))]
+                vec![reply(vsn, join_ref, r, full, "ok", json!({}))]
             } else {
                 Vec::new()
             }
@@ -257,7 +298,7 @@ fn on_binary(
     let topic = full.strip_prefix("realtime:").unwrap_or(&full).to_owned();
     let sent = relay(app, me, &topic, &event, payload, claims.as_ref(), joined);
     if !r.is_empty() && sent {
-        vec![reply(Some(&jr), Some(&r), &full, "ok", json!({}))]
+        vec![reply(Vsn::V2, Some(&jr), Some(&r), &full, "ok", json!({}))]
     } else {
         Vec::new()
     }
@@ -306,7 +347,7 @@ mod tests {
     #[test]
     fn a_pass_verifies_and_a_forged_one_does_not() {
         let secret = [3u8; 32];
-        let p = pass(&secret, "me", &["w1".to_string()]);
+        let p = pass(&secret, Some("me"), &["w1".to_string()]);
         let token = p["pass"]["token"].as_str().unwrap();
         let c = verify(&secret, token).unwrap();
         assert_eq!(c.user.as_deref(), Some("me"));

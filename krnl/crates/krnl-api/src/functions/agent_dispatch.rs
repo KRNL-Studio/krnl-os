@@ -345,7 +345,7 @@ pub(crate) fn sha256_hex(text: &str) -> String {
 }
 
 /// `/^Bearer\s+(\S+)$/i` on the Authorization header.
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let auth = header_text(headers, "authorization").unwrap_or_default();
     let rest = auth.get(..6).filter(|b| b.eq_ignore_ascii_case("bearer")).map(|_| &auth[6..])?;
     let token = rest.trim_start_matches(js_space);

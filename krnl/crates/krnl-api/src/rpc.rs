@@ -1,18 +1,18 @@
 //! `POST /api/rpc`: up to 64 calls, each run on its own (a query in a snapshot, a mutation in its
 //! own write transaction), answered in call order in today's shapes (wire notes, section 4).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::anyhow;
 use krnl_core::access::{Viewer, Visible};
-use krnl_core::{AppError, AppResult};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::sign_in::{self, Binding};
-use krnl_store::{Read, Scopes, Write};
+use krnl_store::{Order, Read, Scopes, Write};
 use serde_json::{json, Value};
 
-use crate::functions::{self, Run};
+use crate::functions::{self, sha256_hex, Run};
 use crate::live::may_hear;
 use crate::App;
 
@@ -243,17 +243,81 @@ pub async fn handle(app: Arc<App>, body: Value) -> Value {
     handle_as(app, me, body).await
 }
 
-/// Run a request's calls as `caller` and answer them, then tell open windows what changed. Only the
-/// HTTP route names a caller, from `lib.rs`'s `caller`, which only a test-identities build lets be
-/// anyone else.
-pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> Value {
-    let caller = Arc::new(caller);
-    let calls: Vec<Value> = body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default();
+/// Who may hear which topics: the caller's user (none for an agent key), and the workspaces they are
+/// a current member of, or the one workspace an agent key belongs to. TS: hub/server/engine/runtime.ts:395 TopicAccess
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TopicAccess {
+    pub user: Option<String>,
+    pub workspaces: BTreeMap<String, bool>,
+}
+
+impl TopicAccess {
+    /// Whether this access may listen on a topic with this home: the same rule as a realtime pass's.
+    /// TS: runtime.ts:433 mayListen
+    pub(crate) fn may_listen(&self, home: &str) -> bool {
+        may_hear(home, self.user.as_deref(), &self.workspaces)
+    }
+
+    pub(crate) fn workspace_ids(&self) -> Vec<String> {
+        self.workspaces.keys().cloned().collect()
+    }
+}
+
+/// A person's access: their user and the workspaces they are a current member of. None for a caller
+/// with no `users` row yet. TS: runtime.ts:399 topicAccess
+pub(crate) fn topic_access(ctx: &Ctx, r: &Read) -> AppResult<Option<TopicAccess>> {
+    let Some(user) = ctx.user(r)? else { return Ok(None) };
+    let viewer = crate::access::viewer_of(r, &user)?;
+    Ok(Some(TopicAccess {
+        user: Some(viewer.user_id.clone()),
+        workspaces: viewer.memberships.keys().map(|w| (w.clone(), true)).collect(),
+    }))
+}
+
+/// The access of an agent key (a device's key as the agent kit sends it, or a workspace API key):
+/// the workspace it belongs to while it is not revoked, and no user, so it hears no person's own
+/// topics. None for a key no row has. TS: runtime.ts:421 agentTopicAccess
+pub(crate) fn agent_topic_access(r: &Read, token: &str) -> AppResult<Option<TopicAccess>> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    // `tokenHash = $1 and coalesce(revoked, false) = false limit 1`
+    let keys = crate::access::take(
+        r.scan(Table::ApiKeys, &[("tokenHash", json!(sha256_hex(token)))], Order::Asc, None)?,
+        1,
+        |k| k.get("revoked") != Some(&Value::Bool(true)),
+    );
+    let workspace = keys.first().and_then(|k| k.get("workspaceId")).and_then(Value::as_str).filter(|w| !w.is_empty());
+    Ok(workspace.map(|w| TopicAccess { user: None, workspaces: BTreeMap::from([(w.to_owned(), true)]) }))
+}
+
+/// Whether a request with no sign-in names any of the agent kit's live queries (`agentLive:`), which
+/// sign in with the key in their arguments instead. TS: hub/server/handler.ts:403
+pub(crate) fn asks_agent_live(body: &Value) -> bool {
+    calls_of(body).iter().any(is_agent_live)
+}
+
+fn is_agent_live(call: &Value) -> bool {
+    call["path"].as_str().is_some_and(|p| p.starts_with("agentLive:"))
+}
+
+fn calls_of(body: &Value) -> Vec<Value> {
+    body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default()
+}
+
+/// Run each call on its own task as `caller`, in order. `skip` answers a call without running it.
+async fn run_calls(
+    app: &Arc<App>,
+    caller: Arc<Identity>,
+    calls: Vec<Value>,
+    skip: impl Fn(&Value) -> Option<Done>,
+) -> Vec<Done> {
     let tasks: Vec<_> = calls
         .into_iter()
         .map(|call| {
+            let skipped = skip(&call);
             let (app, caller) = (app.clone(), caller.clone());
-            tokio::task::spawn_blocking(move || run_call(&app, &caller, &call))
+            tokio::task::spawn_blocking(move || skipped.unwrap_or_else(|| run_call(&app, &caller, &call)))
         })
         .collect();
     let mut done = Vec::with_capacity(tasks.len());
@@ -262,31 +326,76 @@ pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> V
             Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
         }));
     }
+    done
+}
+
+/// Run a request's calls as `caller` and answer them, then tell open windows what changed. Only the
+/// HTTP route names a caller, from `lib.rs`'s `caller`, which only a test-identities build lets be
+/// anyone else.
+pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> Value {
+    let caller = Arc::new(caller);
+    let done = run_calls(&app, caller.clone(), calls_of(&body), |_| None).await;
     let app2 = app.clone();
-    let results = tokio::task::spawn_blocking(move || answer(&app2, &caller, done)).await.unwrap_or_else(|e| {
+    let results = tokio::task::spawn_blocking(move || {
+        // Topics are handed out after every call has run, against the caller's memberships as they
+        // stand now (a call in this batch may have just made one), once per request.
+        let ctx = Ctx::new(&app2, &caller);
+        let mine = OnceCell::new();
+        answer(&app2, done, |r, _| mine.get_or_init(|| topic_access(&ctx, r).ok().flatten()).clone())
+    })
+    .await
+    .unwrap_or_else(|e| {
         tracing::error!("answering: {e}");
         Vec::new()
     });
     json!({ "results": results, "receipts": true })
 }
 
-/// Turn scopes into topics: deps filtered by what the caller may hear as of now (so a workspace
-/// made in this request is covered), writes in full. Writes are also announced to every socket.
-fn answer(app: &App, caller: &Identity, done: Vec<Done>) -> Vec<Value> {
-    let ctx = Ctx::new(app, caller);
+/// Answer a request sent with no sign-in, as the agent kit's live queries are (atlas-live.mjs). Each
+/// `agentLive:` call runs as no one, checks the key in its arguments itself, and is told only the
+/// topics that key's workspace may hear. Every other call is refused unrun, since only the person
+/// this app is for may make one. TS: hub/server/handler.ts:399-405, where such a call runs signed
+/// in as no one and is refused by the function itself.
+pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Value {
+    let calls = calls_of(&body);
+    let keys: Vec<Option<String>> =
+        calls.iter().map(|c| c["args"]["token"].as_str().filter(|_| is_agent_live(c)).map(str::to_owned)).collect();
+    let refuse = |c: &Value| (!is_agent_live(c)).then(|| Done::Failed(AppError::Unauthenticated.to_result()));
+    let done = run_calls(&app, Arc::new(nobody()), calls, refuse).await;
+    let app2 = app.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        answer(&app2, done, |r, i| {
+            let key = keys.get(i)?.as_deref()?;
+            agent_topic_access(r, key).unwrap_or_else(|e| {
+                tracing::error!("an agent key's topics: {e}");
+                None
+            })
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("answering: {e}");
+        Vec::new()
+    });
+    json!({ "results": results, "receipts": true })
+}
+
+/// The caller of a call with no sign-in: no one, as the agent API's calls run.
+fn nobody() -> Identity {
+    Identity { token_identifier: String::new(), name: String::new(), email: String::new() }
+}
+
+/// Turn scopes into topics: a query's deps filtered by what `access` says call `i`'s caller may hear
+/// as of now, writes in full. Writes are also announced to every socket. A caller with no access is
+/// told no deps. TS: runtime.ts:442 authorizedDepsOf
+fn answer(app: &App, done: Vec<Done>, access: impl Fn(&Read, usize) -> Option<TopicAccess>) -> Vec<Value> {
     let out = app.store.read(|r| {
-        let viewer = ctx.user(r).ok().flatten().map(|u| crate::access::viewer_of(r, &u));
-        let (user, workspaces) = match viewer {
-            Some(Ok(v)) => {
-                (Some(v.user_id.clone()), v.memberships.keys().map(|w| (w.clone(), true)).collect::<BTreeMap<_, _>>())
-            }
-            _ => (None, BTreeMap::new()),
-        };
-        let hear = |home: &str| user.is_some() && may_hear(home, user.as_deref(), &workspaces);
         let mut results = Vec::with_capacity(done.len());
-        for d in &done {
+        for (i, d) in done.iter().enumerate() {
             results.push(match d {
                 Done::Query(v, reads) => {
+                    let who = access(r, i);
+                    let hear = |home: &str| who.as_ref().is_some_and(|a| a.may_listen(home));
                     json!({ "status": "success", "value": v, "deps": app.topics.deps(r, reads, Some(&hear))? })
                 }
                 Done::Mutation(v, writes) => {
