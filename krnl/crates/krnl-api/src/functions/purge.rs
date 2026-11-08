@@ -7,7 +7,7 @@
 //! everything beneath, children before parents, the root last. The tests fail when a table is missing
 //! from the map, and when a link fixes fields its index does not start with.
 //!
-//! Only the core's tables are here. Today's map also has boards, issue media, reviews, sites, GitHub,
+//! Only the core's tables are here. Today's map also has boards, reviews, GitHub,
 //! releases, what's true?, database forms, templates and imports: each comes into the
 //! map with its table. So there is no board root yet, and the census the confirm dialog reads
 //! (`census`) comes with deleteForever.ts's `whatGoes`.
@@ -325,6 +325,10 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Projects, "by_projectId_and_memberId", "projectId")],
         ..ENTRY
     },
+    // TS: lib/purge.ts:259-266. Sites and pins export as workspace rows; connections are secrets only.
+    Entry { table: Table::Sites, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
+    Entry { table: Table::SiteConnections, parents: &[under!(Sites, "by_siteId_and_memberId", "siteId")], ..ENTRY },
+    Entry { table: Table::Pins, parents: &[under!(Issues, "by_issueId", "issueId"), under!(Sites, "by_siteId_and_route", "siteId")], ..ENTRY },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
     // database template).
     Entry {
@@ -359,6 +363,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[in_workspace!("by_workspaceId"), under!(Docs, "by_docId", "docId")],
         ..ENTRY
     },
+    Entry { table: Table::IssueMedia, parents: &[under!(Issues, "by_issueId", "issueId")], files: &["storageId"], ..ENTRY },
     // Databases.
     Entry {
         table: Table::Databases,

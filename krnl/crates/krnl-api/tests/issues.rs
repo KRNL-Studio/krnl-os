@@ -190,7 +190,7 @@ fn keys(list: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_match_todays_backend() {
     let l = local();
-    let (_, project, me) = l.launch().await;
+    let (ws, project, me) = l.launch().await;
     l.file(&project, "Write the launch checklist", json!({ "priority": 2, "status": "todo" })).await;
     let made = l
         .mutation(
@@ -216,6 +216,19 @@ async fn answers_match_todays_backend() {
     assert_eq!(shape(&l.query("github:issueLinks", json!({ "issueId": id })).await), captured(GITHUB_ISSUE_LINKS));
     assert_eq!(shape(&l.query("reviews:list", json!({ "issueId": id })).await), captured(REVIEWS));
     assert_eq!(shape(&l.query("devmode:issuePins", json!({ "issueId": id })).await), captured(PINS));
+    // The former empty stand-in now reads a real pin from the issue.
+    l.app.store.write(|w| {
+        let site = w.insert(Table::Sites, obj(json!({ "workspaceId": ws, "projectId": project, "name": "App", "origins": ["https://a.test"], "createdBy": me })))?;
+        w.insert(Table::Pins, obj(json!({ "workspaceId": ws, "projectId": project, "siteId": site, "issueId": id, "createdBy": me,
+            "url": "https://a.test/", "route": "/", "target": { "tag": "button", "name": "Save", "css": [] },
+            "page": { "userAgent": "Chrome/141" }, "evidence": { "console": [], "network": [], "steps": [] } })))?;
+        Ok(())
+    }).unwrap();
+    let pinned = l.query("devmode:issuePins", json!({ "issueId": id })).await;
+    assert_eq!(pinned["pins"][0]["site"], "App");
+    assert_eq!(pinned["pins"][0]["label"], "button \"Save\"");
+    assert_eq!(pinned["pins"][0]["browser"], "Chrome 141");
+    assert_eq!(pinned["shots"], json!([]));
 
     assert_eq!(l.mutation("issues:update", json!({ "issueId": id, "status": "in_progress" })).await, Value::Null);
     let moved = l.issue(&id).await;
@@ -617,6 +630,13 @@ async fn a_stranger_sees_and_changes_nothing() {
     assert_eq!(l.query("github:proposals", json!({ "projectId": project })).await, Value::Null);
     assert_eq!(l.query("github:issueLinks", json!({ "issueId": issue })).await, json!([]));
     assert_eq!(l.query("reviews:list", json!({ "issueId": issue })).await, Value::Null);
+    l.app
+        .store
+        .write(|w| {
+            w.insert(Table::Pins, obj(json!({ "issueId": issue })))?;
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(l.query("devmode:issuePins", json!({ "issueId": issue })).await, json!({ "pins": [], "shots": [] }));
     for path in ["issues:children", "issues:parentChoices", "issues:descriptionHistory"] {
         assert_eq!(l.query(path, json!({ "issueId": issue })).await, json!([]), "{path}");

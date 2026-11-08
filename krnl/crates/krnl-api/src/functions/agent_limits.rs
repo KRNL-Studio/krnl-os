@@ -22,6 +22,9 @@ pub enum Limit {
     AgentWrite,
     /// A runner asks for work when its live subscription says there is some, plus a heartbeat.
     RunnerPoll,
+    DevmodeFile,
+    DevmodeConnect,
+    DevmodePass,
 }
 
 impl Limit {
@@ -30,6 +33,8 @@ impl Limit {
             Limit::AgentRead => 60.0,
             Limit::AgentWrite => 120.0,
             Limit::RunnerPoll => 4.0,
+            Limit::DevmodeFile | Limit::DevmodePass => 30.0,
+            Limit::DevmodeConnect => 10.0,
         }
     }
 }

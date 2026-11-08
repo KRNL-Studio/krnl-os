@@ -3,7 +3,7 @@
 //! A storage id alone never grants access; credential hashes are accepted only by internal calls
 //! (the download route, `storage::serve_file`).
 //!
-//! The core has no `boardMedia` or `issueMedia` table yet. `claims_of` reads each media table the
+//! The core has no `boardMedia` table yet. `claims_of` reads each media table the
 //! core has, so a file claimed by one of those once it is ported is counted at once; until then no
 //! such claim can exist here (an export's rows of them wait in `importedRows`). A board's file is
 //! unported until boards are (KOB-187).
