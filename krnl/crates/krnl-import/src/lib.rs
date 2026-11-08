@@ -27,7 +27,9 @@
 //!   secrets stayed with the hosted app (the export leaves them out), so they could never be used here;
 //!   runs that had not ended, which an agent here could otherwise claim and run a second time; an
 //!   issue's work queue job that was still open, for the same reason (the issue moves in without it);
-//!   and a scheduled job, which the export never carries and which would run here again.
+//!   and a scheduled job, which the export never carries and which would run here again. A
+//!   database moves in without the time its next round of clock formulas was due, as that round's
+//!   job stayed behind.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
 //!   their email: their account becomes this device's through a local sign-in binding, made after
 //!   the rows. A binding to an account the app made at an earlier launch gives way only when no
@@ -392,6 +394,14 @@ impl<'a, 'c> Run<'a, 'c> {
                 let job = doc.remove("workQueue").expect("an open job");
                 self.keep(&id, QUEUE_JOBS, created, &Map::from_iter([("workQueue".to_owned(), job)]))?;
                 self.queue_jobs += 1;
+            }
+            // When the hosted app's next round of clock formulas is due. The export carries the time but
+            // not the scheduled job, and here a recent one would read as a round already booked, so
+            // those values would not move again until something started a new round. Without it, the
+            // next write that needs them books one (TS: hub/convex/lib/databaseComputed.ts:405
+            // scheduleTimeRefresh).
+            "databases" => {
+                doc.remove("timeRefreshAt");
             }
             "_storage" => {
                 let size = doc.get("size").and_then(Value::as_u64);
@@ -776,6 +786,12 @@ fn carried(t: Table) -> bool {
         t,
         Table::ApiKeys
             | Table::Channels
+            | Table::DatabaseChanges
+            | Table::DatabaseComments
+            | Table::DatabaseRelationEdges
+            | Table::DatabaseRows
+            | Table::DatabaseViews
+            | Table::Databases
             | Table::DocLinks
             | Table::DocRevisions
             | Table::Docs

@@ -1148,3 +1148,151 @@ fn an_export_from_a_clock_running_fast_never_moves_this_clock_ahead() {
     let latest = readings.iter().map(|o| o.hlc[..13].parse::<u64>().unwrap()).max().unwrap();
     assert!(latest < ahead, "a reading at {latest}, the export's time {ahead}");
 }
+
+/// KOB-426: a database moves in with its rows, views, history, comments and relation edges, through
+/// the change log like any other row, and without the time its next clock round was due.
+#[test]
+fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges() {
+    let t = Temp::new("databases");
+    let s = sample();
+    let store = t.store();
+    let (db, view) = (new_id(Table::Databases), new_id(Table::DatabaseViews));
+    let (acme, lead) = (new_id(Table::DatabaseRows), new_id(Table::DatabaseRows));
+    let (change, comment, edge) =
+        (new_id(Table::DatabaseChanges), new_id(Table::DatabaseComments), new_id(Table::DatabaseRelationEdges));
+    let me = member_of(&s, ME_MEMBER);
+    let properties = json!([
+        { "id": "title", "name": "Name", "type": "title" },
+        { "id": "company", "name": "Company", "type": "relation", "settings": { "relation": { "databaseId": db, "twoWay": false } } },
+    ]);
+    let lines = s.edited(|l| {
+        let tables = l[0]["tables"].as_array_mut().unwrap();
+        for table in [
+            "databases",
+            "databaseRows",
+            "databaseViews",
+            "databaseChanges",
+            "databaseComments",
+            "databaseRelationEdges",
+        ] {
+            tables.push(json!(table));
+        }
+        l.extend([
+            row(
+                "databases",
+                &db,
+                1793927225000.0,
+                json!({ "workspaceId": s.ws, "projectId": s.project, "name": "Leads",
+                "properties": properties, "rowCount": 2, "nextSequence": 3, "timeRefreshAt": 1793927300000.0_f64,
+                "createdBy": me }),
+            ),
+            row(
+                "databaseViews",
+                &view,
+                1793927225001.0,
+                json!({ "workspaceId": s.ws, "databaseId": db, "name": "Table",
+                "type": "table", "config": {}, "order": 0, "createdBy": me }),
+            ),
+            row(
+                "databaseRows",
+                &acme,
+                1793927225002.0,
+                json!({ "workspaceId": s.ws, "databaseId": db, "sequence": 1,
+                "order": 1024, "archived": false, "values": { "title": "Acme" }, "search": "acme",
+                "createdBy": me, "editedBy": me, "editedAt": 1793927225002.0_f64 }),
+            ),
+            row(
+                "databaseRows",
+                &lead,
+                1793927225003.0,
+                json!({ "workspaceId": s.ws, "databaseId": db, "sequence": 2,
+                "order": 2048, "archived": false, "values": { "title": "Lead", "company": [acme] }, "search": "lead",
+                "createdBy": me, "editedBy": me, "editedAt": 1793927225003.0_f64 }),
+            ),
+            row(
+                "databaseChanges",
+                &change,
+                1793927225004.0,
+                json!({ "workspaceId": s.ws, "databaseId": db,
+                "rowId": lead, "propertyId": "__created", "kind": "created", "before": null, "after": null, "by": me,
+                "at": 1793927225004.0_f64, "batchId": "b1", "undoDatabaseId": db }),
+            ),
+            row(
+                "databaseComments",
+                &comment,
+                1793927225005.0,
+                json!({ "workspaceId": s.ws, "databaseId": db,
+                "rowId": lead, "body": "Call them", "authorId": me }),
+            ),
+            row(
+                "databaseRelationEdges",
+                &edge,
+                1793927225006.0,
+                json!({ "workspaceId": s.ws, "sourceDatabaseId": db,
+                "sourceId": lead, "propertyId": "company", "targetDatabaseId": db, "targetId": acme }),
+            ),
+        ]);
+    });
+    let before = ops(&store);
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    for table in ["databases", "databaseViews", "databaseChanges", "databaseComments", "databaseRelationEdges"] {
+        assert_eq!(report.tables[table], count(1, 1, 0), "{table}");
+    }
+    assert_eq!(report.tables["databaseRows"], count(2, 2, 0));
+    assert!(ops(&store) > before);
+    store
+        .read(|r| {
+            let database = r.get(Table::Databases, &db)?.unwrap();
+            assert_eq!((database["name"].as_str(), database.get("timeRefreshAt")), (Some("Leads"), None));
+            assert_eq!(database["_creationTime"], json!(1793927225000_i64));
+            let lead_row = r.get(Table::DatabaseRows, &lead)?.unwrap();
+            assert_eq!(lead_row["values"], json!({ "title": "Lead", "company": [acme] }));
+            assert!(r.get(Table::DatabaseViews, &view)?.is_some());
+            assert!(r.get(Table::DatabaseChanges, &change)?.is_some());
+            assert!(r.get(Table::DatabaseComments, &comment)?.is_some());
+            assert_eq!(r.get(Table::DatabaseRelationEdges, &edge)?.unwrap()["targetId"], json!(acme));
+            // Each landed field is in the change log, so sync sends it on.
+            let logged: i64 = r.conn().query_row(
+                "select count(*) from ops where id in (?1, ?2, ?3)",
+                [&db, &lead, &edge],
+                |row| row.get(0),
+            )?;
+            assert!(logged > 10, "{logged}");
+            assert_eq!(sql_count_in(r, "select count(*) from importedRows where tbl like 'database%'"), 0);
+            Ok(())
+        })
+        .unwrap();
+    // A row of a database that is not in the file stops the import.
+    let t = Temp::new("databases-orphan");
+    let store = t.store();
+    let orphan = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("databaseRows"));
+        l.push(row(
+            "databaseRows",
+            &new_id(Table::DatabaseRows),
+            1793927225002.0,
+            json!({ "workspaceId": s.ws,
+            "databaseId": new_id(Table::Databases), "values": { "title": "Lost" } }),
+        ));
+    });
+    let error = format!("{:#}", import(&store, &t.file(&orphan), "verify@atlas.test").unwrap_err());
+    assert!(error.contains("which is not in the export of Verify"), "{error}");
+    // A bulk edit waiting to be confirmed lapses on its own: an export never carries one.
+    let t = Temp::new("databases-confirmations");
+    let store = t.store();
+    let confirmation = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("databaseConfirmations"));
+        l.push(row(
+            "databaseConfirmations",
+            &new_id(Table::DatabaseConfirmations),
+            1793927225002.0,
+            json!({ "workspaceId": s.ws }),
+        ));
+    });
+    let error = format!("{:#}", import(&store, &t.file(&confirmation), "verify@atlas.test").unwrap_err());
+    assert!(error.contains("is a table a workspace export never carries"), "{error}");
+}
+
+fn sql_count_in(r: &krnl_store::Read, sql: &str) -> i64 {
+    r.conn().query_row(sql, [], |row| row.get(0)).unwrap()
+}
