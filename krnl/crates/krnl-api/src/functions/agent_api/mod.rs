@@ -161,6 +161,7 @@ fn action_of(name: &str) -> Option<Action> {
         "issue" => Action::Read(reads::issue),
         "issue_update" => Action::Write(writes::issue_update),
         "issue_comment" => Action::Write(writes::issue_comment),
+        "issue_move" => Action::Write(bulk::issue_move),
         "issue_undo" => Action::Write(bulk::issue_undo),
         "summon" => Action::Write(writes::summon),
         "work_queue" => Action::Read(work::work_queue),

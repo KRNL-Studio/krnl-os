@@ -52,6 +52,17 @@ pub(crate) fn retired_keys(r: &Read, workspace_id: &str) -> AppResult<Vec<Doc>> 
     retired_in(r, workspace_id, None, 1000)
 }
 
+/// `projectsWithKey`: the projects that have a key now or, when none has it, the ones that used to (KOB-123): VAL-12
+/// still names Vale's issue after Vale became VLE.
+// TS: hub/convex/lib/projectKeys.ts:36
+pub(crate) fn projects_with_key<'p>(r: &Read, projects: &'p [Doc], key: &str) -> AppResult<Vec<&'p Doc>> {
+    let upper = key.to_uppercase();
+    let now: Vec<&Doc> = projects.iter().filter(|p| str_of(p, "key").to_uppercase() == upper).collect();
+    let Some(first) = projects.first().filter(|_| now.is_empty()) else { return Ok(now) };
+    let old = retired_in(r, str_of(first, "workspaceId"), Some(&upper), 10)?;
+    Ok(projects.iter().filter(|p| old.iter().any(|o| str_of(o, "projectId") == str_of(p, "_id"))).collect())
+}
+
 /// `freeKey`: `base`, or `base` with a number on the end, whichever no project in the workspace has
 /// or used to have.
 pub(crate) fn free_key(projects: &[Doc], base: &str, retired: &[Doc]) -> String {

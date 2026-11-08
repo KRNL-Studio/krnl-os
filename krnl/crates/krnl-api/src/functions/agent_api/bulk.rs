@@ -1,6 +1,7 @@
-//! The agent API's changes to many issues at once (KOB-148): issue_update with ids, and issue_undo for what it
-//! returned. Each goes through issueBulk's updateManyFor and undoManyFor (issue_bulk.rs), so an agent changes each
-//! issue as it would alone, and one it cannot change is skipped and said why. TS: agentApi.ts:811-893, :1921
+//! The agent API's changes to many issues at once (KOB-148): issue_update with ids, issue_undo for what it
+//! returned, and issue_move. Each goes through issueBulk's updateManyFor, undoManyFor and moveManyFor (issue_bulk.rs,
+//! issue_bulk_move.rs), so an agent changes each issue as it would alone, and one it cannot change is skipped and said
+//! why. TS: agentApi.ts:811-893, :1908, :1921
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,12 +11,13 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Map, Value};
 
-use super::args::{fewer, status_arg, str, Args, STATUS, TEXT_MAX};
-use super::names::{issue_for, member_for};
+use super::args::{fewer, need, status_arg, str, Args, STATUS, TEXT_MAX};
+use super::names::{folder_for, issue_for, member_for, project_for};
 use super::writes::{issue_key, link_mentions, plain, priority_arg};
 use super::Verified;
 use crate::access::{access, Feature, Level, Place};
 use crate::functions::issue_bulk::{undo_many_for, update_many_for, BulkUpdate, Fields, UndoItem, BULK_MAX};
+use crate::functions::issue_bulk_move::{move_many_for, Moves, MOVE_MAX};
 use crate::functions::issues::comment_on;
 use crate::functions::str_of;
 use crate::rpc::Ctx;
@@ -231,4 +233,24 @@ pub(super) fn issue_undo(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified)
         skipped.push(json!({ "issue": shown, "reason": x.reason }));
     }
     Ok(plain(json!({ "restored": done.restored, "kept": done.kept, "skipped": skipped })))
+}
+
+/// Move issues to another project, into a folder of it or none. Their old keys keep working (KOB-148).
+// TS: hub/convex/agentApi.ts:1908 (issue_move)
+pub(super) fn issue_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let r: &Read = w;
+    let project = project_for(ctx, r, me, Some(need(a, "project")?))?.expect("a project named is found or refused");
+    let folder = folder_for(&access(ctx, r, me), Some(&project), str(a, "folder", 200)?)?;
+    let named = issues_named(ctx, r, me, a, MOVE_MAX)?;
+    let done = if named.found.is_empty() {
+        Moves { moved: Vec::new(), skipped: Vec::new() }
+    } else {
+        let ids: Vec<String> = named.found.iter().map(|i| id(i).to_owned()).collect();
+        move_many_for(ctx, w, me, &ids, &project, folder.as_ref().map(id))?
+    };
+    let key = |issue_id: &str| named.key_of.get(issue_id).map_or(Value::Null, |k| json!(k));
+    let mut skipped = named.skipped.clone();
+    skipped.extend(done.skipped.iter().map(|x| json!({ "issue": key(&x.issue_id), "reason": x.reason })));
+    let moved: Vec<Value> = done.moved.iter().map(|m| json!({ "from": key(&m.issue_id), "to": m.key })).collect();
+    Ok(plain(json!({ "moved": moved, "skipped": skipped })))
 }

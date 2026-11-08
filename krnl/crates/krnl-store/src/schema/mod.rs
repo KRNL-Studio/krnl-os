@@ -95,6 +95,7 @@ mod history;
 mod import;
 mod inbox;
 mod issue_bulk;
+mod issue_moves;
 mod issue_views;
 mod issues;
 mod keys;
@@ -165,6 +166,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &issues::SCHEMA,
     &chat::SCHEMA,
     &deletions::SCHEMA,
+    &issue_moves::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

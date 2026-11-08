@@ -68,6 +68,7 @@ tables! {
     IssueBulkJobs = 10400 => "issueBulkJobs",
     IssueBulkPieces = 10401 => "issueBulkPieces",
     IssueDescriptions = 10171 => "issueDescriptions",
+    IssueMoves = 10270 => "issueMoves",
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",

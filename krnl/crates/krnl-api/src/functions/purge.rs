@@ -415,6 +415,13 @@ pub(crate) static CASCADE: &[Entry] = &[
         ],
         ..ENTRY
     },
+    // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the
+    // key still holds a pull request that only refers to it (github.ts).
+    Entry {
+        table: Table::IssueMoves,
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
     Entry {
         table: Table::RunIssues,
         parents: &[

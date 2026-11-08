@@ -1,6 +1,7 @@
-/* issueBulk: changing many issues at once and Undo (KOB-52), including background jobs (KOB-153).
-   Covers skipped issues, parents ordered last, caller-only progress and the refusals. Moving issues
-   (move) is not ported yet. */
+/* issueBulk: changing many issues at once and Undo (KOB-52), with the refusals, background jobs (KOB-153) and moving
+   issues to another project. setup.mjs makes far, in the other workspace, which is skipped as one the person cannot
+   edit here. Parents go last, so a parent closes together with its sub-issue. A job's progress is its starter's
+   alone. A sub-issue that moves leaves its parent. */
 
 import { by, idOf, jobs, m, q } from './lib.mjs';
 
@@ -58,4 +59,21 @@ export default [
   q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkUndoJob })),
   m('issueBulk:start', (s) => ({ workspaceId: s.ws, issueIds: [s.b1, s.b2] })),
   by('bea', q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkJob }))),
+
+  // Moving issues: each once, with a new key there; one from another workspace is skipped.
+  m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Elsewhere' }), 'elsewhere'),
+  m('issueBulk:move', (s) => ({ issueIds: [s.b1, s.b1, s.far], projectId: s.elsewhere })),
+  q('issues:get', (s) => ({ issueId: s.b1 })),
+  activity('b1'),
+  // A sub-issue that moves leaves its parent, and both say so.
+  m('issueBulk:move', (s) => ({ issueIds: [s.b4], projectId: s.elsewhere })),
+  q('issues:get', (s) => ({ issueId: s.b3 })),
+  activity('b3'),
+  // Back again with a new number, beside one in its project already.
+  m('issueBulk:move', (s) => ({ issueIds: [s.b1, s.b2], projectId: s.bulk })),
+  q('issues:list', (s) => ({ projectId: s.elsewhere, closedLimit: 200 })),
+  // Nothing moves into an archived project, nor from another workspace into one of the person's own there.
+  m('projects:update', (s) => ({ projectId: s.elsewhere, status: 'archived' })),
+  m('issueBulk:move', (s) => ({ issueIds: [s.b2], projectId: s.elsewhere })),
+  m('issueBulk:move', (s) => ({ issueIds: [s.b2], projectId: s.away })),
 ];
