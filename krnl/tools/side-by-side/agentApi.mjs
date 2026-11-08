@@ -5,7 +5,7 @@
    The knowledge writes doc_metadata and doc_move change pages of that project only. The writes about
    work (issue_update, issue_comment, post and done) change issues of a project of their own too, and
    post in its channels. issue_update with ids is issueBulk.ts, not ported yet, so it is not called.
-   summon asks for runs that no runner can take, so each is refused.
+   summon queues runs for an agent on a second key, which no runner takes.
 
    A search, fetch or library hit carries a link, which today's backend in the verify instance makes
    absolute (ATLAS_PUBLIC_URL is set) and the core leaves relative until it has a public address
@@ -163,18 +163,20 @@ export default [
   call('done', () => ({ ids: [5] })),
   call('done', (s) => ({ id: s.botItem, done: null })),
 
-  // summon: a hand-off to another agent on the same key. Nothing runs a runner for this key, so each
-  // run is refused, as a result the dispatcher answers with its status.
-  call('checkin', () => ({}), 'Side Scout'),
-  call('summon', () => ({ to: 'Side Scout', prompt: 'Tidy the notes' })),
-  call('summon', (s) => ({ to: 'Side Scout', prompt: 'Look at this one', issue: s.agentIssue })),
-  call('summon', () => ({ to: 'Side Scout', prompt: 'Tidy the notes', project: 'Agent work', cwd: '/tmp' })),
+  // summon: a hand-off to an agent on a device key of its own (this key's first name is its own, so it
+  // makes no other). The runs it queues wait for a runner that never comes.
+  mayFail(m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Side scout' }), 'scoutKey', (v) => v.key)),
+  agent('checkin', (s) => ({ key: s.scoutKey, agent: 'cursor@side', args: {} }), 'scoutIn', (v) => v.result.you),
+  call('summon', () => ({ to: 'cursor@side', prompt: 'Tidy the notes' })),
+  call('summon', (s) => ({ to: 'cursor@side', prompt: 'Look at this one', issue: s.agentIssue })),
+  call('summon', () => ({ to: 'cursor@side', prompt: 'Tidy the notes', project: 'Agent work', cwd: '/tmp' })),
   call('summon', (s) => ({ to: s.name, prompt: 'Tidy the notes' })),
   call('summon', () => ({ to: BOT, prompt: 'Tidy the notes' })),
   call('summon', () => ({ to: 'Nobody here', prompt: 'Tidy the notes' })),
-  call('summon', () => ({ to: 'Side Scout' })),
+  call('summon', () => ({ to: 'cursor@side' })),
+  call('summon', () => ({ to: 'cursor@side', prompt: '   ' })),
   call('summon', () => ({ prompt: 'Tidy the notes' })),
-  call('summon', () => ({ to: 'Side Scout', prompt: 'Tidy the notes', project: 'No such project' })),
+  call('summon', () => ({ to: 'cursor@side', prompt: 'Tidy the notes', project: 'No such project' })),
 
   // Refusals: a misspelt argument, an action nobody knows.
   call('issues', () => ({ projcet: 'Launch' })),

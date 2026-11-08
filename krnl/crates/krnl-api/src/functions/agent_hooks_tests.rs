@@ -152,6 +152,18 @@ fn a_hand_off_from_a_run_stays_inside_the_folders_the_run_is_in() {
     }
     let handed = x.last_run(&scout);
     assert_eq!((&handed["channelId"], &handed["threadId"]), (&channel, &run["threadId"]));
+
+    // A refusal summon answers as a result reaches the agent as a refusal, with its status: a run three
+    // hand-offs deep may not hand on again. TS: hub/convex/agentDispatch.ts:120
+    x.w.patch(Table::Runs, id(&run), json!({ "depth": 3 }));
+    match x.w.dispatch(&token, "", "summon", json!({ "to": SCOUT, "prompt": "Once more" })) {
+        Reply::Refused { code, message, status, .. } => {
+            assert_eq!((code.as_str(), status), ("forbidden", 403));
+            assert!(message.starts_with("This chain of agents has handed off 3 times."), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(x.runs_of(&scout).len(), 1);
 }
 
 // TS: hub/convex/agentRuns.test.ts:71
