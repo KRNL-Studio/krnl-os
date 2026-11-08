@@ -16,6 +16,7 @@ pub(crate) mod names;
 mod reads;
 mod runner;
 pub(crate) mod shapes;
+mod work;
 mod writes;
 
 use krnl_core::access::{Viewer, Visible};
@@ -165,6 +166,10 @@ fn action_of(name: &str) -> Option<Action> {
         "issue_comment" => Action::Write(writes::issue_comment),
         "issue_undo" => Action::Write(bulk::issue_undo),
         "summon" => Action::Write(writes::summon),
+        "work_queue" => Action::Read(work::work_queue),
+        "work_result" => Action::Write(work::work_result),
+        "runs" => Action::Read(work::runs),
+        "run_cancel" => Action::Write(work::run_cancel),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
         "folders" => Action::Read(reads::folders),
@@ -295,5 +300,7 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
 mod messages_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod work_tests;
 #[cfg(test)]
 mod writes_tests;
