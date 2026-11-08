@@ -64,7 +64,14 @@ download() { gh api -H 'Accept: application/octet-stream' "$repo/releases/assets
 # The manifest offered at the end: DIR's, or on a re-run the one already published with TAG.
 cp "$dir/$manifest" "$work/manifest"
 
-# 1. What `updates` offers now.
+# 1. What `updates` offers now, and the newest release of this product published here, which is
+# what `updates` offers unless a run failed between publishing and switching it.
+newer() { [ "$1" != "$version" ] && [ "$(printf '%s\n%s\n' "$1" "$version" | sort -V | tail -n1)" = "$1" ]; }
+prefix=${tag%%-v*}-v
+newest=$(gh api --paginate "$repo/releases" --jq ".[] | select(.draft | not) | .tag_name" | sed -n "s/^$prefix\([0-9]*\.[0-9]*\.[0-9]*\)\$/\1/p" | sort -V | tail -n1)
+if [ -n "$newest" ] && newer "$newest"; then
+  fail "$prefix$newest is already published, newer than $version: nothing is changed"
+fi
 updates=$(get "$repo/releases/tags/updates") || { absent; updates=; }
 offered_id=
 if [ -n "$updates" ]; then
@@ -73,7 +80,7 @@ fi
 if [ -n "$offered_id" ]; then
   download "$offered_id" "$work/offered"
   offered=$(jq -r .version "$work/offered")
-  if [ "$offered" != "$version" ] && [ "$(printf '%s\n%s\n' "$offered" "$version" | sort -V | tail -n1)" = "$offered" ]; then
+  if newer "$offered"; then
     fail "updates already offers $offered, newer than $version: nothing is changed"
   fi
   echo "updates offers $offered now"
@@ -93,15 +100,19 @@ if [ -n "$published" ]; then
   id=$(asset_id "$published" "$manifest")
   [ -n "$id" ] || fail "$tag is already in $RELEASES_REPO without $manifest; a published release is never replaced"
   download "$id" "$work/manifest"
-  cmp -s <(jq -S 'del(.pub_date)' "$work/manifest") <(jq -S 'del(.pub_date)' "$dir/$manifest") ||
+  # One JSON object with a date the updaters read, the same as DIR's but for that date.
+  [ "$(jq -s 'length' "$work/manifest")" = 1 ] || fail "$tag's published $manifest is not one JSON value"
+  date -d "$(jq -er .pub_date "$work/manifest")" > /dev/null || fail "$tag's published $manifest has no date the updaters read"
+  jq -S 'del(.pub_date)' "$work/manifest" > "$work/published.json"
+  jq -S 'del(.pub_date)' "$dir/$manifest" > "$work/ours.json"
+  cmp -s "$work/published.json" "$work/ours.json" ||
     fail "$tag is already in $RELEASES_REPO with another $manifest; a published release is never replaced"
   echo "$tag is already in $RELEASES_REPO with these very files"
 else
-  # A draft left by a run that failed before it published is no one's but this script's.
-  gh api --paginate "$repo/releases" --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id" | while read -r stale; do
-    gh api -X DELETE "$repo/releases/$stale"
-    echo "deleted draft $stale, left for $tag by an earlier run"
-  done
+  # A draft for TAG already (a person's, or one an earlier run left when an answer was lost) is left
+  # alone, as it may be published at any moment: someone looks at it first.
+  drafts=$(gh api --paginate "$repo/releases" --jq ".[] | select(.draft and .tag_name == \"$tag\") | .html_url")
+  [ -z "$drafts" ] || fail "$RELEASES_REPO already has a draft for $tag, left as it is: delete or publish it by hand ($drafts)"
   gh release create "$tag" "$dir"/* --repo "$RELEASES_REPO" --draft --target main --title "$title" --notes-file "$notes"
   id=$(gh api --paginate "$repo/releases" --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id")
   [[ "$id" =~ ^[0-9]+$ ]] || fail "expected one draft for $tag, found: $id"
