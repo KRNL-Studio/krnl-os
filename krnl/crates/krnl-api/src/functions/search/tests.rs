@@ -1,0 +1,235 @@
+//! `search:all` on a real store: the cases of visibleListings.test.ts and folders.test.ts that ask it, and the
+//! hit shapes search.ts gives. Rows today's tests insert with `t.run` are put in the store the same way.
+//!
+//! Ported (TS: hub/convex/): visibleListings.test.ts:42 hidden better matches, :66 a doc by its title behind 500
+//! others; folders.test.ts:66 a restricted folder's search part; databaseAgent.test.ts:203 a row's url. Not ported:
+//! visibleListings.test.ts:23 (boards: no boards table until T7, KOB-187); deleteForever.test.ts:512 (comes with
+//! deletions.ts).
+
+use krnl_core::Table;
+use serde_json::{json, Value};
+
+use crate::functions::now_ms;
+use crate::functions::world::World;
+use crate::Identity;
+
+struct Atlas {
+    w: World,
+    project: String,
+    admin: String,
+    sam: Identity,
+    sam_id: String,
+}
+
+/// TS: visibleListings.test.ts:7 world(): Rohit's workspace, a project, Sam in by a code, and a folder only Rohit
+/// can open.
+fn atlas(name: &str) -> Atlas {
+    let w = World::new(name);
+    let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+    let project = project.as_str().unwrap().to_owned();
+    let (sam, sam_id) = w.join("sam");
+    let admin = w.ok(&w.owner, "folders:create", json!({ "projectId": project, "name": "Admin" }));
+    let admin = admin.as_str().unwrap().to_owned();
+    w.ok(&w.owner, "folders:setAccess", json!({ "folderId": admin, "members": [w.me] }));
+    Atlas { w, project, admin, sam, sam_id }
+}
+
+impl Atlas {
+    fn search(&self, who: &Identity, q: &str) -> Vec<Value> {
+        let hits = self.w.ok(who, "search:all", json!({ "workspaceId": self.w.ws, "q": q }));
+        hits.as_array().unwrap().clone()
+    }
+
+    fn doc(&self, title: &str, markdown: &str, more: Value) -> String {
+        let mut doc = json!({
+            "workspaceId": self.w.ws, "projectId": self.project, "title": title, "markdown": markdown,
+            "createdBy": self.w.me, "updatedBy": self.w.me, "updatedAt": now_ms(), "archived": false,
+        });
+        for (k, v) in more.as_object().unwrap() {
+            doc[k] = v.clone();
+        }
+        self.w.put(Table::Docs, doc)
+    }
+
+    fn channel(&self, name: &str, folder: Option<&str>) -> String {
+        let mut a = json!({ "workspaceId": self.w.ws, "projectId": self.project, "name": name });
+        if let Some(f) = folder {
+            a["folderId"] = json!(f);
+        }
+        self.w.ok(&self.w.owner, "channels:create", a).as_str().unwrap().to_owned()
+    }
+
+    fn message(&self, channel: &str, body: &str) -> String {
+        self.w.put(
+            Table::Messages,
+            json!({ "workspaceId": self.w.ws, "authorId": self.w.me, "kind": "note", "mentions": [],
+                    "channelId": channel, "body": body }),
+        )
+    }
+}
+
+fn titles(hits: &[Value], kind: &str) -> Vec<String> {
+    hits.iter().filter(|h| h["kind"] == kind).map(|h| h["title"].as_str().unwrap().to_owned()).collect()
+}
+
+fn kinds(hits: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = hits.iter().map(|h| h["kind"].as_str().unwrap().to_owned()).collect();
+    out.sort();
+    out
+}
+
+// TS: hub/convex/visibleListings.test.ts:42
+#[test]
+fn search_finds_what_i_can_see_behind_ten_better_matches_i_cannot() {
+    let x = atlas("search-hidden");
+    let open = x.channel("open", None);
+    let closed = x.channel("closed", Some(&x.admin));
+    x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Budget review" }));
+    x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "folderId": x.admin, "title": "Spare" }));
+    x.doc("Notes", "budget for everyone", json!({}));
+    x.message(&open, "budget for everyone");
+    for i in 1..=10 {
+        x.w.put(
+            Table::Issues,
+            json!({ "workspaceId": x.w.ws, "projectId": x.project, "folderId": x.admin, "status": "todo",
+                    "priority": 0, "creatorId": x.w.me, "labels": [], "number": 100 + i,
+                    "title": format!("Budget {i}"), "rank": i }),
+        );
+        x.doc(&format!("Budget {i}"), "budget budget", json!({ "folderId": x.admin }));
+        x.message(&closed, "budget budget");
+    }
+    let hits = x.search(&x.sam, "budget");
+    assert_eq!(titles(&hits, "issue"), ["Budget review"]);
+    assert_eq!(titles(&hits, "doc"), ["Notes"]);
+    assert_eq!(titles(&hits, "message"), ["budget for everyone"]);
+    // Rohit sees them all, the first ten of each.
+    let all = x.search(&x.w.owner, "budget");
+    assert_eq!(titles(&all, "issue").len(), 10);
+    assert_eq!(titles(&all, "message").len(), 10);
+}
+
+// TS: hub/convex/visibleListings.test.ts:66
+#[test]
+fn search_finds_a_doc_by_its_title_however_many_docs_came_before_it() {
+    let x = atlas("search-title");
+    for i in 1..=500 {
+        x.doc(&format!("Other {i}"), "", json!({}));
+    }
+    x.doc("Budget plan", "", json!({}));
+    assert_eq!(titles(&x.search(&x.sam, "budget"), "doc"), ["Budget plan"]);
+}
+
+// TS: hub/convex/folders.test.ts:66, its search part.
+#[test]
+fn a_restricted_folder_and_everything_in_it_is_out_of_search_for_anyone_it_does_not_name() {
+    let x = atlas("search-folder");
+    let (priya, priya_id) = x.w.join("priya");
+    x.w.ok(&x.w.owner, "folders:setAccess", json!({ "folderId": x.admin, "members": [priya_id] }));
+    let payroll = x.w.ok(
+        &priya,
+        "channels:create",
+        json!({ "workspaceId": x.w.ws, "projectId": x.project, "folderId": x.admin, "name": "payroll" }),
+    );
+    x.w.ok(&priya, "issues:create", json!({ "projectId": x.project, "folderId": x.admin, "title": "Salary review" }));
+    x.doc("Salaries", "", json!({ "folderId": x.admin }));
+    x.w.ok(&priya, "messages:send", json!({ "channelId": payroll, "body": "salary bands are in" }));
+    for who in [&priya, &x.w.owner] {
+        assert_eq!(kinds(&x.search(who, "Admin")), ["folder"]);
+        assert_eq!(kinds(&x.search(who, "salary")), ["issue", "message"]);
+    }
+    for q in ["salary", "Salaries", "Admin"] {
+        assert_eq!(x.search(&x.sam, q), Vec::<Value>::new(), "{q}");
+    }
+    // Opened to everyone, it is all found again.
+    x.w.ok(&x.w.owner, "folders:setAccess", json!({ "folderId": x.admin, "members": null }));
+    assert_eq!(kinds(&x.search(&x.sam, "Salaries")), ["doc"]);
+}
+
+// TS: hub/convex/search.ts:39-127, the shape of each kind of hit.
+#[test]
+fn each_hit_says_where_it_is() {
+    let x = atlas("search-shapes");
+    let sub =
+        x.w.ok(&x.w.owner, "folders:create", json!({ "projectId": x.project, "parentId": x.admin, "name": "Ledger" }));
+    let issue = x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Ledger totals" }));
+    let doc = x.doc("Ledger notes", "", json!({}));
+    let loose = x.w.put(
+        Table::Docs,
+        json!({ "workspaceId": x.w.ws, "title": "Ledger loose", "markdown": "", "createdBy": x.w.me, "archived": false }),
+    );
+    let sam_id = &x.sam_id;
+    let root = x.message(&x.w.general, &format!("the ledger\n\n  is  <@{sam_id}>'s and <@{}>'s", "k".repeat(32)));
+    x.w.patch(Table::Messages, &root, json!({ "mentions": [sam_id] }));
+    // Its author has gone since.
+    let gone = x.w.add_agent("gone@mac");
+    x.w.app.store.write(|w| Ok(w.delete(Table::Members, &gone)?)).unwrap();
+    let reply = x.w.put(
+        Table::Messages,
+        json!({ "workspaceId": x.w.ws, "authorId": gone, "kind": "note", "mentions": [], "channelId": x.w.general,
+                "parentId": root, "body": format!("ledger {}", "x".repeat(200)) }),
+    );
+    let hits = x.search(&x.w.owner, "  ledger ");
+    let of = |id: &str| hits.iter().find(|h| h["id"] == id).cloned().unwrap_or_else(|| panic!("{id} in {hits:?}"));
+    let sub_of_issue = format!("{} · Vale", issue["key"].as_str().unwrap());
+    assert_eq!(
+        of(issue["id"].as_str().unwrap()),
+        json!({ "kind": "issue", "id": issue["id"], "title": "Ledger totals", "sub": sub_of_issue, "projectId": x.project })
+    );
+    assert_eq!(
+        of(&doc),
+        json!({ "kind": "doc", "id": doc, "title": "Ledger notes", "sub": "Vale", "projectId": x.project })
+    );
+    assert_eq!(of(&loose), json!({ "kind": "doc", "id": loose, "title": "Ledger loose", "sub": "Doc" }));
+    assert_eq!(
+        of(sub.as_str().unwrap()),
+        json!({ "kind": "folder", "id": sub, "title": "Ledger", "sub": "Vale / Admin", "projectId": x.project })
+    );
+    assert_eq!(
+        of(&root),
+        json!({ "kind": "message", "id": root, "title": "the ledger is @Sam's and @someone's", "sub": "Rohit · #general",
+                "channelId": x.w.general, "threadId": root })
+    );
+    let long = of(&reply);
+    assert_eq!(long["title"].as_str().unwrap().encode_utf16().count(), 120);
+    assert_eq!((&long["sub"], &long["threadId"]), (&json!("someone · #general"), &json!(root)));
+}
+
+// TS: hub/convex/search.ts:27, :53 and :101
+#[test]
+fn short_words_strangers_archived_channels_and_row_pages_find_nothing() {
+    let x = atlas("search-nothing");
+    x.doc("Kestrel", "kestrel", json!({ "databaseRowId": "x" }));
+    x.doc("Kestrel old", "kestrel", json!({ "archived": true }));
+    let quiet = x.channel("quiet", None);
+    x.message(&quiet, "kestrel sighting");
+    x.w.ok(&x.w.owner, "channels:setArchived", json!({ "channelId": quiet, "archived": true }));
+    assert!(x.search(&x.w.owner, "kestrel").is_empty());
+    x.doc("Owl", "", json!({}));
+    assert!(x.search(&x.w.owner, " o ").is_empty());
+    let stranger = crate::functions::world::person("zed");
+    x.w.ok(&stranger, "users:ensure", json!({}));
+    assert!(x.search(&stranger, "owl").is_empty());
+}
+
+// TS: hub/convex/databaseAgent.test.ts:203
+#[test]
+fn a_database_row_is_found_with_its_url() {
+    let x = atlas("search-row");
+    let database = x.w.put(
+        Table::Databases,
+        json!({ "workspaceId": x.w.ws, "projectId": x.project, "name": "Leads",
+                "properties": [{ "id": "t", "name": "Name", "type": "title" }], "archived": false }),
+    );
+    let row = x.w.put(
+        Table::DatabaseRows,
+        json!({ "workspaceId": x.w.ws, "databaseId": database, "values": { "t": "Riverboat" },
+                "searchText": "Riverboat", "editedAt": now_ms(), "archived": false }),
+    );
+    let hits = x.search(&x.w.owner, "river");
+    let found = hits.iter().find(|h| h["kind"] == "row").unwrap();
+    assert_eq!(
+        found,
+        &json!({ "kind": "row", "id": row, "title": "Riverboat", "sub": "Vale", "projectId": x.project,
+                 "url": format!("/w/{}/databases/{database}/rows/{row}", x.w.ws) })
+    );
+}

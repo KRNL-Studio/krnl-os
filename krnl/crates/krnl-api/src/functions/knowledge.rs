@@ -17,7 +17,7 @@ pub(crate) mod agent;
 mod details;
 mod edit;
 mod page;
-mod search;
+pub(crate) mod search;
 mod transfer;
 
 use krnl_core::access::{Viewer, Visible};

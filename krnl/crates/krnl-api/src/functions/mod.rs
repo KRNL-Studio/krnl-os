@@ -61,6 +61,7 @@ mod run_limits;
 mod run_policy;
 mod runs;
 mod scan;
+mod search;
 mod session_route;
 mod sessions;
 mod users;
@@ -152,6 +153,7 @@ const MODULES: &[Functions] = &[
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
+    search::FUNCTIONS,
     users::FUNCTIONS,
     work_queue::FUNCTIONS,
     workspaces::FUNCTIONS,
