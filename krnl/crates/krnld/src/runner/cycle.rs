@@ -37,10 +37,31 @@ fn platform() -> &'static str {
     }
 }
 
-/// TS: atlas-live.mjs live, the subscription that says when a run is queued or cancelled. Without
-/// it the loop polls, as the TS runner does when it has no live connection.
-fn live() -> anyhow::Result<()> {
-    unported!("atlas-runner.mjs live");
+/// TS: HEARTBEAT_MS. With a live connection the loop only polls this often, so KRNL OS keeps
+/// showing this device's agents as ready (it shows them for 3 minutes).
+const HEARTBEAT: Duration = Duration::from_secs(150);
+
+/// What agentLive:runnerWatch answers: the work waiting for this device.
+#[derive(Deserialize)]
+struct Watched {
+    #[serde(default)]
+    queued: Vec<Queued>,
+    #[serde(default)]
+    cancelled: Vec<String>,
+    #[serde(default)]
+    update: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Queued {
+    id: String,
+    #[serde(default)]
+    expires_at: Option<f64>,
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
 }
 
 impl Runner {
@@ -169,6 +190,9 @@ impl Runner {
         self.sweep(true);
         self.resend_reports().await;
         let mut swept = tokio::time::Instant::now();
+        // TS: link, the live connection, once there is one. Asked for again after each cycle that
+        // reached the hub while there is none.
+        let mut link: Option<super::Live> = None;
         loop {
             if self.stopping() {
                 return Ok(());
@@ -196,19 +220,63 @@ impl Runner {
                 return Ok(());
             }
             // After the first successful cycle (which makes sure this device's agent exists), go live.
-            if backoff.is_zero() {
-                if let Err(e) = live() {
-                    tracing::debug!("{e:#}; polling instead");
+            if link.is_none() && backoff.is_zero() {
+                link = super::Live::start(&self.hub).await;
+                if let Some(live) = &link {
+                    self.watch(live);
+                    tracing::info!("live: waiting for runs over a subscription (no polling)");
                 }
             }
             let wait = if !backoff.is_zero() {
                 backoff
+            } else if link.is_some() {
+                HEARTBEAT
             } else if self.active() > 0 {
                 self.timing.poll
             } else {
                 self.timing.idle_poll
             };
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.wake.notified() => {}
+            }
         }
+    }
+
+    /// TS: loop's `link.watch('agentLive:runnerWatch', ...)`. Wakes the loop for a run queued that
+    /// is not going here yet, or one going here that someone cancelled, and hands an Update press to
+    /// krnld's updates.
+    fn watch(self: &Arc<Self>, live: &super::Live) {
+        let me = Arc::downgrade(self);
+        let args =
+            serde_json::json!({ "token": self.hub.cfg.key, "agent": self.hub.speaker, "device": self.hub.cfg.device });
+        let on_update = move |value: serde_json::Value| {
+            let Some(me) = me.upgrade() else { return };
+            let Ok(r) = serde_json::from_value::<Watched>(value) else { return };
+            let now = now_ms();
+            let wake = {
+                let st = me.lock();
+                r.queued.iter().any(|q| q.expires_at.is_some_and(|at| at > now) && !st.active.contains_key(&q.id))
+                    || r.cancelled.iter().any(|id| st.active.contains_key(id))
+            };
+            if wake {
+                me.wake.notify_one();
+            }
+            // TS: updateRequested(r.update)
+            if let (Some(at), Some(updates)) = (r.update, me.updates.get()) {
+                updates.requested(at);
+            }
+        };
+        // A watch that fails also wakes the loop, which the TS runner's does not: its poll then says
+        // whether KRNL OS still takes the key, so a revoked key stops the runs at once rather than at
+        // the next heartbeat.
+        let me = Arc::downgrade(self);
+        let on_error = move |e: &str| {
+            tracing::info!("live connection: {e}");
+            if let Some(me) = me.upgrade() {
+                me.wake.notify_one();
+            }
+        };
+        live.watch("agentLive:runnerWatch", args, on_update, on_error);
     }
 }

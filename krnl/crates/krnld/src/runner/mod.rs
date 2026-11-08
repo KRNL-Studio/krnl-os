@@ -1,9 +1,9 @@
 //! The device runner, ported from `hub/public/agent/atlas-runner.mjs` (KOB-184): it asks KRNL OS
 //! for runs addressed to this device's agents, claims them, and starts each in a krnld terminal
 //! session (`PtyLauncher`), so a person can watch it, and reports how it ended. This is its
-//! config, its calls to the hub, its claims, its loop and `launch`. The live subscription is not
-//! ported yet (`unported!`): the loop polls. Kit updates are krnld's own self-update, which waits
-//! for the runs (`Daemon::work`); an Update press the hub reports is handed to it (`set_updates`).
+//! config, its calls to the hub, its claims, its loop and `launch`, and the live subscription it
+//! waits on (`live`), with polling as the fallback. Kit updates are krnld's own self-update, which
+//! waits for the runs (`Daemon::work`); an Update press the hub reports is handed to it (`set_updates`).
 //!
 //! Nothing starts the runner on its own: a config in `~/.atlas/agent.json` is not enough. It
 //! would claim runs beside the atlas-runner already on the device, so it is started explicitly.
@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 /// Stops a function at a part of atlas-runner.mjs not ported yet, with an error naming the TS
-/// function (`unported!("atlas-runner.mjs live")`), so `grep -r 'unported!(' krnl/` lists what
+/// function (`unported!("atlas-runner.mjs launch")`), so `grep -r 'unported!(' krnl/` lists what
 /// is left.
 macro_rules! unported {
     ($what:literal) => {
@@ -33,6 +33,7 @@ mod cwd;
 mod cycle;
 mod js;
 mod launch;
+mod live;
 mod outbox;
 mod plan;
 mod resume;
@@ -42,6 +43,7 @@ pub use api::{ApiError, Hub};
 pub use boxes::scopes_work;
 pub use config::{config_path, load_config, Config, Preset};
 pub use launch::{Active, Launch, Launcher, PtyLauncher, Report, Started, Stop, Unported};
+pub use live::Live;
 
 use cwd::sweep_scratch;
 
@@ -156,6 +158,10 @@ pub struct Runner {
     /// A service's krnld's own updates, which Update presses go to (KOB-246). None for a krnld
     /// that does not update itself (TS: `KIT_ON` false), which leaves presses alone.
     updates: std::sync::OnceLock<Arc<crate::update::Updates>>,
+    /// TS: loop's `wake`, which the live subscription calls when there is work, and a stop calls so
+    /// the loop ends at once. A wake while a cycle is going is kept for the next wait, where the TS
+    /// runner's is lost until the next heartbeat.
+    wake: tokio::sync::Notify,
 }
 
 impl Runner {
@@ -174,6 +180,7 @@ impl Runner {
             stopping: AtomicBool::new(false),
             shutdown_by: std::sync::OnceLock::new(),
             updates: std::sync::OnceLock::new(),
+            wake: tokio::sync::Notify::new(),
         };
         runner.forget_leftover_claim()?;
         Ok(runner)
@@ -194,6 +201,7 @@ impl Runner {
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.launcher.stop();
+        self.wake.notify_one();
     }
 
     /// TS: atlas-runner.mjs shutdown. Claims nothing more, stops every run going, and waits for

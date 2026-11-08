@@ -37,6 +37,9 @@ semver = "1"
 base64.workspace = true
 tar = "0.4"
 flate2 = "1"
+# The runner's live subscription (src/runner/live.rs): Phoenix over a websocket, as atlas-live.mjs.
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 minisign = "0.7"
