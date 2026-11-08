@@ -6,6 +6,7 @@
 //! snapshot and write nothing; everything else runs in one write transaction. The actions not ported
 //! yet stop with `unported!`, by today's name.
 
+mod admin;
 pub(crate) mod args;
 mod bulk;
 mod caller;
@@ -172,6 +173,15 @@ fn action_of(name: &str) -> Option<Action> {
         "run_cancel" => Action::Write(work::run_cancel),
         "projects" => Action::Read(reads::projects),
         "members" => Action::Read(reads::members),
+        "project_update" => Action::Write(admin::project_update),
+        "project_add" => Action::Write(admin::project_add),
+        "invites" => Action::Read(admin::invites),
+        "invite_create" => Action::Write(admin::invite_create),
+        "invite_revoke" => Action::Write(admin::invite_revoke),
+        "member_role" => Action::Write(admin::member_role),
+        "member_access" => Action::Write(admin::member_access),
+        "member_remove" => Action::Write(admin::member_remove),
+        "workspace_update" => Action::Write(admin::workspace_update),
         "folders" => Action::Read(reads::folders),
         "knowledge_search" => Action::Read(knowledge::knowledge_search),
         "knowledge_fetch" => Action::Read(knowledge::knowledge_fetch),
@@ -296,6 +306,8 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
     Ok((viewer, me))
 }
 
+#[cfg(test)]
+mod admin_tests;
 #[cfg(test)]
 mod messages_tests;
 #[cfg(test)]
