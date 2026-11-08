@@ -28,6 +28,9 @@ use crate::rpc::Ctx;
 const LEVELS: [&str; 4] = ["none", "view", "comment", "edit"];
 const FEATURE_NAMES: [&str; 5] = ["chat", "issues", "docs", "boards", "agents"];
 const ROLES: [&str; 4] = ["owner", "admin", "member", "guest"];
+// TS: hub/convex/workingRules.ts:31
+const AGENTS_CANNOT_WRITE: &str =
+    "Working rules are written by people, so an agent can't change the rules it works under. Ask an owner or admin to change them.";
 
 fn bad(message: impl Into<String>) -> AppError {
     AppError::app("bad_request", message)
@@ -113,7 +116,7 @@ fn other_member(r: &Read, me: &Doc, a: &Args) -> AppResult<Doc> {
 pub(super) fn project_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let project = project_for(ctx, w, me, Some(need_max(a, "project", 200)?))?.expect("a required project names one");
     if a.contains_key("rules") {
-        return Err(AppError::app("forbidden", "Working rules are written by people, so an agent can't change the rules it works under. Ask an owner or admin to change them."));
+        return Err(AppError::app("forbidden", AGENTS_CANNOT_WRITE));
     }
     if ["name", "key", "color", "description", "status"].iter().all(|f| !a.contains_key(*f)) {
         return Err(bad("Give a name, key, color, description or status"));

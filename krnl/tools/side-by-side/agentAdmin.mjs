@@ -1,6 +1,8 @@
 /* Agent administration (KOB-185): the run's person owns the device key. Changes to projects use
-   two projects made here. Each refusal keeps the same arguments on both sides. */
-import { agent, by, m, mayFail, q, signIn, step } from './lib.mjs';
+   two projects made here. Each refusal keeps the same arguments on both sides. It starts no run: a run
+   here would be listed, with its clock readings, by runs.mjs and runLimits.mjs, which run later. The
+   refusals in a run are admin_tests.rs's. */
+import { agent, by, m, mayFail, q, signIn } from './lib.mjs';
 
 const BOT = 'Admin Bot';
 const PEER = 'Admin Peer Bot';
@@ -92,18 +94,6 @@ export default [
   m('members:setAccess', (s) => ({ memberId: s.adminBotId, perms: { chat: 'edit', issues: 'comment', docs: 'edit', boards: 'edit', agents: 'edit' } })),
   call('project_update', (s) => ({ project: s.adminSettings.id, name: 'Mine now' })),
   m('members:setAccess', (s) => ({ memberId: s.adminBotId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } })),
-
-  // A run's own token cannot make any of these decisions.
-  step('action', 'runs:start', (s) => ({ agentId: s.adminBotId, prompt: 'Check administration refusals' }), 'adminRun'),
-  agent('run_claim', (s) => ({ key: s.agentKey, agent: BOT, args: { id: s.adminRun, device: 'parity', runner: 'r1', hold: true, levels: true } }), 'adminRunKey', (v) => v.result.token),
-  ...[
-    ['workspace_update', () => ({ name: 'Run rename' })], ['invite_create', () => ({})], ['invites', () => ({})],
-    ['invite_revoke', (s) => ({ code: s.adminInvite.id })],
-    ['member_role', (s) => ({ member: s.adminPeer._id, role: 'member' })],
-    ['member_access', (s) => ({ member: s.adminPeer._id, perms: {} })],
-    ['member_remove', (s) => ({ member: s.adminPeer._id, confirm: s.adminPeer.name })],
-  ].map(([action, args]) => call(action, args, 'adminRunKey')),
-  call('run_update', (s) => ({ id: s.adminRun, status: 'done' })),
 
   call('workspace_update', () => ({ name: '  Administration studio  ' })),
   call('workspace_update'),

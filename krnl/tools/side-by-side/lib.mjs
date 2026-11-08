@@ -149,7 +149,7 @@ export const NO_MESSAGE = missing(10010);
 // Clock readings: each backend stamps its own.
 const TIME_FIELDS = new Set(['_creationTime', 'updatedAt', 'statusAt', 'completedAt', 'lastMessageAt', 'lastReplyAt', 'expiresAt', 'at', 'readAt', 'doneAt', 'editedAt', 'deletedAt', 'savedAt', 'refreshAt', 'snoozedUntil', 'returnedAt', 'archivedAt', 'firstSeen', 'lastSeen', 'createdAt', 'reviewedAt', 'revisionMaintenanceAt', 'restoredAt', 'lastUsedAt']);
 const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
-// A room code as it is shown (rooms:createCode, rooms:listCodes): random by design.
+// A room code as it is shown (rooms:createCode, rooms:listCodes, the agent API's invites): random by design.
 const ROOM_CODE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const ID_IN_TEXT = /(?<![0-9a-z])[0-9a-hjkmnp-tv-z]{32}(?![0-9a-z])/g;
 const AGENT_KEY = /^atlas_[A-Za-z0-9_-]{43}$/;
@@ -219,7 +219,7 @@ function normalise(value, name, key) {
     return out;
   }
   if (key && TIME_FIELDS.has(key) && typeof value === 'number') return '<time>';
-  if (key === 'display' && typeof value === 'string' && ROOM_CODE.test(value)) return '<room code>';
+  if ((key === 'display' || key === 'code') && typeof value === 'string' && ROOM_CODE.test(value)) return '<room code>';
   // A token identifier names the sign-in, which differs by design ("verify|..." against "local|<device>").
   if (key === 'tokenIdentifier' && typeof value === 'string') return '<sign-in>';
   // A cursor is opaque and made of ids and times.
