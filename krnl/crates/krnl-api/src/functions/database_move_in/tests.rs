@@ -6,6 +6,7 @@ use krnl_store::rusqlite::params;
 use serde_json::{json, Value};
 
 use super::move_in;
+use crate::functions::purge::{purge, Options, Root, RootKind};
 use crate::functions::world::World;
 
 fn kept(w: &World, table: &str, id: &str, created: f64, doc: Value) {
@@ -337,4 +338,118 @@ fn a_clock_round_starts_again_once_the_databases_are_in() {
         let database = w.app.store.read(|r| r.get(Table::Databases, id)).unwrap().unwrap();
         assert!(database["timeRefreshAt"].as_f64().unwrap() > 1793927300000.0, "{id}");
     }
+}
+
+fn purge_all(w: &World, root: Root) {
+    let mut deletion_id = None;
+    for _ in 0..100 {
+        let progress = w
+            .app
+            .store
+            .write(|t| {
+                purge(t, &root, Options { by: None, deletion_id: deletion_id.clone() }).map_err(anyhow::Error::from)
+            })
+            .unwrap();
+        if progress.done {
+            return;
+        }
+        deletion_id = Some(progress.deletion_id);
+    }
+    panic!("the purge never finished");
+}
+
+/// A kept database, with a row and a view, in `ws` and perhaps a project.
+fn kept_database(w: &World, ws: &str, project: Option<&str>) -> String {
+    let db = new_id(Table::Databases);
+    let mut doc = json!({ "workspaceId": ws, "name": "Kept", "properties": [{ "id": "title", "name": "Name", "type": "title" }] });
+    if let Some(p) = project {
+        doc["projectId"] = json!(p);
+    }
+    let rows = [
+        ("databases", db.clone(), doc),
+        (
+            "databaseRows",
+            new_id(Table::DatabaseRows),
+            json!({ "workspaceId": ws, "databaseId": db, "values": { "title": "Row" } }),
+        ),
+        (
+            "databaseViews",
+            new_id(Table::DatabaseViews),
+            json!({ "workspaceId": ws, "databaseId": db, "name": "Table", "type": "table", "config": {}, "order": 0 }),
+        ),
+    ];
+    w.app
+        .store
+        .write(|t| {
+            for (table, id, doc) in &rows {
+                t.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, 1.0, ?3, ?4)",
+                    params![id, table, doc.to_string(), ws],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    db
+}
+
+fn kept_of(w: &World, ws: &str) -> (i64, i64) {
+    w.app
+        .store
+        .read(|r| {
+            let count = |sql: &str| r.conn().query_row(sql, [ws], |row| row.get::<_, i64>(0));
+            Ok((
+                count("select count(*) from importedRows where workspaceId = ?1")?,
+                count("select count(*) from importedFiles where workspaceId = ?1")?,
+            ))
+        })
+        .unwrap()
+}
+
+/// A kept database whose project was deleted for good while it waited does not come back: it goes with
+/// its kept rows, as it went with the project in the hosted app. One in a project still here moves in.
+#[test]
+fn a_kept_database_whose_project_was_purged_goes_and_does_not_move_in() {
+    let w = World::new("database-move-in-purged");
+    let gone = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Gone" }));
+    let here = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Here" }));
+    let lost = kept_database(&w, &w.ws, gone.as_str());
+    let moved = kept_database(&w, &w.ws, here.as_str());
+    purge_all(&w, Root { kind: RootKind::Project, id: gone.as_str().unwrap().to_owned() });
+    run(&w, json!({}));
+    let get = |id: &str| w.app.store.read(|r| r.get(Table::Databases, id)).unwrap();
+    assert!(get(&lost).is_none());
+    assert_eq!(logged(&w, &lost), 0, "nothing of it was written");
+    assert!(get(&moved).is_some());
+    assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseRows, &[("databaseId", json!(lost))])).unwrap(), 0);
+    assert!(still_kept(&w).is_empty(), "{:?}", still_kept(&w));
+}
+
+/// Purging a workspace takes what krnl-import kept aside for it, rows and files, and nothing another
+/// workspace kept.
+#[test]
+fn purging_a_workspace_takes_its_kept_rows_and_files_and_no_other_workspaces() {
+    let w = World::new("database-move-in-workspace");
+    let side = w.ok(&w.owner, "workspaces:create", json!({ "name": "Side" })).as_str().unwrap().to_owned();
+    for ws in [&w.ws, &side] {
+        kept_database(&w, ws, None);
+        w.app
+            .store
+            .write(|t| {
+                t.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'boards', 1.0, '{}', ?2)",
+                    params![format!("board-{ws}"), ws],
+                )?;
+                t.conn().execute(
+                    "insert into importedFiles (id, workspaceId, contentType, size, sha256, content) values (?1, ?2, 'image/png', 3, 'x', x'010203')",
+                    params![format!("file-{ws}"), ws],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(kept_of(&w, &w.ws), (4, 1));
+    purge_all(&w, Root { kind: RootKind::Workspace, id: w.ws.clone() });
+    assert_eq!(kept_of(&w, &w.ws), (0, 0));
+    assert_eq!(kept_of(&w, &side), (4, 1));
 }

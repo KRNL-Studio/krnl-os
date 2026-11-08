@@ -62,6 +62,10 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     let mut looked = 0;
     for (id, created, doc) in databases {
         looked += 1;
+        if homeless(w, &doc)? {
+            drop_kept(w, &id)?;
+            continue;
+        }
         if !move_one(w, Table::Databases, &id, created, &doc)? {
             continue;
         }
@@ -120,6 +124,41 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             .map_err(anyhow::Error::from)?;
     }
     Ok(Value::Null)
+}
+
+/// Whether a kept database's workspace, or the project it is in, has been deleted for good while it was
+/// kept. Purging a project or a workspace walks the core's tables, not `importedRows`, so the database
+/// would come back without them; today it went with them (TS: hub/convex/lib/purge.ts:365, a database
+/// is found from its workspace and its project). A kept database whose fields do not read is left to
+/// `move_one`, which keeps it.
+fn homeless(w: &Write, doc: &str) -> AppResult<bool> {
+    let Ok(fields) = serde_json::from_str::<Doc>(doc) else { return Ok(false) };
+    let gone = |table: Table, field: &str| -> AppResult<bool> {
+        match fields.get(field).and_then(Value::as_str) {
+            Some(id) => Ok(w.get(table, id)?.is_none()),
+            None => Ok(false),
+        }
+    };
+    Ok(gone(Table::Workspaces, "workspaceId")? || gone(Table::Projects, "projectId")?)
+}
+
+/// A kept database goes, with every kept row of its own, as a purge of its home would have taken them.
+fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
+    for &(table, by) in CHILDREN {
+        w.conn()
+            .execute(
+                &format!(
+                    "delete from importedRows where tbl = ?1
+                     and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2"
+                ),
+                params![table.name(), id],
+            )
+            .map_err(anyhow::Error::from)?;
+    }
+    w.conn()
+        .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, Table::Databases.name()])
+        .map_err(anyhow::Error::from)?;
+    Ok(())
 }
 
 fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64, String)>> {

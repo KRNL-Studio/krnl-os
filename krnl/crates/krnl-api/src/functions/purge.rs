@@ -20,6 +20,7 @@ use std::collections::HashSet;
 
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::params;
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -635,6 +636,41 @@ fn drop_unclaimed_files(w: &Write, workspace_id: &str, counts: &mut Counts, room
     Ok((files.len() as i64) < room)
 }
 
+/// What krnl-import kept aside for a workspace: rows of tables the core has no port of yet
+/// (`importedRows`, a database's among them until databases:moveIn moves it) and the bytes of the files
+/// they name (`importedFiles`). Today they would be rows and files of the workspace, and they go with it.
+/// They are in none of the tables the walk goes through. True when there are none left.
+fn drop_kept(w: &Write, workspace_id: &str, counts: &mut Counts, room: i64) -> AppResult<bool> {
+    let rows = w
+        .conn()
+        .execute(
+            "delete from importedRows where rowid in (select rowid from importedRows where workspaceId = ?1 limit ?2)",
+            params![workspace_id, room],
+        )
+        .map_err(anyhow::Error::from)? as i64;
+    counts.rows += rows;
+    if rows >= room {
+        return Ok(false);
+    }
+    let room = room - rows;
+    let files: Vec<(String, f64)> = {
+        let mut stmt = w
+            .conn()
+            .prepare_cached("select id, size from importedFiles where workspaceId = ?1 limit ?2")
+            .map_err(anyhow::Error::from)?;
+        let found = stmt
+            .query_map(params![workspace_id, room], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(anyhow::Error::from)?;
+        found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?
+    };
+    for (id, size) in &files {
+        w.conn().execute("delete from importedFiles where id = ?1", [id]).map_err(anyhow::Error::from)?;
+        counts.files += 1;
+        counts.bytes += size;
+    }
+    Ok((files.len() as i64) < room)
+}
+
 /// One pass over everything beneath the root: depth first, children before parents, stopping when the
 /// call's room is used up. Nothing is remembered between passes. The data is the cursor: what has gone
 /// is gone, and the next pass walks the same links and finds what is left. So the root is only removed
@@ -659,7 +695,8 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
             }
             if frame.table == Table::Workspaces
                 && frame.row.is_some()
-                && !drop_unclaimed_files(w, &frame.id, counts, counts.room(batch) - 1)?
+                && !(drop_kept(w, &frame.id, counts, counts.room(batch) - 1)?
+                    && drop_unclaimed_files(w, &frame.id, counts, counts.room(batch) - 1)?)
             {
                 return Ok(false);
             }
