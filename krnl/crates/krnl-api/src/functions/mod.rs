@@ -15,7 +15,7 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
-mod agent_api;
+pub(crate) mod agent_api;
 mod agent_dispatch;
 mod agent_hooks;
 mod agent_limits;

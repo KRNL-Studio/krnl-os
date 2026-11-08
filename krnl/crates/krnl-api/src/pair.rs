@@ -13,15 +13,16 @@ use axum::routing::post;
 use axum::{Extension, Router};
 use serde_json::{json, Map, Value};
 
-use crate::functions::js::js_slice;
+use crate::functions::js::{js_len, js_slice};
 use crate::functions::keys::redeem_pairing;
 use crate::rpc::{Ctx, Identity};
 use crate::App;
 
 pub(crate) fn router() -> Router<Arc<App>> {
-    // Today's server answers any other method on the route as a path it does not have.
+    // Today's server answers any other method on the route as a path it does not have, and takes the
+    // path with a trailing slash as the same route. TS: hub/server/handler.ts:247
     let not_found = || async { reply(404, &json!({ "error": "not_found" })) };
-    Router::new().route("/api/pair", post(pair).fallback(not_found))
+    Router::new().route("/api/pair", post(pair).fallback(not_found)).route("/api/pair/", post(pair).fallback(not_found))
 }
 
 fn reply(status: u16, body: &Value) -> Response {
@@ -42,6 +43,17 @@ fn client_address(peer: Option<SocketAddr>) -> Option<String> {
     let usable =
         (2..=64).contains(&address.len()) && address.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
     usable.then_some(address)
+}
+
+/// `code.slice(0, 40)`. A cut through a surrogate pair keeps half of it in TS, which trimming keeps
+/// and no code matches. U+FFFD stands in for that half, so such a code is refused as today.
+fn code_cut(code: &str) -> String {
+    let cut = js_slice(code, 40);
+    if cut.len() < code.len() && js_len(cut) < 40 {
+        format!("{cut}\u{fffd}")
+    } else {
+        cut.to_owned()
+    }
 }
 
 /// `/^[A-Za-z0-9_-]{1,60}$/`
@@ -92,7 +104,7 @@ async fn pair(
     if !device_ok(device) {
         return error(400, "bad_request", "Send { code, device }");
     }
-    let args = json!({ "code": js_slice(code, 40), "device": device, "found": found_of(b.get("found")) });
+    let args = json!({ "code": code_cut(code), "device": device, "found": found_of(b.get("found")) });
     let ip = client_address(peer.map(|Extension(ConnectInfo(a))| a));
     let ran = tokio::task::spawn_blocking({
         let app = app.clone();

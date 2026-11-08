@@ -561,6 +561,7 @@ fn expired_key_text(at: f64) -> String {
 
 /// The key behind a bearer token, if it is live. A key in a workspace waiting to be deleted is
 /// refused, saying so (KOB-17): its devices stop the moment deletion is asked for. TS: keys.ts:248
+#[allow(dead_code, reason = "T5's agent API is its first caller")]
 pub(crate) fn key_for(r: &Read, token_hash: &str) -> AppResult<Option<Doc>> {
     let Some(k) = unique(r, Table::ApiKeys, &[("tokenHash", json!(token_hash))])? else { return Ok(None) };
     if truthy(k.get("revoked")) {
@@ -577,6 +578,7 @@ pub(crate) fn key_for(r: &Read, token_hash: &str) -> AppResult<Option<Doc>> {
 
 /// Whether a bearer token is a read-only workspace API key (KOB-144). The dispatcher refuses its
 /// writes before they reach anything; its rights refuse them too. TS: keys.ts:258
+#[allow(dead_code, reason = "T5's agent API is its first caller")]
 pub(crate) fn read_only(r: &Read, token_hash: &str) -> AppResult<bool> {
     let key = unique(r, Table::ApiKeys, &[("tokenHash", json!(token_hash))])?;
     Ok(key.and_then(|k| k.get("scope")?.get("level")?.as_str().map(|l| l == "read")).unwrap_or(false))
@@ -584,6 +586,7 @@ pub(crate) fn read_only(r: &Read, token_hash: &str) -> AppResult<bool> {
 
 /// A live agent key, for the remote MCP endpoint: `{ label }`, the agent it speaks as by default.
 /// TS: keys.ts:347
+#[allow(dead_code, reason = "T5's agent API is its first caller")]
 pub(crate) fn agent_key(r: &Read, token_hash: &str) -> AppResult<Option<Value>> {
     let Some(key) = unique(r, Table::ApiKeys, &[("tokenHash", json!(token_hash))])? else { return Ok(None) };
     if truthy(key.get("revoked")) || closing_at(r, str_of(&key, "workspaceId"))?.is_some_and(|at| at != 0.0) {

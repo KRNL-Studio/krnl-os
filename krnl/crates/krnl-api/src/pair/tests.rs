@@ -16,14 +16,21 @@ use crate::App;
 
 /// One request through the core's router, from `address`, as `serve` hands it over.
 async fn post_from(app: &Arc<App>, address: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
+    post_via(app, Some(address), headers, body).await
+}
+
+/// `post_from`, or with no address, as a router built without `serve`'s addresses has none.
+async fn post_via(app: &Arc<App>, address: Option<&str>, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
     let port = app.port.get().copied().unwrap_or(0);
     let mut req = Request::post("/api/pair").header("host", format!("127.0.0.1:{port}"));
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
     let mut req = req.body(Body::from(body.to_owned())).unwrap();
-    let peer: SocketAddr = format!("{address}:50000").parse().unwrap();
-    req.extensions_mut().insert(ConnectInfo(peer));
+    if let Some(address) = address {
+        let peer: SocketAddr = format!("{address}:50000").parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+    }
     let res = crate::router(app.clone()).oneshot(req).await.unwrap();
     let status = res.status().as_u16();
     let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
@@ -160,8 +167,12 @@ async fn an_invited_agent_pairs_with_no_sign_in_then_works_with_its_key_and_the_
     let (status, again) = send(port, "POST", "/api/pair", &json, &body).await;
     assert_eq!(status, 403);
     assert!(message(&again).starts_with("That code is used or expired."));
-    // Any other method is a path today's server does not have.
+    // Any other method is a path today's server does not have, and a trailing slash is the same route.
     assert_eq!(send(port, "GET", "/api/pair", &[], "").await, (404, json!({ "error": "not_found" })));
+    assert_eq!(send(port, "GET", "/api/pair/", &[], "").await, (404, json!({ "error": "not_found" })));
+    let (status, again) = send(port, "POST", "/api/pair/", &json, &body).await;
+    assert_eq!(status, 403);
+    assert!(message(&again).starts_with("That code is used or expired."));
     task.abort();
 }
 
@@ -202,4 +213,37 @@ async fn the_setup_page_sees_the_device_arrive_with_what_it_found() {
     let key = paired["result"]["key"].as_str().unwrap();
     let hash = crate::functions::agent_api::tests::sha256(key);
     assert_eq!(w.ok(&hash, "claude-code@rog", "checkin", json!({}))["you"], "claude-code@rog");
+}
+
+// lib.rs serve: a request over a real connection is charged to the address it came from. A flood
+// over the socket uses up 127.0.0.1's allowance, not that of a caller with no known address.
+#[tokio::test]
+async fn the_served_core_charges_a_pairing_to_the_address_its_connection_came_from() {
+    let w = World::new("pair-socket");
+    let app = w.app.clone();
+    let World { app: served } = w;
+    let (port, task) = crate::serve(served, 0).await.unwrap();
+    let attempt = r#"{"code":"ZZZZZZZZZZZZZZ","device":"attacker"}"#;
+    for _ in 0..20 {
+        assert_eq!(send(port, "POST", "/api/pair", &[], attempt).await.0, 403);
+    }
+    assert_eq!(message(&send(port, "POST", "/api/pair", &[], attempt).await.1), "Too many tries; wait a minute");
+    assert_eq!(message(&post_from(&app, "127.0.0.1", &[], attempt).await.1), "Too many tries; wait a minute");
+    assert!(message(&post_via(&app, None, &[], attempt).await.1).contains("expired"));
+    task.abort();
+}
+
+// TS: http.ts:192 `code.slice(0, 40)`: a cut through an emoji keeps half of it, so a good code
+// padded out to the cut is refused, and the same code with nothing after it still pairs.
+#[tokio::test]
+async fn a_code_cut_through_an_emoji_is_refused_as_today() {
+    let w = World::new("pair-cut");
+    let s = w.studio("KRNL");
+    let code = start(&w, &s, json!({}))["code"].as_str().unwrap().to_owned();
+    let padded = format!("{code}{}\u{1F600}", " ".repeat(39 - code.len()));
+    let (status, body) = post(&w.app, &json!({ "code": padded, "device": "rog" }).to_string()).await;
+    assert_eq!(status, 403);
+    assert!(message(&body).starts_with("That code is used or expired."));
+    let (status, paired) = post(&w.app, &json!({ "code": code, "device": "rog" }).to_string()).await;
+    assert_eq!(status, 200, "{paired}");
 }
