@@ -165,15 +165,35 @@ async fn realtime_passes_name_only_the_callers_workspaces_for_people_and_for_age
     assert!(agent.get("atlas_user").is_none(), "{agent}");
     assert_eq!(agent["atlas_workspaces"], json!({ t.a.ws.clone(): true }));
     assert_eq!((agent["role"].clone(), agent["atlas"].clone()), (json!("anon"), json!("1")));
+    // It says when it runs out, in ms, as the client renews it by.
+    let (_, body) = t.send("POST", "/api/realtime-token", Some(&format!("Bearer {}", t.key_a)), "").await;
+    let exp = claims_of(t.app(), body["pass"]["token"].as_str().unwrap())["exp"].as_f64().unwrap();
+    assert_eq!(body["pass"]["expiresAt"].as_f64(), Some(exp * 1000.0));
     // Read as the Authorization header is read everywhere: `/^Bearer\s+(\S+)$/i`.
     let (status, token) = t.pass(Some(&format!("bearer   {}", t.key_b))).await;
     assert_eq!(status, 200);
     assert_eq!(claims_of(t.app(), &token.unwrap())["atlas_workspaces"], json!({ t.b.ws.clone(): true }));
 
+    // A workspace API key that has expired gets none, as the agent API refuses its calls (keys.ts
+    // keyFor); today's agentTopicAccess still gives it one.
+    let expired = expired_key(&t);
+    assert_eq!(t.pass(Some(&format!("Bearer {expired}"))).await.0, 401);
+
     // A revoked key gets none.
     let id = t.w.id_of(Table::ApiKeys, &[("tokenHash", json!(sha256(&t.key_a)))]);
     t.w.patch(Table::ApiKeys, &id, json!({ "revoked": true }));
     assert_eq!(t.pass(Some(&format!("Bearer {}", t.key_a))).await.0, 401);
+}
+
+/// A read-only workspace API key in workspace A that ran out long ago.
+fn expired_key(t: &Two) -> String {
+    let key = "atlas_expired_workspace_key_0123456789abcdefghijk".to_owned();
+    t.w.put(
+        Table::ApiKeys,
+        json!({ "workspaceId": t.a.ws, "label": "Old", "tokenHash": sha256(&key), "hint": "hijk", "createdBy": t.a.owner,
+                "revoked": false, "scope": { "level": "read", "expiresAt": 1 } }),
+    );
+    key
 }
 
 // TS: hub/server/handler.test.ts:396, the live query: "The agent kit's live queries sign in with the
@@ -198,7 +218,9 @@ async fn a_live_query_with_no_sign_in_is_told_only_its_keys_workspace() {
     let t = two("rpc-deps").await;
     let wa = format!("w{}", t.a.ws);
     let wb = format!("w{}", t.b.ws);
-    // Each call in one request hears by its own key.
+    t.w.send(&t.a, &t.w.channel(&t.a, None), "An Alpha note", &[]);
+    t.w.send(&t.b, &t.w.channel(&t.b, None), "A Beta secret", &[]);
+    // Each call in one request hears by its own key, and reads only its own workspace.
     let (status, body) = t.keyed(json!([feed(&t.key_a, AGENT_A), feed(&t.key_b, AGENT_B)])).await;
     assert_eq!(status, 200, "{body}");
     let (ra, rb) = (&body["results"][0], &body["results"][1]);
@@ -208,6 +230,9 @@ async fn a_live_query_with_no_sign_in_is_told_only_its_keys_workspace() {
     assert!(ha.iter().all(|h| h == "g" || *h == wa), "{ha:?}");
     assert!(hb.contains(&wb), "{hb:?}");
     assert!(hb.iter().all(|h| h == "g" || *h == wb), "{hb:?}");
+    let (va, vb) = (ra["value"].to_string(), rb["value"].to_string());
+    assert!(va.contains("An Alpha note") && !va.contains("A Beta secret"), "{va}");
+    assert!(vb.contains("A Beta secret") && !vb.contains("An Alpha note"), "{vb}");
 
     // The same query without a valid key is told nothing.
     let (_, body) = t.keyed(json!([feed("atlas_wrong", AGENT_A)])).await;
@@ -217,7 +242,12 @@ async fn a_live_query_with_no_sign_in_is_told_only_its_keys_workspace() {
     assert!(homes(r).is_empty());
     // Nor with another workspace's key under this one's agent name.
     let (_, body) = t.keyed(json!([feed(&t.key_b, AGENT_A)])).await;
-    assert!(homes(&body["results"][0]).iter().all(|h| *h != wa), "{body}");
+    assert_eq!(body["results"][0]["status"], "error", "{body}");
+    assert!(homes(&body["results"][0]).is_empty(), "{body}");
+    // Nor with a workspace API key that has expired.
+    let (_, body) = t.keyed(json!([feed(&expired_key(&t), AGENT_A)])).await;
+    assert!(!body.to_string().contains("An Alpha note"), "{body}");
+    assert!(homes(&body["results"][0]).is_empty(), "{body}");
     // A token that is not a string is not a key.
     let (_, body) = t.keyed(json!([{ "kind": "query", "path": "agentLive:feed", "args": { "token": 7, "agent": AGENT_A, "since": 0 } }])).await;
     assert!(homes(&body["results"][0]).is_empty(), "{body}");
@@ -273,6 +303,30 @@ async fn every_other_call_still_needs_the_persons_sign_in() {
     // The person's own live query is told the person's topics, as before.
     let body = t.person(json!([feed(&t.key_a, AGENT_A)])).await;
     assert_eq!(body["results"][0]["status"], "success");
+    assert!(homes(&body["results"][0]).contains(&format!("w{}", t.a.ws)), "{body}");
+}
+
+#[tokio::test]
+async fn a_call_with_no_sign_in_is_kept_out_of_the_error_reports() {
+    let t = two("no-reports").await;
+    let reports = || {
+        t.app()
+            .store
+            .read(|r| Ok(r.conn().query_row("select count(*) from clientErrors", [], |n| n.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    let bad = json!({ "kind": "query", "path": "agentLive:feed", "args": { "token": t.key_a, "agent": AGENT_A, "since": 0, "nope": 1 } });
+    let before = reports();
+    for n in 0..3 {
+        let mut call = bad.clone();
+        call["args"][format!("nope{n}")] = json!(1);
+        let (_, body) = t.keyed(json!([call])).await;
+        assert_eq!(body["results"][0]["errorMessage"], "Server Error", "{body}");
+    }
+    assert_eq!(reports(), before);
+    // The person's own call that a validator refuses is still reported.
+    t.person(json!([bad])).await;
+    assert_eq!(reports(), before + 1);
 }
 
 /// The socket, as atlas-live.mjs opens it (Phoenix's 1.0.0 frames) or as realtime-js does (2.0.0).
@@ -361,8 +415,10 @@ async fn an_agent_keys_pass_hears_its_workspace_on_the_socket_and_nothing_of_ano
 
     // A message in B, then one in A: only A's is heard, as atlas-live.mjs reads a change notice.
     let send = |channel: String, text: &str| json!([{ "kind": "mutation", "path": "messages:send", "args": { "channelId": channel, "body": text } }]);
-    t.person(send(t.w.channel(&t.b, None), "in Beta")).await;
-    t.person(send(t.w.channel(&t.a, None), "in Alpha")).await;
+    for (s, text) in [(&t.b, "in Beta"), (&t.a, "in Alpha")] {
+        let sent = t.person(send(t.w.channel(s, None), text)).await;
+        assert_eq!(sent["results"][0]["status"], "success", "{sent}");
+    }
     let heard = ws.next(Duration::from_secs(5)).await.expect("a change notice");
     assert_eq!(
         (heard["event"].clone(), heard["payload"]["event"].clone()),

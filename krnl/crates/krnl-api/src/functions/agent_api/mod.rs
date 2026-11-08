@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 pub use args::Args;
 pub(crate) use caller::caller_for;
 pub(crate) use caller::read_agent_member;
-pub(crate) use caller::{agent_for, agent_key_label, existing_agent, read_only, HEARTBEAT_MS};
+pub(crate) use caller::{agent_for, agent_key_label, existing_agent, key_for, read_only, HEARTBEAT_MS};
 use caller::{refuse, set_status, Status, RUNNER_ACTIONS};
 pub(crate) use shapes::template;
 

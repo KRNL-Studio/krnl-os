@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use krnl_core::access::{Viewer, Visible};
-use krnl_core::{AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult};
 use krnl_store::sign_in::{self, Binding};
-use krnl_store::{Order, Read, Scopes, Write};
+use krnl_store::{Read, Scopes, Write};
 use serde_json::{json, Value};
 
 use crate::functions::{self, sha256_hex, Run};
@@ -110,9 +110,9 @@ fn result_of_error(path: &str, e: &AppError) -> Value {
 }
 
 /// A call that ran and failed. A failure the function did not mean (arguments a validator refused, a
-/// bug, an outage) is also kept in the app's own error reports. TS: server/handler.ts:120
-fn failed(app: &App, path: &str, e: &AppError) -> Done {
-    if matches!(e, AppError::BadArgs(_) | AppError::Internal(_)) {
+/// bug, an outage) is also kept in the app's own error reports, when `report`. TS: server/handler.ts:120
+fn failed(app: &App, report: bool, path: &str, e: &AppError) -> Done {
+    if report && matches!(e, AppError::BadArgs(_) | AppError::Internal(_)) {
         functions::client_errors::report_server_error(app, path, e);
     }
     Done::Failed(result_of_error(path, e))
@@ -139,8 +139,10 @@ enum Done {
     Failed(Value),
 }
 
-/// A call is checked in the handler's order: its shape, then the function, then its `opId`.
-fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
+/// A call is checked in the handler's order: its shape, then the function, then its `opId`. Only a
+/// call from the person this app is for is kept in the error reports (`report`): one with no sign-in
+/// could fill them, and push out the reports kept so far.
+fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
     let kind = call["kind"].as_str().unwrap_or_default();
     let Some(path) = call["path"].as_str().filter(|_| matches!(kind, "query" | "mutation" | "action")) else {
         return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL }));
@@ -160,8 +162,8 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
     match f {
         Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
             Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
-            Ok((Err(e), _)) => failed(app, path, &e),
-            Err(e) => failed(app, path, &AppError::Internal(e)),
+            Ok((Err(e), _)) => failed(app, report, path, &e),
+            Err(e) => failed(app, report, path, &AppError::Internal(e)),
         },
         Run::Mutation(m) => {
             let owner = &caller.token_identifier;
@@ -184,7 +186,7 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
                     // The receipt holds the scopes so a replay can tell the writer what changed.
                     Done::Mutation(v, writes)
                 }
-                Err(e) => failed(app, path, &app_error(e)),
+                Err(e) => failed(app, report, path, &app_error(e)),
             }
         }
         // Answered as a mutation is: its value, and what its mutations wrote. TS: server/handler.ts:117
@@ -192,7 +194,7 @@ fn run_call(app: &App, caller: &Identity, call: &Value) -> Done {
             let actx = ActionCtx::new(app, Some(caller));
             match a(&actx, args) {
                 Ok(v) => Done::Action(v, actx.writes()),
-                Err(e) => failed(app, path, &e),
+                Err(e) => failed(app, report, path, &e),
             }
         }
     }
@@ -275,19 +277,20 @@ pub(crate) fn topic_access(ctx: &Ctx, r: &Read) -> AppResult<Option<TopicAccess>
 }
 
 /// The access of an agent key (a device's key as the agent kit sends it, or a workspace API key):
-/// the workspace it belongs to while it is not revoked, and no user, so it hears no person's own
-/// topics. None for a key no row has. TS: runtime.ts:421 agentTopicAccess
+/// the workspace it belongs to, and no user, so it hears no person's own topics. None for a key the
+/// agent API would refuse. TS: runtime.ts:421 agentTopicAccess, which asks only that the key is not
+/// revoked; here a workspace API key that has expired, or a key whose workspace is being deleted, is
+/// refused too (keys.ts keyFor), so it cannot go on listening once its calls are refused.
 pub(crate) fn agent_topic_access(r: &Read, token: &str) -> AppResult<Option<TopicAccess>> {
     if token.is_empty() {
         return Ok(None);
     }
-    // `tokenHash = $1 and coalesce(revoked, false) = false limit 1`
-    let keys = crate::access::take(
-        r.scan(Table::ApiKeys, &[("tokenHash", json!(sha256_hex(token)))], Order::Asc, None)?,
-        1,
-        |k| k.get("revoked") != Some(&Value::Bool(true)),
-    );
-    let workspace = keys.first().and_then(|k| k.get("workspaceId")).and_then(Value::as_str).filter(|w| !w.is_empty());
+    let key = match functions::live_key(r, &sha256_hex(token)) {
+        Ok(key) => key,
+        Err(AppError::Internal(e)) => return Err(AppError::Internal(e)),
+        Err(_) => None,
+    };
+    let workspace = key.as_ref().and_then(|k| k.get("workspaceId")).and_then(Value::as_str).filter(|w| !w.is_empty());
     Ok(workspace.map(|w| TopicAccess { user: None, workspaces: BTreeMap::from([(w.to_owned(), true)]) }))
 }
 
@@ -310,6 +313,7 @@ async fn run_calls(
     app: &Arc<App>,
     caller: Arc<Identity>,
     calls: Vec<Value>,
+    report: bool,
     skip: impl Fn(&Value) -> Option<Done>,
 ) -> Vec<Done> {
     let tasks: Vec<_> = calls
@@ -317,7 +321,7 @@ async fn run_calls(
         .map(|call| {
             let skipped = skip(&call);
             let (app, caller) = (app.clone(), caller.clone());
-            tokio::task::spawn_blocking(move || skipped.unwrap_or_else(|| run_call(&app, &caller, &call)))
+            tokio::task::spawn_blocking(move || skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report)))
         })
         .collect();
     let mut done = Vec::with_capacity(tasks.len());
@@ -334,7 +338,7 @@ async fn run_calls(
 /// anyone else.
 pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> Value {
     let caller = Arc::new(caller);
-    let done = run_calls(&app, caller.clone(), calls_of(&body), |_| None).await;
+    let done = run_calls(&app, caller.clone(), calls_of(&body), true, |_| None).await;
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         // Topics are handed out after every call has run, against the caller's memberships as they
@@ -361,7 +365,7 @@ pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Value {
     let keys: Vec<Option<String>> =
         calls.iter().map(|c| c["args"]["token"].as_str().filter(|_| is_agent_live(c)).map(str::to_owned)).collect();
     let refuse = |c: &Value| (!is_agent_live(c)).then(|| Done::Failed(AppError::Unauthenticated.to_result()));
-    let done = run_calls(&app, Arc::new(nobody()), calls, refuse).await;
+    let done = run_calls(&app, Arc::new(nobody()), calls, false, refuse).await;
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         answer(&app2, done, |r, i| {
