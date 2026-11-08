@@ -1,7 +1,6 @@
 //! Likely duplicates of an issue (KOB-126): open issues of the same project whose titles share most of
 //! their words. A port of hub/convex/lib/duplicates.ts's titles and likeness, with the order
-//! issues:duplicateChoices gives its choices. Its `openTitles` and `duplicatesOf`, which only the
-//! agent API's filing uses, are not here yet.
+//! issues:duplicateChoices gives its choices, and openTitles and duplicatesOf check agent filings.
 //!
 //! Characters are classed as JavaScript classes them: `toLowerCase`, then NFKD (ICU4X's data, as V8
 //! uses ICU's), then letters and numbers by their Unicode general category. `cases.json`
@@ -9,11 +8,18 @@
 
 use std::collections::BTreeSet;
 
+use krnl_core::{AppResult, Table};
+use krnl_store::{Doc, Index, Order, Read};
+use serde_json::json;
+
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use icu_properties::CodePointMapData;
 
+use super::issues::key_of;
 use super::js::js_len;
+use super::str_of;
+use crate::access::{take, Access, Feature, Level, Place};
 
 /// Words too common to say two titles are about the same thing. TS: lib/duplicates.ts:8
 const COMMON: [&str; 27] = [
@@ -23,6 +29,58 @@ const COMMON: [&str; 27] = [
 
 /// Titles this alike are reported as likely duplicates. TS: lib/duplicates.ts:38
 pub const LIKELY: f64 = 0.6;
+
+const OPEN: [&str; 5] = ["triage", "backlog", "todo", "in_progress", "in_review"];
+const READ_MAX: usize = 2000;
+
+/// An open issue ready to compare with a filing. TS: lib/duplicates.ts:43
+pub(crate) struct Candidate {
+    pub id: String,
+    pub key: String,
+    pub title: String,
+    pub words: BTreeSet<String>,
+}
+
+/// A project's open issues the agent may view, in status and rank order.
+// TS: hub/convex/lib/duplicates.ts:46 (openTitles)
+pub(crate) fn open_titles(r: &Read, ac: &Access, project: &Doc) -> AppResult<Vec<Candidate>> {
+    let mut out = Vec::new();
+    let mut read = 0;
+    for status in OPEN {
+        let range = Index::get(Table::Issues, "by_projectId_and_status_and_rank")?
+            .eq("projectId", json!(str_of(project, "_id")))
+            .eq("status", json!(status));
+        for issue in take(r.walk(&range, Order::Asc, None)?, READ_MAX + 1 - read, |_| true) {
+            read += 1;
+            if read > READ_MAX {
+                return Ok(out);
+            }
+            if ac.can(&Place::of(&issue), Feature::Issues, Level::View)? {
+                out.push(Candidate {
+                    id: str_of(&issue, "_id").to_owned(),
+                    key: key_of(project, &issue),
+                    title: str_of(&issue, "title").to_owned(),
+                    words: words_of(str_of(&issue, "title")),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// At most three likely duplicates, with equal scores kept in candidate order.
+// TS: hub/convex/lib/duplicates.ts:67 (duplicatesOf)
+pub(crate) fn duplicates_of<'a>(title: &str, candidates: &'a [Candidate], skip: Option<&str>) -> Vec<&'a Candidate> {
+    let words = words_of(title);
+    let mut scored: Vec<_> = candidates
+        .iter()
+        .filter(|c| Some(c.id.as_str()) != skip)
+        .map(|c| (c, likeness(&words, &c.words)))
+        .filter(|(_, score)| *score >= LIKELY)
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.into_iter().take(3).map(|(c, _)| c).collect()
+}
 
 /// JavaScript's `\s`: Unicode's white space without U+0085, and U+FEFF (as `js_trim`).
 fn js_space(c: char) -> bool {
