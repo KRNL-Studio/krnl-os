@@ -229,16 +229,24 @@ impl Runner {
             }
             let wait = if !backoff.is_zero() {
                 backoff
-            } else if link.is_some() {
+            } else if link.as_ref().is_some_and(super::Live::is_open) {
                 HEARTBEAT
             } else if self.active() > 0 {
                 self.timing.poll
             } else {
                 self.timing.idle_poll
             };
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.wake.notified() => {}
+            // A wake ends the wait, but not an error's backoff: a watch that keeps failing while the
+            // hub does would otherwise poll it as often as the watch fails. stop() still ends it.
+            let until = tokio::time::Instant::now() + wait;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => break,
+                    _ = self.wake.notified() => {}
+                }
+                if backoff.is_zero() || self.stopping() {
+                    break;
+                }
             }
         }
     }

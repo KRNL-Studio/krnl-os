@@ -9,6 +9,8 @@
 //! the runner polls instead.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -60,10 +62,11 @@ enum Say {
     },
 }
 
-/// A live connection. Dropping it closes the socket (TS: `close()`).
+/// A live connection. Dropping it closes the socket and stops every query it has out (TS: `close()`).
 pub struct Live {
     say: mpsc::UnboundedSender<Say>,
     task: tokio::task::JoinHandle<()>,
+    open: Arc<AtomicBool>,
 }
 
 impl Drop for Live {
@@ -166,8 +169,10 @@ impl Live {
     /// there, saying why. TS: atlas-live.mjs live
     pub async fn start(hub: &Hub) -> Option<Live> {
         let base = hub.cfg.url.trim_end_matches('/').to_owned();
-        // As the agent API's calls: no proxy from the environment, and the key goes nowhere else.
-        let client = reqwest::Client::builder().no_proxy().build().ok()?;
+        let https = base.starts_with("https:");
+        // As the agent API's calls: no proxy from the environment. Nor a redirect, which would send
+        // the key in a query's arguments on to wherever it pointed (TS's fetch follows it; KOB-505).
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
         let http = Http { base, key: hub.cfg.key.clone(), client };
         let config = async {
             let res = http
@@ -192,6 +197,12 @@ impl Live {
             tracing::info!("this KRNL OS server has no live updates; polling instead");
             return None;
         };
+        // The pass goes in the socket's frames: not in the clear to a server reached over https
+        // (TS connects to whatever it is told; KOB-505).
+        if https && !(url.starts_with("https:") || url.starts_with("wss:")) {
+            tracing::info!("this KRNL OS server's live updates are not over https; polling instead");
+            return None;
+        }
         let pass = match http.pass().await {
             Ok(pass) => pass,
             Err(e) => {
@@ -205,7 +216,10 @@ impl Live {
             uri_component(key)
         );
         let (say, heard) = mpsc::unbounded_channel();
+        let open = Arc::new(AtomicBool::new(false));
         let conn = Connection {
+            open: open.clone(),
+            opened_at: None,
             http,
             url: socket_url,
             pass: Some(pass),
@@ -218,7 +232,12 @@ impl Live {
             reconnect_at: Some(Instant::now()),
         };
         let task = tokio::spawn(conn.run(heard));
-        Some(Live { say, task })
+        Some(Live { say, task, open })
+    }
+
+    /// Whether the socket is open now. While it is not, a change would not be heard.
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
     }
 
     /// Calls `on_update` with every new result of the query, and `on_error` with each failure.
@@ -250,6 +269,8 @@ struct Watch {
     again: bool,
     failures: u32,
     retry_at: Option<Instant>,
+    /// The query out now, stopped if the connection is dropped.
+    asking: Option<tokio::task::AbortHandle>,
 }
 
 impl Watch {
@@ -260,6 +281,10 @@ impl Watch {
 
 /// The connection's task: the socket, the topics joined, and the watches.
 struct Connection {
+    /// Whether the socket is open, for `Live::is_open`.
+    open: Arc<AtomicBool>,
+    /// When the socket opened.
+    opened_at: Option<Instant>,
     http: Http,
     url: String,
     pass: Option<Pass>,
@@ -274,6 +299,16 @@ struct Connection {
     reconnect_at: Option<Instant>,
 }
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        for w in &self.watches {
+            if let Some(q) = &w.asking {
+                q.abort();
+            }
+        }
+    }
+}
+
 impl Connection {
     async fn run(mut self, mut heard: mpsc::UnboundedReceiver<Say>) {
         let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
@@ -283,7 +318,7 @@ impl Connection {
             tokio::select! {
                 said = heard.recv() => match said {
                     Some(Say::Watch { name, args, on_update, on_error }) => {
-                        self.watches.push(Watch { name, args, on_update, on_error, deps: Vec::new(), running: false, again: false, failures: 0, retry_at: None });
+                        self.watches.push(Watch { name, args, on_update, on_error, deps: Vec::new(), running: false, again: false, failures: 0, retry_at: None, asking: None });
                         self.refresh(self.watches.len() - 1);
                     }
                     Some(Say::Answered { watch, result }) => self.answered(watch, result).await,
@@ -327,7 +362,8 @@ impl Connection {
         };
         self.ws = Some(ws);
         self.reconnect_at = None;
-        self.backoff = RECONNECT_FIRST;
+        self.opened_at = Some(Instant::now());
+        self.open.store(true, Ordering::Relaxed);
         self.renew(true).await;
         let topics: Vec<String> = self.topics.keys().cloned().collect();
         for t in topics {
@@ -339,8 +375,14 @@ impl Connection {
         true
     }
 
-    /// TS: onclose. Connect again after the backoff, which doubles up to a minute.
+    /// TS: onclose. Connect again after the backoff, which doubles up to a minute. It starts again
+    /// from a second only once a socket has stayed open a minute, so a server that takes the socket
+    /// and drops it at once is not asked every second (TS starts again on every open).
     fn closed(&mut self) {
+        if self.opened_at.take().is_some_and(|at| at.elapsed() >= RECONNECT_MAX) {
+            self.backoff = RECONNECT_FIRST;
+        }
+        self.open.store(false, Ordering::Relaxed);
         self.ws = None;
         self.reconnect_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(RECONNECT_MAX);
@@ -421,10 +463,11 @@ impl Connection {
         w.running = true;
         w.again = false;
         let (http, name, args, say) = (self.http.clone(), w.name.clone(), w.args.clone(), self.say.clone());
-        tokio::spawn(async move {
+        let asking = tokio::spawn(async move {
             let result = http.rpc(&name, &args).await;
             let _ = say.send(Say::Answered { watch: i, result });
         });
+        w.asking = Some(asking.abort_handle());
     }
 
     /// A query's answer: its new topics are joined before the old ones are left, so nothing is
@@ -453,6 +496,7 @@ impl Connection {
         }
         let w = &mut self.watches[i];
         w.running = false;
+        w.asking = None;
         if w.again {
             self.refresh(i);
         }
@@ -520,6 +564,7 @@ mod tests {
             again: false,
             failures: 0,
             retry_at: None,
+            asking: None,
         };
         assert!(w.hears("atlas-wA-x", &["runs".into()]));
         assert!(!w.hears("atlas-wA-x", &["messages".into()]));

@@ -38,7 +38,8 @@ base64.workspace = true
 tar = "0.4"
 flate2 = "1"
 # The runner's live subscription (src/runner/live.rs): Phoenix over a websocket, as atlas-live.mjs.
-tokio-tungstenite.workspace = true
+# wss:// for a hosted KRNL OS, with the same roots as reqwest's rustls (ring is installed by api.rs).
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 futures-util.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
