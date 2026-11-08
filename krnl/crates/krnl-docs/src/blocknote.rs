@@ -3,7 +3,7 @@
 //! fence. Regular expressions are today's, with JavaScript's `\s`, `\d` and `\b`; the ones with a
 //! lookahead (which Rust's regex has not) are written out by hand.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use krnl_core::{AppError, AppResult};
@@ -453,9 +453,9 @@ fn dismantle(root: Node) {
     }
 }
 
-/// How many footnotes a page may have for their images' captions to be restored: each call
-/// added for them is looked up among them all.
-const MAX_RESTORED_NOTES: usize = 1_000;
+/// How many lookups of a footnote call among the footnotes (calls times footnotes) the HTML may
+/// need for captions to be restored: markdown-rs looks each call up in turn.
+const MAX_NOTE_LOOKUPS: usize = 1_000_000;
 
 /// An image's caption with the captions of the images inside it. remark's caption is the text of
 /// the image's label with each image in it by its own caption (mdast-util-to-string), so
@@ -465,15 +465,17 @@ const MAX_RESTORED_NOTES: usize = 1_000;
 /// `<img>`. The HTML lists the page's images in page order, then the footnotes' at the end, in the
 /// order they are first called: a call to each footnote ahead of the text puts them in the order
 /// they are written, which the footnotes' ids then confirm. Each `<img>` must also show the
-/// address of the image it is matched with. Where the order could still differ (a footnote inside
-/// another, or a label a call might not read as one) or the counts or addresses do (two footnotes
-/// with one label, a table row's extra cell), that part is left as markdown-rs reads it.
+/// address of the image it is matched with, and a caption only replaces one it holds all of, in
+/// order. Where the order could still differ (a footnote inside another, a label a call might not
+/// read as one, two labels with one id) or the counts or addresses do (two footnotes with one
+/// label, a table row's extra cell), that part is left as markdown-rs reads it.
 /// TS: lib/blocknote.ts:161 (`only.alt`, from mdast-util-from-markdown's `resume`)
 fn restore_nested_captions(tree: &mut Node, source: &str) {
     let mut page = Vec::new();
     let mut notes = Vec::new();
     let mut notes_named = Vec::new();
     let mut notes_in_order = true;
+    let mut calls_written = 0;
     // Each definition's address, the first of a label as both readers take it.
     let mut addresses: HashMap<String, String> = HashMap::new();
     let mut stack = vec![(tree, false)];
@@ -490,8 +492,10 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
             Node::Definition(d) => {
                 addresses.entry(d.identifier.clone()).or_insert_with(|| d.url.clone());
             }
+            Node::FootnoteReference(_) => calls_written += 1,
             Node::FootnoteDefinition(d) => {
-                let plain = |c: char| !c.is_whitespace() && !matches!(c, '[' | ']' | '\\');
+                // Code and HTML are read before calls, so a backtick or `<` could join two calls.
+                let plain = |c: char| !c.is_whitespace() && !matches!(c, '[' | ']' | '\\' | '`' | '<');
                 notes_in_order &= !in_note && !d.identifier.is_empty() && d.identifier.chars().all(plain);
                 notes_named.push(d.identifier.clone());
             }
@@ -506,7 +510,17 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
     if !page.iter().chain(&notes).any(|n| nested(n)) {
         return;
     }
-    if !notes_in_order || notes_named.len() > MAX_RESTORED_NOTES || !notes.iter().any(|n| nested(n)) {
+    let lookups = |calls: usize| calls.saturating_mul(notes_named.len());
+    if lookups(calls_written) > MAX_NOTE_LOOKUPS {
+        return;
+    }
+    let wanted: Vec<String> = notes_named.iter().map(|id| markdown::sanitize(&id.to_lowercase())).collect();
+    let distinct = wanted.iter().collect::<HashSet<_>>().len() == wanted.len();
+    if !notes_in_order
+        || !distinct
+        || lookups(calls_written + notes_named.len()) > MAX_NOTE_LOOKUPS
+        || !notes.iter().any(|n| nested(n))
+    {
         notes.clear();
         notes_named.clear();
     }
@@ -535,7 +549,6 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         .filter_map(|li| li.split_once('"'))
         .map(|(id, _)| id)
         .collect();
-    let wanted: Vec<String> = notes_named.iter().map(|id| markdown::sanitize(&id.to_lowercase())).collect();
     if listed != wanted {
         notes.clear();
     }
@@ -561,6 +574,16 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
         for (node, (_, caption)) in images.into_iter().zip(shown) {
             let Some(caption) = caption.filter(|_| nested(node)) else { continue };
             let caption = unmarked(&caption, mark);
+            let read = match &*node {
+                Node::Image(i) => &i.alt,
+                Node::ImageReference(r) => &r.alt,
+                _ => continue,
+            };
+            // The HTML's caption adds the inner images' captions to markdown-rs's; one that would
+            // lose any of its text (a line ending in code, read as a space) is not taken.
+            if !holds_in_order(&caption, read) {
+                continue;
+            }
             match node {
                 Node::Image(i) => i.alt = caption,
                 Node::ImageReference(r) => r.alt = caption,
@@ -570,17 +593,17 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
     }
 }
 
-/// Whether an image's label may hold another image: it has more `![` than its address and title.
+/// Whether an image's label may hold another image: `![` after its own.
 fn nested_image(node: &Node, source: &str) -> bool {
-    let Some(written) = node.position().and_then(|p| source.get(p.start.offset + 2..p.end.offset)) else {
-        return false;
-    };
-    let count = |s: &str| s.matches("![").count();
-    let outside = match node {
-        Node::Image(i) => count(&i.url) + i.title.as_deref().map_or(0, count),
-        _ => 0,
-    };
-    count(written) > outside
+    node.position()
+        .and_then(|p| source.get(p.start.offset + 2..p.end.offset))
+        .is_some_and(|written| written.contains("!["))
+}
+
+/// Whether `whole` has every character of `part`, in order.
+fn holds_in_order(whole: &str, part: &str) -> bool {
+    let mut whole = whole.chars();
+    part.chars().all(|c| whole.any(|w| w == c))
 }
 
 /// An image's address as markdown-rs's HTML writes it in `src`: encoded, and left out when its
