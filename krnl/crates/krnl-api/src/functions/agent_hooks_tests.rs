@@ -1,8 +1,6 @@
 //! lib/agentHooks.ts `onAgentAddressed`, as messages and issues reach it: the cases of agentRuns.test.ts and
-//! runLimits.test.ts where a mention, a comment or an assignment puts an agent to work.
-//!
-//! Not ported: agentRuns.test.ts:51, a hand-off from a run, which an agent makes with the agent API's
-//! `summon` action. That action is not on the core yet (agent_api `actions!`, runner_tests.rs).
+//! runLimits.test.ts where a mention, a comment or an assignment puts an agent to work, and a hand-off a
+//! run makes with the agent API's `summon`.
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::Table;
@@ -10,6 +8,7 @@ use krnl_store::{Doc, Order, Read};
 use serde_json::{json, Value};
 
 use super::agent_api::tests::{Studio, World};
+use super::agent_dispatch::Reply;
 use crate::access::Perms;
 use crate::functions::chat::{post_message, Kind, PostArgs};
 use crate::functions::keys::sha256;
@@ -120,6 +119,51 @@ impl Runs {
 
 fn id(d: &Doc) -> &str {
     d["_id"].as_str().unwrap()
+}
+
+// TS: hub/convex/agentRuns.test.ts:51
+#[test]
+fn a_hand_off_from_a_run_stays_inside_the_folders_the_run_is_in() {
+    let x = Runs::new("hooks-hand-off");
+    let scout = x.w.member(&x.s, SCOUT);
+    let admin = x.w.ui("folders:create", json!({ "projectId": x.res, "name": "Admin" })).as_str().unwrap().to_owned();
+    x.w.ui("folders:setAccess", json!({ "folderId": admin, "members": [x.lead] }));
+    let channel = x.w.ui(
+        "channels:create",
+        json!({ "workspaceId": x.s.ws, "projectId": x.res, "folderId": admin, "name": "admin" }),
+    );
+    x.send(json!({ "channelId": channel, "body": format!("<@{}> the salary bands are in the sheet", x.lead) }));
+    let run = x.last_run(&x.lead);
+    let token = sha256(&x.claim(&run));
+    let ask = json!({ "to": SCOUT, "prompt": "Summarise the salary bands" });
+
+    // scout is not in Admin, so lead cannot hand it work from there.
+    match x.w.dispatch(&token, "", "summon", ask.clone()) {
+        Reply::Refused { code, status, .. } => assert_eq!((code.as_str(), status), ("forbidden", 403)),
+        other => panic!("{other:?}"),
+    }
+    assert!(x.runs_of(&scout).is_empty());
+
+    // Let in, scout gets the run, filed where lead's run is, so it reports nowhere wider.
+    x.w.ui("folders:setAccess", json!({ "folderId": admin, "members": [x.lead, scout] }));
+    match x.w.dispatch(&token, "", "summon", ask) {
+        Reply::Result(v) => assert!(v["run"].is_string(), "{v}"),
+        other => panic!("{other:?}"),
+    }
+    let handed = x.last_run(&scout);
+    assert_eq!((&handed["channelId"], &handed["threadId"]), (&channel, &run["threadId"]));
+
+    // A refusal summon answers as a result reaches the agent as a refusal, with its status: a run three
+    // hand-offs deep may not hand on again. TS: hub/convex/agentDispatch.ts:120
+    x.w.patch(Table::Runs, id(&run), json!({ "depth": 3 }));
+    match x.w.dispatch(&token, "", "summon", json!({ "to": SCOUT, "prompt": "Once more" })) {
+        Reply::Refused { code, message, status, .. } => {
+            assert_eq!((code.as_str(), status), ("forbidden", 403));
+            assert!(message.starts_with("This chain of agents has handed off 3 times."), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(x.runs_of(&scout).len(), 1);
 }
 
 // TS: hub/convex/agentRuns.test.ts:71

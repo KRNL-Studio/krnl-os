@@ -1,5 +1,6 @@
 //! The agent API's writes about work in hand (agentApi.ts:1454 done, :1479 post, :1818 issue_update,
-//! :2008 issue_comment): what a run or a session uses to answer, take an issue, report and finish.
+//! :2008 issue_comment, :2130 summon): what a run or a session uses to answer, take an issue, report,
+//! hand work on and finish.
 //!
 //! Who may write where is the access model's answer, as for the reads: `access` already narrows a run
 //! to the folders its starters can see, and a device key to the starters of someone else's runs held
@@ -12,7 +13,7 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Map, Value};
 
-use super::args::{flag, given, issue_ref, need, optional_ref, shown, status_arg, str, Args, TEXT_MAX};
+use super::args::{flag, given, issue_ref, need, need_max, optional_ref, shown, status_arg, str, Args, TEXT_MAX};
 use super::caller::{set_status, Status};
 use super::names::{decide, issue_for, member_for, project_for};
 use super::shapes::{after_merge, issue_out, key_text};
@@ -27,7 +28,7 @@ use crate::functions::issues::{
     comment_on, move_issue_for, update_issue, valid_priority_of, UpdateIssueArgs, REVIEW_BLOCKING, REVIEW_MAX_ROUNDS,
 };
 use crate::functions::js::{js_len, js_number, js_number_text, truthy};
-use crate::functions::runs::default_channel;
+use crate::functions::runs::{self, default_channel, SummonArgs};
 use crate::functions::work_queue::claim_work;
 use crate::functions::work_queue_state::open_queue_job;
 use crate::functions::{fields, now_ms, str_of};
@@ -559,6 +560,40 @@ pub fn issue_comment(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> 
     let body = link_mentions(r, me, need(a, "text")?)?;
     comment_on(ctx, w, me, id(&i), &body)?;
     Ok(plain(json!({ "ok": true })))
+}
+
+/// Hand work to another agent: a run of it, about an issue or a project. From a run, the hand-off stays
+/// inside the run's folders (runs.rs `summon`). A refusal that wrote on the way (a notice to the device's
+/// owner, say) is answered as `{ error }`, which the dispatcher turns into its status.
+/// TS: agentApi.ts:2130
+pub fn summon(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let r: &Read = w;
+    let agent = member_for(r, me, Some(need_max(a, "to", 60)?))?;
+    let Some(agent) = agent.filter(|m| str_of(m, "kind") == "agent") else {
+        return Err(bad("You can only summon an agent"));
+    };
+    let issue = match str(a, "issue", TEXT_MAX)? {
+        Some(asked) => Some(issue_for(r, &access(ctx, r, me), me, asked)?),
+        None => None,
+    };
+    let project = project_for(ctx, r, me, str(a, "project", TEXT_MAX)?)?;
+    let project_id = match (&project, &issue) {
+        (Some(p), _) => Some(id(p).to_owned()),
+        (None, Some(i)) => Some(str_of(i, "projectId").to_owned()),
+        (None, None) => None,
+    };
+    let asked = SummonArgs {
+        agent_id: id(&agent).to_owned(),
+        prompt: need(a, "prompt")?.to_owned(),
+        issue_id: issue.as_ref().map(|i| id(i).to_owned()),
+        project_id,
+        cwd: str(a, "cwd", 500)?.map(str::to_owned),
+        ..SummonArgs::default()
+    };
+    Ok(plain(match runs::summon(ctx, w, me, &asked)? {
+        Ok(run) => json!({ "run": run }),
+        Err(refused) => json!({ "error": { "code": refused.code, "message": refused.message } }),
+    }))
 }
 
 #[cfg(test)]

@@ -305,9 +305,16 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         Ok(topics) => app.hub.changed(&topics),
         Err(e) => tracing::error!("agent API: announcing {action}: {e:#}"),
     }
-    // `summon` answers its own refusal as a result (agentDispatch.ts:120); it is not ported yet, so
-    // nothing reaches here from it.
-    Ok(Reply::Result(value.into_inner()))
+    // `summon` answers a refusal that wrote on the way as a result, which is still a refusal to the agent.
+    // TS: agentDispatch.ts:120
+    let value = value.into_inner();
+    if action == "summon" {
+        if let Some(e) = value.get("error") {
+            let code = e["code"].as_str().unwrap_or_default();
+            return Ok(refused(code, e["message"].as_str().unwrap_or_default(), agent_status(code)));
+        }
+    }
+    Ok(Reply::Result(value))
 }
 
 /// Dispatch on a blocking thread.
