@@ -800,7 +800,12 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                 pick(a.get("template"))?["_id"].as_str().unwrap_or_default(),
             )?;
             let copy = w.get(Table::DatabaseTemplates, &copy_id)?.expect("copy");
-            return Ok(json!({"id":copy_id,"name":copy["name"],"pageId":copy["pageId"]}));
+            // TS answers copy.pageId, which JSON leaves out when the template has no page.
+            let mut out = json!({"id":copy_id,"name":copy["name"]});
+            if let Some(page) = copy.get("pageId") {
+                out["pageId"] = page.clone();
+            }
+            return Ok(out);
         }
         if action == "db_template_delete" {
             templates::remove_template_for(
