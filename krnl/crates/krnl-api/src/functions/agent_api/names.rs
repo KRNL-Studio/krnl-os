@@ -7,11 +7,13 @@ use std::collections::HashMap;
 use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read};
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
 
 use crate::access::{current_members, folder_path, visible_folder, visible_project_ids, Access, Feature, Level, Place};
-use crate::functions::js::{js_number, js_trim, truthy};
+use crate::functions::colors::pick_color;
+use crate::functions::js::{js_number, js_slice, js_trim, truthy};
+use crate::functions::project_keys::{insert_project, projects_with_key, NewProject};
 use crate::functions::str_of;
 use crate::rpc::Ctx;
 
@@ -108,10 +110,14 @@ fn closest_project<'p>(projects: &[&'p Doc], r: &str) -> Option<&'p Doc> {
     best.map(|(p, _)| p)
 }
 
-/// The project an agent named, by id, name or key. Only project_add creates one: anywhere else a typo
-/// would make a stray project, so an unknown name is refused with the closest match. TS: agentApi.ts:443
-pub fn project_for(ctx: &Ctx, r: &Read, me: &Doc, reference: Option<&str>) -> AppResult<Option<Doc>> {
-    let Some(reference) = reference.filter(|s| !s.is_empty()) else { return Ok(None) };
+/// What a project reference names: a project the agent sees, or nothing, with the refusal that says so.
+enum Named {
+    Project(Doc),
+    Unknown(AppError),
+}
+
+/// TS: agentApi.ts:443 (projectFor, up to its create branch)
+fn named_project(ctx: &Ctx, r: &Read, me: &Doc, reference: &str) -> AppResult<Named> {
     let workspace = str_of(me, "workspaceId");
     let all = workspace_projects(r, workspace, 500)?;
     let visible = visible_project_ids(ctx, r, me)?;
@@ -132,12 +138,39 @@ pub fn project_for(ctx: &Ctx, r: &Read, me: &Doc, reference: Option<&str>) -> Ap
         if !visible.has(id(p)) {
             return Err(missing());
         }
-        return Ok(Some(p.clone()));
+        return Ok(Named::Project(p.clone()));
     }
     let near = closest_project(&seen, reference)
         .map(|n| format!("Did you mean \"{}\" ({})? ", str_of(n, "name"), str_of(n, "key")))
         .unwrap_or_default();
-    Err(fail("not_found", format!("No project \"{reference}\". {near}The projects tool lists them.")))
+    Ok(Named::Unknown(fail("not_found", format!("No project \"{reference}\". {near}The projects tool lists them."))))
+}
+
+/// The project an agent named, by id, name or key. Only project_add creates one: anywhere else a typo
+/// would make a stray project, so an unknown name is refused with the closest match. TS: agentApi.ts:443
+pub fn project_for(ctx: &Ctx, r: &Read, me: &Doc, reference: Option<&str>) -> AppResult<Option<Doc>> {
+    let Some(reference) = reference.filter(|s| !s.is_empty()) else { return Ok(None) };
+    match named_project(ctx, r, me, reference)? {
+        Named::Project(p) => Ok(Some(p)),
+        Named::Unknown(refusal) => Err(refusal),
+    }
+}
+
+/// `project_for`, where a name that names no project at all makes one when the call asks for it
+/// (issue_add's `create_project`). A project the agent cannot see is still refused, never made twice.
+/// TS: agentApi.ts:443 (projectFor with create)
+pub(super) fn project_or_new(ctx: &Ctx, w: &Write, me: &Doc, reference: &str, create: bool) -> AppResult<Doc> {
+    match named_project(ctx, w, me, reference)? {
+        Named::Project(p) => Ok(p),
+        Named::Unknown(refusal) if !create => Err(refusal),
+        Named::Unknown(_) => {
+            if str_of(me, "role") == "guest" {
+                return Err(fail("forbidden", "This agent cannot create projects"));
+            }
+            let name = js_slice(js_trim(reference), 80);
+            insert_project(w, str_of(me, "workspaceId"), name, pick_color(reference), NewProject::default())
+        }
+    }
 }
 
 /// The issue a project's number names. TS: lib/issueKeys.ts:6 issueAt
@@ -148,9 +181,14 @@ fn issue_at(r: &Read, project_id: &str, number: f64) -> AppResult<Option<Doc>> {
     if let Some(here) = decide(r.walk(&range, Order::Asc, None)?, 1).pop() {
         return Ok(Some(here));
     }
-    // TS then reads `issueMoves`, the numbers of issues that have moved to another project (KOB-52). Moving
-    // an issue between projects is not ported, so no issue here has moved and that table is empty.
-    Ok(None)
+    // Or the one that has since moved to another project (KOB-52). A project never gives a number out twice.
+    let moved = Index::get(Table::IssueMoves, "by_projectId_and_number")?
+        .eq("projectId", project_id)
+        .eq("number", js_number(number));
+    match decide(r.walk(&moved, Order::Asc, None)?, 1).pop() {
+        Some(m) => Ok(r.get(Table::Issues, str_of(&m, "issueId"))?),
+        None => Ok(None),
+    }
 }
 
 /// An issue in the agent's workspace, by id or key, whether or not it may see it. TS: agentApi.ts:497
@@ -171,11 +209,10 @@ pub fn find_issue(r: &Read, me: &Doc, reference: &str) -> AppResult<Option<Doc>>
     if !fits {
         return Ok(None);
     }
-    // A key the project has now. TS also takes one it used to have (`retiredKeys`, KOB-123), which only
-    // changing a project's key writes; that is not ported, so no project here has an old key.
+    // A key the project has now, or one it used to have (KOB-123): VAL-12 still names Vale's issue after it became VLE.
     let upper = key.to_uppercase();
     let projects = workspace_projects(r, workspace, 500)?;
-    let sharing: Vec<&Doc> = projects.iter().filter(|p| str_of(p, "key").to_uppercase() == upper).collect();
+    let sharing = projects_with_key(r, &projects, key)?;
     if sharing.len() > 1 {
         let names: Vec<&str> = sharing.iter().map(|p| str_of(p, "name")).collect();
         return Err(fail(

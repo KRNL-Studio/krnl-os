@@ -160,7 +160,7 @@ fn labels_of(issue: &Doc) -> Vec<&str> {
 }
 
 /// An issue's key in a project: `LAU-12`.
-fn key_of(project: &Doc, issue: &Doc) -> String {
+pub(crate) fn key_of(project: &Doc, issue: &Doc) -> String {
     format!(
         "{}-{}",
         str_of(project, "key"),
@@ -169,7 +169,7 @@ fn key_of(project: &Doc, issue: &Doc) -> String {
 }
 
 /// An issue's key, its project read for it (lib/subIssues.ts keyOf).
-fn key_of_issue(r: &Read, issue: &Doc) -> AppResult<String> {
+pub(crate) fn key_of_issue(r: &Read, issue: &Doc) -> AppResult<String> {
     let project = r.get(Table::Projects, str_of(issue, "projectId"))?;
     let mut key = key_of(project.as_ref().unwrap_or(&Doc::new()), issue);
     if project.is_none() {
@@ -944,6 +944,33 @@ fn recount_children(w: &Write, parent_id: Option<&str>) -> AppResult<()> {
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64);
     if n(&children, "done") != n(&had, "done") || n(&children, "total") != n(&had, "total") {
         w.patch(Table::Issues, id, fields(json!({ "children": children })))?;
+    }
+    Ok(())
+}
+
+/// Takes an issue out of its family: from its parent, and its children from it. For a move to another project and
+/// for deleting it. Each side's activity says so.
+// TS: hub/convex/lib/subIssues.ts:74 (leaveFamily)
+pub(crate) fn leave_family(w: &Write, issue: &Doc, by: &str, why: &str) -> AppResult<()> {
+    let key = key_of_issue(w, issue)?;
+    let issue_id = str_of(issue, "_id");
+    if let Some(parent_id) = opt_str(issue, "parentId") {
+        let parent = w.get(Table::Issues, parent_id)?;
+        w.patch(Table::Issues, issue_id, fields(json!({ "parentId": null })))?;
+        if let Some(parent) = parent {
+            let parent_id = str_of(&parent, "_id");
+            recount_children(w, Some(parent_id))?;
+            add_activity(w, parent_id, by, "change", &format!("removed sub-issue {key}: {why}"))?;
+        }
+    }
+    let kids = children_of(w, issue_id)?;
+    for c in &kids {
+        let child_id = str_of(c, "_id");
+        w.patch(Table::Issues, child_id, fields(json!({ "parentId": null })))?;
+        add_activity(w, child_id, by, "change", &format!("is no longer a sub-issue of {key}: {why}"))?;
+    }
+    if !kids.is_empty() {
+        w.patch(Table::Issues, issue_id, fields(json!({ "children": null })))?;
     }
     Ok(())
 }

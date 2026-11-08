@@ -23,9 +23,13 @@ impl Scope {
     /// fails to build here until someone decides which it is.
     pub fn of(table: Table) -> Option<Scope> {
         match table {
-            Table::Reviews | Table::Issues | Table::IssueActivity | Table::IssueDescriptions | Table::IssueViews | Table::RunIssues => {
-                Some(Scope::Issues)
-            }
+            Table::Issues
+            | Table::Reviews
+            | Table::IssueActivity
+            | Table::IssueDescriptions
+            | Table::IssueMoves
+            | Table::IssueViews
+            | Table::RunIssues => Some(Scope::Issues),
             Table::Channels | Table::Messages => Some(Scope::Chat),
             // Pages, their history and content, and databases, which live in pages.
             Table::DatabaseChanges
@@ -33,6 +37,7 @@ impl Scope {
             | Table::DatabaseConfirmations
             | Table::DatabaseRelationEdges
             | Table::DatabaseRows
+            | Table::DatabaseTemplates
             | Table::DatabaseViews
             | Table::Databases
             | Table::DocEdits

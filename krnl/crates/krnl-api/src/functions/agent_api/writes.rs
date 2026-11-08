@@ -58,7 +58,7 @@ pub(super) fn plain(v: Value) -> Visible<Value> {
 
 /// TS `bool`: a true or false a call may leave out. Null is refused, so a field sent empty never
 /// reads as its default. TS: agentApi.ts:153
-fn bool(a: &Args, k: &str) -> AppResult<Option<bool>> {
+pub(super) fn bool(a: &Args, k: &str) -> AppResult<Option<bool>> {
     match a.get(k) {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -75,7 +75,7 @@ pub(super) fn priority_arg(a: &Args) -> AppResult<Option<f64>> {
 }
 
 /// TS `labelsArg`. TS: agentApi.ts:146
-fn labels_arg(a: &Args) -> AppResult<Option<Vec<String>>> {
+pub(super) fn labels_arg(a: &Args) -> AppResult<Option<Vec<String>>> {
     match a.get("labels") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
