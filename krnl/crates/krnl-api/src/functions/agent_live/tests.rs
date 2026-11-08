@@ -432,14 +432,18 @@ fn runner_watch_takes_twenty_queued_runs_an_agent_and_fifty_cancelled_and_leaves
     let named = d.agent("Scout", json!({}));
     let gone = d.agent("Gone", json!({ "removed": true }));
     d.run(&gone, json!({}));
+    // Expired runs are left out before the 20 are counted.
+    for _ in 0..5 {
+        d.run(&d.host, json!({ "expiresAt": now_ms() - 1.0 }));
+    }
     let mine: Vec<String> = (0..21).map(|_| d.run(&d.host, json!({}))).collect();
-    let scout = d.run(&named, json!({}));
+    let scout = [d.run(&named, json!({})), d.run(&named, json!({}))];
     d.run(&d.host, json!({ "status": "cancelled", "deviceKeyId": d.key_id, "endedAt": 0 }));
     let cancelled: Vec<String> =
         (0..51).map(|_| d.run(&d.host, json!({ "status": "cancelled", "deviceKeyId": d.key_id }))).collect();
     let watch = d.watch();
-    let mut queued: Vec<&str> = mine[..20].iter().map(String::as_str).collect();
-    queued.push(&scout);
+    // 20 for each agent, not 20 or 21 in all.
+    let queued: Vec<&str> = mine[..20].iter().chain(&scout).map(String::as_str).collect();
     assert_eq!(queued_ids(&watch), queued);
     assert_eq!(watch["cancelled"], json!(cancelled[..50]));
 }
