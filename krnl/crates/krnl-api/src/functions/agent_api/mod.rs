@@ -11,6 +11,7 @@ mod bulk;
 mod caller;
 mod checklist;
 mod history;
+mod messages;
 pub(crate) mod names;
 mod reads;
 mod runner;
@@ -154,6 +155,10 @@ fn action_of(name: &str) -> Option<Action> {
         "post" => Action::Write(writes::post),
         "messages" => Action::Read(reads::messages),
         "thread" => Action::Read(reads::thread),
+        "delete_message" => Action::Write(messages::delete_message),
+        "resolve" => Action::Write(messages::resolve),
+        "mention_share" => Action::Write(messages::mention_share),
+        "message_edit" => Action::Write(messages::message_edit),
         "issues" => Action::Read(reads::issues),
         "issue" => Action::Read(reads::issue),
         "issue_update" => Action::Write(writes::issue_update),
@@ -286,6 +291,8 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
     Ok((viewer, me))
 }
 
+#[cfg(test)]
+mod messages_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
