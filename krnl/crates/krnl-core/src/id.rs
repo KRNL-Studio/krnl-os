@@ -81,11 +81,13 @@ tables! {
     Pairings = 10021 => "pairings",
     Projects = 10012 => "projects",
     RetiredKeys = 10290 => "retiredKeys",
+    Reviews = 10350 => "reviews",
     RoomCodes = 10013 => "roomCodes",
     RunIssues = 10271 => "runIssues",
     RunRefusals = 10101 => "runRefusals",
     Runs = 10014 => "runs",
     Users = 10016 => "users",
+    WorkingRules = 10330 => "workingRules",
     Workspaces = 10017 => "workspaces",
 }
 
