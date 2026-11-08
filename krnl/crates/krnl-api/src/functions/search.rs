@@ -5,6 +5,11 @@
 //!
 //! Boards: the store has no boards table until T7 (KOB-187), so no board can be on this device and none is found
 //! (TS: search.ts:79, at most 2000 active boards read by name). T7 adds them with the table.
+//! The same holds for rows still in importedRows (TS: knowledge.ts:500) and for database template pages
+//! (TS: lib/access.ts:570), which fail closed here until their tables come (KOB-500).
+//!
+//! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
+//! drops it, since a Rust string cannot hold half a character.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
