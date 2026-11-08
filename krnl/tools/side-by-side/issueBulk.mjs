@@ -1,9 +1,8 @@
-/* issueBulk: changing many issues at once and Undo (KOB-52), with the refusals. setup.mjs makes far, in the other
-   workspace, which is skipped as one the person cannot edit here. Parents go last, so a parent closes together with
-   its sub-issue. The background job (start, work, undoJob, job) and moving issues (move) are not ported yet, so they
-   are not called. */
+/* issueBulk: changing many issues at once and Undo (KOB-52), including background jobs (KOB-153).
+   Covers skipped issues, parents ordered last, caller-only progress and the refusals. Moving issues
+   (move) is not ported yet. */
 
-import { idOf, m, q } from './lib.mjs';
+import { by, idOf, jobs, m, q } from './lib.mjs';
 
 /** issueBulk:update in the first workspace. */
 const update = (args, keep, pick) => m('issueBulk:update', (s) => ({ workspaceId: s.ws, ...args(s) }), keep, pick);
@@ -49,4 +48,14 @@ export default [
   update((s) => ({ issueIds: [s.b1], priority: 9 })),
   undo((s) => [{ issueId: s.b1, before: { status: 'nope', priority: 0, assigneeId: null, dueDate: null, labels: [] }, after: { status: 'todo', priority: 0, assigneeId: null, dueDate: null, labels: [] }, seen: 0 }]),
   undo((s) => [{ issueId: s.b1, before: { status: 'todo', priority: 0, labels: [] }, after: { status: 'todo', priority: 1, assigneeId: null, dueDate: null, labels: [] }, seen: 0 }]),
+
+  // A background change and its Undo, after each has finished its scheduled work.
+  m('issueBulk:start', (s) => ({ workspaceId: s.ws, issueIds: [s.b1, s.b2], priority: 3 }), 'bulkJob'),
+  jobs(),
+  q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkJob })),
+  m('issueBulk:undoJob', (s) => ({ workspaceId: s.ws, jobId: s.bulkJob }), 'bulkUndoJob'),
+  jobs(),
+  q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkUndoJob })),
+  m('issueBulk:start', (s) => ({ workspaceId: s.ws, issueIds: [s.b1, s.b2] })),
+  by('bea', q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkJob }))),
 ];

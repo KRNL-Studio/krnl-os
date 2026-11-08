@@ -1,6 +1,6 @@
 //! hub/convex/issueBulk.test.ts's cases for changing many issues at once and Undo (KOB-52), and the agent API's
-//! issue_update with ids and issue_undo (agentDecisions.test.ts, triage.test.ts). The background job (start, work,
-//! undoJob) and moving issues are not ported yet, so their cases are not here.
+//! issue_update with ids and issue_undo (agentDecisions.test.ts, triage.test.ts), including background jobs
+//! (KOB-153). Moving issues is not ported yet.
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::Table;
@@ -674,5 +674,255 @@ fn with_triage_on_no_agent_moves_another_agents_findings_out_of_it_in_bulk() {
     for (s, key) in skipped.iter().zip(&findings) {
         assert_eq!(s["issue"], json!(key));
         assert!(s["reason"].as_str().unwrap().contains("is waiting for triage"), "{s}");
+    }
+}
+
+impl Bulk {
+    // TS: hub/convex/issueBulk.test.ts:877 (many)
+    fn many(&self, n: u32, folders: &[Option<&str>]) -> Vec<String> {
+        let ids = self.copies(&self.file("Seed"), n, |i| format!("Item {i}"));
+        self.w
+            .app
+            .store
+            .write(|w| {
+                for (i, id) in ids.iter().enumerate().skip(1) {
+                    w.patch(Table::Issues, id, fields(json!({ "folderId": folders[(i + 1) % folders.len()] })))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        ids
+    }
+
+    fn start(&self, mut a: Value) -> String {
+        a["workspaceId"] = json!(self.s.ws);
+        self.w.ui("issueBulk:start", a).as_str().unwrap().to_owned()
+    }
+
+    fn progress(&self, id: &str) -> Value {
+        self.w.ui("issueBulk:job", json!({ "workspaceId": self.s.ws, "jobId": id }))
+    }
+
+    fn undo_job(&self, id: &str) -> String {
+        self.w.ui("issueBulk:undoJob", json!({ "workspaceId": self.s.ws, "jobId": id })).as_str().unwrap().to_owned()
+    }
+
+    fn pieces(&self, id: &str) -> Vec<Doc> {
+        self.w
+            .app
+            .store
+            .read(|r| {
+                Ok(super::prosemirror::take_rows(
+                    r.walk(
+                        &krnl_store::Index::get(Table::IssueBulkPieces, "by_jobId_and_index")?.eq("jobId", json!(id)),
+                        Order::Asc,
+                        None,
+                    )?,
+                    10,
+                ))
+            })
+            .unwrap()
+    }
+
+    // Like finishAllScheduledFunctions, leaving the one-day forget jobs for later.
+    fn jobs(&self) {
+        for _ in 0..100 {
+            let now = super::now_ms();
+            let pass = crate::scheduler::run_due(&self.w.app, now).unwrap();
+            for action in pass.actions {
+                action.join().unwrap();
+            }
+            let failed: i64 = self
+                .w
+                .app
+                .store
+                .read(|r| {
+                    Ok(r.conn().query_row(
+                        "select count(*) from _scheduled_functions where doc ->> '$.state.kind' = 'failed'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(failed, 0, "a scheduled job failed");
+            if pass.next.is_none_or(|next| next > super::now_ms()) {
+                return;
+            }
+        }
+        panic!("the jobs never settled");
+    }
+}
+
+// TS: hub/convex/issueBulk.test.ts:895
+#[test]
+fn _1_200_issues_change_in_the_background_in_pieces_and_one_undo_puts_them_all_back_but_for_what_changed_since() {
+    let b = Bulk::new("bulk-job-many");
+    let parent = b.file("Parent");
+    let ids = b.many(1200, &[None]);
+    b.w.ui("issues:update", json!({ "issueId": ids[1100], "parentId": parent }));
+    let all: Vec<_> = std::iter::once(parent.clone()).chain(ids.iter().cloned()).collect();
+    let job_id = b.start(json!({ "issueIds": all, "status": "done" }));
+    let pieces = b.pieces(&job_id);
+    assert_eq!(pieces.iter().map(|p| p["issueIds"].as_array().unwrap().len()).collect::<Vec<_>>(), [500, 500, 201]);
+    assert_eq!(pieces[2]["issueIds"].as_array().unwrap().last(), Some(&json!(parent)));
+    b.jobs();
+    let job = b.progress(&job_id);
+    for (field, want) in fields(
+        json!({ "kind": "update", "total": 1201, "processed": 1201, "updated": 1201, "skipped": 0, "finished": true }),
+    ) {
+        assert_eq!(job[&field], want, "{field}");
+    }
+    for id in [&ids[0], &ids[600], &ids[1199], &parent] {
+        assert_eq!(b.issue(id)["status"], "done");
+    }
+    b.w.ui_as(&b.priya, "issues:update", json!({ "issueId": ids[700], "status": "in_progress" })).unwrap();
+    let undo_id = b.undo_job(&job_id);
+    b.jobs();
+    let undone = b.progress(&undo_id);
+    for (field, want) in fields(json!({ "kind": "undo", "total": 1201, "updated": 1200, "kept": 1, "finished": true }))
+    {
+        assert_eq!(undone[&field], want, "{field}");
+    }
+    assert_eq!(b.issue(&ids[0])["status"], "todo");
+    assert_eq!(b.issue(&ids[1199])["status"], "todo");
+    assert_eq!(b.issue(&ids[700])["status"], "in_progress");
+    assert!(b
+        .w
+        .ui_as(&b.rohit, "issueBulk:undoJob", json!({ "workspaceId": b.s.ws, "jobId": job_id }))
+        .unwrap_err()
+        .to_string()
+        .contains("cannot be undone"));
+    assert_eq!(
+        b.w.ui_as(&b.priya, "issueBulk:job", json!({ "workspaceId": b.s.ws, "jobId": job_id })).unwrap(),
+        Value::Null
+    );
+}
+
+// TS: hub/convex/issueBulk.test.ts:924
+#[test]
+fn a_job_past_500_tells_each_person_once_and_starts_one_run_per_folder_and_says_what_it_skipped() {
+    let b = Bulk::new("bulk-job-tell");
+    let folder = b.folder("Inner");
+    b.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [b.lead, b.priya_id] }));
+    let ids = b.many(1200, &[None, Some(&folder)]);
+    let job = b.start(json!({ "issueIds": ids, "assigneeId": b.priya_id, "runs": 0 }));
+    b.jobs();
+    assert_eq!(b.progress(&job)["updated"], 1200);
+    let titles: Vec<_> =
+        b.inbox(&b.priya).into_iter().filter(|n| n["kind"] == "assigned").map(|n| n["title"].clone()).collect();
+    assert_eq!(titles, [json!("1200 issues")]);
+    let refused =
+        b.w.ui_as(
+            &b.rohit,
+            "issueBulk:start",
+            json!({ "workspaceId": b.s.ws, "issueIds": ids, "assigneeId": b.lead, "runs": 1 }),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("more runs"));
+    assert_eq!(b.issue(&ids[0])["assigneeId"], b.priya_id);
+    b.start(json!({ "issueIds": ids, "assigneeId": b.lead, "runs": 2 }));
+    b.jobs();
+    assert_eq!(b.runs_of(&b.lead).len(), 2);
+    assert_eq!(b.issue(&ids[1199])["assigneeId"], b.lead);
+    let count: i64 =
+        b.w.app
+            .store
+            .read(|r| Ok(r.conn().query_row("select count(*) from issueBulkJobs", [], |r| r.get(0))?))
+            .unwrap();
+    assert_eq!(count, 2);
+}
+
+// TS: hub/convex/issueBulk.test.ts:946
+#[test]
+fn an_issue_that_cannot_change_is_counted_as_skipped_over_every_piece_and_the_rest_go_on() {
+    let b = Bulk::new("bulk-job-skipped");
+    let ids = b.many(700, &[None]);
+    b.w.app
+        .store
+        .write(|w| {
+            w.delete(Table::Issues, &ids[3])?;
+            w.delete(Table::Issues, &ids[650])?;
+            Ok(())
+        })
+        .unwrap();
+    let id = b.start(json!({ "issueIds": ids, "priority": 1 }));
+    b.jobs();
+    let job = b.progress(&id);
+    assert_eq!(job["updated"], 698);
+    assert_eq!(job["skipped"], 2);
+    assert_eq!(job["finished"], true);
+}
+
+// TS: hub/convex/issueBulk.test.ts:957
+#[test]
+fn a_job_refuses_more_than_it_can_take_and_nothing_to_change() {
+    let b = Bulk::new("bulk-job-refused");
+    let ids = b.many(2, &[None]);
+    let refused =
+        b.w.ui_as(&b.rohit, "issueBulk:start", json!({ "workspaceId": b.s.ws, "issueIds": ids })).unwrap_err();
+    assert_eq!(refused.to_string(), "Choose what to change");
+    let fake: Vec<_> = (0..5001).map(|_| krnl_core::new_id(Table::Issues)).collect();
+    let refused =
+        b.w.ui_as(&b.rohit, "issueBulk:start", json!({ "workspaceId": b.s.ws, "issueIds": fake, "status": "done" }))
+            .unwrap_err();
+    assert_eq!(refused.to_string(), "Change at most 5000 issues at once, not 5001");
+}
+
+// TS: hub/convex/issueBulk.ts:293-415
+#[test]
+fn jobs_act_as_their_starter_keep_progress_private_and_forget_their_pieces_after_a_day() {
+    let b = Bulk::new("bulk-job-lifetime");
+    let issue = b.file("Priya's change");
+    let job =
+        b.w.ui_as(
+            &b.priya,
+            "issueBulk:start",
+            json!({
+                "workspaceId": b.s.ws, "issueIds": [issue, issue], "priority": 2,
+            }),
+        )
+        .unwrap();
+    let a = json!({ "workspaceId": b.s.ws, "jobId": job });
+    assert_eq!(b.w.ui("issueBulk:job", a.clone()), Value::Null);
+    assert_eq!(b.w.ui_as(&person("outsider"), "issueBulk:job", a.clone()).unwrap(), Value::Null);
+    assert_eq!(
+        b.w.ui_as(&b.priya, "issueBulk:undoJob", a.clone()).unwrap_err().to_string(),
+        "That change cannot be undone now"
+    );
+    b.jobs();
+    assert_eq!(b.issue(&issue)["priority"], 2);
+    assert_eq!(
+        b.w.first(Table::IssueActivity, &[("issueId", json!(issue)), ("kind", json!("change"))]).unwrap()["authorId"],
+        b.priya_id
+    );
+    assert_eq!(b.w.ui_as(&b.priya, "issueBulk:job", a.clone()).unwrap()["total"], 1);
+    assert_eq!(b.w.ui_as(&b.rohit, "issueBulk:undoJob", a).unwrap_err().to_string(), "That change is too old to undo");
+    let pieces = b.pieces(job.as_str().unwrap());
+    let undo = pieces[0]["undo"].as_str().unwrap();
+    assert!(undo.starts_with(&format!("[{{\"issueId\":\"{issue}\",\"before\":{{\"status\":\"todo\",\"priority\":0,")));
+    assert!(undo.contains("\"priority\":2,\"assigneeId\":null,\"dueDate\":null,\"labels\":[]}"));
+    assert_eq!(pieces[0]["told"], "{\"assigned\":[],\"done\":[]}");
+
+    let untouched = b.file("A departed member's change");
+    let stopped =
+        b.w.ui_as(
+            &b.priya,
+            "issueBulk:start",
+            json!({
+                "workspaceId": b.s.ws, "issueIds": [untouched], "priority": 3,
+            }),
+        )
+        .unwrap();
+    b.w.patch(Table::Members, &b.priya_id, json!({ "removed": true }));
+    b.jobs();
+    assert_eq!(b.issue(&untouched)["priority"], 0);
+    let stopped_row = b.w.app.store.read(|r| r.get(Table::IssueBulkJobs, stopped.as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(stopped_row["phase"], "done");
+    for action in crate::scheduler::run_due(&b.w.app, super::now_ms() + 86_400_001.0).unwrap().actions {
+        action.join().unwrap();
+    }
+    for id in [job, stopped] {
+        assert!(b.pieces(id.as_str().unwrap()).is_empty());
+        assert_eq!(b.progress(id.as_str().unwrap()), Value::Null);
     }
 }

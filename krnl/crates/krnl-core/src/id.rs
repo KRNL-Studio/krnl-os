@@ -64,6 +64,9 @@ tables! {
     HistoryNodes = 10031 => "historyNodes",
     HistorySessions = 10029 => "historySessions",
     IssueActivity = 10007 => "issueActivity",
+    // TS: hub/server/engine/registry.ts:113-114
+    IssueBulkJobs = 10400 => "issueBulkJobs",
+    IssueBulkPieces = 10401 => "issueBulkPieces",
     IssueDescriptions = 10171 => "issueDescriptions",
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
@@ -99,6 +102,7 @@ impl Table {
                 | Table::HistoryNodes
                 | Table::HistorySessions
                 | Table::IssueActivity
+                | Table::IssueBulkPieces
                 | Table::IssueDescriptions
                 | Table::Users
                 | Table::Workspaces
