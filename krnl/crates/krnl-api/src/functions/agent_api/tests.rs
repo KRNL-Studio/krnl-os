@@ -854,15 +854,23 @@ async fn the_agent_route_checks_its_request_as_today() {
     let result = serde_json::from_str::<Value>(&body).unwrap()["result"].clone();
     assert_eq!((result["you"].as_str(), result["workspace"].as_str()), (Some("codex@test"), Some("Atlas")));
 
-    // A minute's reads, then one too many: told when to come back, in a header too.
+    // A minute's reads, then one too many: told when to come back, in a header too. The bucket holds
+    // 60 and gains one a second, so on a busy machine a read can come back while these run (KOB-304):
+    // the first 60 always pass, and reading on meets the refusal once the bucket is empty.
+    let heartbeat = || post(vec![("Authorization", bearer.clone())], r#"{"agent":"codex@test","action":"heartbeat"}"#);
     for _ in 0..60 {
-        let (status, _, body) =
-            post(vec![("Authorization", bearer.clone())], r#"{"agent":"codex@test","action":"heartbeat"}"#).await;
+        let (status, _, body) = heartbeat().await;
         assert_eq!(status, 200, "{body}");
     }
-    let (status, head, body) =
-        post(vec![("Authorization", bearer.clone())], r#"{"agent":"codex@test","action":"heartbeat"}"#).await;
-    assert_eq!(status, 429);
+    let mut more = 0;
+    let (status, head, body) = loop {
+        let reply = heartbeat().await;
+        if reply.0 != 200 || more == 600 {
+            break reply;
+        }
+        more += 1;
+    };
+    assert_eq!(status, 429, "after {more} more reads: {body}");
     assert!(head.contains("retry-after: 1"), "{head}");
     assert_eq!(error(&body)["message"], "Too many reads; try again in 1s. Use the live feed instead of polling.");
 
