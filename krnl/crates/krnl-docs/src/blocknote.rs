@@ -558,16 +558,11 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
             .skip(1)
             .map(|img| (img.split_once('"').map_or("", |(src, _)| src), html_alt(img)))
             .collect();
-        let address = |node: &Node| match node {
-            Node::Image(i) => Some(&i.url),
-            Node::ImageReference(r) => addresses.get(&r.identifier),
-            _ => None,
-        };
         let matched = shown.len() == images.len()
             && images
                 .iter()
                 .zip(&shown)
-                .all(|(node, (src, _))| address(node).is_some_and(|url| shown_src(url) == *src));
+                .all(|(node, (src, _))| image_address(node, &addresses).is_some_and(|url| shown_src(url) == *src));
         if !matched {
             continue;
         }
@@ -590,6 +585,15 @@ fn restore_nested_captions(tree: &mut Node, source: &str) {
                 _ => {}
             }
         }
+    }
+}
+
+/// An image's address, a reference's by the first definition of its label.
+fn image_address<'a>(node: &'a Node, addresses: &'a HashMap<String, String>) -> Option<&'a str> {
+    match node {
+        Node::Image(i) => Some(&i.url),
+        Node::ImageReference(r) => addresses.get(&r.identifier).map(String::as_str),
+        _ => None,
     }
 }
 
