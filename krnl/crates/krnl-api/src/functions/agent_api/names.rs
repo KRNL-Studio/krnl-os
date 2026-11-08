@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::access::{current_members, folder_path, visible_folder, visible_project_ids, Access, Feature, Level, Place};
 use crate::functions::js::{js_number, js_trim, truthy};
+use crate::functions::project_keys::projects_with_key;
 use crate::functions::str_of;
 use crate::rpc::Ctx;
 
@@ -148,9 +149,14 @@ fn issue_at(r: &Read, project_id: &str, number: f64) -> AppResult<Option<Doc>> {
     if let Some(here) = decide(r.walk(&range, Order::Asc, None)?, 1).pop() {
         return Ok(Some(here));
     }
-    // TS then reads `issueMoves`, the numbers of issues that have moved to another project (KOB-52). Moving
-    // an issue between projects is not ported, so no issue here has moved and that table is empty.
-    Ok(None)
+    // Or the one that has since moved to another project (KOB-52). A project never gives a number out twice.
+    let moved = Index::get(Table::IssueMoves, "by_projectId_and_number")?
+        .eq("projectId", project_id)
+        .eq("number", js_number(number));
+    match decide(r.walk(&moved, Order::Asc, None)?, 1).pop() {
+        Some(m) => Ok(r.get(Table::Issues, str_of(&m, "issueId"))?),
+        None => Ok(None),
+    }
 }
 
 /// An issue in the agent's workspace, by id or key, whether or not it may see it. TS: agentApi.ts:497
@@ -171,11 +177,10 @@ pub fn find_issue(r: &Read, me: &Doc, reference: &str) -> AppResult<Option<Doc>>
     if !fits {
         return Ok(None);
     }
-    // A key the project has now. TS also takes one it used to have (`retiredKeys`, KOB-123), which only
-    // changing a project's key writes; that is not ported, so no project here has an old key.
+    // A key the project has now, or one it used to have (KOB-123): VAL-12 still names Vale's issue after it became VLE.
     let upper = key.to_uppercase();
     let projects = workspace_projects(r, workspace, 500)?;
-    let sharing: Vec<&Doc> = projects.iter().filter(|p| str_of(p, "key").to_uppercase() == upper).collect();
+    let sharing = projects_with_key(r, &projects, key)?;
     if sharing.len() > 1 {
         let names: Vec<&str> = sharing.iter().map(|p| str_of(p, "name")).collect();
         return Err(fail(

@@ -65,6 +65,7 @@ tables! {
     HistorySessions = 10029 => "historySessions",
     IssueActivity = 10007 => "issueActivity",
     IssueDescriptions = 10171 => "issueDescriptions",
+    IssueMoves = 10270 => "issueMoves",
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",

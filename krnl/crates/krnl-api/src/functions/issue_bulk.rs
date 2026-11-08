@@ -1,8 +1,8 @@
 //! The port of issueBulk.ts: changing many issues at once (KOB-52), and Undo for it. Each issue is changed as it
 //! would be alone, through the same `update_issue`, with its own checks and its own lines on its activity; one that
 //! cannot be changed is skipped and said why, and never fails the rest. Who hears of the change is told once, at the
-//! end (`tell_all`). A change past BULK_MAX (the background job) and moving issues to another project are not
-//! ported yet.
+//! end (`tell_all`). A change past BULK_MAX (the background job) is not ported yet; moving issues to another project
+//! is issue_bulk_move.rs.
 
 use std::collections::HashSet;
 
@@ -32,7 +32,7 @@ pub(crate) struct Skip {
 }
 
 impl Skip {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({ "issueId": self.issue_id, "reason": self.reason })
     }
 }
@@ -142,7 +142,7 @@ impl UndoItem {
 /// Why one issue of many was left as it was: what changing it alone would have said, though never more than that
 /// the person cannot edit it. Anything but a refusal is a fault, and fails the whole call.
 // TS: hub/convex/issueBulk.ts:59 (reason)
-fn reason(e: AppError) -> AppResult<String> {
+pub(crate) fn reason(e: AppError) -> AppResult<String> {
     match e {
         AppError::App { code, message } | AppError::AppWithData { code, message, .. } => {
             Ok(if code == "not_found" || code == "forbidden" { "you can’t edit it".into() } else { message })
@@ -153,7 +153,7 @@ fn reason(e: AppError) -> AppResult<String> {
 
 /// Each id once, in the order first given, at most BULK_MAX.
 // TS: hub/convex/issueBulk.ts:66 (idsOf)
-fn ids_of(ids: &[String]) -> AppResult<Vec<String>> {
+pub(crate) fn ids_of(ids: &[String]) -> AppResult<Vec<String>> {
     let mut seen = HashSet::new();
     let unique: Vec<String> = ids.iter().filter(|id| seen.insert(id.as_str())).cloned().collect();
     if unique.len() > BULK_MAX {

@@ -1,7 +1,7 @@
-/* issueBulk: changing many issues at once and Undo (KOB-52), with the refusals. setup.mjs makes far, in the other
-   workspace, which is skipped as one the person cannot edit here. Parents go last, so a parent closes together with
-   its sub-issue. The background job (start, work, undoJob, job) and moving issues (move) are not ported yet, so they
-   are not called. */
+/* issueBulk: changing many issues at once and Undo (KOB-52), with the refusals, and moving issues to another
+   project. setup.mjs makes far, in the other workspace, which is skipped as one the person cannot edit here. Parents
+   go last, so a parent closes together with its sub-issue. A sub-issue that moves leaves its parent. The background
+   job (start, work, undoJob, job) is not ported yet, so it is not called. */
 
 import { idOf, m, q } from './lib.mjs';
 
@@ -49,4 +49,21 @@ export default [
   update((s) => ({ issueIds: [s.b1], priority: 9 })),
   undo((s) => [{ issueId: s.b1, before: { status: 'nope', priority: 0, assigneeId: null, dueDate: null, labels: [] }, after: { status: 'todo', priority: 0, assigneeId: null, dueDate: null, labels: [] }, seen: 0 }]),
   undo((s) => [{ issueId: s.b1, before: { status: 'todo', priority: 0, labels: [] }, after: { status: 'todo', priority: 1, assigneeId: null, dueDate: null, labels: [] }, seen: 0 }]),
+
+  // Moving issues: each once, with a new key there; one from another workspace is skipped.
+  m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Elsewhere' }), 'elsewhere'),
+  m('issueBulk:move', (s) => ({ issueIds: [s.b1, s.b1, s.far], projectId: s.elsewhere })),
+  q('issues:get', (s) => ({ issueId: s.b1 })),
+  activity('b1'),
+  // A sub-issue that moves leaves its parent, and both say so.
+  m('issueBulk:move', (s) => ({ issueIds: [s.b4], projectId: s.elsewhere })),
+  q('issues:get', (s) => ({ issueId: s.b3 })),
+  activity('b3'),
+  // Back again with a new number, beside one in its project already.
+  m('issueBulk:move', (s) => ({ issueIds: [s.b1, s.b2], projectId: s.bulk })),
+  q('issues:list', (s) => ({ projectId: s.elsewhere, closedLimit: 200 })),
+  // Nothing moves into an archived project, nor from another workspace into one of the person's own there.
+  m('projects:update', (s) => ({ projectId: s.elsewhere, status: 'archived' })),
+  m('issueBulk:move', (s) => ({ issueIds: [s.b2], projectId: s.elsewhere })),
+  m('issueBulk:move', (s) => ({ issueIds: [s.b2], projectId: s.away })),
 ];

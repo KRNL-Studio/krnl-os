@@ -23,7 +23,6 @@ pub(crate) fn open_queue_job(issue: &Doc) -> bool {
 
 /// Whether moving this issue out of its folder would strand queue work: its own open job, or an open job that depends
 /// on it.
-#[allow(dead_code, reason = "folders:file is its caller, which is not ported yet")]
 pub(crate) fn queue_holds(r: &Read, issue: &Doc) -> AppResult<bool> {
     if open_queue_job(issue) {
         return Ok(true);
