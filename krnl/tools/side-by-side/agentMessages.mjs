@@ -11,13 +11,15 @@ const OTHER = 'Other Message Bot';
 const VIEW = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' };
 const call = (action, args = () => ({}), { name = BOT, key = (s) => s.agentKey, keep, pick } = {}) =>
   agent(action, (s) => ({ key: key(s), agent: name, args: args(s) }), keep, pick);
-const post = (text, keep, extra = () => ({}), name = BOT) =>
-  call('post', (s) => ({ text, ...extra(s) }), { name, keep, pick: (v) => v.result.id });
+const post = (text, keep, extra = () => ({}), who = {}) =>
+  call('post', (s) => ({ text, ...extra(s) }), { ...who, keep, pick: (v) => v.result.id });
 
 export default [
   mayFail(m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Message actions' }), 'agentKey', (v) => v.key)),
   post('Draft', 'msgMine'),
-  post('Someone else wrote this', 'msgTheirs', () => ({}), OTHER),
+  // A key made by hand speaks as its first name only, so the other author has a key of its own.
+  mayFail(m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Other message actions' }), 'msgOtherKey', (v) => v.key)),
+  post('Someone else wrote this', 'msgTheirs', () => ({}), { name: OTHER, key: (s) => s.msgOtherKey }),
   q('members:mentionable', (s) => ({ workspaceId: s.ws }), 'msgBot', (v) => v.find((x) => x.name === BOT).id),
   m('messages:send', (s) => ({ channelId: s.general, body: 'A person wrote this' }), 'msgHuman'),
   m('messages:send', (s) => ({ channelId: s.general2, body: 'Another workspace' }), 'msgAway'),
