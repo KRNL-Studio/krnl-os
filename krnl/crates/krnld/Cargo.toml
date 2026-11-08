@@ -37,6 +37,11 @@ semver = "1"
 base64.workspace = true
 tar = "0.4"
 flate2 = "1"
+# The runner's live subscription (src/runner/live.rs): Phoenix over a websocket, as atlas-live.mjs.
+# wss:// for a hosted KRNL OS, trusting the system's roots as reqwest's platform verifier does
+# (ring is installed by api.rs before a socket opens).
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+futures-util.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 minisign = "0.7"
