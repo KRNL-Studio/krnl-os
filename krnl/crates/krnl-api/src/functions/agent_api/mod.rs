@@ -10,6 +10,7 @@ pub(crate) mod args;
 mod bulk;
 mod caller;
 mod checklist;
+mod filing;
 mod history;
 pub(crate) mod names;
 mod reads;
@@ -158,6 +159,8 @@ fn action_of(name: &str) -> Option<Action> {
         "issues" => Action::Read(reads::issues),
         "issue" => Action::Read(reads::issue),
         "issue_update" => Action::Write(writes::issue_update),
+        "issue_add" => Action::Write(filing::issue_add),
+        "issue_check" => Action::Write(filing::issue_check),
         "issue_comment" => Action::Write(writes::issue_comment),
         "issue_undo" => Action::Write(bulk::issue_undo),
         "summon" => Action::Write(writes::summon),
@@ -291,6 +294,8 @@ fn shown_to(me: &Doc) -> AppResult<(Viewer, Visible<Doc>)> {
     Ok((viewer, me))
 }
 
+#[cfg(test)]
+mod filing_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]

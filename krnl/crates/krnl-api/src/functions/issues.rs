@@ -165,7 +165,7 @@ fn labels_of(issue: &Doc) -> Vec<&str> {
 }
 
 /// An issue's key in a project: `LAU-12`.
-fn key_of(project: &Doc, issue: &Doc) -> String {
+pub(crate) fn key_of(project: &Doc, issue: &Doc) -> String {
     format!(
         "{}-{}",
         str_of(project, "key"),
@@ -174,7 +174,7 @@ fn key_of(project: &Doc, issue: &Doc) -> String {
 }
 
 /// An issue's key, its project read for it (lib/subIssues.ts keyOf).
-fn key_of_issue(r: &Read, issue: &Doc) -> AppResult<String> {
+pub(crate) fn key_of_issue(r: &Read, issue: &Doc) -> AppResult<String> {
     let project = r.get(Table::Projects, str_of(issue, "projectId"))?;
     let mut key = key_of(project.as_ref().unwrap_or(&Doc::new()), issue);
     if project.is_none() {
