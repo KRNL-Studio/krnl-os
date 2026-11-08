@@ -67,6 +67,8 @@ mod scan;
 mod search;
 mod session_route;
 mod sessions;
+#[allow(dead_code)] // The boards port calls it (lib/boardOps.ts patchComponent).
+mod text_merge;
 mod users;
 mod work_queue;
 mod work_queue_state;
