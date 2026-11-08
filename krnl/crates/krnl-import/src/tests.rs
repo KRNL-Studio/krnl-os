@@ -1362,3 +1362,116 @@ fn database_templates_import_into_their_table_not_imported_rows() {
         })
         .unwrap();
 }
+
+/// Every core table the hosted app's cascade map exports with a workspace (`workspaceRows` or `sharedRows`,
+/// TS: hub/convex/lib/purge.ts:67-71) is carried, and no other is, besides the people and stored files the
+/// export's header adds (export.mts:276) and scheduled jobs, which are kept aside. A table ported without
+/// its line in `carried` made every export holding one fail to import (issueMoves, docMedia, boards).
+#[test]
+fn carried_follows_the_cascade_maps_export_rules() {
+    let map =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/convex/lib/purge.ts")).unwrap();
+    let mut rules = HashMap::new();
+    let mut table = None;
+    for line in map.lines() {
+        if let Some(rest) = line.strip_prefix("  ").filter(|l| !l.starts_with(' ')) {
+            if let Some((name, _)) = rest.split_once(": {") {
+                table = Some(name.trim_matches('\'').to_owned());
+            }
+        }
+        if let (Some(name), Some((_, rule))) = (&table, line.split_once("export: ")) {
+            rules.entry(name.clone()).or_insert_with(|| rule.split('(').next().unwrap().to_owned());
+        }
+    }
+    assert!(rules.len() > 60, "read {} tables from purge.ts", rules.len());
+    let header = [Table::Users, Table::Storage, Table::ScheduledFunctions];
+    let wrong: Vec<String> = Table::ALL
+        .into_iter()
+        .filter(|t| !t.is_local())
+        .filter(|t| {
+            let exported = matches!(rules.get(t.name()).map(String::as_str), Some("workspaceRows" | "sharedRows"));
+            carried(*t) != (exported || header.contains(t))
+        })
+        .map(|t| format!("{} ({})", t.name(), rules.get(t.name()).map_or("not in the map", String::as_str)))
+        .collect();
+    assert!(wrong.is_empty(), "carried disagrees with the cascade map for {wrong:?}");
+}
+
+/// An issue's old keys, its review rounds and a project's working rules land in their tables.
+#[test]
+fn issue_moves_reviews_and_working_rules_import_into_their_tables() {
+    let t = Temp::new("carried-tables");
+    let s = sample();
+    let store = t.store();
+    let me = member_of(&s, ME_MEMBER);
+    let (moved, review, rules) = (new_id(Table::IssueMoves), new_id(Table::Reviews), new_id(Table::WorkingRules));
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("issueMoves"), json!("reviews"), json!("workingRules")]);
+        l.extend([
+            row(
+                "issueMoves",
+                &moved,
+                1793927225000.0,
+                json!({ "workspaceId": s.ws, "projectId": s.project, "number": 4, "issueId": s.issue, "key": "OLD-4" }),
+            ),
+            row(
+                "reviews",
+                &review,
+                1793927225001.0,
+                json!({
+                    "workspaceId": s.ws, "issueId": s.issue, "round": 1, "reviewer": "Terra", "verdict": "approve",
+                    "findings": [], "by": me, "at": 1793927225001.0
+                }),
+            ),
+            row(
+                "workingRules",
+                &rules,
+                1793927225002.0,
+                json!({
+                    "workspaceId": s.ws, "projectId": s.project, "text": "Small PRs", "revision": 1,
+                    "updatedBy": me, "updatedAt": 1793927225002.0
+                }),
+            ),
+        ]);
+    });
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    for table in ["issueMoves", "reviews", "workingRules"] {
+        assert_eq!(report.tables[table], count(1, 1, 0), "{table}");
+    }
+    store
+        .read(|r| {
+            assert_eq!(r.get(Table::IssueMoves, &moved)?.unwrap()["key"], json!("OLD-4"));
+            assert_eq!(r.get(Table::Reviews, &review)?.unwrap()["reviewer"], json!("Terra"));
+            assert_eq!(r.get(Table::WorkingRules, &rules)?.unwrap()["text"], json!("Small PRs"));
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A core table says it names a workspace (`in_workspace`) exactly when the hosted schema gives its rows a
+/// `workspaceId` (TS: hub/convex/schema.ts). Import refuses a row of such a table without one, and live reads
+/// pin to it, so a table ported with the wrong answer could not move in (boardOps).
+#[test]
+fn in_workspace_follows_the_hosted_schema() {
+    let schema =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/convex/schema.ts")).unwrap();
+    let mut named = HashMap::new();
+    let mut table: Option<String> = None;
+    for line in schema.lines() {
+        if let Some((name, _)) = line.strip_prefix("  ").and_then(|l| l.split_once(": defineTable(")) {
+            table = Some(name.to_owned());
+            named.insert(name.to_owned(), false);
+        } else if line.starts_with("  })") {
+            table = None;
+        } else if let Some(name) = table.as_ref().filter(|_| line.starts_with("    workspaceId:")) {
+            named.insert(name.clone(), true);
+        }
+    }
+    assert!(named.len() > 70, "read {} tables from schema.ts", named.len());
+    let wrong: Vec<&str> = Table::ALL
+        .into_iter()
+        .filter(|t| named.get(t.name()).is_some_and(|has| *has != t.in_workspace()))
+        .map(Table::name)
+        .collect();
+    assert!(wrong.is_empty(), "in_workspace disagrees with schema.ts for {wrong:?}");
+}
