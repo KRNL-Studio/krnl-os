@@ -1,9 +1,9 @@
 //! The device runner, ported from `hub/public/agent/atlas-runner.mjs` (KOB-184): it asks KRNL OS
 //! for runs addressed to this device's agents, claims them, and starts each in a krnld terminal
 //! session (`PtyLauncher`), so a person can watch it, and reports how it ended. This is its
-//! config, its calls to the hub, its claims, its loop and `launch`. The live subscription and
-//! the Update button (`updateRequested`, KOB-246) are not ported yet (`unported!`): the loop
-//! polls, and kit updates are krnld's own self-update, which waits for the runs (`Daemon::work`).
+//! config, its calls to the hub, its claims, its loop and `launch`. The live subscription is not
+//! ported yet (`unported!`): the loop polls. Kit updates are krnld's own self-update, which waits
+//! for the runs (`Daemon::work`); an Update press the hub reports is handed to it (`set_updates`).
 //!
 //! Nothing starts the runner on its own: a config in `~/.atlas/agent.json` is not enough. It
 //! would claim runs beside the atlas-runner already on the device, so it is started explicitly.
@@ -153,6 +153,9 @@ pub struct Runner {
     stopping: AtomicBool,
     /// When a shutdown stops waiting, once one has begun.
     shutdown_by: std::sync::OnceLock<tokio::time::Instant>,
+    /// A service's krnld's own updates, which Update presses go to (KOB-246). None for a krnld
+    /// that does not update itself (TS: `KIT_ON` false), which leaves presses alone.
+    updates: std::sync::OnceLock<Arc<crate::update::Updates>>,
 }
 
 impl Runner {
@@ -170,9 +173,21 @@ impl Runner {
             state: Mutex::default(),
             stopping: AtomicBool::new(false),
             shutdown_by: std::sync::OnceLock::new(),
+            updates: std::sync::OnceLock::new(),
         };
         runner.forget_leftover_claim()?;
         Ok(runner)
+    }
+
+    /// Hands Update presses to `updates`, and lets them hold new runs back. Only the first call
+    /// counts.
+    pub fn set_updates(&self, updates: Arc<crate::update::Updates>) {
+        let _ = self.updates.set(updates);
+    }
+
+    /// Whether new runs wait for an update someone pressed Update for. TS: `pendingKit?.pressed`
+    fn update_holds_runs(&self) -> bool {
+        self.updates.get().is_some_and(|u| u.holds_runs())
     }
 
     /// TS: shutdown's `stopping = true`. The loop ends at its next turn and claims nothing more.

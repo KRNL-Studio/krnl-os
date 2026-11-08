@@ -43,12 +43,6 @@ fn live() -> anyhow::Result<()> {
     unported!("atlas-runner.mjs live");
 }
 
-/// TS: atlas-runner.mjs updateRequested, someone pressing Update in KRNL OS (KOB-246). krnld
-/// updates itself from KRNL's releases on its own schedule.
-fn update_requested(_at: f64) -> anyhow::Result<()> {
-    unported!("atlas-runner.mjs updateRequested");
-}
-
 impl Runner {
     /// TS: atlas-runner.mjs cycle
     pub async fn cycle(self: &Arc<Self>) -> anyhow::Result<()> {
@@ -74,10 +68,9 @@ impl Runner {
             projects,
         };
         let r: Poll = serde_json::from_value(self.hub.api("runner_poll", &args).await?)?;
-        if let Some(at) = r.update {
-            if let Err(e) = update_requested(at) {
-                tracing::debug!("{e:#}");
-            }
+        // TS: updateRequested(r.update), someone pressing Update in KRNL OS (KOB-246).
+        if let (Some(at), Some(updates)) = (r.update, self.updates.get()) {
+            updates.requested(at);
         }
         for id in &r.cancelled {
             let e = self.lock().active.get(id).cloned();
@@ -111,6 +104,7 @@ impl Runner {
     fn next_to_claim(&self, st: &mut State, runs: &mut impl Iterator<Item = Run>) -> Option<(Run, Work)> {
         for run in runs {
             if self.stopping()
+                || self.update_holds_runs()
                 || st.active.len() + st.starting >= usize::try_from(self.hub.cfg.max_concurrent).unwrap_or(usize::MAX)
             {
                 return None;

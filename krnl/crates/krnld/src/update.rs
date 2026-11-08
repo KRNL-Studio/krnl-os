@@ -428,33 +428,264 @@ fn run_version(exe: &Path) -> anyhow::Result<Said> {
     bail!("could not run the new krnld: it stayed busy")
 }
 
-/// Keeps a service's krnld current. It looks for a release a minute or so after starting and
-/// every 6 hours after. A release found is fetched and checked at once, and put in place once no
-/// session is running and no run is still being started or reported (`Daemon::work`): a session
-/// never ends for it, and none starts while it goes in. Returns the
-/// version now at `exe` and the hold that keeps sessions from starting, for the caller to exit on
-/// so the service manager starts the new krnld.
-pub async fn keep_current(daemon: &Arc<Daemon>, source: &Source, exe: &Path) -> (Version, Held) {
-    let first = rand::Rng::gen_range(&mut rand::thread_rng(), FIRST);
-    tokio::time::sleep(Duration::from_secs(first)).await;
-    loop {
-        match take(daemon, source, exe).await {
-            Ok(Some(done)) => return done,
-            Ok(None) => tracing::debug!("krnld {} is the newest release", running()),
-            Err(e) => tracing::warn!("krnld could not update itself: {e:#}"),
+/// When a service's krnld looks for a release: `first` after it starts (at random in that range,
+/// in seconds), then `every`; a failed update is tried again `retry_after` later, `retries` times,
+/// before it waits for the next scheduled check. TS: atlas-runner.mjs scheduleKitChecks,
+/// KIT_EVERY_MS, KIT_RETRY_MS and KIT_RETRIES
+#[derive(Debug, Clone)]
+pub struct Schedule {
+    pub first: std::ops::Range<u64>,
+    pub every: Duration,
+    pub retry_after: Duration,
+    pub retries: u32,
+}
+
+impl Default for Schedule {
+    fn default() -> Schedule {
+        Schedule { first: FIRST, every: EVERY, retry_after: Duration::from_secs(5 * 60), retries: 3 }
+    }
+}
+
+/// What a service's krnld does about the releases it finds (KOB-246): whether its scheduled checks
+/// take one, and the Update presses in KRNL OS (agents.requestKitUpdate) its runner has been told
+/// of. A press is acted on whatever `auto` says, and once: the newest press handled is kept in the
+/// state folder, so a press made while krnld was down is acted on when it starts, and none twice
+/// across a restart.
+pub struct Updates {
+    /// `"autoUpdate"` in the runner's config: false makes the scheduled checks only say a release
+    /// is out.
+    auto: bool,
+    /// TS: REQUEST_FILE, `kit-request`.
+    file: std::path::PathBuf,
+    /// TS: handledRequest.
+    handled: std::sync::Mutex<f64>,
+    pressed: tokio::sync::Notify,
+    /// How many new presses there have been, so one taken while a release waits still restarts
+    /// the retries. TS: retryKit's `attempts = 0` on each press
+    presses: std::sync::atomic::AtomicU64,
+    /// TS: `pendingKit.pressed`: a release found after a press is waiting for the running work
+    /// to end, and new runs wait until it is in.
+    holding: std::sync::atomic::AtomicBool,
+}
+
+impl Updates {
+    /// The updates of the krnld whose state folder is `state`.
+    pub fn new(state: &Path, auto: bool) -> Updates {
+        let file = state.join("update-request");
+        // TS: `Number(readFileSync(REQUEST_FILE, 'utf8')) || 0`: none handled yet, so any press
+        // waiting is checked once (nothing happens if krnld is current).
+        let handled = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| t.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        Updates {
+            auto,
+            file,
+            handled: std::sync::Mutex::new(handled),
+            pressed: tokio::sync::Notify::new(),
+            presses: std::sync::atomic::AtomicU64::new(0),
+            holding: std::sync::atomic::AtomicBool::new(false),
         }
-        tokio::time::sleep(EVERY).await;
+    }
+
+    /// Updates that keep no press, for a check made once.
+    fn unkept(auto: bool) -> Updates {
+        Updates {
+            auto,
+            file: std::path::PathBuf::new(),
+            handled: std::sync::Mutex::new(0.0),
+            pressed: tokio::sync::Notify::new(),
+            presses: std::sync::atomic::AtomicU64::new(0),
+            holding: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Someone pressed Update in KRNL OS at `at` (from the device key, through runner_poll or
+    /// runnerWatch): check now and take a release, whatever `auto` says. Returns whether this
+    /// press is new; one already handled changes nothing. TS: atlas-runner.mjs updateRequested
+    pub fn requested(&self, at: f64) -> bool {
+        let mut handled = self.handled.lock().unwrap_or_else(|e| e.into_inner());
+        // TS: `!at || at <= handledRequest` (NaN is never newer)
+        if at.is_nan() || at <= *handled {
+            return false;
+        }
+        *handled = at;
+        // Acted on all the same if it cannot be kept.
+        if let Err(e) = std::fs::write(&self.file, at.to_string()) {
+            tracing::debug!("could not keep the Update press in {}: {e}", self.file.display());
+        }
+        self.presses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pressed.notify_one();
+        true
+    }
+
+    /// Whether new runs wait: a release found after a press, waiting for the running work to end.
+    /// TS: `pendingKit?.pressed` in the runner's claim loop
+    pub fn holds_runs(&self) -> bool {
+        self.holding.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Holds new runs back while a pressed-for release waits to go in, or lets them be claimed
+    /// again.
+    pub fn hold_runs(&self, hold: bool) {
+        self.holding.store(hold, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Why a check is made. TS: checkKit's `mode`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The scheduled check: it takes a release only with `auto`.
+    Scheduled,
+    /// Someone pressed Update: it takes one, and new runs wait for it.
+    Pressed,
+    /// A failed update tried again: it takes one.
+    Retry,
+}
+
+/// Keeps a service's krnld current. It looks for a release a minute or so after starting and
+/// every 6 hours after, and at once when someone presses Update. A release found is fetched and
+/// checked at once, and put in place once no session is running and no run is still being
+/// started or reported (`Daemon::work`): a session never ends for it, and none starts while it goes
+/// in. With automatic updates off, a scheduled check only says a release is out. A failed update
+/// is tried again in 5 minutes, up to 3 times. Returns the version now at `exe` and the hold that
+/// keeps sessions from starting, for the caller to exit on so the service manager starts the new
+/// krnld.
+pub async fn keep_current(daemon: &Arc<Daemon>, source: &Source, exe: &Path, updates: &Updates) -> (Version, Held) {
+    keep_current_on(daemon, source, exe, updates, &Schedule::default()).await
+}
+
+/// `keep_current` on another schedule, for tests.
+pub async fn keep_current_on(
+    daemon: &Arc<Daemon>,
+    source: &Source,
+    exe: &Path,
+    updates: &Updates,
+    schedule: &Schedule,
+) -> (Version, Held) {
+    let first = if schedule.first.is_empty() {
+        schedule.first.start
+    } else {
+        rand::Rng::gen_range(&mut rand::thread_rng(), schedule.first.clone())
+    };
+    let mut scheduled = tokio::time::Instant::now() + Duration::from_secs(first);
+    let mut retry: Option<(tokio::time::Instant, Mode)> = None;
+    let mut retries = 0;
+    loop {
+        let retry_at = retry.map(|(at, _)| at);
+        let mut mode = tokio::select! {
+            () = tokio::time::sleep_until(scheduled) => {
+                scheduled = tokio::time::Instant::now() + schedule.every;
+                Mode::Scheduled
+            }
+            () = async { tokio::time::sleep_until(retry_at.unwrap_or(scheduled)).await }, if retry_at.is_some() => {
+                retry.take().map_or(Mode::Retry, |(_, mode)| mode)
+            }
+            () = updates.pressed.notified() => {
+                retries = 0;
+                retry = None;
+                Mode::Pressed
+            }
+        };
+        let apply = mode != Mode::Scheduled || updates.auto;
+        // A press while the release waits to go in makes `mode` Pressed, and restarts the retries.
+        let presses = updates.presses.load(std::sync::atomic::Ordering::SeqCst);
+        let taken = take_as(daemon, source, exe, updates, &mut mode, apply).await;
+        if mode == Mode::Pressed && updates.presses.load(std::sync::atomic::Ordering::SeqCst) != presses {
+            retries = 0;
+        }
+        match taken {
+            Ok(Some(done)) => return done,
+            // A scheduled check leaves a retry waiting as it is: one that only said a release is
+            // out has not taken it. TS: retryKit's timer is cleared only by the check it starts.
+            Ok(None) if mode == Mode::Scheduled => {}
+            Ok(None) => {
+                retries = 0;
+                retry = None;
+            }
+            Err(e) => {
+                tracing::warn!("krnld could not update itself: {e:#}");
+                if !apply || (mode == Mode::Scheduled && retry.is_some()) {
+                    continue;
+                }
+                if retries >= schedule.retries {
+                    retries = 0;
+                    retry = None;
+                    tracing::info!("krnld update: giving up until the next scheduled check");
+                } else {
+                    retries += 1;
+                    tracing::info!("krnld update: trying again in {} minutes", schedule.retry_after.as_secs() / 60);
+                    let again = if mode == Mode::Pressed { Mode::Pressed } else { Mode::Retry };
+                    retry = Some((tokio::time::Instant::now() + schedule.retry_after, again));
+                }
+            }
+        }
     }
 }
 
 /// Takes a release newer than this krnld, if there is one, as `keep_current` describes.
 pub async fn take(daemon: &Arc<Daemon>, source: &Source, exe: &Path) -> anyhow::Result<Option<(Version, Held)>> {
-    let Some(release) = check(source, &running()).await? else { return Ok(None) };
-    let binary = release.fetch(source).await?;
-    tracing::info!("krnld {} is out; it goes in once no session is running", release.version);
-    let held = daemon.hold_when_idle().await;
+    take_as(daemon, source, exe, &Updates::unkept(true), &mut Mode::Retry, true).await
+}
+
+/// One check, as `keep_current` makes it for `mode`. Unless `apply`, a release found is only said
+/// to be out. A press while the release waits to go in makes `mode` Pressed, and checks again for
+/// a newer one. TS: atlas-runner.mjs checkKit and kitWhenIdle
+async fn take_as(
+    daemon: &Arc<Daemon>,
+    source: &Source,
+    exe: &Path,
+    updates: &Updates,
+    mode: &mut Mode,
+    apply: bool,
+) -> anyhow::Result<Option<(Version, Held)>> {
+    let running = running();
+    let Some(mut release) = check(source, &running).await? else {
+        tracing::debug!("krnld {running} is the newest release");
+        return Ok(None);
+    };
+    if !apply {
+        tracing::info!(
+            "krnld {} is out (this is {running}); automatic updates are off, so it waits for Update in KRNL OS",
+            release.version
+        );
+        return Ok(None);
+    }
+    let mut binary = release.fetch(source).await?;
+    updates.hold_runs(*mode == Mode::Pressed);
+    let new_runs_wait = if *mode == Mode::Pressed { "; new runs wait until then" } else { "" };
+    tracing::info!("krnld {} is out; it goes in once no session is running{new_runs_wait}", release.version);
+    let held = loop {
+        tokio::select! {
+            held = daemon.hold_when_idle() => break held,
+            // TS: a press while a kit waits checks again, and a newer release takes its place.
+            () = updates.pressed.notified() => {
+                *mode = Mode::Pressed;
+                updates.hold_runs(true);
+                match check(source, &release.version).await {
+                    Ok(Some(newer)) => match newer.fetch(source).await {
+                        Ok(b) => {
+                            tracing::info!("krnld {} is out too, and goes in in place of {}", newer.version, release.version);
+                            (binary, release) = (b, newer);
+                        }
+                        Err(e) => tracing::warn!("krnld {} could not be fetched: {e:#}", newer.version),
+                    },
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("krnld could not look for a newer release: {e:#}"),
+                }
+                tracing::info!("Update pressed in KRNL OS: new runs wait until krnld {} is in", release.version);
+            }
+        }
+    };
     let (exe, version) = (exe.to_path_buf(), release.version.clone());
-    tokio::task::spawn_blocking(move || put(&exe, &binary, &version)).await??;
+    let put_in = tokio::task::spawn_blocking(move || put(&exe, &binary, &version)).await.map_err(anyhow::Error::from);
+    if let Err(e) = put_in.and_then(|r| r) {
+        // New runs are claimed again while it is tried again.
+        updates.hold_runs(false);
+        drop(held);
+        return Err(e);
+    }
     Ok(Some((release.version, held)))
 }
 
