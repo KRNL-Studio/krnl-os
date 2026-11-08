@@ -4,6 +4,8 @@
 //! caller holding the token made at launch, which the desktop window is given and nothing else is.
 
 pub mod access;
+#[cfg(test)]
+mod agent_keys_tests;
 pub mod functions;
 pub mod live;
 mod pair;
@@ -18,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Request, State, WebSocketUpgrade};
+use axum::extract::{RawQuery, Request, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -159,6 +161,24 @@ fn no_such_person() -> Response {
 
 async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&app, &headers) {
+        // With no sign-in at all, the agent kit's live queries may still run: they sign in with the
+        // device key in their arguments (rpc.rs handle_keyed). A sign-in that is wrong is refused
+        // whole, as today's backend refuses one it cannot verify. TS: hub/server/handler.ts:374-405
+        if functions::bearer_token(&headers).is_none() {
+            let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
+            if rpc::asks_agent_live(&body) {
+                return match tokio::spawn(rpc::handle_keyed(app.clone(), body)).await {
+                    Ok(answer) => json_answer(StatusCode::OK, answer),
+                    Err(e) => {
+                        tracing::error!("rpc: {e}");
+                        json_answer(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "status": "error", "errorMessage": "Server Error" }),
+                        )
+                    }
+                };
+            }
+        }
         return json_answer(
             StatusCode::UNAUTHORIZED,
             json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" }),
@@ -184,25 +204,42 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::
     json_answer(StatusCode::OK, answer)
 }
 
+/// A pass to listen on the realtime socket: for the person this app is for, or for an agent key (the
+/// agent kit's device key, or a workspace API key), when it is sent in place of the launch token. It
+/// names the workspaces the caller is a current member of, or the key's one workspace and no user.
+/// TS: hub/server/handler.ts:438-451
 async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if !authorized(&app, &headers) {
-        return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" }));
+    enum Who {
+        Person(Identity),
+        Key(String),
     }
-    let Some(caller) = caller(&app, &headers) else { return no_such_person() };
+    let who = if authorized(&app, &headers) {
+        match caller(&app, &headers) {
+            Some(person) => Who::Person(person),
+            None => return no_such_person(),
+        }
+    } else {
+        match functions::bearer_token(&headers).filter(|t| t.starts_with("atlas")) {
+            Some(key) => Who::Key(key),
+            None => return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" })),
+        }
+    };
     let a = app.clone();
     let found = tokio::task::spawn_blocking(move || {
         a.store.read(|r| {
-            let ctx = rpc::Ctx::new(&a, &caller);
-            let Some(user) = ctx.user(r).map_err(|e| anyhow::anyhow!("{e}"))? else { return Ok(None) };
-            let viewer = crate::access::viewer_of(r, &user).map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(Some((viewer.user_id.clone(), viewer.memberships.keys().cloned().collect::<Vec<_>>())))
+            let access = match &who {
+                Who::Person(person) => rpc::topic_access(&rpc::Ctx::new(&a, person), r),
+                Who::Key(key) => rpc::agent_topic_access(r, key),
+            };
+            access.map_err(|e| anyhow::anyhow!("{e}"))
         })
     })
     .await;
     match found {
-        Ok(Ok(Some((user, workspaces)))) => {
-            json_answer(StatusCode::OK, realtime::pass(&app.secrets.realtime, &user, &workspaces))
-        }
+        Ok(Ok(Some(access))) => json_answer(
+            StatusCode::OK,
+            realtime::pass(&app.secrets.realtime, access.user.as_deref(), &access.workspace_ids()),
+        ),
         Ok(Ok(None)) => json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" })),
         other => {
             tracing::error!("realtime pass: {other:?}");
@@ -211,8 +248,19 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     }
 }
 
-async fn websocket(State(app): State<Arc<App>>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| realtime::socket(app, socket))
+/// Public: where the agent kit (atlas-live.mjs) listens for changes. Here that is this core itself, at
+/// the origin the request named (local_only has checked it), with the key the desktop UI is built
+/// with (hub/vite.desktop.config.ts). TS: hub/server/handler.ts:455-456, which answers any method.
+async fn config(headers: HeaderMap) -> Response {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    json_answer(StatusCode::OK, json!({ "realtime": { "url": format!("http://{host}"), "key": "local" } }))
+}
+
+/// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a
+/// pass for its key's workspace (`realtime_token`) listens here as the UI does.
+async fn websocket(State(app): State<Arc<App>>, RawQuery(query): RawQuery, ws: WebSocketUpgrade) -> Response {
+    let vsn = realtime::Vsn::of_query(query.as_deref());
+    ws.on_upgrade(move |socket| realtime::socket(app, socket, vsn))
 }
 
 async fn rest_broadcast(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -333,6 +381,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
+        .route("/api/config", any(config))
         .route("/api/client-error", post(functions::client_errors::handle))
         // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))

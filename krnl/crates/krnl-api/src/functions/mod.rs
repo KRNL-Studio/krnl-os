@@ -74,8 +74,13 @@ mod work_queue;
 mod work_queue_state;
 mod workspaces;
 
+/// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
+pub(crate) use agent_api::key_for as live_key;
 /// `/api/agent` and the local MCP server.
 pub use agent_dispatch::router as agent_router;
+/// How the agent API reads a key from a request, and hashes it, for the live updates an agent key
+/// may have (rpc.rs, lib.rs).
+pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
 mod duplicates;
