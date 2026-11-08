@@ -8,7 +8,7 @@
 //! from the map, and when a link fixes fields its index does not start with.
 //!
 //! Only the core's tables are here. Today's map also has boards, issue media, reviews, sites, GitHub,
-//! releases, what's true?, bulk issue jobs, database forms, templates and imports: each comes into the
+//! releases, what's true?, database forms, templates and imports: each comes into the
 //! map with its table. So there is no board root yet, and the census the confirm dialog reads
 //! (`census`) comes with deleteForever.ts's `whatGoes`.
 //!
@@ -421,6 +421,15 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Runs, "by_runId", "runId"),
             under!(Issues, "by_issueId_and_agentId_and_runOrder", "issueId"),
         ],
+        ..ENTRY
+    },
+    // TS: hub/convex/lib/purge.ts:398-405
+    // Export leaves these out: the issues keep the changes after the job is forgotten.
+    Entry { table: Table::IssueBulkJobs, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    Entry {
+        table: Table::IssueBulkPieces,
+        parents: &[under!(IssueBulkJobs, "by_jobId_and_index", "jobId")],
+        references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
         ..ENTRY
     },
     // A person's own History: nothing in it belongs to a workspace.

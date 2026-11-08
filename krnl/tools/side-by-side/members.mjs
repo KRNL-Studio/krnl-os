@@ -4,7 +4,7 @@
    the setup's workspace keeps the people it had. Each of them holds at most one project's grant: a
    member's grants are listed in the order of their project ids, which are random in today's backend. */
 
-import { by, m, missing, NO_PROJECT, q, signIn } from './lib.mjs';
+import { agent, by, m, missing, NO_PROJECT, q, signIn } from './lib.mjs';
 
 const VIEW = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' };
 const EDIT = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
@@ -38,6 +38,13 @@ export default [
     ['gst', 'guests'],
   ].flatMap(([who, code]) => [signIn(who), by(who, m('rooms:enter', (s) => ({ code: s[code].display })))]),
   own(q('members:list', (s) => ({ workspaceId: s.pws }), 'people')),
+
+  // An agent's whole status and project activity, with work visible to an admin only.
+  own(m('keys:create', (s) => ({ workspaceId: s.pws, label: 'People status' }), 'peopleKey', (v) => v.key)),
+  agent('checkin', (s) => ({ key: s.peopleKey, agent: 'codex@people', args: { doing: 'porting' } })),
+  own(m('members:setAccess', (s) => ({ memberId: id('mem')(s), perms: VIEW }))),
+  ...['adm', 'mem'].map(list),
+  ...['adm', 'mem'].map((who) => ofProject(who, (s) => s.vale)),
 
   // What each sees: emails and grants for owners and admins only, and a guest only the people of Vale.
   ...['adm', 'mem', 'gst', 'out'].map(list),

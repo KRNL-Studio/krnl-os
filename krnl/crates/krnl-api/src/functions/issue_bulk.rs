@@ -1,25 +1,36 @@
 //! The port of issueBulk.ts: changing many issues at once (KOB-52), and Undo for it. Each issue is changed as it
 //! would be alone, through the same `update_issue`, with its own checks and its own lines on its activity; one that
 //! cannot be changed is skipped and said why, and never fails the rest. Who hears of the change is told once, at the
-//! end (`tell_all`). A change past BULK_MAX (the background job) and moving issues to another project are not
-//! ported yet.
+//! end (`tell_all`), including background jobs past BULK_MAX (KOB-153).
+//! Moving issues to another project is not ported yet.
 
 use std::collections::HashSet;
 
+use krnl_core::access::{check, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Write};
-use serde::Deserialize;
+use krnl_store::{Doc, Index, Order, Read, Write};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, nullable, optional, required};
-use super::issues::{runs_to_start, status_arg, tell_all, update_issue_told, Told, UpdateIssueArgs};
+use super::issues::{runs_to_start, status_arg, tell_all, update_issue_told, Finished, Given, Told, UpdateIssueArgs};
 use super::js::{js_number, js_trim, truthy};
-use super::{str_of, Functions, Run};
-use crate::access::{access, require_member, Feature, Level, Place};
-use crate::rpc::Ctx;
+use super::prosemirror::{take_rows, unique_row};
+use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
+use crate::access::{access, member_of, require_member, viewer_for, Feature, Level, Place};
+use crate::rpc::{Ctx, Reply};
+use crate::scheduler::run_after;
+use crate::App;
 
-pub const FUNCTIONS: Functions =
-    &[("issueBulk:update", Run::Mutation(update)), ("issueBulk:undo", Run::Mutation(undo))];
+pub const FUNCTIONS: Functions = &[
+    ("issueBulk:update", Run::Mutation(update)),
+    ("issueBulk:undo", Run::Mutation(undo)),
+    ("issueBulk:start", Run::Mutation(start)),
+    ("issueBulk:undoJob", Run::Mutation(undo_job)),
+    ("issueBulk:job", Run::Query(job)),
+];
+
+pub const JOBS: Jobs = &[("issueBulk:work", Job::Mutation(work)), ("issueBulk:forget", Job::Mutation(forget))];
 
 /// The most issues one bulk change takes in a call (KOB-52).
 // TS: hub/shared/bulk.ts:2
@@ -39,10 +50,11 @@ impl Skip {
 
 /// What an issue's bulk change can set, as it was or as it is now.
 // TS: hub/convex/issueBulk.ts:35 (fields)
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Fields {
     pub(crate) status: String,
+    #[serde(serialize_with = "serialise_number")]
     pub(crate) priority: f64,
     #[serde(deserialize_with = "required")]
     pub(crate) assignee_id: Option<String>,
@@ -112,12 +124,13 @@ impl Fields {
 
 /// One issue's part of a bulk change, for Undo: its fields before and after, and its revision after.
 // TS: hub/convex/issueBulk.ts:54 (undoItem)
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct UndoItem {
     pub(crate) issue_id: String,
     pub(crate) before: Fields,
     pub(crate) after: Fields,
+    #[serde(serialize_with = "serialise_number")]
     pub(crate) seen: f64,
 }
 
@@ -436,4 +449,360 @@ fn restore_issues(ctx: &Ctx, w: &Write, me: &Doc, items: &[UndoItem], told: &mut
         }
     }
     Ok(Restored { restored, kept, skipped })
+}
+
+// TS: hub/shared/bulk.ts:5
+const BULK_JOB_MAX: usize = 5000;
+
+// TS: hub/convex/issueBulk.ts:212
+const JOB_KEPT_MS: f64 = 24.0 * 60.0 * 60_000.0;
+
+// TS: hub/convex/issueBulk.ts:215 (ToldIds)
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToldIds {
+    assigned: Vec<AssignedIds>,
+    done: Vec<DoneIds>,
+}
+
+// TS: hub/convex/issueBulk.ts:215
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssignedIds {
+    assignee_id: String,
+    issue_id: String,
+    key: String,
+}
+
+// TS: hub/convex/issueBulk.ts:215
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DoneIds {
+    issue_id: String,
+    key: String,
+}
+
+// TS: hub/convex/issueBulk.ts:216 (toldIds)
+fn told_ids(t: &Told) -> ToldIds {
+    ToldIds {
+        assigned: t
+            .assigned
+            .iter()
+            .map(|x| AssignedIds {
+                assignee_id: str_of(&x.assignee, "_id").to_owned(),
+                issue_id: str_of(&x.issue, "_id").to_owned(),
+                key: x.key.clone(),
+            })
+            .collect(),
+        done: t
+            .done
+            .iter()
+            .map(|x| DoneIds { issue_id: str_of(&x.issue, "_id").to_owned(), key: x.key.clone() })
+            .collect(),
+    }
+}
+
+// TS: hub/convex/issueBulk.ts:221 (piecesOf)
+fn pieces_of(r: &Read, job_id: &str, pieces: usize) -> AppResult<Vec<Doc>> {
+    let range = Index::get(Table::IssueBulkPieces, "by_jobId_and_index")?.eq("jobId", json!(job_id));
+    Ok(take_rows(r.walk(&range, Order::Asc, None)?, pieces))
+}
+
+// TS: hub/convex/issueBulk.ts:232
+struct Piece {
+    issue_ids: Vec<String>,
+    undo: Option<String>,
+}
+
+// TS: hub/convex/issueBulk.ts:228 (makeJob)
+fn make_job(w: &Write, me: &Doc, job: Value, pieces: Vec<Piece>) -> AppResult<String> {
+    let mut row = fields(json!({
+        "workspaceId": me["workspaceId"], "by": me["_id"],
+        "pieces": pieces.len(), "phase": "change", "next": 0,
+        "processed": 0, "updated": 0, "kept": 0, "skipped": 0,
+        "updatedAt": js_number(now_ms()),
+    }));
+    row.extend(fields(job));
+    let job_id = w.insert(Table::IssueBulkJobs, row)?;
+    for (index, piece) in pieces.into_iter().enumerate() {
+        let mut row = fields(json!({ "jobId": job_id, "index": index, "issueIds": piece.issue_ids }));
+        if let Some(undo) = piece.undo {
+            row.insert("undo".into(), json!(undo));
+        }
+        w.insert(Table::IssueBulkPieces, row)?;
+    }
+    run_after(w, 0.0, "issueBulk:work", json!({ "jobId": job_id }))?;
+    Ok(job_id)
+}
+
+// TS: hub/convex/schema.ts:325-332
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JobChange {
+    #[serde(default, deserialize_with = "optional")]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
+    priority: Option<f64>,
+    #[serde(default, deserialize_with = "nullable")]
+    assignee_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    due_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "optional")]
+    add_labels: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "optional")]
+    remove_labels: Option<Vec<String>>,
+}
+
+impl JobChange {
+    fn into_bulk(self) -> BulkUpdate {
+        BulkUpdate {
+            status: self.status,
+            priority: self.priority,
+            assignee_id: self.assignee_id,
+            due_date: self.due_date,
+            add_labels: self.add_labels,
+            remove_labels: self.remove_labels,
+            ..BulkUpdate::default()
+        }
+    }
+}
+
+// TS: hub/convex/issueBulk.ts:253 (start)
+fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let parsed: UpdateArgs = args(a.clone())?;
+    id_arg(&parsed.workspace_id, Table::Workspaces, "workspaceId")?;
+    for id in &parsed.issue_ids {
+        id_arg(id, Table::Issues, "issueIds")?;
+    }
+    if let Some(Some(id)) = &parsed.assignee_id {
+        id_arg(id, Table::Members, "assigneeId")?;
+    }
+    if let Some(s) = &parsed.status {
+        status_arg(s)?;
+    }
+    let mut change = fields(a);
+    for key in ["workspaceId", "issueIds", "runs"] {
+        change.remove(key);
+    }
+    let bulk = args::<JobChange>(Value::Object(change.clone()))?.into_bulk();
+    let me = require_member(ctx, w, &parsed.workspace_id)?;
+    nothing_to_change(&bulk)?;
+    let mut seen = HashSet::new();
+    let unique: Vec<_> = parsed.issue_ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
+    if unique.len() > BULK_JOB_MAX {
+        return Err(AppError::app(
+            "bad_request",
+            format!("Change at most {BULK_JOB_MAX} issues at once, not {}", unique.len()),
+        ));
+    }
+    // Order parents last across all pieces, and check runs before any change.
+    let mut parents = Vec::new();
+    let mut others = Vec::new();
+    let mut given = Told::default();
+    let assignee =
+        bulk.assignee_id.as_ref().and_then(Option::as_ref).map(|id| w.get(Table::Members, id)).transpose()?.flatten();
+    for id in unique {
+        let issue = w.get(Table::Issues, &id)?;
+        if issue.as_ref().is_some_and(|i| truthy(i.get("children"))) {
+            parents.push(id);
+        } else {
+            others.push(id);
+        }
+        if let (Some(assignee), Some(issue)) = (&assignee, issue) {
+            if str_of(&issue, "workspaceId") == parsed.workspace_id && issue.get("assigneeId") != assignee.get("_id") {
+                given.assigned.push(Given { assignee: assignee.clone(), issue, key: String::new() });
+            }
+        }
+    }
+    if parsed.runs.is_some_and(|runs| runs_to_start(&me, &given) as f64 > runs) {
+        return Err(AppError::app(
+            "conflict",
+            "Some of these issues are in other folders now, so this would start more runs. Look again.",
+        ));
+    }
+    others.extend(parents);
+    let pieces = others.chunks(BULK_MAX).map(|ids| Piece { issue_ids: ids.to_vec(), undo: None }).collect();
+    Ok(json!(make_job(w, &me, json!({ "kind": "update", "change": change, "total": others.len() }), pieces)?))
+}
+
+// TS: hub/convex/issueBulk.ts:300 (go)
+fn go(w: &Write, job_id: &str, job: &Doc, patch: Value) -> AppResult<Value> {
+    let mut patch = fields(patch);
+    let done = patch.get("phase").unwrap_or(&job["phase"]) == "done";
+    patch.insert("updatedAt".into(), js_number(now_ms()));
+    w.patch(Table::IssueBulkJobs, job_id, patch)?;
+    let (delay, path) = if done { (JOB_KEPT_MS, "issueBulk:forget") } else { (0.0, "issueBulk:work") };
+    run_after(w, delay, path, json!({ "jobId": job_id }))?;
+    Ok(Value::Null)
+}
+
+// TS: hub/convex/issueBulk.ts:294, 406
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JobArgs {
+    job_id: String,
+}
+
+// TS: hub/convex/issueBulk.ts:293 (work)
+fn work(app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let JobArgs { job_id } = args(a)?;
+    id_arg(&job_id, Table::IssueBulkJobs, "jobId")?;
+    let Some(job) = w.get(Table::IssueBulkJobs, &job_id)?.filter(|j| j["phase"] != "done") else {
+        return Ok(Value::Null);
+    };
+    let me = w.get(Table::Members, str_of(&job, "by"))?;
+    let go = |patch| go(w, &job_id, &job, patch);
+    let Some(me) = me.filter(|m| !truthy(m.get("removed"))) else { return go(json!({ "phase": "done" })) };
+    // Access and changes use the stored member, as internal work has no caller.
+    let ctx = Ctx::new(app, &app.identity);
+    let updating = job["kind"] == "update";
+    let pieces = number(&job, "pieces") as usize;
+    if job["phase"] == "tell" {
+        let mut told = Told::default();
+        for piece in pieces_of(w, &job_id, pieces)? {
+            let ids: ToldIds = serde_json::from_str(
+                piece.get("told").and_then(Value::as_str).unwrap_or("{\"assigned\":[],\"done\":[]}"),
+            )?;
+            for AssignedIds { assignee_id, issue_id, key } in ids.assigned {
+                let assignee = w.get(Table::Members, &assignee_id)?;
+                let issue = w.get(Table::Issues, &issue_id)?;
+                if let (Some(assignee), Some(issue)) = (assignee, issue) {
+                    told.assigned.push(Given { assignee, issue, key });
+                }
+            }
+            for DoneIds { issue_id, key } in ids.done {
+                if let Some(issue) = w.get(Table::Issues, &issue_id)? {
+                    told.done.push(Finished { issue, key });
+                }
+            }
+        }
+        tell_all(&ctx, w, &me, &told, updating)?;
+        return go(if updating { json!({ "phase": "seen", "next": 0 }) } else { json!({ "phase": "done" }) });
+    }
+    let next = number(&job, "next");
+    let range = Index::get(Table::IssueBulkPieces, "by_jobId_and_index")?
+        .eq("jobId", json!(job_id))
+        .eq("index", js_number(next));
+    let Some(piece) = unique_row(w, &range)? else { return go(json!({ "phase": "done" })) };
+    let piece_id = str_of(&piece, "_id");
+    let last = next + 1.0 >= pieces as f64;
+    if job["phase"] == "seen" {
+        let mut undo: Vec<UndoItem> = serde_json::from_str(piece.get("undo").and_then(Value::as_str).unwrap_or("[]"))?;
+        note_seen(w, &mut undo)?;
+        w.patch(Table::IssueBulkPieces, piece_id, fields(json!({ "undo": serde_json::to_string(&undo)? })))?;
+        return go(if last { json!({ "phase": "done" }) } else { json!({ "next": js_number(next + 1.0) }) });
+    }
+    let mut told = Told::default();
+    let mut more = fields(json!({ "next": js_number(if last { 0.0 } else { next + 1.0 }) }));
+    if last {
+        more.insert("phase".into(), json!("tell"));
+    }
+    if updating {
+        let change = args::<JobChange>(job.get("change").cloned().unwrap_or(json!({})))?.into_bulk();
+        let ids: Vec<String> = serde_json::from_value(piece["issueIds"].clone())?;
+        let done = change_issues(&ctx, w, &me, &change, &ids, &mut told)?;
+        w.patch(
+            Table::IssueBulkPieces,
+            piece_id,
+            fields(json!({
+                "undo": serde_json::to_string(&done.undo)?, "told": serde_json::to_string(&told_ids(&told))?,
+            })),
+        )?;
+        more.extend(fields(json!({
+            "processed": js_number(number(&job, "processed") + ids.len() as f64),
+            "updated": js_number(number(&job, "updated") + done.updated as f64),
+            "skipped": js_number(number(&job, "skipped") + done.skipped.len() as f64),
+        })));
+    } else {
+        let items: Vec<UndoItem> = serde_json::from_str(piece.get("undo").and_then(Value::as_str).unwrap_or("[]"))?;
+        let done = restore_issues(&ctx, w, &me, &items, &mut told)?;
+        w.patch(Table::IssueBulkPieces, piece_id, fields(json!({ "told": serde_json::to_string(&told_ids(&told))? })))?;
+        more.extend(fields(json!({
+            "processed": js_number(number(&job, "processed") + items.len() as f64),
+            "updated": js_number(number(&job, "updated") + done.restored as f64),
+            "kept": js_number(number(&job, "kept") + done.kept as f64),
+            "skipped": js_number(number(&job, "skipped") + done.skipped.len() as f64),
+        })));
+    }
+    go(Value::Object(more))
+}
+
+fn number(row: &Doc, field: &str) -> f64 {
+    row[field].as_f64().expect("a stored job number")
+}
+
+// JSON.stringify writes whole numbers without a decimal part.
+fn serialise_number<S: Serializer>(n: &f64, s: S) -> Result<S::Ok, S::Error> {
+    js_number(*n).serialize(s)
+}
+
+// TS: hub/convex/issueBulk.ts:358, 382
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkspaceJobArgs {
+    workspace_id: String,
+    job_id: String,
+}
+
+fn workspace_job_args(a: Value) -> AppResult<WorkspaceJobArgs> {
+    let a: WorkspaceJobArgs = args(a)?;
+    id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+    id_arg(&a.job_id, Table::IssueBulkJobs, "jobId")?;
+    Ok(a)
+}
+
+// TS: hub/convex/issueBulk.ts:357 (undoJob)
+fn undo_job(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let WorkspaceJobArgs { workspace_id, job_id } = workspace_job_args(a)?;
+    let me = require_member(ctx, w, &workspace_id)?;
+    let job = w.get(Table::IssueBulkJobs, &job_id)?;
+    let Some(job) = job.filter(|j| j.get("by") == me.get("_id") && j["kind"] == "update") else {
+        return Err(AppError::app("not_found", "That change is too old to undo"));
+    };
+    if job["phase"] != "done" || truthy(job.get("undone")) {
+        return Err(AppError::app("conflict", "That change cannot be undone now"));
+    }
+    w.patch(Table::IssueBulkJobs, &job_id, fields(json!({ "undone": true })))?;
+    let mut filled = Vec::new();
+    let mut total = 0;
+    for p in pieces_of(w, &job_id, number(&job, "pieces") as usize)? {
+        let items: Vec<UndoItem> = serde_json::from_str(p.get("undo").and_then(Value::as_str).unwrap_or("[]"))?;
+        if !items.is_empty() {
+            total += items.len();
+            filled.push(Piece {
+                issue_ids: items.into_iter().map(|i| i.issue_id).collect(),
+                undo: p.get("undo").and_then(Value::as_str).map(str::to_owned),
+            });
+        }
+    }
+    Ok(json!(make_job(w, &me, json!({ "kind": "undo", "total": total }), filled)?))
+}
+
+// TS: hub/convex/issueBulk.ts:381 (job)
+fn job(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let WorkspaceJobArgs { workspace_id, job_id } = workspace_job_args(a)?;
+    let me = member_of(ctx, r, &workspace_id)?;
+    let j = r.get(Table::IssueBulkJobs, &job_id)?;
+    let (Some(me), Some(j)) = (me, j) else { return Ok(Visible::empty()) };
+    let Some(j) = check(&viewer_for(&me), j, &|_: &_, j: &Doc| j.get("by") == me.get("_id")) else {
+        return Ok(Visible::empty());
+    };
+    Ok(j.map(|j| {
+        json!({
+            "kind": j["kind"], "total": j["total"], "processed": j["processed"], "updated": j["updated"],
+            "kept": j["kept"], "skipped": j["skipped"], "updatedAt": j["updatedAt"], "finished": j["phase"] == "done",
+        })
+    }))
+}
+
+// TS: hub/convex/issueBulk.ts:405 (forget)
+fn forget(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let JobArgs { job_id } = args(a)?;
+    id_arg(&job_id, Table::IssueBulkJobs, "jobId")?;
+    let Some(job) = w.get(Table::IssueBulkJobs, &job_id)? else { return Ok(Value::Null) };
+    for piece in pieces_of(w, &job_id, number(&job, "pieces") as usize)? {
+        w.delete(Table::IssueBulkPieces, str_of(&piece, "_id"))?;
+    }
+    w.delete(Table::IssueBulkJobs, &job_id)?;
+    Ok(Value::Null)
 }
