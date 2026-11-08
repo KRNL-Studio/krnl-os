@@ -11,7 +11,12 @@
    `release` and `releaseDevice` only meet runs that never started (KOB-358). A run's `order`,
    `endedAt` and `releasedAt` are clock readings that lib.mjs does not normalise yet, so a list naming
    a run differs on them too. The cases that need a second person in the workspace, a restricted
-   folder, or a chain of agents are runs.rs's tests. */
+   folder, or a chain of agents are runs.rs's tests.
+
+   agentLive:runnerWatch, the runner's live view of its device's work, is compared here beside the
+   runs it lists: refused for a wrong key and before lab's agent has called, then lab's queued runs
+   as they are started and cancelled. Its cancelled list needs a run a runner claimed, so that part is
+   agent_live.rs's tests. */
 
 import { agent, by, m, mayFail, missing, q, signIn, step } from './lib.mjs';
 
@@ -20,8 +25,10 @@ const NO_KEY = missing(10018);
 const action = (path, args, keep, pick) => step('action', path, args, keep, pick);
 // codex@lab, by the device its runner polls from: an earlier script's agents may be listed too.
 const agentOf = (v) => v.find((a) => a.device === 'lab' && a.runner)?.agentId;
+const watch = () => q('agentLive:runnerWatch', (s) => ({ token: s.lab.key, agent: 'codex@lab', device: 'lab' }));
 
 export default [
+  q('agentLive:runnerWatch', () => ({ token: 'atlas_wrong', agent: 'codex@lab', device: 'lab' })),
   q('runs:list', (s) => ({ workspaceId: s.ws })),
   q('runs:list', (s) => ({ workspaceId: s.ws, issueId: s.i1 })),
   // Nothing of that name.
@@ -42,7 +49,10 @@ export default [
 
   // The device lab, its runner, and a run of codex@lab on it.
   m('keys:create', (s) => ({ workspaceId: s.ws, label: 'lab' }), 'lab'),
+  // Not before codex@lab has called once.
+  watch(),
   agent('runner_poll', (s) => ({ key: s.lab.key, agent: 'codex@lab', args: { agents: ['codex@lab'], device: 'lab' } })),
+  watch(),
   mayFail(q('runLimits:availability', (s) => ({ workspaceId: s.ws, refreshAt: 0 }), 'codex', agentOf)),
   // A second device, shed, whose run waits at the end of this script. Its agent is found here, before
   // any run has started: once runs have started, availability gives each agent's allowance with a
@@ -57,12 +67,14 @@ export default [
   mayFail(action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Summarize the plan' }), 'run')),
   mayFail(action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Check the launch list', issueId: s.i1 }), 'issueRun')),
   action('runs:start', (s) => ({ agentId: s.codex, prompt: '   ' })),
+  watch(),
   q('runs:list', (s) => ({ workspaceId: s.ws })),
   q('runs:list', (s) => ({ workspaceId: s.ws, issueId: s.i1 })),
   m('runs:cancel', (s) => ({ runId: s.run })),
   // Cancelling it again changes nothing.
   m('runs:cancel', (s) => ({ runId: s.run })),
   m('runs:cancelMany', (s) => ({ workspaceId: s.ws, runIds: [s.run, s.issueRun, NO_RUN] })),
+  watch(),
   q('runs:list', (s) => ({ workspaceId: s.ws })),
   m('runs:release', (s) => ({ runId: s.run })),
   m('runs:releaseDevice', (s) => ({ keyId: s.lab.id })),

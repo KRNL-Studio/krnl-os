@@ -3,7 +3,7 @@
    feed and sessionPush take the device key itself. The first steps need no key: a wrong one is
    refused, and the refusal compares. The rest create a device key with keys:create and check in
    before reading the feed. The sessionPush call names a session never seen, so both sides answer
-   an empty list. runnerWatch is T4's. */
+   an empty list. runnerWatch is in runs.mjs, beside the runs it lists. */
 
 import { agent, m, mayFail, q } from './lib.mjs';
 
