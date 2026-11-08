@@ -87,6 +87,7 @@ mod chat;
 mod client_errors;
 mod database_relations;
 mod databases;
+mod deletions;
 mod device_sign_ins;
 mod docs;
 mod files_access;
@@ -161,6 +162,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &database_relations::SCHEMA,
     &issues::SCHEMA,
     &chat::SCHEMA,
+    &deletions::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

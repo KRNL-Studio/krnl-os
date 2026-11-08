@@ -98,7 +98,11 @@ fn refused(code: &str, message: impl Into<String>, status: u16) -> Reply {
 /// plainly rather than seeing a crash. Anything else is a crash.
 fn reply_of(e: AppError) -> Reply {
     match e {
-        AppError::App { code, message } => refused(code, message, agent_status(code)),
+        // Only the code and message reach the agent: the rest of a ConvexError's data, such as an
+        // import conflict's docId and revision, stays behind. TS: agentDispatch.ts:129
+        AppError::App { code, message } | AppError::AppWithData { code, message, .. } => {
+            refused(code, message, agent_status(code))
+        }
         AppError::Unported(what) => {
             tracing::warn!("agent API: reached {what}, which is not ported yet");
             refused("unported", AppError::Unported(what).to_string(), 501)
@@ -612,6 +616,22 @@ mod tests {
         ] {
             assert_eq!(session_of(Some(&bad)), Err(()), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_error_with_more_data_answers_its_code_and_message_only() {
+        // TS: agentDispatch.ts:129 reads `code` and `message` from the ConvexError's data, nothing else.
+        let conflict = AppError::AppWithData {
+            code: "conflict",
+            message: "The source already exists; read its current revision before replacing it".into(),
+            data: vec![("docId", json!("k1")), ("revision", json!(2))],
+        };
+        assert_eq!(
+            reply_of(conflict),
+            refused("conflict", "The source already exists; read its current revision before replacing it", 409)
+        );
+        let odd = AppError::AppWithData { code: "teapot", message: "No".into(), data: vec![] };
+        assert_eq!(reply_of(odd), refused("teapot", "No", 400));
     }
 
     #[test]

@@ -44,8 +44,7 @@ fn page_markdown(blocks: &Value) -> Result<String, String> {
 
 /// Where markdown-rs reads Markdown differently from today's micromark, and krnl-docs does not
 /// correct it (KOB-283). Each must still differ, so the list stays true.
-const KNOWN_DIFFERENCES: [&str; 6] =
-    ["commonmark 5", "commonmark 6", "commonmark 7", "commonmark 574", "commonmark 606", "own: tabs"];
+const KNOWN_DIFFERENCES: [&str; 5] = ["commonmark 5", "commonmark 6", "commonmark 7", "commonmark 606", "own: tabs"];
 
 /// Every case is checked and every difference listed, so one run shows the whole picture.
 fn report(failures: Vec<String>, checked: usize) {

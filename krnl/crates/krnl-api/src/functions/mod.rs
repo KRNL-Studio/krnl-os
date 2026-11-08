@@ -15,9 +15,11 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
-mod agent_api;
+pub(crate) mod agent_api;
 mod agent_dispatch;
 mod agent_hooks;
+#[cfg(test)]
+mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
 mod agents;
@@ -37,6 +39,8 @@ mod database_subitems;
 mod database_templates;
 mod database_values;
 mod databases;
+mod delete_forever;
+mod deletions;
 mod doc_content;
 mod doc_mentions;
 mod doc_move_in;
@@ -53,10 +57,12 @@ mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
+mod purge;
 mod run_limits;
 mod run_policy;
 mod runs;
 mod scan;
+mod search;
 mod session_route;
 mod sessions;
 mod users;
@@ -74,7 +80,7 @@ mod issue_views;
 mod issues;
 #[cfg(test)]
 mod issues_tests;
-mod keys;
+pub(crate) mod keys;
 mod link_preview;
 mod live_sessions;
 mod members;
@@ -149,6 +155,7 @@ const MODULES: &[Functions] = &[
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
     runs::FUNCTIONS,
+    search::FUNCTIONS,
     users::FUNCTIONS,
     work_queue::FUNCTIONS,
     workspaces::FUNCTIONS,
@@ -159,6 +166,7 @@ const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
     client_errors::JOBS,
     databases::JOBS,
+    deletions::JOBS,
     doc_move_in::JOBS,
     docs_node::JOBS,
     history::JOBS,

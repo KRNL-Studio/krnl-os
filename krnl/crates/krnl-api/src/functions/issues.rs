@@ -5,9 +5,8 @@
 //!
 //! Who may read and change an issue is the access model's answer (crate::access): the project's perms, and nothing
 //! at all inside a folder that shuts the caller out. Who hears of a change is told in their inbox (notify.rs): a
-//! new assignee, whoever filed an issue when it is done, and those a comment mentions or is for. Starting an
-//! agent's run when it is given an issue or mentioned (lib/agentHooks.ts `onAgentAddressed`, KOB-329) keeps its
-//! place in the code as a comment; the agent hears in its inbox meanwhile, as it does today when no runner is on.
+//! new assignee, whoever filed an issue when it is done, and those a comment mentions or is for. An agent given an
+//! issue or mentioned in a comment is put to work too (lib/agentHooks.ts `onAgentAddressed`).
 //!
 //! The agent API makes and changes issues through the same member-level helpers as the app (`create_issue`,
 //! `update_issue`, `move_issue_for`, `check_item`, `comment_on`, and `lands_in`, `triage_is_on`, `valid_priority_of`
@@ -25,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::agent_api::shapes::plain;
+use super::agent_hooks::{on_agent_addressed, Addressed};
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
@@ -1281,14 +1281,14 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     }
     if let Some(m) = &assignee {
         let issue = w.get(Table::Issues, &id)?.expect("the inserted issue exists");
-        tell_assignee(w, me, &issue, &key, m)?;
+        tell_assignee(ctx, w, me, &issue, &key, m)?;
     }
     Ok(Created { id, key })
 }
 
 /// Tells a member an issue is theirs now (issues.ts tellAssignee). notify tells no one of their own change.
 // TS: hub/convex/issues.ts:527 (tellAssignee)
-fn tell_assignee(w: &Write, me: &Doc, issue: &Doc, key: &str, assignee: &Doc) -> AppResult<()> {
+fn tell_assignee(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, key: &str, assignee: &Doc) -> AppResult<()> {
     let me_id = str_of(me, "_id");
     let assignee_id = str_of(assignee, "_id");
     let whom = if assignee_id == me_id { "themselves" } else { "you" };
@@ -1302,9 +1302,16 @@ fn tell_assignee(w: &Write, me: &Doc, issue: &Doc, key: &str, assignee: &Doc) ->
         ..Notice::default()
     };
     notify(w, &viewer_for(me), assignee_id, notice)?;
-    // TS: hub/convex/issues.ts:536. An agent given an issue, by someone else and with no open work queue job, is
-    // put to work by lib/agentHooks.ts `onAgentAddressed`, which is not ported yet (KOB-329). It hears in its inbox
-    // above, which is the hand-off today too when its device runs no runner.
+    // An Undo gives an agent its issues back with no run (`runs` false), which only issueBulk.ts asks for.
+    if str_of(assignee, "kind") == "agent" && assignee_id != me_id && !open_queue_job(issue) {
+        let addressed = Addressed {
+            agent: Some(assignee),
+            by: Some(me),
+            issue_id: Some(str_of(issue, "_id")),
+            ..Addressed::default()
+        };
+        on_agent_addressed(ctx, w, addressed)?;
+    }
     Ok(())
 }
 
@@ -1604,7 +1611,7 @@ pub(crate) fn update_issue(
     // here tells on its own.
     let updated = w.get(Table::Issues, issue_id)?.expect("the patched issue exists");
     if let Some(m) = &new_assignee {
-        tell_assignee(w, me, &updated, &key, m)?;
+        tell_assignee(ctx, w, me, &updated, &key, m)?;
     }
     // Whoever filed it hears when it is finished.
     let creator_id = str_of(&issue, "creatorId");
@@ -2162,8 +2169,16 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
     for m in &mentioned {
         told.insert(str_of(m, "_id").to_owned());
         notify(w, &viewer, str_of(m, "_id"), notice("mention"))?;
-        // TS: hub/convex/issues.ts:1144. A mentioned agent is put to work by lib/agentHooks.ts `onAgentAddressed`,
-        // which is not ported yet (KOB-329). It hears in its inbox above.
+        if str_of(m, "kind") == "agent" {
+            let addressed = Addressed {
+                agent: Some(m),
+                by: Some(me),
+                issue_id: Some(issue_id),
+                comment: Some(text),
+                ..Addressed::default()
+            };
+            on_agent_addressed(ctx, w, addressed)?;
+        }
     }
     for to in [opt_str(&issue, "assigneeId"), opt_str(&issue, "creatorId")].into_iter().flatten() {
         if !told.insert(to.to_owned()) {

@@ -7,7 +7,7 @@
    search above, so no earlier call lists those pages.
    Boards are left out: the core has no boards table yet (T7). The agent API's knowledge actions
    (knowledge_search, knowledge_fetch, docs_page, docs, doc_read, doc_details, doc_revisions,
-   doc_metadata, doc_move) are not wired into the core's agent API yet, so they are not called here. */
+   doc_metadata, doc_move) are called in agentApi.mjs. */
 
 import { by, jobs, m, missing, NO_PROJECT, q, signIn, step } from './lib.mjs';
 

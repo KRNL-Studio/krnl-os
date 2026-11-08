@@ -68,6 +68,8 @@ fn archive(binary: &[u8]) -> Vec<u8> {
 struct Server {
     base: String,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// How many times each path was asked for.
+    asked: Arc<Mutex<BTreeMap<String, usize>>>,
 }
 
 impl Server {
@@ -75,10 +77,11 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
-        let served = files.clone();
+        let asked_for: Arc<Mutex<BTreeMap<String, usize>>> = Arc::default();
+        let (served, counted) = (files.clone(), asked_for.clone());
         tokio::spawn(async move {
             while let Ok((mut conn, _)) = listener.accept().await {
-                let served = served.clone();
+                let (served, counted) = (served.clone(), counted.clone());
                 tokio::spawn(async move {
                     let mut asked = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -90,6 +93,7 @@ impl Server {
                     }
                     let line = String::from_utf8_lossy(&asked).lines().next().unwrap_or("").to_string();
                     let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                    *counted.lock().unwrap().entry(path.clone()).or_default() += 1;
                     let body = served.lock().unwrap().get(&path).cloned();
                     let (status, body) = match body {
                         Some(b) => ("200 OK", b),
@@ -102,7 +106,16 @@ impl Server {
                 });
             }
         });
-        Server { base, files }
+        Server { base, files, asked: asked_for }
+    }
+
+    fn asked(&self, path: &str) -> usize {
+        self.asked.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// Where krnld would look for releases here, with none announced yet.
+    fn source(&self, key: &Key) -> Source {
+        Source { manifest: format!("{}/krnld.json", self.base), key: key.public() }
     }
 
     fn put(&self, path: &str, body: Vec<u8>) {
@@ -120,7 +133,7 @@ impl Server {
             } },
         });
         self.put("/krnld.json", serde_json::to_vec(&manifest).unwrap());
-        Source { manifest: format!("{}/krnld.json", self.base), key: key.public() }
+        self.source(key)
     }
 
     /// A release of `binary` as krnld `version`, signed by `key` for that version.
@@ -395,4 +408,165 @@ fn a_krnld_that_cannot_be_written_beside_is_left_as_it_was() {
         assert!(format!("{:#}", e.unwrap_err()).contains("could not write beside"));
     }
     assert!(here.is_old());
+}
+
+/* KOB-246: turning the scheduled updates off, the Update button, and trying a failed update again
+(TS: atlas-runner.mjs checkKit, retryKit, kitWhenIdle and updateRequested). */
+
+/// A schedule that looks at once, then not again during the test, and tries a failed update
+/// again after a moment.
+fn soon() -> update::Schedule {
+    update::Schedule {
+        first: 0..0,
+        every: Duration::from_secs(3600),
+        retry_after: Duration::from_millis(600),
+        retries: 3,
+    }
+}
+
+/// Waits up to 20 s for `done`.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..2000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test]
+async fn with_automatic_updates_off_a_scheduled_check_only_says_a_release_is_out_and_update_takes_it() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let m = common::machine();
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &soon()).await }
+    });
+    eventually("the scheduled check looks", || server.asked("/krnld.json") == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(here.is_old() && server.asked("/krnld-new.tar.gz") == 0, "it is not fetched, let alone taken");
+    assert!(!keeping.is_finished());
+
+    assert!(updates.requested(1762500000000.0));
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.1.0"));
+    drop(held);
+}
+
+#[tokio::test]
+async fn each_update_press_is_acted_on_once_across_a_restart() {
+    let m = common::machine();
+    let updates = update::Updates::new(&m.dir, true);
+    assert!(!updates.requested(0.0), "no press");
+    assert!(updates.requested(5.0));
+    assert!(!updates.requested(5.0) && !updates.requested(4.0));
+    // krnld starts again, on the same state folder.
+    let again = update::Updates::new(&m.dir, true);
+    assert!(!again.requested(5.0));
+    assert!(again.requested(6.0));
+    assert_eq!(std::fs::read_to_string(m.dir.join("update-request")).unwrap(), "6");
+}
+
+#[tokio::test]
+async fn after_update_is_pressed_new_runs_wait_until_the_release_is_in() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let busy = common::shell(&c, "sleep 60").await;
+    let updates = Arc::new(update::Updates::new(&m.dir, true));
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates, source) = (m.daemon.clone(), here.exe.clone(), updates.clone(), server.source(&key));
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &soon()).await }
+    });
+    // Nothing is out at first; the press finds the release announced since.
+    eventually("the scheduled check looks", || server.asked("/krnld.json") >= 1).await;
+    server.release("99.1.0", &says("99.1.0"), &key);
+    assert!(!updates.holds_runs());
+    assert!(updates.requested(1762500000000.0));
+    eventually("new runs wait", || updates.holds_runs()).await;
+    assert!(here.is_old(), "it waits while a session runs");
+    c.request(json!({ "t": "end", "session": busy })).await.unwrap();
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.1.0"));
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_failed_update_is_tried_again_three_times_and_then_left_to_the_next_scheduled_check() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let updates = Arc::new(update::Updates::new(&m.dir, true));
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates, source) = (m.daemon.clone(), here.exe.clone(), updates.clone(), server.source(&key));
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &soon()).await }
+    });
+    // The manifest is not there, so each check fails: the first, then three more.
+    eventually("three tries more", || server.asked("/krnld.json") == 4).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(server.asked("/krnld.json"), 4, "then it gives up");
+    assert!(here.is_old() && !keeping.is_finished());
+    // A press starts again; one that fails is tried again too, and takes the release once it is out.
+    assert!(updates.requested(1.0));
+    eventually("the press looks", || server.asked("/krnld.json") >= 5).await;
+    server.release("99.1.0", &says("99.1.0"), &key);
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    drop(held);
+}
+
+// TS: retryKit: a pressed update that failed is tried again, and a scheduled check with automatic
+// updates off, which only says a release is out, does not call that off.
+#[tokio::test]
+async fn a_scheduled_check_does_not_call_off_a_pressed_update_waiting_to_be_tried_again() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    // The scheduled check comes a second in, and the pressed update is tried again after it.
+    let schedule = update::Schedule { first: 1..1, retry_after: Duration::from_millis(2500), ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates, source) = (m.daemon.clone(), here.exe.clone(), updates.clone(), server.source(&key));
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    // Pressed while nothing is announced: the check fails.
+    assert!(updates.requested(1.0));
+    eventually("the press looks", || server.asked("/krnld.json") >= 1).await;
+    server.release("99.1.0", &says("99.1.0"), &key);
+    eventually("the scheduled check looks", || server.asked("/krnld.json") >= 2).await;
+    assert!(here.is_old(), "the scheduled check only says it is out");
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    drop(held);
+}
+
+// TS: updateRequested while a kit waits for the running work: it checks again, and a newer
+// release goes in in its place.
+#[tokio::test]
+async fn a_second_press_while_a_release_waits_takes_a_newer_one() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let busy = common::shell(&c, "sleep 60").await;
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    assert!(updates.requested(1.0));
+    eventually("new runs wait", || updates.holds_runs()).await;
+    let before = server.asked("/krnld.json");
+    server.release("99.2.0", &says("99.2.0"), &key);
+    assert!(updates.requested(2.0));
+    eventually("the second press looks", || server.asked("/krnld.json") > before).await;
+    c.request(json!({ "t": "end", "session": busy })).await.unwrap();
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.2.0"));
+    assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.2.0"));
+    drop(held);
 }
