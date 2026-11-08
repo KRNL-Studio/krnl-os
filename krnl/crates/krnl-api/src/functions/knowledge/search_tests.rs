@@ -1,13 +1,14 @@
 //! knowledge.test.ts's search, fetch and library tests, and the agent API's knowledge reads, on a
 //! real store. Pages are put in the store as today's tests insert them with `t.run`, or as
-//! importDocument leaves them (importDocument is not ported yet).
+//! importDocument leaves them.
 //!
-//! Ported (TS: hub/convex/knowledge.test.ts): 61 corpus traversal, 112 citation access (without its
-//! board, details and exportPage parts), 201 child folder filtering, 349 local wrappers (search,
-//! fetch and docs_page; doc_revisions and doc_metadata are not ported), 481 title lookup (doc_read;
-//! doc_write is another track's), 749 matching-token snippets, 938 cross-feature ranking, 1005 body
-//! snippets, 1016 filled library pages, 1062 project scope, 1147 hidden-match starvation, and 1203
-//! candidate pools (its page and isDone; the read counts instrument Convex's query builder).
+//! Ported (TS: hub/convex/knowledge.test.ts): 61 corpus traversal, 112 citation access (without
+//! its board part; its details and exportPage parts are in write_tests.rs), 201 child folder
+//! filtering, 349 local wrappers (search, fetch and docs_page; doc_revisions and doc_metadata are in
+//! write_tests.rs), 481 title lookup (doc_read; doc_write is another track's), 749 matching-token
+//! snippets, 938 cross-feature ranking, 1005 body snippets, 1016 filled library pages, 1062 project
+//! scope, 1147 hidden-match starvation, and 1203 candidate pools (its page and isDone; the read
+//! counts instrument Convex's query builder).
 //! Not ported: 153 live board search (no boards table until T7, KOB-187).
 
 use krnl_core::{AppError, Table};

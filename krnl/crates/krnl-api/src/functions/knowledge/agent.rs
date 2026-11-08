@@ -1,24 +1,30 @@
-//! The agent API's knowledge reads (agentApi.ts): `docs`, `doc_read`, `knowledge_search`,
-//! `knowledge_fetch` and `docs_page`, each with the signature of an agent API read action.
+//! The agent API's knowledge actions (agentApi.ts): the reads `docs`, `doc_read`,
+//! `knowledge_search`, `knowledge_fetch`, `docs_page`, `doc_details` and `doc_revisions`, and the
+//! writes `doc_metadata` and `doc_move`, each with the signature of an agent API action.
 //!
 //! The agent API's action table (agent_api/mod.rs `action_of`) is another track's, so these are
 //! not wired in yet: each is one line there, `"docs" => Action::Read(knowledge::agent::docs)` and
-//! so on, which the coordinator adds. Until then the agent API answers them unported, as before.
+//! so on. The reads up to `doc_read` are wired; `doc_details`, `doc_revisions`, `doc_metadata` and
+//! `doc_move` are not yet, and the coordinator adds them. Until then the agent API answers those
+//! four unported, as before.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use krnl_core::access::{check, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read};
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Map, Value};
 
+use super::details::{details_for, revisions_for, RevisionsArgs};
+use super::edit::{move_for, update_metadata_for, MetadataArgs, MoveArgs};
 use super::page::{page_for, DocType, PageArgs, Status};
 use super::search::{fetch_for, search_for, Kind, SearchArgs, KINDS};
 use crate::access::{access, ask_page, folder_path, in_workspace, viewer_for, Access, Feature, Level};
 use crate::functions::agent_api::args::{need, optional_ref, str, Args, TEXT_MAX};
 use crate::functions::agent_api::names::{folder_for, project_for};
 use crate::functions::agent_api::shapes::iso;
+use crate::functions::agent_api::Verified;
 use crate::functions::js::js_len;
 use crate::functions::paging::PageOpts;
 use crate::functions::str_of;
@@ -371,4 +377,163 @@ pub(crate) fn doc_for(ctx: &Ctx, r: &Read, me: &Doc, a: &Args, creating: bool) -
         Some(d) => shown(d),
         None => Err(missing()),
     }
+}
+
+/// TS: agentApi.ts:1265 doc_details: a page's details, metadata only (doc_read returns the content).
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
+pub fn doc_details(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
+    let doc = doc_for(ctx, r, me, a, false)?;
+    let result =
+        details_for(ctx, r, me, id(doc.get()))?.ok_or_else(|| AppError::app("not_found", "No such document"))?;
+    Ok(result.map(|mut v| {
+        if let Some(d) = v["doc"].as_object_mut() {
+            d.remove("markdown");
+            d.remove("blocks");
+        }
+        v
+    }))
+}
+
+/// `Number.isSafeInteger(v) && v >= min` for an untyped argument.
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
+fn whole_at_least(v: &Value, min: f64) -> bool {
+    v.as_f64().is_some_and(|n| super::safe_integer(n) && n >= min)
+}
+
+/// TS: agentApi.ts:1318 doc_revisions: a page's revisions, or one with its content, and a cursor alias.
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
+pub fn doc_revisions(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
+    let doc = doc_for(ctx, r, me, a, false)?;
+    let revision = match a.get("revision") {
+        None => None,
+        Some(v) if whole_at_least(v, 1.0) => v.as_f64(),
+        Some(_) => return Err(bad("Invalid revision")),
+    };
+    let args = RevisionsArgs { doc_id: id(doc.get()).to_owned(), pagination_opts: pagination(a)?, revision };
+    let result = revisions_for(ctx, r, me, &args)?;
+    Ok(result.map(|mut v| {
+        let done = v["isDone"] == true;
+        v["revisions"] = v["page"].clone();
+        v["nextCursor"] = if done { Value::Null } else { v["continueCursor"].clone() };
+        v
+    }))
+}
+
+/// A page named by id, or by title in a project: the `{ id, project }` docFor is given.
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
+fn named(reference: &str, project: Option<&Value>) -> Args {
+    let mut out = Args::new();
+    out.insert("id".into(), json!(reference));
+    if let Some(p) = project {
+        out.insert("project".into(), p.clone());
+    }
+    out
+}
+
+/// TS: agentApi.ts:1275 doc_metadata: a page's details and review status, as the details panel
+/// saves them.
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
+pub fn doc_metadata(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let doc = doc_for(ctx, w, me, a, false)?;
+    let expected_revision = match a.get("expectedRevision") {
+        None => None,
+        Some(v) if whole_at_least(v, 0.0) => v.as_f64(),
+        Some(_) => return Err(bad("Invalid expectedRevision")),
+    };
+    let tags = match a.get("tags") {
+        None => None,
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
+            Some(items.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+        }
+        Some(_) => return Err(bad("tags must be an array of text")),
+    };
+    let review_due_at = match a.get("reviewDueAt") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(Some(v.as_f64().ok_or_else(|| bad("Invalid reviewDueAt"))?)),
+    };
+    let source_url = match a.get("sourceUrl") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if js_len(s) <= 4000 => Some(Some(s.clone())),
+        Some(_) => return Err(bad("Invalid sourceUrl")),
+    };
+    let superseded_by = match a.get("supersededBy") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => {
+            // A successor named by title is looked for in the project given; one given by id may
+            // be in any the agent sees.
+            let next = knowledge_text(a, "supersededBy", 200, true)?.unwrap_or_default();
+            let project = if is_id_of(next, Table::Docs) { None } else { a.get("project") };
+            let successor = doc_for(ctx, w, me, &named(next, project), false)?;
+            Some(Some(id(successor.get()).to_owned()))
+        }
+    };
+    let doc_type = parsed::<DocType>(knowledge_enum(a, "docType", &KNOWLEDGE_DOC_TYPES)?)?;
+    let status = parsed::<Status>(knowledge_enum(a, "status", &KNOWLEDGE_STATUSES)?)?;
+    update_metadata_for(
+        ctx,
+        w,
+        me,
+        MetadataArgs {
+            doc_id: id(doc.get()).to_owned(),
+            doc_type,
+            expected_revision,
+            status,
+            tags,
+            review_due_at,
+            source_url,
+            superseded_by,
+            ..Default::default()
+        },
+    )?;
+    Ok(doc.map(|d| json!({ "ok": true, "docId": d["_id"] })))
+}
+
+/// TS: agentApi.ts:1307 doc_move: a page under another page, or a top page in a folder.
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into agent_api's action table by the coordinator"))]
+pub fn doc_move(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let doc = doc_for(ctx, w, me, a, false)?;
+    let parent = match a.get("parentId") {
+        None => return Err(bad("parentId is required; use null for a top page")),
+        Some(Value::Null) => None,
+        Some(_) => {
+            let reference = knowledge_text(a, "parentId", 200, true)?.unwrap_or_default();
+            Some(doc_for(ctx, w, me, &named(reference, doc.get().get("projectId")), false)?)
+        }
+    };
+    let project = match doc.get().get("projectId").and_then(Value::as_str) {
+        Some(p) => w.get(Table::Projects, p)?,
+        None => None,
+    };
+    let ac = access(ctx, w, me);
+    let folder = folder_for(&ac, project.as_ref(), knowledge_text(a, "folder", 200, false)?)?;
+    let folder = match folder {
+        Some(f) => Some(check(&viewer_for(me), f, &in_workspace).ok_or_else(|| bad("Invalid folder"))?),
+        None => None,
+    };
+    let parent_id = parent.as_ref().map(|p| id(p.get()).to_owned());
+    move_for(
+        ctx,
+        w,
+        me,
+        MoveArgs {
+            doc_id: id(doc.get()).to_owned(),
+            parent_id,
+            folder_id: Some(folder.as_ref().map(|f| id(f.get()).to_owned())),
+        },
+    )?;
+    let parent = Visible::from_rows(parent.into_iter().collect()).flatten();
+    let folder = Visible::from_rows(folder.into_iter().collect()).flatten();
+    Ok(doc.zip(parent).zip(folder).map(|((d, parent), folder)| {
+        let mut out = json!({ "ok": true, "docId": d["_id"], "parentId": Value::Null });
+        if let Some(p) = parent.first() {
+            out["parentId"] = p["_id"].clone();
+        }
+        if let Some(f) = folder.first() {
+            out["folderId"] = f["_id"].clone();
+        }
+        out
+    }))
 }

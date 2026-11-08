@@ -1,16 +1,24 @@
-//! hub/convex/knowledge.ts, in part: the library list (`page`), search and fetch (`search`,
-//! `fetchFor`), the agent API's knowledge reads (`agent`), and `refreshLinksFor`, which every
-//! recorded change of a page calls. Details, metadata, review, moves, revisions, import and export
-//! are not ported yet: today's hub calls them, and the core answers that it has no such function.
+//! hub/convex/knowledge.ts: the library list (`page`), search and fetch (`search`, `fetchFor`), a
+//! page's details and revisions, its metadata and review status, moves, export and source imports,
+//! the agent API's knowledge actions (`agent`), and `refreshLinksFor`, which every recorded change
+//! of a page calls. Agent and OAuth callers of export and import (knowledgeTransport.ts) are not
+//! ported yet.
 //!
 //! Function by function (TS: hub/convex/knowledge.ts):
 //! - `page` :276, pageFor :173 (`page.rs`)
 //! - `search` :685, searchFor :598, fetchFor :673 (`search.rs`)
+//! - `details` :760, detailsFor :705, `revisions` :978, revisionsFor :941 (`details.rs`)
+//! - `updateMetadata` :851, updateMetadataFor :770, `move` :923, moveFor :858 (`edit.rs`)
+//! - `exportPage` :1099, exportMetadata :1011, `importDocument` :1229, importCommit :1149
+//!   (`transfer.rs`)
 //! - refreshLinksFor :985 (below)
 
 pub(crate) mod agent;
+mod details;
+mod edit;
 mod page;
 mod search;
+mod transfer;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
@@ -20,11 +28,21 @@ use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg};
+use super::js::truthy;
 use super::{fields, str_of, Functions, Run};
-use crate::access::require_member;
+use crate::access::{access, assert_can_at, require_member, Access, Feature, Level};
 use crate::rpc::{Ctx, Reply};
 
-pub const FUNCTIONS: Functions = &[("knowledge:page", Run::Query(page)), ("knowledge:search", Run::Query(search))];
+pub const FUNCTIONS: Functions = &[
+    ("knowledge:page", Run::Query(page)),
+    ("knowledge:search", Run::Query(search)),
+    ("knowledge:details", Run::Query(details::details)),
+    ("knowledge:updateMetadata", Run::Mutation(edit::update_metadata)),
+    ("knowledge:move", Run::Mutation(edit::move_doc)),
+    ("knowledge:revisions", Run::Query(details::revisions)),
+    ("knowledge:exportPage", Run::Action(transfer::export_page)),
+    ("knowledge:importDocument", Run::Action(transfer::import_document)),
+];
 
 /// The member a person's call is, who must be a person. TS: knowledge.ts:90 human
 fn human(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Doc> {
@@ -33,6 +51,34 @@ fn human(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Doc> {
         return Err(AppError::app("forbidden", "Human membership required"));
     }
     Ok(me)
+}
+
+/// The page's workspace member, who must be a person. TS: knowledge.ts:139 docHuman
+fn doc_human(ctx: &Ctx, r: &Read, doc_id: &str) -> AppResult<Doc> {
+    let doc = r.get(Table::Docs, doc_id)?.ok_or_else(|| AppError::app("not_found", "No such document"))?;
+    human(ctx, r, str_of(&doc, "workspaceId"))
+}
+
+/// A page of the member's workspace they can view, or None. TS: knowledge.ts:125 visible
+pub(crate) fn visible(r: &Read, ac: &Access, me: &Doc, id: &str) -> AppResult<Option<Doc>> {
+    let doc = if is_id_of(id, Table::Docs) { r.get(Table::Docs, id)? } else { None };
+    let Some(doc) = doc.filter(|d| d.get("workspaceId") == me.get("workspaceId")) else { return Ok(None) };
+    Ok(if ac.at(&ac.doc_place(&doc, None)?)?.docs >= Level::View { Some(doc) } else { None })
+}
+
+/// A page the member can edit, not archived. TS: knowledge.ts:131 editable
+pub(crate) fn editable(ctx: &Ctx, r: &Read, me: &Doc, id: &str) -> AppResult<Doc> {
+    let ac = access(ctx, r, me);
+    let doc = visible(r, &ac, me, id)?
+        .filter(|d| !truthy(d.get("archived")))
+        .ok_or_else(|| AppError::app("not_found", "No such document"))?;
+    assert_can_at(ctx, r, me, &ac.doc_place(&doc, None)?, Feature::Docs, Level::Edit, "document")?;
+    Ok(doc)
+}
+
+/// `Number.isSafeInteger(n)`.
+pub(crate) fn safe_integer(n: f64) -> bool {
+    n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0
 }
 
 /// The id arguments a list or search names, checked as their validators check them.
@@ -109,3 +155,5 @@ pub(crate) fn refresh_links_for(w: &Write, doc_id: &str, markdown: &str, blocks:
 mod search_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_tests;
