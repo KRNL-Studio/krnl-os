@@ -1,13 +1,13 @@
-/* Boards own their project and folder. No step starts a run or changes shared folders.
-   Every kept step is traced in boards-report.md. */
-import { m, q, mayFail, missing } from './lib.mjs';
+/* Boards own their project and folder. No step starts a run or changes shared folders. Every board
+   is made from a given document: a starter board's id is random on both backends, and boards:list
+   answers it as `key`. boards:uploadUrl is left out too: its one-use URL carries a token. Both are
+   covered by the Rust tests. */
+import { m, q, missing } from './lib.mjs';
 const document = JSON.stringify({ id: 'side-board', name: 'Side plan', theme: 'paper', links: [], arrows: [], cards: [] });
 const noop = (hid) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"noop"}' });
 export default [
-  mayFail(m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Board checks' }), 'boardsKey', (v) => v.key)),
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
   m('folders:create', (s) => ({ projectId: s.boardsProject, name: 'Board folder' }), 'boardsFolder'),
-  m('boards:create', (s) => ({ workspaceId: s.ws, projectId: s.boardsProject, name: 'Starter' }), 'boardsStarter'),
   m('boards:create', (s) => ({ workspaceId: s.ws, projectId: s.boardsProject, name: 'Side plan', board: document }), 'boardsPlan'),
   q('boards:list', (s) => ({ workspaceId: s.ws, projectId: s.boardsProject })),
   q('boards:load', (s) => ({ boardId: s.boardsPlan })),
@@ -32,8 +32,6 @@ export default [
   q('folders:contents', (s) => ({ projectId: s.boardsProject })),
   m('folders:file', (s) => ({ kind: 'board', id: s.boardsPlan, folderId: null })),
   q('presence:boardRoom', (s) => ({ boardId: s.boardsPlan })),
-  // Its one-use URL contains a token. The harness does not normalise upload URLs.
-  m('boards:uploadUrl', (s) => ({ boardId: s.boardsPlan })),
   q('boards:media', (s) => ({ boardId: s.boardsPlan })),
   m('boards:addMedia', (s) => ({ boardId: s.boardsPlan, name: 'bad', storageId: missing(540) })),
   m('boards:addMedia', (s) => ({ boardId: s.boardsPlan, name: '0123456789abcdef.png', storageId: missing(540) })),

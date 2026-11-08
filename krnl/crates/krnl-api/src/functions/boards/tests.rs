@@ -12,6 +12,10 @@ fn append(w: &World, b: &Value, ops: Vec<Value>) {
 fn ops(w: &World, b: &Value) -> Vec<Value> {
     w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":0})).as_array().unwrap().clone()
 }
+fn can_preview_as(w: &World, who: &crate::Identity, b: &Value) -> bool {
+    let ctx = Ctx::new(&w.app, who);
+    w.app.store.read(|r| Ok(can_preview(&ctx, r, b.as_str().unwrap()))).unwrap().unwrap()
+}
 fn project(w: &World) -> Value {
     w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Boards"}))
 }
@@ -51,8 +55,8 @@ fn outsiders_cannot_read_or_change_boards() {
     let w = World::new("board-outsider");
     let b = create(&w, "Private");
     let stranger = person("stranger");
-    assert_eq!(w.ok(&w.owner, "boards:canPreview", json!({"boardId":b})), true);
-    assert_eq!(w.ok(&stranger, "boards:canPreview", json!({"boardId":b})), false);
+    assert!(can_preview_as(&w, &w.owner, &b));
+    assert!(!can_preview_as(&w, &stranger, &b));
     assert_eq!(w.ok(&stranger, "boards:load", json!({"boardId":b})), Value::Null);
     assert_eq!(w.ok(&stranger, "boards:ops", json!({"boardId":b,"after":0})), json!([]));
     assert!(w.call(&stranger, "boards:appendOps", json!({"boardId":b,"ops":[]})).is_err());
@@ -390,7 +394,7 @@ fn board_permissions_folder_contents_and_truncated_op_ids() {
         })
         .unwrap();
     assert_eq!(w.ok(&reader, "boards:load", json!({"boardId":b}))["canEdit"], false);
-    assert_eq!(w.ok(&reader, "boards:canPreview", json!({"boardId":b})), false);
+    assert!(!can_preview_as(&w, &reader, &b));
     assert_eq!(
         w.refused(&reader, "boards:appendOps", json!({"boardId":b,"ops":[]})),
         "You need edit access to boards here"
@@ -422,4 +426,17 @@ fn board_json_parsing_reaches_the_typescript_nesting_limits() {
     append(&w, &b, vec![change_op]);
     assert_eq!(ops(&w, &b).len(), 1);
     w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":snapshot,"at":1}));
+}
+#[test]
+fn ops_after_a_point_are_only_the_newer_ones_oldest_first() {
+    let w = World::new("board-ops-after");
+    let b = create(&w, "Plan");
+    append(&w, &b, vec![op("one"), op("two"), op("three")]);
+    let all = ops(&w, &b);
+    let at = all[0]["_creationTime"].clone();
+    let after = w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":at}));
+    let hids: Vec<_> = after.as_array().unwrap().iter().map(|o| o["hid"].clone()).collect();
+    assert_eq!(hids, [json!("two"), json!("three")]);
+    let last = all[2]["_creationTime"].clone();
+    assert_eq!(w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":last})), json!([]));
 }

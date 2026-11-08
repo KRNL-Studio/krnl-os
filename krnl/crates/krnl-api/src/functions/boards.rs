@@ -19,7 +19,6 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 
 pub const FUNCTIONS: Functions = &[
-    ("boards:canPreview", Run::Query(preview)),
     ("boards:list", Run::Query(list)),
     ("boards:archived", Run::Query(archived)),
     ("boards:create", Run::Mutation(create)),
@@ -77,7 +76,8 @@ pub(crate) fn readable(ctx: &Ctx, r: &Read, board_id: &str) -> AppResult<Option<
     let perms = access(ctx, r, &me).at(&Place::of(&b))?;
     Ok((perms.boards >= Level::View).then_some((b, me, perms.boards >= Level::Edit)))
 }
-// TS: hub/convex/boards.ts:26 (canPreview)
+// TS: hub/convex/boards.ts:26 (canPreview). An internalQuery there, so it is not registered: only the
+// link preview action asks it.
 pub(crate) fn can_preview(ctx: &Ctx, r: &Read, board_id: &str) -> AppResult<bool> {
     Ok(readable(ctx, r, board_id)?.is_some_and(|(_, _, edit)| edit))
 }
@@ -90,13 +90,6 @@ fn board_arg(a: Value) -> AppResult<String> {
     let BoardArgs { board_id } = args(a)?;
     id_arg(&board_id, Table::Boards, "boardId")?;
     Ok(board_id)
-}
-fn preview(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let b = board_arg(a)?;
-    match readable(ctx, r, &b)? {
-        Some((board, _, edit)) => shown(ctx, r, &board, json!(edit)),
-        None => Ok(Visible::empty().map(|_: Value| json!(false))),
-    }
 }
 // TS: hub/convex/boards.ts:32 (editable)
 fn editable(ctx: &Ctx, r: &Read, board_id: &str) -> AppResult<(Doc, Doc)> {
@@ -389,14 +382,19 @@ fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&board_id, Table::Boards, "boardId")?;
     let Some((b, _, _)) = readable(ctx, r, &board_id)? else { return Ok(Visible::empty().map(|_: Value| json!([]))) };
     let range = Index::get(Table::BoardOps, "by_boardId")?.eq("boardId", board_id.as_str());
-    let out: Vec<_> =
-        crate::access::take(r.walk(&range, Order::Asc, None)?, 1000, |o| number(o, "_creationTime") > after)
-            .into_iter()
-            .map(|mut b| {
-                b.remove("boardId");
-                b
-            })
-            .collect();
+    // TS bounds the index at `after`; this store cannot bound _creationTime, so it walks back from the
+    // newest and stops at `after`, reading only the ops a subscriber has not seen.
+    let newer = r.walk(&range, Order::Desc, None)?.take_while(|o| number(o, "_creationTime") > after);
+    let mut rows = crate::access::take(newer, usize::MAX, |_| true);
+    rows.reverse();
+    rows.truncate(1000);
+    let out: Vec<_> = rows
+        .into_iter()
+        .map(|mut b| {
+            b.remove("boardId");
+            b
+        })
+        .collect();
     shown(ctx, r, &b, json!(out))
 }
 // TS: hub/convex/boards.ts:228 (checkOpJson)
