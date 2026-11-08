@@ -53,7 +53,7 @@ export default [
   add('Leaf', 'Other'),
   call('folder_update', () => ({ project: PROJECT, folder: 'Leaf', name: 'Ambiguous' })),
   call('folder_update', (s) => ({ project: PROJECT, folder: s.organiseNotes, name: 'Notes' })),
-  call('channel_add', () => ({ project: PROJECT, folder: 'Research / Notes', name: 'Launch Day', topic: 'Friday' }), 'organiseChannel', (v) => v.result.id),
+  call('channel_add', () => ({ project: PROJECT, folder: 'Notes', name: 'Launch Day', topic: 'Friday' }), 'organiseChannel', (v) => v.result.id),
   call('channel_update', () => ({ project: PROJECT, channel: '#launch-day', name: 'Go live', topic: 'Saturday' })),
   call('channel_update', (s) => ({ channel: s.organiseChannel, topic: '' })),
   call('channel_update', (s) => ({ channel: s.organiseChannel, name: 'x', project: 'Launch' })),
