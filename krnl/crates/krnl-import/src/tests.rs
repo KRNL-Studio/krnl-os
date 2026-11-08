@@ -1258,10 +1258,58 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
                 |row| row.get(0),
             )?;
             assert!(logged > 10, "{logged}");
-            assert_eq!(sql_count_in(r, "select count(*) from importedRows where tbl like 'database%'"), 0);
+            // Of the database tables nothing is kept aside but the note that the clock round is to start again.
+            let kept: Vec<String> = r
+                .conn()
+                .prepare("select tbl || ' ' || id from importedRows where tbl like 'database%'")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(kept, [format!("{TIME_REFRESH} {db}")]);
             Ok(())
         })
         .unwrap();
+    // The database tables' rows take readings of their own, so the others' run on as an importer that
+    // kept those rows aside gave them: one device id and one count for each.
+    let database_tables: Vec<u32> = [
+        Table::Databases,
+        Table::DatabaseViews,
+        Table::DatabaseRows,
+        Table::DatabaseRelationEdges,
+        Table::DatabaseChanges,
+        Table::DatabaseComments,
+    ]
+    .iter()
+    .map(|t| t.number())
+    .collect();
+    let readings = store.ops_since(0, 10_000).unwrap().0;
+    let (of_databases, others): (Vec<_>, Vec<_>) = readings.iter().partition(|o| database_tables.contains(&o.table));
+    for group in [&of_databases, &others] {
+        let hlcs: Vec<Hlc> = group.iter().map(|o| Hlc::decode(&o.hlc).unwrap()).collect();
+        assert!(hlcs.iter().all(|h| h.device == hlcs[0].device && h.millis == hlcs[0].millis));
+        let mut counters: Vec<u32> = hlcs.iter().map(|h| h.counter).collect();
+        counters.sort_unstable();
+        assert_eq!(counters, (0..group.len() as u32).collect::<Vec<_>>());
+    }
+    let device = |o: &Op| Hlc::decode(&o.hlc).unwrap().device;
+    assert_eq!(device(of_databases[0]), device(others[0]) ^ DATABASE_READINGS);
+    // A row's page is among the file's rows: the page goes with its row, never on its own.
+    let t = Temp::new("databases-page");
+    let store = t.store();
+    let page = new_id(Table::Docs);
+    let no_page = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseRows")]);
+        l.extend([
+            row("databases", &db, 1793927225000.0, json!({ "workspaceId": s.ws, "name": "Leads" })),
+            row(
+                "databaseRows",
+                &acme,
+                1793927225002.0,
+                json!({ "workspaceId": s.ws, "databaseId": db, "pageId": page, "values": {} }),
+            ),
+        ]);
+    });
+    let error = format!("{:#}", import(&store, &t.file(&no_page), "verify@atlas.test").unwrap_err());
+    assert!(error.contains(&format!("points at {page}, which is not in the export of Verify")), "{error}");
     // A row of a database that is not in the file stops the import.
     let t = Temp::new("databases-orphan");
     let store = t.store();
@@ -1291,8 +1339,4 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
     });
     let error = format!("{:#}", import(&store, &t.file(&confirmation), "verify@atlas.test").unwrap_err());
     assert!(error.contains("is a table a workspace export never carries"), "{error}");
-}
-
-fn sql_count_in(r: &krnl_store::Read, sql: &str) -> i64 {
-    r.conn().query_row(sql, [], |row| row.get(0)).unwrap()
 }

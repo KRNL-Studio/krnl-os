@@ -2,92 +2,162 @@
 //! before the core had those tables (KOB-426). A later import puts them straight into their tables
 //! (krnl-import's `carried`); this moves the earlier ones there too, with the ids and creation times they
 //! came with, through the change log (`Write::insert_moved`), so sync sends them on as it sends what an
-//! import writes. A database moves in without the time its next round of clock formulas was due, as an
-//! import moves one in: that round's job stayed with the hosted app.
+//! import writes.
+//!
+//! A database moves in whole, in one write: its views, rows, relation edges, history and comments with
+//! it. So nothing here ever reads one that is part way in (a conversion that would finish over half its
+//! rows, an edge whose row is not here yet), and no edit falls between a row and the edges that mirror it.
+//!
+//! A database moves in without the time its next round of clock formulas was due, as an import moves one
+//! in: that round's job stayed with the hosted app. Each one that moves in, here or in an import, is noted
+//! under `TIME_REFRESH`, and once the databases have moved in its round starts again
+//! (TS: hub/convex/lib/databaseComputed.ts:405 scheduleTimeRefresh). A formula can read the clock through
+//! a relation, so a round waits for the databases it reads.
 //!
 //! A bulk edit waiting to be confirmed (`databaseConfirmations`) is never in an export, and a database's
 //! forms and templates wait for their own port.
 
 use krnl_core::{table_number_of, AppResult, Table};
-use krnl_store::rusqlite::params;
+use krnl_store::rusqlite::{params, ToSql};
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
 
+use super::database_computed::schedule_time_refresh;
 use super::{Job, Jobs};
 use crate::App;
 
 pub const JOBS: Jobs = &[("databases:moveIn", Job::Mutation(move_in))];
 
-/// The tables this moves, parents first, so a run that stops part way never leaves a row without its
-/// database.
-const TABLES: &[Table] = &[
-    Table::Databases,
-    Table::DatabaseViews,
-    Table::DatabaseRows,
-    Table::DatabaseRelationEdges,
-    Table::DatabaseChanges,
-    Table::DatabaseComments,
+/// The table under which `importedRows` notes, by database id, a database whose round of clock formulas
+/// is to start again. krnl-import notes the ones it moves in under the same name (its `TIME_REFRESH`).
+const TIME_REFRESH: &str = "databases.timeRefresh";
+
+/// A database's rows in other tables, with the field that names it, in the order they move in.
+const CHILDREN: &[(Table, &str)] = &[
+    (Table::DatabaseViews, "databaseId"),
+    (Table::DatabaseRows, "databaseId"),
+    (Table::DatabaseRelationEdges, "sourceDatabaseId"),
+    (Table::DatabaseChanges, "databaseId"),
+    (Table::DatabaseComments, "databaseId"),
 ];
 const BATCH: usize = 200;
 
-/// Moves up to `BATCH` kept rows into their tables, a table at a time in the order of `TABLES` and each
-/// in id order, from the row after `after` in table `table` (from the first when they are left out, as
-/// the scheduler's runs at start and every five minutes leave them). A run that found a whole batch hands
-/// on to the next, after the last row it looked at. A row whose id this device has a change for already
-/// (it arrived by sync from a device that moved it in, and was perhaps deleted there since) is not moved
-/// again: its kept copy goes. A row that cannot move (an id of another table, fields that do not read)
-/// keeps its place and is skipped, so it never holds the others up.
+/// Moves kept databases in, each whole, in id order from the one after `after` (from the first when it
+/// is left out, as the scheduler's runs at start and every five minutes leave it). A run stops after the
+/// database that brings it to `BATCH` rows and hands on to the next, after that database. A run that
+/// reaches the last one starts the rounds of clock formulas noted under `TIME_REFRESH`.
+///
+/// A database whose id this device has a change for already (it arrived by sync from a device that moved
+/// it in) is not moved again: its kept copy goes, and so does each of its rows that is here too, while
+/// the others move in. When it was deleted since, its rows stay kept. A row that cannot move (an id of another table, fields that do not read
+/// or the store refuses) keeps its place and is skipped, so it never holds the others up; its database's
+/// rows wait with a database that cannot move.
 fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
-    let from = args.get("table").and_then(Value::as_str);
-    let mut after = args.get("after").and_then(Value::as_str).unwrap_or("").to_owned();
-    let start = TABLES.iter().position(|t| Some(t.name()) == from).unwrap_or(0);
+    let after = args.get("after").and_then(Value::as_str).unwrap_or("");
+    let databases = kept(
+        w,
+        "select id, created, doc from importedRows where tbl = ?1 and id > ?2 order by id",
+        params![Table::Databases.name(), after],
+    )?;
     let mut looked = 0;
-    for (i, &table) in TABLES.iter().enumerate().skip(start) {
-        if i > start {
-            after.clear();
+    for (id, created, doc) in databases {
+        looked += 1;
+        if !move_one(w, Table::Databases, &id, created, &doc)? {
+            continue;
         }
-        let kept: Vec<(String, f64, String)> = {
-            let mut stmt = w
-                .conn()
-                .prepare_cached(
-                    "select id, created, doc from importedRows where tbl = ?1 and id > ?2 order by id limit ?3",
-                )
-                .map_err(anyhow::Error::from)?;
-            let rows = stmt
-                .query_map(params![table.name(), after, (BATCH - looked) as i64], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
-                .map_err(anyhow::Error::from)?;
-            rows.collect::<Result<_, _>>().map_err(anyhow::Error::from)?
-        };
-        for (id, created, doc) in kept {
-            looked += 1;
-            after.clone_from(&id);
-            if table_number_of(&id) != Some(table.number()) {
-                tracing::warn!(id, table = table.name(), "Kept row has an id of another table");
-                continue;
-            }
-            if !w.moved_in_already(&id)? {
-                let Ok(mut fields) = serde_json::from_str::<Doc>(&doc) else {
-                    tracing::warn!(id, table = table.name(), "Kept row's fields do not read");
-                    continue;
-                };
-                if table == Table::Databases {
-                    fields.remove("timeRefreshAt");
-                }
-                w.insert_moved(table, &id, created, fields)?;
-            }
+        if w.get(Table::Databases, &id)?.is_none() {
+            // Moved in on another device and deleted since: its rows stay where they are, as no
+            // database of theirs is here to show them.
             w.conn()
-                .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, table.name()])
+                .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, Table::Databases.name()])
                 .map_err(anyhow::Error::from)?;
+            continue;
         }
-        if looked == BATCH {
-            let next = json!({ "table": table.name(), "after": after });
-            crate::scheduler::run_after(w, 0.0, "databases:moveIn", next)?;
-            break;
+        // Its kept copy becomes the note that its round of clock formulas is to start again.
+        w.conn()
+            .execute(
+                "update importedRows set tbl = ?2, doc = '{}' where id = ?1 and tbl = ?3",
+                params![id, TIME_REFRESH, Table::Databases.name()],
+            )
+            .map_err(anyhow::Error::from)?;
+        for &(table, by) in CHILDREN {
+            let rows = kept(
+                w,
+                &format!(
+                    "select id, created, doc from importedRows where tbl = ?1 and json_extract(doc, '$.{by}') = ?2 order by id"
+                ),
+                params![table.name(), id],
+            )?;
+            for (row, created, doc) in rows {
+                looked += 1;
+                if move_one(w, table, &row, created, &doc)? {
+                    w.conn()
+                        .execute("delete from importedRows where id = ?1 and tbl = ?2", params![row, table.name()])
+                        .map_err(anyhow::Error::from)?;
+                }
+            }
+        }
+        if looked >= BATCH {
+            crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
+            return Ok(Value::Null);
         }
     }
+    // Every database has moved in that can, so a formula that reads another's clock finds it.
+    let noted = kept(w, "select id, created, doc from importedRows where tbl = ?1 order by id", params![TIME_REFRESH])?;
+    for (id, _, _) in noted {
+        match w.get(Table::Databases, &id)? {
+            Some(database) => schedule_time_refresh(w, &Value::Object(database))?,
+            None => tracing::warn!(id, "A database noted for its clock formulas is not here"),
+        }
+        w.conn()
+            .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, TIME_REFRESH])
+            .map_err(anyhow::Error::from)?;
+    }
     Ok(Value::Null)
+}
+
+fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64, String)>> {
+    let mut stmt = w.conn().prepare_cached(sql).map_err(anyhow::Error::from)?;
+    let rows = stmt.query_map(args, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(anyhow::Error::from)?;
+    Ok(rows.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
+}
+
+/// Moves one kept row into its table. Returns whether its kept copy is to go: it moved in, or it is here
+/// already. An edge moves in only while its row's cell still names the row it points at, as an edge is
+/// kept only for a cell that does; one that does not is stale, and goes.
+fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppResult<bool> {
+    if table_number_of(id) != Some(table.number()) {
+        tracing::warn!(id, table = table.name(), "Kept row has an id of another table");
+        return Ok(false);
+    }
+    if w.moved_in_already(id)? {
+        return Ok(true);
+    }
+    let Ok(mut fields) = serde_json::from_str::<Doc>(doc) else {
+        tracing::warn!(id, table = table.name(), "Kept row's fields do not read");
+        return Ok(false);
+    };
+    if table == Table::Databases {
+        fields.remove("timeRefreshAt");
+    }
+    if table == Table::DatabaseRelationEdges && !mirrors_its_cell(w, &fields)? {
+        tracing::warn!(id, "Kept relation edge no longer matches its row's cell");
+        return Ok(true);
+    }
+    // The store checks a row before it writes anything of it.
+    if let Err(error) = w.insert_moved(table, id, created, fields) {
+        tracing::warn!(id, table = table.name(), %error, "Kept row could not move in");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Whether an edge's row is here and its cell for the edge's property names the edge's target.
+fn mirrors_its_cell(w: &Write, edge: &Doc) -> AppResult<bool> {
+    let text = |k: &str| edge.get(k).and_then(Value::as_str).unwrap_or_default();
+    let Some(source) = w.get(Table::DatabaseRows, text("sourceId"))? else { return Ok(false) };
+    let cell = source.get("values").and_then(|v| v.get(text("propertyId")));
+    Ok(cell.and_then(Value::as_array).is_some_and(|ids| ids.iter().any(|t| t.as_str() == Some(text("targetId")))))
 }
 
 #[cfg(test)]

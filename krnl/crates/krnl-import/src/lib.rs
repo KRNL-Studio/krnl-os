@@ -29,7 +29,7 @@
 //!   issue's work queue job that was still open, for the same reason (the issue moves in without it);
 //!   and a scheduled job, which the export never carries and which would run here again. A
 //!   database moves in without the time its next round of clock formulas was due, as that round's
-//!   job stayed behind.
+//!   job stayed behind; it is noted (`TIME_REFRESH`), and the round starts again here.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
 //!   their email: their account becomes this device's through a local sign-in binding, made after
 //!   the rows. A binding to an account the app made at an earlier launch gives way only when no
@@ -66,6 +66,14 @@ const EARLIEST: u64 = 1_704_067_200_000;
 const AHEAD: u64 = 5 * 60 * 1000;
 /// The table under which `importedRows` keeps an issue's open work queue job.
 pub const QUEUE_JOBS: &str = "issues.workQueue";
+/// The table under which `importedRows` notes, by database id, a database whose round of clock
+/// formulas is to start again here (krnl-api's database_move_in.rs starts it).
+pub const TIME_REFRESH: &str = "databases.timeRefresh";
+/// The database tables' rows take clock readings of their own, counted on their own, under the file's
+/// device id with these bits flipped ("database"). An earlier importer kept those rows aside (KOB-426)
+/// and gave the other rows the readings they still take, so two devices that imported one file, with
+/// this importer and with that one, never give one reading to two different changes.
+const DATABASE_READINGS: u64 = 0x6461_7461_6261_7365;
 
 /// What an import did, table by table.
 #[derive(Debug)]
@@ -191,6 +199,8 @@ struct Run<'a, 'c> {
     header: Option<Header>,
     footer: Option<Value>,
     seq: u64,
+    /// The database tables' own count of readings (`DATABASE_READINGS`).
+    database_seq: u64,
     /// Each row of the file so far, and its table.
     ids: HashMap<String, String>,
     placed: Vec<(Place, String, String)>,
@@ -224,6 +234,7 @@ impl<'a, 'c> Run<'a, 'c> {
             header: None,
             footer: None,
             seq: 0,
+            database_seq: 0,
             ids: HashMap::new(),
             placed: Vec::new(),
             counts: BTreeMap::new(),
@@ -397,11 +408,12 @@ impl<'a, 'c> Run<'a, 'c> {
             }
             // When the hosted app's next round of clock formulas is due. The export carries the time but
             // not the scheduled job, and here a recent one would read as a round already booked, so
-            // those values would not move again until something started a new round. Without it, the
-            // next write that needs them books one (TS: hub/convex/lib/databaseComputed.ts:405
-            // scheduleTimeRefresh).
+            // those values would not move again until something started a new round. The database is
+            // noted instead, and its round starts once the import is in (TS:
+            // hub/convex/lib/databaseComputed.ts:405 scheduleTimeRefresh).
             "databases" => {
                 doc.remove("timeRefreshAt");
+                self.keep(&id, TIME_REFRESH, created, &Map::new())?;
             }
             "_storage" => {
                 let size = doc.get("size").and_then(Value::as_u64);
@@ -522,9 +534,18 @@ impl<'a, 'c> Run<'a, 'c> {
     /// One field of a row, stamped with the import's next clock reading.
     fn op(&mut self, table: Table, id: &str, field: &str, value: Value) -> Op {
         let header = self.header.as_ref().expect("checked in take");
-        let n = self.seq;
-        self.seq += 1;
-        let hlc = Hlc { millis: header.millis + n / PER_MILLI, counter: (n % PER_MILLI) as u32, device: self.device };
+        let (seq, device) = match table {
+            Table::Databases
+            | Table::DatabaseViews
+            | Table::DatabaseRows
+            | Table::DatabaseRelationEdges
+            | Table::DatabaseChanges
+            | Table::DatabaseComments => (&mut self.database_seq, self.device ^ DATABASE_READINGS),
+            _ => (&mut self.seq, self.device),
+        };
+        let n = *seq;
+        *seq += 1;
+        let hlc = Hlc { millis: header.millis + n / PER_MILLI, counter: (n % PER_MILLI) as u32, device };
         Op { hlc: hlc.encode(), table: table.number(), id: id.to_owned(), field: field.to_owned(), value: Some(value) }
     }
 
@@ -869,7 +890,9 @@ fn never_carried(table: &str, field: &str) -> bool {
 /// The editor's copy of a page names the page as `id` (export.mts `EDITOR_TABLES`). Three links the map
 /// calls references count too, because the hosted app never leaves them pointing at a row that went,
 /// and the core writes through them: a reply's root, a sub-issue's parent and a sub-item's row (the
-/// map's `references` for messages, issues and databaseRows `parentId`).
+/// map's `references` for messages, issues and databaseRows `parentId`). And a row or template holds
+/// its page (the map's `held: 'pageId'` for docs): the page goes with it and never on its own
+/// (TS: hub/convex/deleteForever.ts:198), and the core writes the page's title through it.
 fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
     const PROJECT: (&str, &str) = ("projectId", "projects");
     const FOLDER: (&str, &str) = ("folderId", "folders");
@@ -877,6 +900,7 @@ fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
     const DATABASE: (&str, &str) = ("databaseId", "databases");
     const ROW: (&str, &str) = ("rowId", "databaseRows");
     const BOARD: (&str, &str) = ("boardId", "boards");
+    const PAGE: (&str, &str) = ("pageId", "docs");
     match table {
         "roomCodes" | "grants" | "folders" | "retiredKeys" | "sites" | "githubRepos" | "workingRules"
         | "changelogEntries" | "whatsTrueLinks" => &[PROJECT],
@@ -890,8 +914,9 @@ fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
         "docs" => &[PROJECT, ("parentId", "docs"), FOLDER],
         "docRevisions" | "docMedia" => &[("docId", "docs")],
         "docLinks" => &[("fromId", "docs"), ("toId", "docs")],
-        "databaseRows" => &[DATABASE, ("parentId", "databaseRows")],
-        "databaseViews" | "databaseForms" | "databaseTemplates" => &[DATABASE],
+        "databaseRows" => &[DATABASE, ("parentId", "databaseRows"), PAGE],
+        "databaseTemplates" => &[DATABASE, PAGE],
+        "databaseViews" | "databaseForms" => &[DATABASE],
         "databaseComments" => &[ROW],
         "databaseRelationEdges" => &[("sourceId", "databaseRows"), ("targetId", "databaseRows")],
         "databaseChanges" => &[DATABASE, ROW],

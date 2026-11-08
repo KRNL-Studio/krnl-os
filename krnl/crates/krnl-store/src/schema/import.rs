@@ -6,6 +6,8 @@
 //! are this device's alone: not in the change log, so sync never sends them. Under the table name
 //! `issues.workQueue` it also keeps, by issue id, a work queue job that was still open in the hosted
 //! app: the issue moved in without it, so it is never run twice, and the work queue's port decides.
+//! Under `databases.timeRefresh` it notes, by database id, a database moved in whose round of clock
+//! formulas is to start again here (database_move_in.rs starts it).
 
 use super::{Migration, Schema};
 

@@ -169,40 +169,191 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
     assert_eq!(still_kept(&w), [format!("databaseRows {stray}"), format!("databaseTemplates {template}")]);
 }
 
-/// A run moves a batch, and hands on to the next after the last row it looked at.
+/// A database moves in whole, whatever the batch; a run that has moved a batch of rows hands on to the
+/// next after the database it ended with.
 #[test]
-fn a_full_batch_hands_on_to_the_next() {
+fn a_database_moves_in_whole_and_a_full_batch_hands_on_to_the_next() {
     let w = World::new("database-move-in-batch");
+    let mut dbs = [new_id(Table::Databases), new_id(Table::Databases)];
+    dbs.sort();
+    let title = json!([{ "id": "title", "name": "Name", "type": "title" }]);
+    for (db, rows) in [(&dbs[0], 205), (&dbs[1], 1)] {
+        kept(&w, "databases", db, 1.0, json!({ "workspaceId": w.ws, "name": "Big", "properties": title }));
+        for i in 0..rows {
+            let values = json!({ "title": format!("Row {i}") });
+            let doc = json!({ "workspaceId": w.ws, "databaseId": db, "values": values });
+            kept(&w, "databaseRows", &new_id(Table::DatabaseRows), 2.0 + i as f64, doc);
+        }
+    }
+    let count = |db: &str| w.app.store.read(|r| r.count(Table::DatabaseRows, &[("databaseId", json!(db))])).unwrap();
+    run(&w, json!({}));
+    let next = follow_ups(&w);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0]["args"][0], json!({ "after": dbs[0] }));
+    assert_eq!((count(&dbs[0]), count(&dbs[1])), (205, 0));
+    run(&w, next[0]["args"][0].clone());
+    assert_eq!((count(&dbs[0]), count(&dbs[1])), (205, 1));
+    assert!(still_kept(&w).is_empty());
+    assert_eq!(follow_ups(&w).len(), 1);
+}
+
+/// An edge whose row's cell no longer names its target is stale: it goes, and only the others move in.
+#[test]
+fn a_stale_relation_edge_goes() {
+    let w = World::new("database-move-in-edges");
     let db = new_id(Table::Databases);
+    let (acme, other, lead) = (new_id(Table::DatabaseRows), new_id(Table::DatabaseRows), new_id(Table::DatabaseRows));
+    let (kept_edge, stale) = (new_id(Table::DatabaseRelationEdges), new_id(Table::DatabaseRelationEdges));
+    let properties = json!([
+        { "id": "title", "name": "Name", "type": "title" },
+        { "id": "company", "name": "Company", "type": "relation", "settings": { "relation": { "databaseId": db, "twoWay": false } } },
+    ]);
+    kept(&w, "databases", &db, 1.0, json!({ "workspaceId": w.ws, "name": "Leads", "properties": properties }));
+    for (id, name) in [(&acme, "Acme"), (&other, "Other")] {
+        kept(
+            &w,
+            "databaseRows",
+            id,
+            2.0,
+            json!({ "workspaceId": w.ws, "databaseId": db, "values": { "title": name } }),
+        );
+    }
+    kept(
+        &w,
+        "databaseRows",
+        &lead,
+        3.0,
+        json!({ "workspaceId": w.ws, "databaseId": db, "values": { "title": "Lead", "company": [acme] } }),
+    );
+    let edge = |source: &str, target: &str| {
+        json!({ "workspaceId": w.ws, "sourceDatabaseId": db, "sourceId": source, "propertyId": "company",
+            "targetDatabaseId": db, "targetId": target })
+    };
+    kept(&w, "databaseRelationEdges", &kept_edge, 4.0, edge(&lead, &acme));
+    // Lead's cell named Other once; the edge stayed behind when it changed.
+    kept(&w, "databaseRelationEdges", &stale, 5.0, edge(&lead, &other));
+    run(&w, json!({}));
+    let get = |id: &str| w.app.store.read(|r| r.get(Table::DatabaseRelationEdges, id)).unwrap();
+    assert!(get(&kept_edge).is_some());
+    assert!(get(&stale).is_none());
+    assert!(still_kept(&w).is_empty());
+    // Archiving a target clears the cells that name it, and ends: a stale edge would be read again
+    // on every pass.
+    for id in [&other, &acme] {
+        w.ok(
+            &w.owner,
+            "databases:rowsUpdate",
+            json!({ "databaseId": db, "edits": [{ "rowId": id, "values": {}, "archived": true }] }),
+        );
+    }
+    let lead_row = w.app.store.read(|r| r.get(Table::DatabaseRows, &lead)).unwrap().unwrap();
+    assert_eq!(lead_row["values"]["company"], json!([]));
+}
+
+/// A row the store refuses keeps its place, and the rest of its database moves in.
+#[test]
+fn a_row_the_store_refuses_stays_kept() {
+    let w = World::new("database-move-in-refused");
+    let db = new_id(Table::Databases);
+    let (fine, odd) = (new_id(Table::DatabaseRows), new_id(Table::DatabaseRows));
+    kept(&w, "databases", &db, 1.0, json!({ "workspaceId": w.ws, "name": "Leads", "properties": [] }));
+    kept(&w, "databaseRows", &fine, 2.0, json!({ "workspaceId": w.ws, "databaseId": db, "values": {} }));
+    // A field the change log would read as one key of the row's values.
+    kept(&w, "databaseRows", &odd, 3.0, json!({ "workspaceId": w.ws, "databaseId": db, "values.title": "x" }));
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w), [format!("databaseRows {odd}")]);
+    assert!(w.app.store.read(|r| r.get(Table::DatabaseRows, &fine)).unwrap().is_some());
+}
+
+/// A database whose formulas read the clock starts its round again once it has moved in, as one an
+/// import moves in does. TS: hub/convex/lib/databaseComputed.ts:405 scheduleTimeRefresh
+#[test]
+fn a_clock_round_starts_again_once_the_databases_are_in() {
+    let w = World::new("database-move-in-clock");
+    let (db, imported) = (new_id(Table::Databases), new_id(Table::Databases));
+    let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
+        "settings": { "formula": { "expression": "dateAdd(now(), 1, \"days\")", "resultType": "date", "bindings": {} } } });
+    let properties = json!([{ "id": "title", "name": "Name", "type": "title" }, clock]);
     kept(
         &w,
         "databases",
         &db,
         1.0,
-        json!({ "workspaceId": w.ws, "name": "Big", "properties": [
-        { "id": "title", "name": "Name", "type": "title" }] }),
+        json!({ "workspaceId": w.ws, "name": "Clocks", "properties": properties, "storedComputed": ["clock"],
+            "timeRefreshAt": 1793927300000.0_f64 }),
     );
-    let mut rows: Vec<String> = (0..205).map(|_| new_id(Table::DatabaseRows)).collect();
-    for (i, id) in rows.iter().enumerate() {
-        kept(
-            &w,
-            "databaseRows",
-            id,
-            2.0 + i as f64,
-            json!({ "workspaceId": w.ws, "databaseId": db,
-            "values": { "title": format!("Row {i}") } }),
-        );
-    }
-    rows.sort();
+    // One an import moved in, and noted.
+    w.app
+        .store
+        .write(|t| {
+            t.insert_moved(
+                Table::Databases,
+                &imported,
+                2.0,
+                json!({ "workspaceId": w.ws, "name": "Imported", "properties": properties, "storedComputed": ["clock"] })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )?;
+            Ok(t.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'databases.timeRefresh', 2, '{}', ?2)",
+                params![imported, w.ws],
+            )?)
+        })
+        .unwrap();
     run(&w, json!({}));
-    let next = follow_ups(&w);
-    assert_eq!(next.len(), 1);
-    // The database and 199 rows, in id order.
-    assert_eq!(next[0]["args"][0], json!({ "table": "databaseRows", "after": rows[198] }));
-    assert_eq!(still_kept(&w).len(), 6);
-    run(&w, next[0]["args"][0].clone());
     assert!(still_kept(&w).is_empty());
-    assert_eq!(follow_ups(&w).len(), 1);
-    let count = w.app.store.read(|r| r.count(Table::DatabaseRows, &[("databaseId", json!(db))])).unwrap();
-    assert_eq!(count, 205);
+    let jobs: Vec<Value> = w
+        .app
+        .store
+        .read(|r| {
+            let mut stmt = r.conn().prepare(
+                "select doc from _scheduled_functions where json_extract(doc, '$.name') = 'databases:refreshTimeFormulas'",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+        .unwrap();
+    let mut due: Vec<&str> = jobs.iter().map(|j| j["args"][0]["databaseId"].as_str().unwrap()).collect();
+    due.sort_unstable();
+    let mut both = [db.as_str(), imported.as_str()];
+    both.sort_unstable();
+    assert_eq!(due, both);
+    for id in [&db, &imported] {
+        let database = w.app.store.read(|r| r.get(Table::Databases, id)).unwrap().unwrap();
+        assert!(database["timeRefreshAt"].as_f64().unwrap() > 1793927300000.0, "{id}");
+    }
+}
+
+/// Two devices that kept the same row and move it in before either hears of the other write the same
+/// changes, so sync sends each once, and an edit since wins over the move.
+#[test]
+fn two_devices_moving_one_row_in_write_the_same_changes() {
+    let (one, two) = (World::new("database-move-in-one"), World::new("database-move-in-two"));
+    let db = new_id(Table::Databases);
+    let doc = json!({ "workspaceId": "w", "name": "Leads", "properties": [], "timeRefreshAt": 5 });
+    let changes = |w: &World| -> Vec<(String, String, Option<String>)> {
+        w.app
+            .store
+            .read(|r| {
+                let mut stmt = r.conn().prepare("select hlc, field, value from ops where id = ?1 order by hlc")?;
+                let rows = stmt.query_map([&db], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap()
+    };
+    for w in [&one, &two] {
+        kept(w, "databases", &db, 1793927225000.0, doc.clone());
+        run(w, json!({}));
+    }
+    assert!(!changes(&one).is_empty());
+    assert_eq!(changes(&one), changes(&two));
+    let renamed = one.app.store.write(|t| {
+        t.patch(Table::Databases, &db, json!({ "name": "Renamed" }).as_object().unwrap().clone())?;
+        Ok(())
+    });
+    renamed.unwrap();
+    let last = changes(&one).pop().unwrap();
+    assert_eq!(last.1, "name");
+    assert!(changes(&two).iter().all(|c| c.0 < last.0));
 }
