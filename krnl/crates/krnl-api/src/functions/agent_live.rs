@@ -4,12 +4,13 @@
 //!
 //! These are public queries that take the device key itself; it is hashed here and checked exactly
 //! as the agent API checks it. Nothing in them writes. `sessionPush` lists new inbox items routed
-//! to one session, from senders allowed to push. `runnerWatch` checks its key and is unported until KOB-359.
+//! to one session, from senders allowed to push. `runnerWatch` lists the ids of the work waiting for a
+//! device's runner, which then calls runner_poll.
 
 use std::cell::{Cell, RefCell};
 
-use krnl_core::access::{Viewer, Visible, Walk};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::access::{check, Viewer, Visible, Walk};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,8 +20,9 @@ use super::agent_dispatch::sha256_hex;
 use super::args::{args, optional};
 use super::js::{js_slice, truthy};
 use super::session_route::may_push;
+use super::{now_ms, str_of};
 use super::{Functions, Run};
-use crate::access::{access, in_workspace, unique, viewer_for, WORKSPACE_KEY_NO_DEVICE};
+use crate::access::{access, in_workspace, key_agents, unique, viewer_for, WORKSPACE_KEY_NO_DEVICE};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -50,12 +52,59 @@ struct RunnerWatchArgs {
     device: String,
 }
 
-/// Work waiting for this device. The key is checked as today, so a bad or workspace key is refused
-/// the same way; the work itself (runnerWork) is unported until KOB-359. TS: agentLive.ts:37 runnerWatch
+/// Work waiting for this device: queued runs for its agents, its runs someone cancelled, and when
+/// someone last pressed Update for it (agents.requestKitUpdate). Only ids come back; the runner then
+/// calls runner_poll to fetch and claim them. TS: agentLive.ts:37 runnerWatch
 fn runner_watch(_: &Ctx, r: &Read, a: Value) -> Reply {
     let RunnerWatchArgs { token, agent, .. } = args(a)?;
-    live_agent(r, &token, &agent, true)?;
-    unported!("agentLive:runnerWatch (KOB-359)");
+    // The runner subscribes under its device's first agent, which may be archived: the device's others carry on.
+    let (key, me) = live_agent(r, &token, &agent, true)?;
+    runner_work(r, &key, &me)
+}
+
+/// What runnerWatch returns. TS: agentLive.ts:51 runnerWork
+pub(crate) fn runner_work(r: &Read, key: &Doc, me: &Doc) -> Reply {
+    let viewer = viewer_for(me);
+    // Archived agents are offered nothing (agentApi runner_poll), and are passed over without using up the 200.
+    let agents = key_agents(r, str_of(key, "_id"), str_of(me, "workspaceId"))?
+        .filter(|m| !truthy(m.get("archivedAt")))
+        .visible_take(&viewer, &in_workspace, 200);
+    // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
+    let now = now_ms();
+    let mut queued = Vec::new();
+    for agent in agents {
+        let range = Index::get(Table::Runs, "by_agentId_and_status")?
+            .eq("agentId", agent.get()["_id"].clone())
+            .eq("status", "queued");
+        let rows = r
+            .walk(&range, Order::Asc, None)?
+            .filter(|run| run.get("expiresAt").and_then(Value::as_f64).is_some_and(|at| at > now))
+            .visible_take(&viewer, &in_workspace, 20);
+        for run in rows {
+            queued.push(run.map(|run| json!({ "id": run["_id"], "expiresAt": run["expiresAt"] })));
+        }
+    }
+    // This key's cancelled runs that have not ended, filtered before the limit (see runner_poll).
+    let range = Index::get(Table::Runs, "by_deviceKeyId_and_status")?
+        .eq("deviceKeyId", key["_id"].clone())
+        .eq("status", "cancelled");
+    let cancelled = r
+        .walk(&range, Order::Asc, None)?
+        .filter(|run| !run.contains_key("endedAt"))
+        .visible_take(&viewer, &in_workspace, 50)
+        .into_iter()
+        .map(|run| run.map(|run| run["_id"].clone()))
+        .collect();
+    // An Update press is on the key, which liveAgent has read already: no extra read, and nothing
+    // that changes on every heartbeat, so an idle device's subscription stays quiet.
+    let shown_key = check(&viewer, key.clone(), &in_workspace)
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("runner's key outside its workspace")))?;
+    Ok(Visible::from_rows(queued).flatten().zip(Visible::from_rows(cancelled).flatten()).zip(shown_key).map(
+        |((queued, cancelled), key)| {
+            let update = key.get("updateRequestedAt").cloned().unwrap_or(Value::Null);
+            json!({ "queued": queued, "cancelled": cancelled, "update": update })
+        },
+    ))
 }
 
 #[derive(Deserialize)]

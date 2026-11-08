@@ -311,19 +311,114 @@ fn a_session_id_the_agent_never_called_with_has_nothing_to_push() {
     assert_eq!(p.pushed("019a1801-50a0-7df2-89f5-c10200fb2e06", 0.0), json!([]));
 }
 
-// agentLive.ts:37 runnerWatch: the runner subscribes to it. Its work (runnerWork) comes with KOB-359;
-// until then the key is checked as today, and then it says it is not ported rather than that the
-// function does not exist.
+// agentLive.ts:16 liveAgent with `runner`: runnerWatch takes the device key itself, and the agent it
+// names must have called once.
 #[test]
-fn runner_watch_checks_the_key_then_says_it_is_not_ported() {
-    let w = World::new("feed-runner");
+fn runner_watch_refuses_a_wrong_key_and_an_agent_that_never_called() {
+    let w = World::new("watch-refusals");
     let s = w.studio("Atlas");
     let (_, key) = w.key(&s, "Test device");
     let token = w.raw_key("Test device");
-    w.ok(&key, "claude-code@rog", "checkin", json!({}));
     let watch = |token: &str| {
         live(&w, "agentLive:runnerWatch", json!({ "token": token, "agent": "claude-code@rog", "device": "rog" }))
     };
     assert_eq!(refusal(watch("atlas_wrong")), ("unauthorized".to_owned(), "That key is not valid".to_owned()));
-    assert!(matches!(watch(&token), Err(AppError::Unported(what)) if what.starts_with("agentLive:runnerWatch")));
+    assert_eq!(
+        refusal(watch(&token)),
+        ("not_found".to_owned(), "Call checkin once as \"claude-code@rog\" before subscribing".to_owned())
+    );
+    w.ok(&key, "claude-code@rog", "checkin", json!({}));
+    assert_eq!(watch(&token).unwrap(), json!({ "queued": [], "cancelled": [], "update": null }));
+}
+
+/// A device whose runner watches as claude-code@rog, and a second device in the same workspace.
+struct Watch {
+    w: World,
+    s: Studio,
+    key_id: String,
+    token: String,
+    host: String,
+}
+
+impl Watch {
+    fn new(name: &str) -> Watch {
+        let w = World::new(name);
+        let s = w.studio("Atlas");
+        let (key_id, key) = w.key(&s, "ROG");
+        w.ok(&key, "claude-code@rog", "checkin", json!({}));
+        let host = w.member(&s, "claude-code@rog");
+        Watch { token: w.raw_key("ROG"), w, s, key_id, host }
+    }
+
+    fn watch(&self) -> Value {
+        let args = json!({ "token": self.token, "agent": "claude-code@rog", "device": "rog" });
+        live(&self.w, "agentLive:runnerWatch", args).unwrap()
+    }
+
+    /// A run as runs.ts `start` and the runner's claim leave it, with `extra` on top.
+    fn run(&self, agent: &str, extra: Value) -> String {
+        let mut run = json!({ "workspaceId": self.s.ws, "agentId": agent, "prompt": "Task", "status": "queued",
+                              "expiresAt": now_ms() + 3_600_000.0 });
+        run.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.w.put(Table::Runs, run)
+    }
+
+    /// Another agent on this device, as agents.ts `createAgent` or a first call makes one.
+    fn agent(&self, name: &str, extra: Value) -> String {
+        let mut agent = json!({ "workspaceId": self.s.ws, "kind": "agent", "name": name, "role": "member",
+                                "agent": { "keyId": self.key_id, "runtime": "claude-code" } });
+        agent.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.w.put(Table::Members, agent)
+    }
+}
+
+fn queued_ids(watch: &Value) -> Vec<&str> {
+    watch["queued"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect()
+}
+
+// TS: agentLive.ts:51 runnerWork: queued runs for the device's agents, each with when it expires,
+// and only those that can still start.
+#[test]
+fn runner_watch_lists_the_devices_queued_runs_but_not_expired_ones_or_another_devices() {
+    let d = Watch::new("watch-queued");
+    let named = d.agent("Scout", json!({}));
+    let first = d.run(&d.host, json!({}));
+    let second = d.run(&named, json!({}));
+    d.run(&d.host, json!({ "expiresAt": now_ms() - 1.0 }));
+    d.run(&d.host, json!({ "status": "running" }));
+    let (_, other) = d.w.key(&d.s, "MacBook");
+    d.w.ok(&other, "codex@mac", "checkin", json!({}));
+    d.run(&d.w.member(&d.s, "codex@mac"), json!({}));
+
+    let watch = d.watch();
+    assert_eq!(queued_ids(&watch), vec![first.as_str(), second.as_str()]);
+    let expires = d.w.app.store.read(|r| r.get(Table::Runs, &first)).unwrap().unwrap()["expiresAt"].clone();
+    assert_eq!(watch["queued"][0], json!({ "id": first, "expiresAt": expires }));
+}
+
+// TS: agentLive.ts:57: archived agents are offered nothing, and do not use up the 200.
+#[test]
+fn archived_agents_are_passed_over_without_using_up_the_two_hundred() {
+    let d = Watch::new("watch-archived");
+    let gone = d.agent("Gone", json!({ "archivedAt": now_ms() }));
+    d.run(&gone, json!({}));
+    for i in 0..200 {
+        d.agent(&format!("Old {i}"), json!({ "archivedAt": now_ms() }));
+    }
+    let late = d.agent("Late", json!({}));
+    let run = d.run(&late, json!({}));
+    assert_eq!(queued_ids(&d.watch()), vec![run.as_str()]);
+}
+
+// TS: agentLive.ts:73: this key's cancelled runs that have not ended, whichever agent they are for.
+#[test]
+fn runner_watch_lists_this_keys_cancelled_runs_until_they_end() {
+    let d = Watch::new("watch-cancelled");
+    let cancelled = d.run(&d.host, json!({ "status": "cancelled", "deviceKeyId": d.key_id }));
+    d.run(&d.host, json!({ "status": "cancelled", "deviceKeyId": d.key_id, "endedAt": now_ms() }));
+    let (other, _) = d.w.key(&d.s, "MacBook");
+    d.run(&d.host, json!({ "status": "cancelled", "deviceKeyId": other }));
+    assert_eq!(d.watch()["cancelled"], json!([cancelled]));
+    d.w.patch(Table::Runs, &cancelled, json!({ "endedAt": now_ms() }));
+    assert_eq!(d.watch()["cancelled"], json!([]));
 }

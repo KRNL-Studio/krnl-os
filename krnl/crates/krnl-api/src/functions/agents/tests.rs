@@ -1,6 +1,8 @@
 //! hub/convex/agentArchive.test.ts and kit.test.ts, for what agents.ts does, and the Agents page's
-//! part of deviceNames.test.ts. Runs are put in the store as runs.ts writes them, as the TypeScript
-//! tests do with `t.run`: starting, claiming and ending one are T4's to port.
+//! part of deviceNames.test.ts. Runs are mostly put in the store as runs.ts writes them, as the
+//! TypeScript tests do with `t.run`.
+
+use std::collections::BTreeSet;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
@@ -144,6 +146,19 @@ impl Mac {
             assert!(passes < 100, "the jobs never ran out");
         }
         passes
+    }
+
+    /// agentLive:runnerWatch, as the device's runner subscribes to it under `agent`.
+    fn watch(&self, agent: &str) -> Value {
+        let args = json!({ "token": self.w.raw_key("MacBook"), "agent": agent, "device": "mac" });
+        self.try_as(None, "agentLive:runnerWatch", args).unwrap()
+    }
+
+    /// The device's runner_poll for its two agents. TS: kit.test.ts:17 poll
+    fn poll(&self, more: Value) -> Value {
+        let mut args = json!({ "device": "mac", "agents": ["claude-code@mac", "codex@mac"] });
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        self.w.ok(&self.hash, "claude-code@mac", "runner_poll", args)
     }
 
     fn archive(&self, id: &str) -> AppResult<Value> {
@@ -467,16 +482,67 @@ fn an_archived_agents_name_is_still_there_only_for_those_who_see_it() {
     assert_eq!(m.try_as(Some(&stranger), "agents:archivedNames", json!({ "workspaceId": m.s.ws })).unwrap(), json!([]));
 }
 
-// TS: kit.test.ts:53, without the runner's side (T4's runnerWatch and runner_poll).
+// TS: agentArchive.test.ts:190
 #[test]
-fn update_lands_on_the_device_key_with_a_copy_on_its_agents_status_rows() {
+fn archiving_one_of_a_devices_agents_leaves_the_runner_working_for_the_others_even_under_its_name() {
     let m = mac();
+    // world() polls once as the runner before anything else.
+    m.poll(json!({}));
+    m.archive(&m.codex).unwrap();
+    let run = m.w.ui("runs:start", json!({ "agentId": m.scout, "prompt": "Task" }));
+    // The runner speaks for the whole device under its first agent's name, here the archived one.
+    let watch = m.watch("codex@mac");
+    let queued: Vec<&Value> = watch["queued"].as_array().unwrap().iter().map(|r| &r["id"]).collect();
+    assert_eq!(queued, vec![&run]);
+    let args = json!({ "device": "mac", "agents": ["codex@mac", "claude-code@mac"], "sealed": true, "levels": true });
+    let poll = m.w.ok(&m.hash, "codex@mac", "runner_poll", args);
+    let offered: Vec<Value> = poll["runs"].as_array().unwrap().iter().map(|r| json!([r["id"], r["agent"]])).collect();
+    assert_eq!(offered, vec![json!([run, "Scout"])]);
+    let claim = m.w.ok(&m.hash, "codex@mac", "run_claim", json!({ "id": run, "device": "mac", "runner": "r1" }));
+    assert_eq!(claim["won"], true);
+    let done = m.w.ok(&m.hash, "codex@mac", "run_update", json!({ "id": run, "status": "done" }));
+    assert_eq!(done["status"], "done");
+    // Anything else under the archived name is still refused.
+    let checkin = m.w.call(&m.hash, "codex@mac", "checkin", json!({}));
+    assert!(message(checkin.unwrap_err()).contains("archived"));
+}
+
+// TS: kit.test.ts:53
+#[test]
+fn update_reaches_the_runner_through_runner_watch_and_runner_poll() {
+    let m = mac();
+    let poll = || m.poll(json!({ "kit": "aaaaaaaaaaaa" }))["update"].clone();
+    poll();
+    assert_eq!(m.watch("claude-code@mac")["update"], Value::Null);
+    assert_eq!(poll(), Value::Null);
+
     let before = now_ms();
     assert_eq!(m.ui("agents:requestKitUpdate", json!({ "memberId": m.host })), Value::Null);
-    let seen = m.doc(Table::ApiKeys, &m.key_id)["updateRequestedAt"].as_f64().unwrap();
-    assert!(seen >= before);
+    let seen = m.watch("claude-code@mac")["update"].clone();
+    assert!(seen.as_f64().unwrap() >= before);
+    assert_eq!(poll(), seen);
+    // The press is on the device key; its agents' status rows carry a copy for the Agents page.
+    assert_eq!(m.doc(Table::ApiKeys, &m.key_id)["updateRequestedAt"], seen);
     let status = m.w.first(Table::AgentStatus, &[("memberId", json!(m.codex))]).unwrap();
-    assert_eq!(status["updateRequestedAt"].as_f64(), Some(seen));
+    assert_eq!(status["updateRequestedAt"], seen);
+}
+
+// TS: kit.test.ts:68. Beside what the test checks, the tables are exactly those today's runnerWatch
+// reads: the key, its workspace (keyFor's assertOpen), the device's agents and their runs.
+#[test]
+fn an_idle_runners_live_subscription_does_not_depend_on_agent_status_so_heartbeats_leave_it_alone() {
+    let m = mac();
+    m.poll(json!({ "kit": "aaaaaaaaaaaa" }));
+    m.ui("agents:requestKitUpdate", json!({ "memberId": m.host }));
+    let Some(Run::Query(q)) = f::find("agentLive:runnerWatch", "query") else { panic!("runnerWatch is not a query") };
+    let app = &m.w.app;
+    let ctx = Ctx::new(app, &app.identity);
+    let args = json!({ "token": m.w.raw_key("MacBook"), "agent": "claude-code@mac", "device": "mac" });
+    let (_, reads) = app.store.read_tracked(|r| Ok(q(&ctx, r, args).map(Visible::into_inner)?)).unwrap();
+    let tables: BTreeSet<&str> = reads.0.values().flatten().map(String::as_str).collect();
+    assert!(tables.contains("apiKeys"), "where an Update press lands");
+    assert!(!tables.contains("agentStatus"));
+    assert_eq!(tables, BTreeSet::from(["apiKeys", "members", "runs", "workspaces"]));
 }
 
 // TS: kit.test.ts:83
