@@ -1051,7 +1051,6 @@ pub(crate) fn finish(
 
 /// The channel a run's end is reported in when nothing narrower is asked for: the project's (or the
 /// workspace's) #general, or else its first channel. TS: hub/convex/runs.ts:497
-#[allow(dead_code, reason = "T4's agent API port and the importer's port are its first callers")]
 pub(crate) fn default_channel(r: &Read, workspace_id: &str, project_id: Option<&str>) -> AppResult<Option<String>> {
     let range = index(Table::Channels, "by_workspaceId_and_projectId")?
         .eq("workspaceId", workspace_id)

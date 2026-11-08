@@ -91,8 +91,8 @@ const DESCRIPTIONS_KEPT: usize = 50;
 /// Cards renumbered when a column runs out of room between ranks.
 const COLUMN_MAX: usize = 5000;
 /// What a project allows until someone sets its own (reviews.ts REVIEW_DEFAULTS).
-const REVIEW_MAX_ROUNDS: i64 = 2;
-const REVIEW_BLOCKING: [&str; 3] =
+pub(crate) const REVIEW_MAX_ROUNDS: i64 = 2;
+pub(crate) const REVIEW_BLOCKING: [&str; 3] =
     ["data loss", "access leaked to someone who should not have it", "one issue's work running twice"];
 
 fn status_label(s: &str) -> &'static str {
@@ -1075,8 +1075,6 @@ pub(crate) fn valid_priority(p: f64) -> AppResult<i64> {
 
 /// `validPriority` of a value the agent API was sent, which may not be a number at all.
 /// TS: issues.ts:644
-// The agent API's issue writes (T5) call it; until they land only the tests do.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn valid_priority_of(p: &Value) -> AppResult<i64> {
     match p.as_f64() {
         Some(n) => valid_priority(n),

@@ -2,7 +2,9 @@
    the run's person made. The folder steps cover a nested path, the project filter and a folder only
    the person is let into. The knowledge steps read a page in a project of their own.
 
-   The knowledge writes doc_metadata and doc_move change pages of that project only.
+   The knowledge writes doc_metadata and doc_move change pages of that project only. The writes about
+   work (issue_update, issue_comment, post and done) change issues of a project of their own too, and
+   post in its channels. issue_update with ids is issueBulk.ts, not ported yet, so it is not called.
 
    A search, fetch or library hit carries a link, which today's backend in the verify instance makes
    absolute (ATLAS_PUBLIC_URL is set) and the core leaves relative until it has a public address
@@ -13,7 +15,7 @@
    The verify instance serves http://127.0.0.1, so today's /api/mcp answers 503 "Remote MCP is not
    configured" (hub/server/mcpConfig.ts wants HTTPS) until the instance allows local MCP (KOB-348). */
 
-import { agent, jobs, m, mayFail, mcp, step } from './lib.mjs';
+import { agent, idOf, jobs, m, mayFail, mcp, q, step } from './lib.mjs';
 
 const BOT = 'Side Bot';
 /** One agent API call by `name` (or `name(state)`), with the kept key. */
@@ -110,6 +112,54 @@ export default [
   call('history_search', () => ({ query: 'narwhal' })),
   call('history_search', () => ({})),
   call('history_session', () => ({ id: 'bogus' })),
+
+  // Work: claim an issue, report on it, change it, comment, and mark inbox items done.
+  m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Agent work' }), 'agentWork'),
+  m('issues:create', (s) => ({ projectId: s.agentWork, title: 'Tidy the agent notes' }), 'agentIssue', idOf),
+  m('issues:create', (s) => ({ projectId: s.agentWork, title: 'Sort the narwhal rota' }), 'agentIssue2', idOf),
+  call('issue_update', (s) => ({ id: s.agentIssue, claim: true, comment: `On it, @${s.name}` })),
+  call('issue', (s) => ({ id: s.agentIssue })),
+  call('post', (s) => ({ text: 'Started on the notes', issue: s.agentIssue })),
+  call('post', (s) => ({ text: 'Morning', project: 'Agent work', channel: '#general', to: s.name })),
+  call('post', () => ({ text: 'Anyone?', project: 'Agent work', kind: 'question' })),
+  call('post', () => ({ text: 'Hello', project: 'Agent work', channel: 'random' })),
+  call('post', () => ({ text: 'Hello', project: 'Agnet work' })),
+  call('post', (s) => ({ text: 'Replying', reply_to: s.hello })),
+  call('post', () => ({ text: 'Hello', reply_to: 'not a message' })),
+  call('post', () => ({})),
+  call('post', (s) => ({ text: 'The notes are tidy.', issue: s.agentIssue, kind: 'result' })),
+  call('issue', (s) => ({ id: s.agentIssue })),
+  call('issue_update', (s) => ({ id: s.agentIssue, description: 'Without a revision' })),
+  call('issue_update', (s) => ({ id: s.agentIssue, description: 'Late', description_revision: 7 })),
+  call('issue_update', (s) => ({ id: s.agentIssue, status: 'blocked' })),
+  call('issue_update', (s) => ({ id: s.agentIssue, priority: 9 })),
+  call('issue_update', (s) => ({ id: s.agentIssue, assignee: 'Nobody here' })),
+  call('issue_update', (s) => ({
+    id: s.agentIssue, description: 'Tidy every note', description_revision: 0, status: 'review', labels: ['agent'], priority: 3, due: '2026-12-01',
+  })),
+  call('issue_update', (s) => ({ id: s.agentIssue2, after: s.agentIssue })),
+  call('issue_update', (s) => ({ id: s.agentIssue2, after: s.agentIssue, before: s.agentIssue })),
+  call('issue_update', (s) => ({ id: s.agentIssue2, status: 'in_review', after: s.agentIssue })),
+  call('issue_update', (s) => ({ id: s.agentIssue, assignee: null, due: null })),
+  call('issue_update', (s) => ({ id: s.agentIssue, status: 'done' })),
+  call('issue_update', (s) => ({ id: s.agentIssue, claim: true })),
+  call('issue_comment', (s) => ({ id: s.agentIssue, text: `@${s.name} please have a look` })),
+  call('issue_comment', (s) => ({ id: s.agentIssue, text: '   ' })),
+  call('issue_comment', () => ({ text: 'Which one?' })),
+  call('issues', () => ({ project: 'Agent work' })),
+  // An inbox item of the agent's own: the person mentions it.
+  q('members:list', (s) => ({ workspaceId: s.ws }), 'botMember', (v) => v.find((x) => x.member.name === BOT).member._id),
+  m('messages:send', (s) => ({ channelId: s.general, body: `<@${s.botMember}> the rota, please` })),
+  agent('checkin', (s) => ({ key: s.agentKey, agent: BOT, args: {} }), 'botItem', (v) => v.waiting.find((x) => x.kind === 'mention').id),
+  call('done', (s) => ({ id: s.botItem })),
+  call('checkin'),
+  call('done', (s) => ({ id: s.botItem, done: false })),
+  call('done', (s) => ({ ids: [s.botItem] })),
+  call('done', (s) => ({ ids: [s.botItem], done: false })),
+  call('done', () => ({ id: 'not an item' })),
+  call('done', (s) => ({ id: s.botItem, ids: [s.botItem] })),
+  call('done', () => ({ ids: [5] })),
+  call('done', (s) => ({ id: s.botItem, done: null })),
 
   // Refusals: a misspelt argument, an action nobody knows.
   call('issues', () => ({ projcet: 'Launch' })),

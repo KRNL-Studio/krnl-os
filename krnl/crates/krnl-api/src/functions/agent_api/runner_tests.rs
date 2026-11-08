@@ -448,6 +448,96 @@ fn a_queued_run_waits_until_people_behind_other_held_runs_can_see_it() {
     );
 }
 
+// KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and
+// what it says is recorded against it.
+#[test]
+fn a_run_writes_only_inside_the_folders_its_starters_can_see() {
+    let f = Sealed::new("runner-writes-scope");
+    let key = f.issue["key"].clone();
+    let hidden = Some("No issue \"RES-1\". Use a key like VAL-12.");
+    let sams = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "tidy the salaries" }));
+    let held = f.claim(&sams);
+    // Sam is not on Admin's list, so his run on scout cannot write there, though scout is.
+    for (action, args) in [
+        ("issue_comment", json!({ "id": key, "text": "seen it" })),
+        ("issue_update", json!({ "id": key, "claim": true })),
+        ("post", json!({ "text": "About the salaries", "issue": key })),
+    ] {
+        refusal(f.raw(&held.token, action, args, None), "not_found", hidden);
+    }
+    // While it is held, scout on the device key is cut to Sam too.
+    refusal(f.w.call(&f.hash, SCOUT, "issue_comment", json!({ "id": key, "text": "seen it" })), "not_found", hidden);
+    // Where Sam can see, it writes, and its post is the run's own, so the run's end posts no fallback for it.
+    let posted = f
+        .raw(&held.token, "post", json!({ "text": "Tidied.", "project": "ResumeGuru", "kind": "result" }), None)
+        .unwrap();
+    let m = f.w.app.store.read(|r| r.get(Table::Messages, posted["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!((&m["authorId"], &m["runId"]), (&json!(f.ids.scout), &json!(sams)));
+    assert!(m.get("sessionId").is_none());
+    f.runner("run_update", json!({ "id": sams, "status": "done", "release": held.release }));
+    let activity =
+        f.w.app.store.read(|r| r.count(Table::IssueActivity, &[("issueId", f.issue["id"].clone())])).unwrap();
+
+    // Priya is on the list: her run on scout comments, and its claim names the run.
+    let priya = crate::functions::world::person("priya");
+    let priyas = f.start(&priya, json!({ "agentId": f.ids.scout, "prompt": "review the salaries" }));
+    let hers = f.claim(&priyas);
+    assert_eq!(
+        f.raw(&hers.token, "issue_comment", json!({ "id": key, "text": "Looked" }), None).unwrap(),
+        json!({ "ok": true })
+    );
+    let claimed = f.raw(&hers.token, "issue_update", json!({ "id": key, "claim": true }), None).unwrap();
+    assert_eq!(claimed["assignee"], SCOUT);
+    let issue = f.w.app.store.read(|r| r.get(Table::Issues, f.issue["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!((&issue["claim"]["memberId"], &issue["claim"]["runId"]), (&json!(f.ids.scout), &json!(priyas)));
+    let after = f.w.app.store.read(|r| r.count(Table::IssueActivity, &[("issueId", f.issue["id"].clone())])).unwrap();
+    assert!(after > activity);
+    // Admin has no channel of its own, so even her run cannot post about it anywhere wider.
+    refusal(f.raw(&hers.token, "post", json!({ "text": "Done", "issue": key }), None), "bad_request", None);
+    // Nor can a run's token mark another member's inbox item done.
+    let theirs = f.w.first(Table::Notifications, &[("recipientId", json!(f.ids.priya))]).unwrap();
+    refusal(f.raw(&hers.token, "done", json!({ "id": theirs["_id"] }), None), "not_found", Some("No such inbox item"));
+}
+
+// TS: hub/convex/agentRuns.test.ts:134, on scout rather than the runner's own agent.
+#[test]
+fn a_run_that_posted_its_own_result_gets_no_fallback_however_busy_the_channel() {
+    let f = Sealed::new("runner-own-result");
+    let general = f.w.id_of(
+        Table::Channels,
+        &[("workspaceId", json!(f.s.ws)), ("projectId", json!(f.res)), ("name", json!("general"))],
+    );
+    let run = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Tidy the copy", "channelId": general }));
+    let held = f.claim(&run);
+    f.raw(
+        &held.token,
+        "post",
+        json!({ "project": "ResumeGuru", "text": "Done: the copy is tidy.", "kind": "result" }),
+        None,
+    )
+    .unwrap();
+    let other = f.w.send(&f.s, &general, "Unrelated thread", &[]);
+    for i in 0..120 {
+        f.w.put(
+            Table::Messages,
+            json!({ "workspaceId": f.s.ws, "channelId": general, "parentId": other, "authorId": f.ids.rohit,
+                    "body": format!("reply {i}"), "kind": "note", "mentions": [] }),
+        );
+    }
+    f.runner("run_update", json!({ "id": run, "status": "done", "exit": 0 }));
+    let fallbacks = f
+        .w
+        .app
+        .store
+        .read(|r| {
+            let walk = r.scan(Table::Messages, &[("channelId", json!(general))], krnl_store::Order::Asc, None)?;
+            let rows = crate::functions::agent_api::names::decide(walk, 500);
+            Ok(rows.iter().filter(|m| m["body"].as_str().is_some_and(|b| b.contains("posted nothing itself"))).count())
+        })
+        .unwrap();
+    assert_eq!(fallbacks, 0);
+}
+
 struct FolderQueries<'a> {
     conn: &'a Connection,
     count: Box<AtomicUsize>,
