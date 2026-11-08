@@ -693,10 +693,13 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
             if counts.room(batch) < cost(frame.table) {
                 return Ok(false);
             }
+            // Kept rows go even once the workspace's row has (a purge that starts again after it went).
+            if frame.table == Table::Workspaces && !drop_kept(w, &frame.id, counts, counts.room(batch) - 1)? {
+                return Ok(false);
+            }
             if frame.table == Table::Workspaces
                 && frame.row.is_some()
-                && !(drop_kept(w, &frame.id, counts, counts.room(batch) - 1)?
-                    && drop_unclaimed_files(w, &frame.id, counts, counts.room(batch) - 1)?)
+                && !drop_unclaimed_files(w, &frame.id, counts, counts.room(batch) - 1)?
             {
                 return Ok(false);
             }

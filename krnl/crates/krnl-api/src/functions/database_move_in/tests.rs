@@ -407,21 +407,58 @@ fn kept_of(w: &World, ws: &str) -> (i64, i64) {
 }
 
 /// A kept database whose project was deleted for good while it waited does not come back: it goes with
-/// its kept rows, as it went with the project in the hosted app. One in a project still here moves in.
+/// its kept rows, as it went with the project in the hosted app. One in a project still here moves in,
+/// and so does one naming a project that was never here (an earlier import did not ask for it); a row
+/// another workspace kept that names the database stays.
 #[test]
 fn a_kept_database_whose_project_was_purged_goes_and_does_not_move_in() {
     let w = World::new("database-move-in-purged");
+    let side = w.ok(&w.owner, "workspaces:create", json!({ "name": "Side" })).as_str().unwrap().to_owned();
     let gone = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Gone" }));
     let here = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Here" }));
     let lost = kept_database(&w, &w.ws, gone.as_str());
     let moved = kept_database(&w, &w.ws, here.as_str());
+    let never = kept_database(&w, &w.ws, Some(&new_id(Table::Projects)));
+    let theirs = new_id(Table::DatabaseComments);
+    w.app
+        .store
+        .write(|t| {
+            Ok(t.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'databaseComments', 1.0, ?2, ?3)",
+                params![theirs, json!({ "workspaceId": side, "databaseId": lost, "body": "theirs" }).to_string(), side],
+            )?)
+        })
+        .unwrap();
     purge_all(&w, Root { kind: RootKind::Project, id: gone.as_str().unwrap().to_owned() });
     run(&w, json!({}));
     let get = |id: &str| w.app.store.read(|r| r.get(Table::Databases, id)).unwrap();
     assert!(get(&lost).is_none());
     assert_eq!(logged(&w, &lost), 0, "nothing of it was written");
-    assert!(get(&moved).is_some());
+    assert!(get(&moved).is_some() && get(&never).is_some());
     assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseRows, &[("databaseId", json!(lost))])).unwrap(), 0);
+    assert_eq!(still_kept(&w), vec![format!("databaseComments {theirs}")]);
+}
+
+/// A database here already (it moved in, or came by sync) whose kept copy still names a project purged
+/// since, as when it was moved to another project first: its kept rows still move in.
+#[test]
+fn a_kept_database_that_is_here_already_keeps_its_rows_whatever_its_kept_copy_names() {
+    let w = World::new("database-move-in-here");
+    let gone = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Gone" }));
+    let now = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Now" }));
+    let db = kept_database(&w, &w.ws, gone.as_str());
+    w.app
+        .store
+        .write(|t| {
+            let fields = json!({ "workspaceId": w.ws, "projectId": now, "name": "Kept",
+                "properties": [{ "id": "title", "name": "Name", "type": "title" }] });
+            t.insert_moved(Table::Databases, &db, 1.0, fields.as_object().unwrap().clone())
+        })
+        .unwrap();
+    purge_all(&w, Root { kind: RootKind::Project, id: gone.as_str().unwrap().to_owned() });
+    run(&w, json!({}));
+    assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseRows, &[("databaseId", json!(db))])).unwrap(), 1);
+    assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseViews, &[("databaseId", json!(db))])).unwrap(), 1);
     assert!(still_kept(&w).is_empty(), "{:?}", still_kept(&w));
 }
 

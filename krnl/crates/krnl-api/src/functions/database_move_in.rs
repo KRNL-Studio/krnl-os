@@ -62,7 +62,8 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     let mut looked = 0;
     for (id, created, doc) in databases {
         looked += 1;
-        if homeless(w, &doc)? {
+        // One here already (moved in, or arrived by sync) is `move_one`'s to settle, wherever it is now.
+        if !w.moved_in_already(&id)? && homeless(w, &doc)? {
             drop_kept(w, &id)?;
             continue;
         }
@@ -129,29 +130,37 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
 /// Whether a kept database's workspace, or the project it is in, has been deleted for good while it was
 /// kept. Purging a project or a workspace walks the core's tables, not `importedRows`, so the database
 /// would come back without them; today it went with them (TS: hub/convex/lib/purge.ts:365, a database
-/// is found from its workspace and its project). A kept database whose fields do not read is left to
-/// `move_one`, which keeps it.
+/// is found from its workspace and its project). A project counts as deleted only when the deletions log
+/// says it was purged: an earlier import may have kept a database naming a project it never brought, and
+/// that database still moves in. A kept database whose fields do not read is left to `move_one`, which
+/// keeps it.
 fn homeless(w: &Write, doc: &str) -> AppResult<bool> {
     let Ok(fields) = serde_json::from_str::<Doc>(doc) else { return Ok(false) };
-    let gone = |table: Table, field: &str| -> AppResult<bool> {
-        match fields.get(field).and_then(Value::as_str) {
-            Some(id) => Ok(w.get(table, id)?.is_none()),
-            None => Ok(false),
+    let named = |field: &str| fields.get(field).and_then(Value::as_str);
+    if let Some(ws) = named("workspaceId") {
+        if w.get(Table::Workspaces, ws)?.is_none() {
+            return Ok(true);
         }
-    };
-    Ok(gone(Table::Workspaces, "workspaceId")? || gone(Table::Projects, "projectId")?)
+    }
+    let Some(project) = named("projectId") else { return Ok(false) };
+    if w.get(Table::Projects, project)?.is_some() {
+        return Ok(false);
+    }
+    Ok(w.first(Table::Deletions, &[("kind", json!("project")), ("rootId", json!(project))])?.is_some())
 }
 
 /// A kept database goes, with every kept row of its own, as a purge of its home would have taken them.
+/// Only rows kept for the database's own workspace go: a row another import kept is never one of its.
 fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
     for &(table, by) in CHILDREN {
         w.conn()
             .execute(
                 &format!(
                     "delete from importedRows where tbl = ?1
-                     and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2"
+                     and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2
+                     and workspaceId = (select workspaceId from importedRows where id = ?2 and tbl = ?3)"
                 ),
-                params![table.name(), id],
+                params![table.name(), id, Table::Databases.name()],
             )
             .map_err(anyhow::Error::from)?;
     }
