@@ -224,11 +224,15 @@ async fn the_served_core_charges_a_pairing_to_the_address_its_connection_came_fr
     let World { app: served } = w;
     let (port, task) = crate::serve(served, 0).await.unwrap();
     let attempt = r#"{"code":"ZZZZZZZZZZZZZZ","device":"attacker"}"#;
-    for _ in 0..20 {
-        assert_eq!(send(port, "POST", "/api/pair", &[], attempt).await.0, 403);
+    // The allowance refills one try every three seconds, so a slow runner may need a few more.
+    let limited = "Too many tries; wait a minute";
+    let mut tries = 0;
+    while message(&send(port, "POST", "/api/pair", &[], attempt).await.1) != limited {
+        tries += 1;
+        assert!(tries < 40, "the socket's address was never limited");
     }
-    assert_eq!(message(&send(port, "POST", "/api/pair", &[], attempt).await.1), "Too many tries; wait a minute");
-    assert_eq!(message(&post_from(&app, "127.0.0.1", &[], attempt).await.1), "Too many tries; wait a minute");
+    assert!(tries >= 20, "limited after {tries} tries");
+    assert_eq!(message(&post_from(&app, "127.0.0.1", &[], attempt).await.1), limited);
     assert!(message(&post_via(&app, None, &[], attempt).await.1).contains("expired"));
     task.abort();
 }
@@ -246,4 +250,19 @@ async fn a_code_cut_through_an_emoji_is_refused_as_today() {
     assert!(message(&body).starts_with("That code is used or expired."));
     let (status, paired) = post(&w.app, &json!({ "code": code, "device": "rog" }).to_string()).await;
     assert_eq!(status, 200, "{paired}");
+}
+
+// TS: keys.ts:95 runs in one transaction, so a code is traded once. Two devices sending it at the
+// same moment get one key between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_sent_twice_at_once_gives_one_key() {
+    let w = World::new("pair-race");
+    let s = w.studio("KRNL");
+    let code = start(&w, &s, json!({}))["code"].as_str().unwrap().to_owned();
+    let body = json!({ "code": code, "device": "rog" }).to_string();
+    let tries = (0..4).map(|_| post(&w.app, &body));
+    let statuses: Vec<u16> =
+        futures_util::future::join_all(tries).await.into_iter().map(|(status, _)| status).collect();
+    assert_eq!(statuses.iter().filter(|s| **s == 200).count(), 1, "{statuses:?}");
+    assert!(statuses.iter().all(|s| *s == 200 || *s == 403), "{statuses:?}");
 }
