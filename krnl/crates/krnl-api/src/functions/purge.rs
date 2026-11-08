@@ -7,7 +7,7 @@
 //! everything beneath, children before parents, the root last. The tests fail when a table is missing
 //! from the map, and when a link fixes fields its index does not start with.
 //!
-//! Only the core's tables are here. Today's map also has boards, issue media, reviews, sites, GitHub,
+//! Only the core's tables are here. Today's map also has boards, issue media, sites, GitHub,
 //! releases, what's true?, database forms, templates and imports: each comes into the
 //! map with its table. So there is no board root yet, and the census the confirm dialog reads
 //! (`census`) comes with deleteForever.ts's `whatGoes`.
@@ -405,6 +405,16 @@ pub(crate) static CASCADE: &[Entry] = &[
             "undoDatabaseId",
             "it can name another database, for a change made here to a row there; that row keeps its own history, as the rest of that database does",
         )],
+        ..ENTRY
+    },
+    // Both export as workspaceRows(), as in lib/purge.ts:249,272.
+    Entry { table: Table::Reviews, parents: &[under!(Issues, "by_issueId_and_round", "issueId")], ..ENTRY },
+    Entry {
+        table: Table::WorkingRules,
+        parents: &[
+            under!(Workspaces, "by_workspaceId_and_projectId", "workspaceId"),
+            under!(Projects, "by_projectId", "projectId"),
+        ],
         ..ENTRY
     },
     // Runs: found from the workspace, the project, and each thing a run was started from.

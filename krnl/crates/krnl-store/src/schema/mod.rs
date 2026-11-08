@@ -102,6 +102,7 @@ mod keys;
 mod live_sessions;
 mod mcp_oauth;
 mod projects;
+mod reviews;
 mod rooms;
 mod run_issues;
 mod run_limits;
@@ -112,6 +113,7 @@ mod scheduler;
 mod search_test;
 mod slice;
 mod storage;
+mod working_rules;
 
 /// One migration: its name, `<owner>/<nnn>-<what>`, and its SQL.
 pub struct Migration {
@@ -167,6 +169,8 @@ pub static SCHEMAS: &[&Schema] = &[
     &chat::SCHEMA,
     &deletions::SCHEMA,
     &issue_moves::SCHEMA,
+    &reviews::SCHEMA,
+    &working_rules::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];
