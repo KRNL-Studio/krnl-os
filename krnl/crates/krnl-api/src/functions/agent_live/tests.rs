@@ -422,3 +422,24 @@ fn runner_watch_lists_this_keys_cancelled_runs_until_they_end() {
     d.w.patch(Table::Runs, &cancelled, json!({ "endedAt": now_ms() }));
     assert_eq!(d.watch()["cancelled"], json!([]));
 }
+
+// TS: agentLive.ts:64 and :74: at most 20 queued runs for each agent and 50 cancelled runs, a removed
+// agent's runs are not the device's (lib/access.ts keyAgents), and a run whose end is written, at 0
+// too, is no longer waiting to be stopped (`q.eq(q.field('endedAt'), undefined)`).
+#[test]
+fn runner_watch_takes_twenty_queued_runs_an_agent_and_fifty_cancelled_and_leaves_removed_agents_out() {
+    let d = Watch::new("watch-bounds");
+    let named = d.agent("Scout", json!({}));
+    let gone = d.agent("Gone", json!({ "removed": true }));
+    d.run(&gone, json!({}));
+    let mine: Vec<String> = (0..21).map(|_| d.run(&d.host, json!({}))).collect();
+    let scout = d.run(&named, json!({}));
+    d.run(&d.host, json!({ "status": "cancelled", "deviceKeyId": d.key_id, "endedAt": 0 }));
+    let cancelled: Vec<String> =
+        (0..51).map(|_| d.run(&d.host, json!({ "status": "cancelled", "deviceKeyId": d.key_id }))).collect();
+    let watch = d.watch();
+    let mut queued: Vec<&str> = mine[..20].iter().map(String::as_str).collect();
+    queued.push(&scout);
+    assert_eq!(queued_ids(&watch), queued);
+    assert_eq!(watch["cancelled"], json!(cancelled[..50]));
+}
