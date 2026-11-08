@@ -552,7 +552,7 @@ fn a_board_stops_at_the_first_board_read() {
     ] {
         assert!(matches!(
             w.call(&key, BOT, "file", args),
-            Err(AppError::Unported("folders:file for a board (no Boards table yet)"))
+            Err(AppError::Unported("file for a board (the agent board actions are not ported yet)"))
         ));
     }
     folder(&w, &p, "Research");
