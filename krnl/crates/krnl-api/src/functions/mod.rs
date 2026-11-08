@@ -15,7 +15,7 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
-mod agent_api;
+pub(crate) mod agent_api;
 mod agent_dispatch;
 mod agent_hooks;
 mod agent_limits;
@@ -78,7 +78,7 @@ mod issue_views;
 mod issues;
 #[cfg(test)]
 mod issues_tests;
-mod keys;
+pub(crate) mod keys;
 mod link_preview;
 mod live_sessions;
 mod members;
