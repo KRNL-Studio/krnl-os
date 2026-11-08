@@ -6,7 +6,6 @@ use krnl_core::Table;
 use serde_json::{json, Value};
 
 use super::tests::{message, World};
-use crate::functions::agent_dispatch::Reply;
 
 const AS: &str = "claude-code@macbook";
 
@@ -332,20 +331,6 @@ fn issue_update_places_an_issue_beside_another_in_its_column() {
     // With a status change it is placed in the column it moves to.
     w.ok(&key, AS, "issue_update", json!({ "id": b["key"], "status": "done", "after": done["key"] }));
     assert!(rank(&done) < rank(&b));
-}
-
-#[test]
-fn many_issues_at_once_is_not_ported_yet() {
-    let w = World::new("issue-many");
-    let s = w.studio("Atlas");
-    let (_, key) = w.key(&s, "MacBook");
-    let Reply::Refused { code, status, message, .. } =
-        w.dispatch(&key, AS, "issue_update", json!({ "ids": ["VAL-1"], "status": "done" }))
-    else {
-        panic!("not refused")
-    };
-    assert_eq!((code.as_str(), status), ("unported", 501));
-    assert!(message.contains("issueBulk:updateManyFor"), "{message}");
 }
 
 #[test]

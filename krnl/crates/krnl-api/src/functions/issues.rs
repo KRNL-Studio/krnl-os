@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::agent_api::shapes::plain;
-use super::agent_hooks::{on_agent_addressed, Addressed};
+use super::agent_hooks::{on_agent_addressed, on_agent_given_issues, Addressed};
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
@@ -112,7 +112,7 @@ fn is_closed(status: &str) -> bool {
 }
 
 /// A status as the validator takes it (schema.ts issueStatus): anything else is refused before the function runs.
-fn status_arg(s: &str) -> AppResult<&'static str> {
+pub(crate) fn status_arg(s: &str) -> AppResult<&'static str> {
     STATUSES.into_iter().find(|x| *x == s).ok_or_else(|| AppError::BadArgs(format!("{s:?} is not an issue status")))
 }
 
@@ -901,7 +901,7 @@ fn rank_of(issue: &Doc) -> f64 {
 }
 
 /// Where a card goes in a column: after its last one.
-fn next_rank(r: &Read, project_id: &str, status: &str) -> AppResult<f64> {
+pub(crate) fn next_rank(r: &Read, project_id: &str, status: &str) -> AppResult<f64> {
     let last = walk_for_change(r, &column(project_id, status)?, Order::Desc, 1, |_| true)?;
     Ok(last.first().map_or(0.0, rank_of) + 1024.0)
 }
@@ -1013,7 +1013,7 @@ fn assert_may_close(r: &Read, issue: &Doc, key: &str) -> AppResult<()> {
 /// Someone an issue can be given to: in the workspace, and able to see the issue where it is filed. Their own access
 /// is asked, an agent's cut to its device's owner and its runs' starters (`permsFor`, `open`).
 // TS: hub/convex/issues.ts:412
-fn valid_assignee(
+pub(crate) fn valid_assignee(
     ctx: &Ctx,
     r: &Read,
     project: &Doc,
@@ -1279,14 +1279,15 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     }
     if let Some(m) = &assignee {
         let issue = w.get(Table::Issues, &id)?.expect("the inserted issue exists");
-        tell_assignee(ctx, w, me, &issue, &key, m)?;
+        tell_assignee(ctx, w, me, &issue, &key, m, true)?;
     }
     Ok(Created { id, key })
 }
 
-/// Tells a member an issue is theirs now (issues.ts tellAssignee). notify tells no one of their own change.
+/// Tells a member an issue is theirs now (issues.ts tellAssignee). notify tells no one of their own change. With
+/// `runs` false (an Undo), an agent given its issue back is told in its inbox and starts no run nobody asked for.
 // TS: hub/convex/issues.ts:527 (tellAssignee)
-fn tell_assignee(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, key: &str, assignee: &Doc) -> AppResult<()> {
+fn tell_assignee(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, key: &str, assignee: &Doc, runs: bool) -> AppResult<()> {
     let me_id = str_of(me, "_id");
     let assignee_id = str_of(assignee, "_id");
     let whom = if assignee_id == me_id { "themselves" } else { "you" };
@@ -1300,8 +1301,7 @@ fn tell_assignee(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, key: &str, assigne
         ..Notice::default()
     };
     notify(w, &viewer_for(me), assignee_id, notice)?;
-    // An Undo gives an agent its issues back with no run (`runs` false), which only issueBulk.ts asks for.
-    if str_of(assignee, "kind") == "agent" && assignee_id != me_id && !open_queue_job(issue) {
+    if runs && str_of(assignee, "kind") == "agent" && assignee_id != me_id && !open_queue_job(issue) {
         let addressed = Addressed {
             agent: Some(assignee),
             by: Some(me),
@@ -1309,6 +1309,149 @@ fn tell_assignee(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, key: &str, assigne
             ..Addressed::default()
         };
         on_agent_addressed(ctx, w, addressed)?;
+    }
+    Ok(())
+}
+
+/// What a change to many issues at once tells people. `tell_all` sends it when the change is done: one item each,
+/// rather than one an issue (KOB-52).
+// TS: hub/convex/issues.ts:449 (Told)
+#[derive(Default)]
+pub(crate) struct Told {
+    /// Each issue given to someone, as it is after the change, with its key.
+    pub(crate) assigned: Vec<Given>,
+    /// Each issue marked done, as it is after the change, with its key.
+    pub(crate) done: Vec<Finished>,
+}
+
+pub(crate) struct Given {
+    pub(crate) assignee: Doc,
+    pub(crate) issue: Doc,
+    pub(crate) key: String,
+}
+
+pub(crate) struct Finished {
+    pub(crate) issue: Doc,
+    pub(crate) key: String,
+}
+
+/// `items` by `key`, each group in the order it came, the groups in the order each first came.
+// TS: hub/convex/issues.ts:455 (grouped)
+fn grouped<'t, T>(items: impl IntoIterator<Item = &'t T>, key: impl Fn(&T) -> String) -> Vec<Vec<&'t T>> {
+    let mut out: Vec<(String, Vec<&T>)> = Vec::new();
+    for t in items {
+        let k = key(t);
+        match out.iter_mut().find(|(at, _)| *at == k) {
+            Some((_, these)) => these.push(t),
+            None => out.push((k, vec![t])),
+        }
+    }
+    out.into_iter().map(|(_, these)| these).collect()
+}
+
+/// How many issues one item names by key; the rest are counted.
+// TS: hub/convex/issues.ts:462
+const KEYS_NAMED: usize = 10;
+
+/// Keys to quote in one item: the first ten, and how many more.
+// TS: hub/convex/issues.ts:465 (keysText)
+fn keys_text<'k>(keys: impl Iterator<Item = &'k str>) -> String {
+    let keys: Vec<&str> = keys.collect();
+    if keys.len() > KEYS_NAMED {
+        format!("{} and {} more", keys[..KEYS_NAMED].join(", "), keys.len() - KEYS_NAMED)
+    } else {
+        keys.join(", ")
+    }
+}
+
+/// The issues an item names by key, so the inbox shows it only to someone who can still see each (access.rs,
+/// seesNotice).
+// TS: hub/convex/issues.ts:472 (named)
+fn named<'i>(issues: impl Iterator<Item = &'i Doc>) -> Vec<String> {
+    issues.take(KEYS_NAMED).map(|i| str_of(i, "_id").to_owned()).collect()
+}
+
+/// How many runs `tell_all` starts: one for each place an agent's newly given issues are in (onAgentGivenIssues).
+// TS: hub/convex/issues.ts:475 (runsToStart)
+pub(crate) fn runs_to_start(me: &Doc, told: &Told) -> usize {
+    let me_id = str_of(me, "_id");
+    let places: HashSet<String> = told
+        .assigned
+        .iter()
+        .filter(|t| str_of(&t.assignee, "kind") == "agent" && str_of(&t.assignee, "_id") != me_id)
+        .filter(|t| !open_queue_job(&t.issue))
+        .map(|t| {
+            let folder = opt_str(&t.issue, "folderId").unwrap_or("");
+            format!("{}/{}/{folder}", str_of(&t.assignee, "_id"), str_of(&t.issue, "projectId"))
+        })
+        .collect();
+    places.len()
+}
+
+/// Each person given issues hears once, and an agent given several gets one run for them (onAgentGivenIssues).
+/// Whoever filed issues now done hears once. One issue is told as it is when changed alone. With `runs` false (an
+/// Undo), an agent given its issues back is told in its inbox and starts no run nobody asked for.
+// TS: hub/convex/issues.ts:483 (tellAll)
+pub(crate) fn tell_all(ctx: &Ctx, w: &Write, me: &Doc, told: &Told, runs: bool) -> AppResult<()> {
+    let me_id = str_of(me, "_id");
+    let me_name = str_of(me, "name");
+    for given in grouped(&told.assigned, |t| str_of(&t.assignee, "_id").to_owned()) {
+        let assignee = &given[0].assignee;
+        let assignee_id = str_of(assignee, "_id");
+        if let [one] = given.as_slice() {
+            tell_assignee(ctx, w, me, &one.issue, &one.key, assignee, runs)?;
+            continue;
+        }
+        let whom = if assignee_id == me_id { "themselves" } else { "you" };
+        let notice = Notice {
+            workspace_id: str_of(me, "workspaceId").to_owned(),
+            kind: "assigned",
+            actor_id: Some(me_id.to_owned()),
+            title: format!("{} issues", given.len()),
+            preview: Some(format!("{me_name} assigned {whom} {}", keys_text(given.iter().map(|t| t.key.as_str())))),
+            issue_ids: Some(named(given.iter().map(|t| &t.issue))),
+            ..Notice::default()
+        };
+        notify(w, &viewer_for(me), assignee_id, notice)?;
+        if runs && str_of(assignee, "kind") == "agent" && assignee_id != me_id {
+            let issues: Vec<Doc> = given.iter().map(|t| t.issue.clone()).filter(|i| !open_queue_job(i)).collect();
+            on_agent_given_issues(ctx, w, assignee, me, &issues)?;
+        }
+    }
+    let theirs_done = told.done.iter().filter(|t| str_of(&t.issue, "creatorId") != me_id);
+    for all in grouped(theirs_done, |t| str_of(&t.issue, "creatorId").to_owned()) {
+        let creator_id = str_of(&all[0].issue, "creatorId");
+        let Some(creator) = w.get(Table::Members, creator_id)?.filter(|m| !removed(m)) else { continue };
+        // Only the issues they can still see are counted: a count must not tell of one they cannot.
+        let theirs = access(ctx, w, &creator);
+        let mut finished = Vec::new();
+        for t in all {
+            if theirs.can(&Place::of(&t.issue), Feature::Issues, Level::View)? {
+                finished.push(t);
+            }
+        }
+        let notice = match finished.as_slice() {
+            [] => continue,
+            [one] => Notice {
+                title: format!("{} {}", one.key, str_of(&one.issue, "title")),
+                preview: Some(format!("{me_name} marked it done")),
+                issue_id: Some(str_of(&one.issue, "_id").to_owned()),
+                ..Notice::default()
+            },
+            many => Notice {
+                title: format!("{} of your issues are done", many.len()),
+                preview: Some(format!("{me_name} marked {} done", keys_text(many.iter().map(|t| t.key.as_str())))),
+                issue_ids: Some(named(many.iter().map(|t| &t.issue))),
+                ..Notice::default()
+            },
+        };
+        let notice = Notice {
+            workspace_id: str_of(me, "workspaceId").to_owned(),
+            kind: "comment",
+            actor_id: Some(me_id.to_owned()),
+            ..notice
+        };
+        notify(w, &viewer_for(me), creator_id, notice)?;
     }
     Ok(())
 }
@@ -1398,8 +1541,7 @@ fn status_change(issue_id: &str, status: &str, close_with_open_children: bool) -
 /// Changes an issue as a member (issues.ts updateIssue), from the app or by an agent over the API. Each visible
 /// change is a line on its activity; `status_note` says what the line for a status change says instead of "moved it
 /// from … to …". `from_queue` is the work queue's own move (workQueue.ts): it may move a queued issue, and close one
-/// whatever its sub-issues say.
-// TS: hub/convex/issues.ts:687
+/// whatever its sub-issues say. Who hears of it is told now.
 pub(crate) fn update_issue(
     ctx: &Ctx,
     w: &Write,
@@ -1407,6 +1549,21 @@ pub(crate) fn update_issue(
     a: &UpdateIssueArgs,
     from_queue: bool,
     status_note: Option<String>,
+) -> AppResult<()> {
+    update_issue_told(ctx, w, me, a, from_queue, status_note, None)
+}
+
+/// `update_issue`, saying who to tell in `told` when it is given, for a change to many issues that tells them once
+/// at the end (`tell_all`).
+// TS: hub/convex/issues.ts:687
+pub(crate) fn update_issue_told(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &UpdateIssueArgs,
+    from_queue: bool,
+    status_note: Option<String>,
+    told: Option<&mut Told>,
 ) -> AppResult<()> {
     let to_status = a.status.as_deref().map(status_arg).transpose()?;
     let found = w.get(Table::Issues, &a.issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
@@ -1605,11 +1762,19 @@ pub(crate) fn update_issue(
     if reparents || new_status.is_some() {
         recount_children(w, opt_str(&issue, "parentId"))?;
     }
-    // TS: hub/convex/issues.ts:799. A change to many issues at once (`told`, tellAll) is not ported: each change
-    // here tells on its own.
+    // TS: hub/convex/issues.ts:799
     let updated = w.get(Table::Issues, issue_id)?.expect("the patched issue exists");
+    if let Some(told) = told {
+        if let Some(assignee) = new_assignee {
+            told.assigned.push(Given { assignee, issue: updated.clone(), key: key.clone() });
+        }
+        if new_status == Some("done") {
+            told.done.push(Finished { issue: updated, key });
+        }
+        return Ok(());
+    }
     if let Some(m) = &new_assignee {
-        tell_assignee(ctx, w, me, &updated, &key, m)?;
+        tell_assignee(ctx, w, me, &updated, &key, m, true)?;
     }
     // Whoever filed it hears when it is finished.
     let creator_id = str_of(&issue, "creatorId");

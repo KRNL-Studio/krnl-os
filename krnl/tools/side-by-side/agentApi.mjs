@@ -4,7 +4,8 @@
 
    The knowledge writes doc_metadata and doc_move change pages of that project only. The writes about
    work (issue_update, issue_comment, post and done) change issues of a project of their own too, and
-   post in its channels. issue_update with ids is issueBulk.ts, not ported yet, so it is not called.
+   post in its channels. issue_update with ids changes several of them at once (issueBulk.ts), and
+   issue_undo puts back what it changed.
    summon asks for runs of an agent whose key is revoked, so each is refused and none is queued.
 
    A search, fetch or library hit carries a link, which today's backend in the verify instance makes
@@ -147,6 +148,26 @@ export default [
   call('issue_comment', (s) => ({ id: s.agentIssue, text: `@${s.name} please have a look` })),
   call('issue_comment', (s) => ({ id: s.agentIssue, text: '   ' })),
   call('issue_comment', () => ({ text: 'Which one?' })),
+  // Several at once: each once, one it cannot find skipped, the comment on each; then Undo, and the refusals.
+  agent(
+    'issue_update',
+    (s) => ({
+      key: s.agentKey,
+      agent: BOT,
+      args: { ids: [s.agentIssue, s.agentIssue2, s.agentIssue, 'NOPE-1'], priority: 1, add_labels: ['bulk'], comment: 'Both at once' },
+    }),
+    'agentUndo',
+    (v) => v.result.undo,
+  ),
+  call('issue', (s) => ({ id: s.agentIssue2 })),
+  call('issue_update', (s) => ({ ids: [s.agentIssue2], title: 'One at a time' })),
+  call('issue_update', (s) => ({ ids: [s.agentIssue2] })),
+  call('issue_update', () => ({ ids: 'NOPE-1', status: 'done' })),
+  call('issue_update', (s) => ({ ids: [s.agentIssue2], add_labels: 'bulk' })),
+  call('issue_update', (s) => ({ ids: [s.agentIssue2], priority: 1 })),
+  call('issue_undo', (s) => ({ undo: s.agentUndo })),
+  call('issue_undo', () => ({ undo: [] })),
+  call('issue_undo', (s) => ({ undo: [{ issueId: s.agentIssue2, before: {}, after: {}, seen: 0 }] })),
   call('issues', () => ({ project: 'Agent work' })),
   // An inbox item of the agent's own: the person mentions it.
   // members:mentionable, not members:list: the core's list has no agent status yet (members.rs).

@@ -39,6 +39,14 @@ fn fits<'s>(k: &str, x: &'s str, max: usize) -> AppResult<&'s str> {
     Ok(x)
 }
 
+/// TS `fewer`: a list over its limit is refused, naming it and the limit, never cut.
+pub fn fewer(k: &str, n: usize, max: usize) -> AppResult<()> {
+    if n > max {
+        return Err(bad(format!("{k} has {} items; the limit is {}", count(n), count(max))));
+    }
+    Ok(())
+}
+
 /// TS `str`: text a call may leave out; absent, null and "" all mean not given.
 pub fn str<'a>(a: &'a Args, k: &str, max: usize) -> AppResult<Option<&'a str>> {
     match a.get(k) {

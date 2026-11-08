@@ -1,6 +1,6 @@
 //! The port of lib/agentHooks.ts: onAgentAddressed, which puts an agent to work when it is mentioned or given an
-//! issue, and what the runner and the queue call: liveRunOf, onIssueOfAnother, batchLeft and tellLeft. A batch of
-//! issues given at once (onAgentGivenIssues, cover) comes with issueBulk.ts, its only caller.
+//! issue, onAgentGivenIssues for a batch of issues given at once, and what the runner and the queue call: liveRunOf,
+//! onIssueOfAnother, batchLeft and tellLeft.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use super::agent_api::shapes::plain;
 use super::chat::note_reply;
 use super::folders::channel_within;
+use super::issue_bulk::BULK_MAX;
 use super::js::{js_len, js_number, js_number_text, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::people::mention_ids;
@@ -24,9 +25,6 @@ use super::sessions::RESUME_QUIET_MS;
 use super::{fields, now_ms, str_of};
 use crate::access::{access, device_for, folders_of, lets, perms_for, unique, viewer_for, Feature, Level, Place};
 use crate::rpc::Ctx;
-
-// TS: hub/shared/bulk.ts:2
-const BULK_MAX: usize = 500;
 
 /// The longest prompt a waiting run grows to as more is added to it.
 // TS: hub/convex/lib/agentHooks.ts:152
@@ -45,6 +43,8 @@ pub(crate) struct Addressed<'a> {
     pub comment: Option<&'a str>,
     /// The session the mention named, `@claude-code@rog#7f3a` (KOB-15).
     pub session: Option<&'a str>,
+    /// Every issue it was given at once, in the issue's project and folder, the issue first (onAgentGivenIssues).
+    pub batch: Option<&'a [Doc]>,
 }
 
 /// An agent was mentioned or given an issue. Put it to work: if its device runs a runner (for a named agent, the
@@ -159,6 +159,23 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
             prompt = format!(
                 "{by_name} mentioned you in a comment on {key}: {title}\n\n{said}\n\nThe issue says:\n{description}\n\nReply with issue_comment {{id: \"{key}\"}}."
             );
+        } else if let Some(batch) = a.batch {
+            // By key and ID alone: the agent reads each with issue, which checks what it may see then. A title in the
+            // prompt would stay there for anyone who can see the run, after its issue is moved somewhere they cannot
+            // see. It works from the ID, since a key names another issue once its project's key is given to another
+            // project.
+            let project_key = str_of(&project, "key");
+            let key_of = |i: &Doc| {
+                let number = i.get("number").and_then(Value::as_f64).map_or_else(|| "undefined".into(), js_number_text);
+                format!("{project_key}-{number}")
+            };
+            said = batch.iter().map(key_of).collect::<Vec<_>>().join(", ");
+            let list = batch.iter().map(|i| format!("{} ({})", key_of(i), id(i))).collect::<Vec<_>>().join(", ");
+            prompt = format!(
+                "{by_name} assigned you {} issues in {}: {list}.\n\nRead each with issue {{id}}, giving the ID in brackets, and work through them.",
+                batch.len(),
+                str_of(&project, "name")
+            );
         } else {
             said = format!("{key}: {title}");
             let description = issue.get("description").and_then(Value::as_str).unwrap_or("");
@@ -168,7 +185,10 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
 
     // One run at a time per agent per conversation. A mention while one waits to start joins it; one while it is
     // running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
-    let issue_ids: Vec<&str> = a.issue_id.into_iter().collect();
+    let issue_ids: Vec<&str> = match a.batch {
+        Some(batch) => batch.iter().map(id).collect(),
+        None => a.issue_id.into_iter().collect(),
+    };
     let channel_id = a.channel.map(id);
     let live = conversation_runs(w, id(agent), &issue_ids, a.root_id, channel_id)?;
     // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their
@@ -185,7 +205,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     // one's folder, and words about another of them would stay there after that one moved out of sight; so a batch
     // never joins one either. Those get a run of their own, which waits, and a run never starts while an older one of
     // its agent is on one of its issues (stillBehind, agentApi.ts), however many runs there are.
-    let queued = waiting.filter(|q| a.issue_id.is_none_or(|i| text(q, "issueId") == Some(i)));
+    let queued = waiting.filter(|q| a.batch.is_none() && a.issue_id.is_none_or(|i| text(q, "issueId") == Some(i)));
     let heard = |run_id: &str, preview: &str| {
         let notice = Notice {
             workspace_id: str_of(by, "workspaceId").to_owned(),
@@ -239,6 +259,9 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     )?;
     let refused = match result {
         Ok(run_id) => {
+            if let Some(batch) = a.batch {
+                cover(w, &run_id, batch)?;
+            }
             if running.is_some() {
                 heard(&run_id, "It is busy here, so it picks this up when its current run ends.")?;
             }
@@ -307,6 +330,49 @@ pub(crate) fn restart_at(body: &str, agent_id: &str) -> Option<(usize, usize)> {
         let word = after.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
         (!word).then_some((end_of_mention, end_of_mention + spaces + 4))
     })
+}
+
+/// An agent was given several issues at once (KOB-52). It gets one run for the issues in each project and folder,
+/// naming them all by key, so a run never carries what one folder's audience can see into another's. Each run is about
+/// the first issue of its folder, which decides who can see the run. One issue alone is addressed as usual.
+// TS: hub/convex/lib/agentHooks.ts:310
+pub(crate) fn on_agent_given_issues(ctx: &Ctx, w: &Write, agent: &Doc, by: &Doc, issues: &[Doc]) -> AppResult<()> {
+    let mut places: Vec<(String, Vec<Doc>)> = Vec::new();
+    for i in issues {
+        let place = format!("{}/{}", str_of(i, "projectId"), text(i, "folderId").unwrap_or(""));
+        match places.iter_mut().find(|(p, _)| *p == place) {
+            Some((_, these)) => these.push(i.clone()),
+            None => places.push((place, vec![i.clone()])),
+        }
+    }
+    for (_, these) in &places {
+        let addressed = Addressed {
+            agent: Some(agent),
+            by: Some(by),
+            issue_id: Some(id(&these[0])),
+            batch: (these.len() > 1).then_some(these.as_slice()),
+            ..Addressed::default()
+        };
+        on_agent_addressed(ctx, w, addressed)?;
+    }
+    Ok(())
+}
+
+/// Files the issues of a new batch run under it, besides its first, so the next mention of one finds it. A batch
+/// never joins another run, so a run covers at most the issues of one bulk change.
+// TS: hub/convex/lib/agentHooks.ts:209
+fn cover(w: &Write, run_id: &str, batch: &[Doc]) -> AppResult<()> {
+    let run = w.get(Table::Runs, run_id)?.expect("the run summon made exists");
+    for issue in batch {
+        if text(&run, "issueId") != Some(id(issue)) {
+            let row = fields(json!({
+                "workspaceId": str_of(&run, "workspaceId"), "runId": run_id, "agentId": str_of(&run, "agentId"),
+                "issueId": id(issue), "runOrder": js_number(order_of(&run)),
+            }));
+            w.insert(Table::RunIssues, row)?;
+        }
+    }
+    Ok(())
 }
 
 /// This agent's runs waiting or going in a conversation: about one of these issues (as its first or another of a

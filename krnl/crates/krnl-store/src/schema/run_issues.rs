@@ -1,4 +1,5 @@
-//! The runIssues table of schema.ts, read by onIssueOfAnother and written by the unported cover in lib/agentHooks.ts, so it stays empty on the core until then.
+//! The runIssues table of schema.ts: the other issues of a batch run, written by cover and read by onIssueOfAnother
+//! (lib/agentHooks.ts, agent_hooks.rs).
 
 use super::{Migration, Schema};
 use crate::Index;

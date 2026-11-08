@@ -1,0 +1,678 @@
+//! hub/convex/issueBulk.test.ts's cases for changing many issues at once and Undo (KOB-52), and the agent API's
+//! issue_update with ids and issue_undo (agentDecisions.test.ts, triage.test.ts). The background job (start, work,
+//! undoJob) and moving issues are not ported yet, so their cases are not here.
+
+use krnl_core::access::{Viewer, Visible};
+use krnl_core::Table;
+use krnl_store::{Doc, Order, Read};
+use serde_json::{json, Value};
+
+use super::agent_api::tests::{Studio, World};
+use super::fields;
+use super::issues::add_activity;
+use super::keys::sha256;
+use super::world::person;
+use crate::Identity;
+
+const LEAD: &str = "lead@mac";
+
+/// Rohit owns the workspace and a MacBook whose runner hosts lead@mac. Priya is a member. Vale is a project (today's
+/// Ops is for moves, not ported yet).
+// TS: hub/convex/issueBulk.test.ts:11 (world)
+struct Bulk {
+    w: World,
+    s: Studio,
+    vale: String,
+    rohit: Identity,
+    priya: Identity,
+    priya_id: String,
+    lead: String,
+}
+
+impl Bulk {
+    fn new(name: &str) -> Bulk {
+        let w = World::new(name);
+        let s = w.studio("KRNL");
+        let vale = w.project(&s, "Vale");
+        let code = w.ui("rooms:createCode", json!({ "workspaceId": s.ws }));
+        let priya = person("priya");
+        w.ui_as(&priya, "users:ensure", json!({})).unwrap();
+        w.ui_as(&priya, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+        let priya_id = w.member(&s, "Priya");
+        let made = w.ui("keys:create", json!({ "workspaceId": s.ws, "label": "MacBook" }));
+        let hash = sha256(made["key"].as_str().unwrap());
+        w.ok(&hash, LEAD, "runner_poll", json!({ "device": "mac", "agents": [LEAD], "sealed": true, "levels": true }));
+        let lead = w.member(&s, LEAD);
+        let rohit = w.app.identity.clone();
+        Bulk { w, s, vale, rohit, priya, priya_id, lead }
+    }
+
+    /// An issue filed in Vale (or `project`), in `folder` when given, by `by` (Rohit when not).
+    fn file_in(&self, title: &str, project: &str, folder: Option<&str>, by: Option<&Identity>) -> Value {
+        let mut a = json!({ "projectId": project, "title": title });
+        if let Some(f) = folder {
+            a["folderId"] = json!(f);
+        }
+        self.w.ui_as(by.unwrap_or(&self.rohit), "issues:create", a).unwrap()
+    }
+
+    fn file(&self, title: &str) -> String {
+        self.file_in(title, &self.vale, None, None)["id"].as_str().unwrap().to_owned()
+    }
+
+    fn filed_by(&self, title: &str, by: &Identity) -> String {
+        self.file_in(title, &self.vale, None, Some(by))["id"].as_str().unwrap().to_owned()
+    }
+
+    fn filed_at(&self, title: &str, folder: &str) -> String {
+        self.file_in(title, &self.vale, Some(folder), None)["id"].as_str().unwrap().to_owned()
+    }
+
+    fn folder(&self, name: &str) -> String {
+        self.w.ui("folders:create", json!({ "projectId": self.vale, "name": name })).as_str().unwrap().to_owned()
+    }
+
+    /// A folder only Rohit is let into.
+    fn shut(&self, name: &str) -> String {
+        let f = self.folder(name);
+        self.w.ui("folders:setAccess", json!({ "folderId": f, "members": [self.s.owner] }));
+        f
+    }
+
+    fn file_into(&self, issue: &str, folder: &str) {
+        self.w.ui("folders:file", json!({ "kind": "issue", "id": issue, "folderId": folder }));
+    }
+
+    fn update(&self, by: &Identity, mut a: Value) -> anyhow::Result<Value> {
+        a["workspaceId"] = json!(self.s.ws);
+        Ok(self.w.ui_as(by, "issueBulk:update", a)?)
+    }
+
+    fn undo(&self, by: &Identity, items: &Value) -> Value {
+        self.w.ui_as(by, "issueBulk:undo", json!({ "workspaceId": self.s.ws, "items": items })).unwrap()
+    }
+
+    fn issue(&self, id: &str) -> Doc {
+        self.w.app.store.read(|r| r.get(Table::Issues, id)).unwrap().unwrap()
+    }
+
+    fn lines(&self, id: &str) -> Vec<String> {
+        let a = json!({ "issueId": id, "paginationOpts": { "numItems": 20, "cursor": null } });
+        let page = self.w.ui("issues:activity", a);
+        page["page"].as_array().unwrap().iter().map(|x| x["entry"]["body"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn inbox(&self, who: &Identity) -> Vec<Value> {
+        let items = self.w.ui_as(who, "inbox:list", json!({ "workspaceId": self.s.ws })).unwrap();
+        items.as_array().unwrap().iter().map(|i| i["n"].clone()).collect()
+    }
+
+    /// The agent's runs waiting to start, oldest first.
+    fn runs_of(&self, agent: &str) -> Vec<Doc> {
+        let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+        let read = |r: &Read| {
+            Ok(r.scan(Table::Runs, &[("agentId", json!(agent))], Order::Asc, None)?
+                .visible_take(&anyone, &|_: &Viewer, _: &Doc| true, usize::MAX)
+                .into_iter()
+                .map(Visible::into_inner)
+                .filter(|run| run["status"] == "queued")
+                .collect::<Vec<Doc>>())
+        };
+        let mut runs = self.w.app.store.read(read).unwrap();
+        runs.sort_by(|a, b| a["_creationTime"].as_f64().partial_cmp(&b["_creationTime"].as_f64()).unwrap());
+        runs
+    }
+
+    /// Issues like `first`, numbered 2 to `last`, written straight to the store as today's test does.
+    fn copies(&self, first: &str, last: u32, title: impl Fn(u32) -> String) -> Vec<String> {
+        let one = self.issue(first);
+        let mut out = vec![first.to_owned()];
+        self.w
+            .app
+            .store
+            .write(|t| {
+                for n in 2..=last {
+                    let mut doc = one.clone();
+                    doc.remove("_id");
+                    doc.remove("_creationTime");
+                    doc.insert("number".into(), json!(n));
+                    doc.insert("title".into(), json!(title(n)));
+                    doc.insert("rank".into(), json!(n * 1024));
+                    out.push(t.insert(Table::Issues, doc)?);
+                }
+                Ok(())
+            })
+            .unwrap();
+        out
+    }
+}
+
+fn ids(v: &[String]) -> Value {
+    json!(v)
+}
+
+// TS: hub/convex/issueBulk.test.ts:46
+#[test]
+fn many_issues_change_at_once_each_as_if_alone_and_undo_puts_back_each_one_nobody_has_touched_since() {
+    let b = Bulk::new("bulk-many");
+    let issues = vec![b.file("One"), b.file("Two"), b.file("Three")];
+    b.w.ui("issues:update", json!({ "issueId": issues[2], "labels": ["web", "ios"] }));
+    let set = b
+        .update(
+            &b.priya,
+            json!({ "issueIds": ids(&issues), "status": "in_progress", "priority": 2, "addLabels": ["Launch"],
+                    "removeLabels": ["ios"] }),
+        )
+        .unwrap();
+    assert_eq!((&set["updated"], &set["skipped"]), (&json!(3), &json!([])));
+    let third = b.issue(&issues[2]);
+    assert_eq!(
+        (&third["status"], &third["priority"], &third["labels"]),
+        (&json!("in_progress"), &json!(2), &json!(["web", "launch"]))
+    );
+    // Each issue has its own lines, as if it had been changed alone.
+    assert_eq!(
+        b.lines(&issues[0]),
+        ["set labels to launch", "set priority to High", "moved it from Todo to In progress"]
+    );
+
+    // Someone changes one issue's priority afterwards. Undo keeps that issue as it is, all three of its changes, and
+    // puts back the rest.
+    b.w.ui("issues:update", json!({ "issueId": issues[1], "priority": 1 }));
+    assert_eq!(b.undo(&b.priya, &set["undo"]), json!({ "restored": 2, "kept": 3, "skipped": [] }));
+    let fields_of = |id: &str| {
+        let i = b.issue(id);
+        (i["status"].clone(), i["priority"].clone(), i["labels"].clone())
+    };
+    assert_eq!(fields_of(&issues[1]), (json!("in_progress"), json!(1), json!(["launch"])));
+    assert_eq!(fields_of(&issues[0]), (json!("todo"), json!(0), json!([])));
+    assert_eq!(fields_of(&issues[2]), (json!("todo"), json!(0), json!(["web", "ios"])));
+
+    let refused = b.update(&b.priya, json!({ "issueIds": ids(&issues) })).unwrap_err();
+    assert_eq!(refused.to_string(), "Choose what to change");
+}
+
+// TS: hub/convex/issueBulk.test.ts:89
+#[test]
+fn an_issue_that_cannot_be_changed_is_skipped_and_says_why_and_the_rest_still_change() {
+    let b = Bulk::new("bulk-skipped");
+    let shut = b.shut("Board only");
+    let open = b.file("Open");
+    let hidden = b.filed_at("Hidden", &shut);
+    let full = b.file("Full");
+    b.w.ui("issues:update", json!({ "issueId": full, "labels": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] }));
+    let other = person("stranger");
+    b.w.ui_as(&other, "users:ensure", json!({})).unwrap();
+    let theirs = b.w.ui_as(&other, "workspaces:create", json!({ "name": "Elsewhere" })).unwrap();
+    let far_project = b.w.ui_as(&other, "projects:create", json!({ "workspaceId": theirs, "name": "Far" })).unwrap();
+    let far = b.w.ui_as(&other, "issues:create", json!({ "projectId": far_project, "title": "Not yours" })).unwrap();
+    let result =
+        b.update(&b.priya, json!({ "issueIds": [open, hidden, full, far["id"]], "addLabels": ["k"] })).unwrap();
+    assert_eq!(result["updated"], 1);
+    assert_eq!(
+        result["skipped"],
+        json!([
+            { "issueId": hidden, "reason": "you can’t edit it" },
+            { "issueId": full, "reason": "An issue can have at most 10 labels, not 11" },
+            { "issueId": far["id"], "reason": "you can’t edit it" },
+        ])
+    );
+    assert_eq!(b.issue(&open)["labels"], json!(["k"]));
+    assert_eq!(b.issue(&hidden)["labels"], json!([]));
+}
+
+// TS: hub/convex/issueBulk.test.ts:122
+#[test]
+fn one_call_changes_at_most_500_issues() {
+    let b = Bulk::new("bulk-cap");
+    let first = b.file("First");
+    let issue_ids = b.copies(&first, 501, |n| format!("Issue {n}"));
+    let refused = b.update(&b.rohit, json!({ "issueIds": issue_ids, "priority": 3 })).unwrap_err();
+    assert_eq!(refused.to_string(), "Change at most 500 issues at once, not 501");
+    // Each id once: the same id twice is one issue.
+    let twice: Vec<&String> = issue_ids[..500].iter().chain(&issue_ids[..1]).collect();
+    let done = b.update(&b.rohit, json!({ "issueIds": twice, "priority": 3 })).unwrap();
+    assert_eq!((&done["updated"], &done["skipped"]), (&json!(500), &json!([])));
+}
+
+// TS: hub/convex/issueBulk.test.ts:145
+#[test]
+fn each_person_hears_once_about_a_bulk_change_and_one_issue_is_told_as_it_always_is() {
+    let b = Bulk::new("bulk-told");
+    let filed = vec![b.filed_by("One", &b.priya), b.filed_by("Two", &b.priya), b.filed_by("Three", &b.priya)];
+    b.update(&b.rohit, json!({ "issueIds": filed, "assigneeId": b.priya_id, "status": "done" })).unwrap();
+    let items = b.inbox(&b.priya);
+    let of = |kind: &str| items.iter().filter(|n| n["kind"] == kind).collect::<Vec<_>>();
+    let assigned = of("assigned");
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(
+        (&assigned[0]["title"], &assigned[0]["preview"]),
+        (&json!("3 issues"), &json!("Rohit assigned you VAL-1, VAL-2, VAL-3"))
+    );
+    assert_eq!(assigned[0]["issueIds"], json!(filed));
+    let done = of("comment");
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        (&done[0]["title"], &done[0]["preview"]),
+        (&json!("3 of your issues are done"), &json!("Rohit marked VAL-1, VAL-2, VAL-3 done"))
+    );
+    // One issue reads as it does when changed alone.
+    let four = b.filed_by("Four", &b.priya);
+    b.update(&b.rohit, json!({ "issueIds": [four], "assigneeId": b.priya_id })).unwrap();
+    let first = &b.inbox(&b.priya)[0];
+    assert_eq!(
+        (&first["kind"], &first["title"], &first["issueId"]),
+        (&json!("assigned"), &json!("VAL-4 Four"), &json!(four))
+    );
+}
+
+// TS: hub/convex/issueBulk.test.ts:172
+#[test]
+fn an_agent_given_many_issues_gets_one_run_for_each_folder_they_are_in_naming_them_by_key_and_id() {
+    let b = Bulk::new("bulk-agent-runs");
+    let ops = b.folder("Ops");
+    let given = vec![b.file("One"), b.file("Two"), b.filed_at("Three", &ops)];
+    b.update(&b.rohit, json!({ "issueIds": given, "assigneeId": b.lead })).unwrap();
+    let runs = b.runs_of(&b.lead);
+    assert_eq!(runs.len(), 2);
+    let both = runs.iter().find(|r| r["issueId"] == json!(given[0])).unwrap();
+    let prompt = both["prompt"].as_str().unwrap();
+    let want = format!(
+        "Rohit assigned you 2 issues in Vale: VAL-1 ({}), VAL-2 ({}).\n\nRead each with issue {{id}}",
+        given[0], given[1]
+    );
+    assert!(prompt.contains(&want), "{prompt}");
+    assert!(!prompt.contains("Two"), "{prompt}");
+    let third = runs.iter().find(|r| r["issueId"] == json!(given[2])).unwrap();
+    assert!(third["prompt"].as_str().unwrap().contains("Rohit assigned you VAL-3: Three"));
+    // The batch run covers its second issue, so the next word about it finds the run.
+    let covered = b.w.first(Table::RunIssues, &[("runId", both["_id"].clone())]).unwrap();
+    assert_eq!(covered["issueId"], json!(given[1]));
+    // Its inbox has one item for the three.
+    let told: Vec<Value> =
+        b.w.app
+            .store
+            .read(|r| {
+                r.scan(Table::Notifications, &[("recipientId", json!(b.lead))], Order::Asc, None).map(|w| {
+                    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+                    w.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, 10)
+                        .into_iter()
+                        .map(|n| n.into_inner()["title"].clone())
+                        .collect()
+                })
+            })
+            .unwrap();
+    assert_eq!(told, [json!("3 issues")]);
+}
+
+// TS: hub/convex/issueBulk.test.ts:258
+#[test]
+fn undo_keeps_an_issue_anyone_has_touched_since_even_back_to_the_same_value_or_with_look_alike_labels() {
+    let b = Bulk::new("bulk-undo-kept");
+    let a = b.file("Labels");
+    b.w.ui("issues:update", json!({ "issueId": a, "labels": ["a", "b"] }));
+    let labelled = b.update(&b.rohit, json!({ "issueIds": [a], "addLabels": ["c"] })).unwrap();
+    b.w.ui("issues:update", json!({ "issueId": a, "labels": ["a", "b,c"] }));
+    let undone = b.undo(&b.rohit, &labelled["undo"]);
+    assert_eq!((&undone["restored"], &undone["kept"]), (&json!(0), &json!(1)));
+    assert_eq!(b.issue(&a)["labels"], json!(["a", "b,c"]));
+
+    let p = b.file("Priority");
+    let raised = b.update(&b.rohit, json!({ "issueIds": [p], "priority": 2 })).unwrap();
+    b.w.ui_as(&b.priya, "issues:update", json!({ "issueId": p, "priority": 1 })).unwrap();
+    b.w.ui_as(&b.priya, "issues:update", json!({ "issueId": p, "priority": 2 })).unwrap();
+    let undone = b.undo(&b.rohit, &raised["undo"]);
+    assert_eq!((&undone["restored"], &undone["kept"]), (&json!(0), &json!(1)));
+    assert_eq!(b.issue(&p)["priority"], json!(2));
+
+    // Two lines in the same millisecond are still two lines.
+    let c = b.file("Same moment");
+    let set = b.update(&b.rohit, json!({ "issueIds": [c], "priority": 3 })).unwrap();
+    b.w.app.store.write(|w| Ok(add_activity(w, &c, &b.priya_id, "comment", "Leave it at Medium")?)).unwrap();
+    let undone = b.undo(&b.rohit, &set["undo"]);
+    assert_eq!((&undone["restored"], &undone["kept"]), (&json!(0), &json!(1)));
+
+    // Filing an issue or moving it in its column writes no activity line, and is a change since all the same.
+    let (d, e) = (b.file("Filed since"), b.file("Moved since"));
+    let both = b.update(&b.rohit, json!({ "issueIds": [d, e], "priority": 3 })).unwrap();
+    let shelf = b.folder("Shelf");
+    b.w.ui_as(&b.priya, "folders:file", json!({ "kind": "issue", "id": d, "folderId": shelf })).unwrap();
+    b.w.ui_as(&b.priya, "issues:move", json!({ "issueId": e, "status": "todo", "after": d })).unwrap();
+    let undone = b.undo(&b.rohit, &both["undo"]);
+    assert_eq!((&undone["restored"], &undone["kept"]), (&json!(0), &json!(2)));
+}
+
+// TS: hub/convex/issueBulk.test.ts:299, with the issue's row removed where today's test deletes it for good
+// (deleteForever:remove is not ported yet).
+#[test]
+fn undo_says_the_same_of_an_issue_someone_cannot_see_as_of_one_that_is_gone_whatever_they_guess() {
+    let b = Bulk::new("bulk-undo-unseen");
+    let shut = b.shut("Private");
+    let hidden =
+        b.w.ui("issues:create", json!({ "projectId": b.vale, "folderId": shut, "title": "Private", "priority": 2 }));
+    let hidden = hidden["id"].as_str().unwrap().to_owned();
+    let f = json!({ "status": "todo", "priority": 0, "assigneeId": null, "dueDate": null, "labels": [] });
+    let probe = |priority: u8| {
+        let mut after = f.clone();
+        after["priority"] = json!(priority);
+        b.undo(&b.priya, &json!([{ "issueId": hidden, "before": f, "after": after, "seen": 0 }]))
+    };
+    let refused =
+        json!({ "restored": 0, "kept": 0, "skipped": [{ "issueId": hidden, "reason": "you can’t edit it" }] });
+    assert_eq!(probe(1), refused);
+    assert_eq!(probe(2), refused);
+    b.w.app.store.write(|w| w.delete(Table::Issues, &hidden)).unwrap();
+    assert_eq!(probe(2), refused);
+}
+
+// TS: hub/convex/issueBulk.test.ts:317
+#[test]
+fn a_grouped_notice_goes_from_the_inbox_once_its_reader_cannot_see_an_issue_it_names() {
+    let b = Bulk::new("bulk-grouped-notice");
+    let shut = b.shut("Private");
+    // Assigned to Priya together, then one is filed where she cannot see it.
+    let given = vec![b.file("First"), b.file("Second")];
+    b.update(&b.rohit, json!({ "issueIds": given, "assigneeId": b.priya_id })).unwrap();
+    let titles: Vec<Value> = b.inbox(&b.priya).iter().map(|n| n["title"].clone()).collect();
+    assert_eq!(titles, [json!("2 issues")]);
+    b.file_into(&given[1], &shut);
+    assert!(b.inbox(&b.priya).is_empty());
+    // Filed by Priya, hidden from her, then marked done together: she is told nothing about them.
+    let hers = vec![b.filed_by("Third", &b.priya), b.filed_by("Fourth", &b.priya)];
+    for id in &hers {
+        b.file_into(id, &shut);
+    }
+    b.update(&b.rohit, json!({ "issueIds": hers, "status": "done" })).unwrap();
+    assert!(b.inbox(&b.priya).is_empty());
+}
+
+// TS: hub/convex/issueBulk.test.ts:334
+#[test]
+fn a_run_for_many_issues_names_every_one_by_key_and_id_alone_and_one_too_long_to_add_to_a_waiting_run_gets_its_own() {
+    let b = Bulk::new("bulk-long-run");
+    let first = b.file("Seed");
+    let issue_ids = b.copies(&first, 100, |n| format!("Secret item {n} {}", "x".repeat(270)));
+    // A title stays in a prompt after its issue moves where some who see the run cannot see it, so none is there.
+    b.update(&b.rohit, json!({ "issueIds": issue_ids, "assigneeId": b.lead })).unwrap();
+    let runs = b.runs_of(&b.lead);
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    let prompt = run["prompt"].as_str().unwrap().to_owned();
+    // The agent works from the ID: a key names another issue once its project's key goes to another project.
+    let start =
+        format!("Rohit assigned you 100 issues in Vale: VAL-1 ({}), VAL-2 ({}), VAL-3", issue_ids[0], issue_ids[1]);
+    assert!(prompt.contains(&start), "{prompt}");
+    let end = format!(
+        "VAL-100 ({}).\n\nRead each with issue {{id}}, giving the ID in brackets, and work through them.",
+        issue_ids[99]
+    );
+    assert!(prompt.contains(&end), "{prompt}");
+    assert!(!prompt.contains("Secret item"));
+
+    // The run waits with no room for more. Given VAL-1 and two more again, it starts another run rather than cutting
+    // them.
+    b.update(&b.rohit, json!({ "issueIds": issue_ids, "assigneeId": b.priya_id })).unwrap();
+    let full = format!("{prompt}\n\n{}", "f".repeat(39_990 - prompt.len()));
+    b.w.patch(Table::Runs, run["_id"].as_str().unwrap(), json!({ "prompt": full }));
+    let three = &issue_ids[..3];
+    b.update(&b.rohit, json!({ "issueIds": three, "assigneeId": b.lead })).unwrap();
+    let runs = b.runs_of(&b.lead);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.iter().find(|r| r["_id"] == run["_id"]).unwrap()["prompt"], json!(full));
+    let second = runs.iter().find(|r| r["_id"] != run["_id"]).unwrap().clone();
+    let named: Vec<String> = three.iter().enumerate().map(|(n, id)| format!("VAL-{} ({id})", n + 1)).collect();
+    let want = format!("Rohit assigned you 3 issues in Vale: {}.", named.join(", "));
+    assert!(second["prompt"].as_str().unwrap().contains(&want), "{}", second["prompt"]);
+    // It waits for the full one, so the agent never works VAL-1 in two runs at once. A batch never joins a run, so the
+    // next one waits behind this one in turn.
+    assert_eq!(second["afterRunId"], run["_id"]);
+    b.update(&b.rohit, json!({ "issueIds": three, "assigneeId": b.priya_id })).unwrap();
+    b.update(&b.rohit, json!({ "issueIds": three, "assigneeId": b.lead })).unwrap();
+    let after = b.runs_of(&b.lead);
+    assert_eq!(after.len(), 3);
+    let newest = after.iter().find(|r| r["_id"] != run["_id"] && r["_id"] != second["_id"]).unwrap();
+    assert_eq!(newest["afterRunId"], second["_id"]);
+}
+
+// TS: hub/convex/issueBulk.test.ts:543
+#[test]
+fn an_assignment_that_would_start_more_runs_than_the_person_agreed_to_is_refused_and_changes_nothing() {
+    let b = Bulk::new("bulk-runs-agreed");
+    let shelf = b.folder("Shelf");
+    let (here, there) = (b.file("Here"), b.filed_at("There", &shelf));
+    let assign =
+        |runs: u8| b.update(&b.rohit, json!({ "issueIds": [here, there], "assigneeId": b.lead, "runs": runs }));
+    // One was filed in Shelf after the person was told one run would start.
+    let refused = assign(1).unwrap_err().to_string();
+    assert!(refused.contains("in other folders now, so this would start more runs"), "{refused}");
+    assert!(b.issue(&here).get("assigneeId").is_none_or(Value::is_null));
+    assert!(b.runs_of(&b.lead).is_empty());
+    assert_eq!(assign(2).unwrap()["updated"], 2);
+    assert_eq!(b.runs_of(&b.lead).len(), 2);
+}
+
+// TS: hub/convex/issueBulk.test.ts:557
+#[test]
+fn a_done_notice_counts_only_the_issues_its_reader_can_still_see() {
+    let b = Bulk::new("bulk-done-seen");
+    let shut = b.shut("Private");
+    let ids: Vec<String> = (1..=11).map(|n| b.filed_by(&format!("Hers {n}"), &b.priya)).collect();
+    // The eleventh is hidden from Priya, and comes after the ten a notice names.
+    b.file_into(&ids[10], &shut);
+    b.update(&b.rohit, json!({ "issueIds": ids, "status": "done" })).unwrap();
+    let items = b.inbox(&b.priya);
+    assert_eq!(items[0]["title"], "10 of your issues are done");
+    assert!(!items[0]["preview"].as_str().unwrap().contains("VAL-11"));
+    assert_eq!(
+        items[0]["preview"],
+        "Rohit marked VAL-1, VAL-2, VAL-3, VAL-4, VAL-5, VAL-6, VAL-7, VAL-8, VAL-9, VAL-10 done"
+    );
+}
+
+// The keys a notice quotes: the first ten, and how many more (issues.ts keysText).
+#[test]
+fn a_notice_names_ten_keys_and_counts_the_rest() {
+    let b = Bulk::new("bulk-keys-text");
+    let ids: Vec<String> = (1..=12).map(|n| b.file(&format!("Issue {n}"))).collect();
+    b.update(&b.rohit, json!({ "issueIds": ids, "assigneeId": b.priya_id })).unwrap();
+    let items = b.inbox(&b.priya);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "12 issues");
+    assert_eq!(
+        items[0]["preview"],
+        "Rohit assigned you VAL-1, VAL-2, VAL-3, VAL-4, VAL-5, VAL-6, VAL-7, VAL-8, VAL-9, VAL-10 and 2 more"
+    );
+    assert_eq!(items[0]["issueIds"], json!(ids[..10]));
+}
+
+// TS: hub/convex/issueBulk.test.ts:571
+#[test]
+fn undo_gives_an_agent_its_issues_back_without_starting_a_run() {
+    let b = Bulk::new("bulk-undo-no-run");
+    let shelf = b.folder("Shelf");
+    let ids = vec![b.file("Here"), b.filed_at("There", &shelf)];
+    for id in &ids {
+        b.w.patch(Table::Issues, id, json!({ "assigneeId": b.lead }));
+    }
+    let given = b.update(&b.rohit, json!({ "issueIds": ids, "assigneeId": b.priya_id })).unwrap();
+    assert_eq!(b.undo(&b.rohit, &given["undo"])["restored"], 2);
+    assert_eq!(b.issue(&ids[1])["assigneeId"], json!(b.lead));
+    assert!(b.runs_of(&b.lead).is_empty());
+    // It is told in its inbox, once for both.
+    let told = b.w.first(Table::Notifications, &[("recipientId", json!(b.lead)), ("kind", json!("assigned"))]).unwrap();
+    assert_eq!(told["title"], "2 issues");
+}
+
+// TS: hub/convex/issueBulk.test.ts:584
+#[test]
+fn words_about_one_issue_of_a_batch_get_a_run_of_their_own_which_waits_for_the_batch() {
+    let b = Bulk::new("bulk-batch-words");
+    let (a, bb, c) = (b.file("A"), b.file("B"), b.file("C"));
+    b.update(&b.rohit, json!({ "issueIds": [a, bb], "assigneeId": b.lead })).unwrap();
+    let batch = b.runs_of(&b.lead).remove(0);
+    assert_eq!(batch["issueId"], json!(a));
+    // Words about A, its first issue, join it. Words about B do not: who sees the batch follows A, and B may move.
+    b.w.ui("issues:comment", json!({ "issueId": a, "body": format!("<@{}> A first, please", b.lead) }));
+    b.w.ui("issues:comment", json!({ "issueId": bb, "body": format!("<@{}> B is urgent", b.lead) }));
+    let runs = b.runs_of(&b.lead);
+    assert_eq!(runs.len(), 2);
+    let joined = runs.iter().find(|r| r["_id"] == batch["_id"]).unwrap();
+    assert!(joined["prompt"].as_str().unwrap().contains("A first, please"));
+    assert!(!joined["prompt"].as_str().unwrap().contains("B is urgent"));
+    let for_b = runs.iter().find(|r| r["_id"] != batch["_id"]).unwrap().clone();
+    assert_eq!((&for_b["issueId"], &for_b["afterRunId"]), (&json!(bb), &batch["_id"]));
+    // An overlapping batch waits too, behind the newest run on its issues.
+    b.w.ui("issues:update", json!({ "issueId": bb, "assigneeId": b.priya_id }));
+    b.update(&b.rohit, json!({ "issueIds": [bb, c], "assigneeId": b.lead })).unwrap();
+    let runs = b.runs_of(&b.lead);
+    let third = runs.iter().find(|r| r["_id"] != batch["_id"] && r["_id"] != for_b["_id"]).unwrap();
+    assert_eq!(third["afterRunId"], for_b["_id"]);
+}
+
+// Not in today's tests: parents go last, so closing a parent with its sub-issues in one change is not refused
+// (issueBulk.ts:127, KOB-127).
+#[test]
+fn a_parent_closed_together_with_its_sub_issues_goes_last_and_is_not_refused() {
+    let b = Bulk::new("bulk-parents-last");
+    let parent = b.file("Parent");
+    let child = b.w.ui("issues:create", json!({ "projectId": b.vale, "title": "Child", "parentId": parent }));
+    let child = child["id"].as_str().unwrap().to_owned();
+    let alone = b.update(&b.rohit, json!({ "issueIds": [parent], "status": "done" })).unwrap();
+    assert_eq!(alone["updated"], 0);
+    assert_eq!(alone["skipped"][0]["issueId"], json!(parent));
+    let done = b.update(&b.rohit, json!({ "issueIds": [parent, child], "status": "done" })).unwrap();
+    assert_eq!((&done["updated"], &done["skipped"]), (&json!(2), &json!([])));
+    let order: Vec<&Value> = done["undo"].as_array().unwrap().iter().map(|u| &u["issueId"]).collect();
+    assert_eq!(order, [&json!(child), &json!(parent)]);
+    // Each undo item notes the revision once the change is done.
+    for u in done["undo"].as_array().unwrap() {
+        assert_eq!(u["seen"], b.issue(u["issueId"].as_str().unwrap())["revision"]);
+    }
+}
+
+// Not in today's tests: an Undo list sent back changed is refused by its validators, as Convex's would be.
+#[test]
+fn undo_refuses_an_item_that_is_not_one_it_gave() {
+    let b = Bulk::new("bulk-undo-validators");
+    let one = b.file("One");
+    let set = b.update(&b.rohit, json!({ "issueIds": [one], "priority": 2 })).unwrap();
+    let mut bad = set["undo"].clone();
+    bad[0]["before"]["status"] = json!("nope");
+    let e = b.w.ui_as(&b.rohit, "issueBulk:undo", json!({ "workspaceId": b.s.ws, "items": bad })).unwrap_err();
+    assert!(e.to_string().contains("ArgumentValidationError"), "{e}");
+    let mut missing = set["undo"].clone();
+    missing[0]["after"].as_object_mut().unwrap().remove("dueDate");
+    let e = b.w.ui_as(&b.rohit, "issueBulk:undo", json!({ "workspaceId": b.s.ws, "items": missing })).unwrap_err();
+    assert!(e.to_string().contains("ArgumentValidationError"), "{e}");
+    let too_many: Vec<Value> = (0..501).map(|_| set["undo"][0].clone()).collect();
+    let e = b.w.ui_as(&b.rohit, "issueBulk:undo", json!({ "workspaceId": b.s.ws, "items": too_many })).unwrap_err();
+    assert_eq!(e.to_string(), "Undo at most 500 issues at once, not 501");
+}
+
+/* ------------------------------------------------------------------ the agent API */
+
+/// Rohit's key and Priya's, as agentDecisions.test.ts's `rohits` and `priyas`.
+fn keys(b: &Bulk) -> (String, String) {
+    let (_, rohits) = b.w.key(&b.s, "Rohit's MacBook");
+    let (id, priyas) = b.w.key(&b.s, "Priya's iPad");
+    b.w.patch(Table::ApiKeys, &id, json!({ "createdBy": b.priya_id }));
+    (rohits, priyas)
+}
+
+fn key_of(b: &Bulk, issue: &str) -> String {
+    format!("VAL-{}", b.issue(issue)["number"])
+}
+
+// TS: hub/convex/agentDecisions.test.ts:340, with the issues filed in the app (issue_add is not ported yet).
+#[test]
+fn an_agent_changes_many_issues_in_one_issue_update_skipping_what_it_cannot_change_and_undoes_it() {
+    let b = Bulk::new("bulk-agent-api");
+    let (rohits, priyas) = keys(&b);
+    let file = |title: &str, extra: Value| {
+        let mut a = json!({ "projectId": b.vale, "title": title });
+        a.as_object_mut().unwrap().extend(fields(extra));
+        b.w.ui("issues:create", a)["key"].as_str().unwrap().to_owned()
+    };
+    let (one, two, three) =
+        (file("One", json!({ "labels": ["web"] })), file("Two", json!({})), file("Three", json!({})));
+    let done = file("Already done", json!({ "status": "done" }));
+    let codex = |a: Value| b.w.call(&rohits, "codex@mac", "issue_update", a);
+
+    let r = codex(json!({ "ids": [one, two, three, "VAL-999", one], "status": "in_review", "add_labels": ["launch"],
+                          "remove_labels": ["web"], "comment": "Ready for a look" }))
+    .unwrap();
+    assert_eq!(r["updated"], json!([one, two, three]));
+    assert_eq!(r["skipped"], json!([{ "issue": "VAL-999", "reason": "no such issue here" }]));
+    let read = |k: &str| b.w.ok(&rohits, "codex@mac", "issue", json!({ "id": k }));
+    let first = read(&one);
+    assert_eq!((&first["status"], &first["labels"]), (&json!("in_review"), &json!(["launch"])));
+    let activity = read(&two)["activity"].clone();
+    assert!(activity.as_array().unwrap().iter().any(|x| x["text"] == "Ready for a look"), "{activity}");
+
+    // Only the fields the bulk bar sets; the rest are changed one issue at a time.
+    let e = codex(json!({ "ids": [one], "title": "x" })).unwrap_err().to_string();
+    assert_eq!(
+        e,
+        "With ids, issue_update changes status, priority, assignee, due and labels (add_labels, remove_labels), and comments. Change title one issue at a time."
+    );
+    let e = codex(json!({ "ids": [one] })).unwrap_err().to_string();
+    assert_eq!(e, "Choose what to change: status, priority, assignee, due, add_labels, remove_labels or comment");
+    let e = codex(json!({ "ids": "VAL-1" })).unwrap_err().to_string();
+    assert_eq!(e, "ids must be a list of issue keys or ids, like [\"VAL-3\", \"VAL-4\"]");
+    let e = codex(json!({ "ids": ["VAL-1"], "add_labels": "web" })).unwrap_err().to_string();
+    assert_eq!(e, "add_labels must be a list of labels");
+
+    // A person changes one meanwhile: Undo keeps that one as it is, and puts the others back.
+    b.w.ui("issues:update", json!({ "issueId": read(&three)["id"], "priority": 1 }));
+    let undone = b.w.ok(&rohits, "codex@mac", "issue_undo", json!({ "undo": r["undo"] }));
+    assert_eq!(undone, json!({ "restored": 2, "kept": 2, "skipped": [] }));
+    let first = read(&one);
+    assert_eq!((&first["status"], &first["labels"]), (&json!("todo"), &json!(["web"])));
+    let third = read(&three);
+    assert_eq!((&third["status"], &third["labels"]), (&json!("in_review"), &json!(["launch"])));
+    let mut bad = r["undo"][0].clone();
+    bad["before"]["status"] = json!("nope");
+    let e = b.w.call(&rohits, "codex@mac", "issue_undo", json!({ "undo": [bad] })).unwrap_err().to_string();
+    assert_eq!(e, "undo must be the undo list a bulk issue_update returned, unchanged");
+    let e = b.w.call(&rohits, "codex@mac", "issue_undo", json!({ "undo": [] })).unwrap_err().to_string();
+    assert_eq!(e, "undo must be the undo list a bulk issue_update returned");
+
+    // An issue the agent cannot change is skipped, not a failure of the rest.
+    let leadership = b.shut("Leadership");
+    let hidden = b.filed_at("Hidden", &leadership);
+    let mixed = b.w.ok(&priyas, "claude@pad", "issue_update", json!({ "ids": [two, hidden, done], "priority": 2 }));
+    assert_eq!(mixed["updated"], json!([two, done]));
+    assert_eq!(mixed["skipped"], json!([{ "issue": hidden, "reason": "no such issue here" }]));
+    assert!(mixed.get("undo").is_some());
+    // Nothing changed, so nothing to undo: the list is left out.
+    let same = b.w.ok(&priyas, "claude@pad", "issue_update", json!({ "ids": [two], "priority": 2 }));
+    assert_eq!(same, json!({ "updated": [], "skipped": [] }));
+}
+
+// TS: hub/convex/triage.test.ts:153, with the findings written straight to the store (issue_add is not ported yet).
+#[test]
+fn with_triage_on_no_agent_moves_another_agents_findings_out_of_it_in_bulk() {
+    let b = Bulk::new("bulk-triage");
+    b.w.ui("workspaces:setAgentTriage", json!({ "workspaceId": b.s.ws, "on": true }));
+    let (rohits, _) = keys(&b);
+    // Another agent filed them, on a key of its own: a key speaks as one agent.
+    let (_, scouts) = b.w.key(&b.s, "Scout's laptop");
+    b.w.ok(&scouts, "scout@mac", "checkin", json!({}));
+    let scout = b.w.member(&b.s, "scout@mac");
+    let findings: Vec<String> = ["Board minimap is missing", "Comments on board cards"]
+        .into_iter()
+        .map(|title| {
+            let id = b.file(title);
+            b.w.patch(Table::Issues, &id, json!({ "status": "triage", "creatorId": scout }));
+            key_of(&b, &id)
+        })
+        .collect();
+    let r = b.w.ok(&rohits, "codex@mac", "issue_update", json!({ "ids": findings, "status": "in_progress" }));
+    assert_eq!(r["updated"], json!([]));
+    let skipped = r["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2);
+    for (s, key) in skipped.iter().zip(&findings) {
+        assert_eq!(s["issue"], json!(key));
+        assert!(s["reason"].as_str().unwrap().contains("is waiting for triage"), "{s}");
+    }
+}

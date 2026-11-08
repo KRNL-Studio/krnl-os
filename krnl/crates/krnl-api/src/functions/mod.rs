@@ -83,6 +83,9 @@ pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
 pub(crate) use chat::is_deleted;
 mod duplicates;
 mod inbox;
+mod issue_bulk;
+#[cfg(test)]
+mod issue_bulk_tests;
 mod issue_views;
 mod issues;
 #[cfg(test)]
@@ -149,6 +152,7 @@ const MODULES: &[Functions] = &[
     history::FUNCTIONS,
     history_web::FUNCTIONS,
     inbox::FUNCTIONS,
+    issue_bulk::FUNCTIONS,
     issue_views::FUNCTIONS,
     issues::FUNCTIONS,
     keys::FUNCTIONS,
