@@ -614,7 +614,7 @@ pub(crate) fn channel_within(
 /* ------------------------------------------------------------------ filing */
 
 /// Where a kind of thing is kept. TS: folders.ts:312
-fn table_of(kind: ItemKind) -> AppResult<Table> {
+pub(crate) fn table_of(kind: ItemKind) -> AppResult<Table> {
     Ok(match kind {
         ItemKind::Channel => Table::Channels,
         ItemKind::Issue => Table::Issues,

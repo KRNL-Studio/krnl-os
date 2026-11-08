@@ -317,12 +317,14 @@ pub fn has_checklist(i: &Doc) -> bool {
 /// lib/claims.ts claimHolder
 fn claim_out(r: &Read, claim: &Value) -> AppResult<Value> {
     let lapses_at = crate::functions::claims::lapses_at(r, claim)?;
-    let holder = match claim.get("memberId").and_then(Value::as_str) {
-        Some(m) => r.get(Table::Members, m)?,
-        None => None,
-    };
-    let by = holder.as_ref().and_then(|h| h.get("name").cloned()).unwrap_or_else(|| json!("Someone who has left"));
-    Ok(json!({ "by": by, "lapses_at": iso(lapses_at)?, "lapsed": now_ms() >= lapses_at }))
+    let (by, session) = crate::functions::claims::holder(r, claim)?;
+    let mut out = json!({ "by": by });
+    if let Some(session) = session {
+        out["session"] = json!(session);
+    }
+    out["lapses_at"] = json!(iso(lapses_at)?);
+    out["lapsed"] = json!(now_ms() >= lapses_at);
+    Ok(out)
 }
 
 /// KOB-128: what an agent is told about projects with no repository connected, where a merge moves

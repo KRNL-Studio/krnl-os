@@ -47,6 +47,7 @@ tables! {
     DatabaseConfirmations = 10115 => "databaseConfirmations",
     DatabaseRelationEdges = 10120 => "databaseRelationEdges",
     DatabaseRows = 10111 => "databaseRows",
+    DatabaseTemplates = 10130 => "databaseTemplates",
     DatabaseViews = 10112 => "databaseViews",
     Databases = 10110 => "databases",
     Deletions = 10210 => "deletions",
