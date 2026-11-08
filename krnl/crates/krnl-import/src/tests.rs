@@ -1316,3 +1316,49 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
     let error = format!("{:#}", import(&store, &t.file(&confirmation), "verify@atlas.test").unwrap_err());
     assert!(error.contains("is a table a workspace export never carries"), "{error}");
 }
+
+/// An export's templates land in their table, as databaseViews do, rather than waiting in importedRows.
+#[test]
+fn database_templates_import_into_their_table_not_imported_rows() {
+    let t = Temp::new("database-templates");
+    let s = sample();
+    let store = t.store();
+    let database = new_id(Table::Databases);
+    let template = new_id(Table::DatabaseTemplates);
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseTemplates")]);
+        l.extend([
+            row(
+                "databases",
+                &database,
+                1793927225000.0,
+                json!({
+                    "workspaceId":s.ws,"projectId":s.project,"name":"Leads","description":"",
+                    "properties":[{"id":"title","name":"Name","type":"title"}],
+                    "rowCount":0,"nextSequence":1,"createdBy":member_of(&s, ME_MEMBER),"archived":false
+                }),
+            ),
+            row(
+                "databaseTemplates",
+                &template,
+                1793927225001.0,
+                json!({
+                    "workspaceId":s.ws,"databaseId":database,"name":"Inbound","values":{"title":"Preset"},"order":0
+                }),
+            ),
+        ]);
+    });
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["databaseTemplates"], count(1, 1, 0));
+    store
+        .read(|r| {
+            let imported = r.get(Table::DatabaseTemplates, &template)?.unwrap();
+            assert_eq!(imported["databaseId"], json!(database));
+            assert_eq!(imported["values"], json!({"title":"Preset"}));
+            let kept: i64 =
+                r.conn().query_row("select count(*) from importedRows where id = ?1", [&template], |r| r.get(0))?;
+            assert_eq!(kept, 0);
+            Ok(())
+        })
+        .unwrap();
+}

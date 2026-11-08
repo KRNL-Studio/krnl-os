@@ -35,7 +35,9 @@ use super::database_shared::{
     DATABASE_DESCRIPTION_MAX, DATABASE_NAME_MAX, ICON_MAX, PROPERTY_TYPES,
 };
 use super::database_subitems::{hierarchy_update, set_parent_for};
-use super::database_templates::{prune_presets, template_for};
+use super::database_templates::{
+    copy_file_values, copy_template_page, prune_presets, resolve_template_values, template_for,
+};
 use super::database_values::{
     clean_config, search_text, validate_cell, validate_config, validate_properties, validate_values,
 };
@@ -903,10 +905,13 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     {
         return Err(fail("bad_request", "Invalid key property"));
     }
-    // No template is found on the core yet (database_templates.rs), so the preset's values are none and resolving
-    // them, `resolveTemplateValues(preset?.values ?? {}, me)`, gives none.
-    template_for(ctx, w, me, &database, a.template)?;
-    let defaults = validate_values(&props_value, &Value::Object(preset_relations(ctx, w, me, props, &Map::new())?))?;
+    // TS: databases.ts:458-464
+    let preset = template_for(ctx, w, me, &database, a.template)?;
+    let preset_values =
+        preset.as_ref().and_then(|p| p.get("values")).filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
+    let expanded = resolve_template_values(&preset_values, me, now_ms());
+    let defaults =
+        validate_values(&props_value, &Value::Object(preset_relations(ctx, w, me, props, &spread(&expanded))?))?;
     let defaults = defaults.as_object().cloned().unwrap_or_default();
     let mut inputs: Vec<Map<String, Value>> = Vec::new();
     for input in rows {
@@ -952,8 +957,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     let now = js_number(now_ms());
     let row_count = row_count(&database);
     let next_sequence = field(&database, "nextSequence").as_f64().unwrap_or(0.0);
-    // `preset?.pageId`: with no template, no page to copy.
-    let preset_page: Option<String> = None;
+    let preset_page = preset.as_ref().and_then(|p| p.get("pageId")).and_then(Value::as_str).map(str::to_owned);
     for raw in inputs {
         let mut input = raw;
         let k = key_of(&input);
@@ -1068,6 +1072,16 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         json!({ "rowCount": js_number(row_count + fresh.len() as f64),
                 "nextSequence": js_number(next_sequence + fresh.len() as f64) }),
     )?;
+    // TS: databases.ts:570-577
+    if let Some(source) = &preset_page {
+        for id in &fresh {
+            let id = real_id(id);
+            let copied = copy_template_page(ctx, w, me, database_id, &id, source)?;
+            let row = w.get(Table::DatabaseRows, &id)?.expect("new row");
+            let values = copy_file_values(props, &row["values"], &copied);
+            patch(w, Table::DatabaseRows, &id, json!({ "values": values }))?;
+        }
+    }
     for mut c in changes {
         c["rowId"] = json!(real_id(&js_string(Some(&c["rowId"]))));
         w.insert(Table::DatabaseChanges, fields(c))?;
