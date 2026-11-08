@@ -24,15 +24,15 @@ use serde::Deserialize;
 use crate::daemon::{Daemon, Held};
 
 /// Where krnld's releases are announced: `krnld.json`, an asset of the rolling `updates` release
-/// of the public repository that holds KRNL's release files and no source (GATE-RELEASES).
-pub const MANIFEST_URL: &str = "https://github.com/KRNL-Studio/krnl-releases/releases/download/updates/krnld.json";
+/// of KRNL-Studio/krnl-os-releases, the public repository that holds KRNL's release files and no
+/// source (GATE-RELEASES).
+pub const MANIFEST_URL: &str = "https://github.com/KRNL-Studio/krnl-os-releases/releases/download/updates/krnld.json";
 
 /// The public half of KRNL's release signing key as `tauri signer generate` writes it, base64 of
 /// a minisign public key. It is the desktop app's (`plugins.updater.pubkey` in
-/// krnl-desktop/tauri.conf.json): one key signs both. Until GATE-RELEASES it is the throwaway key
-/// AD5013C8512025C4 (krnl-desktop/src/update.rs says what that means), and the real one replaces
-/// it here and in tauri.conf.json together.
-pub const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFENTAxM0M4NTEyMDI1QzQKUldURUpTQlJ5Qk5RcmRmTlFvTVZxa0hFeVhqMldNUUdRbEtVWDRXQVFLSDUyOG5Gd0xYcUxmNE4K";
+/// krnl-desktop/tauri.conf.json): one key signs both. It is KRNL's release key, minisign key
+/// 0D5AD7D70F58B556 (krnl-desktop/src/update.rs says where its private half is kept).
+pub const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBENUFEN0Q3MEY1OEI1NTYKUldSV3RWZ1AxOWRhRFJYVFdzUU04bzE4L2pFYW0xY2gvM3JCSStDNXNLU2JhY21rMWpYQ0QzT2UK";
 
 /// How often a service's krnld looks for a release, and how many seconds after it starts it
 /// first looks (at random in that range, so machines started together do not all ask at once),

@@ -5,6 +5,9 @@
 #   krnl/tools/update-test.sh build DIR    on the machine that builds (a Linux AppImage, or a Mac .app)
 #   krnl/tools/update-test.sh run DIR      on a clean machine of the same kind, with DIR copied over
 #
+#   krnl/tools/update-test.sh build-live DIR          the same, against the real release channel:
+#   krnl/tools/update-test.sh live DIR X.Y.Z          see the end of this comment
+#
 # `build` makes two keys and two versions of the app, 0.0.1 and 0.0.2, which differ from the
 # packages people get only in that version number, the pinned key (the first key made here) and the
 # release channel's address (a server on this machine's 127.0.0.1, over plain HTTP, which the test
@@ -31,11 +34,23 @@
 # on the Mac uses too, so on a Mac `run` runs only on a CI runner with no other KRNL OS on it: a
 # GitHub-hosted runner (a new machine for each job), or another CI Mac the workflow vouches for with
 # UPDATE_TEST_CI_MAC=1 (Blacksmith's), where the login keychain must hold no KRNL OS entry at the start.
+#
+# `build-live` builds 0.0.1 alone, as people get it but for that version: the key pinned in
+# tauri.conf.json and its release channel, app.json on KRNL-Studio/krnl-os-releases' `updates`
+# release. `live` installs it as `run` does and opens it: it must install X.Y.Z, the release the
+# channel offers now (on Linux, the very AppImage app.json names), and then start as X.Y.Z, up to
+# date. The release workflow runs it once a tag's release is published.
 set -euo pipefail
 
-usage() { echo "usage: update-test.sh build|run DIR" >&2; exit 2; }
-[ $# -eq 2 ] || usage
+usage() { echo "usage: update-test.sh build|run|build-live DIR, or update-test.sh live DIR X.Y.Z" >&2; exit 2; }
+[ $# -ge 2 ] || usage
 step=$1
+if [ "$step" = live ]; then
+  [ $# -eq 3 ] && [[ "$3" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+  want=$3
+else
+  [ $# -eq 2 ] || usage
+fi
 dir=$(mkdir -p "$2" && cd "$2" && pwd)
 tools=$(cd "$(dirname "$0")" && pwd)
 desktop="$tools/../crates/krnl-desktop"
@@ -123,7 +138,23 @@ if [ "$step" = build ]; then
   exit 0
 fi
 
-[ "$step" = run ] || usage
+if [ "$step" = build-live ]; then
+  target_dir=$(cd "$desktop" && cargo metadata --format-version 1 --no-deps | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8")).target_directory)')
+  [ "$bundle" = app ] && target_dir="$target_dir/$arch-apple-darwin"
+  # Only the version differs from the packages people get.
+  tauri build --ci --bundles "$bundle" "${target[@]}" --config "{\"version\":\"$old\",\"bundle\":{\"createUpdaterArtifacts\":false}}" -- --locked
+  mkdir -p "$dir"
+  if [ "$bundle" = appimage ]; then
+    cp "$(ls "$target_dir"/release/bundle/appimage/*_"$old"_*.AppImage)" "$dir/old.AppImage"
+  else
+    app=$(ls -d "$target_dir"/release/bundle/macos/*.app)
+    tar -czf "$dir/old.app.tar.gz" -C "$(dirname "$app")" "$(basename "$app")"
+  fi
+  echo "built $old for $platform, on the real release channel, in $dir"
+  exit 0
+fi
+
+[ "$step" = run ] || [ "$step" = live ] || usage
 if [ "$bundle" = app ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
   if [ "${UPDATE_TEST_CI_MAC:-}" != 1 ] || [ "${CI:-}" != true ]; then
     echo "on a Mac the update test opens the app with the login keychain's KRNL OS entry, which any KRNL OS app here uses too: it runs only on a GitHub-hosted runner, or a CI Mac its workflow vouches for (UPDATE_TEST_CI_MAC=1)" >&2
@@ -141,8 +172,11 @@ offer() {
   printf '{"version":"%s","notes":"The update test.","pub_date":"2026-11-06T00:00:00Z","platforms":{"%s":{"url":"http://127.0.0.1:%s/%s","signature":"%s"}}}' \
     "$new" "$platform" "$port" "${2:-$package}" "$(cat "$dir/$1.sig")" > "$dir/serve/app.json"
 }
-python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir/serve" > "$dir/server.log" 2>&1 &
-server=$!
+server=
+if [ "$step" = run ]; then
+  python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir/serve" > "$dir/server.log" 2>&1 &
+  server=$!
+fi
 mac_key=(-s "KRNL OS" -a "database-key:default")
 made_key=no
 if [ "$bundle" = app ] && ! security find-generic-password "${mac_key[@]}" > /dev/null 2>&1; then
@@ -151,8 +185,9 @@ fi
 forget_key() {
   if [ "$made_key" = yes ]; then security delete-generic-password "${mac_key[@]}" > /dev/null 2>&1 || true; fi
 }
-trap 'kill $server 2>/dev/null || true; forget_key' EXIT
+trap '[ -z "$server" ] || kill $server 2>/dev/null || true; forget_key' EXIT
 for _ in $(seq 50); do
+  [ -n "$server" ] || break
   curl -sf -o /dev/null "http://127.0.0.1:$port/" && break
   sleep 0.2
 done
@@ -180,6 +215,37 @@ unchanged() {
   fi
   echo "the installed app is unchanged: $(version)"
 }
+
+if [ "$step" = live ]; then
+  channel=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).plugins.updater.endpoints[0])' "$desktop/tauri.conf.json")
+  echo "== 1. $old installs $want from $channel"
+  # The update is a real download, of the whole package.
+  opens --timeout 600 --expect "update: this is KRNL OS $old" --expect "update: $want installed" --shot "$dir/shots/1-installed.png"
+  if [ "$(fingerprint)" = "$before" ]; then
+    echo "the app says it installed $want, but its files are unchanged" >&2
+    exit 1
+  fi
+  if [ "$bundle" = appimage ]; then
+    url=$(curl -fsSL "$channel" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8")).platforms[process.argv[1]].url)' "$platform")
+    curl -fsSL -o "$dir/released.AppImage" "$url"
+    cmp "$bin" "$dir/released.AppImage" || { echo "the installed AppImage is not $url" >&2; exit 1; }
+    echo "the installed AppImage is $url"
+  elif [ "$(version)" != "$want" ]; then
+    echo "the installed app is $(version), not $want" >&2
+    exit 1
+  fi
+  echo "the installed app changed: $(version)"
+  echo "== 2. it starts as $want, up to date"
+  if [ "$bundle" = app ] && [ "$made_key" = yes ]; then
+    # A release is signed with the Developer ID and $old ad hoc, so macOS would ask before letting
+    # $want read the key $old made, as in `run`.
+    forget_key
+    echo "deleted the key $old made"
+  fi
+  opens --expect "update: this is KRNL OS $want" --expect "update: up to date" --shot "$dir/shots/2-new.png"
+  echo "the live update test passed: $old updated itself to $want from $channel"
+  exit 0
+fi
 
 echo "== 1. $old's own package, signed for $old, offered as $new: refused"
 offer replay "replay-$package"

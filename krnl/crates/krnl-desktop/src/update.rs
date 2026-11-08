@@ -6,11 +6,13 @@
 //! the version it announces (`requireSignedVersion`), so an old release can't be passed off as a new
 //! one.
 //!
-//! THE PINNED KEY IS A THROWAWAY (minisign key AD5013C8512025C4). Its private half is the repository
-//! secret TAURI_SIGNING_PRIVATE_KEY and the vault key KRNL_RELEASES_THROWAWAY_SIGNING_KEY. Everything
-//! signed with it is a test build, published only as a prerelease, and the `updates` release is never
-//! pointed at one. The real key, and where the `updates` release is hosted, wait on GATE-RELEASES;
-//! swapping the key is that one line of tauri.conf.json, with krnld's PUBLIC_KEY.
+//! The pinned key is KRNL's release key, minisign key 0D5AD7D70F58B556 (GATE-RELEASES, 8 Nov 2026).
+//! Its private half and password are the repository secrets TAURI_SIGNING_PRIVATE_KEY and
+//! TAURI_SIGNING_PRIVATE_KEY_PASSWORD, which only the release workflows' sign jobs read, and the vault
+//! keys KRNL_RELEASES_SIGNING_KEY and KRNL_RELEASES_SIGNING_KEY_PASSWORD (project "KRNL OS"). Releases
+//! and the `updates` release live in the public repository KRNL-Studio/krnl-os-releases, as this
+//! repository is private. Changing the key is that one line of tauri.conf.json, with krnld's
+//! PUBLIC_KEY, and every app installed before it then has to be updated by hand.
 //!
 //! Only release builds check. A Mac's .app and a Linux AppImage replace themselves quietly, and the
 //! new version starts at the next launch, or at once if the person says so. A .deb goes through the

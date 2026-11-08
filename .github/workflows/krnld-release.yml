@@ -12,11 +12,10 @@ name: krnld release
 # archive with the release key, for that version (`tauri signer sign --app-version`, which krnld's
 # update requires), on a fresh runner where nothing of the build has run, and once every check has
 # passed the publish job puts the archives, their signatures and krnld.json on a release of that tag
-# (krnl/tools/krnld-assets.mjs, which checks each archive and signature as krnld will first). While
-# the release key is the throwaway (krnl-desktop's
-# update.rs), a release is a test build: always a prerelease, and the rolling `updates` release that
-# installed krnlds read (krnld's MANIFEST_URL) is never pointed at it. That, and where releases are
-# hosted, wait on GATE-RELEASES, as the desktop app's do (krnl-release.yml).
+# (krnl/tools/krnld-assets.mjs, which checks each archive and signature as krnld will first), in the
+# public repository KRNL-Studio/krnl-os-releases, and krnld.json on its rolling `updates` release,
+# which installed krnlds read (krnld's MANIFEST_URL), as the desktop app's are (krnl-release.yml,
+# krnl/tools/release-publish.sh, GATE-RELEASES).
 on:
   push:
     tags: ['krnld-v*']
@@ -30,6 +29,7 @@ on:
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-signature.mjs'
       - 'krnl/tools/release-files-test.sh'
+      - 'krnl/tools/release-publish.sh'
   # Actions, krnld release, Run workflow: the archives of any branch.
   workflow_dispatch:
 
@@ -48,9 +48,27 @@ env:
   # The targets the build's matrix makes, one artifact each (krnld-<target>), which the sign and
   # publish jobs take one by one.
   KRNLD_TARGETS: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
+  # Where releases are published, as for the desktop app (krnl-release.yml).
+  RELEASES_REPO: KRNL-Studio/krnl-os-releases
 
 # Third-party actions are pinned to a commit, as in krnl-ci.yml.
 jobs:
+  # The token that publishes, checked first, as in krnl-release.yml.
+  releases-token:
+    name: releases token
+    if: startsWith(github.ref, 'refs/tags/krnld-v')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: Check the token may publish in the releases repository
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::the repository secret KRNL_RELEASES_TOKEN is missing: a token that may write $RELEASES_REPO's contents"; exit 1; }
+          id=$(gh api -X POST "repos/$RELEASES_REPO/releases" -f tag_name="token-check-$GITHUB_RUN_ID" -F draft=true \
+            -f name="A check of the publishing token, deleted at once" --jq .id)
+          gh api -X DELETE "repos/$RELEASES_REPO/releases/$id"
+          echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
+
   build:
     name: build (${{ matrix.target }})
     strategy:
@@ -262,15 +280,15 @@ jobs:
 
   # A tag's release, once every archive has been built, run and signed above: the archives, their
   # signatures (each checked against the pinned key, its archive and this version) and krnld.json,
-  # on a prerelease of the tag. Never the `updates` release. Each target's archive and its signature
-  # stay in that target's folder, which must hold them alone.
+  # on a release of the tag in KRNL-Studio/krnl-os-releases; then krnld.json on its `updates`
+  # release, which is when installed krnlds are offered it (krnl/tools/release-publish.sh). Each
+  # target's archive and its signature stay in that target's folder, which must hold them alone. Only
+  # the step that publishes has the token.
   publish:
-    name: publish (prerelease)
+    name: publish
     if: startsWith(github.ref, 'refs/tags/krnld-v')
-    needs: [build, sign, check, release-files]
+    needs: [releases-token, build, sign, check, release-files]
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -300,12 +318,16 @@ jobs:
             name=krnld-${TAG#krnld-v}-$target.tar.gz
             [ "$(ls -A "archives/krnld-$target" | xargs)" = "$name $name.sig" ] || { echo "krnld-$target holds: $(ls -A "archives/krnld-$target" | xargs), not $name and its signature alone"; exit 1; }
           done
-          node krnl/tools/krnld-assets.mjs --version "${TAG#krnld-v}" --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out release archives
-      - name: Publish it as a prerelease
+          node krnl/tools/krnld-assets.mjs --version "${TAG#krnld-v}" --base "https://github.com/$RELEASES_REPO/releases/download/$TAG" --out release archives
+      - name: Publish it, and offer it to installed krnlds
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "krnld ${TAG#krnld-v} (test build)" \
-            --notes "A test build, signed with the throwaway update key. Installed krnlds are not offered it."
+          v=${TAG#krnld-v}
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          krnld $v, the helper that runs KRNL OS agents on a machine: one archive for each of Linux and macOS, on x86-64 and ARM.
+
+          An installed krnld updates itself to this release. Each archive's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
+          EOF
+          krnl/tools/release-publish.sh "$TAG" "krnld $v" "$RUNNER_TEMP/notes.md" release
