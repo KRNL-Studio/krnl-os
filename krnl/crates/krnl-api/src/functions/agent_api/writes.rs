@@ -58,7 +58,7 @@ pub(super) fn plain(v: Value) -> Visible<Value> {
 
 /// TS `bool`: a true or false a call may leave out. Null is refused, so a field sent empty never
 /// reads as its default. TS: agentApi.ts:153
-fn bool(a: &Args, k: &str) -> AppResult<Option<bool>> {
+pub(super) fn bool(a: &Args, k: &str) -> AppResult<Option<bool>> {
     match a.get(k) {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),

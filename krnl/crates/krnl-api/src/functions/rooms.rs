@@ -105,18 +105,18 @@ fn take_try_in(w: &Write, user_id: &str, now: f64) -> Result<(), f64> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateCodeArgs {
-    workspace_id: String,
+pub(crate) struct CreateCodeArgs {
+    pub(super) workspace_id: String,
     #[serde(default, deserialize_with = "optional")]
-    project_id: Option<String>,
+    pub(super) project_id: Option<String>,
     #[serde(default, deserialize_with = "optional")]
-    role: Option<Role>,
+    pub(super) role: Option<Role>,
     #[serde(default, deserialize_with = "optional")]
-    perms: Option<PermsArg>,
+    pub(super) perms: Option<PermsArg>,
     #[serde(default, deserialize_with = "optional")]
-    max_uses: Option<f64>,
+    pub(super) max_uses: Option<f64>,
     #[serde(default, deserialize_with = "optional")]
-    expires_in_days: Option<f64>,
+    pub(super) expires_in_days: Option<f64>,
 }
 
 // TS: hub/convex/rooms.ts:42
@@ -134,7 +134,7 @@ pub fn create_code(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 owner's or admin's decision: an agent makes it as its device's owner, never in a run (decider_for). */
 
 // TS: hub/convex/rooms.ts:59
-fn create_code_for(ctx: &Ctx, w: &Write, me: &Doc, a: CreateCodeArgs) -> AppResult<Value> {
+pub(crate) fn create_code_for(ctx: &Ctx, w: &Write, me: &Doc, a: CreateCodeArgs) -> AppResult<Value> {
     let workspace_id = str_of(me, "workspaceId");
     if !is_admin(&decider_for(ctx, w, me, Decision::Decide)?) {
         return Err(forbidden("Only an owner or admin can make room codes"));
@@ -194,7 +194,7 @@ pub fn list_codes(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// The workspace's newest room codes, for an owner or admin. TS: hub/convex/rooms.ts:103
-fn list_codes_for(r: &Read, me: &Doc) -> Reply {
+pub(crate) fn list_codes_for(r: &Read, me: &Doc) -> Reply {
     let viewer = viewer_for(me);
     let range = Index::get(Table::RoomCodes, "by_workspaceId")?.eq("workspaceId", str_of(me, "workspaceId"));
     let (rows, _) = r.walk(&range, Order::Desc, None)?.visible_page(&viewer, &in_workspace, LISTED);
@@ -246,7 +246,7 @@ pub fn revoke_code(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 // TS: hub/convex/rooms.ts:140
-fn revoke_code_for(ctx: &Ctx, w: &Write, me: &Doc, c: &Doc) -> AppResult<()> {
+pub(crate) fn revoke_code_for(ctx: &Ctx, w: &Write, me: &Doc, c: &Doc) -> AppResult<()> {
     if !is_admin(&decider_for(ctx, w, me, Decision::Decide)?) {
         return Err(forbidden("Only an owner or admin can revoke codes"));
     }

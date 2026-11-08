@@ -1,0 +1,390 @@
+//! Moving issues to another project (KOB-52): hub/convex/issueBulk.test.ts's move cases, the agent API's issue_move
+//! (agentDecisions.test.ts), and what a move does to a family (subIssues.test.ts) and to old keys
+//! (projectKeys.test.ts). Pins and GitHub links are not in the core, so the parts about them are left out.
+
+use krnl_core::Table;
+use krnl_store::Doc;
+use serde_json::{json, Value};
+
+use super::agent_api::tests::{message, Studio, World};
+use super::keys::sha256;
+use super::now_ms;
+use super::world::person;
+use crate::Identity;
+
+const LEAD: &str = "lead@mac";
+const WIDER: &str = "More people would see it there, which only an owner or admin can allow. Ask an admin.";
+
+/// Rohit owns the workspace and a MacBook whose runner hosts lead@mac. Priya is a member. Vale and Ops are projects.
+// TS: hub/convex/issueBulk.test.ts:11 (world)
+struct Moves {
+    w: World,
+    s: Studio,
+    vale: String,
+    ops: String,
+    priya: Identity,
+    priya_id: String,
+    lead: String,
+    key_id: String,
+    hash: String,
+}
+
+impl Moves {
+    fn new(name: &str) -> Moves {
+        let w = World::new(name);
+        let s = w.studio("KRNL");
+        let vale = w.project(&s, "Vale");
+        let ops = w.project(&s, "Ops");
+        let code = w.ui("rooms:createCode", json!({ "workspaceId": s.ws }));
+        let priya = person("priya");
+        w.ui_as(&priya, "users:ensure", json!({})).unwrap();
+        w.ui_as(&priya, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+        let priya_id = w.member(&s, "Priya");
+        let made = w.ui("keys:create", json!({ "workspaceId": s.ws, "label": "MacBook" }));
+        let key_id = made["id"].as_str().unwrap().to_owned();
+        let hash = sha256(made["key"].as_str().unwrap());
+        w.ok(&hash, LEAD, "runner_poll", json!({ "device": "mac", "agents": [LEAD], "sealed": true, "levels": true }));
+        let lead = w.member(&s, LEAD);
+        Moves { w, s, vale, ops, priya, priya_id, lead, key_id, hash }
+    }
+
+    fn file_by(&self, title: &str, by: &Identity, project: &str) -> Value {
+        self.w.ui_as(by, "issues:create", json!({ "projectId": project, "title": title })).unwrap()
+    }
+
+    /// An issue Rohit files in Vale, by id.
+    fn file(&self, title: &str) -> String {
+        self.w.ui("issues:create", json!({ "projectId": self.vale, "title": title }))["id"].as_str().unwrap().to_owned()
+    }
+
+    fn folder(&self, project: &str, name: &str, members: &[&str]) -> String {
+        let f = self.w.ui("folders:create", json!({ "projectId": project, "name": name })).as_str().unwrap().to_owned();
+        self.w.ui("folders:setAccess", json!({ "folderId": f, "members": members }));
+        f
+    }
+
+    fn moving(&self, by: &Identity, a: Value) -> krnl_core::AppResult<Value> {
+        self.w.ui_as(by, "issueBulk:move", a)
+    }
+
+    fn move_(&self, a: Value) -> Value {
+        self.w.ui("issueBulk:move", a)
+    }
+
+    fn key(&self, issue: &str) -> String {
+        self.w.ui("issues:get", json!({ "issueId": issue }))["key"].as_str().unwrap().to_owned()
+    }
+
+    fn issue(&self, id: &str) -> Doc {
+        self.w.app.store.read(|r| r.get(Table::Issues, id)).unwrap().unwrap()
+    }
+
+    fn lines(&self, id: &str) -> Vec<String> {
+        let a = json!({ "issueId": id, "paginationOpts": { "numItems": 20, "cursor": null } });
+        let page = self.w.ui("issues:activity", a);
+        page["page"].as_array().unwrap().iter().map(|x| x["entry"]["body"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn agent(&self, action: &str, args: Value) -> Value {
+        self.w.ok(&self.hash, LEAD, action, args)
+    }
+
+    fn rohit(&self) -> Identity {
+        self.w.app.identity.clone()
+    }
+}
+
+fn wider(issue: &str) -> Value {
+    json!([{ "issueId": issue, "reason": WIDER }])
+}
+
+// TS: hub/convex/issueBulk.test.ts:193
+#[test]
+fn issues_move_to_another_project_with_a_new_key_and_the_old_key_still_finds_them() {
+    let m = Moves::new("move-keys");
+    let one = m.file("Move me");
+    m.w.ui("issues:update", json!({ "issueId": one, "assigneeId": m.priya_id }));
+    let moved = m.move_(json!({ "issueIds": [one], "projectId": m.ops }));
+    assert_eq!(moved, json!({ "moved": [{ "issueId": one, "key": "OPS-1" }], "skipped": [] }));
+    assert_eq!(m.key(&one), "OPS-1");
+    assert!(m.lines(&one).contains(&"moved it from VAL-1 to OPS-1".to_owned()));
+    // The old key finds it, for an agent and for GitHub, and its number is never given out again.
+    let found = m.agent("issue", json!({ "id": "VAL-1" }));
+    assert_eq!((found["key"].as_str(), found["title"].as_str()), (Some("OPS-1"), Some("Move me")));
+    let kept = m.w.first(Table::IssueMoves, &[("projectId", json!(m.vale)), ("number", json!(1))]).unwrap();
+    assert_eq!((kept["issueId"].as_str(), kept["key"].as_str()), (Some(one.as_str()), Some("VAL-1")));
+    assert_eq!(m.key(&m.file("Next")), "VAL-2");
+    // Moving it back gives it a new number there too, and both old keys still find it.
+    m.move_(json!({ "issueIds": [one], "projectId": m.vale }));
+    assert_eq!(m.key(&one), "VAL-3");
+    assert_eq!(m.agent("issue", json!({ "id": "OPS-1" }))["key"], "VAL-3");
+    assert_eq!(m.agent("issue", json!({ "id": "VAL-1" }))["key"], "VAL-3");
+
+    // Nothing moves into a project being deleted for good, nor out of one (KOB-35), even for its owner.
+    m.w.patch(Table::Projects, &m.ops, json!({ "deletingAt": now_ms() }));
+    assert!(m.moving(&m.rohit(), json!({ "issueIds": [one], "projectId": m.ops })).is_err());
+    m.w.patch(Table::Projects, &m.ops, json!({ "deletingAt": null }));
+    m.w.patch(Table::Projects, &m.vale, json!({ "deletingAt": now_ms() }));
+    assert_eq!(
+        m.move_(json!({ "issueIds": [one], "projectId": m.ops })),
+        json!({ "moved": [], "skipped": [{ "issueId": one, "reason": "you can’t edit it" }] })
+    );
+}
+
+// TS: hub/convex/issueBulk.test.ts:223
+#[test]
+fn anyone_but_an_admin_moves_issues_only_where_nobody_new_would_see_them() {
+    let m = Moves::new("move-wider");
+    // A client who can see Ops, and nothing in Vale.
+    let perms = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });
+    let code = m.w.ui("rooms:createCode", json!({ "workspaceId": m.s.ws, "projectId": m.ops, "perms": perms }));
+    let client = person("client");
+    m.w.ui_as(&client, "users:ensure", json!({})).unwrap();
+    m.w.ui_as(&client, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+    let one = m.file_by("Internal", &m.priya, &m.vale)["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        m.moving(&m.priya, json!({ "issueIds": [one], "projectId": m.ops })).unwrap(),
+        json!({ "moved": [], "skipped": wider(&one) })
+    );
+    // A folder of Ops the client is not in is no wider than Vale.
+    let team = m.folder(&m.ops, "Team", &[&m.s.owner, &m.priya_id, &m.lead]);
+    let moved = m.moving(&m.priya, json!({ "issueIds": [one], "projectId": m.ops, "folderId": team })).unwrap();
+    assert_eq!(moved["moved"].as_array().unwrap().len(), 1);
+    // An admin can widen it, and an assignee who cannot see it there is taken off.
+    let two = m.file("Shared");
+    m.w.ui("issues:update", json!({ "issueId": two, "assigneeId": m.priya_id }));
+    let shut = m.folder(&m.ops, "Owner only", &[&m.s.owner]);
+    m.move_(json!({ "issueIds": [two], "projectId": m.ops, "folderId": shut }));
+    assert!(m.issue(&two).get("assigneeId").is_none());
+    assert!(m.lines(&two).contains(&"unassigned Priya, who cannot see it in Ops".to_owned()));
+    // Nobody moves an issue they cannot edit, or into a project they cannot edit.
+    assert!(m.moving(&client, json!({ "issueIds": [one], "projectId": m.ops })).is_err());
+}
+
+// TS: hub/convex/issueBulk.test.ts:374
+#[test]
+fn who_may_see_a_moved_issue_is_decided_by_lasting_access_not_by_a_run_that_narrows_an_agent_for_now() {
+    let m = Moves::new("move-lasting");
+    let sam = person("sam");
+    let code = m.w.ui("rooms:createCode", json!({ "workspaceId": m.s.ws }));
+    m.w.ui_as(&sam, "users:ensure", json!({})).unwrap();
+    m.w.ui_as(&sam, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+    let sam_id = m.w.member(&m.s, "Sam");
+    let none = json!({ "chat": "none", "issues": "none", "docs": "none", "boards": "none", "agents": "none" });
+    let with = |k: &str, level: &str| {
+        let mut p = none.clone();
+        p[k] = json!(level);
+        p
+    };
+    // lead@mac sees Ops's issues and nothing of Vale's. Sam can start its runs, and sees Vale's issues only.
+    m.w.ui("members:setAccess", json!({ "memberId": m.lead, "perms": none }));
+    m.w.ui("members:setAccess", json!({ "memberId": m.lead, "projectId": m.ops, "perms": with("issues", "view") }));
+    m.w.ui("members:setAccess", json!({ "memberId": sam_id, "perms": with("agents", "edit") }));
+    m.w.ui("members:setAccess", json!({ "memberId": sam_id, "projectId": m.vale, "perms": with("issues", "view") }));
+    m.w.ui(
+        "runLimits:update",
+        json!({ "keyId": m.key_id, "settings": { "allowed": [sam_id], "dailyLimit": 20, "overrides": [] } }),
+    );
+    let secret = m.file("Confidential source");
+    // While Sam's run holds the device, lead@mac can see nothing of Ops. Moving there still lets it in later.
+    let run = m.w.ui_as(&sam, "runs:start", json!({ "agentId": m.lead, "prompt": "Look around" })).unwrap();
+    let claim = json!({ "id": run, "device": "mac", "runner": "r1", "hold": true, "levels": true });
+    assert_eq!(m.agent("run_claim", claim)["won"], true);
+    assert_eq!(
+        m.moving(&m.priya, json!({ "issueIds": [secret], "projectId": m.ops })).unwrap(),
+        json!({ "moved": [], "skipped": wider(&secret) })
+    );
+}
+
+// TS: hub/convex/issueBulk.test.ts:402
+#[test]
+fn a_move_compares_at_most_500_members_people_and_agents_counted_together() {
+    let m = Moves::new("move-bounded");
+    let one = m.file("Bounded");
+    let human = m.w.app.store.read(|r| r.get(Table::Members, &m.priya_id)).unwrap().unwrap();
+    let agent = m.w.app.store.read(|r| r.get(Table::Members, &m.lead)).unwrap().unwrap();
+    m.w.app
+        .store
+        .write(|t| {
+            // With Rohit, Priya and lead@mac, 502 in all: neither kind alone is over.
+            let copy = |like: &Doc, drop: &[&str], name: String| {
+                let mut doc = like.clone();
+                for k in drop {
+                    doc.remove(*k);
+                }
+                doc.insert("name".into(), json!(name));
+                doc
+            };
+            for i in 0..249 {
+                t.insert(Table::Members, copy(&human, &["_id", "_creationTime", "userId"], format!("Person {i}")))?;
+            }
+            for i in 0..250 {
+                t.insert(Table::Members, copy(&agent, &["_id", "_creationTime"], format!("agent{i}@mac")))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let r = m.moving(&m.priya, json!({ "issueIds": [one], "projectId": m.ops })).unwrap();
+    assert_eq!(r["skipped"], wider(&one));
+}
+
+// TS: hub/convex/issueBulk.test.ts:833. Its links (1001 on the held issue, and on another to a repository Ops is not
+// connected to) are left out: GitHub is not in the core, so no issue has links to count.
+#[test]
+fn a_held_issue_is_skipped_and_the_rest_still_move() {
+    let m = Moves::new("move-held");
+    let (held, free) = (m.file("Held"), m.file("Free"));
+    let queue = json!({ "dependsOn": [], "reviewerId": m.s.owner, "budgetMinutes": 30, "maxAttempts": 1, "attempts": 0,
+                        "revision": 1, "state": "queued" });
+    m.w.patch(Table::Issues, &held, json!({ "workQueue": queue }));
+    assert_eq!(
+        m.move_(json!({ "issueIds": [held, free], "projectId": m.ops })),
+        json!({
+            "moved": [{ "issueId": free, "key": "OPS-1" }],
+            "skipped": [{ "issueId": held, "reason": "it is part of open Work queue jobs" }],
+        })
+    );
+}
+
+// TS: hub/convex/issueBulk.test.ts:857
+#[test]
+fn dropping_a_card_back_where_it_was_keeps_undo_and_so_does_a_hundred_at_a_time() {
+    let m = Moves::new("move-hundred");
+    let ids = [m.file("One"), m.file("Two"), m.file("Three")];
+    let set = m.w.ui("issueBulk:update", json!({ "workspaceId": m.s.ws, "issueIds": [ids[1]], "priority": 2 }));
+    let rank = |id: &str| m.issue(id)["rank"].as_f64().unwrap();
+    // Two is between the others, whichever way new cards are added.
+    let above = if rank(&ids[0]) < rank(&ids[1]) { &ids[0] } else { &ids[2] };
+    m.w.ui("issues:move", json!({ "issueId": ids[1], "status": "todo", "before": above }));
+    let undone = m.w.ui("issueBulk:undo", json!({ "workspaceId": m.s.ws, "items": set["undo"] }));
+    assert_eq!((undone["restored"].as_f64(), undone["kept"].as_f64()), (Some(1.0), Some(0.0)));
+    // A move takes at most a hundred issues a call; the app sends more in parts.
+    let one = m.issue(&ids[0]);
+    let mut many: Vec<String> = ids.to_vec();
+    m.w.app
+        .store
+        .write(|t| {
+            for n in 4..=101 {
+                let mut doc = one.clone();
+                doc.remove("_id");
+                doc.remove("_creationTime");
+                doc.insert("number".into(), json!(n));
+                doc.insert("title".into(), json!(format!("Issue {n}")));
+                doc.insert("rank".into(), json!(n * 1024));
+                many.push(t.insert(Table::Issues, doc)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let refused = m.moving(&m.rohit(), json!({ "issueIds": many, "projectId": m.ops })).unwrap_err();
+    assert_eq!(message(refused), "Move at most 100 issues at once, not 101");
+}
+
+// TS: hub/convex/agentDecisions.test.ts:376. Its issues are filed in the app here: issue_add is not ported yet.
+#[test]
+fn an_agent_moves_issues_to_another_project_and_their_old_keys_still_find_them() {
+    let m = Moves::new("move-agent");
+    let docs = m.w.project(&m.s, "Docs site");
+    m.w.ui("projects:update", json!({ "projectId": docs, "key": "DOC" }));
+    let keys: Vec<String> = ["Navbar", "Footer"]
+        .into_iter()
+        .map(|t| m.file_by(t, &m.rohit(), &m.vale)["key"].as_str().unwrap().to_owned())
+        .collect();
+    let r = m.agent("issue_move", json!({ "ids": [keys[0], keys[1], "VAL-999"], "project": "Docs site" }));
+    assert_eq!(r["moved"], json!([{ "from": keys[0], "to": "DOC-1" }, { "from": keys[1], "to": "DOC-2" }]));
+    assert_eq!(r["skipped"], json!([{ "issue": "VAL-999", "reason": "no such issue here" }]));
+    let found = m.agent("issue", json!({ "id": keys[0] }));
+    assert_eq!((found["key"].as_str(), found["title"].as_str()), (Some("DOC-1"), Some("Navbar")));
+    let nowhere = m.w.call(&m.hash, LEAD, "issue_move", json!({ "ids": keys, "project": "Nowhere" })).unwrap_err();
+    assert!(message(nowhere).starts_with("No project \"Nowhere\""));
+}
+
+// Not in today's tests: what issue_move refuses before anything moves, and a move that finds nothing.
+#[test]
+fn issue_move_refuses_what_it_cannot_take_before_anything_moves() {
+    let m = Moves::new("move-agent-refusals");
+    let one = m.file("One");
+    let refused = |a: Value| message(m.w.call(&m.hash, LEAD, "issue_move", a).unwrap_err());
+    assert_eq!(refused(json!({ "ids": ["VAL-1"] })), "project is required");
+    assert_eq!(
+        refused(json!({ "ids": "VAL-1", "project": "Ops" })),
+        "ids must be a list of issue keys or ids, like [\"VAL-3\", \"VAL-4\"]"
+    );
+    let many: Vec<String> = (1..=101).map(|n| format!("VAL-{n}")).collect();
+    assert_eq!(refused(json!({ "ids": many, "project": "Ops" })), "ids has 101 items; the limit is 100");
+    assert_eq!(
+        m.agent("issue_move", json!({ "ids": ["VAL-7"], "project": "Ops" })),
+        json!({ "moved": [], "skipped": [{ "issue": "VAL-7", "reason": "no such issue here" }] })
+    );
+    // An issue in the project already stays, and says so by its key.
+    assert_eq!(
+        m.agent("issue_move", json!({ "ids": ["VAL-1"], "project": "Vale" })),
+        json!({ "moved": [], "skipped": [{ "issue": "VAL-1", "reason": "it is in Vale already" }] })
+    );
+    assert_eq!(m.key(&one), "VAL-1");
+}
+
+// TS: hub/convex/subIssues.test.ts:113, the move. Its second half deletes the parent for good, which is
+// deleteForever.remove, not in the core yet; moving the parent instead takes its children out the same way.
+#[test]
+fn moving_to_another_project_takes_an_issue_out_of_its_family() {
+    let m = Moves::new("move-family");
+    let make = |title: &str, parent: Option<&str>| {
+        let mut a = json!({ "projectId": m.vale, "title": title });
+        if let Some(p) = parent {
+            a["parentId"] = json!(p);
+        }
+        let made = m.w.ui("issues:create", a);
+        (made["id"].as_str().unwrap().to_owned(), made["key"].as_str().unwrap().to_owned())
+    };
+    let (parent, parent_key) = make("Parent", None);
+    let (a, a_key) = make("Goes to Ops", Some(&parent));
+    let (b, _) = make("Stays", Some(&parent));
+    m.move_(json!({ "issueIds": [a], "projectId": m.ops }));
+    assert!(m.issue(&a).get("parentId").is_none());
+    assert_eq!(m.issue(&parent)["children"], json!({ "done": 0, "total": 1 }));
+    assert!(m.lines(&parent).contains(&format!("removed sub-issue {a_key}: moved to Ops")));
+
+    m.move_(json!({ "issueIds": [parent], "projectId": m.ops }));
+    assert!(m.issue(&b).get("parentId").is_none());
+    assert!(m.issue(&parent).get("children").is_none());
+    assert!(m.lines(&b).contains(&format!("is no longer a sub-issue of {parent_key}: moved to Ops")));
+}
+
+// TS: hub/convex/projectKeys.test.ts:97, up to Vale taking its old key back. Deleting Vale for good after it is
+// deleteForever.remove, not in the core yet.
+#[test]
+fn an_old_key_still_names_its_projects_issues_and_a_moved_issues_old_key_still_finds_it() {
+    let m = Moves::new("move-old-keys");
+    m.w.ui("issues:create", json!({ "projectId": m.vale, "title": "Written about as VAL-1" }));
+    let moving = m.file("Moves to Ops as VAL-2");
+    m.move_(json!({ "issueIds": [moving], "projectId": m.ops }));
+    m.w.ui("projects:update", json!({ "projectId": m.vale, "key": "VLE" }));
+
+    // VAL-1 still finds Vale's issue, by its new key too, and the moved issue's old key still finds it.
+    let found = m.agent("issue", json!({ "id": "VAL-1" }));
+    assert_eq!((found["key"].as_str(), found["title"].as_str()), (Some("VLE-1"), Some("Written about as VAL-1")));
+    assert_eq!(m.agent("issue", json!({ "id": "VLE-1" }))["key"], "VLE-1");
+    let moved = m.agent("issue", json!({ "id": "VAL-2" }));
+    assert_eq!((moved["key"].as_str(), moved["title"].as_str()), (Some("OPS-1"), Some("Moves to Ops as VAL-2")));
+
+    // Nobody else can take VAL, by hand or by a new project's name; the refusal says whose it was.
+    let taken = m.w.ui_as(&m.rohit(), "projects:update", json!({ "projectId": m.ops, "key": "val" })).unwrap_err();
+    assert_eq!(
+        message(taken),
+        "VAL was the key of Vale, and its old issue keys still name its issues. Pick another key."
+    );
+    let valerie = m.w.project(&m.s, "Valerie");
+    let key_of = |id: &str| m.w.app.store.read(|r| r.get(Table::Projects, id)).unwrap().unwrap()["key"].clone();
+    assert_ne!(key_of(&valerie), "VAL");
+    assert_eq!(m.agent("issue", json!({ "id": "VAL-1" }))["key"], "VLE-1");
+
+    // Vale may take its old key back; then VLE is the one kept for it.
+    m.w.ui("projects:update", json!({ "projectId": m.vale, "key": "VAL" }));
+    assert_eq!(m.agent("issue", json!({ "id": "VLE-1" }))["key"], "VAL-1");
+    let again = m.w.ui_as(&m.rohit(), "projects:update", json!({ "projectId": m.ops, "key": "VLE" })).unwrap_err();
+    assert!(message(again).starts_with("VLE was the key of Vale"));
+    let kept = m.w.first(Table::RetiredKeys, &[("projectId", json!(m.vale))]).unwrap();
+    assert_eq!(kept["key"], "VLE");
+    assert!(m.w.first(Table::RetiredKeys, &[("projectId", json!(m.vale)), ("key", json!("VAL"))]).is_none());
+}

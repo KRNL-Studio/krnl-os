@@ -953,6 +953,33 @@ fn recount_children(w: &Write, parent_id: Option<&str>) -> AppResult<()> {
     Ok(())
 }
 
+/// Takes an issue out of its family: from its parent, and its children from it. For a move to another project and
+/// for deleting it. Each side's activity says so.
+// TS: hub/convex/lib/subIssues.ts:74 (leaveFamily)
+pub(crate) fn leave_family(w: &Write, issue: &Doc, by: &str, why: &str) -> AppResult<()> {
+    let key = key_of_issue(w, issue)?;
+    let issue_id = str_of(issue, "_id");
+    if let Some(parent_id) = opt_str(issue, "parentId") {
+        let parent = w.get(Table::Issues, parent_id)?;
+        w.patch(Table::Issues, issue_id, fields(json!({ "parentId": null })))?;
+        if let Some(parent) = parent {
+            let parent_id = str_of(&parent, "_id");
+            recount_children(w, Some(parent_id))?;
+            add_activity(w, parent_id, by, "change", &format!("removed sub-issue {key}: {why}"))?;
+        }
+    }
+    let kids = children_of(w, issue_id)?;
+    for c in &kids {
+        let child_id = str_of(c, "_id");
+        w.patch(Table::Issues, child_id, fields(json!({ "parentId": null })))?;
+        add_activity(w, child_id, by, "change", &format!("is no longer a sub-issue of {key}: {why}"))?;
+    }
+    if !kids.is_empty() {
+        w.patch(Table::Issues, issue_id, fields(json!({ "children": null })))?;
+    }
+    Ok(())
+}
+
 /// Refuses a parent that would make the family more than one level deep, or cross projects. `child` is the issue
 /// being given the parent, or none for one not made yet.
 fn assert_parent(r: &Read, parent: &Doc, child: Option<&Doc>, project_id: &str) -> AppResult<()> {
