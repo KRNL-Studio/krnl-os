@@ -155,22 +155,27 @@ const A: &str = "7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40";
 const B: &str = "c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
 const AGENT: &str = "claude-code@rog";
 
-/// A check-in carrying the CLI's own session through the dispatcher.
-fn session_checkin(w: &World, key: &str, id: &str) -> Value {
+/// A call carrying the CLI's own session through the dispatcher.
+fn session_call(w: &World, key: &str, id: &str, action: &str, args: Value) -> Value {
     let answer = dispatch(
         &w.app,
         &Dispatch {
             token_hash: key,
             agent: AGENT,
-            action: "checkin",
-            args: &json!({}),
-            arg_keys: Vec::new(),
+            action,
+            args: &args,
+            arg_keys: args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default(),
             grant_token_hash: None,
             session: Some(Session { cli: "claude".into(), id: id.into(), cwd: None }),
         },
     );
-    let Reply::Result(value) = answer else { panic!("checkin: {answer:?}") };
+    let Reply::Result(value) = answer else { panic!("{action}: {answer:?}") };
     value
+}
+
+/// A check-in carrying the CLI's own session through the dispatcher.
+fn session_checkin(w: &World, key: &str, id: &str) -> Value {
+    session_call(w, key, id, "checkin", json!({}))
 }
 
 struct Push {
@@ -262,19 +267,13 @@ fn another_persons_message_waits_in_the_inbox_until_the_owner_lets_them_push() {
 #[test]
 fn the_owners_agent_can_push_a_message_into_its_sibling_session() {
     let p = Push::new();
-    let message = p.say("the migration is merged");
-    let notice =
-        p.w.first(Table::Notifications, &[("messageId", json!(message)), ("recipientId", json!(p.agent))]).unwrap();
-    let other = p.w.first(Table::LiveSessions, &[("agentId", json!(p.agent)), ("cliSessionId", json!(B))]).unwrap();
-    // agentApi:post is not ported yet. The mention has routed through messages:send; set its sender
-    // fields as postMessage writes a sibling session's message and notify writes its notice.
-    p.w.patch(Table::Messages, &message, json!({ "authorId": p.agent, "sessionId": other["_id"] }));
-    p.w.patch(Table::Notifications, notice["_id"].as_str().unwrap(), json!({ "actorId": p.agent }));
+    let text = "@claude-code@rog#7f3a the migration is merged";
+    session_call(&p.w, &p.key, B, "post", json!({ "channel": "general", "project": "Push", "text": text }));
     assert_eq!(previews(&p.pushed(A, 0.0)), ["@claude-code@rog#7f3a the migration is merged"]);
     assert_eq!(p.pushed(B, 0.0), json!([]));
 }
 
-// TS: sessionPush.test.ts:86. agentApi:done is unported; its doneAt patch is put in directly.
+// TS: sessionPush.test.ts:86
 #[test]
 fn only_new_undone_items_are_pushed_and_the_device_key_is_required() {
     let p = Push::new();
@@ -283,7 +282,7 @@ fn only_new_undone_items_are_pushed_and_the_device_key_is_required() {
     std::thread::sleep(Duration::from_millis(2));
     p.say("second");
     assert_eq!(previews(&p.pushed(A, first["at"].as_f64().unwrap())), ["@claude-code@rog#7f3a second"]);
-    p.w.patch(Table::Notifications, first["id"].as_str().unwrap(), json!({ "doneAt": now_ms() }));
+    session_call(&p.w, &p.key, A, "done", json!({ "id": first["id"] }));
     assert_eq!(previews(&p.pushed(A, 0.0)), ["@claude-code@rog#7f3a second"]);
     let wrong = live(
         &p.w,
