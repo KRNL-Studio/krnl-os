@@ -16,12 +16,12 @@ name: Desktop release
 # A tag app-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: once every package has been
 # built, opened and updated above, the sign job signs the three update packages with the release key
 # on a fresh runner where nothing of the build runs, and the publish job puts the packages, their
-# signatures and app.json on a release of that tag (krnl/tools/release-assets.mjs). No job that builds
-# or runs anything built ever has the release key.
-# krnld's releases are tagged krnld-vX.Y.Z (krnld-release.yml). While the release key is the
-# throwaway (krnl-desktop's update.rs), a release is a test build: always a prerelease, and the
-# rolling `updates` release the installed apps read is never pointed at it. That, and where releases
-# are hosted, wait on GATE-RELEASES.
+# signatures and app.json on a release of that tag in the public repository KRNL-Studio/krnl-os-releases
+# (krnl/tools/release-assets.mjs, release-publish.sh), and app.json on its rolling `updates` release,
+# which installed apps read (GATE-RELEASES). Then the update-live jobs check that an installed older
+# build updates itself from that release. No job that builds or runs anything built ever has the
+# release key or the token that publishes.
+# krnld's releases are tagged krnld-vX.Y.Z (krnld-release.yml) and published there the same way.
 on:
   push:
     tags: ['app-v*']
@@ -37,6 +37,7 @@ on:
       - 'krnl/tools/smoke.mjs'
       - 'krnl/tools/update-test.sh'
       - 'krnl/tools/release-assets.mjs'
+      - 'krnl/tools/release-publish.sh'
   # Actions, Desktop release, Run workflow: the packages of any branch.
   workflow_dispatch:
 
@@ -54,9 +55,32 @@ env:
   TAURI_CLI: '@tauri-apps/cli@2.12.4'
   # Each build's update packages, made with a key of that runner's own (see above).
   UPDATER: '{"bundle":{"createUpdaterArtifacts":true}}'
+  # Where releases are published: this repository is private, so installed apps could not download
+  # from it. The app reads app.json on this repository's `updates` release (tauri.conf.json).
+  RELEASES_REPO: KRNL-Studio/krnl-os-releases
 
 # Third-party actions are pinned to a commit, as in krnl-ci.yml.
 jobs:
+  # A tag's release is published with the repository secret KRNL_RELEASES_TOKEN, a token that may
+  # write KRNL-Studio/krnl-os-releases' contents (this repository's own token reaches only this
+  # repository). Checked first, so a tag without it fails now rather than after the builds: it makes a
+  # draft release there, which no one but the repository's writers sees and which makes no tag, and
+  # deletes it. Nothing waits on this job but publish.
+  releases-token:
+    name: releases token
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: Check the token may publish in the releases repository
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::the repository secret KRNL_RELEASES_TOKEN is missing: a token that may write $RELEASES_REPO's contents"; exit 1; }
+          id=$(gh api -X POST "repos/$RELEASES_REPO/releases" -f tag_name="token-check-$GITHUB_RUN_ID" -F draft=true \
+            -f name="A check of the publishing token, deleted at once" --jq .id)
+          gh api -X DELETE "repos/$RELEASES_REPO/releases/$id"
+          echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
+
   # The React UI from hub/, built once and put inside every package.
   ui:
     name: build (UI)
@@ -159,6 +183,20 @@ jobs:
           path: ${{ runner.temp }}/update-test/
           if-no-files-found: error
           retention-days: 7
+      # On a tag, one more: 0.0.1 as people get it, with the pinned key and the real release channel,
+      # which the update-live-linux job installs once the release is published.
+      - name: Build the live update test's old version
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        with:
+          name: update-live-linux
+          path: ${{ runner.temp }}/update-live/
+          if-no-files-found: error
+          retention-days: 7
 
   # Blacksmith's Mac, as GitHub's own runners are refused while the organisation's billing is stuck
   # (6 Nov 2026). Its Macs are all Apple silicon: the Intel half of the app is cross-compiled, as it
@@ -219,6 +257,17 @@ jobs:
         with:
           name: update-test-mac
           path: ${{ runner.temp }}/update-test/
+          if-no-files-found: error
+          retention-days: 7
+      # The live update test's old version for Apple silicon, as on Linux (the update-live-mac job).
+      - name: Build the live update test's old version
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        with:
+          name: update-live-mac
+          path: ${{ runner.temp }}/update-live/
           if-no-files-found: error
           retention-days: 7
 
@@ -462,6 +511,7 @@ jobs:
         id: install
         env:
           ARCH: ${{ matrix.arch }}
+          RELEASE: ${{ startsWith(github.ref, 'refs/tags/app-v') }}
         run: |
           # The artifact keeps the folders below what its paths share: bundle/dmg/ and bundle/macos/.
           dmg=$(find packages -name '*.dmg')
@@ -502,6 +552,8 @@ jobs:
             xcrun stapler validate "$app"
             spctl --assess --type execute --verbose=4 "$app"
             echo "Gatekeeper accepts the app: signed with the Developer ID and notarised"
+          elif [ "$RELEASE" = true ]; then
+            echo "a release's app must be signed with the Developer ID, and this one is signed ad hoc"; exit 1
           else
             echo "the app is signed ad hoc (no Developer ID in this repository's secrets)"
           fi
@@ -666,15 +718,21 @@ jobs:
 
   # A tag's release, once every package has been built, opened, updated and signed above: the
   # packages under names with no spaces, the update packages' signatures (each checked against the
-  # pinned key, this file and this version) and app.json, on a prerelease of the tag. Never the
-  # `updates` release.
+  # pinned key, this file and this version) and app.json, on a release of the tag in
+  # KRNL-Studio/krnl-os-releases, the repository's latest; then app.json on its `updates` release,
+  # which is when installed apps are offered it (krnl/tools/release-publish.sh). Only the step that
+  # publishes has the token.
   publish:
-    name: publish (prerelease)
+    name: publish
     if: startsWith(github.ref, 'refs/tags/app-v')
-    needs: [linux, mac, apple, open-linux, open-mac, update-linux, update-mac, sign]
+    needs: [releases-token, linux, mac, apple, open-linux, open-mac, update-linux, update-mac, sign]
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      contents: write
+    # One app release published at a time, so release-publish.sh's check that `updates` offers nothing
+    # newer holds until it has written. GitHub keeps at most one waiting: a third tag's publish cancels
+    # the one waiting, which is then re-run by hand.
+    concurrency:
+      group: krnl-os-releases-app
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -723,12 +781,87 @@ jobs:
             "packages/mac/macos/KRNL OS.app.tar.gz.sig" | LC_ALL=C sort)
           [ "$(find packages ! -type d | LC_ALL=C sort)" = "$expected" ] || { echo "the packages are:"; find packages ! -type d; exit 1; }
           [ "$(find packages -type f | LC_ALL=C sort)" = "$expected" ] || { echo "not all regular files:"; find packages ! -type d ! -type f; exit 1; }
-          node krnl/tools/release-assets.mjs --version "${TAG#app-v}" --base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out release packages
-      - name: Publish it as a prerelease
+          node krnl/tools/release-assets.mjs --version "$v" --base "https://github.com/$RELEASES_REPO/releases/download/$TAG" --out release packages
+      - name: Publish it, and offer it to installed apps
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "KRNL OS ${TAG#app-v} (test build)" \
-            --notes "A test build, signed with the throwaway update key. Installed apps are not offered it."
+          v=${TAG#app-v}
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          KRNL OS $v.
+
+          - **Mac** (Apple silicon or Intel): \`krnl-os_${v}_universal.dmg\`, signed with KRNL Studio's Developer ID and notarised by Apple.
+          - **Linux** (x86-64): \`krnl-os_${v}_amd64.deb\` for Debian and Ubuntu, or \`krnl-os_${v}_amd64.AppImage\`.
+
+          An installed KRNL OS updates itself to this release. Each update package's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
+          EOF
+          krnl/tools/release-publish.sh "$TAG" "KRNL OS $v" "$RUNNER_TEMP/notes.md" release
+
+  # An installed older build, as people get it (the pinned key, the real release channel), updates
+  # itself from the release just published, and then starts as it and finds itself up to date
+  # (krnl/tools/update-test.sh live): the AppImage on a clean Linux runner, the .app on a clean Mac.
+  update-live-linux:
+    name: update from the release (appimage, blacksmith-2vcpu-ubuntu-2404)
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: publish
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-live-linux
+          path: ${{ runner.temp }}/update-live
+      - name: Install what the test runs the app in, and FUSE for the AppImage
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64
+      - name: Update from the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: krnl/tools/update-test.sh live "$RUNNER_TEMP/update-live" "${TAG#app-v}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-live-linux
+          path: ${{ runner.temp }}/update-live/shots/
+          if-no-files-found: warn
+
+  update-live-mac:
+    name: update from the release (app, blacksmith-6vcpu-macos-15)
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: publish
+    runs-on: blacksmith-6vcpu-macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-live-mac
+          path: ${{ runner.temp }}/update-live
+      - name: Update from the release
+        env:
+          TAG: ${{ github.ref_name }}
+          UPDATE_TEST_CI_MAC: '1'
+        run: krnl/tools/update-test.sh live "$RUNNER_TEMP/update-live" "${TAG#app-v}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-live-mac
+          path: ${{ runner.temp }}/update-live/shots/
+          if-no-files-found: warn
