@@ -153,6 +153,8 @@ const ID = /^[0-9a-hjkmnp-tv-z]{31,37}$/;
 const ROOM_CODE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const ID_IN_TEXT = /(?<![0-9a-z])[0-9a-hjkmnp-tv-z]{32}(?![0-9a-z])/g;
 const AGENT_KEY = /^atlas_[A-Za-z0-9_-]{43}$/;
+// A run's bearer and release secrets (agentApi.ts:1160 run_claim), made at random.
+const RUN_SECRET = /^atlas(run|rel)_[A-Za-z0-9_-]{43}$/;
 // A time an agent's answer gives as text (`toISOString`).
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 // A random UUID (`crypto.randomUUID`), such as a page's block ids, which each backend makes for itself.
@@ -229,6 +231,7 @@ function normalise(value, name, key) {
   if (key === 'cursor' && isViewCursor(value)) return '<view cursor>';
   // An agent key (keys.ts `newSecret`), made at random.
   if (typeof value === 'string' && AGENT_KEY.test(value)) return '<agent key>';
+  if (typeof value === 'string' && RUN_SECRET.test(value)) return '<run secret>';
   if (isId(value)) return name(value);
   if (typeof value === 'string' && UUID.test(value)) return name(value);
   // Ids inside text: a mention (`<@id>`) in a body or a preview. Only a whole word naming a table

@@ -1,7 +1,6 @@
 /* Agent folder and channel writes (agentApi.ts:2184-2356). This script owns its device,
    agent and project, and compares each success and refusal without changing shared fixtures.
-   Decisions in a run use the run's own bearer. lib.mjs does not normalise atlasrun_ tokens,
-   so run_claim's random token will differ. No times, ids or tokens are adjusted here. */
+   Decisions in a run use the run's own bearer, which lib.mjs names <run secret>. */
 
 import { agent, by, m, mayFail, q, signIn, step } from './lib.mjs';
 
