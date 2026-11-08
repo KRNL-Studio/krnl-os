@@ -419,7 +419,7 @@ fn soon() -> update::Schedule {
     update::Schedule {
         first: 0..0,
         every: Duration::from_secs(3600),
-        retry_after: Duration::from_millis(300),
+        retry_after: Duration::from_millis(600),
         retries: 3,
     }
 }

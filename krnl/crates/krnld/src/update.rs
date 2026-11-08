@@ -460,6 +460,9 @@ pub struct Updates {
     /// TS: handledRequest.
     handled: std::sync::Mutex<f64>,
     pressed: tokio::sync::Notify,
+    /// How many new presses there have been, so one taken while a release waits still restarts
+    /// the retries. TS: retryKit's `attempts = 0` on each press
+    presses: std::sync::atomic::AtomicU64,
     /// TS: `pendingKit.pressed`: a release found after a press is waiting for the running work
     /// to end, and new runs wait until it is in.
     holding: std::sync::atomic::AtomicBool,
@@ -481,6 +484,7 @@ impl Updates {
             file,
             handled: std::sync::Mutex::new(handled),
             pressed: tokio::sync::Notify::new(),
+            presses: std::sync::atomic::AtomicU64::new(0),
             holding: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -492,6 +496,7 @@ impl Updates {
             file: std::path::PathBuf::new(),
             handled: std::sync::Mutex::new(0.0),
             pressed: tokio::sync::Notify::new(),
+            presses: std::sync::atomic::AtomicU64::new(0),
             holding: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -510,6 +515,7 @@ impl Updates {
         if let Err(e) = std::fs::write(&self.file, at.to_string()) {
             tracing::debug!("could not keep the Update press in {}: {e}", self.file.display());
         }
+        self.presses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.pressed.notify_one();
         true
     }
@@ -583,8 +589,13 @@ pub async fn keep_current_on(
             }
         };
         let apply = mode != Mode::Scheduled || updates.auto;
-        // A press while the release waits to go in makes `mode` Pressed.
-        match take_as(daemon, source, exe, updates, &mut mode, apply).await {
+        // A press while the release waits to go in makes `mode` Pressed, and restarts the retries.
+        let presses = updates.presses.load(std::sync::atomic::Ordering::SeqCst);
+        let taken = take_as(daemon, source, exe, updates, &mut mode, apply).await;
+        if mode == Mode::Pressed && updates.presses.load(std::sync::atomic::Ordering::SeqCst) != presses {
+            retries = 0;
+        }
+        match taken {
             Ok(Some(done)) => return done,
             // A scheduled check leaves a retry waiting as it is: one that only said a release is
             // out has not taken it. TS: retryKit's timer is cleared only by the check it starts.
