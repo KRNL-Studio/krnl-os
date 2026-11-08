@@ -169,7 +169,6 @@ function schema() {
       properties: [
         ...leads,
         { id: 'tags', name: 'Tags', type: 'multi_select', settings: { options: [{ id: 'design', name: 'Design', color: 'blue' }, { id: 'ops', name: 'Ops', color: 'green' }] } },
-        { id: 'made', name: 'Created', type: 'created_time' },
         { id: 'label', name: 'Label', type: 'formula', settings: { formula: { expression: 'format(prop("Status")) + "!"', resultType: 'text' } } },
       ],
     })),

@@ -1660,3 +1660,63 @@ fn a_formula_reads_a_related_select_by_label_or_option_id() {
     matches(&values(&added[0]), json!({ "isCustomer": true, "isCustomerById": true, "stageText": "Stage: Customer" }));
     matches(&values(&added[1]), json!({ "isCustomer": false, "isCustomerById": false, "stageText": "Stage: Lead" }));
 }
+
+// Cases from the review of #343.
+
+/// A page of history that fills with older pending changes still to come is not the last, as the
+/// engine's `.filter(...).paginate` reads them; the next page is empty. TS: databases.ts:1096
+#[test]
+fn a_history_page_followed_only_by_pending_changes_is_not_the_last() {
+    let d = fixture("history-pending");
+    let row = ids(&d.add(json!([{ "title": "Busy" }])))[0].clone();
+    let created = find(&d.history(&row), "__created")["_id"].as_str().unwrap().to_owned();
+    d.w.patch(Table::DatabaseChanges, &created, json!({ "pending": true }));
+    for i in 0..100 {
+        d.update(json!([{ "rowId": row, "values": { "amount": i + 1 } }]));
+    }
+    let first = d.call("databases:history", json!({ "rowId": row }));
+    assert_eq!((first["page"].as_array().unwrap().len(), &first["isDone"]), (100, &json!(false)));
+    let next = d.call("databases:history", json!({ "rowId": row, "cursor": first["continueCursor"] }));
+    assert_eq!((next["page"].as_array().unwrap().len(), &next["isDone"]), (0, &json!(true)));
+}
+
+/// `settings: v.optional(v.any())` takes null, which the schema reads as no settings.
+#[test]
+fn a_property_may_have_null_settings() {
+    let w = World::new("null-settings");
+    let db = create(&w, "Plain", json!([{ "id": "title", "name": "Name", "type": "title", "settings": null }]));
+    at(&w, &db, "databases:rowsAdd", json!({ "rows": [{ "title": "One" }] }));
+}
+
+/// Archiving a row clears its relations' cells in the schema's order, as `input[p.id] = []` appends them.
+#[test]
+fn archiving_clears_relations_in_the_schemas_order() {
+    let w = World::new("archive-order");
+    let target = create(&w, "Targets", json!([{ "id": "title", "name": "Name", "type": "title" }]));
+    let targets = ids(&at(&w, &target, "databases:rowsAdd", json!({ "rows": [{ "title": "T" }] })));
+    let relation = |id: &str| json!({ "id": id, "name": id, "type": "relation", "settings": { "relation": { "databaseId": target, "twoWay": false } } });
+    let db = create(
+        &w,
+        "Sources",
+        json!([{ "id": "title", "name": "Name", "type": "title" }, relation("z"), relation("a")]),
+    );
+    let row = ids(&at(&w, &db, "databases:rowsAdd", json!({ "rows": [{ "a": targets, "title": "S", "z": targets }] })))
+        [0]
+    .clone();
+    at(
+        &w,
+        &db,
+        "databases:rowsUpdate",
+        json!({ "batchId": "archive", "edits": [{ "rowId": row, "values": {}, "archived": true }] }),
+    );
+    let history = at(&w, &db, "databases:history", json!({ "rowId": row }))["page"].clone();
+    let cleared: Vec<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["batchId"] == "archive" && c["propertyId"] != "__archived")
+        .map(|c| c["propertyId"].as_str().unwrap())
+        .collect();
+    // Newest first: `a` was cleared after `z`.
+    assert_eq!(cleared, ["a", "z"]);
+}

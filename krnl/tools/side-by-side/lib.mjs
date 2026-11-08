@@ -70,6 +70,12 @@ export const NAMES = {
   10030: 'historyItems',
   10031: 'historyNodes',
   10100: 'folders',
+  10110: 'databases',
+  10111: 'databaseRows',
+  10112: 'databaseViews',
+  10113: 'databaseChanges',
+  10114: 'databaseComments',
+  10120: 'databaseRelationEdges',
   10103: 'docRevisions',
   10104: 'docLinks',
   10160: 'docEdits',
@@ -205,6 +211,9 @@ function normalise(value, name, key) {
   if (key === 'tokenIdentifier' && typeof value === 'string') return '<sign-in>';
   // A cursor is opaque and made of ids and times.
   if (key === 'continueCursor' && typeof value === 'string' && value !== '_end_cursor' && value !== '') return '<cursor>';
+  // A database view's fingerprint hashes the database's id (databaseQuery.ts:229), and its cursor carries it.
+  if (key === 'fingerprint' && typeof value === 'string') return '<fingerprint>';
+  if (key === 'cursor' && typeof value === 'string' && value !== '') return '<cursor>';
   // An agent key (keys.ts `newSecret`), made at random.
   if (typeof value === 'string' && AGENT_KEY.test(value)) return '<agent key>';
   if (isId(value)) return name(value);

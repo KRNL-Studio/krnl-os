@@ -252,9 +252,6 @@ fn property_arg(p: &Value) -> AppResult<()> {
     if !o.get("type").and_then(Value::as_str).is_some_and(|t| PROPERTY_TYPES.contains(&t)) {
         return Err(AppError::BadArgs(format!("a property has no such type: {}", field(p, "type"))));
     }
-    if o.get("settings").is_some_and(Value::is_null) {
-        return Err(AppError::BadArgs("a property's settings may not be null".into()));
-    }
     Ok(())
 }
 
@@ -607,28 +604,46 @@ fn first(r: &Read, range: &IndexRange, order: Order, keep: impl Fn(&Doc) -> bool
 }
 
 /// `.paginate({ numItems, cursor })` over an index range, as the engine pages one (runtime.ts:902 queryPage): up to
-/// `n` rows `keep` accepts, then the page, whether it is the last, and the cursor to the next one.
+/// `n` rows, then the page, whether it is the last, and the cursor to the next one. With `filter` (a query's
+/// `.filter`), only the rows it accepts count, and the engine reads the index in batches as it does: a page that
+/// fills is the last only when no row at all, accepted or not, follows it in the batch that filled it.
 fn paginate(
     r: &Read,
     range: &IndexRange,
     order: Order,
     cursor: Option<&str>,
     n: usize,
-    keep: impl Fn(&Doc) -> bool,
+    filter: Option<&dyn Fn(&Doc) -> bool>,
 ) -> AppResult<(Vec<Doc>, bool, String)> {
     if cursor == Some("_end_cursor") {
         return Ok((Vec::new(), true, "_end_cursor".into()));
     }
-    let after = match cursor {
+    let mut after = match cursor {
         None | Some("") => None,
         Some(c) => Some(Cursor::decode(c).ok_or_else(|| AppError::BadArgs(format!("cannot read the cursor {c:?}")))?),
     };
-    let (rows, more) = r.walk(range, order, after.as_ref())?.visible_page(&anyone(), &|_: &Viewer, d: &Doc| keep(d), n);
-    let cursor = match rows.last() {
-        Some(last) if more => range.index().cursor(last.get()).encode(),
-        _ => "_end_cursor".into(),
-    };
-    Ok((rows.into_iter().map(Visible::into_inner).collect(), !more, cursor))
+    let all = |_: &Viewer, _: &Doc| true;
+    let mut page = Vec::new();
+    loop {
+        let batch = n.saturating_sub(page.len()).max(1) * if filter.is_some() { 4 } else { 1 } + 1;
+        let (docs, _) = r.walk(range, order, after.as_ref())?.visible_page(&anyone(), &all, batch);
+        let docs: Vec<Doc> = docs.into_iter().map(Visible::into_inner).collect();
+        for (i, d) in docs.iter().enumerate() {
+            if filter.is_none_or(|keep| keep(d)) {
+                page.push(d.clone());
+            }
+            if page.len() >= n {
+                // More may follow: the cursor points at the last row read.
+                let more = i < docs.len() - 1 || docs.len() == batch;
+                let cursor = if more { range.index().cursor(d).encode() } else { "_end_cursor".into() };
+                return Ok((page, !more, cursor));
+            }
+        }
+        match docs.last() {
+            Some(last) if docs.len() == batch => after = Some(range.index().cursor(last)),
+            _ => return Ok((page, true, "_end_cursor".into())),
+        }
+    }
 }
 
 /// One cell's change, for its history and undo. TS: databases.ts:320 change
@@ -707,9 +722,16 @@ pub(crate) fn update_for(
         .as_object()
         .cloned()
         .unwrap_or_default();
+    // The order the cells' changes are recorded in: the edited cells, then (as `input[p.id] = []` appends a new
+    // key) the relations an archive clears, in the schema's order.
+    let mut cells: Vec<String> = input.keys().cloned().collect();
     if archived == Some(true) {
         for p in props.iter().filter(|p| field(p, "type") == "relation") {
-            input.insert(js_string(Some(field(p, "id"))), json!([]));
+            let id = js_string(Some(field(p, "id")));
+            if !cells.contains(&id) {
+                cells.push(id.clone());
+            }
+            input.insert(id, json!([]));
         }
     }
     let page_id = row.get("pageId").and_then(Value::as_str).map(str::to_owned);
@@ -729,7 +751,8 @@ pub(crate) fn update_for(
     edited["editedAt"] = now.clone();
     edited["editedBy"] = me["_id"].clone();
     let next = automatic_values(database, &edited, &merged);
-    for (id, after) in &input {
+    for id in &cells {
+        let after = &input[id];
         if !same_json(before.get(id).unwrap_or(&Value::Null), after) {
             change(w, me, &database_id, row_id, id, before.get(id), Some(after), batch_id, &database_id, false)?;
         }
@@ -1606,7 +1629,7 @@ pub(crate) fn convert_property_for(
         return Err(fail("conflict", "Conversion has not started"));
     }
     let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(database_id));
-    let (page, is_done, continue_cursor) = paginate(w, &range, Order::Asc, cursor.as_deref(), 100, |_| true)?;
+    let (page, is_done, continue_cursor) = paginate(w, &range, Order::Asc, cursor.as_deref(), 100, None)?;
     let page: Vec<Value> = page.into_iter().map(Value::Object).collect();
     let converted =
         if computed(field(&old, "type")) { compute_rows(w, Some((ctx, me)), database, &page)? } else { page.clone() };
@@ -1751,7 +1774,7 @@ fn discard_conversion(_: &App, w: &Write, a: Value) -> AppResult<Value> {
         let range = Index::get(Table::DatabaseChanges, "by_databaseId_and_batchId")?
             .eq("databaseId", json!(database_id))
             .eq("batchId", json!(batch_id));
-        let (changes, done, continue_cursor) = paginate(w, &range, Order::Asc, cursor.as_deref(), 200, |_| true)?;
+        let (changes, done, continue_cursor) = paginate(w, &range, Order::Asc, cursor.as_deref(), 200, None)?;
         for change in changes {
             if truthy(change.get("pending")) {
                 w.delete(Table::DatabaseChanges, str_of(&change, "_id"))?;
@@ -1770,7 +1793,7 @@ fn discard_conversion(_: &App, w: &Write, a: Value) -> AppResult<Value> {
         return Ok(Value::Null);
     }
     let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(database_id));
-    let (page, done, continue_cursor) = paginate(w, &range, Order::Asc, cursor.as_deref(), 200, |_| true)?;
+    let (page, done, continue_cursor) = paginate(w, &range, Order::Asc, cursor.as_deref(), 200, None)?;
     let staged: Vec<Doc> = page
         .into_iter()
         .filter(|row| {
@@ -1874,8 +1897,14 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Err(fail("not_found", "No such row"));
     }
     let range = Index::get(Table::DatabaseChanges, "by_rowId")?.eq("rowId", json!(row_id));
-    let (page, is_done, continue_cursor) =
-        paginate(r, &range, Order::Desc, cursor.as_deref(), 100, |c| c.get("pending") != Some(&Value::Bool(true)))?;
+    let (page, is_done, continue_cursor) = paginate(
+        r,
+        &range,
+        Order::Desc,
+        cursor.as_deref(),
+        100,
+        Some(&|c: &Doc| c.get("pending") != Some(&Value::Bool(true))),
+    )?;
     // How many rows each batch would still revert, so the row page can say what "Undo" does. Only the changes Undo
     // acts on count: not ones already undone, derived from another change, still pending, or written by an undo. A
     // sample is counted; `batchMore` says the batch is larger.
@@ -1967,7 +1996,7 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             .eq("databaseId", json!(database_id))
             .eq("batchId", json!(batch_id))
     };
-    let (page, is_done, continue_cursor) = paginate(w, &selected, Order::Desc, cursor.as_deref(), 500, |_| true)?;
+    let (page, is_done, continue_cursor) = paginate(w, &selected, Order::Desc, cursor.as_deref(), 500, None)?;
     let mut conflicts = 0usize;
     let by_row = |row_id: &str| Index::get(Table::DatabaseChanges, "by_rowId").map(|i| i.eq("rowId", json!(row_id)));
     let created_after = |d: &Doc, at: f64| d.get("_creationTime").and_then(Value::as_f64).is_some_and(|c| c > at);

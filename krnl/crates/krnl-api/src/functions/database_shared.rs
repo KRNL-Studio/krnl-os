@@ -461,16 +461,25 @@ pub fn parse_cell(text: &str, p: &Value, options: &Value) -> Result<Value, Strin
         _ => json!(text),
     })
 }
+/// `Number("0x…")` (and 0b, 0o): the whole integer, rounded once to the nearest double, ties to even. Each
+/// digit is `bits` bits; the first 125 or more bits are kept exactly and any later nonzero bit is folded
+/// into the lowest, which rounds as the whole number would.
 fn parse_radix(s: &str, radix: u32) -> f64 {
     if s.is_empty() {
         return f64::NAN;
     }
-    let mut n = 0.0;
+    let bits = radix.trailing_zeros();
+    let (mut top, mut shift, mut sticky) = (0u128, 0i32, false);
     for c in s.chars() {
         let Some(d) = c.to_digit(radix) else { return f64::NAN };
-        n = n * f64::from(radix) + f64::from(d);
+        if top >> (128 - bits) == 0 {
+            top = (top << bits) | u128::from(d);
+        } else {
+            shift += bits as i32;
+            sticky |= d != 0;
+        }
     }
-    n
+    (top | u128::from(sticky)) as f64 * 2f64.powi(shift)
 }
 
 pub fn join_known(pieces: &[String], known: impl Fn(&str) -> bool, separator: &str) -> Vec<String> {
@@ -688,6 +697,17 @@ pub(super) mod oracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Number("0x…") rounds the whole integer once; adding a digit at a time rounds at each step.
+    #[test]
+    fn a_long_radix_number_rounds_once_as_javascript_does() {
+        assert_eq!(parse_radix("7ae69ecf7a3bdab", 16), 553496270701051300.0);
+        assert_eq!(parse_radix(&"f".repeat(40), 16), 1.461501637330903e48);
+        assert_eq!(parse_radix(&"1".repeat(60), 2), 1152921504606847000.0);
+        assert_eq!(parse_radix(&format!("1{}1", "0".repeat(13)), 16), 72057594037927940.0);
+        assert_eq!(parse_radix(&"f".repeat(300), 16), f64::INFINITY);
+        assert!(parse_radix("12g", 16).is_nan());
+    }
     #[test]
     fn database_shared_matches_typescript() {
         oracle::check("shared", |name, args| {
