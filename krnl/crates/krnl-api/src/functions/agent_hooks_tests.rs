@@ -15,7 +15,7 @@ use crate::rpc::Ctx;
 use crate::Identity;
 
 /// Every row with `field` equal to `value`, read as the test (no viewer to check).
-fn every(r: &Read, table: Table, field: &str, value: Value) -> krnl_core::AppResult<Vec<Doc>> {
+fn every(r: &Read, table: Table, field: &str, value: Value) -> anyhow::Result<Vec<Doc>> {
     let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
     Ok(r.scan(table, &[(field, value)], Order::Asc, None)?
         .visible_take(&anyone, &|_: &Viewer, _: &Doc| true, usize::MAX)
