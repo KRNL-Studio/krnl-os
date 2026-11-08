@@ -3,11 +3,10 @@
 
 use anyhow::{bail, Result};
 use krnl_core::access::Walk;
-use krnl_core::{new_id, table_number_of, Hlc, Table};
+use krnl_core::{new_id, table_number_of, Table};
 use rusqlite::types::Value as Sql;
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::index::IndexScan;
 use crate::ops::{key_field, merged_per_key, TOMBSTONE};
@@ -71,30 +70,6 @@ fn created_value(created: f64) -> Value {
         Value::from(created as i64)
     } else {
         Value::from(created)
-    }
-}
-
-/// The clock readings a moved-in row's changes take, one after another: from the millisecond it was
-/// made, under a device id made from the row as it came (its table, id, creation time and fields). The
-/// same row always takes the same readings, and two rows (or two copies of one that differ) never share
-/// one. They are earlier than any reading of an edit to the row, which can only follow the move.
-fn moved_readings(table: Table, id: &str, created: f64, fields: &str) -> impl FnMut() -> Hlc {
-    let digest = Sha256::new()
-        .chain_update(table.name())
-        .chain_update([0])
-        .chain_update(id)
-        .chain_update([0])
-        .chain_update(created.to_bits().to_be_bytes())
-        .chain_update(fields)
-        .finalize();
-    let device = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
-    let millis = created.max(0.0) as u64;
-    let mut n: u64 = 0;
-    move || {
-        // Six digits of counter to a millisecond, as krnl-import's readings.
-        let hlc = Hlc { millis: millis + n / 1_000_000, counter: (n % 1_000_000) as u32, device };
-        n += 1;
-        hlc
     }
 }
 
@@ -334,11 +309,6 @@ impl<'c> Write<'c> {
     /// the id is not one of the table's, or the row, or any change to it, is here already: a row another
     /// device moved in (and perhaps deleted since) arrives by sync, never twice. Everything is checked
     /// before anything is written.
-    ///
-    /// Its changes take clock readings made from the row itself (`moved_readings`), not from this
-    /// device's clock: two devices that kept the same row, from the same file, and move it in before
-    /// either hears of the other, write the same changes. Sync then sends each once, and an edit made on
-    /// either since, which takes a later reading, wins over the move on the other.
     pub fn insert_moved(&self, table: Table, id: &str, created: f64, fields: Doc) -> Result<()> {
         if table_number_of(id) != Some(table.number()) {
             bail!("{id} is not an id of {}", table.name());
@@ -348,25 +318,15 @@ impl<'c> Write<'c> {
             bail!("{} {id} is here already", table.name());
         }
         let body = body_of(&fields);
-        let text = Value::Object(body.clone()).to_string();
-        let mut reading = moved_readings(table, id, created, &text);
         self.conn
             .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
-            .execute(rusqlite::params![id, created, text])?;
-        self.log(&reading(), table, id, "_creationTime", Some(&created_value(created)))?;
+            .execute(rusqlite::params![id, created, Value::Object(body.clone()).to_string()])?;
+        let hlc = self.tick();
+        self.log(&hlc, table, id, "_creationTime", Some(&created_value(created)))?;
         for (k, v) in &body {
-            match v {
-                // As `log_change` logs a field merged per key that a row starts with: empty, then each key.
-                Value::Object(keys) if merged_per_key(table, k) => {
-                    self.log(&reading(), table, id, k, Some(&Value::Object(Map::new())))?;
-                    for (key, value) in keys {
-                        self.log(&reading(), table, id, &key_field(k, key), Some(value))?;
-                    }
-                }
-                _ => self.log(&reading(), table, id, k, Some(v))?,
-            }
+            self.log_change(table, id, k, None, Some(v))?;
         }
-        let doc = row_to_doc(id.to_owned(), created, &text)?;
+        let doc = row_to_doc(id.to_owned(), created, &Value::Object(body).to_string())?;
         track::note_write(self, table, None, Some(&doc))?;
         Ok(())
     }

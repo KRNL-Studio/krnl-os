@@ -36,7 +36,7 @@ const TIME_REFRESH: &str = "databases.timeRefresh";
 const CHILDREN: &[(Table, &str)] = &[
     (Table::DatabaseViews, "databaseId"),
     (Table::DatabaseRows, "databaseId"),
-    (Table::DatabaseRelationEdges, "sourceDatabaseId"),
+    (Table::DatabaseRelationEdges, "databaseId"),
     (Table::DatabaseChanges, "databaseId"),
     (Table::DatabaseComments, "databaseId"),
 ];
@@ -84,7 +84,8 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             let rows = kept(
                 w,
                 &format!(
-                    "select id, created, doc from importedRows where tbl = ?1 and json_extract(doc, '$.{by}') = ?2 order by id"
+                    "select id, created, doc from importedRows where tbl = ?1
+                     and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2 order by id"
                 ),
                 params![table.name(), id],
             )?;
@@ -105,8 +106,13 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     // Every database has moved in that can, so a formula that reads another's clock finds it.
     let noted = kept(w, "select id, created, doc from importedRows where tbl = ?1 order by id", params![TIME_REFRESH])?;
     for (id, _, _) in noted {
+        // A round that cannot start (a formula that does not read) holds up no other.
         match w.get(Table::Databases, &id)? {
-            Some(database) => schedule_time_refresh(w, &Value::Object(database))?,
+            Some(database) => {
+                if let Err(error) = schedule_time_refresh(w, &Value::Object(database)) {
+                    tracing::warn!(id, ?error, "Could not start a moved database's clock round");
+                }
+            }
             None => tracing::warn!(id, "A database noted for its clock formulas is not here"),
         }
         w.conn()
@@ -140,6 +146,10 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
     if table == Table::Databases {
         fields.remove("timeRefreshAt");
     }
+    if table == Table::DatabaseRows && !holds_its_page(w, id, &fields)? {
+        tracing::warn!(id, "Kept row names a page that is not its own");
+        return Ok(false);
+    }
     if table == Table::DatabaseRelationEdges && !mirrors_its_cell(w, &fields)? {
         tracing::warn!(id, "Kept relation edge no longer matches its row's cell");
         return Ok(true);
@@ -150,6 +160,16 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Whether a row's page, when it names one, is here and is its own: the row's page, of its workspace.
+/// An earlier import did not ask a kept row's page to be in the file, and the core writes the page's
+/// title through the link. TS: hub/convex/lib/access.ts:577 (a row page's row must hold it)
+fn holds_its_page(w: &Write, id: &str, row: &Doc) -> AppResult<bool> {
+    let Some(page_id) = row.get("pageId").filter(|p| !p.is_null()) else { return Ok(true) };
+    let Some(page) = page_id.as_str().map(|p| w.get(Table::Docs, p)).transpose()?.flatten() else { return Ok(false) };
+    Ok(page.get("databaseRowId").and_then(Value::as_str) == Some(id)
+        && page.get("workspaceId") == row.get("workspaceId"))
 }
 
 /// Whether an edge's row is here and its cell for the edge's property names the edge's target.

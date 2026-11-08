@@ -100,8 +100,7 @@ fn kept_database_rows_move_into_their_tables_through_the_change_log() {
         "databaseRelationEdges",
         &edge,
         1793927225006.0,
-        json!({ "workspaceId": w.ws, "sourceDatabaseId": db,
-        "sourceId": lead, "propertyId": "company", "targetDatabaseId": db, "targetId": acme }),
+        json!({ "sourceId": lead, "propertyId": "company", "targetId": acme, "databaseId": db }),
     );
     kept(
         &w,
@@ -225,10 +224,7 @@ fn a_stale_relation_edge_goes() {
         3.0,
         json!({ "workspaceId": w.ws, "databaseId": db, "values": { "title": "Lead", "company": [acme] } }),
     );
-    let edge = |source: &str, target: &str| {
-        json!({ "workspaceId": w.ws, "sourceDatabaseId": db, "sourceId": source, "propertyId": "company",
-            "targetDatabaseId": db, "targetId": target })
-    };
+    let edge = |source: &str, target: &str| json!({ "sourceId": source, "propertyId": "company", "targetId": target, "databaseId": db });
     kept(&w, "databaseRelationEdges", &kept_edge, 4.0, edge(&lead, &acme));
     // Lead's cell named Other once; the edge stayed behind when it changed.
     kept(&w, "databaseRelationEdges", &stale, 5.0, edge(&lead, &other));
@@ -237,6 +233,12 @@ fn a_stale_relation_edge_goes() {
     assert!(get(&kept_edge).is_some());
     assert!(get(&stale).is_none());
     assert!(still_kept(&w).is_empty());
+    // One an import wrote straight into its table, stale too.
+    let written = w
+        .app
+        .store
+        .write(|t| t.insert(Table::DatabaseRelationEdges, edge(&lead, &other).as_object().unwrap().clone()))
+        .unwrap();
     // Archiving a target clears the cells that name it, and ends: a stale edge would be read again
     // on every pass.
     for id in [&other, &acme] {
@@ -248,6 +250,7 @@ fn a_stale_relation_edge_goes() {
     }
     let lead_row = w.app.store.read(|r| r.get(Table::DatabaseRows, &lead)).unwrap().unwrap();
     assert_eq!(lead_row["values"]["company"], json!([]));
+    assert!(get(&written).is_none());
 }
 
 /// A row the store refuses keeps its place, and the rest of its database moves in.
@@ -260,8 +263,19 @@ fn a_row_the_store_refuses_stays_kept() {
     kept(&w, "databaseRows", &fine, 2.0, json!({ "workspaceId": w.ws, "databaseId": db, "values": {} }));
     // A field the change log would read as one key of the row's values.
     kept(&w, "databaseRows", &odd, 3.0, json!({ "workspaceId": w.ws, "databaseId": db, "values.title": "x" }));
+    // A page that is not here, or not this row's: an earlier import never asked it to be in the file.
+    let (paged, page) = (new_id(Table::DatabaseRows), new_id(Table::Docs));
+    kept(
+        &w,
+        "databaseRows",
+        &paged,
+        4.0,
+        json!({ "workspaceId": w.ws, "databaseId": db, "pageId": page, "values": {} }),
+    );
     run(&w, json!({}));
-    assert_eq!(still_kept(&w), [format!("databaseRows {odd}")]);
+    let mut refused = [format!("databaseRows {odd}"), format!("databaseRows {paged}")];
+    refused.sort();
+    assert_eq!(still_kept(&w), refused);
     assert!(w.app.store.read(|r| r.get(Table::DatabaseRows, &fine)).unwrap().is_some());
 }
 
@@ -323,37 +337,4 @@ fn a_clock_round_starts_again_once_the_databases_are_in() {
         let database = w.app.store.read(|r| r.get(Table::Databases, id)).unwrap().unwrap();
         assert!(database["timeRefreshAt"].as_f64().unwrap() > 1793927300000.0, "{id}");
     }
-}
-
-/// Two devices that kept the same row and move it in before either hears of the other write the same
-/// changes, so sync sends each once, and an edit since wins over the move.
-#[test]
-fn two_devices_moving_one_row_in_write_the_same_changes() {
-    let (one, two) = (World::new("database-move-in-one"), World::new("database-move-in-two"));
-    let db = new_id(Table::Databases);
-    let doc = json!({ "workspaceId": "w", "name": "Leads", "properties": [], "timeRefreshAt": 5 });
-    let changes = |w: &World| -> Vec<(String, String, Option<String>)> {
-        w.app
-            .store
-            .read(|r| {
-                let mut stmt = r.conn().prepare("select hlc, field, value from ops where id = ?1 order by hlc")?;
-                let rows = stmt.query_map([&db], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-                Ok(rows.collect::<Result<_, _>>()?)
-            })
-            .unwrap()
-    };
-    for w in [&one, &two] {
-        kept(w, "databases", &db, 1793927225000.0, doc.clone());
-        run(w, json!({}));
-    }
-    assert!(!changes(&one).is_empty());
-    assert_eq!(changes(&one), changes(&two));
-    let renamed = one.app.store.write(|t| {
-        t.patch(Table::Databases, &db, json!({ "name": "Renamed" }).as_object().unwrap().clone())?;
-        Ok(())
-    });
-    renamed.unwrap();
-    let last = changes(&one).pop().unwrap();
-    assert_eq!(last.1, "name");
-    assert!(changes(&two).iter().all(|c| c.0 < last.0));
 }

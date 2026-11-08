@@ -69,11 +69,6 @@ pub const QUEUE_JOBS: &str = "issues.workQueue";
 /// The table under which `importedRows` notes, by database id, a database whose round of clock
 /// formulas is to start again here (krnl-api's database_move_in.rs starts it).
 pub const TIME_REFRESH: &str = "databases.timeRefresh";
-/// The database tables' rows take clock readings of their own, counted on their own, under the file's
-/// device id with these bits flipped ("database"). An earlier importer kept those rows aside (KOB-426)
-/// and gave the other rows the readings they still take, so two devices that imported one file, with
-/// this importer and with that one, never give one reading to two different changes.
-const DATABASE_READINGS: u64 = 0x6461_7461_6261_7365;
 
 /// What an import did, table by table.
 #[derive(Debug)]
@@ -199,8 +194,6 @@ struct Run<'a, 'c> {
     header: Option<Header>,
     footer: Option<Value>,
     seq: u64,
-    /// The database tables' own count of readings (`DATABASE_READINGS`).
-    database_seq: u64,
     /// Each row of the file so far, and its table.
     ids: HashMap<String, String>,
     placed: Vec<(Place, String, String)>,
@@ -234,7 +227,6 @@ impl<'a, 'c> Run<'a, 'c> {
             header: None,
             footer: None,
             seq: 0,
-            database_seq: 0,
             ids: HashMap::new(),
             placed: Vec::new(),
             counts: BTreeMap::new(),
@@ -534,18 +526,9 @@ impl<'a, 'c> Run<'a, 'c> {
     /// One field of a row, stamped with the import's next clock reading.
     fn op(&mut self, table: Table, id: &str, field: &str, value: Value) -> Op {
         let header = self.header.as_ref().expect("checked in take");
-        let (seq, device) = match table {
-            Table::Databases
-            | Table::DatabaseViews
-            | Table::DatabaseRows
-            | Table::DatabaseRelationEdges
-            | Table::DatabaseChanges
-            | Table::DatabaseComments => (&mut self.database_seq, self.device ^ DATABASE_READINGS),
-            _ => (&mut self.seq, self.device),
-        };
-        let n = *seq;
-        *seq += 1;
-        let hlc = Hlc { millis: header.millis + n / PER_MILLI, counter: (n % PER_MILLI) as u32, device };
+        let n = self.seq;
+        self.seq += 1;
+        let hlc = Hlc { millis: header.millis + n / PER_MILLI, counter: (n % PER_MILLI) as u32, device: self.device };
         Op { hlc: hlc.encode(), table: table.number(), id: id.to_owned(), field: field.to_owned(), value: Some(value) }
     }
 

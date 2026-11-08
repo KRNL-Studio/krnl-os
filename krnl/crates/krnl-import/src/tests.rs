@@ -1228,8 +1228,8 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
                 "databaseRelationEdges",
                 &edge,
                 1793927225006.0,
-                json!({ "workspaceId": s.ws, "sourceDatabaseId": db,
-                "sourceId": lead, "propertyId": "company", "targetDatabaseId": db, "targetId": acme }),
+                json!({ "sourceId": lead, "propertyId": "company",
+                "targetId": acme, "databaseId": db }),
             ),
         ]);
     });
@@ -1268,30 +1268,6 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
             Ok(())
         })
         .unwrap();
-    // The database tables' rows take readings of their own, so the others' run on as an importer that
-    // kept those rows aside gave them: one device id and one count for each.
-    let database_tables: Vec<u32> = [
-        Table::Databases,
-        Table::DatabaseViews,
-        Table::DatabaseRows,
-        Table::DatabaseRelationEdges,
-        Table::DatabaseChanges,
-        Table::DatabaseComments,
-    ]
-    .iter()
-    .map(|t| t.number())
-    .collect();
-    let readings = store.ops_since(0, 10_000).unwrap().0;
-    let (of_databases, others): (Vec<_>, Vec<_>) = readings.iter().partition(|o| database_tables.contains(&o.table));
-    for group in [&of_databases, &others] {
-        let hlcs: Vec<Hlc> = group.iter().map(|o| Hlc::decode(&o.hlc).unwrap()).collect();
-        assert!(hlcs.iter().all(|h| h.device == hlcs[0].device && h.millis == hlcs[0].millis));
-        let mut counters: Vec<u32> = hlcs.iter().map(|h| h.counter).collect();
-        counters.sort_unstable();
-        assert_eq!(counters, (0..group.len() as u32).collect::<Vec<_>>());
-    }
-    let device = |o: &Op| Hlc::decode(&o.hlc).unwrap().device;
-    assert_eq!(device(of_databases[0]), device(others[0]) ^ DATABASE_READINGS);
     // A row's page is among the file's rows: the page goes with its row, never on its own.
     let t = Temp::new("databases-page");
     let store = t.store();
