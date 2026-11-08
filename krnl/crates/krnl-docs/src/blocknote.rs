@@ -555,21 +555,38 @@ fn html_alt(img: &str) -> Option<String> {
 /// them) written as a lone carriage return, or a lone line feed in a text whose line endings are
 /// carriage returns, and that mark. In a caption remark leaves a hard break out with its line
 /// ending (mdast-util-to-string of a `break` is nothing), where markdown-rs's HTML keeps the line
-/// ending: marked, those are the ones `unmarked` takes out. The breaks are found by reading the
-/// text again with each `![` in the spans as `\[`, the same length, so the images' labels read as
-/// plain text and their breaks are in the tree. A text with both a lone carriage return and a lone
-/// line feed has no mark to spare, and is left as it is.
+/// ending: marked, those are the ones `unmarked` takes out. A hard break is a line ending after an
+/// odd number of backslashes or after two spaces, outside code and HTML. Those are found by
+/// reading the text again with each `![` in the spans as `\[`, the same length, so the images'
+/// labels read as plain text. A text with both a lone carriage return and a lone line feed has no
+/// mark to spare, and is left as it is.
 fn marked_breaks(source: &str, spans: &[(usize, usize)]) -> (String, Option<u8>) {
     let unchanged = || (source.to_owned(), None);
-    let candidate = |&(start, end): &(usize, usize)| {
-        source
-            .get(start..end)
-            .is_some_and(|s| s.contains("\\\n") || s.contains("\\\r") || s.contains("  \n") || s.contains("  \r"))
-    };
-    if !spans.iter().any(candidate) {
+    let text = source.as_bytes();
+    // Each line ending in the spans that follows a backslash or two spaces: (start, end).
+    let mut endings = Vec::new();
+    for &(start, end) in spans {
+        let mut i = start;
+        while i < end.min(text.len()) {
+            let len = match text[i] {
+                b'\r' if text.get(i + 1) == Some(&b'\n') => 2,
+                b'\r' | b'\n' => 1,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let before = &text[start..i];
+            let slashes = before.iter().rev().take_while(|b| **b == b'\\').count();
+            if slashes % 2 == 1 || before.ends_with(b"  ") {
+                endings.push((i, i + len));
+            }
+            i += len;
+        }
+    }
+    if endings.is_empty() {
         return unchanged();
     }
-    let text = source.as_bytes();
     let lone = |mark: u8| {
         (0..text.len()).any(|i| {
             text[i] == mark
@@ -597,23 +614,18 @@ fn marked_breaks(source: &str, spans: &[(usize, usize)]) -> (String, Option<u8>)
     }
     let Ok(plain) = String::from_utf8(bytes) else { return unchanged() };
     let Ok(tree) = markdown::to_mdast(&plain, &ParseOptions::gfm()) else { return unchanged() };
-    // Each break's line ending, which markdown-rs counts as part of the break.
-    let mut endings = Vec::new();
+    // A line ending in code or HTML is no break.
+    let mut literal = Vec::new();
     let mut stack = vec![&tree];
     while let Some(node) = stack.pop() {
-        if let (Node::Break(_), Some(p)) = (node, node.position()) {
-            let (start, end) = (p.start.offset, p.end.offset);
-            if spans.iter().any(|&(from, to)| from <= start && end <= to) {
-                if text.get(end.wrapping_sub(2)..end) == Some(b"\r\n") {
-                    endings.push((end - 2, end));
-                } else if matches!(text.get(end.wrapping_sub(1)), Some(b'\n' | b'\r')) {
-                    endings.push((end - 1, end));
-                }
-            }
+        if let (Node::InlineCode(_) | Node::Html(_), Some(p)) = (node, node.position()) {
+            literal.push((p.start.offset, p.end.offset));
         }
         stack.extend(node.children().into_iter().flatten());
     }
     dismantle(tree);
+    endings.retain(|&(at, _)| !literal.iter().any(|&(start, end)| start <= at && at < end));
+    // A footnote's images come after the page's, wherever the footnote is written.
     endings.sort_unstable();
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;
