@@ -1,8 +1,9 @@
 //! lib/agentHooks.ts `onAgentAddressed`, as messages and issues reach it: the cases of agentRuns.test.ts and
 //! runLimits.test.ts where a mention, a comment or an assignment puts an agent to work.
 
+use krnl_core::access::{Viewer, Visible};
 use krnl_core::Table;
-use krnl_store::{Doc, Order};
+use krnl_store::{Doc, Order, Read};
 use serde_json::{json, Value};
 
 use super::agent_api::tests::{Studio, World};
@@ -12,6 +13,16 @@ use crate::functions::keys::sha256;
 use crate::functions::world::person;
 use crate::rpc::Ctx;
 use crate::Identity;
+
+/// Every row with `field` equal to `value`, read as the test (no viewer to check).
+fn every(r: &Read, table: Table, field: &str, value: Value) -> krnl_core::AppResult<Vec<Doc>> {
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    Ok(r.scan(table, &[(field, value)], Order::Asc, None)?
+        .visible_take(&anyone, &|_: &Viewer, _: &Doc| true, usize::MAX)
+        .into_iter()
+        .map(Visible::into_inner)
+        .collect())
+}
 
 const LEAD: &str = "claude-code@mac";
 const SCOUT: &str = "cursor@mac";
@@ -72,15 +83,7 @@ impl Runs {
 
     /// Every run of an agent, oldest first.
     fn runs_of(&self, agent: &str) -> Vec<Doc> {
-        let mut runs: Vec<Doc> = self
-            .w
-            .app
-            .store
-            .read(|r| {
-                let walk = r.scan(Table::Runs, &[("agentId", json!(agent))], Order::Asc, None)?;
-                Ok(walk.filter(|_| true).collect::<Vec<_>>())
-            })
-            .unwrap();
+        let mut runs: Vec<Doc> = self.w.app.store.read(|r| every(r, Table::Runs, "agentId", json!(agent))).unwrap();
         runs.sort_by(|a, b| a["_creationTime"].as_f64().partial_cmp(&b["_creationTime"].as_f64()).unwrap());
         runs
     }
@@ -228,14 +231,7 @@ fn a_mention_a_person_may_not_start_leaves_a_readable_refusal_in_the_thread() {
         .w
         .ui_as(&manmeet, "messages:send", json!({ "channelId": channel, "body": format!("<@{}> please work", x.lead) }))
         .unwrap();
-    let replies: Vec<Doc> = x
-        .w
-        .app
-        .store
-        .read(|r| {
-            Ok(r.scan(Table::Messages, &[("parentId", message.clone())], Order::Asc, None)?.filter(|_| true).collect())
-        })
-        .unwrap();
+    let replies: Vec<Doc> = x.w.app.store.read(|r| every(r, Table::Messages, "parentId", message.clone())).unwrap();
     assert_eq!(replies.len(), 1);
     assert_eq!((&replies[0]["kind"], &replies[0]["authorId"]), (&json!("system"), &json!(x.lead)));
     assert!(replies[0]["body"].as_str().unwrap().starts_with("Run not started: "));
