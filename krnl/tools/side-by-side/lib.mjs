@@ -179,6 +179,19 @@ export function namer() {
 
 const isId = (s) => typeof s === 'string' && ID.test(s) && tableOf(s) !== null;
 
+// A database view's fingerprint (the first 20 hex digits of a SHA-256), and a view cursor: base64 of
+// JSON that names that fingerprint (databaseQuery.ts:229-268). A cell that only looks like one stays.
+const FINGERPRINT = /^[0-9a-f]{20}$/;
+function isViewCursor(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9+/_-]+=*$/.test(value)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, 'base64').toString('utf8'));
+    return typeof parsed?.fingerprint === 'string' && FINGERPRINT.test(parsed.fingerprint) && Array.isArray(parsed.keys);
+  } catch {
+    return false;
+  }
+}
+
 /** A presence ticket (presence:room): its topic is a keyed hash, its pass a signature and its key a
  *  public key, each made with a secret or key pair this backend made for itself. */
 const isPresenceTicket = (v) => v && typeof v === 'object' && 'pass' in v && 'topic' in v && 'memberId' in v && v.key?.kty;
@@ -212,8 +225,8 @@ function normalise(value, name, key) {
   // A cursor is opaque and made of ids and times.
   if (key === 'continueCursor' && typeof value === 'string' && value !== '_end_cursor' && value !== '') return '<cursor>';
   // A database view's fingerprint hashes the database's id (databaseQuery.ts:229), and its cursor carries it.
-  if (key === 'fingerprint' && typeof value === 'string') return '<fingerprint>';
-  if (key === 'cursor' && typeof value === 'string' && value !== '') return '<cursor>';
+  if (key === 'fingerprint' && typeof value === 'string' && FINGERPRINT.test(value)) return '<fingerprint>';
+  if (key === 'cursor' && isViewCursor(value)) return '<view cursor>';
   // An agent key (keys.ts `newSecret`), made at random.
   if (typeof value === 'string' && AGENT_KEY.test(value)) return '<agent key>';
   if (isId(value)) return name(value);

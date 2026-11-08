@@ -91,6 +91,10 @@ function finding() {
       groupBy: 'status',
       totals: { amount: 'sum' },
     }),
+    // A page, and the next one by its cursor.
+    on('q', 'databases:view', () => ({ request: { sorts: [{ propertyId: 'amount', direction: 'desc' }], limit: 2 } }), 'firstPage', (v) => v.cursor),
+    on('q', 'databases:view', (s) => ({ request: { sorts: [{ propertyId: 'amount', direction: 'desc' }], limit: 2, cursor: s.firstPage } })),
+    on('q', 'databases:view', () => ({ request: { limit: 2, cursor: 'not a cursor' } })),
     view({ search: 'quot' }),
     view({ sorts: [{ propertyId: 'amount', direction: 'asc' }] }),
     view({ filters: { propertyId: 'nothing', op: 'equals', value: 1 } }),
