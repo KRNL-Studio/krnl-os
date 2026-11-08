@@ -568,7 +568,7 @@ pub async fn keep_current_on(
     let mut retries = 0;
     loop {
         let retry_at = retry.map(|(at, _)| at);
-        let mode = tokio::select! {
+        let mut mode = tokio::select! {
             () = tokio::time::sleep_until(scheduled) => {
                 scheduled = tokio::time::Instant::now() + schedule.every;
                 Mode::Scheduled
@@ -583,15 +583,19 @@ pub async fn keep_current_on(
             }
         };
         let apply = mode != Mode::Scheduled || updates.auto;
-        match take_as(daemon, source, exe, updates, mode, apply).await {
+        // A press while the release waits to go in makes `mode` Pressed.
+        match take_as(daemon, source, exe, updates, &mut mode, apply).await {
             Ok(Some(done)) => return done,
+            // A scheduled check leaves a retry waiting as it is: one that only said a release is
+            // out has not taken it. TS: retryKit's timer is cleared only by the check it starts.
+            Ok(None) if mode == Mode::Scheduled => {}
             Ok(None) => {
                 retries = 0;
                 retry = None;
             }
             Err(e) => {
                 tracing::warn!("krnld could not update itself: {e:#}");
-                if !apply {
+                if !apply || (mode == Mode::Scheduled && retry.is_some()) {
                     continue;
                 }
                 if retries >= schedule.retries {
@@ -611,21 +615,22 @@ pub async fn keep_current_on(
 
 /// Takes a release newer than this krnld, if there is one, as `keep_current` describes.
 pub async fn take(daemon: &Arc<Daemon>, source: &Source, exe: &Path) -> anyhow::Result<Option<(Version, Held)>> {
-    take_as(daemon, source, exe, &Updates::unkept(true), Mode::Retry, true).await
+    take_as(daemon, source, exe, &Updates::unkept(true), &mut Mode::Retry, true).await
 }
 
 /// One check, as `keep_current` makes it for `mode`. Unless `apply`, a release found is only said
-/// to be out. TS: atlas-runner.mjs checkKit and kitWhenIdle
+/// to be out. A press while the release waits to go in makes `mode` Pressed, and checks again for
+/// a newer one. TS: atlas-runner.mjs checkKit and kitWhenIdle
 async fn take_as(
     daemon: &Arc<Daemon>,
     source: &Source,
     exe: &Path,
     updates: &Updates,
-    mode: Mode,
+    mode: &mut Mode,
     apply: bool,
 ) -> anyhow::Result<Option<(Version, Held)>> {
     let running = running();
-    let Some(release) = check(source, &running).await? else {
+    let Some(mut release) = check(source, &running).await? else {
         tracing::debug!("krnld {running} is the newest release");
         return Ok(None);
     };
@@ -636,18 +641,28 @@ async fn take_as(
         );
         return Ok(None);
     }
-    let binary = release.fetch(source).await?;
-    let mut pressed = mode == Mode::Pressed;
-    updates.hold_runs(pressed);
-    let new_runs_wait = if pressed { "; new runs wait until then" } else { "" };
+    let mut binary = release.fetch(source).await?;
+    updates.hold_runs(*mode == Mode::Pressed);
+    let new_runs_wait = if *mode == Mode::Pressed { "; new runs wait until then" } else { "" };
     tracing::info!("krnld {} is out; it goes in once no session is running{new_runs_wait}", release.version);
-    // A press while it waits makes new runs wait too.
     let held = loop {
         tokio::select! {
             held = daemon.hold_when_idle() => break held,
-            () = updates.pressed.notified(), if !pressed => {
-                pressed = true;
+            // TS: a press while a kit waits checks again, and a newer release takes its place.
+            () = updates.pressed.notified() => {
+                *mode = Mode::Pressed;
                 updates.hold_runs(true);
+                match check(source, &release.version).await {
+                    Ok(Some(newer)) => match newer.fetch(source).await {
+                        Ok(b) => {
+                            tracing::info!("krnld {} is out too, and goes in in place of {}", newer.version, release.version);
+                            (binary, release) = (b, newer);
+                        }
+                        Err(e) => tracing::warn!("krnld {} could not be fetched: {e:#}", newer.version),
+                    },
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("krnld could not look for a newer release: {e:#}"),
+                }
                 tracing::info!("Update pressed in KRNL OS: new runs wait until krnld {} is in", release.version);
             }
         }

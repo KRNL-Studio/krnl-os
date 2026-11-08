@@ -483,7 +483,7 @@ async fn after_update_is_pressed_new_runs_wait_until_the_release_is_in() {
         async move { update::keep_current_on(&daemon, &source, &exe, &updates, &soon()).await }
     });
     // Nothing is out at first; the press finds the release announced since.
-    eventually("the scheduled check looks", || server.asked("/krnld.json") == 1).await;
+    eventually("the scheduled check looks", || server.asked("/krnld.json") >= 1).await;
     server.release("99.1.0", &says("99.1.0"), &key);
     assert!(!updates.holds_runs());
     assert!(updates.requested(1762500000000.0));
@@ -512,9 +512,61 @@ async fn a_failed_update_is_tried_again_three_times_and_then_left_to_the_next_sc
     assert!(here.is_old() && !keeping.is_finished());
     // A press starts again; one that fails is tried again too, and takes the release once it is out.
     assert!(updates.requested(1.0));
-    eventually("the press looks", || server.asked("/krnld.json") == 5).await;
+    eventually("the press looks", || server.asked("/krnld.json") >= 5).await;
     server.release("99.1.0", &says("99.1.0"), &key);
     let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
     assert_eq!(version, v("99.1.0"));
+    drop(held);
+}
+
+// TS: retryKit: a pressed update that failed is tried again, and a scheduled check with automatic
+// updates off, which only says a release is out, does not call that off.
+#[tokio::test]
+async fn a_scheduled_check_does_not_call_off_a_pressed_update_waiting_to_be_tried_again() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let m = common::machine();
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    // The scheduled check comes a second in, and the pressed update is tried again after it.
+    let schedule = update::Schedule { first: 1..1, retry_after: Duration::from_millis(2500), ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates, source) = (m.daemon.clone(), here.exe.clone(), updates.clone(), server.source(&key));
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    // Pressed while nothing is announced: the check fails.
+    assert!(updates.requested(1.0));
+    eventually("the press looks", || server.asked("/krnld.json") >= 1).await;
+    server.release("99.1.0", &says("99.1.0"), &key);
+    eventually("the scheduled check looks", || server.asked("/krnld.json") >= 2).await;
+    assert!(here.is_old(), "the scheduled check only says it is out");
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.1.0"));
+    drop(held);
+}
+
+// TS: updateRequested while a kit waits for the running work: it checks again, and a newer
+// release goes in in its place.
+#[tokio::test]
+async fn a_second_press_while_a_release_waits_takes_a_newer_one() {
+    let (server, key, here) = (Server::start().await, Key::new(), Installed::new());
+    let source = server.release("99.1.0", &says("99.1.0"), &key);
+    let m = common::machine();
+    let c = m.viewer("ada").await;
+    let busy = common::shell(&c, "sleep 60").await;
+    let updates = Arc::new(update::Updates::new(&m.dir, false));
+    let schedule = update::Schedule { first: 3600..3600, ..soon() };
+    let keeping = tokio::spawn({
+        let (daemon, exe, updates) = (m.daemon.clone(), here.exe.clone(), updates.clone());
+        async move { update::keep_current_on(&daemon, &source, &exe, &updates, &schedule).await }
+    });
+    assert!(updates.requested(1.0));
+    eventually("new runs wait", || updates.holds_runs()).await;
+    let before = server.asked("/krnld.json");
+    server.release("99.2.0", &says("99.2.0"), &key);
+    assert!(updates.requested(2.0));
+    eventually("the second press looks", || server.asked("/krnld.json") > before).await;
+    c.request(json!({ "t": "end", "session": busy })).await.unwrap();
+    let (version, held) = tokio::time::timeout(Duration::from_secs(30), keeping).await.unwrap().unwrap();
+    assert_eq!(version, v("99.2.0"));
+    assert_eq!(std::fs::read(&here.exe).unwrap(), says("99.2.0"));
     drop(held);
 }
