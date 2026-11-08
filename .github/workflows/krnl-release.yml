@@ -157,10 +157,19 @@ jobs:
         env:
           # The AppImage tools are AppImages themselves, and a runner has no FUSE to mount them.
           APPIMAGE_EXTRACT_AND_RUN: '1'
+        # Bundling downloads the AppImage tools from GitHub each time, and that download has timed out (504) on
+        # two releases in a row. A second try reuses the compiled app, so only the bundling is done again.
         run: |
           npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
-          TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
-            npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" -- --locked
+          for try in 1 2 3; do
+            if TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
+              npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" -- --locked; then
+              exit 0
+            fi
+            echo "::warning::Bundling failed on try $try of 3"
+            sleep $((try * 30))
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         id: packages
         with:
