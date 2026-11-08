@@ -345,7 +345,9 @@ pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> V
         // stand now (a call in this batch may have just made one), once per request.
         let ctx = Ctx::new(&app2, &caller);
         let mine = OnceCell::new();
-        answer(&app2, done, |r, _| mine.get_or_init(|| topic_access(&ctx, r).ok().flatten()).clone())
+        answer(&app2, done, |r, _| {
+            mine.get_or_init(|| topic_access(&ctx, r).map_err(|e| tracing::error!("the person's topics: {e}"))).clone()
+        })
     })
     .await
     .unwrap_or_else(|e| {
@@ -369,11 +371,8 @@ pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Value {
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         answer(&app2, done, |r, i| {
-            let key = keys.get(i)?.as_deref()?;
-            agent_topic_access(r, key).unwrap_or_else(|e| {
-                tracing::error!("an agent key's topics: {e}");
-                None
-            })
+            let Some(key) = keys.get(i).and_then(Option::as_deref) else { return Ok(None) };
+            agent_topic_access(r, key).map_err(|e| tracing::error!("an agent key's topics: {e}"))
         })
     })
     .await
@@ -391,17 +390,21 @@ fn nobody() -> Identity {
 
 /// Turn scopes into topics: a query's deps filtered by what `access` says call `i`'s caller may hear
 /// as of now, writes in full. Writes are also announced to every socket. A caller with no access is
-/// told no deps. TS: runtime.ts:442 authorizedDepsOf
-fn answer(app: &App, done: Vec<Done>, access: impl Fn(&Read, usize) -> Option<TopicAccess>) -> Vec<Value> {
+/// told no deps. A query whose caller's access could not be read fails, so its client asks again
+/// rather than keep a subscription to nothing (TS: authorizedDepsOf throws, and the request fails).
+/// TS: runtime.ts:442 authorizedDepsOf
+fn answer(app: &App, done: Vec<Done>, access: impl Fn(&Read, usize) -> Result<Option<TopicAccess>, ()>) -> Vec<Value> {
     let out = app.store.read(|r| {
         let mut results = Vec::with_capacity(done.len());
         for (i, d) in done.iter().enumerate() {
             results.push(match d {
-                Done::Query(v, reads) => {
-                    let who = access(r, i);
-                    let hear = |home: &str| who.as_ref().is_some_and(|a| a.may_listen(home));
-                    json!({ "status": "success", "value": v, "deps": app.topics.deps(r, reads, Some(&hear))? })
-                }
+                Done::Query(v, reads) => match access(r, i) {
+                    Ok(who) => {
+                        let hear = |home: &str| who.as_ref().is_some_and(|a| a.may_listen(home));
+                        json!({ "status": "success", "value": v, "deps": app.topics.deps(r, reads, Some(&hear))? })
+                    }
+                    Err(()) => json!({ "status": "error", "errorMessage": "Server Error" }),
+                },
                 Done::Mutation(v, writes) => {
                     let topics = app.topics.deps(r, writes, None)?;
                     app.hub.changed(&topics);
