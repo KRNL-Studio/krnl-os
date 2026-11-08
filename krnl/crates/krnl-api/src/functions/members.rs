@@ -157,6 +157,13 @@ pub(super) fn workspace_args(a: Value) -> AppResult<String> {
     Ok(workspace_id)
 }
 
+/// Whether a member may read what agents say they are doing. It can name work anywhere in the
+/// workspace, so it takes agents access workspace-wide, and guests never see it.
+// TS: hub/convex/members.ts:25
+fn sees_agent_work(ctx: &Ctx, r: &Read, me: &Doc) -> AppResult<bool> {
+    Ok(role(me) != "guest" && perms_for(ctx, r, me, None)?.agents >= Level::View)
+}
+
 /// What a guest is told of a member: who it is, never how an agent is set up. An agent's standing
 /// instructions can name other projects, repos and people, and its device key and host say where it
 /// runs (KOB-65).
@@ -183,9 +190,8 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return Ok(nobody()) };
     let admin = is_admin(me.get());
     let sees = directory_of(ctx, r, me.get())?;
-    // TS: hub/convex/members.ts:47,54 reads each agent's agentStatus row, which the store has no table
-    // for yet, so no agent has a status here, and whether the caller may see agents' work
-    // (`seesAgentWork`) decides nothing.
+    // TS: hub/convex/members.ts:47
+    let work = sees_agent_work(ctx, r, me.get())?;
     let mut out = Vec::new();
     for kind in ["human", "agent"] {
         // Members this caller may not see are passed over without using up the 500.
@@ -193,6 +199,12 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let (rows, _) = ask_page(current_members(r, &workspace_id, kind, false)?, &viewer, seen, LISTED)?;
         for m in rows {
             let user = user_of(r, m.get())?;
+            // TS: hub/convex/members.ts:54-57
+            let status = if kind == "agent" {
+                unique(r, Table::AgentStatus, &[("memberId", json!(id(m.get())))])?
+            } else {
+                None
+            };
             let avatar = user.as_ref().and_then(|u| u.get("avatarUrl").cloned());
             let email = if admin { user.as_ref().and_then(|u| u.get("email").cloned()) } else { None };
             let grants = if admin {
@@ -225,6 +237,14 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 }
                 if let Some(e) = email {
                     o["email"] = e;
+                }
+                // TS: hub/convex/members.ts:69-70
+                if let Some(mut status) = status {
+                    if !work {
+                        status.insert("doing".into(), json!(""));
+                        status.remove("device");
+                    }
+                    o["status"] = Value::Object(status);
                 }
                 if let Some(s) = scope {
                     o["workspaceKey"] = s;
@@ -286,9 +306,8 @@ pub fn of_project(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let admin = is_admin(me.get());
     // A guest who still holds workspace-wide access sees as a member would (directoryOf).
     let guest = role(me.get()) == "guest" && mine != Projects::All;
-    // TS: hub/convex/members.ts:132,157 reads what each agent (or the device agent it runs as) last
-    // said it was doing from agentStatus, which the store has no table for yet, so no agent has a
-    // `doing` or `lastSeen` here, and whether the caller may see agents' work decides nothing.
+    // TS: hub/convex/members.ts:132
+    let work = sees_agent_work(ctx, r, me.get())?;
     let mut out = Vec::new();
     for kind in ["human", "agent"] {
         let perms_of: RefCell<HashMap<String, Perms>> = RefCell::default();
@@ -320,6 +339,15 @@ pub fn of_project(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 "workspace"
             };
             let avatar = user_of(r, m.get())?.and_then(|u| u.get("avatarUrl").cloned());
+            // TS: hub/convex/members.ts:157-163
+            let mut status = None;
+            if kind == "agent" {
+                for id in [Some(member_id), agent_field(m.get(), "hostId")].into_iter().flatten() {
+                    if status.is_none() {
+                        status = unique(r, Table::AgentStatus, &[("memberId", json!(id))])?;
+                    }
+                }
+            }
             let perms = if admin { perms_of.get(member_id).copied() } else { None };
             out.push(m.map(|m| {
                 let mut o = json!({ "id": m["_id"], "kind": kind, "name": m["name"], "role": m["role"], "via": via });
@@ -328,6 +356,17 @@ pub fn of_project(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 }
                 if let Some(p) = perms {
                     o["perms"] = json!(p);
+                }
+                // TS: hub/convex/members.ts:171-172
+                if let Some(status) = status {
+                    if work {
+                        if let Some(doing) = status.get("doing") {
+                            o["doing"] = doing.clone();
+                        }
+                    }
+                    if let Some(last_seen) = status.get("lastSeen") {
+                        o["lastSeen"] = last_seen.clone();
+                    }
                 }
                 o
             }));
@@ -769,7 +808,120 @@ fn assert_another_owner(r: &Read, target: &Doc) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::agent_api::tests::World;
+    use crate::functions::world::person;
+    use crate::Identity;
     use krnl_store::Store;
+
+    fn join(w: &World, workspace: &str, name: &str, options: Value) -> Identity {
+        let mut args = json!({ "workspaceId": workspace });
+        args.as_object_mut().unwrap().extend(fields(options));
+        let code = w.ui("rooms:createCode", args);
+        let who = person(name);
+        w.ui_as(&who, "users:ensure", json!({})).unwrap();
+        w.ui_as(&who, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+        who
+    }
+
+    #[test]
+    fn list_shows_an_agents_status_and_its_work_only_to_those_who_may_see_it() {
+        let w = World::new("members-list-status");
+        let s = w.studio("Studio");
+        let project = w.project(&s, "Vale");
+        let admin = join(&w, &s.ws, "admin", json!({ "role": "admin" }));
+        let member = join(&w, &s.ws, "priya", json!({}));
+        let mut no_agents = json!(Perms::ALL_EDIT);
+        no_agents["agents"] = json!("none");
+        w.set_access(&w.member(&s, "Priya"), None, no_agents);
+        // Even project agents access does not let a member see work from anywhere in the workspace.
+        w.set_access(&w.member(&s, "Priya"), Some(&project), json!(Perms::ALL_EDIT));
+        // TS: hub/convex/collab.test.ts:84-101: a project guest with agents access still sees no work.
+        let guest = join(&w, &s.ws, "client", json!({ "projectId": project, "perms": Perms::ALL_EDIT }));
+        let teammate = join(&w, &s.ws, "sam", json!({}));
+        w.set_access(&w.member(&s, "Sam"), None, json!(Perms::VIEW));
+        let (_, key) = w.key(&s, "MacBook");
+        w.ok(&key, "codex@mac", "runner_poll", json!({ "device": "mac", "agents": ["codex@mac"] }));
+        w.ok(&key, "codex@mac", "checkin", json!({ "doing": "porting" }));
+        let agent = w.member(&s, "codex@mac");
+        w.set_access(&agent, Some(&project), json!(Perms::ALL_EDIT));
+        let no_status = w.ui("agents:createAgent", json!({ "workspaceId": s.ws, "name": "Scout", "hostId": agent }));
+        let status = Value::Object(w.first(Table::AgentStatus, &[("memberId", json!(agent))]).unwrap());
+        assert_eq!(status["doing"], "porting");
+        assert_eq!(status["device"], "mac");
+        for (who, work) in [(&admin, true), (&member, false), (&guest, false), (&teammate, true)] {
+            let listed = w.ui_as(who, "members:list", json!({ "workspaceId": s.ws })).unwrap();
+            let rows = listed.as_array().unwrap();
+            let got = &rows.iter().find(|r| r["member"]["_id"] == agent).unwrap()["status"];
+            let mut expected = status.clone();
+            if !work {
+                expected["doing"] = json!("");
+                expected.as_object_mut().unwrap().remove("device");
+            }
+            // The whole document, including its id, creation time and all other status fields.
+            assert_eq!(got, &expected);
+            assert!(rows.iter().filter(|r| r["member"]["kind"] == "human").all(|r| r.get("status").is_none()));
+            if who.token_identifier != guest.token_identifier {
+                let scout = rows.iter().find(|r| r["member"]["_id"] == no_status).unwrap();
+                assert!(scout.get("status").is_none());
+            }
+        }
+        // The guest role still hides work even if an old workspace-wide grant allows agents access.
+        w.set_access(&w.member(&s, "Client"), None, json!(Perms::VIEW));
+        let listed = w.ui_as(&guest, "members:list", json!({ "workspaceId": s.ws })).unwrap();
+        let got = &listed.as_array().unwrap().iter().find(|r| r["member"]["_id"] == agent).unwrap()["status"];
+        assert_eq!(got["doing"], "");
+        assert!(got.get("device").is_none());
+    }
+
+    #[test]
+    fn of_project_shows_what_an_agent_or_its_device_agent_last_said() {
+        let w = World::new("members-project-status");
+        let s = w.studio("Studio");
+        let project = w.project(&s, "Vale");
+        let admin = join(&w, &s.ws, "admin", json!({ "role": "admin" }));
+        let member = join(&w, &s.ws, "priya", json!({}));
+        let mut no_agents = json!(Perms::ALL_EDIT);
+        no_agents["agents"] = json!("none");
+        w.set_access(&w.member(&s, "Priya"), None, no_agents);
+        w.set_access(&w.member(&s, "Priya"), Some(&project), json!(Perms::ALL_EDIT));
+        let guest = join(&w, &s.ws, "client", json!({ "projectId": project, "perms": Perms::ALL_EDIT }));
+        let (key_id, key) = w.key(&s, "MacBook");
+        w.ok(&key, "codex@mac", "checkin", json!({ "doing": "hosting" }));
+        let host = w.member(&s, "codex@mac");
+        let own = w.ui("agents:createAgent", json!({ "workspaceId": s.ws, "name": "Own", "hostId": host }));
+        let fallback = w.ui("agents:createAgent", json!({ "workspaceId": s.ws, "name": "Fallback", "hostId": host }));
+        w.ok(&key, "Own", "checkin", json!({ "doing": "porting" }));
+        // No host and no status, as opposed to a named agent that falls back to its host.
+        let silent = w.put(
+            Table::Members,
+            json!({ "workspaceId": s.ws, "kind": "agent", "name": "Silent", "role": "member",
+                    "agent": { "runtime": "local", "createdBy": s.owner, "keyId": key_id } }),
+        );
+        for agent in [host.as_str(), own.as_str().unwrap(), fallback.as_str().unwrap(), &silent] {
+            w.set_access(agent, Some(&project), json!(Perms::ALL_EDIT));
+        }
+        let own_status = w.first(Table::AgentStatus, &[("memberId", own.clone())]).unwrap();
+        let host_status = w.first(Table::AgentStatus, &[("memberId", json!(host))]).unwrap();
+        assert!(w.first(Table::AgentStatus, &[("memberId", fallback.clone())]).is_none());
+        for (who, work) in [(&admin, true), (&member, false), (&guest, false)] {
+            let listed = w.ui_as(who, "members:ofProject", json!({ "projectId": project })).unwrap();
+            let rows = listed.as_array().unwrap();
+            assert!(rows.iter().any(|r| r["id"] == silent));
+            for (agent, status) in [(&own, &own_status), (&fallback, &host_status)] {
+                let got = rows.iter().find(|r| &r["id"] == agent).unwrap();
+                assert_eq!(got["lastSeen"], status["lastSeen"]);
+                if work {
+                    assert_eq!(got["doing"], status["doing"]);
+                } else {
+                    assert!(got.get("doing").is_none());
+                }
+            }
+            for got in rows.iter().filter(|r| r["kind"] == "human" || r["id"] == silent) {
+                assert!(got.get("doing").is_none());
+                assert!(got.get("lastSeen").is_none());
+            }
+        }
+    }
 
     fn store(name: &str) -> Store {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
