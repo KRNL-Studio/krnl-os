@@ -41,6 +41,8 @@ mod database_runtime;
 mod database_shared;
 #[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_values;
+mod delete_forever;
+mod deletions;
 mod doc_content;
 mod doc_mentions;
 mod doc_move_in;
@@ -57,6 +59,7 @@ mod mcp_oauth;
 mod notify;
 mod project_keys;
 mod projects;
+mod purge;
 mod run_limits;
 mod run_policy;
 mod runs;
@@ -162,6 +165,7 @@ const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
     client_errors::JOBS,
     database_computed::JOBS,
+    deletions::JOBS,
     doc_move_in::JOBS,
     docs_node::JOBS,
     history::JOBS,

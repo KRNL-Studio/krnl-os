@@ -1,8 +1,8 @@
 /* channels: adding one (and the names it is given), renaming it and setting its topic, archiving and
-   restoring it, the archived list, and what someone outside the workspace gets. setup.mjs makes the
-   first project channel, "Launch Room". */
+   restoring it, the archived list, deleting one for good, and what someone outside the workspace gets.
+   setup.mjs makes the first project channel, "Launch Room". */
 
-import { by, m, missing, NO_FOLDER, NO_PROJECT, q, signIn } from './lib.mjs';
+import { by, jobs, m, missing, NO_FOLDER, NO_PROJECT, q, signIn } from './lib.mjs';
 
 const NO_CHANNEL = missing(10004);
 
@@ -58,4 +58,25 @@ export default [
   by('out', m('channels:update', (s) => ({ channelId: s.random, name: 'taken' }))),
   by('out', m('channels:setArchived', (s) => ({ channelId: s.random, archived: true }))),
   by('out', q('channels:archived', (s) => ({ workspaceId: s.ws }))),
+  by('out', m('channels:remove', (s) => ({ channelId: s.random, confirm: '#random' }))),
+
+  // Deleting for good: the name typed with its #, owners and admins only, never general, and what was
+  // said in it goes with it.
+  m('channels:create', (s) => ({ workspaceId: s.ws, projectId: s.project, name: 'Doomed' }), 'doomed'),
+  m('messages:send', (s) => ({ channelId: s.doomed, body: 'Last words' }), 'last'),
+  m('messages:send', (s) => ({ channelId: s.doomed, parentId: s.last, body: 'A reply' })),
+  m('channels:remove', (s) => ({ channelId: s.doomed, confirm: 'doomed' })),
+  m('channels:remove', (s) => ({ channelId: s.doomed, confirm: '#Doomed' })),
+  m('channels:remove', (s) => ({ channelId: s.general, confirm: '#general' })),
+  m('channels:remove', (s) => ({ channelId: s.doomed })),
+  m('channels:remove', (s) => ({ channelId: s.ws, confirm: '#doomed' })),
+  m('channels:remove', () => ({ channelId: NO_CHANNEL, confirm: '#gone' })),
+  m('channels:remove', (s) => ({ channelId: s.doomed, confirm: ' #doomed ' })),
+  jobs(),
+  q('workspaces:get', (s) => ({ workspaceId: s.ws })),
+  q('messages:thread', (s) => ({ rootId: s.last })),
+  m('channels:remove', (s) => ({ channelId: s.doomed, confirm: '#doomed' })),
+  m('channels:remove', (s) => ({ channelId: s.random, confirm: '#random' })),
+  jobs(),
+  q('channels:archived', (s) => ({ workspaceId: s.ws })),
 ];

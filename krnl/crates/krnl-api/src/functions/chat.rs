@@ -1,6 +1,6 @@
 //! Chat: a channel, its messages newest first, a thread, posting, editing, resolving and deleting.
 //! Ports of hub/convex/messages.ts, with the thread bookkeeping of lib/threads.ts, the mention parsing
-//! of lib/mentions.ts and what lib/purge.ts does to one message.
+//! of lib/mentions.ts. Deleting one for good is the purge (purge.rs), as lib/purge.ts does it.
 //!
 //! Posting and editing tell the people they reach through lib/notify.ts.
 //! `addressAgents` is left out because `onAgentAddressed` belongs to the runs port.
@@ -25,6 +25,7 @@ use super::js::{js_len, js_number, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
+use super::purge::{purge, Options, Root, RootKind};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, assert_can_at, decider_for, device_for, folders_of, in_workspace, is_admin, lets, perms_at, perms_for,
@@ -60,9 +61,6 @@ const DELETED_BODY: &str = "_This message was deleted._";
 
 /// The most messages one `removeMany` takes: more than a person selects by hand, and few enough for one request.
 const DELETE_MANY_MAX: usize = 100;
-
-/// How many live runs a refused purge counts before it says "or more" (lib/purge.ts `LIVE_RUNS_SHOWN`).
-const LIVE_RUNS_SHOWN: usize = 100;
 
 /// A member's chat level in a channel, where it is filed (`permsAt`).
 fn chat_level(ctx: &Ctx, r: &Read, member: &Doc, channel: &Doc) -> AppResult<Level> {
@@ -960,7 +958,9 @@ pub(crate) fn remove_message(w: &Write, m: &Doc, by: &Doc) -> AppResult<()> {
     let viewer = &viewer_for(by);
     let id = str_of(m, "_id");
     if truthy(m.get("parentId")) || !has_replies(w, viewer, id)? {
-        return purge_message(w, viewer, m);
+        let message = Root { kind: RootKind::Message, id: id.to_owned() };
+        purge(w, &message, Options { by: Some(str_of(by, "_id").to_owned()), deletion_id: None })?;
+        return Ok(());
     }
     let deleted = json!({
         "body": DELETED_BODY,
@@ -979,71 +979,6 @@ fn has_replies(w: &Write, viewer: &Viewer, id: &str) -> AppResult<bool> {
     let (first, _) =
         w.scan(Table::Messages, &[("parentId", json!(id))], Order::Asc, None)?.visible_page(viewer, &in_workspace, 1);
     Ok(!first.is_empty())
-}
-
-/// The ids of the rows in `table` whose `field` names `id`, for a purge to remove.
-fn rows_naming(w: &Write, viewer: &Viewer, table: Table, field: &str, id: &str) -> AppResult<Vec<String>> {
-    let (rows, _) =
-        w.scan(table, &[(field, json!(id))], Order::Asc, None)?.visible_page(viewer, &in_workspace, usize::MAX);
-    Ok(rows.iter().map(|r| str_of(r.get(), "_id").to_owned()).collect())
-}
-
-/// Why a message cannot be purged now (`refusalFor`), checked before anything is written: its
-/// replies are other people's, and a run still working in its thread would vanish under its runner.
-fn refusal_for(w: &Write, viewer: &Viewer, id: &str) -> AppResult<Option<String>> {
-    if has_replies(w, viewer, id)? {
-        return Ok(Some("This message has replies; step 2 replaces it with a deleted line instead".into()));
-    }
-    let live = |v: &Viewer, run: &Doc| in_workspace(v, run) && matches!(str_of(run, "status"), "queued" | "running");
-    let (runs, _) = w.scan(Table::Runs, &[("threadId", json!(id))], Order::Asc, None)?.visible_page(
-        viewer,
-        &live,
-        LIVE_RUNS_SHOWN + 1,
-    );
-    if runs.is_empty() {
-        return Ok(None);
-    }
-    let more = if runs.len() > LIVE_RUNS_SHOWN { "+" } else { "" };
-    Ok(Some(format!("Stop the runs on this first ({}{more} running or queued)", runs.len().min(LIVE_RUNS_SHOWN))))
-}
-
-/// Remove a message and everything beneath it (lib/purge.ts `purge`, from a message): the inbox items
-/// about it, then the runs started in its thread with their own items, then the message. A reply's
-/// thread is seen to once the reply has gone.
-fn purge_message(w: &Write, viewer: &Viewer, m: &Doc) -> AppResult<()> {
-    let id = str_of(m, "_id");
-    if let Some(why) = refusal_for(w, viewer, id)? {
-        return Err(AppError::app("conflict", why));
-    }
-    // Today's backend also logs the purge in `deletions` (kind, id, who, counts): the store has no such table yet.
-    for n in rows_naming(w, viewer, Table::Notifications, "messageId", id)? {
-        w.delete(Table::Notifications, &n)?;
-    }
-    for run in rows_naming(w, viewer, Table::Runs, "threadId", id)? {
-        for n in rows_naming(w, viewer, Table::Notifications, "runId", &run)? {
-            w.delete(Table::Notifications, &n)?;
-        }
-        // A run's `runIssues` go with it in today's backend: the store has no such table yet.
-        w.delete(Table::Runs, &run)?;
-    }
-    w.delete(Table::Messages, id)?;
-    match m.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-        Some(root) => reply_gone(w, viewer, root),
-        None => Ok(()),
-    }
-}
-
-/// A reply has gone for good (`replyGone`): its thread counts one fewer, and a deleted root left with
-/// no replies goes too.
-fn reply_gone(w: &Write, viewer: &Viewer, root_id: &str) -> AppResult<()> {
-    let Some(root) = w.get(Table::Messages, root_id)? else { return Ok(()) };
-    let empty = is_deleted(&root) && !has_replies(w, viewer, root_id)?;
-    if empty && refusal_for(w, viewer, root_id)?.is_none() {
-        return purge_message(w, viewer, &root);
-    }
-    let count = root.get("replyCount").and_then(Value::as_f64).unwrap_or(1.0);
-    w.patch(Table::Messages, root_id, fields(json!({ "replyCount": js_number((count - 1.0).max(0.0)) })))?;
-    Ok(())
 }
 
 #[cfg(test)]

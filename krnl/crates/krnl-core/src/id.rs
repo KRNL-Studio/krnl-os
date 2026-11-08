@@ -46,6 +46,7 @@ tables! {
     DatabaseRows = 10111 => "databaseRows",
     DatabaseViews = 10112 => "databaseViews",
     Databases = 10110 => "databases",
+    Deletions = 10210 => "deletions",
     DeviceSignIns = 41000 => "deviceSignIns",
     DocEdits = 10160 => "docEdits",
     DocLinks = 10104 => "docLinks",
