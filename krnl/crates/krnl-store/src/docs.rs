@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Result};
 use krnl_core::access::Walk;
-use krnl_core::{new_id, Table};
+use krnl_core::{new_id, table_number_of, Table};
 use rusqlite::types::Value as Sql;
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value};
@@ -301,6 +301,44 @@ impl<'c> Write<'c> {
         let doc = row_to_doc(id.clone(), created, &Value::Object(body).to_string())?;
         track::note_write(self, table, None, Some(&doc))?;
         Ok(id)
+    }
+
+    /// A row that moves into its table from elsewhere on this device, with the id and creation time it
+    /// had there: a row krnl-import kept aside in `importedRows` before the core had its table. It is
+    /// written and logged as `insert` writes a new row, so sync sends it on like any other. Refused when
+    /// the id is not one of the table's, or the row, or any change to it, is here already: a row another
+    /// device moved in (and perhaps deleted since) arrives by sync, never twice. Everything is checked
+    /// before anything is written.
+    pub fn insert_moved(&self, table: Table, id: &str, created: f64, fields: Doc) -> Result<()> {
+        if table_number_of(id) != Some(table.number()) {
+            bail!("{id} is not an id of {}", table.name());
+        }
+        fields.keys().try_for_each(|k| own_field(table, k))?;
+        if self.moved_in_already(id)? || self.read_untracked(table, id)?.is_some() {
+            bail!("{} {id} is here already", table.name());
+        }
+        let body = body_of(&fields);
+        self.conn
+            .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
+            .execute(rusqlite::params![id, created, Value::Object(body.clone()).to_string()])?;
+        let hlc = self.tick();
+        self.log(&hlc, table, id, "_creationTime", Some(&created_value(created)))?;
+        for (k, v) in &body {
+            self.log_change(table, id, k, None, Some(v))?;
+        }
+        let doc = row_to_doc(id.to_owned(), created, &Value::Object(body).to_string())?;
+        track::note_write(self, table, None, Some(&doc))?;
+        Ok(())
+    }
+
+    /// Whether the change log has any change to the row `id`: it is here, or was and was deleted.
+    pub fn moved_in_already(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("select 1 from ops where id = ?1 limit 1")?
+            .query_row([id], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
     /// Change fields of a row: a value sets the field, null removes it. Returns the row after.

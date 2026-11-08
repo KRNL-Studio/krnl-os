@@ -482,6 +482,12 @@ pub fn clear_incoming(w: &Write, me: &Doc, row_id: &str, batch_id: &str, undo_da
             let property_id = e.get("propertyId").cloned().unwrap_or(Value::Null);
             let pkey = js_string(Some(&property_id));
             let before = source.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
+            // A stale edge, whose cell no longer names this row (one that moved in from an export, say),
+            // has nothing to clear. The core's own writes never leave one.
+            if !list(before.get(&pkey)).iter().any(|id| id.as_str() == Some(row_id)) {
+                w.delete(Table::DatabaseRelationEdges, &edge_id)?;
+                continue;
+            }
             let mut values = before.clone();
             let kept: Vec<Value> =
                 list(before.get(&pkey)).iter().filter(|id| id.as_str() != Some(row_id)).cloned().collect();
@@ -503,6 +509,10 @@ pub fn clear_incoming(w: &Write, me: &Doc, row_id: &str, batch_id: &str, undo_da
             let after = touched.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
             sync_relations(w, me, &database, &source_id, &before, &after, batch_id)?;
             refresh_computed(w, &[source_id])?;
+            // syncRelations removes it only for a relation the schema still has.
+            if w.get(Table::DatabaseRelationEdges, &edge_id)?.is_some() {
+                w.delete(Table::DatabaseRelationEdges, &edge_id)?;
+            }
         }
     }
     Ok(())

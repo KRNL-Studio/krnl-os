@@ -31,6 +31,7 @@ pub(crate) mod client_errors;
 mod colors;
 mod database_computed;
 mod database_formula;
+mod database_move_in;
 mod database_query;
 mod database_relations;
 mod database_runtime;
@@ -170,6 +171,7 @@ const MODULES: &[Functions] = &[
 const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
     client_errors::JOBS,
+    database_move_in::JOBS,
     databases::JOBS,
     deletions::JOBS,
     doc_move_in::JOBS,
@@ -187,7 +189,9 @@ const MODULE_JOBS: &[Jobs] = &[
 /// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
 /// before the digest, `issueAging:digest` after.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
-pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn"];
+/// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
+///   (database_move_in.rs).
+pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {
