@@ -11,7 +11,6 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Read, Write};
 use serde_json::{json, Map, Value};
 
-use super::args::{args, id_arg};
 use super::database_formula::{
     evaluate_formula, formula_dependencies, formula_input, formula_result, parse_formula, FormulaContext, Node,
 };
@@ -23,14 +22,8 @@ use super::database_shared::{computed, display_value, field, instant_ms, js_stri
 use super::database_values::error_text;
 use super::js::{js_number, to_iso_string, truthy};
 use super::now_ms;
-use super::{Job, Jobs};
 use crate::access::{access, Access, Feature, Level, Place};
 use crate::rpc::Ctx;
-use crate::App;
-
-/// TS: hub/convex/databases.ts:1062 refreshTimeFormulas, which this module schedules. It moves to databases.rs
-/// with the rest of that module.
-pub const JOBS: Jobs = &[("databases:refreshTimeFormulas", Job::Mutation(refresh_time_formulas))];
 
 /// What JavaScript code throws as `new Error(message)`: a 500 in the hub.
 pub(super) fn thrown(message: impl Into<String>) -> AppError {
@@ -1162,124 +1155,12 @@ pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct RefreshArgs {
-    database_id: String,
-    at: f64,
-    #[serde(default, deserialize_with = "super::args::optional")]
-    after: Option<f64>,
-}
-
-/// One round of computing again the stored values that read the clock, 200 rows at a time; the last page sets the
-/// next round. TS: hub/convex/databases.ts:1062 refreshTimeFormulas
-fn refresh_time_formulas(_: &App, w: &Write, a: Value) -> AppResult<Value> {
-    let a: RefreshArgs = args(a)?;
-    id_arg(&a.database_id, Table::Databases, "databaseId")?;
-    let Some(database) = w.get(Table::Databases, &a.database_id)?.map(Value::Object) else { return Ok(Value::Null) };
-    if database.get("timeRefreshAt").and_then(Value::as_f64) != Some(a.at) {
-        return Ok(Value::Null);
-    }
-    if truthy(database.get("archived")) || !reads_clock(w, &database)? {
-        let mut fields = Doc::new();
-        fields.insert("timeRefreshAt".into(), Value::Null);
-        w.patch(Table::Databases, &a.database_id, fields)?;
-        return Ok(Value::Null);
-    }
-    // .gt('_creationTime', after ?? -1).take(200), in creation order.
-    let after = a.after.unwrap_or(-1.0);
-    let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(a.database_id));
-    let anyone = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
-    let later = |_: &krnl_core::access::Viewer, d: &Doc| {
-        d.get("_creationTime").and_then(Value::as_f64).is_some_and(|c| c > after)
-    };
-    // The walk starts at `after`, so a later page does not walk the earlier ones again; rows made at that very time
-    // are left out by `later`, as .gt does.
-    let start = a.after.map(|after| {
-        let mut at = Doc::new();
-        at.insert("databaseId".into(), json!(a.database_id));
-        at.insert("_creationTime".into(), json!(after));
-        at.insert("_id".into(), json!(""));
-        range.index().cursor(&at)
-    });
-    let rows: Vec<Value> = w
-        .walk(&range, krnl_store::Order::Asc, start.as_ref())?
-        .visible_take(&anyone, &later, 200)
-        .into_iter()
-        .map(|d| Value::Object(krnl_core::access::Visible::into_inner(d)))
-        .collect();
-    store_computed_rows(w, &database, &rows)?;
-    if rows.len() == 200 {
-        let last = field(&rows[199], "_creationTime").clone();
-        crate::scheduler::run_after(
-            w,
-            0.0,
-            "databases:refreshTimeFormulas",
-            json!({ "databaseId": a.database_id, "at": js_number(a.at), "after": last }),
-        )?;
-    } else {
-        let mut database = database;
-        database.as_object_mut().unwrap().remove("timeRefreshAt");
-        schedule_time_refresh(w, &database)?;
-    }
-    Ok(Value::Null)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn rollup(operation: &str) -> Value {
         json!({ "id": "r", "name": "R", "type": "rollup", "settings": { "rollup": { "relationId": "rel", "operation": operation } } })
-    }
-
-    /// A later page of the clock refresh starts after the last row the page before stored, as
-    /// .gt('_creationTime', after) does. TS: hub/convex/databases.ts:1062 refreshTimeFormulas
-    #[test]
-    fn a_clock_refresh_page_starts_after_the_last_one() {
-        let dir = std::env::temp_dir().join(format!("krnl-time-refresh-{}", krnl_core::new_id(Table::Users)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = krnl_store::Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
-        let me = crate::Identity { token_identifier: "test|me".into(), name: "Me".into(), email: String::new() };
-        let app = App::new(store, me, None);
-        let clock = json!({ "id": "clock", "name": "Clock", "type": "formula",
-            "settings": { "formula": { "expression": "dateAdd(now(), 1, \"days\")", "resultType": "date", "bindings": {} } } });
-        let (db, rows) = app
-            .store
-            .write(|w| {
-                let ws = w.insert(Table::Workspaces, super::super::fields(json!({ "name": "S" })))?;
-                let db = w.insert(
-                    Table::Databases,
-                    super::super::fields(json!({ "workspaceId": ws, "name": "Clocks", "storedComputed": ["clock"],
-                        "timeRefreshAt": 5, "properties": [{ "id": "title", "name": "Name", "type": "title" }, clock] })),
-                )?;
-                let mut rows = Vec::new();
-                for title in ["one", "two", "three"] {
-                    rows.push(w.insert(
-                        Table::DatabaseRows,
-                        super::super::fields(json!({ "workspaceId": ws, "databaseId": db, "values": { "title": title } })),
-                    )?);
-                }
-                Ok((db, rows))
-            })
-            .unwrap();
-        let second = app.store.read(|r| r.get(Table::DatabaseRows, &rows[1])).unwrap().unwrap();
-        let after = second["_creationTime"].clone();
-        app.store
-            .write(|w| {
-                refresh_time_formulas(&app, w, json!({ "databaseId": db, "at": 5, "after": after }))
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))
-            })
-            .unwrap();
-        let stored: Vec<bool> = rows
-            .iter()
-            .map(|id| {
-                let row = app.store.read(|r| r.get(Table::DatabaseRows, id)).unwrap().unwrap();
-                row["values"].get("clock").is_some()
-            })
-            .collect();
-        assert_eq!(stored, [false, false, true]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TS: hub/convex/databaseComputed.test.ts:7

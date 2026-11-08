@@ -284,6 +284,157 @@ pub(crate) fn clear_database_computed(w: &Write, database_id: &str, property_ids
     Ok(())
 }
 
+/// `edited_time` and `edited_by` cells as a write by `member_id` at `now` sets them.
+fn edited_cells(properties: &[Value], now: f64, member_id: &str) -> Map<String, Value> {
+    properties
+        .iter()
+        .filter_map(|p| match string(field(p, "type")) {
+            "edited_time" => Some((super::database_shared::js_string(Some(field(p, "id"))), super::js::js_number(now))),
+            "edited_by" => Some((super::database_shared::js_string(Some(field(p, "id"))), json!(member_id))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// jsonb `coalesce(doc->key, 'false') = 'false'`: the field is absent or false.
+fn absent_or_false(d: &Doc, key: &str) -> bool {
+    matches!(d.get(key), None | Some(Value::Bool(false)))
+}
+
+/// Archives the rows a batch created that nothing has touched since, at once, after the app's database ACL check:
+/// rows with a page, a parent, sub-items, incoming relations, comments or a later change are left to the ordinary
+/// undo. Returns how many it archived, and whether nothing else of the batch is left to undo.
+/// TS: runtime.ts:593 archiveCreatedRows
+pub(crate) fn archive_created_rows(
+    w: &Write,
+    database_id: &str,
+    batch_id: &str,
+    undo_id: &str,
+    member_id: &str,
+    properties: &[Value],
+) -> AppResult<(usize, bool)> {
+    let now = super::now_ms();
+    let automatic = edited_cells(properties, now, member_id);
+    let changes = Index::get(Table::DatabaseChanges, "by_undoDatabaseId_and_batchId")?
+        .eq("undoDatabaseId", json!(database_id))
+        .eq("batchId", json!(batch_id));
+    let by_row = Index::get(Table::DatabaseChanges, "by_rowId")?;
+    let comments = Index::get(Table::DatabaseComments, "by_rowId")?;
+    let batch_is = |d: &Doc, b: &str| d.get("batchId").and_then(Value::as_str) == Some(b);
+    // The CTE `eligible` is read whole before anything is written.
+    let mut eligible: Vec<(Doc, Doc)> = Vec::new();
+    for c in walk_after(w, &changes, None, usize::MAX)? {
+        let Some(row_id) = c.get("rowId").and_then(Value::as_str) else { continue };
+        let Some(row) = w.get(Table::DatabaseRows, row_id)? else { continue };
+        let created = c.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0);
+        let ok = row.get("databaseId").and_then(Value::as_str) == Some(database_id)
+            && c.get("kind").and_then(Value::as_str) == Some("created")
+            && c.get("propertyId").and_then(Value::as_str) == Some("__created")
+            && c.get("undoneBy").is_none()
+            && absent_or_false(&c, "pending")
+            && absent_or_false(&c, "derived")
+            && row.get("archived") == Some(&Value::Bool(false))
+            && row.get("pageId").is_none()
+            && row.get("parentId").is_none();
+        if !ok {
+            continue;
+        }
+        let children = Index::get(Table::DatabaseRows, "by_databaseId_and_parentId")?
+            .eq("databaseId", json!(database_id))
+            .eq("parentId", json!(row_id));
+        if !walk_after(w, &children, None, 1)?.is_empty()
+            || !edges_to(w, row_id)?.is_empty()
+            || !walk_after(w, &comments.eq("rowId", json!(row_id)), None, 1)?.is_empty()
+        {
+            continue;
+        }
+        let later = walk_after(w, &by_row.eq("rowId", json!(row_id)), None, usize::MAX)?.into_iter().any(|l| {
+            l.get("_creationTime").and_then(Value::as_f64).is_some_and(|t| t > created)
+                && l.get("batchId").is_some()
+                && !batch_is(&l, batch_id)
+                && !batch_is(&l, undo_id)
+        });
+        if !later {
+            eligible.push((c, row));
+        }
+    }
+    let mut archived: Vec<Doc> = Vec::new();
+    for (c, row) in &eligible {
+        let mut mark = Doc::new();
+        mark.insert("undoneBy".into(), json!(undo_id));
+        w.patch(Table::DatabaseChanges, string(&c["_id"]), mark)?;
+        let mut values = row.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
+        values.extend(automatic.clone());
+        let mut set = Doc::new();
+        set.insert("archived".into(), json!(true));
+        set.insert("editedAt".into(), super::js::js_number(now));
+        set.insert("editedBy".into(), json!(member_id));
+        set.insert("values".into(), Value::Object(values));
+        archived.push(w.patch(Table::DatabaseRows, string(&row["_id"]), set)?);
+    }
+    for row in &archived {
+        let change = json!({
+            "workspaceId": row.get("workspaceId").cloned().unwrap_or(Value::Null), "databaseId": database_id,
+            "rowId": row["_id"], "propertyId": "__archived", "before": false, "after": true, "by": member_id,
+            "at": super::js::js_number(now), "batchId": undo_id, "undoDatabaseId": database_id,
+        });
+        w.insert(Table::DatabaseChanges, change.as_object().cloned().unwrap_or_default())?;
+    }
+    if archived.is_empty() {
+        return Ok((0, false));
+    }
+    // coalesce(undoDatabaseId, databaseId) = the database: changes of the batch either index holds.
+    let by_database = Index::get(Table::DatabaseChanges, "by_databaseId_and_batchId")?
+        .eq("databaseId", json!(database_id))
+        .eq("batchId", json!(batch_id));
+    let open = |d: &Doc| d.get("undoneBy").is_none() && absent_or_false(d, "pending") && absent_or_false(d, "derived");
+    let remaining = walk_after(w, &changes, None, usize::MAX)?.iter().any(open)
+        || walk_after(w, &by_database, None, usize::MAX)?.iter().any(|d| d.get("undoDatabaseId").is_none() && open(d));
+    Ok((archived.len(), !remaining))
+}
+
+/// Writes the values a conversion staged on each row of the database, and makes its changes history.
+/// TS: runtime.ts:637 finishPropertyConversion
+pub(crate) fn finish_property_conversion(
+    w: &Write,
+    database_id: &str,
+    batch_id: &str,
+    property_id: &str,
+    member_id: &str,
+    properties: &Value,
+) -> AppResult<()> {
+    let now = super::now_ms();
+    let automatic = edited_cells(properties.as_array().map_or(&[], Vec::as_slice), now, member_id);
+    for row in database_rows(w, database_id)? {
+        let Some(pending) =
+            row.get("pendingConversion").filter(|p| p.get("batchId").and_then(Value::as_str) == Some(batch_id))
+        else {
+            continue;
+        };
+        let mut values = field(&row, "values").as_object().cloned().unwrap_or_default();
+        values.insert(property_id.to_owned(), pending.get("value").cloned().unwrap_or(Value::Null));
+        values.extend(automatic.clone());
+        let mut set = Doc::new();
+        set.insert("pendingConversion".into(), Value::Null);
+        set.insert("values".into(), Value::Object(values));
+        set.insert("searchText".into(), pending.get("searchText").cloned().unwrap_or(Value::Null));
+        set.insert("editedBy".into(), json!(member_id));
+        set.insert("editedAt".into(), super::js::js_number(now));
+        w.patch(Table::DatabaseRows, string(&row["_id"]), set)?;
+    }
+    let changes = Index::get(Table::DatabaseChanges, "by_databaseId_and_batchId")?
+        .eq("databaseId", json!(database_id))
+        .eq("batchId", json!(batch_id));
+    for c in walk_after(w, &changes, None, usize::MAX)? {
+        if c.contains_key("pending") {
+            let mut set = Doc::new();
+            set.insert("pending".into(), Value::Null);
+            w.patch(Table::DatabaseChanges, string(&c["_id"]), set)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
