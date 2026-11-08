@@ -148,9 +148,10 @@ export default [
   call('issue_comment', () => ({ text: 'Which one?' })),
   call('issues', () => ({ project: 'Agent work' })),
   // An inbox item of the agent's own: the person mentions it.
-  q('members:list', (s) => ({ workspaceId: s.ws }), 'botMember', (v) => v.find((x) => x.member.name === BOT).member._id),
+  // members:mentionable, not members:list: the core's list has no agent status yet (members.rs).
+  q('members:mentionable', (s) => ({ workspaceId: s.ws }), 'botMember', (v) => v.find((x) => x.name === BOT).id),
   m('messages:send', (s) => ({ channelId: s.general, body: `<@${s.botMember}> the rota, please` })),
-  agent('checkin', (s) => ({ key: s.agentKey, agent: BOT, args: {} }), 'botItem', (v) => v.waiting.find((x) => x.kind === 'mention').id),
+  agent('checkin', (s) => ({ key: s.agentKey, agent: BOT, args: {} }), 'botItem', (v) => v.result.waiting.find((x) => x.kind === 'mention').id),
   call('done', (s) => ({ id: s.botItem })),
   call('checkin'),
   call('done', (s) => ({ id: s.botItem, done: false })),

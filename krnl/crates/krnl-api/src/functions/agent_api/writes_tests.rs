@@ -171,7 +171,8 @@ fn a_post_about_an_issue_goes_nowhere_wider_than_its_folder_and_a_result_ends_th
     // A result is the end of the work, so its claim goes.
     w.ok(&key, AS, "issue_update", json!({ "id": open["key"], "claim": true }));
     let claim = |id: &Value| {
-        w.app.store.read(|r| r.get(Table::Issues, id.as_str().unwrap())).unwrap().unwrap()["claim"].clone()
+        let row = w.app.store.read(|r| r.get(Table::Issues, id.as_str().unwrap())).unwrap().unwrap();
+        row.get("claim").cloned().unwrap_or(Value::Null)
     };
     assert_eq!(claim(&open["id"])["memberId"], json!(agent));
     w.ok(&key, AS, "post", json!({ "text": "Still going", "issue": open["key"], "kind": "status" }));

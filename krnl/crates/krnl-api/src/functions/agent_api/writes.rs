@@ -122,16 +122,24 @@ fn description_guard(a: &Args, i: &Doc, description: Option<&str>, key: &str) ->
     Ok(Some(current))
 }
 
+/// A character as a JavaScript regex with the `i` flag and no `u` compares it (Canonicalize): its
+/// upper case when that is one UTF-16 unit, except that nothing outside ASCII becomes ASCII (`ſ` is
+/// not `S`). A character beyond the BMP is two units, which no case mapping changes.
+fn canonical(c: char) -> char {
+    if u32::from(c) > 0xFFFF {
+        return c;
+    }
+    let mut u = c.to_uppercase();
+    match (u.next(), u.next()) {
+        (Some(one), None) if u32::from(one) <= 0xFFFF && (c.is_ascii() || !one.is_ascii()) => one,
+        _ => c,
+    }
+}
+
 /// Whether `name` follows `@` at byte `at` of `text`, matched as a JavaScript regex with the `i` flag
-/// matches (each character against its upper case), and the end of the match, when it does.
+/// matches, and the end of the match, when it does.
 fn names_at(text: &str, at: usize, name: &str) -> Option<usize> {
-    let upper = |c: char| {
-        let mut u = c.to_uppercase();
-        match (u.next(), u.next()) {
-            (Some(one), None) => one,
-            _ => c,
-        }
-    };
+    let upper = canonical;
     let mut rest = text[at..].char_indices();
     for want in name.chars() {
         let (_, got) = rest.next()?;
@@ -571,5 +579,8 @@ mod tests {
         assert_eq!(link("@rohit. and @Rohit's", &names), "@rohit. and <@m1>'s");
         assert_eq!(link("mail rohit@x and @codex-bot", &names), "mail rohit@x and @codex-bot");
         assert_eq!(link("@codex, @codex_2 @@codex", &names), "<@m3>, @codex_2 @<@m3>");
+        // `/@sam/i` does not match "@ſam" or "@\u{212A}" for K: nothing outside ASCII folds into it.
+        let names = [("Sam", "m4"), ("Kai", "m5"), ("Émile", "m6")];
+        assert_eq!(link("@ſam @\u{212A}ai @ÉMILE @émile", &names), "@ſam @\u{212A}ai <@m6> <@m6>");
     }
 }
