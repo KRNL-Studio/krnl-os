@@ -78,7 +78,7 @@ mod issue_views;
 mod issues;
 #[cfg(test)]
 mod issues_tests;
-mod keys;
+pub(crate) mod keys;
 mod link_preview;
 mod live_sessions;
 mod members;
