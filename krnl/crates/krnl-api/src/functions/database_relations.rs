@@ -19,11 +19,10 @@ use super::database_runtime::{database_rows_for, walk_after, RowSelector};
 use super::database_shared::display_value;
 use super::database_shared::{field, join_known, js_string, JOIN_MAX};
 use super::database_values::{clean_config, validate_properties};
+use super::databases::database_for;
 use super::js::{js_number, js_slice, truthy};
 use super::{now_ms, str_of, Functions, Run};
-use crate::access::{
-    access, assert_can_at, in_workspace, live_project, require_member, viewer_for, Feature, Level, Place,
-};
+use crate::access::{access, in_workspace, require_member, viewer_for, Level};
 use crate::rpc::{Ctx, Reply};
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_store::Order;
@@ -34,7 +33,7 @@ fn fail(code: &'static str, message: &str) -> AppError {
 }
 
 /// `crypto.randomUUID()`
-fn random_uuid() -> String {
+pub(super) fn random_uuid() -> String {
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -676,34 +675,6 @@ pub fn resolve_relation_filters(
         None => out.remove("value"),
     };
     Ok(Value::Object(out))
-}
-
-/// A database the member may reach (`need`), or "No such database". The rest of databases.ts stays for the next
-/// unit of KOB-187; this is the piece the relation queries need. TS: hub/convex/databases.ts:80 databaseFor
-pub(crate) fn database_for(ctx: &Ctx, r: &Read, me: &Doc, id: &str, need: Level) -> AppResult<Doc> {
-    let database = r.get(Table::Databases, id)?;
-    // One whose project is being deleted for good is going too (KOB-35).
-    let database = match database {
-        Some(d)
-            if !truthy(d.get("archived"))
-                && me.get("removed") != Some(&Value::Bool(true))
-                && d.get("workspaceId") == me.get("workspaceId") =>
-        {
-            d
-        }
-        _ => return Err(fail("not_found", "No such database")),
-    };
-    if let Some(project_id) = database.get("projectId").and_then(Value::as_str) {
-        if live_project(r, project_id)?.is_none() {
-            return Err(fail("not_found", "No such database"));
-        }
-    }
-    let place = Place {
-        project_id: database.get("projectId").and_then(Value::as_str).map(str::to_owned),
-        folder_id: database.get("folderId").and_then(Value::as_str).map(str::to_owned),
-    };
-    assert_can_at(ctx, r, me, &place, Feature::Docs, need, "database")?;
-    Ok(database)
 }
 
 /// The database a relation query is about, its member, and that member as the reply's viewer.

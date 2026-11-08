@@ -27,20 +27,16 @@ mod chat;
 mod claims;
 pub(crate) mod client_errors;
 mod colors;
-#[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_computed;
-#[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_formula;
-#[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_query;
-#[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_relations;
-#[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_runtime;
-#[allow(dead_code)] // databases.rs calls it next (KOB-187).
 mod database_shared;
-#[allow(dead_code)] // databases.rs calls it next (KOB-187).
+mod database_subitems;
+mod database_templates;
 mod database_values;
+mod databases;
 mod doc_content;
 mod doc_mentions;
 mod doc_move_in;
@@ -133,6 +129,7 @@ const MODULES: &[Functions] = &[
     channels::FUNCTIONS,
     chat::FUNCTIONS,
     database_relations::FUNCTIONS,
+    databases::FUNCTIONS,
     docs::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
@@ -161,7 +158,7 @@ const MODULES: &[Functions] = &[
 const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
     client_errors::JOBS,
-    database_computed::JOBS,
+    databases::JOBS,
     doc_move_in::JOBS,
     docs_node::JOBS,
     history::JOBS,

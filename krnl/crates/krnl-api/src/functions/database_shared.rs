@@ -91,6 +91,9 @@ pub fn result_type(p: &Value) -> Value {
     }
 }
 
+/// Only the app's client groups by it today (shared/databases.ts groupId); the view's own groups cut text in
+/// database_query.rs. Kept for the oracle test that checks it against today's code.
+#[allow(dead_code)]
 pub fn group_key(value: Option<&Value>) -> Value {
     let cut = |s: &str| Value::String(s.chars().take(GROUP_TEXT_LIMIT).collect());
     match value {
