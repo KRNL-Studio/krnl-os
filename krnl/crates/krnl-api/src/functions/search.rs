@@ -3,10 +3,10 @@
 //! shuts them out comes back. The words are matched by the store's search indexes (krnl-store search.rs), ranked as
 //! today's backend ranks them.
 //!
-//! Boards: the store has no boards table until T7 (KOB-187), so no board can be on this device and none is found
-//! (TS: search.ts:79, at most 2000 active boards read by name). T7 adds them with the table.
-//! The same holds for rows still in importedRows (TS: knowledge.ts:500) and for database template pages
-//! (TS: lib/access.ts:570), which fail closed here until their tables come (KOB-500).
+//! Not found yet (KOB-500): boards, since the store has no boards table until T7 (KOB-187; TS: search.ts:79, at most
+//! 2000 active boards read by name), and rows still held in importedRows (TS: knowledge.ts:500). A database template
+//! page has no databaseTemplates table to place it by, so it is filed as unresolved: owners and admins still find it,
+//! everyone else does not (TS: lib/access.ts:570 places it by its database).
 //!
 //! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
 //! drops it, since a Rust string cannot hold half a character.
@@ -115,8 +115,8 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let projects = Projects::default();
     let mut out: Vec<Visible<Value>> = Vec::new();
 
-    // Each kind walks its matches and keeps the first few the member can see, so hits they cannot see never crowd
-    // them out.
+    // Each kind walks its matches and keeps the first few the member can see, so hits they cannot see do not crowd
+    // them out, within the search index's 1024 candidates (as in TS).
     let issues = r.search(&matching(Table::Issues, "search_title", "title", text, &workspace_id)?)?;
     let (issues, _) = ask_page(issues, &viewer, |i| Ok(at(i)?.issues >= Level::View), 10)?;
     for i in issues {
