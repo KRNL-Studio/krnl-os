@@ -1,0 +1,178 @@
+Boards port, KOB-187
+
+Ported hub/convex/boards.ts: starter, readable, canPreview, editable, list, archived,
+createBoard, create, load, stepOf, history, ops, checkOpJson, appendOps, saveSnapshot,
+update, updateBoard, uploadUrl, addMedia and media. Every boards:* handler is registered.
+Ported all lib/boardOps.ts operations, inverses, findCard, findPart, safeIds and replayBoard.
+patchComponent calls text_merge::merge_text. text_merge.rs and its cases are unchanged;
+the dead_code allowance on mod text_merge was removed.
+
+Tables: boards=10003, boardOps=10020, boardMedia=10019. boards/001-tables declares
+all eight TS table indexes and notifications.by_boardId for the new purge edge.
+All three have workspaceRows export semantics (the purge map does not repeat export
+policy; krnl-import/export own that policy). Purge has a board root and board-linked
+notifications; board media removes its file when no other claim remains. Sync puts
+all three in Scope::Boards, appended to preserve existing scope wire numbers.
+
+Named stand-ins replaced (the line numbers before are those in the brief):
+files_access.rs:6-9 header: only issue media remains deferred.
+files_access.rs:62 claims_of: existing table-name resolution now reads BoardMedia.
+files_access.rs:187 attachment_for: checks board, archive, member and board view access.
+files_access.rs:374 read: gets the board's workspace before checking file access.
+folders.rs:10 header: removed the obsolete board caveat.
+folders.rs:563 remove_folder: counts boards and moves them up before databases.
+folders.rs:622 table_of/file_item: Board maps to Table::Boards and uses the existing filing checks.
+folders.rs:892 contents: lists active boards in open folders when boards is not none.
+link_preview.rs:71: fetch_preview calls boards::can_preview before looking at the URL.
+presence.rs:38-41 board_room: board view access; pass signs [memberId,name].
+access/reach.rs:323 sees_notice: board existence, archive and place access checks.
+purge.rs:10-12 header and :239 CASCADE: board root, children and notification edge.
+No listed stand-in still answers Unported.
+
+TS test mappings (each Rust test has its // TS: line):
+convex/boards.test.ts:5 -> boards/tests.rs::edits_arrive_as_ops_and_archived_boards_disappear
+convex/boards.test.ts:24 -> boards/tests.rs::outsiders_cannot_read_or_change_boards
+convex/boards.test.ts:37 -> boards/tests.rs::archived_boards_do_not_crowd_out_active_boards
+convex/boards.test.ts:55 -> boards/tests.rs::malformed_operations_reject_the_whole_batch
+convex/boards.test.ts:69 -> boards/tests.rs::a_resent_operation_is_stored_once
+convex/boards.test.ts:81 -> boards/tests.rs::a_board_keeps_its_starting_document
+convex/boards.test.ts:90 -> boards/tests.rs::history_contains_only_changes_up_to_the_snapshot
+convex/boards.test.ts:109 -> boards/tests.rs::history_drops_a_step_cut_by_its_limit
+convex/folders.test.ts:71 -> boards/tests.rs::a_restricted_folders_boards_are_hidden
+convex/folders.test.ts:147 -> boards/tests.rs::filing_a_board_changes_visibility_and_requires_an_admin
+convex/folders.test.ts:245 -> boards/tests.rs::deleting_a_folder_moves_its_board_up
+convex/folders.test.ts:245 -> tests/folders.rs::deleting_a_folder_moves_what_is_in_it_up_to_its_parent
+convex/folders.security.test.ts:230 -> boards/tests.rs::hidden_and_missing_boards_are_answered_alike
+convex/collab.test.ts:225 -> presence.rs::a_board_presence_pass_names_its_member_and_their_name
+
+Scope notes for those mappings: folders.test.ts:71 ports board visibility, list and
+load only. The channel, issue, doc, search, inbox and agent assertions stay with their
+modules. :147 contains no board operation in the source; its board variant tests the
+same filing boundary, leaving the original issue and folder assertions elsewhere.
+:245 ports the child folder and board move, leaving issue/doc/channel assertions out.
+folders.security.test.ts:230 names board_read, an excluded agent action. Its exact
+agent assertion remains deferred; the test here checks its shared hidden/missing
+boundary via boards:load and boards:update. collab.test.ts:225 is ported in full.
+hub/convex/boards.test.ts: 8 of 8 ported.
+
+Existing Rust tests changed:
+access/tests.rs::an_inbox_item_is_seen_only_while_everything_it_names_is now checks a
+visible board, an archived one, a hidden one and a missing one.
+link_preview/tests.rs::a_preview_is_for_a_board_and_asks_whether_the_caller_may_edit_it
+now expects Board not available for a missing board before any URL is examined.
+tests/folders.rs::filing_several_at_once_skips_what_cannot_go_saying_why now checks
+No such board for a document id, and successful board filing with its stored folder.
+tests/folders.rs::deleting_a_folder_moves_what_is_in_it_up_to_its_parent now includes
+the TS board and expects five moved things, checking the board's new folder.
+No agent_api/tests.rs changes.
+
+Additional tests cover all local refusal messages, batch rollback, snapshot cursor
+ordering, preview metadata, media claim/grant ownership and idempotency, folder
+contents, operation id truncation, board-root purge, sync scopes and wire numbers.
+board_ops/tests.rs checks 209 cases generated directly from TS operations and their
+inverses, comparing JSON text including key order; it also checks replay errors,
+size and nesting guards, and safe ids. Board snapshot and operation JSON parsing
+also accepts nesting beyond serde's default 128, as TS does. tools/board-ops-cases.mjs regenerates the cases.
+
+No existing core function was made public. New crate-visible board helpers are
+readable, can_preview, create_board and update_board (and CreateBoard). No missing
+dependency remains. The ordered replay type is local to board_ops; it does not
+change serde_json map ordering elsewhere. Inherited object properties are retained
+when making inverses, including __proto__. Since the store cannot bind an index
+on its implicit _creationTime, history/ops filter the ordered by_boardId walk
+through the existing access::take helper before taking their limits.
+
+Left as requested: boardComments, inbox's board-comment path, boards in search and
+knowledge/search (KOB-500), deleteForever/archive handlers, all agent API board
+actions, and the agent_api/files.rs board arm (that file is not in this checkout).
+Issue media and its attachment table remain outside this unit.
+
+Side-by-side: boards.mjs passes node --check. Every kept step and owner refusal is
+hand traced in boards.trace.txt. No live side-by-side run is claimed. The upload URL
+is called once and its token/URL is not normalised by lib.mjs. The starter board
+also has a random internal id, returned as key by boards:list, which the harness
+does not normalise. These differences are reported without changing the harness
+or overwriting the starter to hide them. Presence is normalised.
+There were no matching known.json entries to remove and none was added.
+Later scripts do not currently list these board rows; the full analysis is in the
+trace. Their project/folder/channel appear structurally in channels.mjs,
+folders.mjs, projects.mjs and workspaces.mjs workspace snapshots. databases.mjs and
+docs.mjs read their own resources. Search terms do not match these boards.
+
+Files changed (relative to krnl/):
+crates/krnl-api/src/access/reach.rs
+crates/krnl-api/src/access/tests.rs
+crates/krnl-api/src/functions/files_access.rs
+crates/krnl-api/src/functions/folders.rs
+crates/krnl-api/src/functions/link_preview.rs
+crates/krnl-api/src/functions/link_preview/tests.rs
+crates/krnl-api/src/functions/mod.rs
+crates/krnl-api/src/functions/presence.rs
+crates/krnl-api/src/functions/purge.rs
+crates/krnl-core/src/id.rs
+crates/krnl-store/src/schema/mod.rs
+crates/krnl-sync/src/scope.rs
+crates/krnl-api/src/functions/board_ops.rs
+crates/krnl-api/src/functions/board_ops/cases.json
+crates/krnl-api/src/functions/board_ops/tests.rs
+crates/krnl-api/src/functions/boards.rs
+crates/krnl-api/src/functions/boards/tests.rs
+crates/krnl-store/src/schema/boards.rs
+tools/board-ops-cases.mjs
+tools/side-by-side/boards.mjs
+tools/side-by-side/boards.trace.txt
+crates/krnl-api/tests/folders.rs
+tools/side-by-side/boards-report.txt
+
+Verification completed before commit
+
+PASS: cargo fmt --all --check
+PASS: node --check tools/side-by-side/boards.mjs
+PASS: node --check tools/board-ops-cases.mjs
+PASS: git diff --check and git diff --cached --check
+
+Every Rust build/check/test ran through ~/.claude/orchestrate/krnl-app/bin/build-slot,
+with CARGO_TARGET_DIR=/mnt/rog-data/Media/krnl-build/wt-kob-187-boards.
+
+PASS: cargo clippy --workspace --exclude krnl-desktop --all-targets -- -D warnings
+PASS: cargo test -p krnl-api functions::board
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 876 filtered out; finished in 25.48s
+
+PASS: cargo test -p krnl-api --test folders
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.69s
+
+PASS: cargo test -p krnl-api (complete command, all integrations and doc tests)
+test result: ok. 897 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1081.16s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.55s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.60s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.28s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.56s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.30s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.86s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.44s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.35s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+PASS: cargo test -p krnl-sync (complete command)
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.41s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.18s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.29s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.79s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 85.20s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+PASS: cargo test -p krnl-store schema
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 0.00s
+
+The compiler-cache clients stalled before sync compiled. Only this build's cargo
+and cache clients were stopped; the shared cache service was left running.
+Sync and store were then run through build-slot with RUSTC_WRAPPER unset inside
+the slot. Both commands completed with exit 0. No check or test was skipped.
+The earlier intermediate failures were corrected before these passing checks.
+
+Delivery: committed locally on kob-187-boards with the requested Co-Authored-By
+trailer. Not pushed, as the latest instruction requires. No PR was opened.

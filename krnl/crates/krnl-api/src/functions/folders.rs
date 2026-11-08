@@ -7,15 +7,13 @@
 //! into the folders they can see. Only owners and admins restrict a folder, or make a move that
 //! changes who can see something. Who a folder lets in is the access model's (`crate::access`).
 //!
-//! The store has no boards yet (T7's table): filing one is `unported!`, and what a folder holds is
-//! what the store has, each place saying so.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Tracked, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -559,10 +557,9 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
     let issues = filed_in(w, Table::Issues, id(&f), FOLDER_CONTENTS + 1)?;
     let channels = filed_in(w, Table::Channels, id(&f), FOLDER_CONTENTS + 1)?;
     let docs = filed_in(w, Table::Docs, id(&f), FOLDER_CONTENTS + 1)?;
+    let boards = filed_in(w, Table::Boards, id(&f), FOLDER_CONTENTS + 1)?;
     let databases = filed_in(w, Table::Databases, id(&f), FOLDER_CONTENTS + 1)?;
-    // TS: folders.ts:259-271 also moves the folder's boards up. The store has no Boards table yet (T7's),
-    // so none can be filed here to move.
-    if [&issues, &channels, &docs, &databases].iter().any(|rows| rows.len() > FOLDER_CONTENTS) {
+    if [&issues, &channels, &docs, &boards, &databases].iter().any(|rows| rows.len() > FOLDER_CONTENTS) {
         return Err(bad("This folder holds too much to delete at once; move some of it out first"));
     }
     let folder = up.map_or(Value::Null, |p| json!(p));
@@ -576,10 +573,13 @@ pub(crate) fn remove_folder(ctx: &Ctx, w: &Write, me: &Doc, folder_id: &str) -> 
     for d in &docs {
         w.patch(Table::Docs, id(d), fields(json!({ "folderId": folder })))?;
     }
+    for b in &boards {
+        w.patch(Table::Boards, id(b), fields(json!({ "folderId": folder })))?;
+    }
     for d in &databases {
         w.patch(Table::Databases, id(d), fields(json!({ "folderId": folder })))?;
     }
-    moved += issues.len() + channels.len() + docs.len() + databases.len();
+    moved += issues.len() + channels.len() + docs.len() + boards.len() + databases.len();
     w.delete(Table::Folders, id(&f))?;
     Ok(moved)
 }
@@ -619,7 +619,7 @@ fn table_of(kind: ItemKind) -> AppResult<Table> {
         ItemKind::Channel => Table::Channels,
         ItemKind::Issue => Table::Issues,
         ItemKind::Doc => Table::Docs,
-        ItemKind::Board => unported!("folders:file for a board (no Boards table yet)"),
+        ItemKind::Board => Table::Boards,
         ItemKind::Database => Table::Databases,
     })
 }
@@ -889,8 +889,18 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 }));
             }
         }
-        // TS: folders.ts:433 also lists the folder's boards when boards are not none; the store has no Boards
-        // table yet.
+        // TS: folders.ts:433
+        if p.boards != Level::None {
+            for b in listed_in(r, &viewer, Table::Boards, folder_id)? {
+                if !truthy(b.get().get("archived")) {
+                    out.push(b.map(|b| {
+                        let mut o = item("board", &b);
+                        copy(&mut o, &b, &[("title", "name")]);
+                        o
+                    }));
+                }
+            }
+        }
     }
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }

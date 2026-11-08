@@ -319,10 +319,11 @@ impl Access<'_> {
                 return Ok(false);
             }
         }
-        if text(n, "boardId").is_some() {
-            // The store has no boards table until T7 (KOB-187), so the board is never here, and
-            // TS's `if (!b ...) return false` hides the item. T7 replaces this with the board check.
-            return Ok(false);
+        if let Some(bid) = text(n, "boardId") {
+            let Some(board) = self.r.get(Table::Boards, bid)? else { return Ok(false) };
+            if truthy(&board, "archived") || !self.can(&Place::of(&board), Feature::Boards, Level::View)? {
+                return Ok(false);
+            }
         }
         Ok(true)
     }

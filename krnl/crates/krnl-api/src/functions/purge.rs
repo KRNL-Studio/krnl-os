@@ -7,9 +7,9 @@
 //! everything beneath, children before parents, the root last. The tests fail when a table is missing
 //! from the map, and when a link fixes fields its index does not start with.
 //!
-//! Only the core's tables are here. Today's map also has boards, issue media, reviews, sites, GitHub,
+//! Only the core's tables are here. Today's map also has issue media, reviews, sites, GitHub,
 //! releases, what's true?, database forms, templates and imports: each comes into the
-//! map with its table. So there is no board root yet, and the census the confirm dialog reads
+//! map with its table. The census the confirm dialog reads
 //! (`census`) comes with deleteForever.ts's `whatGoes`.
 //!
 //! The core finds a link's rows by the fields it fixes (`Read::scan`), not through the named index;
@@ -32,11 +32,11 @@ use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of};
 use crate::{scheduler, storage};
 
-/// What a purge can start from. TS: lib/purge.ts:22 ROOTS. A board root comes with the boards table
-/// (KOB-187).
+/// What a purge can start from. TS: lib/purge.ts:22 ROOTS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum RootKind {
+    Board,
     Doc,
     Database,
     Row,
@@ -50,7 +50,8 @@ pub(crate) enum RootKind {
 
 impl RootKind {
     #[cfg(test)]
-    pub(crate) const ALL: [RootKind; 9] = [
+    pub(crate) const ALL: [RootKind; 10] = [
+        RootKind::Board,
         RootKind::Doc,
         RootKind::Database,
         RootKind::Row,
@@ -65,6 +66,7 @@ impl RootKind {
     /// The table a root of this kind is a row of.
     pub(crate) fn table(self) -> Table {
         match self {
+            RootKind::Board => Table::Boards,
             RootKind::Doc => Table::Docs,
             RootKind::Database => Table::Databases,
             RootKind::Row => Table::DatabaseRows,
@@ -236,7 +238,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     // The inbox. An item goes with whatever it points at, as well as with the person it was for. Today's
-    // links from a board and a board comment come with boards.
+    // links from a board comment come with the comments table.
     Entry {
         table: Table::Notifications,
         parents: &[
@@ -244,6 +246,7 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Messages, "by_messageId", "messageId"),
             under!(Issues, "by_issueId", "issueId"),
             under!(Docs, "by_docId", "docId"),
+            under!(Boards, "by_boardId", "boardId"),
             under!(Runs, "by_runId", "runId"),
             under!(Channels, "by_channelId", "channelId"),
         ],
@@ -390,6 +393,10 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
         ..ENTRY
     },
+    // TS: lib/purge.ts:426-436. All three export as workspaceRows; media carries its file.
+    Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
+    Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
+    Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
     // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
     Entry {
         table: Table::DatabaseChanges,

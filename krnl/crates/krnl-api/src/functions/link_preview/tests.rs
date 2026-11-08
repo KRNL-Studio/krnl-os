@@ -144,9 +144,9 @@ fn a_preview_is_for_a_board_and_asks_whether_the_caller_may_edit_it() {
     }
     let refused = call(json!({ "boardId": w.ws, "url": "https://example.com" })).unwrap_err();
     assert_eq!(refused.to_string(), "ArgumentValidationError: boardId is not an id of boards");
-    // Whether the caller may edit the board is for boards to say (T7), before any link is looked at.
+    // Board access is checked before any link is looked at.
     for url in ["https://example.com", "http://127.0.0.1", "not a link"] {
         let got = call(json!({ "boardId": A_BOARD, "url": url }));
-        assert!(matches!(got, Err(AppError::Unported("boards:canPreview"))), "{url}: {got:?}");
+        assert_eq!(got.unwrap_err().to_string(), "Board not available", "{url}");
     }
 }

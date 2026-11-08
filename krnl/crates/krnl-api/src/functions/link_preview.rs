@@ -18,8 +18,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use anyhow::anyhow;
-use krnl_core::{unported, AppError, AppResult};
-use krnl_store::Read;
+use krnl_core::{AppError, AppResult, Table};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,7 +27,7 @@ use url::Url;
 use super::args::args;
 use super::js::js_len;
 use super::{Functions, Run};
-use crate::rpc::{ActionCtx, Ctx};
+use crate::rpc::ActionCtx;
 
 pub const FUNCTIONS: Functions = &[("linkPreview:fetchPreview", Run::Action(fetch_preview))];
 
@@ -36,10 +35,6 @@ pub const FUNCTIONS: Functions = &[("linkPreview:fetchPreview", Run::Action(fetc
 const MAX_HTML: usize = 512_000;
 /// The longest link looked at. TS: linkPreview.ts:30
 const MAX_LINK: usize = 2_000;
-/// The boards table's number, until boards are ported (T7) and `Table::Boards` names it.
-/// TS: server/engine/registry.ts:27
-const BOARDS: u32 = 10003;
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FetchArgs {
@@ -55,20 +50,15 @@ fn plain(message: &str) -> AppError {
 /// The preview of the page at `url`, for someone who may edit the board. TS: linkPreview.ts:61
 fn fetch_preview(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let FetchArgs { board_id, url: raw } = args(a)?;
-    if krnl_core::id::table_number_of(&board_id) != Some(BOARDS) {
+    if !krnl_core::id::is_id_of(&board_id, Table::Boards) {
         return Err(AppError::BadArgs("boardId is not an id of boards".into()));
     }
-    if !ctx.query(|ctx, r| can_preview(ctx, r, &board_id))? {
+    if !ctx.query(|ctx, r| super::boards::can_preview(ctx, r, &board_id))? {
         return Err(plain("Board not available"));
     }
     let url = page_url(&raw).map_err(plain)?;
     let html = fetch::page(&url)?;
     Ok(read(&html, &url))
-}
-
-/// boards.ts canPreview: whether the caller may edit the board. Boards come with T7's port.
-fn can_preview(_ctx: &Ctx, _r: &Read, _board_id: &str) -> AppResult<bool> {
-    unported!("boards:canPreview");
 }
 
 /// A link the preview may fetch: http or https, no user or password, the usual port, and a name
