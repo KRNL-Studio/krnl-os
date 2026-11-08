@@ -97,8 +97,13 @@ export default [
   call('doc_move', (s) => ({ id: s.agentDoc2 })),
   call('doc_move', (s) => ({ id: s.agentDoc2, parentId: 'Narwhal rota' })),
   call('doc_move', (s) => ({ id: s.agentDoc, parentId: 'Narwhal handover' })),
+  // A folder of another project is not this page's; one of its own is.
   call('doc_move', (s) => ({ id: s.agentDoc2, parentId: null, folder: 'Agent notes' })),
   call('doc_details', (s) => ({ id: s.agentDoc })),
+  m('folders:create', (s) => ({ projectId: s.agentKnowledge, name: 'Narwhal folder' }), 'agentKnowFolder'),
+  call('doc_move', (s) => ({ id: s.agentDoc2, parentId: null, folder: 'Narwhal folder' })),
+  call('doc_details', (s) => ({ id: s.agentDoc2 })),
+  call('docs', () => ({ project: 'Agent knowledge', folder: 'Narwhal folder' })),
   call('doc_move', (s) => ({ id: s.agentDoc2, parentId: null })),
   call('doc_metadata', (s) => ({ id: s.agentDoc2, supersededBy: 'Narwhal rota', project: 'Agent knowledge' })),
   call('doc_details', (s) => ({ id: s.agentDoc2 })),
