@@ -15,9 +15,8 @@ pub(crate) mod names;
 mod reads;
 mod runner;
 pub(crate) mod shapes;
-mod writes;
-
 mod work;
+mod writes;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};

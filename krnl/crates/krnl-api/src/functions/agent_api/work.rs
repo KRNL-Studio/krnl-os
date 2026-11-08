@@ -1,5 +1,5 @@
 //! The agent API's work queue and runs: hub/convex/agentApi.ts:1954-1963, :2139-2170, :3030-3035.
-//! Queue results keep the run from the verified credential, as the caller supplies it.
+//! A queue result names the run of the verified credential (TS VERIFIED_RUN), never one the call's arguments give.
 
 use krnl_core::access::Visible;
 use krnl_core::id::is_id_of;
