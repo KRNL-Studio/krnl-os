@@ -384,6 +384,35 @@ async fn once_and_the_hold_on_krnld_last_until_a_refused_runs_report_has_gone() 
     assert_eq!((runner.busy(), slow.works.load(Ordering::SeqCst)), (0, 0));
 }
 
+// TS: atlas-runner.mjs cycle's `updateRequested(r.update)` and claim loop's `pendingKit?.pressed`
+// (KOB-246): an Update press the hub reports goes to krnld's own updates, once, and while a
+// release someone pressed Update for waits to go in, no new run is claimed.
+#[tokio::test]
+async fn an_update_press_goes_to_krnlds_updates_once_and_new_runs_wait_while_it_holds_them() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "runner_poll" => Answer::Reply(
+            200,
+            json!({ "result": { "runs": [{ "id": "r1", "agent": "my-tool@dev", "prompt": "p" }], "cancelled": [], "update": 1762500000000.0 } }),
+        ),
+        "run_claim" => won(),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let updates = Arc::new(krnld::update::Updates::new(&device.dir, true));
+    let runner = device.runner(Arc::new(Keeps::default()));
+    runner.set_updates(updates.clone());
+    updates.hold_runs(true);
+    runner.cycle().await.unwrap();
+    assert!(hub.args("run_claim").is_empty(), "new runs wait for the update");
+    // The press was handed over and kept: the same press again is not new.
+    assert!(!updates.requested(1762500000000.0));
+    assert_eq!(std::fs::read_to_string(device.dir.join("update-request")).unwrap(), "1762500000000");
+    updates.hold_runs(false);
+    runner.cycle().await.unwrap();
+    assert_eq!(hub.args("run_claim").len(), 1);
+}
+
 #[tokio::test]
 async fn no_run_is_claimed_while_krnld_is_being_replaced() {
     let hub = one_run_and_a_lost_report().await;

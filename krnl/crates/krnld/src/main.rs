@@ -141,12 +141,25 @@ mod unix {
                 // A service's krnld keeps itself current (its definition names the service); one
                 // started by hand or by a test does not.
                 let exe = this_krnld();
-                let updates = async {
-                    match (a.flag("--name"), &exe) {
-                        (Some(_), Ok(exe)) => {
-                            krnld::update::keep_current(&daemon, &krnld::update::Source::krnl(), exe).await
+                // Its runner's config can turn the scheduled updates off (`"autoUpdate": false`),
+                // and an Update press the runner hears of goes to them (KOB-246).
+                let kept = match (a.flag("--name"), &exe) {
+                    (Some(_), Ok(exe)) => {
+                        let auto = runner.as_ref().is_none_or(|r| r.hub.cfg.auto_update);
+                        let kept = std::sync::Arc::new(krnld::update::Updates::new(&dirs.state, auto));
+                        if let Some(r) = &runner {
+                            r.set_updates(kept.clone());
                         }
-                        _ => std::future::pending().await,
+                        Some((exe, kept))
+                    }
+                    _ => None,
+                };
+                let updates = async {
+                    match &kept {
+                        Some((exe, kept)) => {
+                            krnld::update::keep_current(&daemon, &krnld::update::Source::krnl(), exe, kept).await
+                        }
+                        None => std::future::pending().await,
                     }
                 };
                 // Caught before the runner starts anything, so no signal can end krnld without
