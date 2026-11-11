@@ -12,7 +12,7 @@
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::rusqlite::OptionalExtension;
-use krnl_store::{Doc, Read, Write};
+use krnl_store::{kept_field, Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -236,8 +236,10 @@ fn link_of(r: &Read, project: &Doc) -> AppResult<Option<String>> {
     let found = r
         .conn()
         .query_row(
-            "select id from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1
-             and json_extract(doc, '$.projectId') = ?2 limit 1",
+            &format!(
+                "select id from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 and {} = ?2 limit 1",
+                kept_field("projectId")
+            ),
             [str_of(project, "workspaceId"), id_of(project)],
             |row| row.get(0),
         )
@@ -391,8 +393,8 @@ pub(crate) const WORDS: &[(&str, &str, &str)] = &[
 ];
 
 /// A table's words, one and many, from WORDS.
-fn words(table: Table) -> Option<(&'static str, &'static str)> {
-    WORDS.iter().find(|(name, ..)| *name == table.name()).map(|&(_, one, many)| (one, many))
+fn words(table: &str) -> Option<(&'static str, &'static str)> {
+    WORDS.iter().find(|(name, ..)| *name == table).map(|&(_, one, many)| (one, many))
 }
 
 /// What stays, said plainly. TS: deleteForever.ts:261 STAYS
@@ -490,7 +492,7 @@ fn count_for(r: &Read, t: &Target, limit: i64) -> AppResult<Census> {
         let row = r.get(Table::DatabaseRows, id)?.ok_or_else(|| fail("not_found", "No such row"))?;
         let below = database_descendants(r, str_of(&row, "databaseId"), id)?;
         if !below.is_empty() {
-            counted.add(Table::DatabaseRows, below.len() as i64);
+            counted.add(Table::DatabaseRows.name(), below.len() as i64);
         }
     }
     Ok(counted)
@@ -498,11 +500,11 @@ fn count_for(r: &Read, t: &Target, limit: i64) -> AppResult<Census> {
 
 /// Counts by table, largest first, in words. A table with no words of its own is counted as other records.
 /// TS: deleteForever.ts:340 inWords
-fn in_words(rows: &[(Table, i64)]) -> Vec<Value> {
+fn in_words(rows: &[(&str, i64)]) -> Vec<Value> {
     let mut other = 0;
     let mut goes: Vec<(i64, &str)> = Vec::new();
     for (table, count) in rows {
-        match words(*table) {
+        match words(table) {
             Some((one, many)) => goes.push((*count, if *count == 1 { one } else { many })),
             None => other += count,
         }
@@ -753,8 +755,8 @@ fn what_goes_many(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             continue;
         }
         let counted = count_for(r, &t, left)?;
-        for (table, count) in &counted.rows {
-            rows.add(*table, *count);
+        for &(table, count) in &counted.rows {
+            rows.add(table, count);
             left -= count;
         }
         rows.files += counted.files;

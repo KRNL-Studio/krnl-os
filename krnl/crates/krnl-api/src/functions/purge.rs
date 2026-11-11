@@ -9,8 +9,9 @@
 //!
 //! Only the core's tables are here. Today's map also has GitHub,
 //! releases, what's true?, database forms, templates and imports: each comes into the
-//! map with its table. The census the confirm dialog reads (`census`, for deleteForever.ts's
-//! `whatGoes`) walks the same map, so it counts only the core's tables too.
+//! map with its table. Until then the rows of those tables that krnl-import kept aside go with the row
+//! they hang under (`drop_kept_under`), and the census the confirm dialog reads (`census`, for
+//! deleteForever.ts's `whatGoes`) counts them under their tables' names.
 //!
 //! The core finds a link's rows by the fields it fixes (`Read::scan`), not through the named index;
 //! the index name says which of today's indexes the link walks. The rows come in creation order
@@ -19,9 +20,10 @@
 use std::collections::HashSet;
 
 use krnl_core::id::is_id_of;
+use krnl_core::parents::PARENTS;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{kept_field, Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -571,8 +573,9 @@ pub(crate) fn edges_of(table: Table) -> Vec<(Table, &'static Link)> {
         .collect()
 }
 
+/// A table nothing hangs off: no link of the map, and nothing krnl-import keeps aside.
 fn is_leaf(table: Table) -> bool {
-    edges_of(table).is_empty()
+    edges_of(table).is_empty() && kept_under(table.name()).is_empty()
 }
 
 /// Every table a purge from `table` reaches, itself included. TS: lib/purge.ts:557
@@ -674,9 +677,6 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
     if table == Table::Docs {
         remove_editor_text(w, str_of(row, "_id"))?;
     }
-    if table == Table::Issues {
-        drop_kept_shots(w, row, counts)?;
-    }
     for field in entry(table).map_or(&[][..], |e| e.files) {
         if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
             drop_file(w, id, counts)?;
@@ -685,56 +685,181 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
     Ok(())
 }
 
-/// An issue's screenshots that krnl-import kept aside with their files (`importedRows` issueMedia,
-/// until KOB-181 moves both into storage), going with the issue as its live ones do. A kept file goes
-/// with its last kept claim, as `drop_file` drops a live one: its kept `_storage` row and its bytes.
-fn drop_kept_shots(w: &Write, issue: &Doc, counts: &mut Counts) -> AppResult<()> {
-    let workspace_id = str_of(issue, "workspaceId");
-    let shots: Vec<(String, Option<String>)> = {
-        let mut stmt = w
-            .conn()
-            .prepare_cached(
-                "select id, json_extract(doc, '$.storageId') from importedRows
-                 where tbl = 'issueMedia' and workspaceId = ?1 and json_extract(doc, '$.issueId') = ?2",
-            )
-            .map_err(anyhow::Error::from)?;
-        let found = stmt
-            .query_map(params![workspace_id, str_of(issue, "_id")], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(anyhow::Error::from)?;
-        found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?
-    };
-    for (id, file) in shots {
-        w.conn().execute("delete from importedRows where id = ?1", [&id]).map_err(anyhow::Error::from)?;
-        counts.rows += 1;
-        let Some(file) = file else { continue };
-        let [a, b, c] = super::files_access::MEDIA_TABLES;
-        let claimed: bool = w
-            .conn()
-            .query_row(
-                "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and workspaceId = ?4
-                 and json_extract(doc, '$.storageId') = ?5)",
-                params![a, b, c, workspace_id, file],
-                |row| row.get(0),
-            )
-            .map_err(anyhow::Error::from)?;
-        if claimed {
-            continue;
-        }
-        w.conn()
-            .execute("delete from importedRows where tbl = '_storage' and id = ?1", [&file])
-            .map_err(anyhow::Error::from)?;
-        let size: Option<f64> = w
-            .conn()
-            .query_row("select size from importedFiles where id = ?1", [&file], |row| row.get(0))
-            .optional()
-            .map_err(anyhow::Error::from)?;
-        if let Some(size) = size {
-            w.conn().execute("delete from importedFiles where id = ?1", [&file]).map_err(anyhow::Error::from)?;
-            counts.files += 1;
-            counts.bytes += size;
-        }
+/* ------------------------------------------------------------------ what krnl-import kept aside */
+
+// Rows krnl-import kept aside in `importedRows` (tables the core has no port of yet, media claims and their
+// files until KOB-181, a database's rows until databases:moveIn) would be rows of the workspace today, so
+// they go with the row they hang under, found by krnl-core's `parents`. Each lookup reads one range of a
+// kept field's index (krnl-store's `import/002-kept-fields`), and the queries here write the field as
+// `kept_field` does, or SQLite would not use it. A field with no index (a link of a core table only, such
+// as a page's sub-pages) reads that table's kept rows in the workspace instead, which the importer leaves
+// empty.
+
+/// Whether a link of `parents` from a kept row of `child` is walked down, as this map walks it: not one the
+/// map holds as a reference (a reply's root, a sub-issue's parent, a sub-item's row), nor a parent's hold on
+/// it (a row's page goes with the row, never the row with its page).
+fn followed(child: &str, field: &str) -> bool {
+    let Some(table) = Table::ALL.into_iter().find(|t| t.name() == child) else { return true };
+    let referenced = entry(table).is_some_and(|e| e.references.iter().any(|(f, _)| *f == field));
+    let held = CASCADE
+        .iter()
+        .flat_map(|e| e.parents)
+        .any(|l| matches!(l, Link::Held { parent, held } if *parent == table && *held == field));
+    !referenced && !held
+}
+
+/// The kept tables found under a row of `parent` (by today's name), each with the field that names the parent.
+/// Not a kept database: databases:moveIn drops one whose project has gone, with what it holds, and moves the rest
+/// in, and its copy here may already be in another project (database_move_in.rs). A database's kept rows do go
+/// with it once it is here.
+fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
+    PARENTS
+        .iter()
+        .flat_map(|&(table, links)| links.iter().filter(move |l| l.1 == parent).map(move |&(field, _)| (table, field)))
+        .filter(|&(table, field)| table != Table::Databases.name() && followed(table, field))
+        .collect()
+}
+
+/// The query for the kept rows of `?1` in workspace `?2` whose `field` is `?3`, at most `?4`, each with the
+/// file it claims.
+fn kept_rows_sql(field: &str) -> String {
+    format!(
+        "select id, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 limit ?4",
+        kept_field("storageId"),
+        kept_field(field)
+    )
+}
+
+/// The query for whether a kept media row of workspace `?4` (`?1` to `?3`) still claims file `?5`.
+fn kept_claim_sql() -> String {
+    format!(
+        "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and workspaceId = ?4 and {} = ?5)",
+        kept_field("storageId")
+    )
+}
+
+/// A kept row: its table, its id, the file it claims, and the next kept table under it to look in.
+struct Kept {
+    table: &'static str,
+    id: String,
+    file: Option<String>,
+    edge: usize,
+}
+
+impl Kept {
+    fn cost(&self) -> i64 {
+        1 + i64::from(self.file.is_some())
+    }
+}
+
+fn kept_rows(
+    r: &Read,
+    table: &'static str,
+    field: &str,
+    workspace: &str,
+    parent: &str,
+    take: i64,
+) -> AppResult<Vec<Kept>> {
+    let mut stmt = r.conn().prepare_cached(&kept_rows_sql(field)).map_err(anyhow::Error::from)?;
+    let found = stmt
+        .query_map(params![table, workspace, parent, take.max(0)], |row| {
+            let file: Option<String> = row.get(1)?;
+            Ok(Kept { table, id: row.get(0)?, file: file.filter(|f| !f.is_empty()), edge: 0 })
+        })
+        .map_err(anyhow::Error::from)?;
+    Ok(found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
+}
+
+/// The workspace a row's kept rows are kept under. None for a person, and for a row already gone: its kept
+/// rows went before it did.
+fn workspace_of(frame: &Frame) -> Option<&str> {
+    frame.row.as_ref().map(|row| str_of(row, "workspaceId")).filter(|ws| !ws.is_empty())
+}
+
+/// A kept file goes with its last claim, kept or live, as `drop_file` drops a live one: its kept `_storage`
+/// row and its bytes in `importedFiles`.
+fn drop_kept_file(w: &Write, file: &str, workspace: &str, counts: &mut Counts) -> AppResult<()> {
+    let [a, b, c] = super::files_access::MEDIA_TABLES;
+    let kept: bool = w
+        .conn()
+        .query_row(&kept_claim_sql(), params![a, b, c, workspace, file], |row| row.get(0))
+        .map_err(anyhow::Error::from)?;
+    if kept || claims_of(w, file)?.count > 0 {
+        return Ok(());
+    }
+    w.conn()
+        .execute("delete from importedRows where tbl = '_storage' and id = ?1", [file])
+        .map_err(anyhow::Error::from)?;
+    let size: Option<f64> = w
+        .conn()
+        .query_row("select size from importedFiles where id = ?1", [file], |row| row.get(0))
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    if let Some(size) = size {
+        w.conn().execute("delete from importedFiles where id = ?1", [file]).map_err(anyhow::Error::from)?;
+        counts.files += 1;
+        counts.bytes += size;
     }
     Ok(())
+}
+
+fn drop_kept_row(w: &Write, row: &Kept, workspace: &str, counts: &mut Counts) -> AppResult<()> {
+    w.conn().execute("delete from importedRows where id = ?1", [&row.id]).map_err(anyhow::Error::from)?;
+    counts.rows += 1;
+    match &row.file {
+        Some(file) => drop_kept_file(w, file, workspace, counts),
+        None => Ok(()),
+    }
+}
+
+/// The kept rows under a row that is about to go, and the kept rows under those in turn (a kept release
+/// feed under a kept repository), each with its file. Depth first and within the call's room, as `pass`
+/// walks the live rows. True when none are left.
+fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) -> AppResult<bool> {
+    let Some(workspace) = workspace_of(frame) else { return Ok(true) };
+    let top = Kept { table: frame.table.name(), id: frame.id.clone(), file: None, edge: 0 };
+    let mut open: HashSet<(&str, String)> = HashSet::from([(top.table, top.id.clone())]);
+    let mut stack = vec![top];
+    while let Some(kept) = stack.last() {
+        let Some(&(child, field)) = kept_under(kept.table).get(kept.edge) else {
+            let kept = stack.pop().expect("a kept row");
+            open.remove(&(kept.table, kept.id.clone()));
+            // The row at the bottom is the live one, which `pass` removes.
+            if !stack.is_empty() {
+                if counts.room(batch) < kept.cost() {
+                    return Ok(false);
+                }
+                drop_kept_row(w, &kept, workspace, counts)?;
+            }
+            continue;
+        };
+        if counts.room(batch) < 1 {
+            return Ok(false);
+        }
+        let (parent, last) = (kept.id.clone(), stack.len() - 1);
+        if kept_under(child).is_empty() {
+            let rows = kept_rows(w, child, field, workspace, &parent, (counts.room(batch) / 2).clamp(1, READ_BATCH))?;
+            if rows.is_empty() {
+                stack[last].edge += 1;
+            }
+            for row in &rows {
+                if counts.room(batch) < row.cost() {
+                    return Ok(false);
+                }
+                drop_kept_row(w, row, workspace, counts)?;
+            }
+        } else {
+            let rows = kept_rows(w, child, field, workspace, &parent, stack.len() as i64 + 1)?;
+            match rows.into_iter().find(|row| !open.contains(&(child, row.id.clone()))) {
+                Some(next) => {
+                    open.insert((child, next.id.clone()));
+                    stack.push(next);
+                }
+                None => stack[last].edge += 1,
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Files recorded against a workspace that no media row claims: uploaded and never attached. They are
@@ -802,7 +927,10 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
     while let Some(frame) = stack.last() {
         let below = edges_of(frame.table);
         if frame.edge >= below.len() {
-            // Everything beneath is gone: the row goes too.
+            // Everything beneath is gone: what was kept aside under the row goes, and then the row.
+            if !drop_kept_under(w, frame, counts, batch)? {
+                return Ok(false);
+            }
             if counts.room(batch) < cost(frame.table) {
                 return Ok(false);
             }
@@ -878,8 +1006,9 @@ const CENSUS_PAGES: usize = 10;
 /// TS: lib/purge.ts:721 Census
 #[derive(Debug, Default)]
 pub(crate) struct Census {
-    /// Rows beneath the root, the root itself left out, by table, in the order each table was first met.
-    pub rows: Vec<(Table, i64)>,
+    /// Rows beneath the root, the root itself left out, by table name, in the order each table was first met.
+    /// What krnl-import kept aside is counted under its table's name, as today's backend counts the live row.
+    pub rows: Vec<(&'static str, i64)>,
     /// Stored files those rows hold. One another row still claims stays, so this is the most that goes.
     pub files: i64,
     /// The census stopped at CENSUS_ROWS, so there is at least this much.
@@ -890,7 +1019,7 @@ pub(crate) struct Census {
 
 impl Census {
     /// `rows[table] = (rows[table] ?? 0) + n`: a table met again keeps its place.
-    pub(crate) fn add(&mut self, table: Table, n: i64) {
+    pub(crate) fn add(&mut self, table: &'static str, n: i64) {
         match self.rows.iter_mut().find(|(t, _)| *t == table) {
             Some((_, count)) => *count += n,
             None => self.rows.push((table, n)),
@@ -905,7 +1034,7 @@ pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
     let mut out = Census::default();
     let root_table = root.kind.table();
     let Some(top) = r.get(root_table, &root.id)? else { return Ok(out) };
-    let mut seen: HashSet<(Table, String)> = HashSet::from([(root_table, root.id.clone())]);
+    let mut seen: HashSet<(&str, String)> = HashSet::from([(root_table.name(), root.id.clone())]);
     let mut files: HashSet<String> = HashSet::new();
     let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: Some(top), edge: 0 }];
     let mut read = 0;
@@ -921,7 +1050,7 @@ pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
                 Link::Under { eq, .. } => children(r, child, eq, &frame, limit - read + 1)?,
             };
             for row in found {
-                let key = (child, id_of(&row));
+                let key = (child.name(), id_of(&row));
                 if seen.contains(&key) {
                     continue;
                 }
@@ -932,7 +1061,7 @@ pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
                 }
                 read += 1;
                 seen.insert(key);
-                out.add(child, 1);
+                out.add(child.name(), 1);
                 for field in entry(child).map_or(&[][..], |e| e.files) {
                     if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
                         files.insert(id.to_owned());
@@ -946,9 +1075,49 @@ pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
                 }
             }
         }
+        if !count_kept(r, &frame, &mut out, &mut seen, &mut files, &mut read, limit)? {
+            out.more = true;
+            out.files = files.len() as i64;
+            return Ok(out);
+        }
     }
     out.files = files.len() as i64;
     Ok(out)
+}
+
+/// Counts the kept rows under a row, and the files they claim, as `drop_kept_under` would take them. False
+/// when the census reached its limit first.
+fn count_kept(
+    r: &Read,
+    frame: &Frame,
+    out: &mut Census,
+    seen: &mut HashSet<(&'static str, String)>,
+    files: &mut HashSet<String>,
+    read: &mut i64,
+    limit: i64,
+) -> AppResult<bool> {
+    let Some(workspace) = workspace_of(frame) else { return Ok(true) };
+    let mut stack = vec![(frame.table.name(), frame.id.clone())];
+    while let Some((table, id)) = stack.pop() {
+        for (child, field) in kept_under(table) {
+            for kept in kept_rows(r, child, field, workspace, &id, limit - *read + 1)? {
+                if seen.contains(&(child, kept.id.clone())) {
+                    continue;
+                }
+                if *read >= limit {
+                    return Ok(false);
+                }
+                *read += 1;
+                out.add(child, 1);
+                files.extend(kept.file);
+                if !kept_under(child).is_empty() {
+                    stack.push((child, kept.id.clone()));
+                }
+                seen.insert((child, kept.id));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /* ------------------------------------------------------------------ what a purge refuses */

@@ -967,11 +967,9 @@ fn every_table_is_named_in_todays_words_and_each_the_core_has_is_said_so() {
         super::WORDS.iter().map(|&(t, one, many)| (t.to_owned(), one.to_owned(), many.to_owned())).collect();
     assert_eq!(ours, todays_words());
     for &(name, one, many) in super::WORDS {
-        if let Some(table) = Table::ALL.into_iter().find(|t| t.name() == name) {
-            assert_eq!(super::words(table), Some((one, many)), "{name}");
-        }
+        assert_eq!(super::words(name), Some((one, many)), "{name}");
     }
-    let named: Vec<&str> = Table::ALL.into_iter().filter(|t| super::words(*t).is_some()).map(Table::name).collect();
+    let named: Vec<&str> = Table::ALL.into_iter().map(Table::name).filter(|t| super::words(t).is_some()).collect();
     assert!(named.contains(&"sites") && named.contains(&"pins"), "{named:?}");
 }
 
@@ -990,4 +988,257 @@ fn a_projects_site_and_its_pins_are_said_in_words() {
     assert!(goes.contains(&json!({ "count": 2, "words": "pins" })), "{goes:?}");
     assert!(goes.contains(&json!({ "count": 1, "words": "site" })), "{goes:?}");
     assert!(!goes.iter().any(|g| g["words"].as_str().unwrap().starts_with("other record")), "{goes:?}");
+}
+
+/* ------------------------------------------------------------------ what krnl-import kept aside */
+
+impl Fx {
+    /// Rows written straight into `importedRows` of workspace `ws`, as krnl-import keeps them aside: (id, table, doc).
+    fn keep(&self, ws: &str, rows: &[(&str, &str, Value)]) {
+        use krnl_store::rusqlite::params;
+        self.w
+            .app
+            .store
+            .write(|tx| {
+                for (id, tbl, doc) in rows {
+                    tx.conn().execute(
+                        "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, 1.0, ?3, ?4)",
+                        params![id, tbl, doc.to_string(), ws],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Files kept as krnl-import keeps one: its `_storage` row in `importedRows`, beside its bytes in `importedFiles`.
+    fn keep_files(&self, ws: &str, ids: &[String]) {
+        use krnl_store::rusqlite::params;
+        self.w
+            .app
+            .store
+            .write(|tx| {
+                for id in ids {
+                    tx.conn().execute(
+                        "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, '_storage', 1.0, '{}', ?2)",
+                        params![id, ws],
+                    )?;
+                    tx.conn().execute(
+                        "insert into importedFiles (id, workspaceId, contentType, size, sha256, content)
+                         values (?1, ?2, 'image/png', 3, '', x'010203')",
+                        params![id, ws],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The ids left in `importedRows` and in `importedFiles`, each sorted.
+    fn kept_ids(&self) -> (Vec<String>, Vec<String>) {
+        let ids = |sql: &str| -> Vec<String> {
+            self.w
+                .app
+                .store
+                .read(|r| {
+                    let mut stmt = r.conn().prepare(sql)?;
+                    let ids = stmt.query_map([], |row| row.get(0))?;
+                    Ok(ids.collect::<Result<Vec<String>, _>>()?)
+                })
+                .unwrap()
+        };
+        (ids("select id from importedRows order by id"), ids("select id from importedFiles order by id"))
+    }
+}
+
+fn names(ids: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    out.sort();
+    out
+}
+
+/// What a preview counts as other records.
+fn other_records(preview: &Value) -> i64 {
+    goes(preview)
+        .iter()
+        .find(|g| g["words"].as_str().unwrap().starts_with("other record"))
+        .map_or(0, |g| g["count"].as_i64().unwrap())
+}
+
+// TS: none (today's backend has these rows in their own tables, and lib/purge.ts:106 `cascade` takes them with the
+// page). An imported page goes for good with what krnl-import kept aside for it: its pictures' claims with their
+// files, and the editor's copy of its text. Another page's, and another workspace's, stay.
+#[test]
+fn a_page_goes_for_good_with_its_kept_pictures_and_editor_text() {
+    let x = Fx::new("df-kept-page");
+    let page = x.doc(&x.rohit, "Imported", None);
+    let other = x.doc(&x.rohit, "Other", None);
+    let ws = x.s.ws.as_str();
+    x.keep(
+        ws,
+        &[
+            ("media-1", "docMedia", json!({ "workspaceId": ws, "docId": page, "storageId": "file-1" })),
+            ("snapshot-1", "prosemirrorSync/snapshots", json!({ "id": page, "version": 1, "content": "{}" })),
+            ("delta-1", "prosemirrorSync/deltas", json!({ "id": page, "version": 2, "clientId": "c", "steps": [] })),
+            ("media-2", "docMedia", json!({ "workspaceId": ws, "docId": other, "storageId": "file-2" })),
+        ],
+    );
+    x.keep(
+        "elsewhere",
+        &[("media-3", "docMedia", json!({ "workspaceId": "elsewhere", "docId": page, "storageId": "file-3" }))],
+    );
+    x.keep_files(ws, &names(&["file-1", "file-2"]));
+    x.keep_files("elsewhere", &names(&["file-3"]));
+
+    let preview = x.what_goes(&x.rohit, "doc", &page);
+    assert_eq!(other_records(&preview), 3, "{preview}");
+    assert_eq!(preview["files"], 1);
+    x.remove(&x.rohit, "doc", &page, "Imported").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Docs, &page));
+    let left = names(&["file-2", "file-3", "media-2", "media-3"]);
+    assert_eq!(x.kept_ids(), (left, names(&["file-2", "file-3"])));
+}
+
+// TS: none, as above. A board's kept pictures and comments go with it, and are said as today's dialog says them: the
+// comments in words, the pictures as other records.
+#[test]
+fn a_board_goes_for_good_with_its_kept_pictures_and_comments() {
+    let x = Fx::new("df-kept-board");
+    let new_board = |name: &str| {
+        x.made(&x.rohit, "boards:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": name }))
+    };
+    let (board, other) = (new_board("Launch map"), new_board("Other map"));
+    let ws = x.s.ws.as_str();
+    x.keep(
+        ws,
+        &[
+            ("media-1", "boardMedia", json!({ "workspaceId": ws, "boardId": board, "storageId": "file-1" })),
+            ("comment-1", "boardComments", json!({ "workspaceId": ws, "boardId": board, "body": "Move this" })),
+            ("comment-2", "boardComments", json!({ "workspaceId": ws, "boardId": board, "body": "Done" })),
+            ("comment-3", "boardComments", json!({ "workspaceId": ws, "boardId": other, "body": "Stays" })),
+        ],
+    );
+    x.keep_files(ws, &names(&["file-1"]));
+
+    let preview = x.what_goes(&x.rohit, "board", &board);
+    assert!(goes(&preview).contains(&json!({ "count": 2, "words": "comments" })), "{preview}");
+    assert_eq!(other_records(&preview), 1, "{preview}");
+    assert_eq!(preview["files"], 1);
+    x.remove(&x.rohit, "board", &board, "Launch map").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Boards, &board));
+    assert_eq!(x.kept_ids(), (names(&["comment-3"]), Vec::new()));
+}
+
+// TS: none, as above. A project's kept GitHub repository goes with it, and the release feeds under that repository
+// with it, one of them found only through the repository. Another project's stay.
+#[test]
+fn a_project_goes_for_good_with_its_kept_repository_and_the_feeds_under_it() {
+    let x = Fx::new("df-kept-project");
+    let ridge = x.w.project(&x.s, "Ridge");
+    x.archive_project(&x.vale);
+    let before = x.what_goes(&x.rohit, "project", &x.vale);
+    let ws = x.s.ws.as_str();
+    x.keep(
+        ws,
+        &[
+            ("repo-1", "githubRepos", json!({ "workspaceId": ws, "projectId": x.vale, "name": "vale" })),
+            ("feed-1", "releaseFeeds", json!({ "workspaceId": ws, "projectId": x.vale, "githubRepoId": "repo-1" })),
+            ("feed-2", "releaseFeeds", json!({ "workspaceId": ws, "githubRepoId": "repo-1" })),
+            ("repo-2", "githubRepos", json!({ "workspaceId": ws, "projectId": ridge, "name": "ridge" })),
+            ("feed-3", "releaseFeeds", json!({ "workspaceId": ws, "projectId": ridge, "githubRepoId": "repo-2" })),
+        ],
+    );
+
+    let preview = x.what_goes(&x.rohit, "project", &x.vale);
+    assert!(goes(&preview).contains(&json!({ "count": 1, "words": "GitHub repository link" })), "{preview}");
+    assert_eq!(other_records(&preview), other_records(&before) + 2, "{preview}");
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Projects, &x.vale));
+    assert_eq!(x.kept_ids(), (names(&["feed-3", "repo-2"]), Vec::new()));
+}
+
+// TS: hub/convex/lib/purge.ts:650 pass, its batch: kept rows and their files count against the same call's worth as
+// live ones. An issue with more kept screenshots than one call takes is not done after it, and the next steps take the
+// rest.
+#[test]
+fn an_issue_with_more_kept_screenshots_than_one_call_takes_goes_in_steps() {
+    let x = Fx::new("df-kept-shots");
+    let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Crowded" }));
+    let (id, key) = (issue["id"].as_str().unwrap().to_owned(), issue["key"].as_str().unwrap().to_owned());
+    let n = PURGE_BATCH * 6 / 10;
+    let ws = x.s.ws.as_str();
+    let shots: Vec<(String, Value)> = (0..n)
+        .map(|i| {
+            (format!("shot-{i:03}"), json!({ "workspaceId": ws, "issueId": id, "storageId": format!("file-{i:03}") }))
+        })
+        .collect();
+    let rows: Vec<(&str, &str, Value)> =
+        shots.iter().map(|(sid, doc)| (sid.as_str(), "issueMedia", doc.clone())).collect();
+    x.keep(ws, &rows);
+    let files: Vec<String> = (0..n).map(|i| format!("file-{i:03}")).collect();
+    x.keep_files(ws, &files);
+
+    let preview = x.what_goes(&x.rohit, "issue", &id);
+    assert_eq!(other_records(&preview), n, "{preview}");
+    assert_eq!(preview["files"], n);
+    assert_eq!(x.remove(&x.rohit, "issue", &id, &key).unwrap(), json!({ "done": false }));
+    assert!(!x.gone(Table::Issues, &id));
+    let (rows_left, files_left) = x.kept_ids();
+    let shots_left = rows_left.iter().filter(|r| r.starts_with("shot-")).count() as i64;
+    let taken = (n - shots_left) + (n - files_left.len() as i64);
+    println!("the first call took {} kept screenshots and {} files", n - shots_left, n - files_left.len() as i64);
+    assert!(taken > 0 && taken <= PURGE_BATCH, "{taken}");
+    x.settle();
+    assert!(x.gone(Table::Issues, &id));
+    assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
+}
+
+// TS: hub/convex/lib/purge.ts:606 dropFile, for a kept file: it goes with the last kept claim on it, not the first.
+#[test]
+fn a_kept_file_two_kept_screenshots_share_goes_only_with_the_second() {
+    let x = Fx::new("df-kept-shared");
+    let issue = |title: &str| {
+        let made = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": title }));
+        (made["id"].as_str().unwrap().to_owned(), made["key"].as_str().unwrap().to_owned())
+    };
+    let ((one, one_key), (two, two_key)) = (issue("One"), issue("Two"));
+    let ws = x.s.ws.as_str();
+    x.keep(
+        ws,
+        &[
+            ("shot-1", "issueMedia", json!({ "workspaceId": ws, "issueId": one, "storageId": "shared" })),
+            ("shot-2", "issueMedia", json!({ "workspaceId": ws, "issueId": two, "storageId": "shared" })),
+        ],
+    );
+    x.keep_files(ws, &names(&["shared"]));
+    x.remove(&x.rohit, "issue", &one, &one_key).unwrap();
+    assert_eq!(x.kept_ids(), (names(&["shared", "shot-2"]), names(&["shared"])));
+    x.remove(&x.rohit, "issue", &two, &two_key).unwrap();
+    assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
+}
+
+// TS: none, as above. A database here goes for good with what is still kept aside under it: a form (the core has no
+// forms yet) and a row an earlier import kept that databases:moveIn has not moved in.
+#[test]
+fn a_database_goes_for_good_with_its_kept_form_and_rows() {
+    let x = Fx::new("df-kept-database");
+    let database =
+        x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Venues" }));
+    let ws = x.s.ws.as_str();
+    x.keep(
+        ws,
+        &[
+            ("form-1", "databaseForms", json!({ "workspaceId": ws, "databaseId": database, "name": "Suggest one" })),
+            ("row-1", "databaseRows", json!({ "workspaceId": ws, "databaseId": database, "values": {} })),
+        ],
+    );
+    let preview = x.what_goes(&x.rohit, "database", &database);
+    assert!(goes(&preview).contains(&json!({ "count": 1, "words": "form" })), "{preview}");
+    x.remove(&x.rohit, "database", &database, "Venues").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Databases, &database));
+    assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
 }

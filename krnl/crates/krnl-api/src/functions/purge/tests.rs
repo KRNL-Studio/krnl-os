@@ -1305,3 +1305,32 @@ fn the_map_is_in_todays_order() {
     let ours: Vec<&str> = CASCADE.iter().map(|e| e.table.name()).collect();
     assert_eq!(ours, todays);
 }
+
+// The sweep of what krnl-import kept aside finds kept rows by their parent, and asks whether a kept file is still
+// claimed, each through one range of a kept field's index (krnl-store's import/002-kept-fields), not by reading every
+// kept row of the workspace. A field with no index, which only the core's own tables have, reads that table's kept
+// rows in the workspace.
+#[test]
+fn kept_rows_are_found_through_their_fields_indexes() {
+    let w = World::new("purge-kept-plans");
+    let plans = w
+        .app
+        .store
+        .read(|r| {
+            let explain = |sql: String, values: &[&dyn krnl_store::rusqlite::ToSql]| -> AppResult<String> {
+                let mut stmt = r.conn().prepare(&format!("explain query plan {sql}")).map_err(anyhow::Error::from)?;
+                let rows = stmt.query_map(values, |row| row.get::<_, String>(3)).map_err(anyhow::Error::from)?;
+                Ok(rows.collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::from)?.join("; "))
+            };
+            Ok([
+                explain(kept_rows_sql("docId"), params!["docMedia", "w", "d", 10])?,
+                explain(kept_claim_sql(), params!["docMedia", "boardMedia", "issueMedia", "w", "f"])?,
+                explain(kept_rows_sql("parentId"), params!["docs", "w", "d", 10])?,
+            ])
+        })
+        .unwrap();
+    println!("{plans:#?}");
+    assert!(plans[0].contains("USING INDEX importedRows_by_docId"), "{}", plans[0]);
+    assert!(plans[1].contains("USING INDEX importedRows_by_storageId"), "{}", plans[1]);
+    assert!(plans[2].contains("USING INDEX importedRows_by_tbl"), "{}", plans[2]);
+}
