@@ -39,7 +39,7 @@ fn id(d: &Doc) -> &str {
 }
 
 // TS: hub/convex/agentApi.ts:113 (newText)
-fn new_text<'a>(a: &'a Args, k: &str, max: usize, kept: fn(&str) -> &str) -> AppResult<Option<&'a str>> {
+pub(super) fn new_text<'a>(a: &'a Args, k: &str, max: usize, kept: fn(&str) -> &str) -> AppResult<Option<&'a str>> {
     match a.get(k) {
         None => Ok(None),
         Some(Value::String(x)) => {
