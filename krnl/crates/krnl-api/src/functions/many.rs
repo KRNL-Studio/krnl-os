@@ -32,7 +32,10 @@ pub(crate) fn each_once(
             // An empty reason is no reason, as `if (reason)` reads it.
             Ok(Some(reason)) if !reason.is_empty() => skipped.push(json!({ "id": id, "reason": reason })),
             Ok(_) => done += 1,
-            Err(AppError::App { message, .. }) => skipped.push(json!({ "id": id, "reason": message })),
+            // Any refusal (`ConvexError`), with data or without, in its own words.
+            Err(AppError::App { message, .. } | AppError::AppWithData { message, .. }) => {
+                skipped.push(json!({ "id": id, "reason": message }))
+            }
             Err(e) => return Err(e),
         }
     }
@@ -72,6 +75,21 @@ mod tests {
         let many: Vec<String> = (0..=MANY_MAX).map(|i| i.to_string()).collect();
         let e = each_once(&many, "runs", |_| panic!("nothing is done")).unwrap_err();
         assert_eq!(e.to_string(), "ids: change at most 100 runs at once, not 101");
+    }
+
+    // TS: hub/convex/lib/many.ts:25, which skips any ConvexError, data and all.
+    #[test]
+    fn a_refusal_with_data_is_skipped_in_its_own_words_too() {
+        let out = each_once(&ids(&["a", "b"]), "docs", |id| match id {
+            "a" => Err(AppError::AppWithData {
+                code: "conflict",
+                message: "Changed since".into(),
+                data: vec![("revision", json!(2))],
+            }),
+            _ => Ok(None),
+        })
+        .unwrap();
+        assert_eq!(out, json!({ "done": 1, "skipped": [{ "id": "a", "reason": "Changed since" }] }));
     }
 
     #[test]

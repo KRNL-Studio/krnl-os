@@ -1,0 +1,147 @@
+//! hub/convex/archive.ts: archiving and restoring several things at once (KOB-146): pages, boards, channels
+//! and projects, from a list or an archive view. Each goes as it would alone, by its own rule; one that
+//! cannot is skipped, saying why.
+
+use krnl_core::{AppResult, Table};
+use krnl_store::{Doc, Write};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::args::{args, id_arg};
+use super::boards::update_board;
+use super::channels::archive_channel;
+use super::docs::{update_doc, DocChange};
+use super::js::truthy;
+use super::many::each_once;
+use super::projects::{update_project_for, ProjectPatch, Status};
+use super::{str_of, Functions, Run};
+use crate::access::require_member;
+use crate::rpc::Ctx;
+
+pub const FUNCTIONS: Functions = &[("archive:setMany", Run::Mutation(set_many))];
+
+/// What can be archived several at a time. TS: archive.ts:16 archivable
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Archivable {
+    Doc(String),
+    Database(String),
+    Board(String),
+    Channel(String),
+    Project(String),
+}
+
+impl Archivable {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Archivable::Doc(id)
+            | Archivable::Database(id)
+            | Archivable::Board(id)
+            | Archivable::Channel(id)
+            | Archivable::Project(id) => id,
+        }
+    }
+
+    /// The table its id is of, for `v.id(table)`.
+    pub(crate) fn table(&self) -> Table {
+        match self {
+            Archivable::Doc(_) => Table::Docs,
+            Archivable::Database(_) => Table::Databases,
+            Archivable::Board(_) => Table::Boards,
+            Archivable::Channel(_) => Table::Channels,
+            Archivable::Project(_) => Table::Projects,
+        }
+    }
+}
+
+const GONE: &str = "it has gone, or you cannot see it";
+
+/// A row of `me`'s workspace, or None.
+fn ours(w: &Write, table: Table, id: &str, me: &Doc) -> AppResult<Option<Doc>> {
+    Ok(w.get(table, id)?.filter(|row| row.get("workspaceId") == me.get("workspaceId")))
+}
+
+/// TS: archive.ts:27 archiveOne
+fn archive_one(ctx: &Ctx, w: &Write, me: &Doc, t: &Archivable, archived: bool) -> AppResult<Option<String>> {
+    let already = if archived { "it is archived already" } else { "it is not archived" };
+    let skip = |why: &str| Ok(Some(why.to_owned()));
+    match t {
+        Archivable::Doc(id) => {
+            let Some(doc) = ours(w, Table::Docs, id, me)? else { return skip(GONE) };
+            if doc.get("archived") == Some(&Value::Bool(archived)) {
+                return skip(already);
+            }
+            update_doc(ctx, w, me, &doc, DocChange { archived: Some(archived), ..Default::default() })?;
+        }
+        Archivable::Database(_) => return skip("a database is not archived: delete it forever instead"),
+        Archivable::Board(id) => {
+            let Some(board) = ours(w, Table::Boards, id, me)? else { return skip(GONE) };
+            if board.get("archived") == Some(&Value::Bool(archived)) {
+                return skip(already);
+            }
+            update_board(ctx, w, me, &board, None, Some(archived))?;
+        }
+        Archivable::Channel(id) => {
+            let Some(channel) = ours(w, Table::Channels, id, me)? else { return skip(GONE) };
+            if truthy(channel.get("archivedAt")) == archived {
+                return skip(already);
+            }
+            archive_channel(ctx, w, me, &channel, archived)?;
+        }
+        Archivable::Project(id) => {
+            let Some(project) = ours(w, Table::Projects, id, me)? else { return skip(GONE) };
+            if (str_of(&project, "status") == "archived") == archived {
+                return skip(already);
+            }
+            let status = if archived { Status::Archived } else { Status::Active };
+            update_project_for(ctx, w, me, &project, ProjectPatch { status: Some(status), ..Default::default() })?;
+        }
+    }
+    Ok(None)
+}
+
+/// Each target once, by its own rule. One id named twice goes once, as the kind it was last named with.
+/// TS: archive.ts:63 archiveManyFor
+pub(crate) fn archive_many_for(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    targets: Vec<Archivable>,
+    archived: bool,
+) -> AppResult<Value> {
+    let mut by_id: Vec<Archivable> = Vec::new();
+    for t in targets {
+        match by_id.iter_mut().find(|x| x.id() == t.id()) {
+            Some(x) => *x = t,
+            None => by_id.push(t),
+        }
+    }
+    let ids: Vec<String> = by_id.iter().map(|t| t.id().to_owned()).collect();
+    each_once(&ids, "things", |id| {
+        let t = by_id.iter().find(|t| t.id() == id).expect("each id is a target's");
+        archive_one(ctx, w, me, t, archived)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetManyArgs {
+    workspace_id: String,
+    targets: Vec<Archivable>,
+    archived: bool,
+}
+
+/// Archive several pages, boards, channels or projects, or restore them, with archived false.
+/// TS: archive.ts:69 setMany
+fn set_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let SetManyArgs { workspace_id, targets, archived } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    for t in &targets {
+        id_arg(t.id(), t.table(), "targets.id")?;
+    }
+    let me = require_member(ctx, w, &workspace_id)?;
+    archive_many_for(ctx, w, &me, targets, archived)
+}
+
+#[cfg(test)]
+mod tests;
