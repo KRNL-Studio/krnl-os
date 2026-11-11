@@ -15,6 +15,9 @@ mod bulk;
 mod caller;
 mod checklist;
 mod databases;
+mod devmode;
+#[cfg(test)]
+mod devmode_tests;
 mod files;
 mod filing;
 mod history;
@@ -199,6 +202,9 @@ fn action_of(name: &str) -> Option<Action> {
         "member_access" => Action::Write(admin::member_access),
         "member_remove" => Action::Write(admin::member_remove),
         "workspace_update" => Action::Write(admin::workspace_update),
+        "devmode_sites" => Action::Read(devmode::devmode_sites),
+        "devmode_site_save" => Action::Write(devmode::devmode_site_save),
+        "devmode_site_remove" => Action::Write(devmode::devmode_site_remove),
         "folders" => Action::Read(reads::folders),
         "folder_add" => Action::Write(organise::folder_add),
         "folder_update" => Action::Write(organise::folder_update),

@@ -25,7 +25,10 @@ impl Scope {
     pub fn of(table: Table) -> Option<Scope> {
         match table {
             Table::Boards | Table::BoardOps | Table::BoardMedia => Some(Scope::Boards),
-            Table::Issues
+            Table::Sites
+            | Table::Pins
+            | Table::IssueMedia
+            | Table::Issues
             | Table::Reviews
             | Table::IssueActivity
             | Table::IssueDescriptions
@@ -77,6 +80,7 @@ impl Scope {
             | Table::Notifications
             | Table::Pairings
             | Table::RetiredKeys
+            | Table::SiteConnections
             | Table::ScheduledFunctions => None,
             // A person's own transcripts, private to the `userId` each row names. Every member's
             // device opens the workspace's scopes, so these stay on the device until a scope of
@@ -108,6 +112,14 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_mode_content_follows_issues_and_connections_stay_off_sync() {
+        for table in [Table::Sites, Table::Pins, Table::IssueMedia] {
+            assert_eq!(Scope::of(table), Some(Scope::Issues));
+        }
+        assert_eq!(Scope::of(Table::SiteConnections), None);
+    }
 
     /// A table whose rows stay on their device (krnl-store never logs their changes) is in no scope,
     /// so sync never seals or takes one: who a device signs in as, and what it has scheduled.
