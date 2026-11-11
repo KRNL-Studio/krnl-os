@@ -888,3 +888,56 @@ fn someone_outside_the_workspace_is_told_nothing_and_deletes_nothing() {
     assert_eq!(x.remove(&out, "doc", &doc, "Ours").unwrap_err().to_string(), "You are not in this workspace");
     assert!(!x.gone(Table::Docs, &doc));
 }
+
+/* ------------------------------------------------------------------ what goes, in words */
+
+/// The WORDS list in hub/convex/deleteForever.ts, read from the file: (table, one, many), in its order.
+fn todays_words() -> Vec<(String, String, String)> {
+    let source =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/convex/deleteForever.ts")).unwrap();
+    let start = source.find("const WORDS").expect("deleteForever.ts has WORDS");
+    let block = &source[start..];
+    let block = &block[..block.find("\n};").expect("WORDS ends")];
+    block
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let (name, rest) = line.trim().split_once(": [").unwrap_or_else(|| panic!("a WORDS line: {line}"));
+            let quoted: Vec<&str> = rest.split('\'').collect();
+            (name.to_owned(), quoted[1].to_owned(), quoted[3].to_owned())
+        })
+        .collect()
+}
+
+// TS: hub/convex/deleteForever.ts:212 WORDS. The list here is today's, read from the file itself rather than from a
+// second copy, so a word or a table name that drifts fails here.
+#[test]
+fn every_table_is_named_in_todays_words_and_each_the_core_has_is_said_so() {
+    let ours: Vec<(String, String, String)> =
+        super::WORDS.iter().map(|&(t, one, many)| (t.to_owned(), one.to_owned(), many.to_owned())).collect();
+    assert_eq!(ours, todays_words());
+    for &(name, one, many) in super::WORDS {
+        if let Some(table) = Table::ALL.into_iter().find(|t| t.name() == name) {
+            assert_eq!(super::words(table), Some((one, many)), "{name}");
+        }
+    }
+    let named: Vec<&str> = Table::ALL.into_iter().filter(|t| super::words(*t).is_some()).map(Table::name).collect();
+    assert!(named.contains(&"sites") && named.contains(&"pins"), "{named:?}");
+}
+
+// TS: hub/convex/deleteForever.ts:212, the pins and sites lines: a project's site, and the pins under it, are said
+// in words, not counted as other records.
+#[test]
+fn a_projects_site_and_its_pins_are_said_in_words() {
+    let x = Fx::new("df-sites-pins");
+    let site = x.w.put(Table::Sites, json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Vale app" }));
+    for route in ["/", "/pricing"] {
+        x.w.put(Table::Pins, json!({ "workspaceId": x.s.ws, "siteId": site, "route": route }));
+    }
+    x.archive_project(&x.vale);
+    let goes = x.what_goes(&x.rohit, "project", &x.vale)["goes"].clone();
+    let goes = goes.as_array().unwrap();
+    assert!(goes.contains(&json!({ "count": 2, "words": "pins" })), "{goes:?}");
+    assert!(goes.contains(&json!({ "count": 1, "words": "site" })), "{goes:?}");
+    assert!(!goes.iter().any(|g| g["words"].as_str().unwrap().starts_with("other record")), "{goes:?}");
+}

@@ -348,30 +348,37 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
     Ok(())
 }
 
-/// How a table's rows are named in "what goes". A table with no words here is counted as other records.
-/// TS: deleteForever.ts:212 WORDS. Today's words for boardComments (comment, comments), databaseForms
-/// (form, forms), pins (pin, pins), sites (site, sites), githubRepos (GitHub repository link, ...),
-/// githubLinks (GitHub pull request link, ...) and changelogEntries (changelog entry, changelog entries)
-/// come with those tables, which the core does not have yet; until then no census counts their rows.
+/// How a table's rows are named in "what goes": today's words, by table name, in their order, the tables the core
+/// does not have yet included, so a table that lands is named without an edit here. A table with no words is
+/// counted as other records. TS: deleteForever.ts:212 WORDS (its tests read that list and compare).
+pub(crate) const WORDS: &[(&str, &str, &str)] = &[
+    ("docs", "page", "pages"),
+    ("docRevisions", "revision", "revisions"),
+    ("databases", "database", "databases"),
+    ("databaseRows", "row", "rows"),
+    ("databaseComments", "comment", "comments"),
+    ("databaseViews", "view", "views"),
+    ("databaseForms", "form", "forms"),
+    ("boards", "board", "boards"),
+    ("boardComments", "comment", "comments"),
+    ("channels", "channel", "channels"),
+    ("messages", "message", "messages"),
+    ("issues", "issue", "issues"),
+    ("issueActivity", "comment or change", "comments and changes"),
+    ("folders", "folder", "folders"),
+    ("pins", "pin", "pins"),
+    ("runs", "run", "runs"),
+    ("sites", "site", "sites"),
+    ("githubRepos", "GitHub repository link", "GitHub repository links"),
+    ("githubLinks", "GitHub pull request link", "GitHub pull request links"),
+    ("changelogEntries", "changelog entry", "changelog entries"),
+    ("grants", "project access grant", "project access grants"),
+    ("roomCodes", "room code", "room codes"),
+];
+
+/// A table's words, one and many, from WORDS.
 fn words(table: Table) -> Option<(&'static str, &'static str)> {
-    Some(match table {
-        Table::Docs => ("page", "pages"),
-        Table::DocRevisions => ("revision", "revisions"),
-        Table::Databases => ("database", "databases"),
-        Table::DatabaseRows => ("row", "rows"),
-        Table::DatabaseComments => ("comment", "comments"),
-        Table::DatabaseViews => ("view", "views"),
-        Table::Boards => ("board", "boards"),
-        Table::Channels => ("channel", "channels"),
-        Table::Messages => ("message", "messages"),
-        Table::Issues => ("issue", "issues"),
-        Table::IssueActivity => ("comment or change", "comments and changes"),
-        Table::Folders => ("folder", "folders"),
-        Table::Runs => ("run", "runs"),
-        Table::Grants => ("project access grant", "project access grants"),
-        Table::RoomCodes => ("room code", "room codes"),
-        _ => return None,
-    })
+    WORDS.iter().find(|(name, ..)| *name == table.name()).map(|&(_, one, many)| (one, many))
 }
 
 /// What stays, said plainly. TS: deleteForever.ts:261 STAYS
