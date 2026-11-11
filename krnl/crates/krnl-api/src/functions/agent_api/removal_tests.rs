@@ -29,7 +29,9 @@ fn no(r: AppResult<Value>) -> String {
     }
 }
 
-// TS: hub/convex/deleteForever.test.ts:288. Deleting its own chat message inside a run is messages_tests.rs's.
+// TS: hub/convex/deleteForever.test.ts:288: the refusals, the deletion, and IN_A_RUN with the run's own token, given to
+// the agent call directly rather than over /api/agent. Deleting its own chat message inside a run is
+// messages_tests.rs's. Added here: archiving, which a run may do.
 #[test]
 fn an_agent_deletes_a_doc_database_or_board_for_good_but_never_from_a_run() {
     let x = Fx::new("removal-agent");
@@ -60,7 +62,8 @@ fn an_agent_deletes_a_doc_database_or_board_for_good_but_never_from_a_run() {
     assert_eq!(x.w.call(&in_run, CODEX, "archive", archive).unwrap(), json!({ "archived": 1, "skipped": [] }));
 }
 
-// TS: hub/convex/agentDecisions.test.ts:145
+// TS: hub/convex/agentDecisions.test.ts:145, all of it. Priya's key is made by Rohit and given to her, where today's
+// world makes it while she is an admin; either way her agent decides as a member.
 #[test]
 fn an_agent_deletes_a_channel_an_issue_and_an_archived_project_for_good_each_by_the_name_it_goes_by() {
     let x = Fx::new("removal-names");
@@ -108,7 +111,7 @@ fn an_agent_deletes_a_channel_an_issue_and_an_archived_project_for_good_each_by_
     assert!(refusal.contains("kind is doc, database, row, board, channel, issue or project"), "{refusal}");
 }
 
-// TS: hub/convex/knowledgeBulk.test.ts:202, its archive and delete_forever parts.
+// TS: hub/convex/knowledgeBulk.test.ts:202, its archive and delete_forever parts. Its `file` lines are files_tests.rs's.
 #[test]
 fn the_agent_tools_archive_and_delete_forever_several_as_the_app_does() {
     let x = Fx::new("removal-many");

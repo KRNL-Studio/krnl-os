@@ -254,8 +254,8 @@ fn databases_and_boards_follow_the_same_rule_and_nobody_outside_a_folder_learns_
     assert_eq!(x.remove(&x.sam, "doc", &hidden, "Salaries").unwrap_err().to_string(), "No such doc");
 }
 
-// TS: hub/convex/deleteForever.test.ts:100, its deleteForever:remove line. The rest of the case (archiving,
-// restoring and channels:remove) is channels/tests.rs's.
+// TS: hub/convex/deleteForever.test.ts:100, only its deleteForever:remove line for #general, and the preview's refusal
+// for it. Archiving, restoring, the lists, renaming and channels:remove are channels/tests.rs's.
 #[test]
 fn general_is_never_deleted_for_good() {
     let x = Fx::new("df-general");
@@ -299,8 +299,9 @@ fn an_issue_is_deleted_for_good_by_its_key() {
     assert!(x.gone(Table::Issues, id));
 }
 
-// TS: hub/convex/deleteForever.test.ts:171, without moveKnowledge (not in the core yet): what it moves is put in
-// Ridge as the move leaves it, and the deletion then takes the issue and leaves what moved.
+// TS: hub/convex/deleteForever.test.ts:171, its delete forever part: who may, archiving first, and that the deletion
+// takes the issue and leaves what moved out. moveKnowledge is not in the core yet, so its refusals, the copied folders
+// and their access are not tested here; a page and a database are put in Ridge by hand, as the move leaves them.
 #[test]
 fn a_project_is_deleted_only_once_archived_and_what_moved_out_stays() {
     let x = Fx::new("df-project");
@@ -331,7 +332,8 @@ fn a_project_is_deleted_only_once_archived_and_what_moved_out_stays() {
     assert!(!x.gone(Table::Databases, &database));
 }
 
-// TS: hub/convex/deleteForever.test.ts:253, with the move marked on the project as moveKnowledge.start marks it.
+// TS: hub/convex/deleteForever.test.ts:253, only its "still moving" refusal, with the move marked on the project by hand
+// as moveKnowledge.start marks it. The move carrying on in batches is moveKnowledge's, not ported yet.
 #[test]
 fn a_project_cannot_be_deleted_while_its_knowledge_is_still_moving() {
     let x = Fx::new("df-moving");
@@ -376,7 +378,9 @@ fn nobody_who_may_not_delete_a_project_is_told_what_it_holds() {
     assert!(pages.as_array().unwrap().contains(&json!("Acquisition")), "{pages}");
 }
 
-// TS: hub/convex/deleteForever.test.ts:484, without moving into it (moveKnowledge is not in the core yet).
+// TS: hub/convex/deleteForever.test.ts:484: not restored and not deleted again while it goes, then gone. Its
+// moveKnowledge.start refusal (not moved into) is left out: moveKnowledge is not in the core yet. Here each call is its
+// own transaction, where today's runs them in one.
 #[test]
 fn a_project_being_deleted_for_good_is_not_restored_or_deleted_again() {
     let x = Fx::new("df-going");
@@ -452,8 +456,9 @@ fn a_deleted_root_goes_once_its_last_reply_has_however_that_reply_went() {
     assert!(x.gone(Table::Messages, &root));
 }
 
-// TS: hub/convex/deleteForever.test.ts:567, its deleteForever part, with the move into Ridge marked on it as
-// moveKnowledge.start marks it.
+// TS: hub/convex/deleteForever.test.ts:567, only its deleteForever refusal ("moving into this project"), with movingIn
+// set by hand as moveKnowledge.start sets it. The copied folder, shareMention's refusal and movingIn clearing when the
+// move ends are moveKnowledge's, not ported yet.
 #[test]
 fn a_move_into_a_project_keeps_it_from_being_deleted() {
     let x = Fx::new("df-moving-in");
@@ -492,7 +497,9 @@ fn a_projects_preview_lists_its_what_changed_links_to_owners_and_admins_only_and
     assert!(refused.get("deleting").is_none());
 }
 
-// TS: hub/convex/deleteForever.test.ts:628, without whatChanged:status (not in the core yet).
+// TS: hub/convex/deleteForever.test.ts:628: nothing added to it, the preview says it is going, workspaces:get gives it
+// no docs, and docs:list gives a member nothing. whatChanged:status (not in the core yet) is left out, and each call is
+// its own transaction, where today's runs them in one.
 #[test]
 fn a_project_being_deleted_is_closed() {
     let x = Fx::new("df-closed");
@@ -511,7 +518,8 @@ fn a_project_being_deleted_is_closed() {
     assert_eq!(x.ok(&x.priya, "docs:list", json!({ "workspaceId": x.s.ws, "projectId": x.vale })), Value::Null);
 }
 
-// TS: hub/convex/deleteForever.test.ts:651
+// TS: hub/convex/deleteForever.test.ts:651, all of it, with the failed batch made by marking the step's job failed
+// (deleteStoppingPartWay) rather than by a step that throws.
 #[test]
 fn a_project_being_deleted_takes_no_run_even_one_asked_for_by_its_channel_alone() {
     let x = Fx::new("df-no-run");
@@ -535,7 +543,9 @@ fn a_project_being_deleted_takes_no_run_even_one_asked_for_by_its_channel_alone(
     assert!(x.gone(Table::Projects, &x.vale));
 }
 
-// TS: hub/convex/deleteForever.test.ts:682, without exports:page (not in the core yet).
+// TS: hub/convex/deleteForever.test.ts:682: the run is kept but listed nowhere (runs:list, the agent's runs), and the
+// database, if still there, is not opened. exports:page (not in the core yet) is left out, and the failed batch is made
+// by marking the step's job failed.
 #[test]
 fn a_finished_run_and_a_database_show_nothing_once_their_project_is_being_deleted() {
     let x = Fx::new("df-finished-run");
@@ -584,7 +594,8 @@ fn a_mention_in_a_channel_that_is_then_archived_leaves_the_inbox_and_the_unread_
     assert_eq!(x.ok(&x.priya, "inbox:unreadCount", json!({ "workspaceId": x.s.ws })), json!(0));
 }
 
-// TS: hub/convex/deleteForever.test.ts:737
+// TS: hub/convex/deleteForever.test.ts:737, all of it, with the failed batch made by marking the step's job failed
+// rather than by a step that throws.
 #[test]
 fn a_project_deletion_whose_next_batch_failed_carries_on_when_asked_again_and_stays_closed_meanwhile() {
     let x = Fx::new("df-carry-on");
@@ -664,8 +675,9 @@ fn delete_several_for_good_they_share_one_calls_worth_and_what_does_not_fit_carr
     assert!(x.gone(Table::Databases, &databases[1]));
 }
 
-// TS: hub/convex/knowledgeBulk.test.ts:169, its deleting part, with the rows made through the agent API as there.
-// The pages and values duplicated rows carry are database_row_copies' to check.
+// TS: hub/convex/knowledgeBulk.test.ts:169, its "Delete forever" part, with the rows made and duplicated through the
+// agent API as there. The duplicate's values and page (db_query, db_row_page) are database_agent/tests.rs's; here
+// only that the copy of a sub-item stays under its parent, so it goes with it.
 #[test]
 fn rows_are_deleted_for_good_with_their_sub_items_and_counted_out_of_the_database() {
     let x = Fx::new("df-rows");
@@ -703,7 +715,8 @@ fn rows_are_deleted_for_good_with_their_sub_items_and_counted_out_of_the_databas
 
 /* ------------------------------------------------------------------ deleting an issue, from other files */
 
-// TS: hub/convex/issues.test.ts:48, its deleteForever line (:64): someone who can only view issues cannot delete one.
+// TS: hub/convex/issues.test.ts:48, only its deleteForever line (:64): someone who can only view issues cannot delete
+// one. Its comments and edits are issues_tests.rs's.
 #[test]
 fn a_client_who_can_only_view_issues_cannot_delete_one() {
     let x = Fx::new("df-view-only");
@@ -761,7 +774,9 @@ fn a_creator_whose_issue_access_is_revoked_cannot_delete_the_issue() {
     assert!(x.gone(Table::Issues, id));
 }
 
-// TS: hub/convex/runs.test.ts:76, with the run put in the store as runs:start queues it.
+// TS: hub/convex/runs.test.ts:76, only its deleteForever lines: refused while the run waits, gone with the issue once it
+// is stopped. The run is put in the store as runs:start queues it, and stopped by setting its status, not runs:cancel;
+// the restricted folder's view of it (runs:list, runs:cancel for Priya) is runs' to test.
 #[test]
 fn the_issue_a_run_is_about_is_not_deleted_while_the_run_waits() {
     let x = Fx::new("df-live-run");
@@ -785,7 +800,8 @@ fn the_issue_a_run_is_about_is_not_deleted_while_the_run_waits() {
     assert!(x.gone(Table::Runs, &run));
 }
 
-// TS: hub/convex/subIssues.test.ts:115, its deleting part (the move is issue_bulk_move_tests.rs's).
+// TS: hub/convex/subIssues.test.ts:115, only its deleting part: the sub-issue left behind is out of the family and says
+// so. The move to another project, and the parent's count after it, are issue_bulk_move_tests.rs's.
 #[test]
 fn deleting_an_issue_for_good_takes_it_out_of_its_family() {
     let x = Fx::new("df-family");
