@@ -1,9 +1,9 @@
 //! hub/convex/boardComments.test.ts, and what no test there reaches: each refusal, the card's name in an
 //! inbox item, and a board purged with its comments.
 //!
-//! Left out: boardComments.test.ts:207, "an agent comments on a card, replies, resolves, reads and deletes".
-//! It goes through the agent API's board_comments, board_comment and board_comment_delete, which come with
-//! agent_api/boards.rs (KOB-185).
+//! boardComments.test.ts:207, "an agent comments on a card, replies, resolves, reads and deletes", goes
+//! through the agent API's board_comments, board_comment and board_comment_delete, so it is ported beside
+//! them, in agent_api/boards_tests.rs.
 
 use super::*;
 use crate::functions::purge::{purge, Options, Root, RootKind};
