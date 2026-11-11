@@ -621,3 +621,34 @@ fn a_kept_form_without_an_actor_of_its_own_stays_kept() {
     assert!(w.app.store.read(|r| r.get(Table::DatabaseForms, &first)).unwrap().is_some());
     assert_eq!(w.app.store.read(|r| r.get(Table::Members, &w.me)).unwrap().unwrap().get("removed"), None);
 }
+
+/// A kept row of another workspace that names a database of this one never moves into it: it stays kept,
+/// and the database moves in with its own rows.
+#[test]
+fn a_kept_child_moves_in_only_into_its_own_workspace() {
+    let w = World::new("database-move-in-workspace");
+    let side = w.ok(&w.owner, "workspaces:create", json!({ "name": "Side" })).as_str().unwrap().to_owned();
+    let db = new_id(Table::Databases);
+    kept(&w, "databases", &db, 1.0, json!({ "workspaceId": w.ws, "name": "Leads", "properties": [] }));
+    let (own_view, stray_view, stray_form) =
+        (new_id(Table::DatabaseViews), new_id(Table::DatabaseViews), new_id(Table::DatabaseForms));
+    let view = |ws: &str| json!({ "workspaceId": ws, "databaseId": db, "name": "Table", "type": "table", "config": {}, "order": 0 });
+    kept(&w, "databaseViews", &own_view, 2.0, view(&w.ws));
+    kept(&w, "databaseViews", &stray_view, 3.0, view(&side));
+    let actor = form_actor(&w, &side, "Contact");
+    kept(
+        &w,
+        "databaseForms",
+        &stray_form,
+        4.0,
+        json!({ "workspaceId": side, "databaseId": db, "name": "Contact", "fields": [], "defaults": {},
+                "thankYou": "", "enabled": false, "actorId": actor }),
+    );
+    run(&w, json!({}));
+    let here = |t: Table, id: &str| w.app.store.read(|r| r.get(t, id)).unwrap().is_some();
+    assert!(here(Table::Databases, &db) && here(Table::DatabaseViews, &own_view));
+    assert!(!here(Table::DatabaseViews, &stray_view) && !here(Table::DatabaseForms, &stray_form));
+    let mut expected = vec![format!("databaseForms {stray_form}"), format!("databaseViews {stray_view}")];
+    expected.sort();
+    assert_eq!(still_kept(&w), expected);
+}

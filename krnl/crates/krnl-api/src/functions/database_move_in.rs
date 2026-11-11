@@ -73,14 +73,14 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         if !move_one(w, Table::Databases, &id, created, &doc)? {
             continue;
         }
-        if w.get(Table::Databases, &id)?.is_none() {
+        let Some(database) = w.get(Table::Databases, &id)? else {
             // Moved in on another device and deleted since: its rows stay where they are, as no
             // database of theirs is here to show them.
             w.conn()
                 .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, Table::Databases.name()])
                 .map_err(anyhow::Error::from)?;
             continue;
-        }
+        };
         // Its kept copy becomes the note that its round of clock formulas is to start again.
         w.conn()
             .execute(
@@ -99,6 +99,13 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             )?;
             for (row, created, doc) in rows {
                 looked += 1;
+                // A row of another workspace that names this database never moves into it. Every table
+                // here names its workspace but the relation edges, whose rows mirror a cell of a row that
+                // does (`mirrors_its_cell`).
+                if table.in_workspace() && !of_workspace(&doc, database.get("workspaceId")) {
+                    tracing::warn!(id = row, table = table.name(), "Kept row is not of its database's workspace");
+                    continue;
+                }
                 if table == Table::DatabaseForms && !own_actor(w, &row, &doc)? {
                     continue;
                 }
@@ -218,6 +225,18 @@ fn kept_forms(w: &Write) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a kept row's fields name this workspace. A workspace that is missing on either side is no match.
+fn of_workspace(doc: &str, workspace: Option<&Value>) -> bool {
+    // Fields that do not read are `move_one`'s to keep.
+    let Ok(fields) = serde_json::from_str::<Doc>(doc) else { return true };
+    same_workspace(fields.get("workspaceId"), workspace)
+}
+
+/// Two rows' `workspaceId`s are the same workspace only when both name one.
+pub(crate) fn same_workspace(a: Option<&Value>, b: Option<&Value>) -> bool {
+    a.and_then(Value::as_str).is_some_and(|a| Some(a) == b.and_then(Value::as_str))
 }
 
 /// Whether a kept form's actor is its own, as the importer asks of a form it places (krnl-import
