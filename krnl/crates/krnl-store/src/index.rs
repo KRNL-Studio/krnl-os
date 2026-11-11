@@ -87,7 +87,7 @@ impl Index {
 }
 
 /// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.
-fn columns(field: &str) -> [String; 2] {
+pub(crate) fn columns(field: &str) -> [String; 2] {
     [format!("ix_{field}_t"), format!("ix_{field}_v")]
 }
 

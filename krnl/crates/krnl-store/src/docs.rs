@@ -118,15 +118,50 @@ pub struct Scan<'r, 'c> {
 
 pub(crate) const BATCH: usize = 64;
 
+/// Whether an index of `table` starts with exactly the fields of `eq`, in any order. Then a scan
+/// seeks it by its key columns (index.rs). One with no other fields is also in the scan's order
+/// (`created`, `id` after them), so its rows need no sort.
+fn keyed(table: Table, eq: &[(String, Value)]) -> bool {
+    !eq.is_empty()
+        && crate::schema::indexes().any(|i| {
+            i.table() == table
+                && i.fields().len() >= eq.len()
+                && eq.iter().all(|(f, _)| i.fields()[..eq.len()].contains(&f.as_str()))
+        })
+}
+
+/// The kinds of value in an index's key column (schema/mod.rs, `key!`) a field can hold and still
+/// equal `v` as a scan compares it, `doc ->> '$.f' = v` (`is null` for null): JSON true reads as 1,
+/// and a list or object as its JSON text.
+fn kinds(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "0, 1",
+        Value::Number(n) if !matches!(n.as_f64(), Some(x) if x == 0.0 || x == 1.0) => "2",
+        Value::Number(_) | Value::Bool(_) => "2, 3",
+        Value::String(s) if !s.starts_with(['[', '{']) => "4",
+        Value::String(_) | Value::Array(_) | Value::Object(_) => "4, 5, 6",
+    }
+}
+
 impl<'r, 'c> Scan<'r, 'c> {
-    fn fill(&mut self) -> Result<()> {
+    /// The query for the next batch. Where an index covers the equal fields, its key columns are
+    /// matched too: what they add follows from the filter, so the rows are the same, found by a seek.
+    fn query(&self) -> (String, Vec<Sql>) {
         let mut sql = format!("select id, created, doc from {} where 1", self.table.name());
         let mut params: Vec<Sql> = Vec::new();
+        let keyed = keyed(self.table, &self.eq);
         for (f, v) in &self.eq {
+            let [t, c] = crate::index::columns(f);
             if v.is_null() {
+                if keyed {
+                    sql += &format!(" and {t} in (0, 1) and {c} = 0");
+                }
                 sql += &format!(" and {} is null", field(f));
             } else {
                 params.push(to_sql(v));
+                if keyed {
+                    sql += &format!(" and {t} in ({}) and {c} = ?{}", kinds(v), params.len());
+                }
                 sql += &format!(" and {} = ?{}", field(f), params.len());
             }
         }
@@ -137,6 +172,11 @@ impl<'r, 'c> Scan<'r, 'c> {
             sql += &format!(" and (created, id) {cmp} (?{}, ?{})", params.len() - 1, params.len());
         }
         sql += &format!(" order by created {dir}, id {dir} limit {BATCH}");
+        (sql, params)
+    }
+
+    fn fill(&mut self) -> Result<()> {
+        let (sql, params) = self.query();
         let mut stmt = self.read.conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |r| {
@@ -769,5 +809,139 @@ mod tests {
             ..ops[1].clone()
         };
         assert_eq!(store.write(|w| w.apply(&[again])).unwrap(), 0);
+    }
+
+    /// The plan SQLite makes for a scan of `table` by `eq`, from a cursor.
+    fn scan_plan(store: &Store, table: Table, eq: &[(&str, Value)]) -> String {
+        store
+            .read(|r| {
+                let eq = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+                let after = Some(Page { created: 1.0, id: "x".into() });
+                let scan =
+                    Scan { read: r, table, eq, order: Order::Asc, after, batch: Vec::new().into_iter(), done: false };
+                let (sql, params) = scan.query();
+                let plan: Vec<String> = r
+                    .conn()
+                    .prepare(&format!("explain query plan {sql}"))?
+                    .query_map(rusqlite::params_from_iter(params), |row| row.get(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(plan.join("; "))
+            })
+            .unwrap()
+    }
+
+    /// A scan by equal fields seeks the index that starts with them, as today's backend reads the
+    /// same rows through an index: without it a lookup that finds nothing reads the whole table.
+    #[test]
+    fn a_scan_seeks_the_index_that_starts_with_its_fields() {
+        let store = Store::open(&temp_db("docs-scan-plan"), &[8u8; 32]).unwrap();
+        for eq in [
+            vec![("boardId", json!("b")), ("name", json!("a.png"))],
+            vec![("name", json!("a.png")), ("boardId", json!("b"))],
+        ] {
+            let plan = scan_plan(&store, Table::BoardMedia, &eq);
+            assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_boardId_and_name ("), "{plan}");
+            assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        let plan = scan_plan(&store, Table::BoardMedia, &[("storageId", json!("s"))]);
+        assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_storageId ("), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        // Two kinds of value can match a boolean, so the seek is two and its rows are sorted.
+        let plan = scan_plan(&store, Table::BoardMedia, &[("storageId", json!(true))]);
+        assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_storageId ("), "{plan}");
+        // A field no index starts with is filtered as before.
+        let plan = scan_plan(&store, Table::BoardMedia, &[("name", json!("a.png"))]);
+        assert!(plan.starts_with("SCAN boardMedia"), "{plan}");
+    }
+
+    /// The seek finds the rows the filter alone finds, in the same order, whatever kind of value a
+    /// field holds: JSON true and 1 alike, a list and its JSON text, null and absent.
+    #[test]
+    fn a_scan_through_an_index_finds_what_the_filter_finds() {
+        let store = Store::open(&temp_db("docs-scan-same"), &[9u8; 32]).unwrap();
+        let values = [
+            json!("s"),
+            json!(1),
+            json!(true),
+            json!([1]),
+            json!("[1]"),
+            json!({"a": 1}),
+            json!(0),
+            json!(false),
+            json!(1.5),
+            json!(null),
+            json!("t"),
+        ];
+        store
+            .write(|w| {
+                for round in 0..8 {
+                    for (i, v) in values.iter().enumerate() {
+                        let mut doc = obj(json!({"boardId": "b", "name": format!("{round}-{i}")}));
+                        doc.insert("storageId".into(), v.clone());
+                        w.insert(Table::BoardMedia, doc)?;
+                    }
+                    w.insert(Table::BoardMedia, obj(json!({"boardId": "b", "name": format!("{round}-absent")})))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        // The rows the filter alone finds, as the scan did before it used an index.
+        let filtered = |v: &Value, order: Order| -> Vec<String> {
+            let dir = if order == Order::Asc { "asc" } else { "desc" };
+            let (cond, params) =
+                if v.is_null() { ("is null".to_owned(), vec![]) } else { ("= ?1".to_owned(), vec![to_sql(v)]) };
+            let sql = format!(
+                "select doc ->> '$.name' from boardMedia where doc ->> '$.storageId' {cond} order by created {dir}, id {dir}"
+            );
+            store
+                .read(|r| {
+                    let mut stmt = r.conn().prepare(&sql)?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| row.get(0))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap()
+        };
+        let probes = [
+            json!("s"),
+            json!(1),
+            json!(1.0),
+            json!(true),
+            json!(0),
+            json!(false),
+            json!("[1]"),
+            json!([1]),
+            json!({"a": 1}),
+            json!("{\"a\":1}"),
+            json!(1.5),
+            json!(null),
+            json!("none"),
+        ];
+        for v in &probes {
+            for order in [Order::Asc, Order::Desc] {
+                let scanned: Vec<String> = store
+                    .read(|r| {
+                        let walk = r.scan(Table::BoardMedia, &[("storageId", v.clone())], order, None)?;
+                        let rows = walk.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 1000);
+                        Ok(rows.iter().map(|d| d.get()["name"].as_str().unwrap().to_owned()).collect())
+                    })
+                    .unwrap();
+                assert_eq!(scanned, filtered(v, order), "{v} {order:?}");
+            }
+        }
+        assert_eq!(filtered(&json!(true), Order::Asc).len(), 16, "true and 1 both match a boolean");
+        assert_eq!(filtered(&json!(null), Order::Asc).len(), 16, "null and absent both match null");
+        // More than a batch, through the two-field index.
+        let n = store.read(|r| r.count(Table::BoardMedia, &[("boardId", json!("b"))])).unwrap();
+        let walked = store
+            .read(|r| {
+                let walk = r.scan(Table::BoardMedia, &[("boardId", json!("b"))], Order::Desc, None)?;
+                Ok(walk.visible_take(&me(), &|_: &Viewer, _: &Doc| true, 1000).len())
+            })
+            .unwrap();
+        assert_eq!((walked as u64, n), (n, 96));
+        let one =
+            store.read(|r| r.first(Table::BoardMedia, &[("name", json!("3-4")), ("boardId", json!("b"))])).unwrap();
+        assert_eq!(one.unwrap()["storageId"], json!("[1]"));
     }
 }
