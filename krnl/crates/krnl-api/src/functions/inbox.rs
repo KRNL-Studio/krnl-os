@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use krnl_core::access::{Viewer, Visible, Walk};
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -129,10 +129,7 @@ fn describe(r: &Read, look: &Lookups, n: &Doc) -> AppResult<Doc> {
     let channel = look.of(r, Table::Channels, n, "channelId")?;
     let message = look.of(r, Table::Messages, n, "messageId")?;
     let doc = look.of(r, Table::Docs, n, "docId")?;
-    if text(n, "boardId").is_some() {
-        // seesNotice hides a board's item before it gets here, until boards are ported (KOB-187).
-        unported!("inbox describe for a board");
-    }
+    let board = look.of(r, Table::Boards, n, "boardId")?;
     let via = match (&channel, &message) {
         (None, Some(m)) => look.of(r, Table::Channels, m, "channelId")?,
         _ => channel.clone(),
@@ -145,6 +142,10 @@ fn describe(r: &Read, look: &Lookups, n: &Doc) -> AppResult<Doc> {
     } else if let Some(issue_id) = text(n, "issueId") {
         let name = issue.as_ref().map(|i| str_of(i, "title")).unwrap_or(title);
         (format!("issue:{issue_id}"), "issue", name.to_owned())
+    } else if let Some(board_id) = text(n, "boardId") {
+        // `${n.cardId}` in TS: an item with no card says so.
+        let card = n.get("cardId").and_then(Value::as_str).unwrap_or("undefined");
+        (format!("board:{board_id}:{card}"), "board", title.to_owned())
     } else if let Some(a) = actor.as_ref().filter(|a| str_of(a, "kind") == "agent") {
         (format!("agent:{}", str_of(a, "_id")), "agent", str_of(a, "name").to_owned())
     } else if let Some(parent) = message.as_ref().and_then(|m| text(m, "parentId")) {
@@ -168,6 +169,8 @@ fn describe(r: &Read, look: &Lookups, n: &Doc) -> AppResult<Doc> {
         c.get("projectId").cloned()
     } else if let Some(d) = &doc {
         d.get("projectId").cloned()
+    } else if let Some(b) = &board {
+        b.get("projectId").cloned()
     } else if let Some(first) = n.get("issueIds").and_then(Value::as_array).and_then(|a| a.first()) {
         // A notice for several issues (KOB-52) opens where the first is.
         match first.as_str() {

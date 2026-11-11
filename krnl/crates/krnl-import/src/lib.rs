@@ -652,6 +652,7 @@ impl<'a, 'c> Run<'a, 'c> {
         }
         let replaced = self.replace_earlier_account(&me)?;
         self.check_landed()?;
+        self.check_threads()?;
         self.sign_in(&me)?;
         Ok(Report {
             workspace: header.workspace,
@@ -811,6 +812,31 @@ impl<'a, 'c> Run<'a, 'c> {
         }
         Ok(())
     }
+
+    /// Each reply of the file answers a thread on its own board, and a thread is a first comment, never a
+    /// reply. The hosted app writes them so (boardComments.ts replyInThread); removing a thread removes
+    /// every reply naming it, so a reply that named another board's thread would go with that thread.
+    fn check_threads(&self) -> Result<()> {
+        let conn = self.w.conn();
+        let mut stmt = conn.prepare_cached(
+            "select r.id, t.id from boardComments r join boardComments t on t.id = r.doc ->> '$.threadId' \
+             where r.id = ?1 and (t.doc ->> '$.boardId' is not r.doc ->> '$.boardId' \
+             or t.doc ->> '$.threadId' is not null)",
+        )?;
+        for (place, _, id) in &self.placed {
+            if *place != Place::Store(Table::BoardComments) {
+                continue;
+            }
+            let wrong: Option<(String, String)> = stmt.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((reply, thread)) = wrong {
+                bail!(
+                    "boardComments {reply} replies in {thread}, which is not a thread on its board: \
+                     a reply answers the first comment of a thread on its own board"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A core table an export may name. Device-local bindings never come from a file, and nor does any
@@ -836,6 +862,7 @@ fn carried(t: Table) -> bool {
     matches!(
         t,
         Table::ApiKeys
+            | Table::BoardComments
             | Table::BoardMedia
             | Table::BoardOps
             | Table::Boards
@@ -965,7 +992,8 @@ fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
         "databaseComments" => &[ROW],
         "databaseRelationEdges" => &[("sourceId", "databaseRows"), ("targetId", "databaseRows")],
         "databaseChanges" => &[DATABASE, ROW],
-        "boardOps" | "boardComments" | "boardMedia" => &[BOARD],
+        "boardOps" | "boardMedia" => &[BOARD],
+        "boardComments" => &[BOARD, ("threadId", "boardComments")],
         "runs" => &[PROJECT, ISSUE, ("channelId", "channels"), ("threadId", "messages")],
         "prosemirrorSync/snapshots" | "prosemirrorSync/deltas" => &[("id", "docs")],
         _ => &[],
