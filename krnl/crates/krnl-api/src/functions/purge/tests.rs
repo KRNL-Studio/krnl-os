@@ -1384,3 +1384,15 @@ fn the_sweep_leaves_only_references_holds_and_a_forms_members() {
     want_sorted.sort();
     assert_eq!(left_sorted, want_sorted);
 }
+
+// The sweep reads the page a kept row holds from one field, so the map's every `held` link must be that field.
+#[test]
+fn every_held_link_holds_its_page_in_the_one_field_the_sweep_reads() {
+    for e in CASCADE {
+        for link in e.parents {
+            if let Link::Held { held, .. } = link {
+                assert_eq!(*held, HELD, "{}", e.table.name());
+            }
+        }
+    }
+}

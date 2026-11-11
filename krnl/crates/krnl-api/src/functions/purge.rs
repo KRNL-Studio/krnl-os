@@ -744,15 +744,20 @@ fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 /// The query for the kept rows of `?1` in workspace `?2` whose `field` is `?3`, after rowid `?5` in rowid order
-/// (the index's own order past its fields), at most `?4`, each with the file it claims.
+/// (the index's own order past its fields), at most `?4`, each with the file it claims and the page it holds.
 fn kept_rows_sql(field: &str) -> String {
     format!(
-        "select rowid, id, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5
+        "select rowid, id, {}, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5
          order by rowid limit ?4",
         kept_field("storageId"),
+        kept_field(HELD),
         kept_field(field)
     )
 }
+
+/// The field in which a row holds its page: the one `held` link of the map (a database row's or a template's
+/// page, the tests check).
+const HELD: &str = "pageId";
 
 /// The query for whether a kept media row (`?1` to `?3`), of any workspace, still claims file `?4`.
 fn kept_claim_sql() -> String {
@@ -766,13 +771,14 @@ fn kept_claim(r: &Read, file: &str) -> AppResult<bool> {
     Ok(r.conn().query_row(&kept_claim_sql(), params![a, b, c, file], |row| row.get(0)).map_err(anyhow::Error::from)?)
 }
 
-/// A kept row: its table, its id, the file it claims, the next kept table under it to look in, and the rowid
-/// in that table read up to, past rows that stay.
+/// A kept row: its table, its id, the file it claims, the page it holds, the next kept table under it to look
+/// in, and the rowid in that table read up to, past rows that stay.
 struct Kept {
     rowid: i64,
     table: &'static str,
     id: String,
     file: Option<String>,
+    page: Option<String>,
     edge: usize,
     after: i64,
 }
@@ -808,12 +814,14 @@ fn kept_rows(
     let mut stmt = r.conn().prepare_cached(&kept_rows_sql(field)).map_err(anyhow::Error::from)?;
     let found = stmt
         .query_map(params![table, workspace, parent, take.max(0), after], |row| {
-            // A claim is a text: anything else in the field (a number, say) claims nothing.
-            let file = match row.get(2)? {
-                SqlValue::Text(f) if !f.is_empty() => Some(f),
-                _ => None,
+            // A claim or a hold is a text: anything else in the field (a number, say) names nothing.
+            let text = |i: usize| -> krnl_store::rusqlite::Result<Option<String>> {
+                Ok(match row.get(i)? {
+                    SqlValue::Text(f) if !f.is_empty() => Some(f),
+                    _ => None,
+                })
             };
-            Ok(Kept { rowid: row.get(0)?, table, id: row.get(1)?, file, edge: 0, after: 0 })
+            Ok(Kept { rowid: row.get(0)?, table, id: row.get(1)?, file: text(2)?, page: text(3)?, edge: 0, after: 0 })
         })
         .map_err(anyhow::Error::from)?;
     Ok(found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
@@ -847,6 +855,36 @@ fn drop_kept_file(w: &Write, file: &str, counts: &mut Counts) -> AppResult<()> {
     Ok(())
 }
 
+/// The live page a kept row holds, which goes with it as a live row's held page does (the map's `held` links,
+/// TS: lib/purge.ts:665): only a page of the row's workspace that names the row back as its own, by
+/// database_move_in.rs's `holds_its_page` rule (a template's page by `databaseTemplateId`). A page that does
+/// not stays.
+fn held_page(r: &Read, kept: &Kept, workspace: &str) -> AppResult<Option<Doc>> {
+    let back = if kept.table == Table::DatabaseRows.name() {
+        "databaseRowId"
+    } else if kept.table == Table::DatabaseTemplates.name() {
+        "databaseTemplateId"
+    } else {
+        return Ok(None);
+    };
+    let Some(page) = kept.page.as_deref().map(|id| r.get(Table::Docs, id)).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let own =
+        page.get(back).and_then(Value::as_str) == Some(kept.id.as_str()) && str_of(&page, "workspaceId") == workspace;
+    Ok(own.then_some(page))
+}
+
+/// What the sweep under a row came to.
+enum Swept {
+    /// Nothing kept is left under it.
+    Done,
+    /// The call's room ran out.
+    Full,
+    /// A kept row holds this live page, which the walk takes first, as it takes a live row's.
+    Page(Doc),
+}
+
 fn drop_kept_row(w: &Write, row: &Kept, counts: &mut Counts) -> AppResult<()> {
     w.conn().execute("delete from importedRows where id = ?1", [&row.id]).map_err(anyhow::Error::from)?;
     counts.rows += 1;
@@ -858,10 +896,21 @@ fn drop_kept_row(w: &Write, row: &Kept, counts: &mut Counts) -> AppResult<()> {
 
 /// The kept rows under a row that is about to go, and the kept rows under those in turn (a kept release
 /// feed under a kept repository), each with its file. Depth first and within the call's room, as `pass`
-/// walks the live rows. True when none are left.
-fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) -> AppResult<bool> {
-    let Some(workspace) = workspace_of(frame) else { return Ok(true) };
-    let top = Kept { rowid: 0, table: frame.table.name(), id: frame.id.clone(), file: None, edge: 0, after: 0 };
+/// walks the live rows. A kept row that holds a live page (one not on `pass`'s stack, `live`) waits for it:
+/// the page is handed back for `pass` to walk, and the row goes once it has.
+fn drop_kept_under(
+    w: &Write,
+    frame: &Frame,
+    live: &HashSet<(Table, String)>,
+    counts: &mut Counts,
+    batch: i64,
+) -> AppResult<Swept> {
+    let Some(workspace) = workspace_of(frame) else { return Ok(Swept::Done) };
+    let page_of = |kept: &Kept| -> AppResult<Option<Doc>> {
+        Ok(held_page(w, kept, workspace)?.filter(|page| !live.contains(&(Table::Docs, id_of(page)))))
+    };
+    let top =
+        Kept { rowid: 0, table: frame.table.name(), id: frame.id.clone(), file: None, page: None, edge: 0, after: 0 };
     let mut open: HashSet<(&str, String)> = HashSet::from([(top.table, top.id.clone())]);
     let mut stack = vec![top];
     while let Some(kept) = stack.last() {
@@ -871,14 +920,17 @@ fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) ->
             // The row at the bottom is the live one, which `pass` removes.
             if !stack.is_empty() {
                 if counts.room(batch) < kept.cost() {
-                    return Ok(false);
+                    return Ok(Swept::Full);
+                }
+                if let Some(page) = page_of(&kept)? {
+                    return Ok(Swept::Page(page));
                 }
                 drop_kept_row(w, &kept, counts)?;
             }
             continue;
         };
         if counts.room(batch) < 1 {
-            return Ok(false);
+            return Ok(Swept::Full);
         }
         let (parent, after, last) = (kept.id.clone(), kept.after, stack.len() - 1);
         // Leaves are taken a batch at a time; a row with kept rows of its own is walked before the next is read.
@@ -901,12 +953,15 @@ fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) ->
                 break;
             }
             if counts.room(batch) < row.cost() {
-                return Ok(false);
+                return Ok(Swept::Full);
+            }
+            if let Some(page) = page_of(&row)? {
+                return Ok(Swept::Page(page));
             }
             drop_kept_row(w, &row, counts)?;
         }
     }
-    Ok(true)
+    Ok(Swept::Done)
 }
 
 /// Files recorded against a workspace that no media row claims: uploaded and never attached. They are
@@ -975,8 +1030,13 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
         let below = edges_of(frame.table);
         if frame.edge >= below.len() {
             // Everything beneath is gone: what was kept aside under the row goes, and then the row.
-            if !drop_kept_under(w, frame, counts, batch)? {
-                return Ok(false);
+            match drop_kept_under(w, frame, &open, counts, batch)? {
+                Swept::Done => {}
+                Swept::Full => return Ok(false),
+                Swept::Page(page) => {
+                    push(&mut stack, &mut open, Table::Docs, page);
+                    continue;
+                }
             }
             if counts.room(batch) < cost(frame.table) {
                 return Ok(false);
@@ -1078,13 +1138,10 @@ impl Census {
 /// removed. The confirm dialog reads it, so it stops after `limit` rows (CENSUS_ROWS) and says so.
 /// TS: lib/purge.ts:736 census
 pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
-    let mut out = Census::default();
     let root_table = root.kind.table();
-    let Some(top) = r.get(root_table, &root.id)? else { return Ok(out) };
-    let mut seen: HashSet<(&str, String)> = HashSet::from([(root_table.name(), root.id.clone())]);
-    let mut files: HashSet<String> = HashSet::new();
+    let mut tally = Tally::new(limit, (root_table.name(), root.id.clone()));
+    let Some(top) = r.get(root_table, &root.id)? else { return Ok(tally.done()) };
     let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: Some(top), edge: 0 }];
-    let mut read = 0;
     while let Some(frame) = stack.pop() {
         for (child, link) in edges_of(frame.table) {
             let found = match link {
@@ -1094,73 +1151,117 @@ pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
                         None => Vec::new(),
                     }
                 }
-                Link::Under { eq, .. } => children(r, child, eq, &frame, limit - read + 1)?,
+                Link::Under { eq, .. } => children(r, child, eq, &frame, tally.left() + 1)?,
             };
             for row in found {
-                let key = (child.name(), id_of(&row));
-                if seen.contains(&key) {
-                    continue;
-                }
-                if read >= limit {
-                    out.more = true;
-                    out.files = files.len() as i64;
-                    return Ok(out);
-                }
-                read += 1;
-                seen.insert(key);
-                out.add(child.name(), 1);
-                for field in entry(child).map_or(&[][..], |e| e.files) {
-                    if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
-                        files.insert(id.to_owned());
-                    }
-                }
-                if child == Table::Docs && out.pages.len() < CENSUS_PAGES {
-                    out.pages.push(row.get("title").and_then(Value::as_str).unwrap_or_default().to_owned());
-                }
-                if !is_leaf(child) {
-                    stack.push(Frame { table: child, id: id_of(&row), row: Some(row), edge: 0 });
+                if !tally.live(child, row, &mut stack) {
+                    return Ok(tally.done());
                 }
             }
         }
-        if !count_kept(r, &frame, &mut out, &mut seen, &mut files, &mut read, limit)? {
-            out.more = true;
-            out.files = files.len() as i64;
-            return Ok(out);
+        if !count_kept(r, &frame, &mut tally, &mut stack)? {
+            return Ok(tally.done());
         }
     }
-    out.files = files.len() as i64;
-    Ok(out)
+    Ok(tally.done())
 }
 
-/// Counts the kept rows under a row, and the files they claim, as `drop_kept_under` would take them. False
-/// when the census reached its limit first.
-fn count_kept(
-    r: &Read,
-    frame: &Frame,
-    out: &mut Census,
-    seen: &mut HashSet<(&'static str, String)>,
-    files: &mut HashSet<String>,
-    read: &mut i64,
+/// What a census has met so far.
+struct Tally {
+    out: Census,
+    seen: HashSet<(&'static str, String)>,
+    files: HashSet<String>,
+    read: i64,
     limit: i64,
-) -> AppResult<bool> {
+}
+
+/// What became of a row a census met.
+enum Met {
+    Seen,
+    New,
+    Full,
+}
+
+impl Tally {
+    fn new(limit: i64, root: (&'static str, String)) -> Tally {
+        Tally { out: Census::default(), seen: HashSet::from([root]), files: HashSet::new(), read: 0, limit }
+    }
+
+    fn left(&self) -> i64 {
+        self.limit - self.read
+    }
+
+    /// A row of `table` met beneath the root: counted once, unless the census has reached its limit.
+    fn meet(&mut self, table: &'static str, id: &str) -> Met {
+        if self.seen.contains(&(table, id.to_owned())) {
+            return Met::Seen;
+        }
+        if self.read >= self.limit {
+            self.out.more = true;
+            return Met::Full;
+        }
+        self.read += 1;
+        self.seen.insert((table, id.to_owned()));
+        self.out.add(table, 1);
+        Met::New
+    }
+
+    /// A live row met: counted with its files and, for a page, its title, and walked beneath unless nothing
+    /// hangs off it. False when the census has reached its limit.
+    fn live(&mut self, table: Table, row: Doc, stack: &mut Vec<Frame>) -> bool {
+        match self.meet(table.name(), str_of(&row, "_id")) {
+            Met::Seen => return true,
+            Met::Full => return false,
+            Met::New => {}
+        }
+        for field in entry(table).map_or(&[][..], |e| e.files) {
+            if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                self.files.insert(id.to_owned());
+            }
+        }
+        if table == Table::Docs && self.out.pages.len() < CENSUS_PAGES {
+            self.out.pages.push(row.get("title").and_then(Value::as_str).unwrap_or_default().to_owned());
+        }
+        if !is_leaf(table) {
+            stack.push(Frame { table, id: id_of(&row), row: Some(row), edge: 0 });
+        }
+        true
+    }
+
+    fn done(mut self) -> Census {
+        self.out.files = self.files.len() as i64;
+        self.out
+    }
+}
+
+/// Counts the kept rows under a row, the files they claim and the live pages they hold, as `drop_kept_under`
+/// would take them; a held page is walked beneath as a live row is. False when the census reached its limit
+/// first.
+fn count_kept(r: &Read, frame: &Frame, tally: &mut Tally, stack: &mut Vec<Frame>) -> AppResult<bool> {
     let Some(workspace) = workspace_of(frame) else { return Ok(true) };
-    let mut stack = vec![(frame.table.name(), frame.id.clone())];
-    while let Some((table, id)) = stack.pop() {
+    let mut kept_stack = vec![(frame.table.name(), frame.id.clone())];
+    while let Some((table, id)) = kept_stack.pop() {
         for (child, field) in kept_under(table) {
-            for kept in kept_rows(r, (child, field), workspace, &id, 0, limit - *read + 1)? {
-                if !kept.of_its_table() || seen.contains(&(child, kept.id.clone())) {
+            for kept in kept_rows(r, (child, field), workspace, &id, 0, tally.left() + 1)? {
+                if !kept.of_its_table() {
                     continue;
                 }
-                if *read >= limit {
-                    return Ok(false);
+                match tally.meet(child, &kept.id) {
+                    Met::Seen => continue,
+                    Met::Full => return Ok(false),
+                    Met::New => {}
                 }
-                *read += 1;
-                out.add(child, 1);
-                files.extend(kept.file);
+                if let Some(file) = &kept.file {
+                    tally.files.insert(file.clone());
+                }
+                if let Some(page) = held_page(r, &kept, workspace)? {
+                    if !tally.live(Table::Docs, page, stack) {
+                        return Ok(false);
+                    }
+                }
                 if !kept_under(child).is_empty() {
-                    stack.push((child, kept.id.clone()));
+                    kept_stack.push((child, kept.id));
                 }
-                seen.insert((child, kept.id));
             }
         }
     }

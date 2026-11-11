@@ -1345,3 +1345,35 @@ fn an_issues_saved_work_queue_goes_with_it_uncounted() {
     assert!(x.gone(Table::Issues, &id));
     assert_eq!(x.kept_ids(), (names(&["other-queue"]), Vec::new()));
 }
+
+// TS: hub/convex/lib/purge.ts:665, the `held` link, for a row krnl-import kept aside (one databases:moveIn refused): a
+// kept row's page goes with it when the page names the row back as its own, as database_move_in.rs's `holds_its_page`
+// asks. A page that names another row stays.
+#[test]
+fn a_kept_rows_own_page_goes_with_it_and_another_page_stays() {
+    let x = Fx::new("df-kept-held");
+    let database =
+        x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Venues" }));
+    let (own, stray) = (x.doc(&x.rohit, "Hall", None), x.doc(&x.rohit, "Not its own", None));
+    let (row, other_row) = (krnl_core::new_id(Table::DatabaseRows), krnl_core::new_id(Table::DatabaseRows));
+    x.w.patch(Table::Docs, &own, json!({ "databaseRowId": row }));
+    x.w.patch(Table::Docs, &stray, json!({ "databaseRowId": krnl_core::new_id(Table::DatabaseRows) }));
+    let ws = x.s.ws.as_str();
+    x.keep_as(ws, &row, "row", "databaseRows", json!({ "workspaceId": ws, "databaseId": database, "pageId": own }));
+    x.keep_as(
+        ws,
+        &other_row,
+        "other-row",
+        "databaseRows",
+        json!({ "workspaceId": ws, "databaseId": database, "pageId": stray }),
+    );
+    let preview = x.what_goes(&x.rohit, "database", &database);
+    assert!(goes(&preview).contains(&json!({ "count": 2, "words": "rows" })), "{preview}");
+    assert!(goes(&preview).contains(&json!({ "count": 1, "words": "page" })), "{preview}");
+    assert_eq!(preview["pages"], json!(["Hall"]));
+    x.remove(&x.rohit, "database", &database, "Venues").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Databases, &database) && x.gone(Table::Docs, &own));
+    assert!(!x.gone(Table::Docs, &stray));
+    assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
+}
