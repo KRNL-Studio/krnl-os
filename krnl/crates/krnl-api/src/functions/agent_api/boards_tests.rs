@@ -1264,9 +1264,9 @@ fn a_chat_run_cannot_ask_for_a_board_upload_link_and_an_edit_run_can() {
 }
 
 /// A board as boards:create stores it, with one card whose only part is `part`.
-fn one_part_board(w: &World, s: &Studio, name: &str, part: Value) -> Value {
+fn parts_board(w: &World, s: &Studio, name: &str, parts: Value) -> Value {
     let card = json!({ "id": "c1", "x": 0, "y": 0, "width": { "mode": "hug" }, "height": { "mode": "hug" },
-        "chrome": { "background": true, "border": true, "fill": "white" }, "components": [part], "children": [] });
+        "chrome": { "background": true, "border": true, "fill": "white" }, "components": parts, "children": [] });
     let document = json!({ "id": "b-one", "name": name, "theme": "paper", "links": [], "arrows": [], "cards": [card] });
     w.ui("boards:create", json!({ "workspaceId": s.ws, "name": name, "board": document.to_string() }))
 }
@@ -1281,17 +1281,33 @@ fn a_text_edit_finds_the_only_text_part_by_place_whatever_its_id_is() {
     // An id that is an object, as only a hand-made snapshot has. The answer is the TS one; the op names
     // the part by that id, which neither side's replay of the stored JSON finds, so the words read back
     // unchanged on both. The core's own inverse is a noop where TS's is the patch's.
-    let object_id = one_part_board(&w, &s, "Object id", json!({ "id": { "x": 1 }, "kind": "text", "text": "old" }));
+    let object_id = parts_board(&w, &s, "Object id", json!([{ "id": { "x": 1 }, "kind": "text", "text": "old" }]));
     let done = edit(&object_id);
     assert_eq!(done["changes"], 1);
     assert_eq!(done["edits"], json!([{ "op": "text", "card": "c1", "part": { "x": 1 } }]));
     assert_eq!(seen(&w, &key, &object_id)["cards"][0]["text"], "old");
     assert_eq!(str_of(&ops(&w, &object_id)[0], "inv"), "{\"type\":\"noop\"}");
     // No id at all: the op names none, which finds the part on both sides, and the answer has no part.
-    let no_id = one_part_board(&w, &s, "No id", json!({ "kind": "text", "text": "old" }));
+    let no_id = parts_board(&w, &s, "No id", json!([{ "kind": "text", "text": "old" }]));
     let done = edit(&no_id);
     assert_eq!(done["edits"], json!([{ "op": "text", "card": "c1" }]));
     assert_eq!(seen(&w, &key, &no_id)["cards"][0]["text"], "new");
+}
+
+// Two parts share an id, and only the second is text. TS's partAt answers findPart(card, "a"), the
+// first part with that id, which is the image, and patchComponent writes the words onto that same
+// image; the text part keeps its own. The core does the same.
+#[test]
+fn a_text_edit_on_a_shared_id_writes_where_ts_writes() {
+    let (w, s, key) = world("boards-shared-id");
+    let parts = json!([{ "id": "a", "kind": "image", "media": "m1" }, { "id": "a", "kind": "text", "text": "old" }]);
+    let board = parts_board(&w, &s, "Shared", parts);
+    let done =
+        w.ok(&key, BOT, "board_edit", json!({ "id": board, "edits": [{ "op": "text", "card": "c1", "text": "new" }] }));
+    assert_eq!(done["edits"], json!([{ "op": "text", "card": "c1", "part": "a" }]));
+    let parts = seen(&w, &key, &board)["cards"][0]["parts"].clone();
+    assert_eq!(parts[0], json!({ "id": "a", "kind": "image", "text": "new", "image": "m1" }));
+    assert_eq!(parts[1]["text"], "old");
 }
 
 // ------------------------------------------------------------ refusals no TS test reaches

@@ -216,11 +216,14 @@ fn part_at(card: &Node, e: &Node, at: &str, kinds: &[&str], what: &str) -> AppRe
         return Ok(hit);
     }
     let mut fits: Vec<PartHit> = parts_of(card).into_iter().filter(|p| kind_in(&p.cmp, kinds)).collect();
-    // The one that fits, where it was found. Its op names it by id, and the core's find_part never
-    // matches an id that is an object (only a hand-made snapshot has one), so that op changes nothing
-    // where TS, holding the same object, patches it; strict_eq stays as === is for every other id.
+    // As TS, the first part with that id, which may be an earlier part of another kind. find_part only
+    // misses an id that is an object or a list, where TS's === on the same object finds this part, so
+    // its place is the TS answer; strict_eq stays as === is for ids read back from JSON.
     if fits.len() == 1 {
-        return Ok(fits.remove(0));
+        return Ok(match part_hit(card, fits[0].cmp.get("id"))? {
+            Some(hit) => hit,
+            None => fits.remove(0),
+        });
     }
     if fits.is_empty() {
         return Err(bad(
@@ -371,7 +374,8 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
             let card = card_at(board, e, at, "card")?;
             let kinds: Vec<&str> = TEXT_PARTS.iter().map(|(k, _)| *k).collect();
             let hit = part_at(&card, e, at, &kinds, "text")?;
-            let max = text_limit(hit.cmp.get("kind").str().unwrap_or("")).unwrap_or(0);
+            // A part of another kind sharing the id has no limit, as `length > undefined` is never true.
+            let max = text_limit(hit.cmp.get("kind").str().unwrap_or("")).unwrap_or(usize::MAX);
             let Some(t) = text_at(e, "text", at, max)? else { return Err(bad(&format!("{at}.text"), "is required")) };
             w.apply(
                 op(vec![
