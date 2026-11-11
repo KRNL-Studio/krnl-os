@@ -99,7 +99,7 @@ pub const MAX_NESTING: usize = 256;
 /// Why board JSON did not parse.
 #[derive(Debug)]
 pub enum ParseError {
-    Invalid(serde_json::Error),
+    Invalid,
     /// Valid JSON nested past `MAX_NESTING`, read only at its top level.
     Deep(Top),
 }
@@ -218,11 +218,11 @@ impl<'de> Deserialize<'de> for Shallow {
 pub(crate) fn parse_json<T: de::DeserializeOwned>(s: &str) -> Result<T, ParseError> {
     let mut de = serde_json::Deserializer::from_str(s);
     if !krnl_docs::document::nests_within(s, MAX_NESTING) {
-        let top = Top::deserialize(&mut de).and_then(|t| de.end().map(|()| t)).map_err(ParseError::Invalid)?;
+        let top = Top::deserialize(&mut de).and_then(|t| de.end().map(|()| t)).map_err(|_| ParseError::Invalid)?;
         return Err(ParseError::Deep(top));
     }
     de.disable_recursion_limit();
-    T::deserialize(&mut de).and_then(|v| de.end().map(|()| v)).map_err(ParseError::Invalid)
+    T::deserialize(&mut de).and_then(|v| de.end().map(|()| v)).map_err(|_| ParseError::Invalid)
 }
 
 impl Node {
@@ -890,7 +890,7 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
     }
     let mut b = match Node::parse(snapshot) {
         Ok(b) => b,
-        Err(ParseError::Invalid(_)) => return Err(bad("Invalid board snapshot")),
+        Err(ParseError::Invalid) => return Err(bad("Invalid board snapshot")),
         // Past the bound, safeIds in TS refuses any board that gets past the check of its top.
         Err(ParseError::Deep(top)) => {
             let board = top.is_object() && top.get("cards").is_none_or(|c| *c == Shallow::Array);

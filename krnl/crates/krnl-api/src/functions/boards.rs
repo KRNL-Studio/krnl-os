@@ -292,7 +292,7 @@ fn theme_of(board: &str, fallback: Value, explicit: bool) -> AppResult<Value> {
     // refused anyway (replay's safeIds), and parsing it could overflow the stack. A deliberate difference.
     let parsed = match parse_json(board) {
         Ok(parsed) => parsed,
-        Err(ParseError::Invalid(_)) => return Err(bad("Board is not valid JSON")),
+        Err(ParseError::Invalid) => return Err(bad("Board is not valid JSON")),
         Err(ParseError::Deep(_)) => return Err(deep()),
     };
     if parsed.is_null() {
@@ -400,7 +400,7 @@ fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 fn check_op_json(s: &str) -> AppResult<()> {
     let p = match parse_json(s) {
         Ok(p) => p,
-        Err(ParseError::Invalid(_)) => return Err(bad("That change is not valid JSON")),
+        Err(ParseError::Invalid) => return Err(bad("That change is not valid JSON")),
         // TS stores an op of any depth; past the bound one is refused (a deliberate difference),
         // after the checks TS makes of its top.
         Err(ParseError::Deep(top)) => {

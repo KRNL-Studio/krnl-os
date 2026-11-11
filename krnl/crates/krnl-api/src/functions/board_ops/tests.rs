@@ -75,7 +75,9 @@ fn a_board_at_the_nesting_bound_parses_clones_writes_and_drops_on_a_call_stack()
             drop(copy);
             drop(node);
             let value: Value = parse_json(&text).unwrap();
-            assert_eq!(value.clone().to_string(), text);
+            let copy = value.clone();
+            assert_eq!(copy.to_string(), text);
+            assert_eq!(copy, value);
         }
         // The walks stop at their own depths, well inside the bound.
         let board = format!("{{\"cards\":[],\"extra\":{}}}", nested(MAX_NESTING - 1));
@@ -112,7 +114,8 @@ fn json_past_the_nesting_bound_is_answered_by_its_top_level() {
             "Unsupported board change; save a board snapshot first",
         ),
     ] {
-        assert_eq!(replay_board(&snapshot, &ops).unwrap_err().to_string(), message, "{}", &snapshot[..20]);
+        let start: String = snapshot.chars().take(20).collect();
+        assert_eq!(replay_board(&snapshot, &ops).unwrap_err().to_string(), message, "{start}");
     }
     let Err(ParseError::Deep(top)) = Node::parse(&format!("{{\"id\":\"b1\",\"id\":\"b2\",\"x\":{deep}}}")) else {
         panic!("parsed past the bound")

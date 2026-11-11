@@ -170,7 +170,7 @@ fn fill_lookups(
         let key = match Node::parse(str_of(&target, "board")) {
             Ok(n) => n.get("id").str().map(str::to_owned),
             Err(ParseError::Deep(top)) => top.text("id").map(str::to_owned),
-            Err(ParseError::Invalid(_)) => None,
+            Err(ParseError::Invalid) => None,
         };
         let Some(key) = key.filter(|k| !k.is_empty()) else {
             return Err(bad(format!("{}: that board cannot be linked to yet; open it in KRNL OS once first", l.at)));
