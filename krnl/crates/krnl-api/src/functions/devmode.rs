@@ -4,7 +4,7 @@
 //! are not mounted in the core yet, and stay off in the desktop app for now. Their functions
 //! (`frame_site`, `frame_read`, `frame_pass`, `frame_write`) are here, internal as in the TS, for
 //! those routes to call.
-mod lib;
+pub(super) mod lib;
 mod pass;
 #[cfg(test)]
 mod tests;

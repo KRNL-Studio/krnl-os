@@ -140,7 +140,7 @@ impl Fixture {
         }
     }
     /// `anotherForm`: the form changed to these questions, with `status` preset and a daily limit maybe.
-    fn another_form(&self, daily_limit: Option<f64>, notes: bool, questions: &[&str]) -> AppResult<Value> {
+    fn another_form(&self, daily_limit: Option<impl Into<Value>>, notes: bool, questions: &[&str]) -> AppResult<Value> {
         if notes {
             self.ui(
                 "databases:properties",
@@ -155,7 +155,7 @@ impl Fixture {
             questions.iter().map(|p| json!({"propertyId":p,"label":p,"help":"","required":*p != "notes"})).collect();
         let mut a = json!({"formId":self.form,"name":"Contact us","fields":fields,"defaults":{"status":"new"},"thankYou":"We will be in touch."});
         if let Some(n) = daily_limit {
-            a["dailyLimit"] = json!(n);
+            a["dailyLimit"] = n.into();
         }
         self.w.call(&self.w.owner, "databaseForms:save", self.with_db(a))
     }
@@ -571,8 +571,14 @@ fn a_form_takes_its_owners_number_of_responses_a_day() {
     assert_eq!(f.count(), 5);
 }
 
-// TS: hub/convex/databaseForms.test.ts:569. NaN cannot be sent as JSON, so the TS's fifth refused number is
-// left out.
+/// A number JSON cannot hold, as the wire carries it: Convex's `$float`, the little-endian bytes in base64.
+fn wire_float(n: f64) -> Value {
+    use base64::Engine as _;
+    json!({"$float": base64::engine::general_purpose::STANDARD.encode(n.to_le_bytes())})
+}
+
+// TS: hub/convex/databaseForms.test.ts:569. Nothing left out: NaN goes as the wire carries it, as do
+// Infinity and -Infinity, which today's refuses with the same words.
 #[test]
 fn a_response_that_fails_to_save_does_not_use_up_the_day_and_the_owners_number_is_checked() {
     let f = fixture("forms-rollback");
@@ -584,8 +590,11 @@ fn a_response_that_fails_to_save_does_not_use_up_the_day_and_the_owners_number_i
     assert_eq!(f.post(&token, json!({"title":"Saved","email":"ok@example.com"}), "192.0.2.1").status, 200);
     assert_eq!(f.count(), 1);
     assert_eq!(f.post(&token, json!({"title":"Too many","email":"ok@example.com"}), "192.0.2.1").status, 429);
-    for n in [0.0, -1.0, 1.5, 10_001.0] {
-        let e = f.another_form(Some(n), false, &["title", "email"]).unwrap_err();
+    for n in [json!(0), json!(-1), json!(1.5), json!(10_001), wire_float(f64::NAN)]
+        .into_iter()
+        .chain([f64::INFINITY, f64::NEG_INFINITY].map(wire_float))
+    {
+        let e = f.another_form(Some(n.clone()), false, &["title", "email"]).unwrap_err();
         assert_eq!(e.to_string(), "Allow between 1 and 10,000 responses a day", "{n}");
     }
     assert!(f.another_form(Some(10_000.0), false, &["title", "email"]).is_ok());
@@ -610,7 +619,7 @@ fn a_form_with_no_number_set_takes_500_responses_a_day() {
 #[test]
 fn the_server_holds_answers_to_the_lengths_the_page_promises() {
     let f = fixture("forms-lengths");
-    f.another_form(None, true, &["title", "email", "notes"]).unwrap();
+    f.another_form(None::<f64>, true, &["title", "email", "notes"]).unwrap();
     let token = f.publish();
     let with = |k: &str, v: String| {
         let mut body = json!({"title":"Long","email":"ok@example.com"});

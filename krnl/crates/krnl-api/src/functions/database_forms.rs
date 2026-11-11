@@ -11,7 +11,7 @@
 use krnl_core::access::check;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::agent_api::names::decide;
@@ -25,6 +25,7 @@ use super::database_shared::{field, parse_cell};
 use super::database_templates::valid_presets;
 use super::database_values::{validate_cell, validate_values};
 use super::databases::{add_for, database_for, ensure_page_for, AddRows};
+use super::devmode::lib::number_in;
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::keys::{caller_key, sha256};
 use super::notify::{notify, Notice};
@@ -123,8 +124,15 @@ pub(crate) struct FormInput {
     pub thank_you: String,
     #[serde(default, deserialize_with = "optional")]
     pub redirect: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "wire_number")]
     pub daily_limit: Option<f64>,
+}
+
+/// `v.optional(v.number())` as today's handler reads it: a number, or one JSON cannot hold (NaN,
+/// Infinity) in Convex's `$float` form, decoded before the function runs (TS: hub/server/handler.ts:107
+/// jsonToConvex), so the number's own check refuses it.
+fn wire_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    number_in(&Value::deserialize(d)?).map(Some).ok_or_else(|| serde::de::Error::custom("dailyLimit is not a number"))
 }
 
 #[derive(Deserialize)]
