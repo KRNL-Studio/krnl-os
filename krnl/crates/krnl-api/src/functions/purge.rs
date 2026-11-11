@@ -905,13 +905,22 @@ impl Kept {
     /// database_move_in.rs's `move_one` leaves it. A table with no number (krnl-core's `number_of`) is a leaf,
     /// nothing kept hangs under it, so its rows are taken by their parent field alone: the editor's copy of a
     /// page, whose own ids are the editor component's. A file's `_storage` row and an issue's saved work queue
-    /// have no parent field, and go with what claims them.
-    fn of_its_table(&self) -> bool {
+    /// have no parent field, and go with what claims them. A kept copy of a live row also stays and is no
+    /// parent: its fields may name an old home or hold.
+    fn of_its_table(&self, r: &Read) -> AppResult<bool> {
         let ok = number_of(self.table).is_none() || is_id_of_table(&self.id, self.table);
         if !ok {
             tracing::warn!(id = self.id, table = self.table, "Kept row has an id of another table: it stays");
+            return Ok(false);
         }
-        ok
+        // A live copy may have moved elsewhere: the kept copy no longer owns what it names.
+        if let Some(table) = Table::ALL.into_iter().find(|t| t.name() == self.table) {
+            if r.get(table, &self.id)?.is_some() {
+                tracing::warn!(id = self.id, table = self.table, "Kept row has a live copy: it stays");
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1056,7 +1065,7 @@ fn drop_kept_under(
         }
         for row in rows {
             stack[last].after = row.rowid;
-            if !row.of_its_table() || open.contains(&(child, row.id.clone())) {
+            if !row.of_its_table(w)? || open.contains(&(child, row.id.clone())) {
                 continue;
             }
             if !leaf {
@@ -1409,7 +1418,7 @@ fn count_kept(
         let Some(last) = rows.last() else { return Ok(true) };
         after = last.rowid;
         for kept in rows {
-            if !kept.of_its_table() {
+            if !kept.of_its_table(r)? {
                 continue;
             }
             match tally.meet(child, &kept.id) {

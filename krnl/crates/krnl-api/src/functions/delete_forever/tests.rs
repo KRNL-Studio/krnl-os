@@ -1306,6 +1306,40 @@ fn a_kept_row_whose_id_is_another_tables_stays_and_is_no_parent() {
     assert_eq!(x.kept_ids(), (names(&["change-1", "not-a-row"]), Vec::new()));
 }
 
+// A kept copy of a live row is stale: it stays without taking its held page or the kept rows beneath it,
+// even when its old database goes. The preview counts none of them.
+#[test]
+fn a_kept_row_with_a_live_copy_stays_and_takes_nothing_through_it() {
+    let x = Fx::new("df-kept-live-copy");
+    let new_database = |name: &str| {
+        x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": name }))
+    };
+    let (database, other) = (new_database("Venues"), new_database("Other"));
+    let page = x.doc(&x.rohit, "Hall", None);
+    let ws = x.s.ws.as_str();
+    let row = x.w.put(Table::DatabaseRows, json!({ "workspaceId": ws, "databaseId": other, "pageId": page }));
+    x.w.patch(Table::Docs, &page, json!({ "databaseRowId": row }));
+    x.settle();
+    let before = x.what_goes(&x.rohit, "database", &database);
+    let (live_row, live_page) = (x.row(Table::DatabaseRows, &row), x.row(Table::Docs, &page));
+    x.keep_as(
+        ws,
+        &row,
+        "stale-row",
+        "databaseRows",
+        json!({ "workspaceId": ws, "databaseId": database, "pageId": page }),
+    );
+    x.keep(ws, &[("change", "databaseChanges", json!({ "workspaceId": ws, "databaseId": other, "rowId": row }))]);
+
+    assert_eq!(x.what_goes(&x.rohit, "database", &database), before);
+    x.remove(&x.rohit, "database", &database, "Venues").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Databases, &database));
+    assert_eq!(x.row(Table::DatabaseRows, &row), live_row);
+    assert_eq!(x.row(Table::Docs, &page), live_page);
+    assert_eq!(x.kept_ids(), (names(&["change", "stale-row"]), Vec::new()));
+}
+
 // TS: hub/convex/lib/purge.ts:606 dropFile and lib/media.ts:12 claimsOf, which asks by the file alone: a file goes only
 // once no claim on it is left, live or kept, in any workspace. A kept claim whose field is not a text claims nothing.
 #[test]
