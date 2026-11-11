@@ -1325,3 +1325,23 @@ fn a_file_goes_only_once_no_claim_is_left_live_or_kept_in_any_workspace() {
     assert!(!x.gone(Table::Storage, &live), "a kept row elsewhere still claims the page's file");
     assert_eq!(x.kept_ids(), (names(&["shared", "their-page", "theirs"]), names(&["shared"])));
 }
+
+// TS: hub/convex/lib/purge.ts:617 removeRow, for an issue's `workQueue`: today a field of the issue, which krnl-import
+// keeps aside by the issue's id while its job is open. It goes with the issue and is not counted apart from it.
+#[test]
+fn an_issues_saved_work_queue_goes_with_it_uncounted() {
+    let x = Fx::new("df-kept-queue");
+    let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Queued" }));
+    let (id, key) = (issue["id"].as_str().unwrap().to_owned(), issue["key"].as_str().unwrap().to_owned());
+    let other = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Also queued" }));
+    let other = other["id"].as_str().unwrap().to_owned();
+    let ws = x.s.ws.as_str();
+    let before = x.what_goes(&x.rohit, "issue", &id);
+    x.keep_as(ws, &id, "queue", "issues.workQueue", json!({ "workQueue": { "state": "queued" } }));
+    x.keep_as(ws, &other, "other-queue", "issues.workQueue", json!({ "workQueue": { "state": "queued" } }));
+    assert_eq!(x.what_goes(&x.rohit, "issue", &id), before);
+    x.remove(&x.rohit, "issue", &id, &key).unwrap();
+    x.settle();
+    assert!(x.gone(Table::Issues, &id));
+    assert_eq!(x.kept_ids(), (names(&["other-queue"]), Vec::new()));
+}

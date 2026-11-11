@@ -676,12 +676,25 @@ fn remove_editor_text(w: &Write, doc_id: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// An issue's work queue job that was still open when the workspace was exported: krnl-import keeps it aside by
+/// the issue's id under `issues.workQueue` (its `QUEUE_JOBS`) until the work queue is ported. Today it is a field
+/// of the issue, so it goes with the issue and is not counted apart from it, in the purge or in the census.
+fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
+    w.conn()
+        .execute("delete from importedRows where id = ?1 and tbl = 'issues.workQueue'", [issue_id])
+        .map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
 /// TS: lib/purge.ts:617 removeRow
 fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppResult<()> {
     w.delete(table, str_of(row, "_id"))?;
     counts.rows += 1;
     if table == Table::Docs {
         remove_editor_text(w, str_of(row, "_id"))?;
+    }
+    if table == Table::Issues {
+        remove_saved_queue(w, str_of(row, "_id"))?;
     }
     for field in entry(table).map_or(&[][..], |e| e.files) {
         if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
