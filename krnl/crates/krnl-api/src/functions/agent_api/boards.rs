@@ -1,7 +1,8 @@
 //! The agent API's boards: hub/convex/agentApi.ts:710-786 (the board as it stands, writing its ops,
 //! looking up what parts name), :981 (boardFor), and the actions boards, board_create, board_add,
-//! board_edit, board_upload_url, board_image, board_read (:2623-2760) and board_update (:3037).
-//! The cards, edits and reading are in functions/agent_boards.rs.
+//! board_edit, board_upload_url, board_image, board_read (:2623-2760), the comment actions
+//! board_comments, board_comment and board_comment_delete (:2763-2810), and board_update (:3037).
+//! The cards, edits and reading are in functions/agent_boards.rs; comments in functions/board_comments.rs.
 
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
@@ -23,6 +24,9 @@ use crate::access::{access, assert_can_at, folder_path, unique, Feature, Level, 
 use crate::functions::agent_boards::{
     apply_edit, arrows_from, card_from, cards_from, from_arg, object, read_board, rid, text, BoardWriter, CardNames,
     NewCard, PartLookups, Wanted,
+};
+use crate::functions::board_comments::{
+    board_threads, comment_on_card, remove_board_comment, reply_in_thread, resolve_thread,
 };
 use crate::functions::board_ops::{replay_board, Node, MAX_BOARD};
 use crate::functions::boards::{create_board, update_board, CreateBoard};
@@ -544,6 +548,125 @@ pub(super) fn board_read(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<V
     out.insert("name".into(), b.get("name").cloned().unwrap_or(Value::Null));
     out.extend(read_board(&live_board(r, &b)?.0));
     Ok(plain(Value::Object(out)))
+}
+
+/// A field of a stored comment as TS puts it in an answer. One an imported row lacks is undefined there,
+/// which JSON leaves out; board_threads gives it as null.
+fn put_given(out: &mut Map<String, Value>, key: &str, v: &Value) {
+    if !v.is_null() {
+        out.insert(key.into(), v.clone());
+    }
+}
+
+// TS: hub/convex/agentApi.ts:2763 (board_comments): the comment threads on a board's cards, or on one
+// card, as the app shows them.
+pub(super) fn board_comments(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
+    let b = board_for(ctx, r, me, a, Level::View)?;
+    let card = str(a, "card", 64)?;
+    let found = board_threads(ctx, r, me, &b)?;
+    let threads: Vec<Value> = found["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| card.is_none_or(|c| t["cardId"].as_str() == Some(c)))
+        .map(|t| {
+            let mut o = Map::new();
+            o.insert("id".into(), t["_id"].clone());
+            put_given(&mut o, "card", &t["cardId"]);
+            o.insert("resolved".into(), t["resolved"].clone());
+            if truthy(t.get("resolvedBy")) {
+                o.insert("resolvedBy".into(), t["resolvedBy"].clone());
+            }
+            let comments: Vec<Value> = t["comments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| {
+                    let mut x = Map::new();
+                    x.insert("id".into(), c["_id"].clone());
+                    x.insert("author".into(), c["author"].clone());
+                    put_given(&mut x, "text", &c["body"]);
+                    x.insert("at".into(), c["at"].clone());
+                    x.insert("canRemove".into(), c["canRemove"].clone());
+                    Value::Object(x)
+                })
+                .collect();
+            o.insert("comments".into(), Value::Array(comments));
+            Value::Object(o)
+        })
+        .collect();
+    let mut out = Map::new();
+    out.insert("id".into(), b["_id"].clone());
+    out.insert("threads".into(), Value::Array(threads));
+    if found["truncated"] == json!(true) {
+        out.insert("truncated".into(), json!(true));
+    }
+    Ok(plain(Value::Object(out)))
+}
+
+// TS: hub/convex/agentApi.ts:2784 (board_comment): comment on a card, which starts a thread; or reply in
+// a thread, resolve it or open it again.
+pub(super) fn board_comment(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let resolved = bool(a, "resolved")?;
+    if let Some(thread_ref) = str(a, "thread", TEXT_MAX)? {
+        if !is_id_of(thread_ref, Table::BoardComments) {
+            return Err(AppError::app("not_found", "No such comment thread"));
+        }
+        let text = str(a, "text", 10_000)?;
+        if text.is_none() && resolved.is_none() {
+            return Err(bad("Give text to reply, or resolved: true or false"));
+        }
+        let reply = match text {
+            Some(text) => Some(reply_in_thread(ctx, w, me, thread_ref, text)?),
+            None => None,
+        };
+        if let Some(resolved) = resolved {
+            resolve_thread(ctx, w, me, thread_ref, resolved)?;
+        }
+        let mut out = Map::new();
+        out.insert("thread".into(), json!(thread_ref));
+        if let Some(reply) = reply {
+            out.insert("id".into(), json!(reply));
+        }
+        if let Some(resolved) = resolved {
+            out.insert("resolved".into(), json!(resolved));
+        }
+        return Ok(plain(Value::Object(out)));
+    }
+    if resolved.is_some() {
+        return Err(bad("resolved needs the thread it is for"));
+    }
+    let b = board_for(ctx, w, me, a, Level::View)?;
+    let card = need_max(a, "card", 64)?;
+    // An agent names a card from board_read; one that is not on the board is a mistake worth saying.
+    let read = read_board(&live_board(w, &b)?.0);
+    let cards = read.get("cards").and_then(Value::as_array);
+    if !cards.is_some_and(|cards| cards.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(card))) {
+        return Err(AppError::app(
+            "not_found",
+            format!("No card \"{card}\" on that board. board_read lists the cards with their ids."),
+        ));
+    }
+    // TS reads the text as commentOnCard's argument, so it is refused before anything commentOnCard checks.
+    let text = need_max(a, "text", 10_000)?;
+    let made = comment_on_card(ctx, w, me, &b, card, text)?;
+    Ok(plain(json!({ "id": made, "thread": made })))
+}
+
+// TS: hub/convex/agentApi.ts:2806 (board_comment_delete)
+pub(super) fn board_comment_delete(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &Args,
+    _: &Verified,
+) -> AppResult<Visible<Value>> {
+    let comment = need(a, "comment")?;
+    if !is_id_of(comment, Table::BoardComments) {
+        return Err(AppError::app("not_found", "No such comment"));
+    }
+    remove_board_comment(ctx, w, me, comment)?;
+    Ok(plain(json!({ "ok": true })))
 }
 
 // TS: hub/convex/agentApi.ts:3037 (board_update)
