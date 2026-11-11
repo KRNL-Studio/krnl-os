@@ -237,8 +237,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // The inbox. An item goes with whatever it points at, as well as with the person it was for. Today's
-    // links from a board comment come with the comments table.
+    // The inbox. An item goes with whatever it points at, as well as with the person it was for.
     Entry {
         table: Table::Notifications,
         parents: &[
@@ -249,6 +248,7 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Boards, "by_boardId", "boardId"),
             under!(Runs, "by_runId", "runId"),
             under!(Channels, "by_channelId", "channelId"),
+            under!(BoardComments, "by_boardCommentId", "boardCommentId"),
         ],
         references: &[(
             "issueIds",
@@ -409,9 +409,11 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
         ..ENTRY
     },
-    // TS: lib/purge.ts:426-436. All three export as workspaceRows; media carries its file.
+    // TS: lib/purge.ts:426-436. Boards, ops and media export as workspaceRows, comments as sharedRows;
+    // media carries its file.
     Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
     Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
+    Entry { table: Table::BoardComments, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
     Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
     // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins. Here, after boardMedia, so the tables that
     // hold files stay in MEDIA_TABLES' order.

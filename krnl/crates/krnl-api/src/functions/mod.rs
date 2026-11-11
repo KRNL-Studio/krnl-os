@@ -24,6 +24,7 @@ mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
 mod agents;
+mod board_comments;
 mod board_ops;
 mod boards;
 mod boot;
@@ -159,6 +160,7 @@ pub type Jobs = &'static [(&'static str, Job)];
 const MODULES: &[Functions] = &[
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
+    board_comments::FUNCTIONS,
     boards::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,

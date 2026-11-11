@@ -1152,7 +1152,7 @@ fn a_workspace_reaches_every_table_that_names_one_and_an_account_its_history_and
 // TS: tests/purge-map.test.ts:216 and :230
 #[test]
 fn every_other_root_reaches_what_the_design_lists() {
-    let takes: [(Table, &[Table]); 4] = [
+    let takes: [(Table, &[Table]); 5] = [
         (
             Table::Issues,
             &[Table::IssueDescriptions, Table::IssueActivity, Table::Notifications, Table::Runs, Table::RunIssues],
@@ -1181,6 +1181,7 @@ fn every_other_root_reaches_what_the_design_lists() {
                 Table::Docs,
             ],
         ),
+        (Table::Boards, &[Table::BoardOps, Table::BoardMedia, Table::BoardComments]),
         (Table::Channels, &[Table::Messages, Table::Notifications, Table::Runs]),
     ];
     for (root, list) in takes {

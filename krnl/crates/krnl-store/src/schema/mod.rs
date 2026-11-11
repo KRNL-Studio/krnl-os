@@ -83,6 +83,7 @@ macro_rules! search {
 mod access;
 mod agent_api;
 mod agent_sessions;
+mod board_comments;
 mod boards;
 mod chat;
 mod client_errors;
@@ -173,6 +174,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &deletions::SCHEMA,
     &issue_moves::SCHEMA,
     &boards::SCHEMA,
+    &board_comments::SCHEMA,
     &reviews::SCHEMA,
     &working_rules::SCHEMA,
     #[cfg(test)]
