@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 
 use krnl_core::id::is_id_of;
-use krnl_core::parents::PARENTS;
+use krnl_core::parents::{is_id_of_table, number_of, PARENTS};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{kept_field, Doc, Index, Order, Read, Write};
@@ -720,11 +720,12 @@ fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// The query for the kept rows of `?1` in workspace `?2` whose `field` is `?3`, at most `?4`, each with the
-/// file it claims.
+/// The query for the kept rows of `?1` in workspace `?2` whose `field` is `?3`, after rowid `?5` in rowid order
+/// (the index's own order past its fields), at most `?4`, each with the file it claims.
 fn kept_rows_sql(field: &str) -> String {
     format!(
-        "select id, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 limit ?4",
+        "select rowid, id, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5
+         order by rowid limit ?4",
         kept_field("storageId"),
         kept_field(field)
     )
@@ -738,33 +739,57 @@ fn kept_claim_sql() -> String {
     )
 }
 
-/// A kept row: its table, its id, the file it claims, and the next kept table under it to look in.
+/// A kept row: its table, its id, the file it claims, the next kept table under it to look in, and the rowid
+/// in that table read up to, past rows that stay.
 struct Kept {
+    rowid: i64,
     table: &'static str,
     id: String,
     file: Option<String>,
     edge: usize,
+    after: i64,
 }
 
 impl Kept {
     fn cost(&self) -> i64 {
         1 + i64::from(self.file.is_some())
     }
+
+    /// Whether it is a row of its table, as its id says, and so hangs where its parent field says. One that
+    /// is not (a kept row whose id is another table's) is no parent of anything, and stays, as
+    /// database_move_in.rs's `move_one` leaves it. A table with no number (krnl-core's `number_of`) is a leaf,
+    /// nothing kept hangs under it, so its rows are taken by their parent field alone: the editor's copy of a
+    /// page, whose own ids are the editor component's. A file's `_storage` row and an issue's saved work queue
+    /// have no parent field, and go with what claims them.
+    fn of_its_table(&self) -> bool {
+        let ok = number_of(self.table).is_none() || is_id_of_table(&self.id, self.table);
+        if !ok {
+            tracing::warn!(id = self.id, table = self.table, "Kept row has an id of another table: it stays");
+        }
+        ok
+    }
 }
 
 fn kept_rows(
     r: &Read,
-    table: &'static str,
-    field: &str,
+    (table, field): (&'static str, &str),
     workspace: &str,
     parent: &str,
+    after: i64,
     take: i64,
 ) -> AppResult<Vec<Kept>> {
     let mut stmt = r.conn().prepare_cached(&kept_rows_sql(field)).map_err(anyhow::Error::from)?;
     let found = stmt
-        .query_map(params![table, workspace, parent, take.max(0)], |row| {
-            let file: Option<String> = row.get(1)?;
-            Ok(Kept { table, id: row.get(0)?, file: file.filter(|f| !f.is_empty()), edge: 0 })
+        .query_map(params![table, workspace, parent, take.max(0), after], |row| {
+            let file: Option<String> = row.get(2)?;
+            Ok(Kept {
+                rowid: row.get(0)?,
+                table,
+                id: row.get(1)?,
+                file: file.filter(|f| !f.is_empty()),
+                edge: 0,
+                after: 0,
+            })
         })
         .map_err(anyhow::Error::from)?;
     Ok(found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
@@ -817,7 +842,7 @@ fn drop_kept_row(w: &Write, row: &Kept, workspace: &str, counts: &mut Counts) ->
 /// walks the live rows. True when none are left.
 fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) -> AppResult<bool> {
     let Some(workspace) = workspace_of(frame) else { return Ok(true) };
-    let top = Kept { table: frame.table.name(), id: frame.id.clone(), file: None, edge: 0 };
+    let top = Kept { rowid: 0, table: frame.table.name(), id: frame.id.clone(), file: None, edge: 0, after: 0 };
     let mut open: HashSet<(&str, String)> = HashSet::from([(top.table, top.id.clone())]);
     let mut stack = vec![top];
     while let Some(kept) = stack.last() {
@@ -836,27 +861,30 @@ fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) ->
         if counts.room(batch) < 1 {
             return Ok(false);
         }
-        let (parent, last) = (kept.id.clone(), stack.len() - 1);
-        if kept_under(child).is_empty() {
-            let rows = kept_rows(w, child, field, workspace, &parent, (counts.room(batch) / 2).clamp(1, READ_BATCH))?;
-            if rows.is_empty() {
-                stack[last].edge += 1;
+        let (parent, after, last) = (kept.id.clone(), kept.after, stack.len() - 1);
+        // Leaves are taken a batch at a time; a row with kept rows of its own is walked before the next is read.
+        let leaf = kept_under(child).is_empty();
+        let take = if leaf { (counts.room(batch) / 2).clamp(1, READ_BATCH) } else { READ_BATCH };
+        let rows = kept_rows(w, (child, field), workspace, &parent, after, take)?;
+        if rows.is_empty() {
+            stack[last].edge += 1;
+            stack[last].after = 0;
+            continue;
+        }
+        for row in rows {
+            stack[last].after = row.rowid;
+            if !row.of_its_table() || open.contains(&(child, row.id.clone())) {
+                continue;
             }
-            for row in &rows {
-                if counts.room(batch) < row.cost() {
-                    return Ok(false);
-                }
-                drop_kept_row(w, row, workspace, counts)?;
+            if !leaf {
+                open.insert((child, row.id.clone()));
+                stack.push(row);
+                break;
             }
-        } else {
-            let rows = kept_rows(w, child, field, workspace, &parent, stack.len() as i64 + 1)?;
-            match rows.into_iter().find(|row| !open.contains(&(child, row.id.clone()))) {
-                Some(next) => {
-                    open.insert((child, next.id.clone()));
-                    stack.push(next);
-                }
-                None => stack[last].edge += 1,
+            if counts.room(batch) < row.cost() {
+                return Ok(false);
             }
+            drop_kept_row(w, &row, workspace, counts)?;
         }
     }
     Ok(true)
@@ -1100,8 +1128,8 @@ fn count_kept(
     let mut stack = vec![(frame.table.name(), frame.id.clone())];
     while let Some((table, id)) = stack.pop() {
         for (child, field) in kept_under(table) {
-            for kept in kept_rows(r, child, field, workspace, &id, limit - *read + 1)? {
-                if seen.contains(&(child, kept.id.clone())) {
+            for kept in kept_rows(r, (child, field), workspace, &id, 0, limit - *read + 1)? {
+                if !kept.of_its_table() || seen.contains(&(child, kept.id.clone())) {
                     continue;
                 }
                 if *read >= limit {

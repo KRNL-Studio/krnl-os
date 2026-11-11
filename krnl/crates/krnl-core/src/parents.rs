@@ -13,6 +13,8 @@
 //! `held: 'pageId'` for docs): the page goes with it and never on its own (TS:
 //! hub/convex/deleteForever.ts:198), and the core writes the page's title through it.
 
+use crate::{table_number_of, Table};
+
 const PROJECT: (&str, &str) = ("projectId", "projects");
 const FOLDER: (&str, &str) = ("folderId", "folders");
 const ISSUE: (&str, &str) = ("issueId", "issues");
@@ -70,6 +72,35 @@ pub fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
     PARENTS.iter().find(|(t, _)| *t == table).map_or(&[], |&(_, links)| links)
 }
 
+/// Today's numbers for the tables of PARENTS the core has no table for yet (TS: hub/server/engine/registry.ts
+/// APP_NUMBERS), so an id kept aside for one can be checked as an id of that table. The editor's copy of a page
+/// is left out: it is the page's, found by the page's id, and never a parent. The core's own tables have
+/// `Table::number`.
+pub static NUMBERS: &[(&str, u32)] = &[
+    ("githubRepos", 10181),
+    ("changelogEntries", 10184),
+    ("whatsTrueLinks", 10360),
+    ("githubLinks", 10182),
+    ("releaseFeeds", 10260),
+    ("databaseForms", 10131),
+    ("boardComments", 10390),
+];
+
+/// The number today's backend gives `table`, by its name: the core's, or one of NUMBERS.
+pub fn number_of(table: &str) -> Option<u32> {
+    Table::ALL
+        .into_iter()
+        .find(|t| t.name() == table)
+        .map(Table::number)
+        .or_else(|| NUMBERS.iter().find(|(t, _)| *t == table).map(|&(_, n)| n))
+}
+
+/// Whether `id` is an id of today's table `table`. A table with no number here (a kept row's file, the editor's
+/// copy of a page) answers no.
+pub fn is_id_of_table(id: &str, table: &str) -> bool {
+    number_of(table).is_some_and(|n| table_number_of(id) == Some(n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +114,31 @@ mod tests {
         }
         assert_eq!(parents("pins"), [ISSUE, ("siteId", "sites")]);
         assert!(parents("users").is_empty());
+    }
+
+    // The numbers are today's, read from the registry itself, for every table of PARENTS but the editor's copy of a
+    // page; and a table the core gains leaves NUMBERS, so there is one copy of each number.
+    #[test]
+    fn each_table_has_todays_number() {
+        let registry =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/server/engine/registry.ts"))
+                .unwrap();
+        let todays = |table: &str| -> Option<u32> {
+            registry.lines().find_map(|line| {
+                let (name, number) = line.trim().split_once(": ")?;
+                (name.trim_matches('\'') == table).then(|| number.trim_end_matches(',').parse().ok())?
+            })
+        };
+        for (table, _) in PARENTS.iter().filter(|(t, _)| !t.starts_with("prosemirrorSync/")) {
+            assert_eq!(number_of(table), todays(table), "{table}");
+            assert!(number_of(table).is_some(), "{table}");
+        }
+        for (table, _) in NUMBERS {
+            assert!(Table::ALL.iter().all(|t| t.name() != *table), "{table} is the core's now: take it out of NUMBERS");
+        }
+        let issue = crate::id::new_id(Table::Issues);
+        assert!(is_id_of_table(&issue, "issues"));
+        assert!(!is_id_of_table(&issue, "docs") && !is_id_of_table(&issue, "githubRepos"));
+        assert!(!is_id_of_table(&issue, "prosemirrorSync/snapshots"));
     }
 }

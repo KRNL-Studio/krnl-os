@@ -3,6 +3,10 @@
 //! knowledge (moveKnowledge.ts) is not in the core yet: where today's tests move it, the project's
 //! `moving` and `movingIn` are set, and docs moved, as that move leaves them.
 
+use std::collections::HashMap;
+
+use krnl_core::id::new_id_numbered;
+use krnl_core::parents::number_of;
 use krnl_core::{AppError, Table};
 use krnl_store::Doc;
 use serde_json::{json, Value};
@@ -993,20 +997,36 @@ fn a_projects_site_and_its_pins_are_said_in_words() {
 /* ------------------------------------------------------------------ what krnl-import kept aside */
 
 impl Fx {
-    /// Rows written straight into `importedRows` of workspace `ws`, as krnl-import keeps them aside: (id, table, doc).
+    /// Rows written straight into `importedRows` of workspace `ws`, as krnl-import keeps them aside: (label, table,
+    /// doc). Each gets a new id of its table (its label, for a table with no number), its label kept in its doc for `kept_ids`, and a field naming an earlier
+    /// row's label names that row's id instead.
     fn keep(&self, ws: &str, rows: &[(&str, &str, Value)]) {
+        let mut ids: HashMap<String, String> = HashMap::new();
+        for (label, tbl, doc) in rows {
+            let id = number_of(tbl).map_or_else(|| (*label).to_owned(), new_id_numbered);
+            let mut doc = doc.clone();
+            for value in doc.as_object_mut().unwrap().values_mut() {
+                if let Some(id) = value.as_str().and_then(|v| ids.get(v)) {
+                    *value = json!(id);
+                }
+            }
+            self.keep_as(ws, &id, label, tbl, doc);
+            ids.insert((*label).to_owned(), id);
+        }
+    }
+
+    /// One row written into `importedRows` with the id given.
+    fn keep_as(&self, ws: &str, id: &str, label: &str, tbl: &str, mut doc: Value) {
         use krnl_store::rusqlite::params;
+        doc["label"] = json!(label);
         self.w
             .app
             .store
             .write(|tx| {
-                for (id, tbl, doc) in rows {
-                    tx.conn().execute(
-                        "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, 1.0, ?3, ?4)",
-                        params![id, tbl, doc.to_string(), ws],
-                    )?;
-                }
-                Ok(())
+                Ok(tx.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, 1.0, ?3, ?4)",
+                    params![id, tbl, doc.to_string(), ws],
+                )?)
             })
             .unwrap();
     }
@@ -1034,7 +1054,8 @@ impl Fx {
             .unwrap();
     }
 
-    /// The ids left in `importedRows` and in `importedFiles`, each sorted.
+    /// What is left in `importedRows`, by label (a file's `_storage` row by its id), and the ids left in
+    /// `importedFiles`, each sorted.
     fn kept_ids(&self) -> (Vec<String>, Vec<String>) {
         let ids = |sql: &str| -> Vec<String> {
             self.w
@@ -1047,7 +1068,9 @@ impl Fx {
                 })
                 .unwrap()
         };
-        (ids("select id from importedRows order by id"), ids("select id from importedFiles order by id"))
+        let mut rows = ids("select coalesce(doc ->> '$.label', id) from importedRows");
+        rows.sort();
+        (rows, ids("select id from importedFiles order by id"))
     }
 }
 
@@ -1241,4 +1264,32 @@ fn a_database_goes_for_good_with_its_kept_form_and_rows() {
     x.settle();
     assert!(x.gone(Table::Databases, &database));
     assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
+}
+
+// A kept row whose id is not of its table is no parent of anything, and stays (database_move_in.rs `move_one` leaves
+// it too): a kept row of the database named by a page's id does not take the changes of another database that name
+// that page's id as their row.
+#[test]
+fn a_kept_row_whose_id_is_another_tables_stays_and_is_no_parent() {
+    let x = Fx::new("df-kept-wrong-id");
+    let new_database = |name: &str| {
+        x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": name }))
+    };
+    let (database, other) = (new_database("Venues"), new_database("Other"));
+    let ws = x.s.ws.as_str();
+    let page_id = krnl_core::new_id(Table::Docs);
+    x.keep_as(ws, &page_id, "not-a-row", "databaseRows", json!({ "workspaceId": ws, "databaseId": database }));
+    x.keep(
+        ws,
+        &[
+            ("row-1", "databaseRows", json!({ "workspaceId": ws, "databaseId": database })),
+            ("change-1", "databaseChanges", json!({ "workspaceId": ws, "databaseId": other, "rowId": page_id })),
+        ],
+    );
+    let preview = x.what_goes(&x.rohit, "database", &database);
+    assert!(goes(&preview).contains(&json!({ "count": 1, "words": "row" })), "{preview}");
+    x.remove(&x.rohit, "database", &database, "Venues").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Databases, &database));
+    assert_eq!(x.kept_ids(), (names(&["change-1", "not-a-row"]), Vec::new()));
 }

@@ -1323,9 +1323,9 @@ fn kept_rows_are_found_through_their_fields_indexes() {
                 Ok(rows.collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::from)?.join("; "))
             };
             Ok([
-                explain(kept_rows_sql("docId"), params!["docMedia", "w", "d", 10])?,
+                explain(kept_rows_sql("docId"), params!["docMedia", "w", "d", 10, 0])?,
                 explain(kept_claim_sql(), params!["docMedia", "boardMedia", "issueMedia", "w", "f"])?,
-                explain(kept_rows_sql("parentId"), params!["docs", "w", "d", 10])?,
+                explain(kept_rows_sql("parentId"), params!["docs", "w", "d", 10, 0])?,
             ])
         })
         .unwrap();
@@ -1333,4 +1333,14 @@ fn kept_rows_are_found_through_their_fields_indexes() {
     assert!(plans[0].contains("USING INDEX importedRows_by_docId"), "{}", plans[0]);
     assert!(plans[1].contains("USING INDEX importedRows_by_storageId"), "{}", plans[1]);
     assert!(plans[2].contains("USING INDEX importedRows_by_tbl"), "{}", plans[2]);
+}
+
+// A kept table with no number is never a parent of kept rows, so taking its rows unchecked takes no one else's.
+#[test]
+fn nothing_kept_hangs_under_a_table_with_no_number() {
+    for (table, _) in krnl_core::parents::PARENTS {
+        if krnl_core::parents::number_of(table).is_none() {
+            assert!(kept_under(table).is_empty(), "{table}");
+        }
+    }
 }
