@@ -18,7 +18,7 @@ fn bad(message: impl Into<String>) -> AppError {
 }
 
 /// `n.toLocaleString('en-GB')` for a count: digits in threes, with commas.
-fn count(n: usize) -> String {
+pub(crate) fn count(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {

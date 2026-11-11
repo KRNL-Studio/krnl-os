@@ -52,6 +52,7 @@ const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
 
 /** Table numbers in today's schema (hub/server/engine/ids.ts), for the ones the scripts meet. */
 export const NAMES = {
+  10003: 'boards',
   10004: 'channels',
   10005: 'docs',
   10006: 'grants',

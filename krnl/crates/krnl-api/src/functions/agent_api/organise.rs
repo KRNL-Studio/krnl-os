@@ -38,7 +38,14 @@ fn new_text<'a>(a: &'a Args, k: &str, max: usize, kept: impl FnOnce(&str) -> Str
 }
 
 // TS: hub/convex/agentApi.ts:792 (inProject)
-fn in_project(ctx: &Ctx, r: &Read, me: &Doc, reference: Option<&str>, item: &Doc, what: &str) -> AppResult<()> {
+pub(super) fn in_project(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    reference: Option<&str>,
+    item: &Doc,
+    what: &str,
+) -> AppResult<()> {
     if let Some(project) = project_for(ctx, r, me, reference)? {
         if item.get("projectId").and_then(Value::as_str) != Some(id(&project)) {
             return Err(bad(format!("That {what} is not in {}", str_of(&project, "name"))));

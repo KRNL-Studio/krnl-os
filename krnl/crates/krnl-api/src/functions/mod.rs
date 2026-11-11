@@ -16,6 +16,7 @@ pub mod paging;
 pub mod people;
 
 pub(crate) mod agent_api;
+mod agent_boards;
 mod agent_dispatch;
 mod agent_hooks;
 #[cfg(test)]
