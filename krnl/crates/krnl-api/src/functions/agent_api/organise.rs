@@ -48,7 +48,7 @@ fn in_project(ctx: &Ctx, r: &Read, me: &Doc, reference: Option<&str>, item: &Doc
 }
 
 // TS: hub/convex/agentApi.ts:922 (channelFor)
-fn channel_for(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Doc> {
+pub(super) fn channel_for(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Doc> {
     let reference = need_max(a, "channel", 100)?;
     let project_ref = optional_ref(a, "project", TEXT_MAX)?;
     let ac = access(ctx, r, me);

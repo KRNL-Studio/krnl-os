@@ -1,0 +1,890 @@
+//! hub/convex/deleteForever.test.ts, the deleteForever parts of knowledgeBulk.test.ts, and the cases of
+//! issues.test.ts, runs.test.ts and subIssues.test.ts that delete an issue for good. Moving a project's
+//! knowledge (moveKnowledge.ts) is not in the core yet: where today's tests move it, the project's
+//! `moving` and `movingIn` are set, and docs moved, as that move leaves them.
+
+use krnl_core::{AppError, Table};
+use krnl_store::Doc;
+use serde_json::{json, Value};
+
+use crate::functions::agent_api::tests::{Studio, World};
+use crate::functions::purge::PURGE_BATCH;
+use crate::functions::world::person;
+use crate::functions::{fields, now_ms};
+use crate::Identity;
+
+/// deleteForever.test.ts:14 world: Rohit owns KRNL and its project Vale; Priya and Sam came in by a code.
+pub(crate) struct Fx {
+    pub w: World,
+    pub s: Studio,
+    pub vale: String,
+    pub rohit: Identity,
+    pub priya: Identity,
+    pub priya_id: String,
+    pub sam: Identity,
+    /// Vale's #general.
+    pub general: String,
+}
+
+impl Fx {
+    pub(crate) fn new(name: &str) -> Fx {
+        let w = World::new(name);
+        let s = w.studio("KRNL");
+        let vale = w.project(&s, "Vale");
+        let code = w.ui("rooms:createCode", json!({ "workspaceId": s.ws }));
+        let join = |letters: &str| {
+            let who = person(letters);
+            w.ui_as(&who, "users:ensure", json!({})).unwrap();
+            w.ui_as(&who, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+            let id = w.member(&s, &who.name);
+            (who, id)
+        };
+        let (priya, priya_id) = join("priya");
+        let (sam, _) = join("sam");
+        let general = w.channel(&s, Some(&vale));
+        let rohit = w.app.identity.clone();
+        Fx { w, s, vale, rohit, priya, priya_id, sam, general }
+    }
+
+    pub(crate) fn call(&self, who: &Identity, path: &str, a: Value) -> Result<Value, AppError> {
+        self.w.ui_as(who, path, a)
+    }
+
+    pub(crate) fn ok(&self, who: &Identity, path: &str, a: Value) -> Value {
+        self.call(who, path, a).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    pub(crate) fn no(&self, who: &Identity, path: &str, a: Value) -> String {
+        match self.call(who, path, a) {
+            Err(e) => e.to_string(),
+            Ok(v) => panic!("{path} was not refused: {v}"),
+        }
+    }
+
+    pub(crate) fn doc(&self, who: &Identity, title: &str, parent: Option<&str>) -> String {
+        let mut a = json!({ "workspaceId": self.s.ws, "projectId": self.vale, "title": title });
+        if let Some(p) = parent {
+            a["parentId"] = json!(p);
+        }
+        self.ok(who, "docs:create", a).as_str().unwrap().to_owned()
+    }
+
+    pub(crate) fn made(&self, who: &Identity, path: &str, a: Value) -> String {
+        self.ok(who, path, a).as_str().unwrap().to_owned()
+    }
+
+    pub(crate) fn row(&self, table: Table, id: &str) -> Option<Doc> {
+        self.w.app.store.read(|r| r.get(table, id)).unwrap()
+    }
+
+    pub(crate) fn gone(&self, table: Table, id: &str) -> bool {
+        self.row(table, id).is_none()
+    }
+
+    pub(crate) fn remove(&self, who: &Identity, kind: &str, id: &str, confirm: &str) -> Result<Value, AppError> {
+        self.call(who, "deleteForever:remove", json!({ "target": { "kind": kind, "id": id }, "confirm": confirm }))
+    }
+
+    pub(crate) fn what_goes(&self, who: &Identity, kind: &str, id: &str) -> Value {
+        self.ok(who, "deleteForever:whatGoes", json!({ "target": { "kind": kind, "id": id } }))
+    }
+
+    pub(crate) fn archive_project(&self, id: &str) {
+        self.ok(&self.rohit, "projects:update", json!({ "projectId": id, "status": "archived" }));
+    }
+
+    /// deleteForever.test.ts:395 crowded: pages put straight into a project, more than one call takes.
+    pub(crate) fn crowded(&self, project: &str, n: i64) {
+        let (ws, me) = (self.s.ws.clone(), self.s.owner.clone());
+        self.w
+            .app
+            .store
+            .write(|tx| {
+                for i in 0..n {
+                    let doc = json!({ "workspaceId": ws, "projectId": project, "title": format!("Page {i}"),
+                                      "markdown": "", "archived": false, "createdBy": me, "updatedAt": 0, "updatedBy": me });
+                    tx.insert(Table::Docs, fields(doc))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn pending(&self) -> i64 {
+        self.w
+            .app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select count(*) from _scheduled_functions where doc ->> '$.state.kind' = 'pending'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn pending_names(&self) -> Vec<String> {
+        self.w
+            .app
+            .store
+            .read(|r| {
+                let mut stmt = r.conn().prepare(
+                    "select doc ->> '$.name' from _scheduled_functions where doc ->> '$.state.kind' = 'pending'",
+                )?;
+                let names = stmt.query_map([], |row| row.get(0))?;
+                Ok(names.collect::<Result<Vec<String>, _>>()?)
+            })
+            .unwrap()
+    }
+
+    /// As `t.finishAllScheduledFunctions`: every job, however far off, and the ones they schedule, until none is
+    /// left. A queued run's half-hourly check is among them.
+    pub(crate) fn settle(&self) {
+        for _ in 0..200 {
+            if self.pending() == 0 {
+                return;
+            }
+            for action in crate::scheduler::run_due(&self.w.app, now_ms() + 2.0 * 3_600_000.0).unwrap().actions {
+                action.join().unwrap();
+            }
+        }
+        panic!("the jobs never settled: {:?}", self.pending_names());
+    }
+
+    /// deleteForever.test.ts:365 deleteStoppingPartWay: Vale is deleted for good with its next batch failing, as a
+    /// batch can, so the deletion stops part way and the project stays, marked as being deleted.
+    pub(crate) fn delete_stopping_part_way(&self) {
+        assert_eq!(self.remove(&self.rohit, "project", &self.vale, "Vale").unwrap(), json!({ "done": false }));
+        self.w
+            .app
+            .store
+            .write(|tx| {
+                Ok(tx.conn().execute(
+                    "update _scheduled_functions set doc = json_set(doc, '$.state.kind', 'failed')
+                     where doc ->> '$.name' = 'deletions:step' and doc ->> '$.state.kind' = 'pending'",
+                    [],
+                )?)
+            })
+            .unwrap();
+        self.settle();
+    }
+
+    /// Notifications in a channel, so a purge from it outlasts the first batch.
+    pub(crate) fn notes_in(&self, channel: &str, n: i64) {
+        let (ws, me) = (self.s.ws.clone(), self.s.owner.clone());
+        self.w
+            .app
+            .store
+            .write(|tx| {
+                for i in 0..n {
+                    let note = json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "channelId": channel,
+                                       "title": format!("Note {i}") });
+                    tx.insert(Table::Notifications, fields(note))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+fn goes(preview: &Value) -> &Vec<Value> {
+    preview["goes"].as_array().unwrap()
+}
+
+// TS: hub/convex/deleteForever.test.ts:34
+#[test]
+fn whoever_made_a_doc_or_an_owner_or_admin_deletes_it_for_good_by_typing_its_title() {
+    let x = Fx::new("df-doc");
+    let doc = x.doc(&x.priya, "Launch plan", None);
+    let child = x.doc(&x.priya, "Venues", Some(&doc));
+
+    // The dialog's list: the page beneath it goes too.
+    let preview = x.what_goes(&x.priya, "doc", &doc);
+    assert_eq!(
+        (&preview["kind"], &preview["name"], &preview["pages"]),
+        (&json!("doc"), &json!("Launch plan"), &json!(["Venues"]))
+    );
+    assert!(preview.get("refused").is_none());
+    assert!(goes(&preview).contains(&json!({ "count": 1, "words": "page" })), "{preview}");
+    // Someone else with edit access sees why not.
+    let theirs = x.what_goes(&x.sam, "doc", &doc);
+    assert!(theirs["refused"].as_str().unwrap().contains("Only whoever made this doc"), "{theirs}");
+    let refusal = x.remove(&x.sam, "doc", &doc, "Launch plan").unwrap_err().to_string();
+    assert!(refusal.contains("Only whoever made this doc"), "{refusal}");
+
+    let refusal = x.remove(&x.priya, "doc", &doc, "Launch").unwrap_err().to_string();
+    assert_eq!(refusal, "Type Launch plan to delete it for good");
+    assert_eq!(x.remove(&x.priya, "doc", &doc, " Launch plan ").unwrap(), json!({ "done": true }));
+    x.settle();
+    assert!(x.gone(Table::Docs, &doc));
+    assert!(x.gone(Table::Docs, &child));
+    assert_eq!(x.what_goes(&x.priya, "doc", &doc), Value::Null);
+
+    // An owner deletes anyone's.
+    let sams = x.doc(&x.sam, "Notes", None);
+    x.remove(&x.rohit, "doc", &sams, "Notes").unwrap();
+    assert!(x.gone(Table::Docs, &sams));
+}
+
+// TS: hub/convex/deleteForever.test.ts:71
+#[test]
+fn databases_and_boards_follow_the_same_rule_and_nobody_outside_a_folder_learns_they_exist() {
+    let x = Fx::new("df-database-board");
+    let database =
+        x.made(&x.priya, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Venues" }));
+    let board =
+        x.made(&x.priya, "boards:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Launch map" }));
+    let refusal = x.remove(&x.sam, "database", &database, "Venues").unwrap_err().to_string();
+    assert!(refusal.contains("Only whoever made"), "{refusal}");
+    x.remove(&x.priya, "database", &database, "Venues").unwrap();
+    x.remove(&x.priya, "board", &board, "Launch map").unwrap();
+    assert!(x.gone(Table::Databases, &database));
+    assert!(x.gone(Table::Boards, &board));
+
+    // In a folder Sam is not let into, it is simply not there for him.
+    let hr = x.made(&x.rohit, "folders:create", json!({ "projectId": x.vale, "name": "HR" }));
+    x.ok(&x.rohit, "folders:setAccess", json!({ "folderId": hr, "members": [x.priya_id] }));
+    let hidden = x.made(
+        &x.priya,
+        "docs:create",
+        json!({ "workspaceId": x.s.ws, "projectId": x.vale, "folderId": hr, "title": "Salaries" }),
+    );
+    assert_eq!(x.what_goes(&x.sam, "doc", &hidden), Value::Null);
+    assert_eq!(x.remove(&x.sam, "doc", &hidden, "Salaries").unwrap_err().to_string(), "No such doc");
+}
+
+// TS: hub/convex/deleteForever.test.ts:100, its deleteForever:remove line. The rest of the case (archiving,
+// restoring and channels:remove) is channels/tests.rs's.
+#[test]
+fn general_is_never_deleted_for_good() {
+    let x = Fx::new("df-general");
+    let refusal = x.remove(&x.rohit, "channel", &x.general, "#general").unwrap_err().to_string();
+    assert_eq!(refusal, "Every room keeps its general channel");
+    let preview = x.what_goes(&x.rohit, "channel", &x.general);
+    assert_eq!(preview["refused"], "Every room keeps its general channel");
+}
+
+// TS: hub/convex/deleteForever.test.ts:142
+#[test]
+fn a_deleted_chat_root_keeps_its_deleted_line_only_while_it_has_replies() {
+    let x = Fx::new("df-chat-root");
+    let root = x.made(&x.priya, "messages:send", json!({ "channelId": x.general, "body": "Who has the keys?" }));
+    let reply = x.made(&x.rohit, "messages:send", json!({ "channelId": x.general, "body": "I do", "parentId": root }));
+    x.ok(&x.priya, "messages:remove", json!({ "id": root }));
+    let thread = x.ok(&x.rohit, "messages:thread", json!({ "rootId": root }));
+    assert!(thread["root"]["message"]["body"].as_str().unwrap().contains("deleted"), "{thread}");
+    // The last reply goes, and the empty line goes with it.
+    x.ok(&x.rohit, "messages:remove", json!({ "id": reply }));
+    assert!(x.gone(Table::Messages, &reply));
+    assert!(x.gone(Table::Messages, &root));
+    // A root nobody answered goes at once.
+    let lone = x.made(&x.priya, "messages:send", json!({ "channelId": x.general, "body": "Typo" }));
+    x.ok(&x.priya, "messages:remove", json!({ "id": lone }));
+    assert!(x.gone(Table::Messages, &lone));
+}
+
+// TS: hub/convex/deleteForever.test.ts:158
+#[test]
+fn an_issue_is_deleted_for_good_by_its_key() {
+    let x = Fx::new("df-issue");
+    let issue = x.ok(&x.priya, "issues:create", json!({ "projectId": x.vale, "title": "Book the hall" }));
+    let (id, key) = (issue["id"].as_str().unwrap(), issue["key"].as_str().unwrap());
+    assert_eq!(x.what_goes(&x.priya, "issue", id)["name"], key);
+    let refusal = x.remove(&x.sam, "issue", id, key).unwrap_err().to_string();
+    assert!(refusal.contains("Only whoever made this issue"), "{refusal}");
+    let refusal = x.remove(&x.priya, "issue", id, "Book the hall").unwrap_err().to_string();
+    assert_eq!(refusal, format!("Type {key} to delete it for good"));
+    x.remove(&x.rohit, "issue", id, key).unwrap();
+    assert!(x.gone(Table::Issues, id));
+}
+
+// TS: hub/convex/deleteForever.test.ts:171, without moveKnowledge (not in the core yet): what it moves is put in
+// Ridge as the move leaves it, and the deletion then takes the issue and leaves what moved.
+#[test]
+fn a_project_is_deleted_only_once_archived_and_what_moved_out_stays() {
+    let x = Fx::new("df-project");
+    let plan = x.doc(&x.rohit, "Plan", None);
+    let database =
+        x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "People" }));
+    let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Goes with it" }));
+    let issue = issue["id"].as_str().unwrap().to_owned();
+
+    let refusal = x.remove(&x.priya, "project", &x.vale, "Vale").unwrap_err().to_string();
+    assert!(refusal.contains("owner or admin"), "{refusal}");
+    let refusal = x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string();
+    assert_eq!(refusal, "Archive the project first. Archiving can be undone.");
+    let ridge = x.w.project(&x.s, "Ridge");
+    x.archive_project(&x.vale);
+    x.w.patch(Table::Docs, &plan, json!({ "projectId": ridge }));
+    x.w.patch(Table::Databases, &database, json!({ "projectId": ridge }));
+    // Priya still reaches the page where it is now.
+    assert_ne!(x.what_goes(&x.priya, "doc", &plan), Value::Null);
+
+    // Now it goes, with its issues, and what moved stays.
+    assert!(goes(&x.what_goes(&x.rohit, "project", &x.vale)).contains(&json!({ "count": 1, "words": "issue" })));
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Projects, &x.vale));
+    assert!(x.gone(Table::Issues, &issue));
+    assert!(!x.gone(Table::Docs, &plan));
+    assert!(!x.gone(Table::Databases, &database));
+}
+
+// TS: hub/convex/deleteForever.test.ts:253, with the move marked on the project as moveKnowledge.start marks it.
+#[test]
+fn a_project_cannot_be_deleted_while_its_knowledge_is_still_moving() {
+    let x = Fx::new("df-moving");
+    let ridge = x.w.project(&x.s, "Ridge");
+    x.archive_project(&x.vale);
+    x.w.patch(Table::Projects, &x.vale, json!({ "moving": { "to": ridge, "folders": [] } }));
+    let refusal = x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string();
+    assert_eq!(
+        refusal,
+        "Its docs, databases and boards are still moving to another project. Try again once they are there."
+    );
+    x.w.patch(Table::Projects, &x.vale, json!({ "moving": null }));
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+}
+
+// TS: hub/convex/deleteForever.test.ts:332
+#[test]
+fn nobody_who_may_not_delete_a_project_is_told_what_it_holds() {
+    let x = Fx::new("df-guest");
+    let code = x.ok(&x.rohit, "rooms:createCode", json!({ "workspaceId": x.s.ws, "projectId": x.vale }));
+    let guest = person("guest");
+    x.ok(&guest, "users:ensure", json!({}));
+    x.ok(&guest, "rooms:enter", json!({ "code": code["display"] }));
+    let folder = x.made(&x.rohit, "folders:create", json!({ "projectId": x.vale, "name": "Private" }));
+    x.ok(&x.rohit, "folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    let secret = x.made(
+        &x.rohit,
+        "docs:create",
+        json!({ "workspaceId": x.s.ws, "projectId": x.vale, "folderId": folder, "title": "Acquisition" }),
+    );
+    assert_eq!(x.ok(&guest, "docs:get", json!({ "docId": secret })), Value::Null);
+    let mut seen = x.what_goes(&guest, "project", &x.vale);
+    let refused = seen.as_object_mut().unwrap().remove("refused").unwrap();
+    assert!(refused.as_str().unwrap().contains("owner or admin"), "{refused}");
+    assert_eq!(
+        seen,
+        json!({ "kind": "project", "name": "Vale", "goes": [], "files": 0, "more": false, "pages": [], "stays": [] })
+    );
+    // An owner, who sees every folder, is told once the project can go.
+    x.archive_project(&x.vale);
+    let pages = x.what_goes(&x.rohit, "project", &x.vale)["pages"].clone();
+    assert!(pages.as_array().unwrap().contains(&json!("Acquisition")), "{pages}");
+}
+
+// TS: hub/convex/deleteForever.test.ts:484, without moving into it (moveKnowledge is not in the core yet).
+#[test]
+fn a_project_being_deleted_for_good_is_not_restored_or_deleted_again() {
+    let x = Fx::new("df-going");
+    let ridge = x.w.project(&x.s, "Ridge");
+    x.crowded(&x.vale, PURGE_BATCH);
+    x.archive_project(&x.vale);
+    x.archive_project(&ridge);
+    assert_eq!(x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap(), json!({ "done": false }));
+    let refusal = x.no(&x.rohit, "projects:update", json!({ "projectId": x.vale, "status": "active" }));
+    assert!(refusal.contains("being deleted"), "{refusal}");
+    let refusal = x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string();
+    assert_eq!(refusal, "It is being deleted for good already");
+    x.settle();
+    assert!(x.gone(Table::Projects, &x.vale));
+}
+
+// TS: hub/convex/deleteForever.test.ts:507
+#[test]
+fn an_archived_channel_is_out_of_search_and_its_messages_can_be_deleted_but_not_changed() {
+    let x = Fx::new("df-archived-channel");
+    let chan =
+        x.made(&x.rohit, "channels:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "old-room" }));
+    let said = x.made(&x.rohit, "messages:send", json!({ "channelId": chan, "body": "Secretword shortlist" }));
+    let asked = x.made(&x.rohit, "messages:send", json!({ "channelId": chan, "body": "Who has the Secretword?" }));
+    let search = || x.ok(&x.priya, "search:all", json!({ "workspaceId": x.s.ws, "q": "Secretword" }));
+    assert_eq!(search().as_array().unwrap().len(), 2);
+    x.ok(&x.rohit, "channels:setArchived", json!({ "channelId": chan, "archived": true }));
+    assert_eq!(search(), json!([]));
+    assert_eq!(x.ok(&x.priya, "messages:channel", json!({ "channelId": chan }))["canPost"], false);
+    let body = format!("Secretword <@{}>", x.priya_id);
+    let refusal = x.no(&x.rohit, "messages:edit", json!({ "id": said, "body": body }));
+    assert!(refusal.contains("#old-room is archived"), "{refusal}");
+    let refusal = x.no(&x.rohit, "messages:resolve", json!({ "id": asked, "resolved": true }));
+    assert!(refusal.contains("#old-room is archived"), "{refusal}");
+    assert_eq!(x.ok(&x.priya, "inbox:list", json!({ "workspaceId": x.s.ws })), json!([]));
+    x.ok(&x.rohit, "messages:remove", json!({ "id": said }));
+}
+
+// TS: hub/convex/deleteForever.test.ts:528
+#[test]
+fn a_deleted_root_goes_once_its_last_reply_has_however_that_reply_went() {
+    let x = Fx::new("df-root-last-reply");
+    // A root deleted before deletedAt existed is known by its words.
+    let legacy = x.made(&x.priya, "messages:send", json!({ "channelId": x.general, "body": "Old question" }));
+    let answer =
+        x.made(&x.rohit, "messages:send", json!({ "channelId": x.general, "body": "Old answer", "parentId": legacy }));
+    x.w.patch(Table::Messages, &legacy, json!({ "body": "_This message was deleted._", "editedAt": 1 }));
+    x.ok(&x.rohit, "messages:remove", json!({ "id": answer }));
+    assert!(x.gone(Table::Messages, &legacy));
+
+    // A reply that takes more than one call to go: its root goes when it does.
+    let root = x.made(&x.priya, "messages:send", json!({ "channelId": x.general, "body": "Root" }));
+    let reply = x.made(&x.rohit, "messages:send", json!({ "channelId": x.general, "body": "Reply", "parentId": root }));
+    x.ok(&x.priya, "messages:remove", json!({ "id": root }));
+    let (ws, me, general) = (x.s.ws.clone(), x.s.owner.clone(), x.general.clone());
+    x.w.app
+        .store
+        .write(|tx| {
+            for i in 0..PURGE_BATCH {
+                let reader =
+                    json!({ "workspaceId": ws, "kind": "human", "name": format!("Reader {i}"), "role": "member" });
+                let recipient = tx.insert(Table::Members, fields(reader))?;
+                let note = json!({ "workspaceId": ws, "recipientId": recipient, "kind": "reply", "messageId": reply,
+                                   "channelId": general, "actorId": me, "title": "A reply" });
+                tx.insert(Table::Notifications, fields(note))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    x.ok(&x.rohit, "messages:remove", json!({ "id": reply }));
+    x.settle();
+    assert!(x.gone(Table::Messages, &reply));
+    assert!(x.gone(Table::Messages, &root));
+}
+
+// TS: hub/convex/deleteForever.test.ts:567, its deleteForever part, with the move into Ridge marked on it as
+// moveKnowledge.start marks it.
+#[test]
+fn a_move_into_a_project_keeps_it_from_being_deleted() {
+    let x = Fx::new("df-moving-in");
+    let ridge = x.w.project(&x.s, "Ridge");
+    x.w.patch(Table::Projects, &ridge, json!({ "movingIn": x.vale }));
+    x.archive_project(&ridge);
+    let refusal = x.remove(&x.rohit, "project", &ridge, "Ridge").unwrap_err().to_string();
+    assert_eq!(
+        refusal,
+        "Docs, databases and boards are still moving into this project. Try again once they are there."
+    );
+}
+
+// TS: hub/convex/deleteForever.test.ts:601
+#[test]
+fn a_projects_preview_lists_its_what_changed_links_to_owners_and_admins_only_and_none_of_their_secrets() {
+    let x = Fx::new("df-links");
+    x.archive_project(&x.vale);
+    x.w.patch(
+        Table::Projects,
+        &x.vale,
+        json!({ "whatChanged": [{ "origin": "https://changes.example", "productId": "p1", "credential": "sealed-secret",
+                                   "tokenId": "t1", "name": "Vale app" }] }),
+    );
+    let seen = x.what_goes(&x.rohit, "project", &x.vale);
+    assert_eq!(seen["deleting"], false);
+    assert_eq!(seen["links"], json!([{ "productId": "p1", "name": "Vale app", "slug": null }]));
+    assert_eq!(seen["refused"], "Unlink the project’s what changed? products first, so their tokens are revoked");
+    let text = seen.to_string();
+    for secret in ["sealed-secret", "t1", "changes.example"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    let refused = x.what_goes(&x.priya, "project", &x.vale);
+    assert_eq!(refused["refused"], "Only an owner or admin can delete a project");
+    assert!(refused.get("links").is_none());
+    assert!(refused.get("deleting").is_none());
+}
+
+// TS: hub/convex/deleteForever.test.ts:628, without whatChanged:status (not in the core yet).
+#[test]
+fn a_project_being_deleted_is_closed() {
+    let x = Fx::new("df-closed");
+    x.crowded(&x.vale, PURGE_BATCH);
+    x.archive_project(&x.vale);
+    assert_eq!(x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap(), json!({ "done": false }));
+    x.no(&x.rohit, "docs:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "title": "Late" }));
+    x.no(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Late" }));
+    x.no(&x.rohit, "channels:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "late" }));
+    // The dialog's preview says so instead of failing, so a page open on it stays up.
+    let seen = x.what_goes(&x.rohit, "project", &x.vale);
+    assert_eq!((&seen["deleting"], &seen["links"]), (&json!(true), &json!([])));
+    let got = x.ok(&x.rohit, "workspaces:get", json!({ "workspaceId": x.s.ws }));
+    let vale = got["projects"].as_array().unwrap().iter().find(|p| p["project"]["_id"] == json!(x.vale));
+    assert_eq!(vale.unwrap()["perms"]["docs"], "none");
+    assert_eq!(x.ok(&x.priya, "docs:list", json!({ "workspaceId": x.s.ws, "projectId": x.vale })), Value::Null);
+}
+
+// TS: hub/convex/deleteForever.test.ts:651
+#[test]
+fn a_project_being_deleted_takes_no_run_even_one_asked_for_by_its_channel_alone() {
+    let x = Fx::new("df-no-run");
+    let (_, key) = x.w.key(&x.s, "Laptop");
+    let agent = "claude-code@laptop";
+    x.w.ok(&key, agent, "checkin", json!({}));
+    let agent_id = x.w.member(&x.s, agent);
+    // Enough beneath its #general that it outlasts the first batch.
+    x.notes_in(&x.general, PURGE_BATCH + 1);
+    x.archive_project(&x.vale);
+    x.delete_stopping_part_way();
+    assert!(!x.gone(Table::Channels, &x.general));
+    let refusal = x.no(
+        &x.rohit,
+        "runs:start",
+        json!({ "agentId": agent_id, "channelId": x.general, "prompt": "Sum up the channel" }),
+    );
+    assert!(refusal.contains("No such project"), "{refusal}");
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Projects, &x.vale));
+}
+
+// TS: hub/convex/deleteForever.test.ts:682, without exports:page (not in the core yet).
+#[test]
+fn a_finished_run_and_a_database_show_nothing_once_their_project_is_being_deleted() {
+    let x = Fx::new("df-finished-run");
+    let (_, key) = x.w.key(&x.s, "Laptop");
+    let agent = "claude-code@laptop";
+    x.w.ok(&key, agent, "checkin", json!({}));
+    let agent_id = x.w.member(&x.s, agent);
+    let run = x.ok(
+        &x.rohit,
+        "runs:start",
+        json!({ "agentId": agent_id, "channelId": x.general, "prompt": "Sum up the channel" }),
+    );
+    let run = run.as_str().unwrap().to_owned();
+    let claim = json!({ "id": run, "device": "laptop", "runner": "r1", "hold": true, "levels": true });
+    assert_eq!(x.w.ok(&key, agent, "run_claim", claim)["won"], true);
+    x.w.ok(&key, agent, "run_update", json!({ "id": run, "status": "done", "tail": "What the channel said" }));
+    let database = x.made(
+        &x.rohit,
+        "databases:create",
+        json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Suppliers" }),
+    );
+    x.notes_in(&x.general, PURGE_BATCH + 1);
+    x.archive_project(&x.vale);
+    x.delete_stopping_part_way();
+    assert!(!x.gone(Table::Runs, &run));
+    let listed = x.ok(&x.rohit, "runs:list", json!({ "workspaceId": x.s.ws }));
+    assert!(!listed.as_array().unwrap().iter().any(|r| r["run"]["_id"] == json!(run)), "{listed}");
+    let runs = x.w.ok(&key, agent, "runs", json!({}));
+    assert!(!runs.to_string().contains(&run), "{runs}");
+    if !x.gone(Table::Databases, &database) {
+        let refusal = x.no(&x.rohit, "databases:open", json!({ "databaseId": database }));
+        assert!(refusal.contains("No such database"), "{refusal}");
+    }
+}
+
+// TS: hub/convex/deleteForever.test.ts:725
+#[test]
+fn a_mention_in_a_channel_that_is_then_archived_leaves_the_inbox_and_the_unread_count() {
+    let x = Fx::new("df-mention-archived");
+    let chan =
+        x.made(&x.rohit, "channels:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "old-room" }));
+    x.ok(&x.rohit, "messages:send", json!({ "channelId": chan, "body": format!("Over to <@{}>", x.priya_id) }));
+    assert_eq!(x.ok(&x.priya, "inbox:unreadCount", json!({ "workspaceId": x.s.ws })), json!(1));
+    x.ok(&x.rohit, "channels:setArchived", json!({ "channelId": chan, "archived": true }));
+    assert_eq!(x.ok(&x.priya, "inbox:list", json!({ "workspaceId": x.s.ws })), json!([]));
+    assert_eq!(x.ok(&x.priya, "inbox:unreadCount", json!({ "workspaceId": x.s.ws })), json!(0));
+}
+
+// TS: hub/convex/deleteForever.test.ts:737
+#[test]
+fn a_project_deletion_whose_next_batch_failed_carries_on_when_asked_again_and_stays_closed_meanwhile() {
+    let x = Fx::new("df-carry-on");
+    x.crowded(&x.vale, PURGE_BATCH);
+    x.archive_project(&x.vale);
+    x.delete_stopping_part_way();
+    assert!(!x.gone(Table::Projects, &x.vale));
+    let refusal = x.no(&x.rohit, "projects:update", json!({ "projectId": x.vale, "status": "active" }));
+    assert!(refusal.contains("being deleted"), "{refusal}");
+    // Asking again counts what is left and carries on.
+    assert!(x.what_goes(&x.rohit, "project", &x.vale).get("refused").is_none());
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Projects, &x.vale));
+}
+
+/* ------------------------------------------------------------------ several at once (knowledgeBulk.test.ts) */
+
+fn many(x: &Fx, who: &Identity, targets: &Value, confirm: &str) -> Result<Value, AppError> {
+    x.call(who, "deleteForever:removeMany", json!({ "workspaceId": x.s.ws, "targets": targets, "confirm": confirm }))
+}
+
+// TS: hub/convex/knowledgeBulk.test.ts:113
+#[test]
+fn delete_several_for_good_typed_as_a_count_one_someone_else_made_is_skipped() {
+    let x = Fx::new("df-many");
+    let mine = x.doc(&x.priya, "Mine", None);
+    let beneath = x.doc(&x.priya, "Beneath", Some(&mine));
+    let theirs = x.doc(&x.rohit, "Theirs", None);
+    let board = x.made(&x.priya, "boards:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Map" }));
+    let targets = json!([
+        { "kind": "doc", "id": mine }, { "kind": "doc", "id": beneath }, { "kind": "doc", "id": theirs },
+        { "kind": "board", "id": board },
+    ]);
+    let not_theirs = "Only whoever made this doc, or an owner or admin, can delete it for good";
+
+    // The dialog's preview: each one's name, why one may not go, and what goes with the rest.
+    let preview = x.ok(&x.priya, "deleteForever:whatGoesMany", json!({ "workspaceId": x.s.ws, "targets": targets }));
+    assert_eq!(
+        preview["items"],
+        json!([
+            { "id": mine, "name": "Mine" }, { "id": beneath, "name": "Beneath" },
+            { "id": theirs, "name": "Theirs", "refused": not_theirs }, { "id": board, "name": "Map" },
+        ])
+    );
+    let pages = goes(&preview).iter().find(|g| g["words"].as_str().unwrap().contains("page")).unwrap();
+    assert_eq!(pages["count"], 1);
+
+    assert_eq!(many(&x, &x.priya, &targets, "Mine").unwrap_err().to_string(), "Type 4 to delete all 4 for good");
+    assert_eq!(
+        many(&x, &x.priya, &targets, "4").unwrap(),
+        json!({ "done": 3, "going": 0, "skipped": [{ "id": theirs, "reason": not_theirs }] })
+    );
+    x.settle();
+    assert!(x.gone(Table::Docs, &mine) && x.gone(Table::Docs, &beneath) && x.gone(Table::Boards, &board));
+    assert!(!x.gone(Table::Docs, &theirs));
+}
+
+// TS: hub/convex/knowledgeBulk.test.ts:148
+#[test]
+fn delete_several_for_good_they_share_one_calls_worth_and_what_does_not_fit_carries_on() {
+    let x = Fx::new("df-many-budget");
+    let mut databases = Vec::new();
+    for name in ["One", "Two"] {
+        let id =
+            x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": name }));
+        // Each row has a line of history too, so this is most of PURGE_BATCH and two do not fit.
+        let rows: Vec<Value> = (0..PURGE_BATCH * 3 / 10).map(|_| json!({})).collect();
+        x.ok(&x.rohit, "databases:rowsAdd", json!({ "databaseId": id, "rows": rows }));
+        databases.push(id);
+    }
+    let targets: Vec<Value> = databases.iter().map(|id| json!({ "kind": "database", "id": id })).collect();
+    assert_eq!(many(&x, &x.rohit, &json!(targets), "2").unwrap(), json!({ "done": 2, "going": 1, "skipped": [] }));
+    assert!(x.gone(Table::Databases, &databases[0]));
+    assert!(!x.gone(Table::Databases, &databases[1]));
+    x.settle();
+    assert!(x.gone(Table::Databases, &databases[1]));
+}
+
+// TS: hub/convex/knowledgeBulk.test.ts:169, its deleting part, with the rows made through the agent API as there.
+// The pages and values duplicated rows carry are database_row_copies' to check.
+#[test]
+fn rows_are_deleted_for_good_with_their_sub_items_and_counted_out_of_the_database() {
+    let x = Fx::new("df-rows");
+    let (_, key) = x.w.key(&x.s, "MacBook");
+    let call = |action: &str, a: Value| x.w.ok(&key, "codex@mac", action, a);
+    let properties = json!([{ "name": "Name", "type": "title" }, { "name": "Notes", "type": "text" }]);
+    let database = call("db_create", json!({ "name": "Leads", "properties": properties }))["id"].clone();
+    let ids = call("db_rows_add", json!({ "database": database, "rows": [{ "Name": "Acme", "Notes": "quoted" }, { "Name": "Bee" }, { "Name": "Cove" }] }))["ids"].clone();
+    let (acme, bee, cove) = (ids[0].as_str().unwrap(), ids[1].as_str().unwrap(), ids[2].as_str().unwrap());
+    let child =
+        call("db_rows_add", json!({ "database": database, "parent": bee, "rows": [{ "Name": "Bee follow-up" }] }))
+            ["ids"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let copies = call("db_rows_duplicate", json!({ "database": database, "rows": [acme, child] }));
+    assert_eq!(copies["duplicated"], 2);
+    let copy_of_child = copies["ids"][1].as_str().unwrap().to_owned();
+    assert_eq!(x.row(Table::DatabaseRows, &copy_of_child).unwrap()["parentId"], json!(bee));
+    let database = database.as_str().unwrap();
+    assert_eq!(x.what_goes(&x.rohit, "row", bee)["name"], "Bee");
+
+    // Bee goes with both its sub-items, the database counts three fewer, and Cove's history goes with it.
+    let before = x.row(Table::Databases, database).unwrap()["rowCount"].as_f64().unwrap();
+    let targets = json!([{ "kind": "row", "id": bee }, { "kind": "row", "id": cove }]);
+    assert_eq!(many(&x, &x.rohit, &targets, "2").unwrap(), json!({ "done": 2, "going": 0, "skipped": [] }));
+    x.settle();
+    for row in [bee, &child, &copy_of_child, cove] {
+        assert!(x.gone(Table::DatabaseRows, row), "{row}");
+    }
+    assert_eq!(x.row(Table::Databases, database).unwrap()["rowCount"].as_f64().unwrap(), before - 4.0);
+    let history = x.w.app.store.read(|r| r.count(Table::DatabaseChanges, &[("rowId", json!(cove))])).unwrap();
+    assert_eq!(history, 0);
+}
+
+/* ------------------------------------------------------------------ deleting an issue, from other files */
+
+// TS: hub/convex/issues.test.ts:48, its deleteForever line (:64): someone who can only view issues cannot delete one.
+#[test]
+fn a_client_who_can_only_view_issues_cannot_delete_one() {
+    let x = Fx::new("df-view-only");
+    let i = x.ok(&x.priya, "issues:create", json!({ "projectId": x.vale, "title": "Logo" }));
+    let perms = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });
+    let code =
+        x.ok(&x.rohit, "rooms:createCode", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "perms": perms }));
+    let client = person("client");
+    x.ok(&client, "users:ensure", json!({}));
+    x.ok(&client, "rooms:enter", json!({ "code": code["display"] }));
+    let refusal = x.remove(&client, "issue", i["id"].as_str().unwrap(), i["key"].as_str().unwrap()).unwrap_err();
+    assert!(refusal.to_string().contains("edit access to issues"), "{refusal}");
+}
+
+// TS: hub/convex/issues.test.ts:169
+#[test]
+fn deleting_a_busy_issue_removes_all_of_its_activity() {
+    let x = Fx::new("df-busy-issue");
+    let i = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Busy" }));
+    let (id, key) = (i["id"].as_str().unwrap(), i["key"].as_str().unwrap());
+    let author = x.priya_id.clone();
+    x.w.app
+        .store
+        .write(|tx| {
+            for n in 0..600 {
+                let note = json!({ "issueId": id, "authorId": author, "kind": "comment", "body": format!("Note {n}") });
+                tx.insert(Table::IssueActivity, fields(note))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    x.remove(&x.rohit, "issue", id, key).unwrap();
+    x.settle();
+    let left = x.w.app.store.read(|r| r.count(Table::IssueActivity, &[("issueId", json!(id))])).unwrap();
+    assert_eq!(left, 0);
+}
+
+// TS: hub/convex/issues.test.ts:67
+#[test]
+fn a_creator_whose_issue_access_is_revoked_cannot_delete_the_issue() {
+    let x = Fx::new("df-revoked");
+    let mine = x.ok(&x.priya, "issues:create", json!({ "projectId": x.vale, "title": "Unfiled" }));
+    let (id, key) = (mine["id"].as_str().unwrap(), mine["key"].as_str().unwrap());
+    let view = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });
+    x.ok(&x.rohit, "members:setAccess", json!({ "memberId": x.priya_id, "perms": view }));
+    let refusal = x.remove(&x.priya, "issue", id, key).unwrap_err().to_string();
+    assert!(refusal.contains("edit access to issues"), "{refusal}");
+    assert!(!x.gone(Table::Issues, id));
+    // The creator still can, once it can edit again.
+    x.ok(&x.rohit, "members:setAccess", json!({ "memberId": x.priya_id, "perms": null }));
+    let mut edit = view.clone();
+    edit["issues"] = json!("edit");
+    x.ok(&x.rohit, "members:setAccess", json!({ "memberId": x.priya_id, "projectId": x.vale, "perms": edit }));
+    x.remove(&x.priya, "issue", id, key).unwrap();
+    assert!(x.gone(Table::Issues, id));
+}
+
+// TS: hub/convex/runs.test.ts:76, with the run put in the store as runs:start queues it.
+#[test]
+fn the_issue_a_run_is_about_is_not_deleted_while_the_run_waits() {
+    let x = Fx::new("df-live-run");
+    let agent = x.w.put(
+        Table::Members,
+        json!({ "workspaceId": x.s.ws, "name": "Scout", "kind": "agent", "role": "member",
+                "agent": { "runtime": "local", "createdBy": x.s.owner } }),
+    );
+    let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Salary review" }));
+    let (id, key) = (issue["id"].as_str().unwrap(), issue["key"].as_str().unwrap());
+    let run = x.w.put(
+        Table::Runs,
+        json!({ "workspaceId": x.s.ws, "agentId": agent, "projectId": x.vale, "issueId": id, "requestedBy": x.s.owner,
+                "prompt": "Work out the salary bands", "status": "queued" }),
+    );
+    let refusal = x.remove(&x.rohit, "issue", id, key).unwrap_err();
+    assert_eq!(refusal.to_string(), "Stop the runs on this first (1 running or queued)");
+    x.w.patch(Table::Runs, &run, json!({ "status": "cancelled", "endedAt": now_ms() }));
+    x.remove(&x.rohit, "issue", id, key).unwrap();
+    x.settle();
+    assert!(x.gone(Table::Runs, &run));
+}
+
+// TS: hub/convex/subIssues.test.ts:115, its deleting part (the move is issue_bulk_move_tests.rs's).
+#[test]
+fn deleting_an_issue_for_good_takes_it_out_of_its_family() {
+    let x = Fx::new("df-family");
+    let parent = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Parent" }));
+    let b = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Stays", "parentId": parent["id"] }));
+    let (pid, pkey) = (parent["id"].as_str().unwrap(), parent["key"].as_str().unwrap());
+    x.remove(&x.rohit, "issue", pid, pkey).unwrap();
+    let b_id = b["id"].as_str().unwrap();
+    assert!(!x.row(Table::Issues, b_id).unwrap().contains_key("parentId"));
+    let page = x.ok(
+        &x.rohit,
+        "issues:activity",
+        json!({ "issueId": b_id, "paginationOpts": { "numItems": 20, "cursor": null } }),
+    );
+    let said: Vec<&str> =
+        page["page"].as_array().unwrap().iter().map(|e| e["entry"]["body"].as_str().unwrap()).collect();
+    let line = format!("is no longer a sub-issue of {pkey}: deleted for good");
+    assert!(said.iter().any(|s| s.contains(&line)), "{said:?}");
+}
+
+/* ------------------------------------------------------------------ refusals no TS test reaches */
+
+#[test]
+fn a_database_page_goes_with_its_row_not_on_its_own() {
+    let x = Fx::new("df-row-page");
+    let database =
+        x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Leads" }));
+    let row = x.ok(&x.rohit, "databases:rowsAdd", json!({ "databaseId": database, "rows": [{}] }))["ids"][0].clone();
+    let page = x.doc(&x.rohit, "Row page", None);
+    x.w.patch(Table::Docs, &page, json!({ "databaseRowId": row }));
+    x.w.patch(Table::DatabaseRows, row.as_str().unwrap(), json!({ "pageId": page }));
+    let refusal = x.remove(&x.rohit, "doc", &page, "Row page").unwrap_err().to_string();
+    assert_eq!(refusal, "A database page goes with its row or template, not on its own");
+}
+
+#[test]
+fn a_row_is_not_deleted_while_a_property_is_being_converted() {
+    let x = Fx::new("df-converting");
+    let database =
+        x.made(&x.rohit, "databases:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Leads" }));
+    let added = x.ok(&x.rohit, "databases:rowsAdd", json!({ "databaseId": database, "rows": [{}] }));
+    let row = added["ids"][0].as_str().unwrap().to_owned();
+    x.w.patch(Table::Databases, &database, json!({ "conversion": { "propertyId": "p" } }));
+    let refusal = x.remove(&x.rohit, "row", &row, "Untitled").unwrap_err().to_string();
+    assert_eq!(refusal, "A property is being converted. Try again when it finishes.");
+    assert_eq!(
+        x.what_goes(&x.rohit, "row", &row)["refused"],
+        "A property is being converted. Try again when it finishes."
+    );
+}
+
+#[test]
+fn a_project_with_a_what_changed_or_docs_link_change_still_going_is_not_deleted() {
+    let x = Fx::new("df-leases");
+    x.archive_project(&x.vale);
+    let soon = now_ms() + 60_000.0;
+    let try_it = || x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string();
+    x.w.patch(Table::Projects, &x.vale, json!({ "whatChangedLease": { "until": soon } }));
+    assert_eq!(try_it(), "A change to its what changed? products is still going. Try again in a minute.");
+    x.w.patch(Table::Projects, &x.vale, json!({ "whatChangedLease": { "until": 1 }, "whatChangedOpen": ["p1"] }));
+    assert_eq!(
+        try_it(),
+        "An Enable releases did not finish, and what changed? may still hold a token for it. KRNL OS is revoking it: try again later."
+    );
+    x.w.patch(Table::Projects, &x.vale, json!({ "whatChangedOpen": [], "whatsTrueLease": { "until": soon } }));
+    assert_eq!(try_it(), "A change to its docs link is still going. Try again in a minute.");
+    x.w.patch(Table::Projects, &x.vale, json!({ "whatsTrueLease": null }));
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+}
+
+#[test]
+fn one_named_twice_is_typed_as_one_and_more_than_a_hundred_are_refused() {
+    let x = Fx::new("df-many-limits");
+    let doc = x.doc(&x.rohit, "Once", None);
+    let twice = json!([{ "kind": "doc", "id": doc }, { "kind": "doc", "id": doc }]);
+    assert_eq!(many(&x, &x.rohit, &twice, "2").unwrap_err().to_string(), "Type 1 to delete it for good");
+    assert_eq!(many(&x, &x.rohit, &twice, "1").unwrap(), json!({ "done": 1, "going": 0, "skipped": [] }));
+    let docs: Vec<String> = (0..101).map(|i| x.doc(&x.rohit, &format!("Page {i}"), None)).collect();
+    let targets: Vec<Value> = docs.iter().map(|id| json!({ "kind": "doc", "id": id })).collect();
+    assert_eq!(
+        many(&x, &x.rohit, &json!(targets), "101").unwrap_err().to_string(),
+        "ids: change at most 100 things at once, not 101"
+    );
+    let preview = x.ok(&x.rohit, "deleteForever:whatGoesMany", json!({ "workspaceId": x.s.ws, "targets": targets }));
+    assert_eq!(preview, Value::Null);
+}
+
+#[test]
+fn someone_outside_the_workspace_is_told_nothing_and_deletes_nothing() {
+    let x = Fx::new("df-outsider");
+    let doc = x.doc(&x.rohit, "Ours", None);
+    let out = person("out");
+    x.ok(&out, "users:ensure", json!({}));
+    assert_eq!(x.what_goes(&out, "doc", &doc), Value::Null);
+    let targets = json!([{ "kind": "doc", "id": doc }]);
+    assert_eq!(
+        x.ok(&out, "deleteForever:whatGoesMany", json!({ "workspaceId": x.s.ws, "targets": targets })),
+        Value::Null
+    );
+    assert_eq!(x.remove(&out, "doc", &doc, "Ours").unwrap_err().to_string(), "You are not in this workspace");
+    assert!(!x.gone(Table::Docs, &doc));
+}

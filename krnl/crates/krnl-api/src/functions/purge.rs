@@ -9,8 +9,8 @@
 //!
 //! Only the core's tables are here. Today's map also has issue media, sites, GitHub,
 //! releases, what's true?, database forms, templates and imports: each comes into the
-//! map with its table. The census the confirm dialog reads
-//! (`census`) comes with deleteForever.ts's `whatGoes`.
+//! map with its table. The census the confirm dialog reads (`census`, for deleteForever.ts's
+//! `whatGoes`) walks the same map, so it counts only the core's tables too.
 //!
 //! The core finds a link's rows by the fields it fixes (`Read::scan`), not through the named index;
 //! the index name says which of today's indexes the link walks. The rows come in creation order
@@ -792,6 +792,89 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
     Ok(true)
 }
 
+/* ------------------------------------------------------------------ what a purge would take */
+
+/// The most rows a census reads before it answers "at least". TS: lib/purge.ts:717
+pub(crate) const CENSUS_ROWS: i64 = 2000;
+/// The page titles a census keeps, for the confirm dialog to name.
+const CENSUS_PAGES: usize = 10;
+
+/// TS: lib/purge.ts:721 Census
+#[derive(Debug, Default)]
+pub(crate) struct Census {
+    /// Rows beneath the root, the root itself left out, by table, in the order each table was first met.
+    pub rows: Vec<(Table, i64)>,
+    /// Stored files those rows hold. One another row still claims stays, so this is the most that goes.
+    pub files: i64,
+    /// The census stopped at CENSUS_ROWS, so there is at least this much.
+    pub more: bool,
+    /// The titles of the first pages beneath the root.
+    pub pages: Vec<String>,
+}
+
+impl Census {
+    /// `rows[table] = (rows[table] ?? 0) + n`: a table met again keeps its place.
+    pub(crate) fn add(&mut self, table: Table, n: i64) {
+        match self.rows.iter_mut().find(|(t, _)| *t == table) {
+            Some((_, count)) => *count += n,
+            None => self.rows.push((table, n)),
+        }
+    }
+}
+
+/// What a purge from `root` would remove, found through the links the walk takes, with nothing
+/// removed. The confirm dialog reads it, so it stops after `limit` rows (CENSUS_ROWS) and says so.
+/// TS: lib/purge.ts:736 census
+pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
+    let mut out = Census::default();
+    let root_table = root.kind.table();
+    let Some(top) = r.get(root_table, &root.id)? else { return Ok(out) };
+    let mut seen: HashSet<(Table, String)> = HashSet::from([(root_table, root.id.clone())]);
+    let mut files: HashSet<String> = HashSet::new();
+    let mut stack = vec![Frame { table: root_table, id: root.id.clone(), row: Some(top), edge: 0 }];
+    let mut read = 0;
+    while let Some(frame) = stack.pop() {
+        for (child, link) in edges_of(frame.table) {
+            let found = match link {
+                Link::Held { held, .. } => {
+                    match frame.row.as_ref().and_then(|row| row.get(*held)).and_then(Value::as_str) {
+                        Some(id) => r.get(child, id)?.into_iter().collect(),
+                        None => Vec::new(),
+                    }
+                }
+                Link::Under { eq, .. } => children(r, child, eq, &frame, limit - read + 1)?,
+            };
+            for row in found {
+                let key = (child, id_of(&row));
+                if seen.contains(&key) {
+                    continue;
+                }
+                if read >= limit {
+                    out.more = true;
+                    out.files = files.len() as i64;
+                    return Ok(out);
+                }
+                read += 1;
+                seen.insert(key);
+                out.add(child, 1);
+                for field in entry(child).map_or(&[][..], |e| e.files) {
+                    if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                        files.insert(id.to_owned());
+                    }
+                }
+                if child == Table::Docs && out.pages.len() < CENSUS_PAGES {
+                    out.pages.push(row.get("title").and_then(Value::as_str).unwrap_or_default().to_owned());
+                }
+                if !is_leaf(child) {
+                    stack.push(Frame { table: child, id: id_of(&row), row: Some(row), edge: 0 });
+                }
+            }
+        }
+    }
+    out.files = files.len() as i64;
+    Ok(out)
+}
+
 /* ------------------------------------------------------------------ what a purge refuses */
 
 /// The states in which a run is still wanted by a device's runner.
@@ -920,10 +1003,13 @@ fn number(d: &Doc, field: &str) -> f64 {
 /// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
 /// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
 /// kind and id, who asked, and how much went. TS: lib/purge.ts:888 purge
-///
-/// Sharing one call's batch between several things (`budget`, KOB-146) comes with deleteForever.ts's
-/// removeMany.
 pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
+    purge_within(w, root, options, None)
+}
+
+/// `purge` with what is left of PURGE_BATCH when one call deletes several things (KOB-146,
+/// `options.budget`): they share it, and what does not fit carries on in the background as a big one does.
+pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Option<&mut i64>) -> AppResult<Progress> {
     let found = match &options.deletion_id {
         Some(id) => w.get(Table::Deletions, id)?,
         None => None,
@@ -968,7 +1054,10 @@ pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progr
         _ => None,
     };
     let mut removed = Counts::default();
-    let done = pass(w, root, &mut removed, PURGE_BATCH)?;
+    let done = pass(w, root, &mut removed, budget.as_deref().copied().unwrap_or(PURGE_BATCH))?;
+    if let Some(left) = budget {
+        *left -= removed.rows + removed.files;
+    }
     // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
     let next = match done {
         true => Value::Null,
