@@ -568,8 +568,8 @@ fn set(x: &mut Atlas, label: &str, project: Option<&str>) -> Set {
         &with(&[family("doc")]),
     );
 
-    // A database: rows (one with a page of its own), a relation, a comment, a view, a pending change, and
-    // the history of its edits.
+    // A database: rows (one with a page of its own), a relation, a comment, a view, a form, a pending change,
+    // and the history of its edits.
     let property = json!({ "id": "p1", "name": "Name", "type": "title" });
     let mut database = at(json!({ "name": format!("Tasks {label}"), "description": "", "properties": [property],
                                   "rowCount": 2, "nextSequence": 3, "createdBy": me, "archived": false }));
@@ -614,6 +614,13 @@ fn set(x: &mut Atlas, label: &str, project: Option<&str>) -> Set {
     x.insert(
         Table::DatabaseViews,
         json!({ "workspaceId": ws, "databaseId": db, "name": "All", "type": "table", "config": {}, "order": 0 }),
+        &with(&[family("database")]),
+    );
+    // TS: hub/convex/purge.test.ts:826
+    x.insert(
+        Table::DatabaseForms,
+        json!({ "workspaceId": ws, "databaseId": db, "name": "Report", "fields": [], "defaults": {}, "thankYou": "Thanks",
+                "enabled": true, "actorId": me }),
         &with(&[family("database")]),
     );
     x.insert(
@@ -788,7 +795,7 @@ fn a_doc_takes_its_child_pages_revisions_edits_links_files_and_inbox_items_and_i
 
 // TS: purge.test.ts:1112
 #[test]
-fn a_database_takes_its_rows_row_pages_comments_relations_views_confirmations_and_changes() {
+fn a_database_takes_its_rows_row_pages_comments_relations_views_forms_confirmations_and_changes() {
     let x = atlas("purge-database");
     let s = &x.sets["p1"];
     purge_and_check(
@@ -1174,6 +1181,7 @@ fn every_other_root_reaches_what_the_design_lists() {
                 Table::DatabaseRows,
                 Table::DatabaseViews,
                 Table::DatabaseTemplates,
+                Table::DatabaseForms,
                 Table::DatabaseComments,
                 Table::DatabaseChanges,
                 Table::DatabaseConfirmations,

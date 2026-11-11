@@ -1694,3 +1694,83 @@ fn in_workspace_follows_the_hosted_schema() {
         .collect();
     assert!(wrong.is_empty(), "in_workspace disagrees with schema.ts for {wrong:?}");
 }
+
+/// A form lands in its table with its own actor. One whose actor is a person, of another workspace, named
+/// for another form or shared with another form is refused, so deleting it can never mark a person removed.
+#[test]
+fn a_form_moves_in_only_with_an_actor_of_its_own() {
+    let s = sample();
+    let database = new_id(Table::Databases);
+    let me = member_of(&s, ME_MEMBER);
+    let actor = |id: &str, name: &str| {
+        row(
+            "members",
+            id,
+            1793927225002.0,
+            json!({ "workspaceId": s.ws, "name": name, "kind": "agent", "role": "member" }),
+        )
+    };
+    let form = |id: &str, name: &str, actor: &str| {
+        row(
+            "databaseForms",
+            id,
+            1793927225003.0,
+            json!({
+                "workspaceId": s.ws, "databaseId": database, "name": name, "fields": [], "defaults": {},
+                "thankYou": "Thanks", "enabled": true, "actorId": actor, "publishedBy": me
+            }),
+        )
+    };
+    let with = |rows: Vec<Value>| {
+        s.edited(|l| {
+            l[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseForms")]);
+            l.push(row(
+                "databases",
+                &database,
+                1793927225000.0,
+                json!({
+                    "workspaceId":s.ws,"projectId":s.project,"name":"Leads","description":"",
+                    "properties":[{"id":"title","name":"Name","type":"title"}],
+                    "rowCount":0,"nextSequence":1,"createdBy":me,"archived":false
+                }),
+            ));
+            l.extend(rows);
+        })
+    };
+    let (own, other) = (new_id(Table::Members), new_id(Table::Members));
+    let (contact, newsletter) = (new_id(Table::DatabaseForms), new_id(Table::DatabaseForms));
+    let refused = |rows: Vec<Value>| {
+        let t = Temp::new("form-actor-refused");
+        format!("{:#}", import(&t.store(), &t.file(&with(rows)), "verify@atlas.test").unwrap_err())
+    };
+    let e = refused(vec![form(&contact, "Contact", &me)]);
+    assert!(e.contains(&format!("databaseForms {contact}: its actor {me} is not an agent")), "{e}");
+    let elsewhere = new_id(Table::Members);
+    let e = refused(vec![form(&contact, "Contact", &elsewhere)]);
+    assert!(e.contains(&format!("points at {elsewhere}, which is not in the export")), "{e}");
+    let e = refused(vec![actor(&own, "Form: Newsletter"), form(&contact, "Contact", &own)]);
+    assert!(e.contains(&format!("databaseForms {contact}: its actor {own} is not named Form: Contact")), "{e}");
+    let e = refused(vec![
+        actor(&own, "Form: Contact"),
+        form(&contact, "Contact", &own),
+        form(&newsletter, "Contact", &own),
+    ]);
+    assert!(e.contains(&format!("is the actor of databaseForms {contact} too")), "{e}");
+    let mut stranger = actor(&own, "Form: Contact");
+    stranger["doc"]["workspaceId"] = json!(new_id(Table::Workspaces));
+    let e = refused(vec![stranger, form(&contact, "Contact", &own)]);
+    assert!(e.contains("is not of workspace"), "{e}");
+
+    let t = Temp::new("form-actor");
+    let store = t.store();
+    let lines = with(vec![
+        actor(&own, "Form: Contact"),
+        actor(&other, "Form: Newsletter"),
+        form(&contact, "Contact", &own),
+        form(&newsletter, "Newsletter", &other),
+    ]);
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["databaseForms"], count(2, 2, 0));
+    let stored = store.read(|r| r.get(Table::DatabaseForms, &contact)).unwrap().unwrap();
+    assert_eq!(stored["actorId"], json!(own));
+}

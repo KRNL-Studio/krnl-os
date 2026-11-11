@@ -540,3 +540,154 @@ fn database_move_in_takes_kept_templates() {
         })
         .unwrap();
 }
+
+/// A form's own actor, as the app makes one: an agent of the workspace, named for the form.
+fn form_actor(w: &World, ws: &str, name: &str) -> String {
+    w.put(
+        Table::Members,
+        json!({ "workspaceId": ws, "name": format!("Form: {name}"), "kind": "agent", "role": "member" }),
+    )
+}
+
+fn kept_form(w: &World, id: &str, created: f64, db: &str, actor: &str) {
+    let doc = json!({ "workspaceId": w.ws, "databaseId": db, "name": "Contact", "fields": [], "defaults": {},
+                      "thankYou": "", "enabled": false, "actorId": actor });
+    kept(w, "databaseForms", id, created, doc);
+}
+
+/// A form an earlier import kept while the core had no table for it moves in: with its database when that
+/// is kept too, on its own when its database is here already. One whose database is neither here nor kept
+/// goes. TS: hub/convex/lib/purge.ts:388 (a form goes with its database)
+#[test]
+fn kept_forms_move_in_with_their_database_or_after_it() {
+    let w = World::new("database-move-in-forms");
+    let title = json!([{ "id": "title", "name": "Name", "type": "title" }]);
+    let kept_db = new_id(Table::Databases);
+    kept(&w, "databases", &kept_db, 1.0, json!({ "workspaceId": w.ws, "name": "Kept", "properties": title }));
+    let with_kept = new_id(Table::DatabaseForms);
+    kept_form(&w, &with_kept, 2.0, &kept_db, &form_actor(&w, &w.ws, "Contact"));
+    let here = w.ok(&w.owner, "databases:create", json!({ "workspaceId": w.ws, "name": "Here" }));
+    let with_here = new_id(Table::DatabaseForms);
+    kept_form(&w, &with_here, 3.0, here.as_str().unwrap(), &form_actor(&w, &w.ws, "Contact"));
+    let lost = new_id(Table::DatabaseForms);
+    kept_form(&w, &lost, 4.0, &new_id(Table::Databases), &form_actor(&w, &w.ws, "Contact"));
+    run(&w, json!({}));
+    let get = |id: &str| w.app.store.read(|r| r.get(Table::DatabaseForms, id)).unwrap();
+    assert_eq!(get(&with_kept).unwrap()["databaseId"], json!(kept_db));
+    assert_eq!(get(&with_here).unwrap()["databaseId"], here);
+    assert!(get(&lost).is_none());
+    assert!(still_kept(&w).is_empty());
+    assert!(logged(&w, &with_here) > 0);
+    assert_eq!(logged(&w, &lost), 0);
+    let listed = w.ok(&w.owner, "databaseForms:list", json!({ "databaseId": here }));
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+}
+
+/// A kept form whose actor is a person, misnamed, of another workspace, missing or another form's stays
+/// kept, on both paths, so deleting it can never mark a person removed.
+#[test]
+fn a_kept_form_without_an_actor_of_its_own_stays_kept() {
+    let w = World::new("database-move-in-form-actors");
+    let title = json!([{ "id": "title", "name": "Name", "type": "title" }]);
+    let kept_db = new_id(Table::Databases);
+    kept(&w, "databases", &kept_db, 1.0, json!({ "workspaceId": w.ws, "name": "Kept", "properties": title }));
+    let here = w.ok(&w.owner, "databases:create", json!({ "workspaceId": w.ws, "name": "Here" }));
+    let here = here.as_str().unwrap();
+    let elsewhere = w.ok(&w.owner, "workspaces:create", json!({ "name": "Elsewhere" }));
+    let shared = form_actor(&w, &w.ws, "Contact");
+    let bad = [
+        w.me.clone(),
+        form_actor(&w, &w.ws, "Newsletter"),
+        form_actor(&w, elsewhere.as_str().unwrap(), "Contact"),
+        new_id(Table::Members),
+    ];
+    let mut expected = Vec::new();
+    let mut n = 2.0;
+    for db in [kept_db.as_str(), here] {
+        for actor in &bad {
+            let id = new_id(Table::DatabaseForms);
+            kept_form(&w, &id, n, db, actor);
+            expected.push(format!("databaseForms {id}"));
+            n += 1.0;
+        }
+    }
+    let (first, second) = (new_id(Table::DatabaseForms), new_id(Table::DatabaseForms));
+    kept_form(&w, &first, n, &kept_db, &shared);
+    kept_form(&w, &second, n + 1.0, here, &shared);
+    expected.push(format!("databaseForms {second}"));
+    expected.sort();
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w), expected);
+    assert!(w.app.store.read(|r| r.get(Table::DatabaseForms, &first)).unwrap().is_some());
+    assert_eq!(w.app.store.read(|r| r.get(Table::Members, &w.me)).unwrap().unwrap().get("removed"), None);
+}
+
+/// A kept row of another workspace that names a database of this one never moves into it: it stays kept,
+/// and the database moves in with its own rows.
+#[test]
+fn a_kept_child_moves_in_only_into_its_own_workspace() {
+    let w = World::new("database-move-in-workspace");
+    let side = w.ok(&w.owner, "workspaces:create", json!({ "name": "Side" })).as_str().unwrap().to_owned();
+    let db = new_id(Table::Databases);
+    kept(&w, "databases", &db, 1.0, json!({ "workspaceId": w.ws, "name": "Leads", "properties": [] }));
+    let (own_view, stray_view, stray_form) =
+        (new_id(Table::DatabaseViews), new_id(Table::DatabaseViews), new_id(Table::DatabaseForms));
+    let view = |ws: &str| json!({ "workspaceId": ws, "databaseId": db, "name": "Table", "type": "table", "config": {}, "order": 0 });
+    kept(&w, "databaseViews", &own_view, 2.0, view(&w.ws));
+    kept(&w, "databaseViews", &stray_view, 3.0, view(&side));
+    let actor = form_actor(&w, &side, "Contact");
+    kept(
+        &w,
+        "databaseForms",
+        &stray_form,
+        4.0,
+        json!({ "workspaceId": side, "databaseId": db, "name": "Contact", "fields": [], "defaults": {},
+                "thankYou": "", "enabled": false, "actorId": actor }),
+    );
+    run(&w, json!({}));
+    let here = |t: Table, id: &str| w.app.store.read(|r| r.get(t, id)).unwrap().is_some();
+    assert!(here(Table::Databases, &db) && here(Table::DatabaseViews, &own_view));
+    assert!(!here(Table::DatabaseViews, &stray_view) && !here(Table::DatabaseForms, &stray_form));
+    let mut expected = vec![format!("databaseForms {stray_form}"), format!("databaseViews {stray_view}")];
+    expected.sort();
+    assert_eq!(still_kept(&w), expected);
+}
+
+/// A kept form that names no workspace is never of its database's workspace: it stays kept.
+#[test]
+fn a_kept_form_without_a_workspace_stays_kept() {
+    let w = World::new("database-move-in-form-no-workspace");
+    let here = w.ok(&w.owner, "databases:create", json!({ "workspaceId": w.ws, "name": "Here" }));
+    let form = new_id(Table::DatabaseForms);
+    let actor = form_actor(&w, &w.ws, "Contact");
+    kept(
+        &w,
+        "databaseForms",
+        &form,
+        2.0,
+        json!({ "databaseId": here, "name": "Contact", "fields": [], "defaults": {}, "thankYou": "",
+                "enabled": false, "actorId": actor }),
+    );
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w), vec![format!("databaseForms {form}")]);
+}
+
+/// A kept form is taken for an orphan, and goes, only when its own id is a form's and its database's a
+/// database's: one with an id of another table, or naming a database by what is not a database id, stays.
+#[test]
+fn only_a_kept_form_known_to_be_an_orphan_goes() {
+    let w = World::new("database-move-in-form-orphans");
+    let actor = form_actor(&w, &w.ws, "Contact");
+    let orphan = new_id(Table::DatabaseForms);
+    let other_table = new_id(Table::DatabaseViews);
+    let (not_an_id, a_row) = (new_id(Table::DatabaseForms), new_id(Table::DatabaseForms));
+    kept_form(&w, &orphan, 2.0, &new_id(Table::Databases), &actor);
+    kept_form(&w, &other_table, 3.0, &new_id(Table::Databases), &actor);
+    kept_form(&w, &not_an_id, 4.0, "not-a-database", &actor);
+    kept_form(&w, &a_row, 5.0, &new_id(Table::DatabaseRows), &actor);
+    run(&w, json!({}));
+    let mut expected: Vec<String> =
+        [&other_table, &not_an_id, &a_row].iter().map(|id| format!("databaseForms {id}")).collect();
+    expected.sort();
+    assert_eq!(still_kept(&w), expected);
+}
