@@ -7,7 +7,7 @@
 //! everything beneath, children before parents, the root last. The tests fail when a table is missing
 //! from the map, and when a link fixes fields its index does not start with.
 //!
-//! Only the core's tables are here. Today's map also has issue media, sites, GitHub,
+//! Only the core's tables are here. Today's map also has GitHub,
 //! releases, what's true?, database forms, templates and imports: each comes into the
 //! map with its table. The census the confirm dialog reads
 //! (`census`) comes with deleteForever.ts's `whatGoes`.
@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::rusqlite::params;
+use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -328,6 +328,18 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[under!(Projects, "by_projectId_and_memberId", "projectId")],
         ..ENTRY
     },
+    // TS: lib/purge.ts:259-266. Sites and pins export as workspace rows; connections are secrets only.
+    Entry { table: Table::Sites, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
+    Entry {
+        table: Table::SiteConnections,
+        parents: &[under!(Sites, "by_siteId_and_memberId", "siteId")],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::Pins,
+        parents: &[under!(Issues, "by_issueId", "issueId"), under!(Sites, "by_siteId_and_route", "siteId")],
+        ..ENTRY
+    },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
     // database template).
     Entry {
@@ -403,6 +415,14 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
     Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
     Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
+    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins. Here, after boardMedia, so the tables that
+    // hold files stay in MEDIA_TABLES' order.
+    Entry {
+        table: Table::IssueMedia,
+        files: &["storageId"],
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
     // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
     Entry {
         table: Table::DatabaseChanges,
@@ -655,9 +675,64 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
     if table == Table::Docs {
         remove_editor_text(w, str_of(row, "_id"))?;
     }
+    if table == Table::Issues {
+        drop_kept_shots(w, row, counts)?;
+    }
     for field in entry(table).map_or(&[][..], |e| e.files) {
         if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
             drop_file(w, id, counts)?;
+        }
+    }
+    Ok(())
+}
+
+/// An issue's screenshots that krnl-import kept aside with their files (`importedRows` issueMedia,
+/// until KOB-181 moves both into storage), going with the issue as its live ones do. A kept file goes
+/// with its last kept claim, as `drop_file` drops a live one: its kept `_storage` row and its bytes.
+fn drop_kept_shots(w: &Write, issue: &Doc, counts: &mut Counts) -> AppResult<()> {
+    let workspace_id = str_of(issue, "workspaceId");
+    let shots: Vec<(String, Option<String>)> = {
+        let mut stmt = w
+            .conn()
+            .prepare_cached(
+                "select id, json_extract(doc, '$.storageId') from importedRows
+                 where tbl = 'issueMedia' and workspaceId = ?1 and json_extract(doc, '$.issueId') = ?2",
+            )
+            .map_err(anyhow::Error::from)?;
+        let found = stmt
+            .query_map(params![workspace_id, str_of(issue, "_id")], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(anyhow::Error::from)?;
+        found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?
+    };
+    for (id, file) in shots {
+        w.conn().execute("delete from importedRows where id = ?1", [&id]).map_err(anyhow::Error::from)?;
+        counts.rows += 1;
+        let Some(file) = file else { continue };
+        let [a, b, c] = super::files_access::MEDIA_TABLES;
+        let claimed: bool = w
+            .conn()
+            .query_row(
+                "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and workspaceId = ?4
+                 and json_extract(doc, '$.storageId') = ?5)",
+                params![a, b, c, workspace_id, file],
+                |row| row.get(0),
+            )
+            .map_err(anyhow::Error::from)?;
+        if claimed {
+            continue;
+        }
+        w.conn()
+            .execute("delete from importedRows where tbl = '_storage' and id = ?1", [&file])
+            .map_err(anyhow::Error::from)?;
+        let size: Option<f64> = w
+            .conn()
+            .query_row("select size from importedFiles where id = ?1", [&file], |row| row.get(0))
+            .optional()
+            .map_err(anyhow::Error::from)?;
+        if let Some(size) = size {
+            w.conn().execute("delete from importedFiles where id = ?1", [&file]).map_err(anyhow::Error::from)?;
+            counts.files += 1;
+            counts.bytes += size;
         }
     }
     Ok(())

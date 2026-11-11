@@ -979,10 +979,13 @@ pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value
     let checklist = has_checklist(i.get()).then(|| checklist_out(r, i.get())).transpose()?;
     let shown = try_map(i, |i| {
         let mut o = issue_out(r, &i, &ac)?;
-        if let (Value::Object(m), Some(c)) = (&mut o, checklist) {
-            // TS: githubOf (repositories and linked GitHub work) and pinsForAgent (dev mode pins) add nothing:
-            // the GitHub and dev mode ports bring their tables, and this store has none of their rows yet.
-            m.insert("checklist".into(), c);
+        if let Value::Object(m) = &mut o {
+            // TS: githubOf (repositories and linked GitHub work) adds nothing here: the GitHub port brings its
+            // tables. pinsForAgent adds the issue's dev mode pins and screenshots.
+            m.extend(crate::functions::devmode::pins_for_agent(ctx, r, &i)?.as_object().cloned().unwrap());
+            if let Some(c) = checklist {
+                m.insert("checklist".into(), c);
+            }
         }
         Ok(o)
     })?;

@@ -1505,6 +1505,78 @@ fn issue_moves_reviews_and_working_rules_import_into_their_tables() {
         .unwrap();
 }
 
+/// A dev mode site and its pin land in their tables. An issue's screenshot waits beside its file, as a page's does,
+/// and a browser's connection to a site, which only holds a token's hash, is never in an export.
+#[test]
+fn sites_and_pins_import_and_issue_screenshots_wait_beside_their_files() {
+    let t = Temp::new("dev-mode-tables");
+    let s = sample();
+    let store = t.store();
+    let me = member_of(&s, ME_MEMBER);
+    let (site, pin, shot) = (new_id(Table::Sites), new_id(Table::Pins), new_id(Table::IssueMedia));
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("sites"), json!("pins"), json!("issueMedia")]);
+        l.extend([
+            row(
+                "sites",
+                &site,
+                1793927225000.0,
+                json!({
+                    "workspaceId": s.ws, "projectId": s.project, "name": "App", "origins": ["https://app.example.com"],
+                    "createdBy": me
+                }),
+            ),
+            row(
+                "pins",
+                &pin,
+                1793927225001.0,
+                json!({
+                    "workspaceId": s.ws, "projectId": s.project, "siteId": site, "issueId": s.issue, "createdBy": me,
+                    "origin": "https://app.example.com", "route": "/", "url": "https://app.example.com/",
+                    "target": { "tag": "button", "css": [], "rect": { "x": 0, "y": 0, "w": 1, "h": 1 }, "point": { "x": 0, "y": 0 } },
+                    "page": { "title": "", "viewport": { "w": 1, "h": 1, "dpr": 1 }, "scrollY": 0, "userAgent": "" },
+                    "evidence": { "console": [], "network": [], "steps": [] }
+                }),
+            ),
+            row(
+                "issueMedia",
+                &shot,
+                1793927225002.0,
+                json!({
+                    "workspaceId": s.ws, "issueId": s.issue, "storageId": s.file, "createdBy": me, "name": "lau-3-page.png",
+                    "contentType": "image/png", "size": 5, "role": "page"
+                }),
+            ),
+        ]);
+    });
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["sites"], count(1, 1, 0));
+    assert_eq!(report.tables["pins"], count(1, 1, 0));
+    assert_eq!(report.tables["issueMedia"], count(1, 0, 1));
+    store
+        .read(|r| {
+            assert_eq!(r.get(Table::Sites, &site)?.unwrap()["name"], json!("App"));
+            assert_eq!(r.get(Table::Pins, &pin)?.unwrap()["siteId"], json!(site));
+            assert!(r.get(Table::IssueMedia, &shot)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+
+    let t = Temp::new("dev-mode-connections");
+    let connection = new_id(Table::SiteConnections);
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("siteConnections"));
+        l.push(row(
+            "siteConnections",
+            &connection,
+            1793927225003.0,
+            json!({ "workspaceId": s.ws, "siteId": site, "memberId": me, "origin": "https://app.example.com", "expiresAt": 1 }),
+        ));
+    });
+    let refused = format!("{:#}", import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap_err());
+    assert!(refused.contains("siteConnections is a table a workspace export never carries"), "{refused}");
+}
+
 /// A core table says it names a workspace (`in_workspace`) exactly when the hosted schema gives its rows a
 /// `workspaceId` (TS: hub/convex/schema.ts). Import refuses a row of such a table without one, and live reads
 /// pin to it, so a table ported with the wrong answer could not move in (boardOps).

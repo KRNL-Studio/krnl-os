@@ -2,8 +2,6 @@
 //! its old key keeps finding it through issueMoves (agent_api/names.rs issue_at). Owners and admins move issues
 //! anywhere they can edit; anyone else only where nobody new would see them.
 //!
-//! Pins (dev mode) and GitHub links are not in the core yet, so no issue here is pinned and none has links: the pin
-//! check and the links that go with an issue are left out until those tables come.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -136,8 +134,9 @@ fn movable(
     if queue_holds(w, &issue)? {
         return Err(fail("conflict", "it is part of open Work queue jobs"));
     }
-    // TS refuses an issue pinned on a site here ("it was pinned on a site, which stays in its project"). Pins are not
-    // in the core yet, so none is.
+    if w.first(Table::Pins, &[("issueId", json!(issue_id))])?.is_some() {
+        return Err(fail("bad_request", "it was pinned on a site, which stays in its project"));
+    }
     if !is_admin(me) {
         let here = audience.at(ctx, w, str_of(&issue, "projectId"), issue.get("folderId").and_then(Value::as_str))?;
         let wanted = audience.at(ctx, w, id(project), folder_id)?;
