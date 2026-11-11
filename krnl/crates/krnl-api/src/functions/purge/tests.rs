@@ -1122,14 +1122,17 @@ fn a_link_that_keeps_rows_and_a_reference_say_why() {
     }
 }
 
-// TS: tests/purge-map.test.ts:105. The media tables are the ones that hold files.
+// TS: tests/purge-map.test.ts:105. The media tables are the ones that hold files. Both lists are sorted, as today's
+// test sorts both: the map is in today's order, where issueMedia comes before docMedia.
 #[test]
 fn the_files_a_row_holds_are_in_the_media_tables() {
-    let holding: Vec<&str> = CASCADE.iter().filter(|e| !e.files.is_empty()).map(|e| e.table.name()).collect();
-    let media: Vec<&str> = crate::functions::files_access::MEDIA_TABLES
+    let mut holding: Vec<&str> = CASCADE.iter().filter(|e| !e.files.is_empty()).map(|e| e.table.name()).collect();
+    let mut media: Vec<&str> = crate::functions::files_access::MEDIA_TABLES
         .into_iter()
         .filter(|m| Table::ALL.iter().any(|t| t.name() == *m))
         .collect();
+    holding.sort_unstable();
+    media.sort_unstable();
     assert_eq!(holding, media);
     assert_eq!(entry(Table::DocMedia).unwrap().files, ["storageId"]);
 }
@@ -1241,4 +1244,279 @@ fn purging_a_databases_project_takes_its_templates() {
             Ok(())
         })
         .unwrap();
+}
+
+// TS: hub/convex/lib/purge.ts:106 `cascade`, its keys in order (copied from :106 to :525). ORDER is the whole list,
+// as a census meets the tables, kept ones among them; the map is the list without the tables the core does not have,
+// with deviceSignIns, the core's own, after users. So at the census's limit the same rows are met first, and equal
+// counts come out in the same order.
+#[test]
+fn the_map_is_in_todays_order() {
+    let todays = [
+        "apiKeys",
+        "runRefusals",
+        "mcpGrants",
+        "mcpCodes",
+        "mcpTokens",
+        "pairings",
+        "roomCodes",
+        "grants",
+        "members",
+        "agentStatus",
+        "agentSessions",
+        "liveSessions",
+        "notifications",
+        "projects",
+        "folders",
+        "channels",
+        "messages",
+        "issues",
+        "issueDescriptions",
+        "issueActivity",
+        "issueMedia",
+        "reviews",
+        "issueMoves",
+        "retiredKeys",
+        "issueViews",
+        "sites",
+        "siteConnections",
+        "pins",
+        "githubInstallations",
+        "githubRepos",
+        "workingRules",
+        "releaseFeeds",
+        "releaseFeedQueue",
+        "releaseSends",
+        "githubLinks",
+        "githubStrays",
+        "githubProposals",
+        "changelogEntries",
+        "whatsTrueLinks",
+        "whatsTrueEvents",
+        "githubDeliveries",
+        "docs",
+        "docEdits",
+        "docRevisions",
+        "docLinks",
+        "docMedia",
+        "databases",
+        "databaseRows",
+        "databaseComments",
+        "databaseRelationEdges",
+        "databaseViews",
+        "databaseForms",
+        "databaseTemplates",
+        "databaseConfirmations",
+        "issueBulkJobs",
+        "issueBulkPieces",
+        "databaseImports",
+        "databaseImportChunks",
+        "databaseChanges",
+        "boards",
+        "boardOps",
+        "boardComments",
+        "boardMedia",
+        "runs",
+        "runIssues",
+        "historySessions",
+        "historyNodes",
+        "historyMessages",
+        "historyItems",
+        "clientErrors",
+        "staleDigests",
+        "errorDigests",
+        "deletions",
+        "workspaces",
+        "users",
+        "mcpClients",
+        "signIns",
+        "ssoCodes",
+        "ssoSessions",
+    ];
+    assert_eq!(ORDER, todays);
+    let mut core: Vec<&str> =
+        todays.iter().copied().filter(|name| Table::ALL.iter().any(|t| t.name() == *name)).collect();
+    let users = core.iter().position(|t| *t == "users").unwrap();
+    core.insert(users + 1, "deviceSignIns");
+    let ours: Vec<&str> = CASCADE.iter().map(|e| e.table.name()).collect();
+    assert_eq!(ours, core);
+    // Every table krnl-import keeps rows of under a parent is in the order, so a census meets them where today's does.
+    for (table, _) in krnl_core::parents::PARENTS {
+        assert!(EDITOR_TABLES.contains(table) || ORDER.contains(table), "{table}");
+    }
+}
+
+// The sweep of what krnl-import kept aside finds kept rows by their parent, and asks whether a kept file is still
+// claimed, each through one range of a kept field's index (krnl-store's import/002-kept-fields), not by reading every
+// kept row of the workspace. A field with no index, which only the core's own tables have, reads that table's kept
+// rows in the workspace.
+#[test]
+fn kept_rows_are_found_through_their_fields_indexes() {
+    let w = World::new("purge-kept-plans");
+    let plans = w
+        .app
+        .store
+        .read(|r| {
+            let explain = |sql: String, values: &[&dyn krnl_store::rusqlite::ToSql]| -> AppResult<String> {
+                let mut stmt = r.conn().prepare(&format!("explain query plan {sql}")).map_err(anyhow::Error::from)?;
+                let rows = stmt.query_map(values, |row| row.get::<_, String>(3)).map_err(anyhow::Error::from)?;
+                Ok(rows.collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::from)?.join("; "))
+            };
+            Ok([
+                explain(kept_rows_sql("docId"), params!["docMedia", "w", "d", 10, 0])?,
+                explain(kept_claim_sql(), params!["docMedia", "boardMedia", "issueMedia", "f"])?,
+                explain(kept_editor_text_sql(), params![EDITOR_TABLES[0], EDITOR_TABLES[1], "w", "d"])?,
+            ])
+        })
+        .unwrap();
+    println!("{plans:#?}");
+    assert!(plans[0].contains("USING INDEX importedRows_by_docId"), "{}", plans[0]);
+    assert!(plans[1].contains("USING INDEX importedRows_by_storageId"), "{}", plans[1]);
+    assert!(plans[2].contains("USING INDEX importedRows_by_id"), "{}", plans[2]);
+}
+
+// Only JSON text fields claim files or hold pages, including when checking other kept claims on a file.
+// A non-media row's storageId is ignored in its cost as well as in the sweep and census.
+#[test]
+fn kept_claims_and_holds_require_text_and_only_media_claim_files() {
+    let w = World::new("purge-kept-text");
+    w.app
+        .store
+        .write(|tx| {
+            for value in [json!([]), json!({}), json!(42), json!(true), Value::Null] {
+                tx.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'docMedia', 1, ?2, ?3)",
+                    params![
+                        krnl_core::new_id(Table::DocMedia),
+                        json!({ "docId": "page", "storageId": value, "pageId": value }).to_string(),
+                        w.ws
+                    ],
+                )?;
+            }
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId)
+                 values ('invalid', 'docMedia', 1, '{', ?1)",
+                [&w.ws],
+            )?;
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId)
+                 values ('repo', 'githubRepos', 1, ?1, ?2)",
+                params![json!({ "projectId": "project", "storageId": "file" }).to_string(), w.ws],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    w.app
+        .store
+        .read(|r| {
+            let rows = kept_rows(r, ("docMedia", "docId"), &w.ws, "page", 0, 10)?;
+            assert_eq!(rows.len(), 5);
+            for row in rows {
+                assert!(row.file.is_none() && row.page.is_none());
+                assert_eq!(row.cost(), 1);
+            }
+            let rows = kept_rows(r, ("githubRepos", "projectId"), &w.ws, "project", 0, 10)?;
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].file.is_none());
+            assert_eq!(rows[0].cost(), 1);
+            for file in ["[]", "{}", "42", "true", "file"] {
+                assert!(!kept_claim(r, file)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values ('text', 'docMedia', 1, ?1, ?2)",
+                params![json!({ "docId": "page", "storageId": "[]", "pageId": "held" }).to_string(), w.ws],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    w.app
+        .store
+        .read(|r| {
+            assert!(kept_claim(r, "[]")?);
+            let rows = kept_rows(r, ("docMedia", "docId"), &w.ws, "page", 0, 10)?;
+            let text = rows.iter().find(|row| row.id == "text").unwrap();
+            assert_eq!(text.file.as_deref(), Some("[]"));
+            assert_eq!(text.page.as_deref(), Some("held"));
+            assert_eq!(text.cost(), 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+// A kept table with no number is never a parent of kept rows, so taking its rows unchecked takes no one else's.
+#[test]
+fn nothing_kept_hangs_under_a_table_with_no_number() {
+    for (table, _) in krnl_core::parents::PARENTS {
+        if krnl_core::parents::number_of(table).is_none() {
+            assert!(kept_under(table).is_empty(), "{table}");
+        }
+    }
+}
+
+// The sweep walks down from a kept row of a table the core has only by a link this map walks for live rows. The links
+// of krnl-core's `parents` it leaves are exactly the references (a reply's root, a sub-issue's parent, a sub-item's
+// row, a board reply's thread), the pages a row or template holds, and a form's actor and publisher: none of these
+// owns the row, so deleting a member never takes the forms that name it, nor a thread another board's replies.
+#[test]
+fn the_sweep_leaves_only_references_holds_and_a_forms_members() {
+    let left: Vec<String> = krnl_core::parents::PARENTS
+        .iter()
+        .flat_map(|(table, links)| links.iter().map(move |(field, parent)| (*table, *field, *parent)))
+        .filter(|&(table, field, parent)| !followed(table, field, parent))
+        .map(|(table, field, _)| format!("{table}.{field}"))
+        .collect();
+    let want = [
+        "issues.parentId",
+        "messages.parentId",
+        "databaseRows.parentId",
+        "databaseRows.pageId",
+        "databaseTemplates.pageId",
+        "databaseForms.actorId",
+        "databaseForms.publishedBy",
+        "boardComments.threadId",
+    ];
+    let mut left_sorted = left.clone();
+    left_sorted.sort();
+    let mut want_sorted: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+    want_sorted.sort();
+    assert_eq!(left_sorted, want_sorted);
+}
+
+// The sweep reads the page a kept row holds from one field, so the map's every `held` link must be that field.
+#[test]
+fn every_held_link_holds_its_page_in_the_one_field_the_sweep_reads() {
+    for e in CASCADE {
+        for link in e.parents {
+            if let Link::Held { held, .. } = link {
+                assert_eq!(*held, HELD, "{}", e.table.name());
+            }
+        }
+    }
+}
+
+// Every field by which the sweep finds kept rows under a parent has its index (krnl-store's KEPT_FIELDS, migration
+// import/002-kept-fields), for every table of krnl-core's `parents`, whatever krnl-import keeps today: an older import
+// kept rows of tables it now stores, which databases:moveIn has not moved in yet. A link added to the map fails here
+// until its field is indexed. The editor's copy of a page is found by `id` and the claims on a file by `storageId`.
+#[test]
+fn every_field_the_sweep_finds_kept_rows_by_has_an_index() {
+    let mut parents: Vec<&str> =
+        krnl_core::parents::PARENTS.iter().flat_map(|(_, links)| links.iter().map(|l| l.1)).collect();
+    parents.sort_unstable();
+    parents.dedup();
+    let mut unindexed: Vec<String> = parents
+        .iter()
+        .flat_map(|parent| kept_under(parent))
+        .filter(|(_, field)| !krnl_store::KEPT_FIELDS.contains(field))
+        .map(|(table, field)| format!("{table}.{field}"))
+        .collect();
+    unindexed.dedup();
+    assert!(unindexed.is_empty(), "kept rows found by an unindexed field: {unindexed:?}");
+    assert!(krnl_store::KEPT_FIELDS.contains(&"id") && krnl_store::KEPT_FIELDS.contains(&"storageId"));
 }

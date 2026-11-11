@@ -25,6 +25,7 @@ mod messages;
 pub(crate) mod names;
 mod organise;
 mod reads;
+mod removal;
 mod reviews;
 #[cfg(test)]
 mod reviews_tests;
@@ -173,6 +174,8 @@ fn action_of(name: &str) -> Option<Action> {
         "messages" => Action::Read(reads::messages),
         "thread" => Action::Read(reads::thread),
         "delete_message" => Action::Write(messages::delete_message),
+        "delete_forever" => Action::Write(removal::delete_forever),
+        "archive" => Action::Write(removal::archive),
         "resolve" => Action::Write(messages::resolve),
         "mention_share" => Action::Write(messages::mention_share),
         "message_edit" => Action::Write(messages::message_edit),
@@ -393,6 +396,8 @@ mod filing_tests;
 mod messages_tests;
 #[cfg(test)]
 mod organise_tests;
+#[cfg(test)]
+mod removal_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
