@@ -1033,17 +1033,19 @@ fn linked_database_placeholders_and_unchanged_references_keep_their_skips() {
     assert_eq!(stored["doc"]["blocks"], placeholder["blocks"]);
     let described = docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.owner)), json!({ "docId": id })).unwrap();
     let props = &described["blocks"][0]["props"];
-    assert_eq!(
-        json!([props["databaseName"], props["viewName"], props["url"]]),
-        json!(["No access", "", ""])
-    );
+    assert_eq!(json!([props["databaseName"], props["viewName"], props["url"]]), json!(["No access", "", ""]));
     let linked = json!([{ "id": "linked", "type": "paragraph", "children": [{ "id": "nested-view", "type": "databaseView", "props": { "databaseId": "missing", "viewId": "view", "config": "{}" } }] }]);
-    let refused = w.call(
-        &w.owner,
-        "docs:write",
-        json!({ "docId": id, "blocks": linked, "expectedRevision": placeholder["revision"] }),
-    ).unwrap_err();
-    assert_eq!(refused.to_result()["errorData"], json!({ "code": "forbidden", "message": "You cannot link this database" }));
+    let refused = w
+        .call(
+            &w.owner,
+            "docs:write",
+            json!({ "docId": id, "blocks": linked, "expectedRevision": placeholder["revision"] }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused.to_result()["errorData"],
+        json!({ "code": "forbidden", "message": "You cannot link this database" })
+    );
     w.app
         .store
         .write(|wr| {
