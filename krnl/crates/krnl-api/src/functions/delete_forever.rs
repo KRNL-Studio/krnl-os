@@ -4,13 +4,14 @@
 //! reads. Archiving stays the step that can be undone. `channels:remove` deletes a channel through
 //! `delete_forever_for` here, and the agent API's delete_forever through it and `remove_many_for`.
 //!
-//! Three things a project's rule reads are tables the core does not have yet, so none of their rows
-//! is here: what's true?'s links (`whatsTrueLinks`, read by `link_of`) and the changes on their way to
-//! what changed? (`releaseSends`, read by `sending`). A project's own what changed? fields are read as
-//! today's backend reads them.
+//! Two things a project's rule reads are tables the core does not have yet: what's true?'s links
+//! (`whatsTrueLinks`, read by `link_of` from the rows krnl-import kept aside) and the changes on their way
+//! to what changed? (`releaseSends`, which no export carries, read by `sending`). A project's own what
+//! changed? fields are read as today's backend reads them.
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -227,14 +228,27 @@ fn links_of(project: &Doc) -> Vec<Value> {
     }
 }
 
-/// The project's what's true? link. TS: whatsTrue.ts:45 linkOf. The core has no `whatsTrueLinks` table
-/// yet, so no project here has one: the check comes with what's true?'s port.
-fn link_of(_: &Read, _project_id: &str) -> AppResult<Option<Doc>> {
-    Ok(None)
+/// The project's what's true? link: any link row of the project, as `linkOf` takes the first by `by_projectId`.
+/// TS: whatsTrue.ts:45 linkOf. The core has no `whatsTrueLinks` table yet, but an export carries those rows
+/// (without their credential) and krnl-import keeps them aside, so an imported project's link is there. The
+/// lookup reads the kept links of the project's workspace, at most one a project.
+fn link_of(r: &Read, project: &Doc) -> AppResult<Option<String>> {
+    let found = r
+        .conn()
+        .query_row(
+            "select id from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1
+             and json_extract(doc, '$.projectId') = ?2 limit 1",
+            [str_of(project, "workspaceId"), id_of(project)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    Ok(found)
 }
 
 /// Until when a change GitHub sent may still be on its way to what changed?. TS: lib/releaseFeeds.ts:23
-/// sending. The core has no `releaseSends` table yet, so nothing is on its way: it comes with Releases.
+/// sending. The core has no `releaseSends` table yet, and an export does not carry its rows, so krnl-import
+/// keeps none aside: nothing is on its way here. It comes with Releases.
 fn sending(_: &Read, _project_id: &str) -> AppResult<Option<f64>> {
     Ok(None)
 }
@@ -302,7 +316,7 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
                 "An Enable releases did not finish, and what changed? may still hold a token for it. KRNL OS is revoking it: try again later.",
             ));
         }
-        if link_of(r, id_of(project))?.is_some() {
+        if link_of(r, project)?.is_some() {
             return Err(fail(
                 "bad_request",
                 "Unlink the project’s docs first, on its Docs page, so the token is revoked",
