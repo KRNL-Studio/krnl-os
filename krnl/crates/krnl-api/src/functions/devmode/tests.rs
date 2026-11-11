@@ -442,7 +442,7 @@ fn oldest_connections_make_way_at_twenty() {
     assert_eq!(f.call(&t, "hello", json!({})), signed_out());
     assert!(f.call(&new, "hello", json!({})).get("result").is_some());
 }
-// TS: hub/convex/devmode.test.ts:320. Frame functions replace HTTP; board and board-agent attachment checks are left out because boards are unported.
+// TS: hub/convex/devmode.test.ts:320. Frame functions replace HTTP; nothing else left out.
 #[test]
 fn screenshots_are_fresh_owned_valid_and_single_use() {
     let f = Fixture::new("dev-shots");
@@ -474,6 +474,38 @@ fn screenshots_are_fresh_owned_valid_and_single_use() {
     let shots = json!([{"storageId":used,"role":"page"}]);
     assert!(file(shots.clone()).get("result").is_some());
     assert_eq!(message(&file(shots)), "That screenshot belongs to something else");
+    let board = f.w.ok(&f.w.owner, "boards:create", json!({"workspaceId":f.w.ws,"projectId":f.project,"name":"Flow"}));
+    assert_eq!(
+        f.w.refused(
+            &f.w.owner,
+            "boards:addMedia",
+            json!({"boardId":board,"name":format!("{}.png","a".repeat(40)),"storageId":used})
+        ),
+        "This file belongs to another attachment"
+    );
+    // An agent placing it on a board is refused before anything could delete it.
+    let key = sha256("devmode-shots-agent-key");
+    f.w.put(
+        Table::ApiKeys,
+        json!({"workspaceId":f.w.ws,"label":"MacBook","tokenHash":key,"hint":"key0",
+        "perms":crate::access::Perms::ALL_EDIT,"createdBy":f.w.me,"revoked":false}),
+    );
+    let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+    let ctx = Ctx::new(&f.w.app, &nobody);
+    let agent = |action: &str, a: Value| {
+        let call =
+            super::super::agent_api::Call { token_hash: &key, agent: "claude@mac", action, args: &a, session_id: None };
+        f.w.app
+            .store
+            .write(|w| Ok(super::super::agent_api::handle_call(&ctx, w, &call, || Ok(())).map(Visible::into_inner)))
+            .unwrap()
+    };
+    agent("checkin", json!({})).unwrap();
+    let agent_board = agent("board_create", json!({"name":"Agent flow","cards":[{"title":"A"}]})).unwrap();
+    assert_eq!(
+        agent("board_image", json!({"id":agent_board["id"],"storageId":used})).unwrap_err().to_string(),
+        "That upload belongs to a document or an issue"
+    );
     assert!(!f.row(Table::Storage, &used).is_empty());
 }
 // TS: hub/convex/devmode.test.ts:359. Frame functions replace HTTP calls; nothing else left out.
