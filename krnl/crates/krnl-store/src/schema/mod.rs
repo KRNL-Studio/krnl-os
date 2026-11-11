@@ -90,6 +90,7 @@ mod database_relations;
 mod databases;
 mod deletions;
 mod device_sign_ins;
+mod devmode;
 mod docs;
 mod files_access;
 mod history;
@@ -162,6 +163,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &mcp_oauth::SCHEMA,
     &device_sign_ins::SCHEMA,
     &docs::SCHEMA,
+    &devmode::SCHEMA,
     &run_issues::SCHEMA,
     &files_access::SCHEMA,
     &databases::SCHEMA,

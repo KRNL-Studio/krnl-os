@@ -278,6 +278,12 @@ pub(crate) fn context_for(identity: &Identity) -> StorageContext {
     }
 }
 
+/// The caller a link carries for this call: its identity and, for an agent's call, the credential it
+/// was verified with (runtime.ts:1514, `e.root.credential`).
+pub(crate) fn context_of(ctx: &crate::rpc::Ctx) -> StorageContext {
+    StorageContext { credential: ctx.credential.clone(), ..context_for(ctx.identity) }
+}
+
 // TS: hub/server/engine/runtime.ts:1517
 pub fn get_metadata(r: &Read, storage_id: &str) -> Result<Option<Metadata>> {
     let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };

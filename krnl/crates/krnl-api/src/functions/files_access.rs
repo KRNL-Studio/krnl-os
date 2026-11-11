@@ -3,7 +3,7 @@
 //! A storage id alone never grants access; credential hashes are accepted only by internal calls
 //! (the download route, `storage::serve_file`).
 //!
-//! Issue media is counted once its table is ported.
+//! `claims_of` reads every media table: a page's, a board's and an issue's.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -199,7 +199,7 @@ pub(crate) fn read_file_for(ctx: &Ctx, r: &Read, me: &Doc, storage_id: &str) -> 
     let Some(Attachment { claim, name }) = attachment else { return Err(forbidden("No access to that file")) };
     let meta = r.get(Table::Storage, storage_id)?;
     let url = match &meta {
-        Some(_) => storage::get_url(ctx.app, r, storage_id, Some(&storage::context_for(ctx.identity)))?,
+        Some(_) => storage::get_url(ctx.app, r, storage_id, Some(&storage::context_of(ctx)))?,
         None => None,
     };
     let (Some(meta), Some(url)) = (meta, url) else { return Err(fail("not_found", "No such file")) };

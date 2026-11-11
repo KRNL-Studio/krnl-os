@@ -55,11 +55,10 @@ pub const FUNCTIONS: Functions = &[
     ("issues:check", Run::Mutation(check_done_when)),
     ("issues:triage", Run::Mutation(triage)),
     ("issues:comment", Run::Mutation(comment)),
-    // Parts of the issue pages that are empty in a local, offline workspace: no GitHub or dev mode pins.
+    // Parts of the issue pages that are empty in a local, offline workspace: no GitHub.
     ("github:forProject", Run::Query(github_for_project)),
     ("github:proposals", Run::Query(github_proposals)),
     ("github:issueLinks", Run::Query(empty_for_issue)),
-    ("devmode:issuePins", Run::Query(issue_pins)),
 ];
 
 const STATUSES: [&str; 7] = ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"];
@@ -2409,20 +2408,6 @@ pub fn empty_for_issue(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Ok(Visible::empty().map(|_: Value| json!([])));
     };
     Ok(issue.map(|_| json!([])))
-}
-
-/// devmode:issuePins: where an issue was pinned on a site, and its screenshots, which dev mode's port brings.
-// TS: hub/convex/devmode.ts:598
-pub fn issue_pins(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let issue_id = issue_args(a)?;
-    let none = || Ok(Visible::empty().map(|_: Value| json!({ "pins": [], "shots": [] })));
-    let Some(issue) = r.get(Table::Issues, &issue_id)? else { return none() };
-    let Some((viewer, me)) = seen_member(ctx, r, str_of(&issue, "workspaceId"))? else { return none() };
-    if !access(ctx, r, me.get()).can(&Place::of(&issue), Feature::Issues, Level::View)? {
-        return none();
-    }
-    let Some(issue) = check(&viewer, issue, &in_workspace) else { return none() };
-    Ok(issue.map(|_| json!({ "pins": [], "shots": [] })))
 }
 
 #[cfg(test)]

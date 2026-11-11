@@ -31,12 +31,20 @@ pub struct Ctx<'a> {
     pub identity: &'a Identity,
     /// What the call has read about access, kept for the rest of the call.
     pub(crate) memo: crate::access::Memo,
+    /// The agent credential the call was verified with, which the file links it mints carry (TS
+    /// `root.credential`). The UI's calls carry none.
+    pub(crate) credential: Option<crate::storage::StorageCredential>,
 }
 
 impl<'a> Ctx<'a> {
     /// One call's context: each call has its own, so nothing it remembers outlives the call.
     pub fn new(app: &'a App, identity: &'a Identity) -> Ctx<'a> {
-        Ctx { app, identity, memo: Default::default() }
+        Ctx { app, identity, memo: Default::default(), credential: None }
+    }
+
+    /// The same call made with an agent's credential.
+    pub(crate) fn with_credential(self, credential: crate::storage::StorageCredential) -> Ctx<'a> {
+        Ctx { credential: Some(credential), ..self }
     }
 
     /// The caller's `users` row, if they have one yet.
