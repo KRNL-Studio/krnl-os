@@ -24,7 +24,7 @@ impl Scope {
     /// fails to build here until someone decides which it is.
     pub fn of(table: Table) -> Option<Scope> {
         match table {
-            Table::Boards | Table::BoardOps | Table::BoardMedia => Some(Scope::Boards),
+            Table::Boards | Table::BoardOps | Table::BoardMedia | Table::BoardComments => Some(Scope::Boards),
             Table::Issues
             | Table::Reviews
             | Table::IssueActivity
@@ -119,8 +119,8 @@ mod tests {
         assert_eq!(Scope::of(Table::DeviceSignIns), None);
     }
     #[test]
-    fn boards_changes_and_media_share_the_board_scope() {
-        for table in [Table::Boards, Table::BoardOps, Table::BoardMedia] {
+    fn boards_changes_comments_and_media_share_the_board_scope() {
+        for table in [Table::Boards, Table::BoardOps, Table::BoardMedia, Table::BoardComments] {
             assert_eq!(Scope::of(table), Some(Scope::Boards));
         }
         assert!(Scope::ALL.contains(&Scope::Boards));

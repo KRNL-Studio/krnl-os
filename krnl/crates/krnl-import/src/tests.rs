@@ -1420,6 +1420,50 @@ fn a_board_moves_in_with_its_ops_and_its_media_waits_beside_its_file() {
         .unwrap();
 }
 
+/// A board's comment threads land in their table with the board, a reply beside the comment it answers.
+#[test]
+fn a_boards_comments_move_in_with_it() {
+    let t = Temp::new("board-comments");
+    let s = sample();
+    let store = t.store();
+    let me = member_of(&s, ME_MEMBER);
+    let (board, start, reply) = (new_id(Table::Boards), new_id(Table::BoardComments), new_id(Table::BoardComments));
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("boards"), json!("boardComments")]);
+        l.extend([
+            row(
+                "boards",
+                &board,
+                1793927225000.0,
+                json!({
+                    "workspaceId": s.ws, "name": "Launch map", "theme": "paper", "board": "{}", "snapshotAt": 0,
+                    "createdBy": me, "updatedBy": me, "updatedAt": 1793927225000.0, "archived": false
+                }),
+            ),
+            row(
+                "boardComments",
+                &start,
+                1793927225001.0,
+                json!({ "workspaceId": s.ws, "boardId": board, "cardId": "c1", "body": "Too wide?", "by": me }),
+            ),
+            row(
+                "boardComments",
+                &reply,
+                1793927225002.0,
+                json!({ "workspaceId": s.ws, "boardId": board, "cardId": "c1", "threadId": start, "body": "Cut it", "by": me }),
+            ),
+        ]);
+    });
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["boardComments"], count(2, 2, 0));
+    store
+        .read(|r| {
+            assert_eq!(r.get(Table::BoardComments, &reply)?.unwrap()["threadId"], json!(start));
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Every core table the hosted app's cascade map exports with a workspace (`workspaceRows` or `sharedRows`,
 /// TS: hub/convex/lib/purge.ts:67-71) is carried, and no other is, besides the people and stored files the
 /// export's header adds (export.mts:276) and scheduled jobs, which are kept aside. A table ported without

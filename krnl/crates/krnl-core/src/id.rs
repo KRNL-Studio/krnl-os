@@ -37,6 +37,7 @@ tables! {
     AgentSessions = 10102 => "agentSessions",
     AgentStatus = 10001 => "agentStatus",
     ApiKeys = 10018 => "apiKeys",
+    BoardComments = 10390 => "boardComments",
     BoardMedia = 10019 => "boardMedia",
     BoardOps = 10020 => "boardOps",
     Boards = 10003 => "boards",

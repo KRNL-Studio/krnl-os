@@ -790,6 +790,7 @@ fn carried(t: Table) -> bool {
     matches!(
         t,
         Table::ApiKeys
+            | Table::BoardComments
             | Table::BoardMedia
             | Table::BoardOps
             | Table::Boards

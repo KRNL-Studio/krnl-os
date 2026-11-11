@@ -194,7 +194,7 @@ impl Node {
         };
         next.at_mut(&path[1..])
     }
-    fn at(&self, path: &[String]) -> &Node {
+    pub(crate) fn at(&self, path: &[String]) -> &Node {
         if path.is_empty() {
             return self;
         }
