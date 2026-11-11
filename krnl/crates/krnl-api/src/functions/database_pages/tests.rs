@@ -1,9 +1,10 @@
-//! Tests ported from hub/convex/databasePages.test.ts, with a test for each refusal no TypeScript test
-//! reaches.
+//! Tests ported from hub/convex/databasePages.test.ts and the row comment case of
+//! hub/convex/agentParity.test.ts, with a test for each refusal no TypeScript test reaches.
 
-use krnl_core::id::new_id;
+use krnl_core::{id::new_id, AppError};
 
 use super::*;
+use crate::functions::agent_api::tests::{message, Studio, World as Agents};
 use crate::functions::world::{person, World};
 use crate::Identity;
 
@@ -234,4 +235,144 @@ fn a_row_page_whose_row_went_cannot_be_changed() {
         a.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
         assert_eq!(w.refused(&w.owner, "docs:update", a), "No such row page");
     }
+}
+
+fn refusal(w: &Agents, key: &str, agent: &str, action: &str, args: Value) -> String {
+    match w.call(key, agent, action, args) {
+        Err(e @ AppError::App { .. }) => message(e),
+        other => panic!("{action}: expected a refusal, got {other:?}"),
+    }
+}
+
+/// The agent workspace of agentParity.test.ts: Rohit's, with a device key that speaks as codex@test.
+fn agents(name: &str) -> (Agents, Studio, String) {
+    let w = Agents::new(name);
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Rohit's device");
+    (w, s, key)
+}
+
+const CODEX: &str = "codex@test";
+const CLAUDE: &str = "claude@test";
+
+fn perms(docs: &str) -> Value {
+    json!({ "chat": "edit", "issues": "edit", "docs": docs, "boards": "edit", "agents": "edit" })
+}
+
+// TS: hub/convex/agentParity.test.ts:256 "an agent reads, writes and deletes comments on a database row, as a
+// person with the same access may". Nothing left out.
+#[test]
+fn an_agent_reads_writes_and_deletes_comments_on_a_database_row() {
+    let (w, s, key) = agents("row-comments-agent");
+    let database = w.ui("databases:create", json!({ "workspaceId": s.ws, "name": "Launches" }));
+    let row = w.ok(&key, CODEX, "db_rows_add", json!({ "database": database, "rows": [{ "Name": "Spring launch" }] }))
+        ["ids"][0]
+        .clone();
+    let theirs = w.ui("databasePages:comment", json!({ "databaseId": database, "rowId": row, "body": "Needs a date" }));
+    let mine = w.ok(
+        &key,
+        CODEX,
+        "db_row_comment",
+        json!({ "database": database, "row": row, "text": "  The date is 3 March  " }),
+    )["id"]
+        .clone();
+    let read = w.ok(&key, CODEX, "db_row_comments", json!({ "database": database, "row": row }));
+    let seen: Vec<Value> =
+        read["comments"].as_array().unwrap().iter().map(|c| json!([c["author"], c["text"], c["canRemove"]])).collect();
+    assert_eq!(seen, vec![json!(["codex@test", "The date is 3 March", true]), json!(["Rohit", "Needs a date", true])]);
+    assert_eq!(read["nextCursor"], Value::Null);
+    assert_eq!(read["comments"][0]["id"], mine);
+    assert!(read["comments"][0]["at"].is_number());
+    assert!(refusal(&w, &key, CODEX, "db_row_comment", json!({ "database": database, "row": row, "text": "   " }))
+        .contains("10,000 characters or less"));
+
+    // Commenting needs comment access; removing someone else's comment needs edit access.
+    let codex = w.member(&s, CODEX);
+    w.set_access(&codex, None, perms("comment"));
+    assert!(refusal(&w, &key, CODEX, "db_row_comment_delete", json!({ "id": theirs })).contains("only remove your own"));
+    assert_eq!(w.ok(&key, CODEX, "db_row_comment_delete", json!({ "id": mine })), json!({ "ok": true }));
+    w.set_access(&codex, None, perms("view"));
+    assert!(refusal(&w, &key, CODEX, "db_row_comment", json!({ "database": database, "row": row, "text": "Again" }))
+        .contains("comment access to docs"));
+    let texts: Vec<Value> = w.ok(&key, CODEX, "db_row_comments", json!({ "database": database, "row": row }))
+        ["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].clone())
+        .collect();
+    assert_eq!(texts, vec![json!("Needs a date")]);
+    assert_eq!(w.ok(&key, CLAUDE, "db_row_comment_delete", json!({ "id": theirs })), json!({ "ok": true }));
+
+    let elsewhere = w.studio("Private");
+    let (_, other_key) = w.key(&elsewhere, "Priya's device");
+    let hidden_db = w.ui("databases:create", json!({ "workspaceId": elsewhere.ws, "name": "Private" }));
+    let hidden_row = w.ok(
+        &other_key,
+        "codex@priya",
+        "db_rows_add",
+        json!({ "database": hidden_db, "rows": [{ "Name": "Secret" }] }),
+    )["ids"][0]
+        .clone();
+    let hidden =
+        w.ui("databasePages:comment", json!({ "databaseId": hidden_db, "rowId": hidden_row, "body": "Private" }));
+    let on_hidden = json!({ "database": hidden_db, "row": hidden_row });
+    assert_eq!(refusal(&w, &key, CLAUDE, "db_row_comments", on_hidden.clone()), "No such database");
+    let mut write = on_hidden;
+    write["text"] = json!("Hi");
+    assert_eq!(refusal(&w, &key, CLAUDE, "db_row_comment", write), "No such database");
+    assert_eq!(refusal(&w, &key, CLAUDE, "db_row_comment_delete", json!({ "id": hidden })), "No such comment");
+    assert_eq!(
+        refusal(&w, &key, CLAUDE, "db_row_comment", json!({ "database": database, "row": hidden_row, "text": "Hi" })),
+        "No such row"
+    );
+}
+
+#[test]
+fn an_agent_names_the_database_row_and_comment_it_means() {
+    let (w, s, key) = agents("row-comments-refs");
+    let database = w.ui("databases:create", json!({ "workspaceId": s.ws, "name": "Launches" }));
+    let row = w.ok(&key, CODEX, "db_rows_add", json!({ "database": database, "rows": [{ "Name": "One" }] }))["ids"][0]
+        .clone();
+    for (action, args, expected) in [
+        ("db_row_comment", json!({ "row": row, "text": "Hi" }), "database is required"),
+        ("db_row_comment", json!({ "database": "not-an-id", "row": row, "text": "Hi" }), "No such database"),
+        ("db_row_comment", json!({ "database": row, "row": row, "text": "Hi" }), "No such database"),
+        ("db_row_comment", json!({ "database": database, "text": "Hi" }), "row is required"),
+        ("db_row_comment", json!({ "database": database, "row": "not-an-id", "text": "Hi" }), "No such row"),
+        ("db_row_comment", json!({ "database": database, "row": row }), "text is required"),
+        (
+            "db_row_comment",
+            json!({ "database": database, "row": row, "text": "x".repeat(10_001) }),
+            "text is 10,001 characters; the limit is 10,000",
+        ),
+        ("db_row_comments", json!({ "database": database, "row": row, "cursor": 5 }), "cursor must be text"),
+        ("db_row_comment_delete", json!({}), "id is required"),
+        ("db_row_comment_delete", json!({ "id": "not-an-id" }), "No such comment"),
+        ("db_row_comment_delete", json!({ "id": row }), "No such comment"),
+        ("db_row_comment_delete", json!({ "id": new_id(Table::DatabaseComments) }), "No such comment"),
+    ] {
+        assert_eq!(refusal(&w, &key, CODEX, action, args), expected, "{action}");
+    }
+}
+
+#[test]
+fn an_agent_reads_comments_fifty_at_a_time() {
+    let (w, s, key) = agents("row-comments-pages");
+    let database = w.ui("databases:create", json!({ "workspaceId": s.ws, "name": "Launches" }));
+    let row = w.ok(&key, CODEX, "db_rows_add", json!({ "database": database, "rows": [{ "Name": "One" }] }))["ids"][0]
+        .clone();
+    for n in 0..51 {
+        w.ok(&key, CODEX, "db_row_comment", json!({ "database": database, "row": row, "text": format!("Note {n}") }));
+    }
+    let first = w.ok(&key, CODEX, "db_row_comments", json!({ "database": database, "row": row }));
+    assert_eq!(first["comments"].as_array().unwrap().len(), 50);
+    assert_eq!(first["comments"][0]["text"], "Note 50");
+    let cursor = first["nextCursor"].as_str().expect("a cursor to the next page").to_owned();
+    let rest = w.ok(&key, CODEX, "db_row_comments", json!({ "database": database, "row": row, "cursor": cursor }));
+    assert_eq!(
+        rest["comments"].as_array().unwrap().iter().map(|c| c["text"].clone()).collect::<Vec<_>>(),
+        vec![json!("Note 0")]
+    );
+    assert_eq!(rest["nextCursor"], Value::Null);
 }

@@ -1601,7 +1601,7 @@ fn expiry_removes_only_expired_confirmations() {
         .is_some());
 }
 #[test]
-fn only_forms_and_row_comments_remain_unported() {
+fn only_forms_remain_unported() {
     let d = fixture("db-dispatch");
     for action in [
         "db_list",
@@ -1629,12 +1629,13 @@ fn only_forms_and_row_comments_remain_unported() {
         "db_template_duplicate",
         "db_template_delete",
         "db_templates_set",
+        "db_row_comments",
+        "db_row_comment",
+        "db_row_comment_delete",
     ] {
         assert!(!matches!(d.w.call(&d.key, AS, action, json!({})), Err(AppError::Unported(_))), "{action}");
     }
-    for action in
-        ["db_forms", "db_form_save", "db_form_delete", "db_row_comments", "db_row_comment", "db_row_comment_delete"]
-    {
+    for action in ["db_forms", "db_form_save", "db_form_delete"] {
         assert!(matches!(d.w.call(&d.key, AS, action, json!({})), Err(AppError::Unported(_))), "{action}");
     }
 }

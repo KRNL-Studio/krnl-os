@@ -1,4 +1,4 @@
-//! Filing, attachments and session ends (hub/convex/agentApi.ts:1298-1360, 2245-2305).
+//! Filing, attachments, session ends and page settings (hub/convex/agentApi.ts:1298-1360, 2245-2305, 3053).
 
 use krnl_core::access::Visible;
 use krnl_core::id::is_id_of;
@@ -6,15 +6,17 @@ use krnl_core::{unported, AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
 
+use super::admin::new_text;
 use super::args::{optional_ref, str, Args, TEXT_MAX};
 use super::names::{decide, find_issue, folder_for, issue_for, project_for};
 use super::reads::Take;
-use super::writes::plain;
+use super::writes::{bool, plain};
 use super::{bad, Verified};
 use crate::access::{access, folder_path, viewer_for, Feature, Level, Place};
+use crate::functions::docs::{update_doc, DocChange, Font};
 use crate::functions::folders::{file_item, file_many_for, table_of, ItemKind};
-use crate::functions::js::{js_slice, truthy};
-use crate::functions::knowledge::agent::{doc_for, knowledge_text};
+use crate::functions::js::{js_slice, js_trim, truthy};
+use crate::functions::knowledge::agent::{doc_for, knowledge_enum, knowledge_text};
 use crate::functions::{databases::database_for, files_access, now_ms, session_route::may_push, str_of};
 use crate::rpc::Ctx;
 
@@ -229,4 +231,31 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
     file_item(ctx, w, me, parsed, &id, folder.as_ref().map(|f| str_of(f, "_id")))?;
     Ok(plain(json!({ "ok": true, kind: reference,
         "folder": folder_path(ac.folders()?.as_ref(), folder.as_ref().map(|f| str_of(f, "_id"))) })))
+}
+
+// TS: hub/convex/agentApi.ts:3053 (doc_update)
+pub(super) fn doc_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let doc = doc_for(ctx, w, me, a, false)?;
+    // A database row's page names its row, which takes a longer title than a page does.
+    let title = new_text(a, "title", if truthy(doc.get().get("databaseRowId")) { 2000 } else { 200 }, js_trim)?;
+    let icon = match a.get("icon") {
+        Some(Value::Null) => Some(None),
+        _ => new_text(a, "icon", usize::MAX, |x| x)?.map(|i| Some(i.to_owned())),
+    };
+    let archived = bool(a, "archived")?;
+    let font = knowledge_enum(a, "font", &["default", "sans", "serif"])?.map(|f| match f {
+        "sans" => Font::Sans,
+        "serif" => Font::Serif,
+        _ => Font::Default,
+    });
+    let change = DocChange { title: title.map(|t| t.to_owned()), icon, archived, font };
+    update_doc(ctx, w, me, doc.get(), change)?;
+    let after = w
+        .get(Table::Docs, str_of(doc.get(), "_id"))?
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("a page went while it was updated")))?;
+    let set = |k: &str| after.get(k).filter(|v| !v.is_null()).cloned();
+    Ok(doc.map(|_| {
+        json!({ "id": after["_id"], "title": after["title"], "icon": set("icon"), "font": set("font").unwrap_or(json!("default")),
+                "archived": after["archived"] })
+    }))
 }
