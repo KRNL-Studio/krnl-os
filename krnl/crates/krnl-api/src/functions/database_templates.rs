@@ -1,6 +1,4 @@
 //! Database row templates. TS: hub/convex/databaseTemplates.ts.
-//!
-//! Public form defaults wait for databaseForms.ts; prune_presets leaves them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, nullable, optional};
 use super::database_computed::properties;
+use super::database_forms::{forms_of, live_field};
 use super::database_shared::{automatic, field};
 use super::database_values::validate_values;
 use super::databases::{database_for, ensure_page_for, references};
@@ -122,7 +121,19 @@ pub(crate) fn prune_presets(w: &Write, me: &Doc, database_id: &str, properties: 
             w.patch(Table::DatabaseTemplates, str_of(&template, "_id"), fields(json!({ "values": values })))?;
         }
     }
-    // TS: databaseTemplates.ts:69-79: public form defaults come with databaseForms.ts.
+    let list = properties.as_array().map(Vec::as_slice).unwrap_or_default();
+    for form in forms_of(w, database_id)?.into_iter().map(Value::Object) {
+        let defaults = valid_presets(list, &form["defaults"], Value::clone);
+        let all = form["fields"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let fields_kept: Vec<&Value> = all.iter().filter(|f| live_field(list, f)).collect();
+        if defaults != form["defaults"] || fields_kept.len() != all.len() {
+            w.patch(
+                Table::DatabaseForms,
+                form["_id"].as_str().unwrap_or_default(),
+                fields(json!({ "defaults": defaults, "fields": fields_kept })),
+            )?;
+        }
+    }
     Ok(())
 }
 

@@ -389,6 +389,8 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::DatabaseViews, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
+    // TS: hub/convex/lib/purge.ts:388
+    Entry { table: Table::DatabaseForms, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
     // TS: hub/convex/lib/purge.ts:392
     Entry { table: Table::DatabaseTemplates, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
     Entry {

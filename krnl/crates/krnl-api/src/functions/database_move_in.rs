@@ -14,8 +14,9 @@
 //! (TS: hub/convex/lib/databaseComputed.ts:405 scheduleTimeRefresh). A formula can read the clock through
 //! a relation, so a round waits for the databases it reads.
 //!
-//! A bulk edit waiting to be confirmed (`databaseConfirmations`) is never in an export, and a database's
-//! forms wait for their own port.
+//! A bulk edit waiting to be confirmed (`databaseConfirmations`) is never in an export. A database's forms
+//! move in with it, and so do forms kept before the core had their table, whose database moved in before
+//! them (`kept_forms`).
 
 use krnl_core::{table_number_of, AppResult, Table};
 use krnl_store::rusqlite::{params, ToSql};
@@ -36,6 +37,7 @@ const TIME_REFRESH: &str = "databases.timeRefresh";
 const CHILDREN: &[(Table, &str)] = &[
     (Table::DatabaseTemplates, "databaseId"),
     (Table::DatabaseViews, "databaseId"),
+    (Table::DatabaseForms, "databaseId"),
     (Table::DatabaseRows, "databaseId"),
     (Table::DatabaseRelationEdges, "databaseId"),
     (Table::DatabaseChanges, "databaseId"),
@@ -109,6 +111,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             return Ok(Value::Null);
         }
     }
+    kept_forms(w)?;
     // Every database has moved in that can, so a formula that reads another's clock finds it.
     let noted = kept(w, "select id, created, doc from importedRows where tbl = ?1 order by id", params![TIME_REFRESH])?;
     for (id, _, _) in noted {
@@ -168,6 +171,48 @@ fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
     w.conn()
         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, Table::Databases.name()])
         .map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+/// Forms an import kept while the core had no table for them, whose database is here already: they move in
+/// now, as they would have with it. One whose database is neither here nor kept has lost it (deleted for
+/// good since), and goes with it, as a purge of the database would have taken it (TS: hub/convex/lib/purge.ts:388).
+/// One whose database is kept moves in with that database instead.
+fn kept_forms(w: &Write) -> AppResult<()> {
+    let forms = kept(
+        w,
+        "select id, created, doc from importedRows where tbl = ?1 order by id",
+        params![Table::DatabaseForms.name()],
+    )?;
+    for (id, created, doc) in forms {
+        let Ok(fields) = serde_json::from_str::<Doc>(&doc) else { continue };
+        let Some(database_id) = fields.get("databaseId").and_then(Value::as_str) else { continue };
+        let go = match w.get(Table::Databases, database_id)? {
+            Some(database) => {
+                database.get("workspaceId") == fields.get("workspaceId")
+                    && move_one(w, Table::DatabaseForms, &id, created, &doc)?
+            }
+            None => {
+                let kept_database: i64 = w
+                    .conn()
+                    .query_row(
+                        "select count(*) from importedRows where id = ?1 and tbl = ?2",
+                        params![database_id, Table::Databases.name()],
+                        |row| row.get(0),
+                    )
+                    .map_err(anyhow::Error::from)?;
+                kept_database == 0
+            }
+        };
+        if go {
+            w.conn()
+                .execute(
+                    "delete from importedRows where id = ?1 and tbl = ?2",
+                    params![id, Table::DatabaseForms.name()],
+                )
+                .map_err(anyhow::Error::from)?;
+        }
+    }
     Ok(())
 }
 

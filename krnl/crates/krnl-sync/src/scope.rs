@@ -37,6 +37,7 @@ impl Scope {
             Table::DatabaseChanges
             | Table::DatabaseComments
             | Table::DatabaseConfirmations
+            | Table::DatabaseForms
             | Table::DatabaseRelationEdges
             | Table::DatabaseRows
             | Table::DatabaseTemplates

@@ -540,3 +540,35 @@ fn database_move_in_takes_kept_templates() {
         })
         .unwrap();
 }
+
+/// A form an earlier import kept while the core had no table for it moves in: with its database when that
+/// is kept too, on its own when its database is here already. One whose database is neither here nor kept
+/// goes. TS: hub/convex/lib/purge.ts:388 (a form goes with its database)
+#[test]
+fn kept_forms_move_in_with_their_database_or_after_it() {
+    let w = World::new("database-move-in-forms");
+    let form = |db: &str| {
+        json!({ "workspaceId": w.ws, "databaseId": db, "name": "Contact", "fields": [], "defaults": {},
+                "thankYou": "", "enabled": false, "actorId": w.me })
+    };
+    let title = json!([{ "id": "title", "name": "Name", "type": "title" }]);
+    let kept_db = new_id(Table::Databases);
+    kept(&w, "databases", &kept_db, 1.0, json!({ "workspaceId": w.ws, "name": "Kept", "properties": title }));
+    let with_kept = new_id(Table::DatabaseForms);
+    kept(&w, "databaseForms", &with_kept, 2.0, form(&kept_db));
+    let here = w.ok(&w.owner, "databases:create", json!({ "workspaceId": w.ws, "name": "Here" }));
+    let with_here = new_id(Table::DatabaseForms);
+    kept(&w, "databaseForms", &with_here, 3.0, form(here.as_str().unwrap()));
+    let lost = new_id(Table::DatabaseForms);
+    kept(&w, "databaseForms", &lost, 4.0, form(&new_id(Table::Databases)));
+    run(&w, json!({}));
+    let get = |id: &str| w.app.store.read(|r| r.get(Table::DatabaseForms, id)).unwrap();
+    assert_eq!(get(&with_kept).unwrap()["databaseId"], json!(kept_db));
+    assert_eq!(get(&with_here).unwrap()["databaseId"], here);
+    assert!(get(&lost).is_none());
+    assert!(still_kept(&w).is_empty());
+    assert!(logged(&w, &with_here) > 0);
+    assert_eq!(logged(&w, &lost), 0);
+    let listed = w.ok(&w.owner, "databaseForms:list", json!({ "databaseId": here }));
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+}
