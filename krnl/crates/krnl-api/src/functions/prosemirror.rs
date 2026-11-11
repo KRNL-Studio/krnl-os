@@ -17,11 +17,15 @@ use serde_json::{json, Value};
 
 use super::agent_api::read_agent_member;
 use super::args::{args, id_arg, optional};
+use super::database_computed::prepare_local_computed;
+use super::database_shared::js_string;
+use super::database_values::validate_config;
+use super::databases::visible_view;
 use super::doc_content::{self, Live};
 use super::files_access;
 use super::js::{js_number, js_slice, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
-use crate::access::{access, in_workspace, member_of, viewer_for, Level, REVOKED_CONNECTION};
+use crate::access::{access, in_workspace, member_of, viewer_for, Feature, Level, Place, REVOKED_CONNECTION};
 use crate::rpc::{Ctx, Identity, Reply};
 use crate::App;
 
@@ -347,7 +351,13 @@ fn settle(app: &App, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 // TS: hub/convex/databaseLinked.ts:78 checkLinkedBlocks
-fn check_linked_blocks(_w: &Write, _me: &Doc, blocks: &[Value], previous: &[Value]) -> AppResult<()> {
+pub(crate) fn check_linked_blocks(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    blocks: &[Value],
+    previous: &[Value],
+) -> AppResult<()> {
     // TS: hub/convex/databaseLinked.ts:84 refs
     fn refs<'a>(items: &'a [Value], out: &mut Vec<&'a Value>) {
         for block in items {
@@ -362,6 +372,12 @@ fn check_linked_blocks(_w: &Write, _me: &Doc, blocks: &[Value], previous: &[Valu
     let (mut old, mut current) = (Vec::new(), Vec::new());
     refs(previous, &mut old);
     refs(blocks, &mut current);
+    // `===`: missing differs from null, and objects compare by identity, not their contents.
+    let same = |a: Option<&Value>, b: Option<&Value>| match (a, b) {
+        (Some(a @ (Value::Array(_) | Value::Object(_))), Some(b)) => std::ptr::eq(a, b),
+        (Some(Value::Number(a)), Some(Value::Number(b))) => a.as_f64().is_some_and(|a| Some(a) == b.as_f64()),
+        _ => a == b,
+    };
     for block in current {
         let prop = |name| block.get("props").and_then(|p| p.get(name));
         let config = prop("config").filter(|v| !v.is_null());
@@ -369,14 +385,46 @@ fn check_linked_blocks(_w: &Write, _me: &Doc, blocks: &[Value], previous: &[Valu
             continue;
         }
         if old.iter().any(|b| {
-            b.get("id") == block.get("id")
+            same(b.get("id"), block.get("id"))
                 && ["databaseId", "viewId", "config"]
                     .iter()
-                    .all(|name| b.get("props").and_then(|p| p.get(name)) == prop(name))
+                    .all(|name| same(b.get("props").and_then(|p| p.get(name)), prop(name)))
         }) {
             continue;
         }
-        krnl_core::unported!("checkLinkedBlocks for a linked database");
+        let id = js_string(prop("databaseId"));
+        let database =
+            if krnl_core::id::is_id_of(&id, Table::Databases) { w.get(Table::Databases, &id)? } else { None };
+        let database = match database {
+            Some(database)
+                if !truthy(database.get("archived"))
+                    && database.get("workspaceId") == me.get("workspaceId")
+                    && access(ctx, w, me).can(&Place::of(&database), Feature::Docs, Level::View)? =>
+            {
+                database
+            }
+            _ => return Err(AppError::app("forbidden", "You cannot link this database")),
+        };
+        let view_id = js_string(prop("viewId"));
+        let view = if krnl_core::id::is_id_of(&view_id, Table::DatabaseViews) {
+            w.get(Table::DatabaseViews, &view_id)?
+        } else {
+            None
+        };
+        if view
+            .is_none_or(|view| view.get("databaseId") != database.get("_id") || !visible_view(&Value::Object(view), me))
+        {
+            return Err(AppError::app("not_found", "No such view"));
+        }
+        let text = match prop("config") {
+            Some(Value::String(text)) => text.as_str(),
+            None => "{}",
+            Some(_) => "",
+        };
+        let config: Value =
+            serde_json::from_str(text).map_err(|_| AppError::app("bad_request", "Invalid linked view settings"))?;
+        validate_config(database.get("properties").unwrap_or(&Value::Null), &config)?;
+        prepare_local_computed(ctx, w, me, &Value::Object(database), &config)?;
     }
     Ok(())
 }
@@ -397,7 +445,7 @@ pub(crate) fn accept_steps(
 ) -> AppResult<DocumentResult> {
     let accepted = transform_steps(&live.doc, steps)?;
     let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
-    check_linked_blocks(w, me, &blocks, &previous)?;
+    check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     // A restore puts back what the page showed before, which was checked when it was written.
     // TS: hub/convex/prosemirror.ts:347
     if options.kind != Some(RevisionKind::Restore) {
@@ -546,7 +594,7 @@ pub(crate) fn initialize_document(
     let accepted = parse_document(content)?;
     let creator = w.get(Table::Members, created_by)?.ok_or_else(|| AppError::app("not_found", "No such member"))?;
     let blocks = document_blocks(&accepted)?;
-    check_linked_blocks(w, &creator, &blocks, &[])?;
+    check_linked_blocks(ctx, w, &creator, &blocks, &[])?;
     // A restore puts back what the page showed before, which was checked when it was written.
     // TS: hub/convex/prosemirror.ts:443
     if kind != RevisionKind::Restore {
@@ -683,7 +731,7 @@ fn accept_typing(
     }
     let accepted = transform_steps(&live.doc, steps)?;
     let (blocks, previous) = (document_blocks(&accepted)?, document_blocks(&live.doc)?);
-    check_linked_blocks(w, me, &blocks, &previous)?;
+    check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     let doc_id = str_of(row, "_id");
     files_access::check_file_links(w, doc_id, &blocks, &previous)?;
     let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
