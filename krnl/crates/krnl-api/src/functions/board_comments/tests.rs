@@ -279,6 +279,22 @@ fn a_reply_tells_the_others_in_the_thread_and_a_mention_tells_who_it_names_never
     assert_eq!(quoting, 0);
 }
 
+/// The store keeps a comment without U+0000, as today's backend does (runtime.ts:100, storedJson), and
+/// tellPeople reads the mentions from the comment as stored (boardComments.ts:179), so one with U+0000
+/// inside a mention still tells the person it names. Not in the TS tests.
+#[test]
+fn a_mention_with_u0000_inside_it_still_tells_who_it_names() {
+    let x = world("board-comments-nul");
+    let owner = x.w.owner.clone();
+    let (cal, cal_id) = x.join("cal", "comment");
+    let (head, tail) = cal_id.split_at(4);
+    x.add(&owner, "c1", &format!("Over to <@{head}\u{0}{tail}>")).unwrap();
+    let told = x.inbox(&cal);
+    assert_eq!(told.len(), 1);
+    assert_eq!((&told[0]["n"]["kind"], &told[0]["n"]["preview"]), (&json!("mention"), &json!("Over to @Cal")));
+    assert_eq!(shape(&x.read(&owner))[0][2][0][1], json!(format!("Over to <@{cal_id}>")));
+}
+
 // TS: hub/convex/boardComments.test.ts:186
 #[test]
 fn nobody_hears_of_a_comment_on_a_board_they_cannot_see() {
