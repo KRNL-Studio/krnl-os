@@ -1,6 +1,6 @@
 //! hub/convex/databaseLinked.test.ts and linked query answers in databaseCombined.test.ts,
-//! databasePersonal.test.ts and hub/tests/backend.test.ts. Block writes and descriptions still
-//! reach existing unported paths. Tests needing them are ignored or state the omitted assertions.
+//! databasePersonal.test.ts and hub/tests/backend.test.ts. Linked writes, reader descriptions
+//! and exports use their production helpers. Transport omissions are stated at their tests.
 
 use super::*;
 use crate::functions::database_computed::sync_stored_computed;
@@ -10,7 +10,8 @@ use crate::functions::world::{person, World};
 use crate::rpc::ActionCtx;
 use crate::Identity;
 use krnl_core::AppResult;
-use krnl_docs::document::{blocks_node, document_blocks, document_markdown};
+use krnl_docs::blocknote::markdown_to_blocks;
+use krnl_docs::document::{blocks_node, document_blocks, document_markdown, without_derived_link_props};
 use krnl_store::Write;
 
 struct Fixture {
@@ -56,6 +57,24 @@ impl Fixture {
                 "docId":self.doc,"blocks":blocks,"expectedRevision":revision
             }),
         )
+    }
+    fn check(&self, blocks: Value, previous: Value) -> AppResult<Value> {
+        self.w
+            .app
+            .store
+            .write(|w| {
+                let me = w.get(Table::Members, &self.w.me)?.unwrap();
+                super::super::prosemirror::check_linked_blocks(
+                    &Ctx::new(&self.w.app, &self.w.owner),
+                    w,
+                    &me,
+                    blocks.as_array().unwrap(),
+                    previous.as_array().unwrap(),
+                )
+                .map(|()| Value::Null)
+                .map_err(anyhow::Error::from)
+            })
+            .map_err(crate::rpc::app_error)
     }
     fn linked(&self, config: Value) -> Value {
         json!({"id":"linked","type":"databaseView","props":{
@@ -103,10 +122,8 @@ fn refusal(result: AppResult<Value>, code: &str, message: &str) {
     assert_eq!(result.unwrap_err().to_result()["errorData"], json!({"code":code,"message":message}));
 }
 
-// TS: hub/convex/databaseLinked.test.ts:8. Full stored/exported block round trip. Block validation
-// and describe are existing unported paths; this test retains the TS assertions for that work.
+// TS: hub/convex/databaseLinked.test.ts:8. The full stored/exported block round trip.
 #[test]
-#[ignore = "checkLinkedBlocks and describe still stop at linked databases"]
 fn a_page_never_stores_a_linked_database_name_or_url() {
     let f = fixture("linked-stored");
     f.w.patch(Table::Databases, &f.db, json!({"name":"Private pipeline"}));
@@ -122,15 +139,45 @@ fn a_page_never_stores_a_linked_database_name_or_url() {
     assert_eq!(stored["blocks"][0]["props"]["databaseName"], "");
 }
 
-// TS: hub/convex/databaseLinked.test.ts:30. Ports the linked query's filtered initial rows and
-// unchanged source config, plus derived-prop stripping. Agent writes/reads and exports need the
-// existing checkLinkedBlocks/describe ports to handle references, and are left out.
+// TS: hub/convex/databaseLinked.test.ts:30. Agent reads, Markdown round trip, export and local
+// query answers. knowledgeTransport:call still has no doc_write port, so the guarded Markdown
+// replacement uses the human docs:write action. No agent-write transport is asserted here.
 #[test]
 fn linked_reads_use_local_settings_without_changing_source_settings() {
     let f = fixture("linked-settings");
     f.w.ok(&f.w.owner, "databases:rowsAdd", json!({"databaseId":f.db,"rows":[{"title":"Acme"},{"title":"Bee"}]}));
     let config = json!({"filters":{"propertyId":"title","op":"equals","value":"Acme"},"visibleProperties":["title"]});
-    let node = blocks_node(&json!([f.linked(json!(config.to_string()))])).unwrap();
+    f.write(json!([f.linked(json!(config.to_string()))]), &f.read()["revision"]).unwrap();
+    let key = f.w.ok(&f.w.owner, "keys:create", json!({"workspaceId":f.w.ws,"label":"Linked test"}));
+    let token = super::super::agent_dispatch::sha256_hex(key["key"].as_str().unwrap());
+    let http = |action: &str, args: Value| {
+        use super::super::agent_dispatch::{dispatch, Dispatch, Reply};
+        match dispatch(
+            &f.w.app,
+            &Dispatch {
+                token_hash: &token,
+                agent: "linked-agent",
+                action,
+                arg_keys: args.as_object().unwrap().keys().cloned().collect(),
+                args: &args,
+                grant_token_hash: None,
+                session: None,
+            },
+        ) {
+            Reply::Result(value) => value,
+            other => panic!("{action}: {other:?}"),
+        }
+    };
+    http("checkin", json!({}));
+    let current = http("doc_read", json!({"id":f.doc}));
+    let exact = http("doc_read", json!({"id":f.doc,"format":"blocks"}));
+    assert_eq!(exact["blocks"][0]["type"], "databaseView");
+    assert_eq!(exact["blocks"][0]["props"]["databaseId"], f.db);
+    assert_eq!(exact["blocks"][0]["props"]["viewId"], f.view);
+    let markdown = current["markdown"].as_str().unwrap();
+    assert!(markdown.contains("Pipeline · Table"));
+    assert!(markdown.contains(&format!("/databases/{}", f.db)));
+    let node = blocks_node(&json!(markdown_to_blocks(markdown).unwrap())).unwrap();
     let blocks = document_blocks(&node).unwrap();
     for key in ["databaseName", "viewName", "url"] {
         assert_eq!(blocks[0]["props"][key], "");
@@ -138,6 +185,13 @@ fn linked_reads_use_local_settings_without_changing_source_settings() {
     assert_eq!(blocks[0]["props"]["databaseId"], f.db);
     assert_eq!(blocks[0]["props"]["viewId"], f.view);
     assert!(document_markdown(&node).unwrap().contains(&f.db));
+    f.w.ok(&f.w.owner, "docs:write", json!({"docId":f.doc,"markdown":markdown,"expectedRevision":current["revision"]}));
+    let exported = f.w.ok(&f.w.owner, "knowledge:exportPage", json!({"docId":f.doc}));
+    assert_eq!(exported["blocks"][0]["type"], "databaseView");
+    assert_eq!(exported["blocks"][0]["props"]["databaseId"], f.db);
+    assert_eq!(exported["blocks"][0]["props"]["viewId"], f.view);
+    assert_eq!(exported["blocks"][0]["props"]["config"], config.to_string());
+    assert_eq!(blocks, without_derived_link_props(exported["blocks"].as_array().unwrap()));
     let linked = f.open(config.clone());
     assert_eq!(linked["status"], "ready");
     assert_eq!(linked["views"][0]["config"]["filters"], config["filters"]);
@@ -148,8 +202,8 @@ fn linked_reads_use_local_settings_without_changing_source_settings() {
     assert_eq!(f.get()["views"][0]["config"], json!({}));
 }
 
-// TS: hub/convex/databaseLinked.test.ts:86. Ports picker/open ACL answers and the outside caller's
-// doc refusal. The linked write and redacted Markdown read need checkLinkedBlocks/describe.
+// TS: hub/convex/databaseLinked.test.ts:86. Source ACL, described Markdown after revocation,
+// picker and open answers, and the outside caller's doc refusal.
 #[test]
 fn linked_reads_and_picker_enforce_source_acl_and_doc_access() {
     let f = fixture("linked-acl");
@@ -159,9 +213,15 @@ fn linked_reads_and_picker_enforce_source_acl_and_doc_access() {
     f.w.patch(Table::Databases, &f.db, json!({"projectId":project,"folderId":folder,"name":"Secret pipeline"}));
     f.w.ok(&f.w.owner, "databases:rowsAdd", json!({"databaseId":f.db,"rows":[{"title":"Secret lead"}]}));
     assert_eq!(f.w.ok(&viewer, "databaseLinked:open", f.args(json!({})))["status"], "ready");
+    f.write(json!([f.linked(json!("{}"))]), &f.read()["revision"]).unwrap();
     f.w.ok(&f.w.owner, "folders:setAccess", json!({"folderId":folder,"members":[]}));
     assert_eq!(f.w.ok(&viewer, "databaseLinked:open", f.args(json!({}))), json!({"status":"no_access"}));
     assert_eq!(f.w.ok(&viewer, "databaseLinked:picker", json!({"workspaceId":f.w.ws})), json!([]));
+    let read = docs_node::read_document(&ActionCtx::new(&f.w.app, Some(&viewer)), json!({"docId":f.doc})).unwrap();
+    let markdown = read["markdown"].as_str().unwrap();
+    assert!(markdown.contains("No access"));
+    assert!(!markdown.contains("Secret pipeline"));
+    assert!(!markdown.contains("Secret lead"));
     refusal(
         f.w.call(&person("outside"), "databaseLinked:open", f.args(json!({}))),
         "forbidden",
@@ -169,9 +229,8 @@ fn linked_reads_and_picker_enforce_source_acl_and_doc_access() {
     );
 }
 
-// TS: hub/convex/databaseLinked.test.ts:140. The placeholder save and following text are covered.
-// A half-configured reference reaches checkLinkedBlocks's existing unported path, so its
-// "No such view" assertion and the described read are left out.
+// TS: hub/convex/databaseLinked.test.ts:140. Placeholder save, described read and the following
+// half-configured reference refusal. The standalone refusal regression below also covers it.
 #[test]
 fn an_unconfigured_database_block_is_an_accepted_placeholder() {
     let f = fixture("linked-placeholder");
@@ -179,16 +238,17 @@ fn an_unconfigured_database_block_is_an_accepted_placeholder() {
         {"id":"empty","type":"databaseView","props":{"databaseId":"","viewId":"","config":"{}"}},
         {"id":"text","type":"paragraph","content":[{"type":"text","text":"Still saving","styles":{}}]}
     ]);
-    let saved = f.write(blocks, &f.read()["revision"]).unwrap();
+    f.write(blocks, &f.read()["revision"]).unwrap();
+    let saved = f.read();
     assert!(saved["markdown"].as_str().unwrap().contains("Still saving"));
     let stored = f.w.ok(&f.w.owner, "docs:get", json!({"docId":f.doc}));
     assert_eq!(stored["doc"]["blocks"][0]["props"]["databaseId"], "");
+    let partial = json!([{"id":"partial","type":"databaseView","props":{"databaseId":f.db,"viewId":"","config":"{}"}}]);
+    refusal(f.write(partial, &saved["revision"]), "not_found", "No such view");
 }
 
-// TS: hub/convex/databaseLinked.test.ts:166. These exact refusals cannot be reached until the
-// existing checkLinkedBlocks port handles references; no substitute refusal is asserted.
+// TS: hub/convex/databaseLinked.test.ts:166. Broken JSON and settings that are not text.
 #[test]
-#[ignore = "checkLinkedBlocks still stops before linked config validation"]
 fn linked_view_settings_that_are_not_json_text_are_refused() {
     let f = fixture("linked-json");
     let revision = f.read()["revision"].clone();
@@ -201,10 +261,8 @@ fn linked_view_settings_that_are_not_json_text_are_refused() {
     }
 }
 
-// TS: hub/convex/databaseLinked.test.ts:140. The half-configured reference's refusal, blocked
-// by the existing checkLinkedBlocks implementation before it looks up the view.
+// TS: hub/convex/databaseLinked.test.ts:140. The half-configured reference's exact refusal.
 #[test]
-#[ignore = "checkLinkedBlocks still stops before looking up a linked view"]
 fn a_half_configured_database_reference_is_refused() {
     let f = fixture("linked-partial");
     let blocks = json!([{"id":"partial","type":"databaseView","props":{
@@ -213,18 +271,16 @@ fn a_half_configured_database_reference_is_refused() {
     refusal(f.write(blocks, &f.read()["revision"]), "not_found", "No such view");
 }
 
-// No TS test reaches null config in open. cleanConfig reads config.settings in TS, which throws;
-// its existing Rust port treats null as an empty config. Fixing that helper is outside this unit.
+// No TS test reaches null config in open. cleanConfig throws at config.settings; open catches it.
 #[test]
-#[ignore = "the existing clean_config port accepts null instead of throwing"]
 fn open_refuses_null_config() {
     let f = fixture("linked-null-config");
     assert_eq!(f.open(Value::Null), json!({"status":"invalid_config"}));
 }
 
 // TS: hub/convex/databasePersonal.test.ts:6. Only databaseLinked picker/open answers are in this
-// unit. The personal-view administration/export assertions belong to their modules; the linked
-// block write is blocked by checkLinkedBlocks. Views are made through the existing saveView port.
+// unit. Personal-view administration/export assertions belong to their modules. The owner
+// writes a personal linked view before the other reader opens it, as the TS does.
 #[test]
 fn personal_views_are_creator_only_in_picker_and_open() {
     let f = fixture("linked-personal");
@@ -244,14 +300,16 @@ fn personal_views_are_creator_only_in_picker_and_open() {
         "databases:saveView",
         json!({"databaseId":f.db,"name":"Owner private","type":"timeline","visibility":"personal","config":{}}),
     );
+    let mut block = f.linked(json!("{}"));
+    block["props"]["viewId"] = own.clone();
+    f.write(json!([block]), &f.read()["revision"]).unwrap();
     args["viewId"] = own;
     assert_eq!(f.w.ok(&viewer, "databaseLinked:open", args), json!({"status":"no_access"}));
 }
 
-// TS: hub/convex/databaseCombined.test.ts:6. Ports all linked open answers. prepareView calls
-// the existing local-computed helper instead of the blocked linked block write. set_parent_for
-// is the existing helper behind the still unregistered setParent mutation. Other API refusals
-// at the end of the TS test are outside this unit.
+// TS: hub/convex/databaseCombined.test.ts:6. All linked open answers and the write that prepares
+// local computed keys. set_parent_for is the existing helper behind the still unregistered
+// setParent mutation. Other API refusals at the end of the TS test are outside this unit.
 #[test]
 fn linked_nested_pages_hydrate_relations_errors_and_local_computed_keys() {
     let f = fixture("linked-combined");
@@ -274,7 +332,7 @@ fn linked_nested_pages_hydrate_relations_errors_and_local_computed_keys() {
     let unopened = f.open(config.clone());
     assert_eq!(unopened["status"], "ready");
     assert!(unopened.get("initial").is_none());
-    f.prepare(config.clone());
+    f.write(json!([f.linked(json!(config.to_string()))]), &f.read()["revision"]).unwrap();
     let check = |view: &Value| {
         let mut a = f.args(config.clone());
         a["viewId"] = view.clone();
@@ -473,4 +531,191 @@ fn arguments_are_validated_before_access_and_imported_rows_can_lack_optional_fie
     f.w.patch(Table::DatabaseViews, &f.view, json!({"visibility":null,"createdBy":null}));
     assert_eq!(f.open(json!({}))["status"], "ready");
     assert_eq!(f.w.ok(&f.w.owner, "databaseLinked:picker", json!({"workspaceId":f.w.ws})).as_array().unwrap().len(), 1);
+}
+
+// The kept-reference rule uses === on all four fields, including undefined versus null and
+// object identity. Revoking a source must still let an unchanged reference survive a page edit.
+#[test]
+fn linked_validation_keeps_only_the_same_reference_with_strict_equality() {
+    let f = fixture("linked-kept");
+    let block = f.linked(json!("{}"));
+    f.write(json!([block]), &f.read()["revision"]).unwrap();
+    f.w.patch(Table::Databases, &f.db, json!({"archived":true}));
+    f.w.ok(&f.w.owner, "docs:write", json!({"docId":f.doc,"markdown":"Still saving","mode":"append"}));
+    let kept = f.read();
+    assert!(kept["markdown"].as_str().unwrap().contains("Still saving"));
+    assert_eq!(kept["blocks"][0]["props"]["databaseName"], "No access");
+    for key in ["id", "databaseId", "viewId", "config"] {
+        let mut changed = block.clone();
+        if key == "id" {
+            changed[key] = json!("changed");
+        } else {
+            changed["props"][key] = json!("changed");
+        }
+        refusal(f.check(json!([changed]), json!([block])), "forbidden", "You cannot link this database");
+    }
+    let mut missing = block.clone();
+    missing["props"].as_object_mut().unwrap().remove("config");
+    let mut null_config = missing.clone();
+    null_config["props"]["config"] = Value::Null;
+    refusal(f.check(json!([null_config]), json!([missing])), "forbidden", "You cannot link this database");
+    for value in [json!({}), json!([])] {
+        let object = f.linked(value);
+        refusal(f.check(json!([object]), json!([object])), "forbidden", "You cannot link this database");
+    }
+    let mut number = block.clone();
+    number["id"] = json!(1);
+    let mut floating = number.clone();
+    floating["id"] = json!(1.0);
+    f.check(json!([number]), json!([floating])).unwrap();
+}
+
+// Each refusal not reached by databaseLinked.test.ts, including the order of database, view,
+// JSON and config checks. Direct helper calls reach non-text settings before block validation.
+#[test]
+fn linked_validation_refuses_sources_views_and_settings_in_typescript_order() {
+    let f = fixture("linked-validation");
+    let check = |block| f.check(json!([block]), json!([]));
+    let mut block = f.linked(json!("{bad"));
+    block["props"]["databaseId"] = json!("bad id");
+    refusal(check(block), "forbidden", "You cannot link this database");
+    let mut block = f.linked(json!("{bad"));
+    block["props"]["viewId"] = json!("bad id");
+    refusal(check(block), "not_found", "No such view");
+    let other_ws = f.w.ok(&f.w.owner, "workspaces:create", json!({"name":"Other"}));
+    let other_db = f.w.ok(&f.w.owner, "databases:create", json!({"workspaceId":other_ws,"name":"Other"}));
+    let mut block = f.linked(json!("{}"));
+    block["props"]["databaseId"] = other_db;
+    refusal(check(block), "forbidden", "You cannot link this database");
+    let own_other = f.w.ok(&f.w.owner, "databases:create", json!({"workspaceId":f.w.ws,"name":"Other"}));
+    let other_view = f.w.ok(&f.w.owner, "databases:get", json!({"databaseId":own_other}))["views"][0]["_id"].clone();
+    let mut block = f.linked(json!("{}"));
+    block["props"]["viewId"] = other_view;
+    refusal(check(block), "not_found", "No such view");
+    let (viewer, _) = view_member(&f.w);
+    let private = f.w.ok(
+        &viewer,
+        "databases:saveView",
+        json!({"databaseId":f.db,"name":"Private","type":"table","visibility":"personal","config":{}}),
+    );
+    let mut block = f.linked(json!("{}"));
+    block["props"]["viewId"] = private;
+    refusal(check(block), "not_found", "No such view");
+    for config in [Value::Null, json!(5), json!({}), json!("{bad")] {
+        refusal(check(f.linked(config)), "bad_request", "Invalid linked view settings");
+    }
+    refusal(check(f.linked(json!("{\"sorts\":true}"))), "bad_request", "Use at most 10 sorts");
+    let error = check(f.linked(json!("null"))).unwrap_err();
+    assert_eq!(error.to_string(), "Cannot read properties of null (reading 'filters')");
+    assert!(matches!(error, AppError::Internal(_)));
+    let mut absent = f.linked(json!("{}"));
+    absent["props"].as_object_mut().unwrap().remove("config");
+    check(absent).unwrap();
+    f.check(json!([{"type":"databaseView"}]), json!([])).unwrap();
+    for config in [Value::Null, json!("{}")] {
+        f.check(json!([{"type":"databaseView","props":{"config":config}}]), json!([])).unwrap();
+    }
+    refusal(
+        check(json!({"type":"databaseView","props":{"config":" {}"}})),
+        "forbidden",
+        "You cannot link this database",
+    );
+    let (editor, _) = f.w.join("editor");
+    let project = f.w.ok(&f.w.owner, "projects:create", json!({"workspaceId":f.w.ws,"name":"Private"}));
+    let folder = f.w.ok(&f.w.owner, "folders:create", json!({"projectId":project,"name":"Private"}));
+    f.write(json!([f.linked(json!("{}"))]), &f.read()["revision"]).unwrap();
+    f.w.patch(Table::Databases, &f.db, json!({"projectId":project,"folderId":folder}));
+    f.w.ok(&f.w.owner, "folders:setAccess", json!({"folderId":folder,"members":[]}));
+    f.w.ok(&editor, "docs:write", json!({"docId":f.doc,"markdown":"Retained","mode":"append"}));
+    let mut changed = f.linked(json!("{}"));
+    changed["id"] = json!("new-reference");
+    refusal(
+        f.w.call(
+            &editor,
+            "docs:write",
+            json!({"docId":f.doc,"blocks":[changed],"expectedRevision":f.read()["revision"]}),
+        ),
+        "forbidden",
+        "You cannot link this database",
+    );
+}
+
+#[test]
+fn docs_node_describes_nested_links_projects_and_hidden_or_missing_views() {
+    let f = fixture("linked-described");
+    let (viewer, _) = view_member(&f.w);
+    let project = f.w.ok(&f.w.owner, "projects:create", json!({"workspaceId":f.w.ws,"name":"Project"}));
+    let private = f.w.ok(
+        &f.w.owner,
+        "databases:saveView",
+        json!({"databaseId":f.db,"name":"Private","type":"table","visibility":"personal","config":{}}),
+    );
+    let mut child = f.linked(json!("{}"));
+    child["id"] = json!("child");
+    let mut parent = f.linked(json!("{}"));
+    parent["props"]["viewId"] = private.clone();
+    parent["children"] = json!([child]);
+    f.write(json!([{"type":"paragraph","id":"outer","children":[parent]}]), &f.read()["revision"]).unwrap();
+    let read = f.read();
+    let linked = &read["blocks"][0]["children"][0];
+    assert_eq!(linked["props"]["databaseName"], "Pipeline");
+    assert_eq!(linked["props"]["viewName"], "Private");
+    assert_eq!(linked["props"]["url"], format!("/w/{}/databases/{}", f.w.ws, f.db));
+    // map descends into ordinary blocks, but a database block's children stay as stored.
+    assert_eq!(linked["children"][0]["props"]["databaseName"], "");
+    f.w.patch(Table::Databases, &f.db, json!({"projectId":project}));
+    let read = docs_node::read_document(&ActionCtx::new(&f.w.app, Some(&viewer)), json!({"docId":f.doc})).unwrap();
+    let props = &read["blocks"][0]["children"][0]["props"];
+    assert_eq!(props["databaseName"], "Pipeline");
+    assert_eq!(props["viewName"], "");
+    assert_eq!(props["url"], format!("/w/{}/p/{}/databases/{}", f.w.ws, project.as_str().unwrap(), f.db));
+    f.w.app.store.write(|w| w.delete(Table::DatabaseViews, private.as_str().unwrap())).unwrap();
+    assert_eq!(f.read()["blocks"][0]["children"][0]["props"]["viewName"], "");
+    f.w.patch(Table::Databases, &f.db, json!({"archived":true}));
+    let read = f.read();
+    let props = &read["blocks"][0]["children"][0]["props"];
+    assert_eq!(props["databaseName"], "No access");
+    assert_eq!(props["viewName"], "");
+    assert_eq!(props["url"], "");
+}
+
+// TS: databaseValues.ts:393, databases.ts:890 and databaseRelations.ts:365. A null stored config
+// throws in both schema-sync callers. Their transactions must roll back any preceding work.
+#[test]
+fn database_values_null_config_fails_schema_sync_and_paired_removal() {
+    let f = fixture("linked-null-callers");
+    let error = "Cannot read properties of null (reading 'settings')";
+    assert_eq!(clean_config(&json!([]), &Value::Null).unwrap_err().to_string(), error);
+    let title = json!([{"id":"title","name":"Name","type":"title"}]);
+    let target = f.w.ok(&f.w.owner, "databases:create", json!({"workspaceId":f.w.ws,"name":"Target"}));
+    f.w.ok(
+        &f.w.owner,
+        "databases:properties",
+        json!({"databaseId":f.db,"properties":[
+            title[0], {"id":"rel","name":"Relation","type":"relation","settings":{"relation":{"databaseId":target}}}
+        ]}),
+    );
+    let before = f.get()["database"]["properties"].clone();
+    let target_config = f.w.ok(&f.w.owner, "databases:get", json!({"databaseId":target}))["views"][0]["config"].clone();
+    let bad = |database: &Value| {
+        f.w.put(
+            Table::DatabaseViews,
+            json!({
+                "workspaceId":f.w.ws,"databaseId":database,"name":"Imported","type":"table","order":1,"config":null
+            }),
+        )
+    };
+    let bad_source = bad(&json!(f.db));
+    let err = f.w.call(&f.w.owner, "databases:properties", json!({"databaseId":f.db,"properties":before})).unwrap_err();
+    assert_eq!(err.to_string(), error);
+    assert!(matches!(err, AppError::Internal(_)));
+    f.w.app.store.write(|w| w.delete(Table::DatabaseViews, &bad_source)).unwrap();
+    bad(&target);
+    let err = f.w.call(&f.w.owner, "databases:properties", json!({"databaseId":f.db,"properties":title})).unwrap_err();
+    assert_eq!(err.to_string(), error);
+    assert!(matches!(err, AppError::Internal(_)));
+    assert_eq!(f.get()["database"]["properties"], before);
+    let after = f.w.ok(&f.w.owner, "databases:get", json!({"databaseId":target}));
+    assert_eq!(after["views"][0]["config"], target_config);
+    assert_eq!(after["database"]["properties"].as_array().unwrap().len(), 2);
 }
