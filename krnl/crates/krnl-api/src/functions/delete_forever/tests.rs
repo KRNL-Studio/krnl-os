@@ -1185,15 +1185,20 @@ fn a_project_goes_for_good_with_its_kept_repository_and_the_feeds_under_it() {
 }
 
 // TS: hub/convex/lib/purge.ts:650 pass, its batch: kept rows and their files count against the same call's worth as
-// live ones. An issue with more kept screenshots than one call takes is not done after it, and the next steps take the
-// rest.
+// live ones. An issue with live activity and more kept screenshots than one call takes is not done after it: that
+// call removed at most PURGE_BATCH rows and files, live and kept together, and the next steps take the rest.
 #[test]
 fn an_issue_with_more_kept_screenshots_than_one_call_takes_goes_in_steps() {
     let x = Fx::new("df-kept-shots");
     let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Crowded" }));
     let (id, key) = (issue["id"].as_str().unwrap().to_owned(), issue["key"].as_str().unwrap().to_owned());
-    let n = PURGE_BATCH * 6 / 10;
     let ws = x.s.ws.as_str();
+    for i in 0..PURGE_BATCH / 5 {
+        x.w.put(Table::IssueActivity, json!({ "issueId": id, "kind": "comment", "body": format!("Note {i}") }));
+    }
+    let activity = || x.w.app.store.read(|r| r.count(Table::IssueActivity, &[("issueId", json!(id))])).unwrap() as i64;
+    let live = activity();
+    let n = PURGE_BATCH * 6 / 10;
     let shots: Vec<(String, Value)> = (0..n)
         .map(|i| {
             (format!("shot-{i:03}"), json!({ "workspaceId": ws, "issueId": id, "storageId": format!("file-{i:03}") }))
@@ -1211,12 +1216,18 @@ fn an_issue_with_more_kept_screenshots_than_one_call_takes_goes_in_steps() {
     assert_eq!(x.remove(&x.rohit, "issue", &id, &key).unwrap(), json!({ "done": false }));
     assert!(!x.gone(Table::Issues, &id));
     let (rows_left, files_left) = x.kept_ids();
-    let shots_left = rows_left.iter().filter(|r| r.starts_with("shot-")).count() as i64;
-    let taken = (n - shots_left) + (n - files_left.len() as i64);
-    println!("the first call took {} kept screenshots and {} files", n - shots_left, n - files_left.len() as i64);
-    assert!(taken > 0 && taken <= PURGE_BATCH, "{taken}");
+    let live_taken = live - activity();
+    let shots_taken = n - rows_left.iter().filter(|r| r.starts_with("shot-")).count() as i64;
+    let files_taken = n - files_left.len() as i64;
+    println!(
+        "the first call took {live_taken} live activity rows, {shots_taken} kept screenshots and {files_taken} files"
+    );
+    assert_eq!(live_taken, live, "the live rows come first, and all fit");
+    assert!(shots_taken > 0 && shots_taken < n, "{shots_taken}");
+    assert!(live_taken + shots_taken + files_taken <= PURGE_BATCH);
     x.settle();
     assert!(x.gone(Table::Issues, &id));
+    assert_eq!(activity(), 0);
     assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
 }
 

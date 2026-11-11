@@ -1432,7 +1432,8 @@ fn every_held_link_holds_its_page_in_the_one_field_the_sweep_reads() {
 // until its field is indexed. The editor's copy of a page is found by `id` and the claims on a file by `storageId`.
 #[test]
 fn every_field_the_sweep_finds_kept_rows_by_has_an_index() {
-    let mut parents: Vec<&str> = krnl_core::parents::PARENTS.iter().flat_map(|(_, links)| links.iter().map(|l| l.1)).collect();
+    let mut parents: Vec<&str> =
+        krnl_core::parents::PARENTS.iter().flat_map(|(_, links)| links.iter().map(|l| l.1)).collect();
     parents.sort_unstable();
     parents.dedup();
     let mut unindexed: Vec<String> = parents
