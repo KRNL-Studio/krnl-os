@@ -936,3 +936,17 @@ fn the_form_functions_refuse_an_unknown_form_and_too_many_watchers() {
     let stored = f.w.app.store.read(|r| r.get(Table::DatabaseForms, &f.form)).unwrap().unwrap();
     assert_eq!(stored["tokenHash"], json!(sha256(listed["token"].as_str().unwrap())));
 }
+
+// Not in TS: rows that name no workspace (an import's, say) are never the same workspace, so a publisher and
+// a database that both lack one answer no form rather than reaching the row writes.
+#[test]
+fn a_publisher_and_database_without_a_workspace_answer_no_form() {
+    let f = fixture("forms-no-workspace");
+    let token = f.publish();
+    f.w.patch(Table::Members, &f.w.me, json!({"workspaceId":null}));
+    f.patch_database(json!({"workspaceId":null}));
+    assert!(f.page(&token).is_null());
+    let values = json!({"title":"Lead","email":"ok@example.com"});
+    let e = f.internal(|ctx, w| submit(ctx, w, &token, &values, now_ms())).unwrap_err();
+    assert_eq!(e.to_string(), "This form is no longer available");
+}

@@ -652,3 +652,22 @@ fn a_kept_child_moves_in_only_into_its_own_workspace() {
     expected.sort();
     assert_eq!(still_kept(&w), expected);
 }
+
+/// A kept form that names no workspace is never of its database's workspace: it stays kept.
+#[test]
+fn a_kept_form_without_a_workspace_stays_kept() {
+    let w = World::new("database-move-in-form-no-workspace");
+    let here = w.ok(&w.owner, "databases:create", json!({ "workspaceId": w.ws, "name": "Here" }));
+    let form = new_id(Table::DatabaseForms);
+    let actor = form_actor(&w, &w.ws, "Contact");
+    kept(
+        &w,
+        "databaseForms",
+        &form,
+        2.0,
+        json!({ "databaseId": here, "name": "Contact", "fields": [], "defaults": {}, "thankYou": "",
+                "enabled": false, "actorId": actor }),
+    );
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w), vec![format!("databaseForms {form}")]);
+}

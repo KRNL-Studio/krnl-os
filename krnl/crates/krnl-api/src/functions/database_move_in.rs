@@ -199,7 +199,7 @@ fn kept_forms(w: &Write) -> AppResult<()> {
         let Some(database_id) = fields.get("databaseId").and_then(Value::as_str) else { continue };
         let go = match w.get(Table::Databases, database_id)? {
             Some(database) => {
-                database.get("workspaceId") == fields.get("workspaceId")
+                same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
                     && own_actor(w, &id, &doc)?
                     && move_one(w, Table::DatabaseForms, &id, created, &doc)?
             }

@@ -19,6 +19,7 @@ use super::args::{args, id_arg, optional};
 use super::database_form_limits::{
     limit, room_today, FORM_DAILY, FORM_DAILY_DEFAULT, FORM_DAILY_MAX, FORM_IP, FORM_TOTAL, FORM_TRAPPED,
 };
+use super::database_move_in::same_workspace;
 use super::database_relations::{preset_relations, random_uuid};
 use super::database_shared::{field, parse_cell};
 use super::database_templates::valid_presets;
@@ -364,7 +365,7 @@ fn active(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Option<Active>> {
     let (Some(database), Some(publisher)) = (database, publisher) else { return Ok(None) };
     if truthy(database.get("archived"))
         || truthy(publisher.get("removed"))
-        || publisher.get("workspaceId") != database.get("workspaceId")
+        || !same_workspace(publisher.get("workspaceId"), database.get("workspaceId"))
         || !access(ctx, r, &publisher).can(&Place::of(&database), Feature::Docs, Level::Edit)?
     {
         return Ok(None);
@@ -549,7 +550,7 @@ pub(crate) fn submit(ctx: &Ctx, w: &Write, token: &str, answers: &Value, now: f6
     for id in database.get("watchers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         let Some(watcher) = w.get(Table::Members, id)? else { continue };
         if !truthy(watcher.get("removed"))
-            && watcher.get("workspaceId") == database.get("workspaceId")
+            && same_workspace(watcher.get("workspaceId"), database.get("workspaceId"))
             && access(ctx, w, &watcher).can(&Place::of(&database), Feature::Docs, Level::View)?
         {
             notify(
