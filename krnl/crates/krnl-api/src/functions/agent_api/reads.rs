@@ -93,7 +93,7 @@ pub(crate) fn try_map<T, U>(v: Visible<T>, f: impl FnOnce(T) -> AppResult<U>) ->
 }
 
 /// A list of visible values as one.
-fn list(rows: Vec<Visible<Value>>) -> Visible<Value> {
+pub(crate) fn list(rows: Vec<Visible<Value>>) -> Visible<Value> {
     Visible::from_rows(rows).flatten().map(Value::Array)
 }
 

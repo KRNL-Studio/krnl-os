@@ -213,7 +213,7 @@ fn an_unseen_channel_is_missing_without_disclosing_its_project() {
 }
 
 // TS: hub/convex/folders.test.ts:203
-// The file steps and their reads are kept; folder_add, issue_add, channel_add and board_create setup uses UI calls, with boards left out because there is no table.
+// The file steps and their reads are kept; folder_add, issue_add, channel_add and board_create setup uses UI calls. The board_create step is in boards_tests.rs.
 #[test]
 fn agents_file_issues_into_folders_and_out_again() {
     let w = World::new("files-issue");
@@ -237,7 +237,7 @@ fn agents_file_issues_into_folders_and_out_again() {
 }
 
 // TS: hub/convex/knowledgeBulk.test.ts:202
-// Only file with items is kept. A second doc replaces the board in the success case because boards have no table; the board refusal is checked separately below. Archive and delete_forever belong to other units.
+// Only file with items is kept, with a second doc; filing a board among the items is in boards_tests.rs. Archive and delete_forever belong to other units.
 #[test]
 fn agents_file_items_together_and_refuse_a_single_selector_beside_them() {
     let w = World::new("files-items");
@@ -545,11 +545,15 @@ fn a_board_stops_at_the_first_board_read() {
     let (_, key) = w.key(&s, "Files");
     let p = w.project(&s, "Launch");
     let page = doc(&w, &s, Some(&p), "Plan");
-    // One board is found by boardFor, which comes with the agent board actions.
-    assert!(matches!(
-        w.call(&key, BOT, "file", json!({ "board": "Map", "folder": "" })),
-        Err(AppError::Unported("file for a board (the agent board actions are not ported yet)"))
-    ));
+    // One board is found by boardFor, by id or by name.
+    refusal(
+        &w,
+        &key,
+        "file",
+        json!({ "board": "Map", "folder": "" }),
+        "not_found",
+        "No board \"Map\". The boards tool lists them.",
+    );
     // In a list a board is filed by id, as TS fileManyFor does: a name finds none, and the rest still go.
     refusal(
         &w,

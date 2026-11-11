@@ -574,13 +574,13 @@ fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
     assert!(message.starts_with("Unknown action \"nonsense\". Known: db_list, db_create,"), "{message}");
     assert!(message.ends_with(", doc_update, doc_write"), "{message}");
     let Reply::Refused { code, status, message, .. } =
-        w.dispatch(&key, "codex@test", "board_create", json!({ "name": "Plan" }))
+        w.dispatch(&key, "codex@test", "board_comments", json!({ "id": "Plan" }))
     else {
         panic!()
     };
     assert_eq!(
         (code.as_str(), status, message.as_str()),
-        ("unported", 501, "agentApi:board_create is not in the desktop app yet")
+        ("unported", 501, "agentApi:board_comments is not in the desktop app yet")
     );
 }
 
@@ -1013,7 +1013,7 @@ fn refusal(reply: Reply) -> (u16, String) {
     }
 }
 
-// TS: agentApi.test.ts:340. Its boards half is left out: the store has no boards table yet (T7).
+// TS: agentApi.test.ts:340. Its boards half is in boards_tests.rs.
 #[test]
 fn agent_docs_are_not_crowded_out_by_500_archived_ones() {
     let w = World::new("archived-docs");
