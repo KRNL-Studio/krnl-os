@@ -573,14 +573,13 @@ fn errors_answer_with_their_status_and_an_action_not_ported_says_so() {
     assert_eq!((code.as_str(), status), ("bad_request", 400));
     assert!(message.starts_with("Unknown action \"nonsense\". Known: db_list, db_create,"), "{message}");
     assert!(message.ends_with(", doc_update, doc_write"), "{message}");
-    let Reply::Refused { code, status, message, .. } =
-        w.dispatch(&key, "codex@test", "board_comments", json!({ "id": "Plan" }))
+    let Reply::Refused { code, status, message, .. } = w.dispatch(&key, "codex@test", "github_status", json!({}))
     else {
         panic!()
     };
     assert_eq!(
         (code.as_str(), status, message.as_str()),
-        ("unported", 501, "agentApi:board_comments is not in the desktop app yet")
+        ("unported", 501, "agentApi:github_status is not in the desktop app yet")
     );
 }
 
