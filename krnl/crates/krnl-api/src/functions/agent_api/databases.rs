@@ -1,16 +1,21 @@
-//! The agent database wrappers. TS: hub/convex/agentApi.ts:1209-1224.
+//! The agent database wrappers and a row's comments. TS: hub/convex/agentApi.ts:1209-1224, 2192-2215.
 use super::{
-    args::Args,
+    args::{need, need_max, str, Args, TEXT_MAX},
     names::{folder_for, project_for},
     writes::plain,
     Verified,
 };
 use crate::{
-    access::access,
-    functions::{database_agent::database_action, knowledge::agent::knowledge_text, str_of},
+    access::{access, Level},
+    functions::{
+        database_agent::database_action,
+        database_pages::{comment_on_row, remove_row_comment, row_comments, row_for},
+        knowledge::agent::knowledge_text,
+        str_of,
+    },
     rpc::Ctx,
 };
-use krnl_core::{access::Visible, AppResult};
+use krnl_core::{access::Visible, id::is_id_of, AppError, AppResult, Table};
 use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Value};
 
@@ -81,4 +86,67 @@ pub(super) fn db_query_write(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verif
 // TS: hub/convex/agentApi.ts:1221,3147 (db_row_page on the mutation path)
 pub(super) fn db_row_page_write(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     Ok(plain(database_action(ctx, w, Some(w), me, "db_row_page", a)?))
+}
+
+// TS: hub/convex/agentApi.ts:536 (databaseRef)
+/// The database a call names by id; one in another workspace is refused by `row_for`.
+fn database_ref(a: &Args) -> AppResult<&str> {
+    let id = need(a, "database")?;
+    if is_id_of(id, Table::Databases) {
+        Ok(id)
+    } else {
+        Err(AppError::app("not_found", "No such database"))
+    }
+}
+// TS: hub/convex/agentApi.ts:537 (rowRef)
+fn row_ref(a: &Args) -> AppResult<&str> {
+    let id = need(a, "row")?;
+    if is_id_of(id, Table::DatabaseRows) {
+        Ok(id)
+    } else {
+        Err(AppError::app("not_found", "No such row"))
+    }
+}
+// TS: hub/convex/agentApi.ts:2192 (db_row_comments)
+pub(super) fn db_row_comments(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
+    let (database_id, row_id) = (database_ref(a)?, row_ref(a)?);
+    let (row, database) = row_for(ctx, r, me, database_id, row_id, Level::View)?;
+    let page = row_comments(ctx, r, me, &database, str_of(&row, "_id"), str(a, "cursor", TEXT_MAX)?)?;
+    Ok(page.map(|p| {
+        let comments: Vec<Value> = p["page"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                json!({ "id": c["_id"], "author": c["author"], "text": c["body"], "at": c["_creationTime"],
+                        "canRemove": c["canRemove"] })
+            })
+            .collect();
+        let next = if p["isDone"] == json!(true) { Value::Null } else { p["continueCursor"].clone() };
+        json!({ "comments": comments, "nextCursor": next })
+    }))
+}
+// TS: hub/convex/agentApi.ts:2202 (db_row_comment)
+pub(super) fn db_row_comment(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
+    let (database_id, row_id) = (database_ref(a)?, row_ref(a)?);
+    let (row, _) = row_for(ctx, w, me, database_id, row_id, Level::Comment)?;
+    let text = need_max(a, "text", 10_000)?;
+    Ok(plain(json!({ "id": comment_on_row(w, me, &row, text)? })))
+}
+// TS: hub/convex/agentApi.ts:2208 (db_row_comment_delete)
+pub(super) fn db_row_comment_delete(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &Args,
+    _: &Verified,
+) -> AppResult<Visible<Value>> {
+    let id = need(a, "id")?;
+    let c = if is_id_of(id, Table::DatabaseComments) { w.get(Table::DatabaseComments, id)? } else { None };
+    let c = match c {
+        Some(c) if c.get("workspaceId") == me.get("workspaceId") => c,
+        _ => return Err(AppError::app("not_found", "No such comment")),
+    };
+    remove_row_comment(ctx, w, me, &c)?;
+    Ok(plain(json!({ "ok": true })))
 }

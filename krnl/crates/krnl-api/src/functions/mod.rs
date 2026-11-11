@@ -37,6 +37,7 @@ mod database_agent;
 mod database_computed;
 mod database_formula;
 mod database_move_in;
+mod database_pages;
 mod database_query;
 mod database_relations;
 mod database_row_copies;
@@ -160,6 +161,7 @@ const MODULES: &[Functions] = &[
     boards::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,

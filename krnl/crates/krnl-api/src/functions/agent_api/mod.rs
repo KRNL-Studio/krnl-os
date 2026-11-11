@@ -217,6 +217,7 @@ fn action_of(name: &str) -> Option<Action> {
         "doc_metadata" => Action::Write(knowledge::doc_metadata),
         "doc_move" => Action::Write(knowledge::doc_move),
         "doc_file_remove" => Action::Write(files::doc_file_remove),
+        "doc_update" => Action::Write(files::doc_update),
         "file_read" => Action::Read(files::file_read),
         "session_waiting" => Action::Write(files::session_waiting),
         "session_end" => Action::Write(files::session_end),
@@ -259,6 +260,9 @@ fn action_of(name: &str) -> Option<Action> {
         "db_template_duplicate" => Action::Write(databases::db_template_duplicate),
         "db_template_delete" => Action::Write(databases::db_template_delete),
         "db_templates_set" => Action::Write(databases::db_templates_set),
+        "db_row_comments" => Action::Read(databases::db_row_comments),
+        "db_row_comment" => Action::Write(databases::db_row_comment),
+        "db_row_comment_delete" => Action::Write(databases::db_row_comment_delete),
         _ => {
             let at = ACTIONS.iter().position(|a| *a == name)?;
             Action::Unported(UNPORTED[at])

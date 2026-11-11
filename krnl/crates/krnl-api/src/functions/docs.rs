@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, nullable, optional};
+use super::database_relations::random_uuid;
+use super::database_shared::js_string;
+use super::databases::{database_for, title_property, update_for, RowEdit};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::prosemirror::{document_access, take_rows, unique_row, DocumentCaller};
 use super::{fields, now_ms, str_of, Functions, Run};
@@ -470,14 +473,31 @@ fn update(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 }
 
 // TS: hub/convex/docs.ts:275 updateDoc
-pub(crate) fn update_doc(ctx: &Ctx, w: &Write, me: &Doc, doc: &Doc, change: DocChange) -> AppResult<()> {
+pub(crate) fn update_doc(ctx: &Ctx, w: &Write, me: &Doc, doc: &Doc, mut change: DocChange) -> AppResult<()> {
     let doc_id = str_of(doc, "_id");
     assert_can_at(ctx, w, me, &access(ctx, w, me).doc_place(doc, None)?, Feature::Docs, Level::Edit, "doc")?;
     if truthy(doc.get("databaseTemplateId")) && (change.title.is_some() || change.archived.is_some()) {
         return Err(AppError::app("bad_request", "Use template settings"));
     }
+    // A database row's page renames and archives its row, which writes both to the page.
     if truthy(doc.get("databaseRowId")) && (change.title.is_some() || change.archived.is_some()) {
-        krnl_core::unported!("updateDoc for a database row's page");
+        let row = w
+            .get(Table::DatabaseRows, str_of(doc, "databaseRowId"))?
+            .ok_or_else(|| AppError::app("not_found", "No such row"))?;
+        let database = Value::Object(database_for(ctx, w, me, str_of(&row, "databaseId"), Level::Edit)?);
+        let property = title_property(&database);
+        if property.is_null() {
+            return Err(AppError::Internal(anyhow::anyhow!("a database without a title property")));
+        }
+        let mut values = json!({});
+        if let Some(title) = &change.title {
+            let title = js_slice(js_trim(title), 2000);
+            values[js_string(property.get("id"))] = json!(if title.is_empty() { "Untitled" } else { title });
+        }
+        let edit = RowEdit { archived: change.archived, ..RowEdit::default() };
+        update_for(ctx, w, me, &database, str_of(&row, "_id"), &values, &random_uuid(), edit)?;
+        change.title = None;
+        change.archived = None;
     }
     let mut patch = fields(json!({ "updatedAt": js_number(now_ms()), "updatedBy": me["_id"] }));
     if let Some(title) = &change.title {
