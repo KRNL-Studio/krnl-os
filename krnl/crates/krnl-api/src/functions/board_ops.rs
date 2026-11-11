@@ -98,16 +98,16 @@ impl Node {
         de.end()?;
         Ok(value)
     }
-    fn object() -> Self {
+    pub(crate) fn object() -> Self {
         Self::Object(vec![])
     }
-    fn text(s: &str) -> Self {
+    pub(crate) fn text(s: &str) -> Self {
         Self::Scalar(Value::String(s.into()))
     }
-    fn num(n: usize) -> Self {
+    pub(crate) fn num(n: usize) -> Self {
         Self::Scalar(Value::from(n))
     }
-    fn get(&self, k: &str) -> &Node {
+    pub(crate) fn get(&self, k: &str) -> &Node {
         if let Some((_, v)) = self.entries().iter().find(|(key, _)| key == k) {
             return v;
         }
@@ -131,44 +131,44 @@ impl Node {
         }
         &UNDEFINED
     }
-    fn has(&self, k: &str) -> bool {
+    pub(crate) fn has(&self, k: &str) -> bool {
         self.entries().iter().any(|(key, _)| key == k)
     }
-    fn entries(&self) -> &[(String, Node)] {
+    pub(crate) fn entries(&self) -> &[(String, Node)] {
         match self {
             Self::Object(o) => o,
             _ => &[],
         }
     }
-    fn arr(&self) -> &[Node] {
+    pub(crate) fn arr(&self) -> &[Node] {
         match self {
             Self::Array(a) => a,
             _ => &[],
         }
     }
-    fn array(&self) -> bool {
+    pub(crate) fn array(&self) -> bool {
         matches!(self, Self::Array(_))
     }
     fn index_key(k: &str) -> (u8, u32) {
         k.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == k).map_or((1, 0), |n| (0, n))
     }
-    fn obj(&self) -> bool {
+    pub(crate) fn obj(&self) -> bool {
         matches!(self, Self::Object(_))
     }
-    fn str(&self) -> Option<&str> {
+    pub(crate) fn str(&self) -> Option<&str> {
         match self {
             Self::Scalar(Value::String(s)) => Some(s),
             _ => None,
         }
     }
-    fn yes(&self) -> bool {
+    pub(crate) fn yes(&self) -> bool {
         match self {
             Self::Undefined => false,
             Self::Scalar(v) => truthy(Some(v)),
             _ => true,
         }
     }
-    fn set(&mut self, k: &str, v: Node) {
+    pub(crate) fn set(&mut self, k: &str, v: Node) {
         if let Self::Object(o) = self {
             if let Some((_, old)) = o.iter_mut().find(|(key, _)| key == k) {
                 *old = v;
@@ -194,7 +194,7 @@ impl Node {
         };
         next.at_mut(&path[1..])
     }
-    fn at(&self, path: &[String]) -> &Node {
+    pub(crate) fn at(&self, path: &[String]) -> &Node {
         if path.is_empty() {
             return self;
         }
