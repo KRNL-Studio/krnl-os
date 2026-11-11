@@ -1,18 +1,21 @@
 //! Sub-items: a row's parent, the ancestors and order path its descendants carry, and what archiving a parent does
 //! to them. TS: hub/convex/databaseSubitems.ts. The two helpers databases.rs calls are here; the module's own
-//! mutations (databaseSubitems:setParent and :add) are not ported yet.
+//! mutations setParent and add use the same helpers.
 
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Write};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::args::{args, id_arg, required};
 use super::database_computed::{properties, refresh_computed};
+use super::database_relations::random_uuid;
 use super::database_runtime::database_descendants;
 use super::database_shared::{field, js_string};
-use super::databases::{database_for, update_for, RowEdit};
+use super::databases::{add_for, database_for, update_for, AddRows, RowEdit};
 use super::js::{js_number, truthy};
-use super::{fields, now_ms};
-use crate::access::Level;
+use super::{fields, now_ms, str_of, Functions, Run};
+use crate::access::{require_member, Level};
 use crate::rpc::Ctx;
 
 fn fail(code: &'static str, message: &str) -> AppError {
@@ -23,7 +26,7 @@ fn ids(v: Option<&Value>) -> Vec<Value> {
     v.and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
-/// TS: databaseSubitems.ts:9 recordParent
+// TS: hub/convex/databaseSubitems.ts:9 recordParent
 #[allow(clippy::too_many_arguments)]
 fn record_parent(
     w: &Write,
@@ -37,13 +40,13 @@ fn record_parent(
     w.insert(
         Table::DatabaseChanges,
         fields(json!({
-            "workspaceId": me["workspaceId"],
+            "workspaceId": me.get("workspaceId"),
             "databaseId": database_id,
             "rowId": row_id,
             "propertyId": "__parent",
             "before": before.cloned().unwrap_or(Value::Null),
             "after": after.map_or(Value::Null, |a| json!(a)),
-            "by": me["_id"],
+            "by": me.get("_id"),
             "at": js_number(now_ms()),
             "batchId": batch_id,
             "undoDatabaseId": database_id,
@@ -53,7 +56,7 @@ fn record_parent(
 }
 
 /// Moves a row under another of its database's rows, or with none to the top, with its descendants.
-/// TS: databaseSubitems.ts:31 setParentFor
+// TS: hub/convex/databaseSubitems.ts:31 setParentFor
 pub(crate) fn set_parent_for(
     ctx: &Ctx,
     w: &Write,
@@ -84,7 +87,7 @@ pub(crate) fn set_parent_for(
     let mut ancestors: Vec<Value> = Vec::new();
     if let Some(parent) = &parent {
         ancestors = ids(parent.get("ancestors"));
-        ancestors.push(parent["_id"].clone());
+        ancestors.push(field(parent, "_id").clone());
     }
     if ancestors.contains(&json!(row_id)) {
         return Err(fail("bad_request", "A row cannot be its own ancestor"));
@@ -111,7 +114,7 @@ pub(crate) fn set_parent_for(
             values.insert(id.clone(), now.clone());
         }
         if field(p, "type") == "edited_by" {
-            values.insert(id, me["_id"].clone());
+            values.insert(id, me.get("_id").cloned().unwrap_or(Value::Null));
         }
     }
     record_parent(w, me, database_id, row_id, row.get("parentId"), parent_id, batch_id)?;
@@ -124,7 +127,7 @@ pub(crate) fn set_parent_for(
             "hierarchyOrder": hierarchy_order,
             "values": values,
             "editedAt": now,
-            "editedBy": me["_id"],
+            "editedBy": me.get("_id"),
         })),
     )?;
     for child in &descendants {
@@ -138,7 +141,7 @@ pub(crate) fn set_parent_for(
         child_order.extend(child_path.into_iter().skip(previous + 1));
         w.patch(
             Table::DatabaseRows,
-            &js_string(Some(&child["_id"])),
+            &js_string(child.get("_id")),
             fields(json!({ "ancestors": child_ancestors, "hierarchyOrder": child_order })),
         )?;
     }
@@ -160,7 +163,8 @@ pub(crate) fn set_parent_for(
 }
 
 /// What a row's new order or archiving does to its descendants: their order paths follow it, and archiving a parent
-/// archives its sub-items or moves them up a level. TS: databaseSubitems.ts:79 hierarchyUpdate
+/// archives its sub-items or moves them up a level.
+// TS: hub/convex/databaseSubitems.ts:79 hierarchyUpdate
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hierarchy_update(
     ctx: &Ctx,
@@ -195,7 +199,7 @@ pub(crate) fn hierarchy_update(
             child_path[prefix] = js_number(order);
             w.patch(
                 Table::DatabaseRows,
-                &js_string(Some(&child["_id"])),
+                &js_string(child.get("_id")),
                 fields(json!({ "hierarchyOrder": child_path })),
             )?;
         }
@@ -214,14 +218,78 @@ pub(crate) fn hierarchy_update(
             for child in descendants {
                 let current = Value::Object(database_for(ctx, w, me, &database_id, Level::Edit)?);
                 let edit = RowEdit { order: None, archived: Some(true), archive_children: Some(true) };
-                update_for(ctx, w, me, &current, &js_string(Some(&child["_id"])), &json!({}), batch_id, edit)?;
+                update_for(ctx, w, me, &current, &js_string(child.get("_id")), &json!({}), batch_id, edit)?;
             }
         } else {
             let parent = row.get("parentId").and_then(Value::as_str);
             for child in descendants.iter().filter(|r| r.get("parentId") == row.get("_id")) {
-                set_parent_for(ctx, w, me, &database_id, &js_string(Some(&child["_id"])), parent, batch_id)?;
+                set_parent_for(ctx, w, me, &database_id, &js_string(child.get("_id")), parent, batch_id)?;
             }
         }
     }
     Ok(())
 }
+
+pub const FUNCTIONS: Functions =
+    &[("databaseSubitems:setParent", Run::Mutation(set_parent)), ("databaseSubitems:add", Run::Mutation(add))];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ParentArgs {
+    database_id: String,
+    row_id: String,
+    #[serde(deserialize_with = "required")]
+    parent_id: Option<String>,
+}
+
+// TS: hub/convex/databaseSubitems.ts:125 setParent
+fn set_parent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: ParentArgs = args(a)?;
+    id_arg(&a.database_id, Table::Databases, "databaseId")?;
+    id_arg(&a.row_id, Table::DatabaseRows, "rowId")?;
+    if let Some(id) = &a.parent_id {
+        id_arg(id, Table::DatabaseRows, "parentId")?;
+    }
+    let database = w.get(Table::Databases, &a.database_id)?.ok_or_else(|| fail("not_found", "No such database"))?;
+    let me = require_member(ctx, w, str_of(&database, "workspaceId"))?;
+    let batch_id = random_uuid();
+    set_parent_for(ctx, w, &me, &a.database_id, &a.row_id, a.parent_id.as_deref(), &batch_id)?;
+    Ok(json!({ "batchId": batch_id }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddArgs {
+    database_id: String,
+    row_id: String,
+}
+
+// TS: hub/convex/databaseSubitems.ts:137 add
+fn add(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let a: AddArgs = args(a)?;
+    id_arg(&a.database_id, Table::Databases, "databaseId")?;
+    id_arg(&a.row_id, Table::DatabaseRows, "rowId")?;
+    let database = w.get(Table::Databases, &a.database_id)?.ok_or_else(|| fail("not_found", "No such database"))?;
+    let me = require_member(ctx, w, str_of(&database, "workspaceId"))?;
+    database_for(ctx, w, &me, &a.database_id, Level::Edit)?;
+    let result = add_for(ctx, w, &me, &a.database_id, &json!([{}]), AddRows::default())?;
+    let row_id = result
+        .get("ids")
+        .and_then(Value::as_array)
+        .and_then(|ids| ids.first())
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("addFor returned no row")))?;
+    set_parent_for(
+        ctx,
+        w,
+        &me,
+        &a.database_id,
+        row_id,
+        Some(&a.row_id),
+        field(&result, "batchId").as_str().unwrap_or_default(),
+    )?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;

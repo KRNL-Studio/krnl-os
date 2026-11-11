@@ -169,6 +169,7 @@ const MODULES: &[Functions] = &[
     database_forms::FUNCTIONS,
     database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
+    database_subitems::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,
     databases::FUNCTIONS,
