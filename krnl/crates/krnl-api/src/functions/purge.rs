@@ -8,9 +8,10 @@
 //! from the map, and when a link fixes fields its index does not start with.
 //!
 //! Only the core's tables are here. Today's map also has GitHub,
-//! releases, what's true?, database forms, templates and imports: each comes into the
-//! map with its table. The census the confirm dialog reads
-//! (`census`) comes with deleteForever.ts's `whatGoes`.
+//! releases, what's true? and database imports: each comes into the
+//! map with its table. Until then the rows of those tables that krnl-import kept aside go with the row
+//! they hang under (`drop_kept_under`), and the census the confirm dialog reads (`census`, for
+//! deleteForever.ts's `whatGoes`) counts them under their tables' names.
 //!
 //! The core finds a link's rows by the fields it fixes (`Read::scan`), not through the named index;
 //! the index name says which of today's indexes the link walks. The rows come in creation order
@@ -19,9 +20,11 @@
 use std::collections::HashSet;
 
 use krnl_core::id::is_id_of;
+use krnl_core::parents::{is_id_of_table, number_of, PARENTS};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::types::Value as SqlValue;
 use krnl_store::rusqlite::{params, OptionalExtension};
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{kept_field, Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -171,7 +174,97 @@ macro_rules! in_project {
 /// Everything filed in a folder stays in its project, so a project's folders reach it too. TS: lib/purge.ts:101
 const IN_FOLDER: Link = under!(Folders, "by_folderId", "folderId");
 
-/// Every table, in the order a walk visits them under one parent. Ways in come first, so a purge cuts
+/// Every table of today's map, the ones the core lacks too, in today's order: the order a census meets the
+/// tables under one parent, the ones krnl-import kept rows of among them. TS: lib/purge.ts:106 cascade, its keys
+pub(crate) static ORDER: &[&str] = &[
+    "apiKeys",
+    "runRefusals",
+    "mcpGrants",
+    "mcpCodes",
+    "mcpTokens",
+    "pairings",
+    "roomCodes",
+    "grants",
+    "members",
+    "agentStatus",
+    "agentSessions",
+    "liveSessions",
+    "notifications",
+    "projects",
+    "folders",
+    "channels",
+    "messages",
+    "issues",
+    "issueDescriptions",
+    "issueActivity",
+    "issueMedia",
+    "reviews",
+    "issueMoves",
+    "retiredKeys",
+    "issueViews",
+    "sites",
+    "siteConnections",
+    "pins",
+    "githubInstallations",
+    "githubRepos",
+    "workingRules",
+    "releaseFeeds",
+    "releaseFeedQueue",
+    "releaseSends",
+    "githubLinks",
+    "githubStrays",
+    "githubProposals",
+    "changelogEntries",
+    "whatsTrueLinks",
+    "whatsTrueEvents",
+    "githubDeliveries",
+    "docs",
+    "docEdits",
+    "docRevisions",
+    "docLinks",
+    "docMedia",
+    "databases",
+    "databaseRows",
+    "databaseComments",
+    "databaseRelationEdges",
+    "databaseViews",
+    "databaseForms",
+    "databaseTemplates",
+    "databaseConfirmations",
+    "issueBulkJobs",
+    "issueBulkPieces",
+    "databaseImports",
+    "databaseImportChunks",
+    "databaseChanges",
+    "boards",
+    "boardOps",
+    "boardComments",
+    "boardMedia",
+    "runs",
+    "runIssues",
+    "historySessions",
+    "historyNodes",
+    "historyMessages",
+    "historyItems",
+    "clientErrors",
+    "staleDigests",
+    "errorDigests",
+    "deletions",
+    "workspaces",
+    "users",
+    "mcpClients",
+    "signIns",
+    "ssoCodes",
+    "ssoSessions",
+];
+
+/// Where a table comes in ORDER; one that is not there (the core's own) comes last.
+fn position(table: &str) -> usize {
+    ORDER.iter().position(|t| *t == table).unwrap_or(ORDER.len())
+}
+
+/// Every table, in the order a walk visits them under one parent: today's order, the tables the core lacks left
+/// out, and the core's own (deviceSignIns) beside its nearest sibling. Ways in come first, so a purge cuts
 /// access before it removes what that access led to. TS: lib/purge.ts:107 cascade
 pub(crate) static CASCADE: &[Entry] = &[
     // Ways in: keys, connections, codes and grants.
@@ -321,6 +414,22 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::IssueActivity, parents: &[under!(Issues, "by_issueId", "issueId")], ..ENTRY },
+    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins.
+    Entry {
+        table: Table::IssueMedia,
+        files: &["storageId"],
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
+    // Exports as workspaceRows(), as in lib/purge.ts:249.
+    Entry { table: Table::Reviews, parents: &[under!(Issues, "by_issueId_and_round", "issueId")], ..ENTRY },
+    // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the
+    // key still holds a pull request that only refers to it (github.ts).
+    Entry {
+        table: Table::IssueMoves,
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
     Entry { table: Table::RetiredKeys, parents: &[under!(Projects, "by_projectId_and_key", "projectId")], ..ENTRY },
     // A person's saved filters go with their project; they point at no issue.
     Entry {
@@ -338,6 +447,15 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry {
         table: Table::Pins,
         parents: &[under!(Issues, "by_issueId", "issueId"), under!(Sites, "by_siteId_and_route", "siteId")],
+        ..ENTRY
+    },
+    // Exports as workspaceRows(), as in lib/purge.ts:272.
+    Entry {
+        table: Table::WorkingRules,
+        parents: &[
+            under!(Workspaces, "by_workspaceId_and_projectId", "workspaceId"),
+            under!(Projects, "by_projectId", "projectId"),
+        ],
         ..ENTRY
     },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
@@ -411,18 +529,13 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
         ..ENTRY
     },
-    // TS: lib/purge.ts:426-436. Boards, ops and media export as workspaceRows, comments as sharedRows;
-    // media carries its file.
-    Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
-    Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
-    Entry { table: Table::BoardComments, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
-    Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
-    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins. Here, after boardMedia, so the tables that
-    // hold files stay in MEDIA_TABLES' order.
+    // TS: hub/convex/lib/purge.ts:398-405
+    // Export leaves these out: the issues keep the changes after the job is forgotten.
+    Entry { table: Table::IssueBulkJobs, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
-        table: Table::IssueMedia,
-        files: &["storageId"],
-        parents: &[under!(Issues, "by_issueId", "issueId")],
+        table: Table::IssueBulkPieces,
+        parents: &[under!(IssueBulkJobs, "by_jobId_and_index", "jobId")],
+        references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
         ..ENTRY
     },
     // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
@@ -438,16 +551,12 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // Both export as workspaceRows(), as in lib/purge.ts:249,272.
-    Entry { table: Table::Reviews, parents: &[under!(Issues, "by_issueId_and_round", "issueId")], ..ENTRY },
-    Entry {
-        table: Table::WorkingRules,
-        parents: &[
-            under!(Workspaces, "by_workspaceId_and_projectId", "workspaceId"),
-            under!(Projects, "by_projectId", "projectId"),
-        ],
-        ..ENTRY
-    },
+    // TS: lib/purge.ts:426-436. Boards, ops and media export as workspaceRows, comments as sharedRows;
+    // media carries its file.
+    Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
+    Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
+    Entry { table: Table::BoardComments, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
+    Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
     // Runs: found from the workspace, the project, and each thing a run was started from.
     Entry {
         table: Table::Runs,
@@ -460,28 +569,12 @@ pub(crate) static CASCADE: &[Entry] = &[
         ],
         ..ENTRY
     },
-    // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the
-    // key still holds a pull request that only refers to it (github.ts).
-    Entry {
-        table: Table::IssueMoves,
-        parents: &[under!(Issues, "by_issueId", "issueId")],
-        ..ENTRY
-    },
     Entry {
         table: Table::RunIssues,
         parents: &[
             under!(Runs, "by_runId", "runId"),
             under!(Issues, "by_issueId_and_agentId_and_runOrder", "issueId"),
         ],
-        ..ENTRY
-    },
-    // TS: hub/convex/lib/purge.ts:398-405
-    // Export leaves these out: the issues keep the changes after the job is forgotten.
-    Entry { table: Table::IssueBulkJobs, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
-    Entry {
-        table: Table::IssueBulkPieces,
-        parents: &[under!(IssueBulkJobs, "by_jobId_and_index", "jobId")],
-        references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
         ..ENTRY
     },
     // A person's own History: nothing in it belongs to a workspace.
@@ -574,8 +667,9 @@ pub(crate) fn edges_of(table: Table) -> Vec<(Table, &'static Link)> {
         .collect()
 }
 
+/// A table nothing hangs off: no link of the map, and nothing krnl-import keeps aside.
 fn is_leaf(table: Table) -> bool {
-    edges_of(table).is_empty()
+    edges_of(table).is_empty() && kept_under(table.name()).is_empty()
 }
 
 /// Every table a purge from `table` reaches, itself included. TS: lib/purge.ts:557
@@ -648,9 +742,10 @@ fn id_of(row: &Doc) -> String {
     str_of(row, "_id").to_owned()
 }
 
-/// A file goes when the last row that claims it does. TS: lib/purge.ts:606 dropFile
+/// A file goes when the last row that claims it does: a live media row, or one krnl-import kept aside, in any
+/// workspace. TS: lib/purge.ts:606 dropFile
 fn drop_file(w: &Write, storage_id: &str, counts: &mut Counts) -> AppResult<()> {
-    if claims_of(w, storage_id)?.count > 0 {
+    if claims_of(w, storage_id)?.count > 0 || kept_claim(w, storage_id)? {
         return Ok(());
     }
     let Some(file) = w.get(Table::Storage, storage_id)? else { return Ok(()) };
@@ -661,12 +756,37 @@ fn drop_file(w: &Write, storage_id: &str, counts: &mut Counts) -> AppResult<()> 
 }
 
 /// The text a page is being edited into, kept apart from the page row as the editor component keeps
-/// it (`deleteDocument`). Like today's, it is not counted in what the purge removed.
-fn remove_editor_text(w: &Write, doc_id: &str) -> AppResult<()> {
-    let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", doc_id);
+/// it (`deleteDocument`), and the editor's copy of it krnl-import kept aside (its snapshots and steps, until
+/// docContent:moveIn moves them in). Like today's, none of it is counted in what the purge removed, nor
+/// against the call's room, nor in the census: today the component removes its own rows with the page, apart
+/// from the walk (TS: lib/purge.ts:623, and :534 engineTables).
+fn remove_editor_text(w: &Write, page: &Doc) -> AppResult<()> {
+    let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", str_of(page, "_id"));
     for update in take_rows(w.walk(&range, Order::Asc, None)?, usize::MAX) {
         w.delete(Table::DocUpdates, str_of(&update, "_id"))?;
     }
+    let [snapshots, deltas] = EDITOR_TABLES;
+    w.conn()
+        .execute(&kept_editor_text_sql(), params![snapshots, deltas, str_of(page, "workspaceId"), str_of(page, "_id")])
+        .map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+/// The editor component's tables, as krnl-import keeps their rows aside: each names its page as `id`.
+const EDITOR_TABLES: [&str; 2] = ["prosemirrorSync/snapshots", "prosemirrorSync/deltas"];
+
+/// The statement that removes the editor's copy of page `?4` of workspace `?3` that krnl-import kept (`?1`, `?2`).
+fn kept_editor_text_sql() -> String {
+    format!("delete from importedRows where tbl in (?1, ?2) and workspaceId = ?3 and {} = ?4", kept_field("id"))
+}
+
+/// An issue's work queue job that was still open when the workspace was exported: krnl-import keeps it aside by
+/// the issue's id under `issues.workQueue` (its `QUEUE_JOBS`) until the work queue is ported. Today it is a field
+/// of the issue, so it goes with the issue and is not counted apart from it, in the purge or in the census.
+fn remove_saved_queue(w: &Write, issue_id: &str) -> AppResult<()> {
+    w.conn()
+        .execute("delete from importedRows where id = ?1 and tbl = 'issues.workQueue'", [issue_id])
+        .map_err(anyhow::Error::from)?;
     Ok(())
 }
 
@@ -675,10 +795,10 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
     w.delete(table, str_of(row, "_id"))?;
     counts.rows += 1;
     if table == Table::Docs {
-        remove_editor_text(w, str_of(row, "_id"))?;
+        remove_editor_text(w, row)?;
     }
     if table == Table::Issues {
-        drop_kept_shots(w, row, counts)?;
+        remove_saved_queue(w, str_of(row, "_id"))?;
     }
     for field in entry(table).map_or(&[][..], |e| e.files) {
         if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
@@ -688,56 +808,309 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
     Ok(())
 }
 
-/// An issue's screenshots that krnl-import kept aside with their files (`importedRows` issueMedia,
-/// until KOB-181 moves both into storage), going with the issue as its live ones do. A kept file goes
-/// with its last kept claim, as `drop_file` drops a live one: its kept `_storage` row and its bytes.
-fn drop_kept_shots(w: &Write, issue: &Doc, counts: &mut Counts) -> AppResult<()> {
-    let workspace_id = str_of(issue, "workspaceId");
-    let shots: Vec<(String, Option<String>)> = {
-        let mut stmt = w
-            .conn()
-            .prepare_cached(
-                "select id, json_extract(doc, '$.storageId') from importedRows
-                 where tbl = 'issueMedia' and workspaceId = ?1 and json_extract(doc, '$.issueId') = ?2",
-            )
-            .map_err(anyhow::Error::from)?;
-        let found = stmt
-            .query_map(params![workspace_id, str_of(issue, "_id")], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(anyhow::Error::from)?;
-        found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?
-    };
-    for (id, file) in shots {
-        w.conn().execute("delete from importedRows where id = ?1", [&id]).map_err(anyhow::Error::from)?;
-        counts.rows += 1;
-        let Some(file) = file else { continue };
-        let [a, b, c] = super::files_access::MEDIA_TABLES;
-        let claimed: bool = w
-            .conn()
-            .query_row(
-                "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and workspaceId = ?4
-                 and json_extract(doc, '$.storageId') = ?5)",
-                params![a, b, c, workspace_id, file],
-                |row| row.get(0),
-            )
-            .map_err(anyhow::Error::from)?;
-        if claimed {
-            continue;
+/* ------------------------------------------------------------------ what krnl-import kept aside */
+
+// Rows krnl-import kept aside in `importedRows` (tables the core has no port of yet, media claims and their
+// files until KOB-181, a database's rows until databases:moveIn) would be rows of the workspace today, so
+// they go with the row they hang under, found by krnl-core's `parents`. Each lookup reads one range of a
+// kept field's index (krnl-store's `import/002-kept-fields`), and the queries here write the field as
+// `kept_field` does, or SQLite would not use it.
+//
+// `importedRows` is this device's alone (krnl-store's schema/import.rs): another device that imported the
+// same workspace keeps its own, which a purge here never reaches. Decided: tracked with the sync blockers,
+// since sync is not on.
+
+/// Whether a link of `parents` from a kept row of `child` to `parent` is walked down. For a table the core has,
+/// only a link this map walks for its live rows: not one the map holds as a reference (a reply's root, a
+/// sub-issue's parent, a sub-item's row, a board reply's thread), nor a parent's hold on it (a row's page goes
+/// with the row, never the row with its page), nor a form's actor or publisher (members, whose purge must not
+/// take the forms). A table the core lacks has no such links in `parents`.
+fn followed(child: &str, field: &str, parent: &str) -> bool {
+    let Some(table) = Table::ALL.into_iter().find(|t| t.name() == child) else { return true };
+    entry(table).is_some_and(|e| {
+        e.parents.iter().any(|l| match l {
+            Link::Under { parent: p, eq, keep: None, .. } => {
+                p.name() == parent && eq.iter().any(|&(f, from)| f == field && from == "_id")
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The kept tables found under a row of `parent` (by today's name), each with the field that names the parent, in
+/// today's order. Not the editor's copy of a page: it goes with the page, as the component's rows do
+/// (`remove_editor_text`).
+/// Not a kept database: databases:moveIn drops one whose project has gone, with what it holds (its forms among
+/// it), and moves the rest in, and its copy here may already be in another project (database_move_in.rs). A
+/// database's kept rows do go with it once it is here. Decided: the dialog does not count a kept database.
+fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = PARENTS
+        .iter()
+        .flat_map(|&(table, links)| links.iter().filter(move |l| l.1 == parent).map(move |&(field, _)| (table, field)))
+        .filter(|&(table, field)| {
+            table != Table::Databases.name() && !EDITOR_TABLES.contains(&table) && followed(table, field, parent)
+        })
+        .collect();
+    out.sort_by_key(|&(table, _)| position(table));
+    out
+}
+
+/// The query for the kept rows of `?1` in workspace `?2` whose `field` is `?3`, after rowid `?5` in rowid order
+/// (the index's own order past its fields), at most `?4`, each with the file it claims and the page it holds.
+/// The cursor starts at i64::MIN so zero and negative rowids are read too.
+fn kept_rows_sql(field: &str) -> String {
+    format!(
+        "select rowid, id, {}, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5
+         order by rowid limit ?4",
+        kept_text("storageId"),
+        kept_text(HELD),
+        kept_field(field)
+    )
+}
+
+/// The field in which a row holds its page: the one `held` link of the map (a database row's or a template's
+/// page, the tests check).
+const HELD: &str = "pageId";
+
+/// A claim or hold names something only by a JSON text. `json_extract` also returns arrays and objects as text.
+fn kept_text(field: &str) -> String {
+    format!(
+        "case when json_valid(doc) then case when json_type(doc, '$.{field}') = 'text'
+         then json_extract(doc, '$.{field}') end end"
+    )
+}
+
+/// The query for whether a kept media row (`?1` to `?3`), of any workspace, still claims file `?4`.
+fn kept_claim_sql() -> String {
+    format!(
+        "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and {} = ?4 and {} = ?4)",
+        kept_field("storageId"),
+        kept_text("storageId")
+    )
+}
+
+/// Whether a media row krnl-import kept aside, in any workspace, claims the file. TS: lib/media.ts:12 claimsOf,
+/// for the claims that wait in `importedRows`.
+fn kept_claim(r: &Read, file: &str) -> AppResult<bool> {
+    let [a, b, c] = super::files_access::MEDIA_TABLES;
+    Ok(r.conn().query_row(&kept_claim_sql(), params![a, b, c, file], |row| row.get(0)).map_err(anyhow::Error::from)?)
+}
+
+/// A kept row: its table, its id, the file it claims, the page it holds, the next kept table under it to look
+/// in, and the rowid in that table read up to, past rows that stay.
+struct Kept {
+    rowid: i64,
+    table: &'static str,
+    id: String,
+    file: Option<String>,
+    page: Option<String>,
+    edge: usize,
+    after: i64,
+}
+
+impl Kept {
+    fn cost(&self) -> i64 {
+        1 + i64::from(self.file.is_some())
+    }
+
+    /// Whether it is a row of its table, as its id says, and so hangs where its parent field says. One that
+    /// is not (a kept row whose id is another table's) is no parent of anything, and stays, as
+    /// database_move_in.rs's `move_one` leaves it. A table with no number (krnl-core's `number_of`) is a leaf,
+    /// nothing kept hangs under it, so its rows are taken by their parent field alone: the editor's copy of a
+    /// page, whose own ids are the editor component's. A file's `_storage` row and an issue's saved work queue
+    /// have no parent field, and go with what claims them. A kept copy of a live row also stays and is no
+    /// parent: its fields may name an old home or hold.
+    fn of_its_table(&self, r: &Read) -> AppResult<bool> {
+        let ok = number_of(self.table).is_none() || is_id_of_table(&self.id, self.table);
+        if !ok {
+            tracing::warn!(id = self.id, table = self.table, "Kept row has an id of another table: it stays");
+            return Ok(false);
         }
-        w.conn()
-            .execute("delete from importedRows where tbl = '_storage' and id = ?1", [&file])
-            .map_err(anyhow::Error::from)?;
-        let size: Option<f64> = w
-            .conn()
-            .query_row("select size from importedFiles where id = ?1", [&file], |row| row.get(0))
-            .optional()
-            .map_err(anyhow::Error::from)?;
-        if let Some(size) = size {
-            w.conn().execute("delete from importedFiles where id = ?1", [&file]).map_err(anyhow::Error::from)?;
-            counts.files += 1;
-            counts.bytes += size;
+        // A live copy may have moved elsewhere: the kept copy no longer owns what it names.
+        if let Some(table) = Table::ALL.into_iter().find(|t| t.name() == self.table) {
+            if r.get(table, &self.id)?.is_some() {
+                tracing::warn!(id = self.id, table = self.table, "Kept row has a live copy: it stays");
+                return Ok(false);
+            }
         }
+        Ok(true)
+    }
+}
+
+fn kept_rows(
+    r: &Read,
+    (table, field): (&'static str, &str),
+    workspace: &str,
+    parent: &str,
+    after: i64,
+    take: i64,
+) -> AppResult<Vec<Kept>> {
+    let mut stmt = r.conn().prepare_cached(&kept_rows_sql(field)).map_err(anyhow::Error::from)?;
+    let found = stmt
+        .query_map(params![table, workspace, parent, take.max(0), after], |row| {
+            // A claim or a hold is a text: anything else in the field (a number, say) names nothing.
+            let text = |i: usize| -> krnl_store::rusqlite::Result<Option<String>> {
+                Ok(match row.get(i)? {
+                    SqlValue::Text(f) if !f.is_empty() => Some(f),
+                    _ => None,
+                })
+            };
+            Ok(Kept {
+                rowid: row.get(0)?,
+                table,
+                id: row.get(1)?,
+                file: if super::files_access::MEDIA_TABLES.contains(&table) { text(2)? } else { None },
+                page: text(3)?,
+                edge: 0,
+                after: i64::MIN,
+            })
+        })
+        .map_err(anyhow::Error::from)?;
+    Ok(found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
+}
+
+/// The workspace a row's kept rows are kept under. None for a person, and for a row already gone: its kept
+/// rows went before it did.
+fn workspace_of(frame: &Frame) -> Option<&str> {
+    frame.row.as_ref().map(|row| str_of(row, "workspaceId")).filter(|ws| !ws.is_empty())
+}
+
+/// A kept file goes with its last claim, kept or live, in any workspace, as `drop_file` drops a live one: its
+/// kept `_storage` row and its bytes in `importedFiles`.
+fn drop_kept_file(w: &Write, file: &str, counts: &mut Counts) -> AppResult<()> {
+    if kept_claim(w, file)? || claims_of(w, file)?.count > 0 {
+        return Ok(());
+    }
+    w.conn()
+        .execute("delete from importedRows where tbl = '_storage' and id = ?1", [file])
+        .map_err(anyhow::Error::from)?;
+    let size: Option<f64> = w
+        .conn()
+        .query_row("select size from importedFiles where id = ?1", [file], |row| row.get(0))
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    if let Some(size) = size {
+        w.conn().execute("delete from importedFiles where id = ?1", [file]).map_err(anyhow::Error::from)?;
+        counts.files += 1;
+        counts.bytes += size;
     }
     Ok(())
+}
+
+/// The live page a kept row holds, which goes with it as a live row's held page does (the map's `held` links,
+/// TS: lib/purge.ts:665): only a page of the row's workspace that names the row back as its own, by
+/// database_move_in.rs's `holds_its_page` rule (a template's page by `databaseTemplateId`). A page that does
+/// not stays.
+fn held_page(r: &Read, kept: &Kept, workspace: &str) -> AppResult<Option<Doc>> {
+    let back = if kept.table == Table::DatabaseRows.name() {
+        "databaseRowId"
+    } else if kept.table == Table::DatabaseTemplates.name() {
+        "databaseTemplateId"
+    } else {
+        return Ok(None);
+    };
+    let Some(page) = kept.page.as_deref().map(|id| r.get(Table::Docs, id)).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let own =
+        page.get(back).and_then(Value::as_str) == Some(kept.id.as_str()) && str_of(&page, "workspaceId") == workspace;
+    Ok(own.then_some(page))
+}
+
+/// What the sweep under a row came to.
+enum Swept {
+    /// Nothing kept is left under it.
+    Done,
+    /// The call's room ran out.
+    Full,
+    /// A kept row holds this live page, which the walk takes first, as it takes a live row's.
+    Page(Doc),
+}
+
+fn drop_kept_row(w: &Write, row: &Kept, counts: &mut Counts) -> AppResult<()> {
+    w.conn().execute("delete from importedRows where id = ?1", [&row.id]).map_err(anyhow::Error::from)?;
+    counts.rows += 1;
+    match &row.file {
+        Some(file) => drop_kept_file(w, file, counts),
+        None => Ok(()),
+    }
+}
+
+/// The kept rows under a row that is about to go, and the kept rows under those in turn (a kept release
+/// feed under a kept repository), each with its file. Depth first and within the call's room, as `pass`
+/// walks the live rows. A kept row that holds a live page (one not on `pass`'s stack, `live`) waits for it:
+/// the page is handed back for `pass` to walk, and the row goes once it has.
+fn drop_kept_under(
+    w: &Write,
+    frame: &Frame,
+    live: &HashSet<(Table, String)>,
+    counts: &mut Counts,
+    batch: i64,
+) -> AppResult<Swept> {
+    let Some(workspace) = workspace_of(frame) else { return Ok(Swept::Done) };
+    let page_of = |kept: &Kept| -> AppResult<Option<Doc>> {
+        Ok(held_page(w, kept, workspace)?.filter(|page| !live.contains(&(Table::Docs, id_of(page)))))
+    };
+    let top = Kept {
+        rowid: 0,
+        table: frame.table.name(),
+        id: frame.id.clone(),
+        file: None,
+        page: None,
+        edge: 0,
+        after: i64::MIN,
+    };
+    let mut open: HashSet<(&str, String)> = HashSet::from([(top.table, top.id.clone())]);
+    let mut stack = vec![top];
+    while let Some(kept) = stack.last() {
+        let Some(&(child, field)) = kept_under(kept.table).get(kept.edge) else {
+            let kept = stack.pop().expect("a kept row");
+            open.remove(&(kept.table, kept.id.clone()));
+            // The row at the bottom is the live one, which `pass` removes.
+            if !stack.is_empty() {
+                if counts.room(batch) < kept.cost() {
+                    return Ok(Swept::Full);
+                }
+                if let Some(page) = page_of(&kept)? {
+                    return Ok(Swept::Page(page));
+                }
+                drop_kept_row(w, &kept, counts)?;
+            }
+            continue;
+        };
+        if counts.room(batch) < 1 {
+            return Ok(Swept::Full);
+        }
+        let (parent, after, last) = (kept.id.clone(), kept.after, stack.len() - 1);
+        // Leaves are taken a batch at a time; a row with kept rows of its own is walked before the next is read.
+        let leaf = kept_under(child).is_empty();
+        let take = if leaf { (counts.room(batch) / 2).clamp(1, READ_BATCH) } else { READ_BATCH };
+        let rows = kept_rows(w, (child, field), workspace, &parent, after, take)?;
+        if rows.is_empty() {
+            stack[last].edge += 1;
+            stack[last].after = i64::MIN;
+            continue;
+        }
+        for row in rows {
+            stack[last].after = row.rowid;
+            if !row.of_its_table(w)? || open.contains(&(child, row.id.clone())) {
+                continue;
+            }
+            if !leaf {
+                open.insert((child, row.id.clone()));
+                stack.push(row);
+                break;
+            }
+            if counts.room(batch) < row.cost() {
+                return Ok(Swept::Full);
+            }
+            if let Some(page) = page_of(&row)? {
+                return Ok(Swept::Page(page));
+            }
+            drop_kept_row(w, &row, counts)?;
+        }
+    }
+    Ok(Swept::Done)
 }
 
 /// Files recorded against a workspace that no media row claims: uploaded and never attached. They are
@@ -805,7 +1178,15 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
     while let Some(frame) = stack.last() {
         let below = edges_of(frame.table);
         if frame.edge >= below.len() {
-            // Everything beneath is gone: the row goes too.
+            // Everything beneath is gone: what was kept aside under the row goes, and then the row.
+            match drop_kept_under(w, frame, &open, counts, batch)? {
+                Swept::Done => {}
+                Swept::Full => return Ok(false),
+                Swept::Page(page) => {
+                    push(&mut stack, &mut open, Table::Docs, page);
+                    continue;
+                }
+            }
             if counts.room(batch) < cost(frame.table) {
                 return Ok(false);
             }
@@ -871,6 +1252,223 @@ fn pass(w: &Write, root: &Root, counts: &mut Counts, batch: i64) -> AppResult<bo
     Ok(true)
 }
 
+/* ------------------------------------------------------------------ what a purge would take */
+
+/// The most rows a census reads before it answers "at least". TS: lib/purge.ts:717
+pub(crate) const CENSUS_ROWS: i64 = 2000;
+/// The page titles a census keeps, for the confirm dialog to name.
+const CENSUS_PAGES: usize = 10;
+
+/// TS: lib/purge.ts:721 Census
+#[derive(Debug, Default)]
+pub(crate) struct Census {
+    /// Rows beneath the root, the root itself left out, by table name, in the order each table was first met.
+    /// What krnl-import kept aside is counted under its table's name, as today's backend counts the live row.
+    pub rows: Vec<(&'static str, i64)>,
+    /// Stored files those rows hold. One another row still claims stays, so this is the most that goes.
+    pub files: i64,
+    /// The census stopped at CENSUS_ROWS, so there is at least this much.
+    pub more: bool,
+    /// The titles of the first pages beneath the root.
+    pub pages: Vec<String>,
+}
+
+impl Census {
+    /// `rows[table] = (rows[table] ?? 0) + n`: a table met again keeps its place.
+    pub(crate) fn add(&mut self, table: &'static str, n: i64) {
+        match self.rows.iter_mut().find(|(t, _)| *t == table) {
+            Some((_, count)) => *count += n,
+            None => self.rows.push((table, n)),
+        }
+    }
+}
+
+/// What a purge from `root` would remove, found through the links the walk takes, with nothing
+/// removed. The confirm dialog reads it, so it stops after `limit` rows (CENSUS_ROWS) and says so.
+/// TS: lib/purge.ts:736 census
+pub(crate) fn census(r: &Read, root: &Root, limit: i64) -> AppResult<Census> {
+    let root_table = root.kind.table();
+    let mut tally = Tally::new(limit, (root_table.name(), root.id.clone()));
+    let Some(top) = r.get(root_table, &root.id)? else { return Ok(tally.done()) };
+    let mut stack = vec![Node::Live(Frame { table: root_table, id: root.id.clone(), row: Some(top), edge: 0 })];
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Live(frame) => {
+                let workspace = workspace_of(&frame).map(str::to_owned);
+                for below in below(frame.table) {
+                    match below {
+                        Below::Live(child, link) => {
+                            let found = match link {
+                                Link::Held { held, .. } => {
+                                    match frame.row.as_ref().and_then(|row| row.get(*held)).and_then(Value::as_str) {
+                                        Some(id) => r.get(child, id)?.into_iter().collect(),
+                                        None => Vec::new(),
+                                    }
+                                }
+                                Link::Under { eq, .. } => children(r, child, eq, &frame, tally.left() + 1)?,
+                            };
+                            for row in found {
+                                if !tally.live(child, row, &mut stack) {
+                                    return Ok(tally.done());
+                                }
+                            }
+                        }
+                        Below::Kept(child, field) => {
+                            let Some(workspace) = &workspace else { continue };
+                            if !count_kept(r, (child, field), workspace, &frame.id, &mut tally, &mut stack)? {
+                                return Ok(tally.done());
+                            }
+                        }
+                    }
+                }
+            }
+            Node::Kept { table, id, workspace } => {
+                for link in kept_under(table) {
+                    if !count_kept(r, link, &workspace, &id, &mut tally, &mut stack)? {
+                        return Ok(tally.done());
+                    }
+                }
+            }
+        }
+    }
+    Ok(tally.done())
+}
+
+/// What a census walks beneath: a live row, or a row krnl-import kept aside, with the workspace it was kept in.
+enum Node {
+    Live(Frame),
+    Kept { table: &'static str, id: String, workspace: String },
+}
+
+/// What hangs under a live row: one of the map's links, or a kept table and the field that names the row.
+enum Below {
+    Live(Table, &'static Link),
+    Kept(&'static str, &'static str),
+}
+
+/// What hangs under a live row of `table`, in today's order (ORDER), so a census meets the tables as today's does
+/// and its limit cuts in the same place. A table's live rows come before its kept ones.
+fn below(table: Table) -> Vec<Below> {
+    let mut out: Vec<Below> = edges_of(table).into_iter().map(|(child, link)| Below::Live(child, link)).collect();
+    out.extend(kept_under(table.name()).into_iter().map(|(child, field)| Below::Kept(child, field)));
+    out.sort_by_key(|b| {
+        position(match b {
+            Below::Live(child, _) => child.name(),
+            Below::Kept(child, _) => child,
+        })
+    });
+    out
+}
+
+/// What a census has met so far.
+struct Tally {
+    out: Census,
+    seen: HashSet<(&'static str, String)>,
+    files: HashSet<String>,
+    read: i64,
+    limit: i64,
+}
+
+/// What became of a row a census met.
+enum Met {
+    Seen,
+    New,
+    Full,
+}
+
+impl Tally {
+    fn new(limit: i64, root: (&'static str, String)) -> Tally {
+        Tally { out: Census::default(), seen: HashSet::from([root]), files: HashSet::new(), read: 0, limit }
+    }
+
+    fn left(&self) -> i64 {
+        self.limit - self.read
+    }
+
+    /// A row of `table` met beneath the root: counted once, unless the census has reached its limit.
+    fn meet(&mut self, table: &'static str, id: &str) -> Met {
+        if self.seen.contains(&(table, id.to_owned())) {
+            return Met::Seen;
+        }
+        if self.read >= self.limit {
+            self.out.more = true;
+            return Met::Full;
+        }
+        self.read += 1;
+        self.seen.insert((table, id.to_owned()));
+        self.out.add(table, 1);
+        Met::New
+    }
+
+    /// A live row met: counted with its files and, for a page, its title, and walked beneath unless nothing
+    /// hangs off it. False when the census has reached its limit.
+    fn live(&mut self, table: Table, row: Doc, stack: &mut Vec<Node>) -> bool {
+        match self.meet(table.name(), str_of(&row, "_id")) {
+            Met::Seen => return true,
+            Met::Full => return false,
+            Met::New => {}
+        }
+        for field in entry(table).map_or(&[][..], |e| e.files) {
+            if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                self.files.insert(id.to_owned());
+            }
+        }
+        if table == Table::Docs && self.out.pages.len() < CENSUS_PAGES {
+            self.out.pages.push(row.get("title").and_then(Value::as_str).unwrap_or_default().to_owned());
+        }
+        if !is_leaf(table) {
+            stack.push(Node::Live(Frame { table, id: id_of(&row), row: Some(row), edge: 0 }));
+        }
+        true
+    }
+
+    fn done(mut self) -> Census {
+        self.out.files = self.files.len() as i64;
+        self.out
+    }
+}
+
+/// Counts the kept rows of one kept table under a row, the files they claim and the live pages they hold, as
+/// `drop_kept_under` would take them; a held page is walked beneath as a live row is, and a kept row with kept
+/// rows of its own is walked later. Rows already met (a kept copy of a live row) are passed over before the
+/// limit counts them, a page at a time. False when the census reached its limit first.
+fn count_kept(
+    r: &Read,
+    (child, field): (&'static str, &'static str),
+    workspace: &str,
+    parent: &str,
+    tally: &mut Tally,
+    stack: &mut Vec<Node>,
+) -> AppResult<bool> {
+    let mut after = i64::MIN;
+    loop {
+        let rows = kept_rows(r, (child, field), workspace, parent, after, tally.left() + 1)?;
+        let Some(last) = rows.last() else { return Ok(true) };
+        after = last.rowid;
+        for kept in rows {
+            if !kept.of_its_table(r)? {
+                continue;
+            }
+            match tally.meet(child, &kept.id) {
+                Met::Seen => continue,
+                Met::Full => return Ok(false),
+                Met::New => {}
+            }
+            if let Some(file) = &kept.file {
+                tally.files.insert(file.clone());
+            }
+            if let Some(page) = held_page(r, &kept, workspace)? {
+                if !tally.live(Table::Docs, page, stack) {
+                    return Ok(false);
+                }
+            }
+            if !kept_under(child).is_empty() {
+                stack.push(Node::Kept { table: child, id: kept.id, workspace: workspace.to_owned() });
+            }
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ what a purge refuses */
 
 /// The states in which a run is still wanted by a device's runner.
@@ -909,6 +1507,9 @@ fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet
 /// deletes runs with everything else, and a run that a device is working on would vanish under its
 /// runner. Reading every run of the workspace in those two states is bounded by what can be live at
 /// once; each is then placed under the root or not. TS: lib/purge.ts:823 liveRunsUnder
+///
+/// Decided: a run krnl-import kept aside because it had not ended does not refuse the purge as a live one
+/// does. It came in inert, nothing on this device runs or can stop it, so it goes with its issue or project.
 fn live_runs_under(r: &Read, root: &Root) -> AppResult<(usize, bool)> {
     let table = root.kind.table();
     // An account, a doc and a database have no run beneath them.
@@ -999,10 +1600,13 @@ fn number(d: &Doc, field: &str) -> f64 {
 /// left the call schedules the next (`deletions:step`), which carries on until nothing is. The first
 /// call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged but its
 /// kind and id, who asked, and how much went. TS: lib/purge.ts:888 purge
-///
-/// Sharing one call's batch between several things (`budget`, KOB-146) comes with deleteForever.ts's
-/// removeMany.
 pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progress> {
+    purge_within(w, root, options, None)
+}
+
+/// `purge` with what is left of PURGE_BATCH when one call deletes several things (KOB-146,
+/// `options.budget`): they share it, and what does not fit carries on in the background as a big one does.
+pub(crate) fn purge_within(w: &Write, root: &Root, options: Options, budget: Option<&mut i64>) -> AppResult<Progress> {
     let found = match &options.deletion_id {
         Some(id) => w.get(Table::Deletions, id)?,
         None => None,
@@ -1047,7 +1651,10 @@ pub(crate) fn purge(w: &Write, root: &Root, options: Options) -> AppResult<Progr
         _ => None,
     };
     let mut removed = Counts::default();
-    let done = pass(w, root, &mut removed, PURGE_BATCH)?;
+    let done = pass(w, root, &mut removed, budget.as_deref().copied().unwrap_or(PURGE_BATCH))?;
+    if let Some(left) = budget {
+        *left -= removed.rows + removed.files;
+    }
     // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
     let next = match done {
         true => Value::Null,

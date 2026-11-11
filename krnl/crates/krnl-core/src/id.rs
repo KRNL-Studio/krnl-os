@@ -180,8 +180,13 @@ fn with_footer(mut body: Vec<u8>) -> String {
 
 /// A new id for a document in `table`.
 pub fn new_id(table: Table) -> String {
+    new_id_numbered(table.number())
+}
+
+/// A new id for a document in the table today's backend numbers `number`, one the core may not have yet.
+pub fn new_id_numbered(number: u32) -> String {
     let mut body = Vec::with_capacity(20);
-    varint(table.number(), &mut body);
+    varint(number, &mut body);
     body.extend_from_slice(uuid::Uuid::now_v7().as_bytes());
     with_footer(body)
 }

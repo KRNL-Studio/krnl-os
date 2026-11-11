@@ -98,7 +98,7 @@ pub(super) fn session_end(_: &Ctx, w: &Write, me: &Doc, _: &Args, verified: &Ver
 }
 
 // TS: hub/convex/agentApi.ts:472 (manyRefs)
-fn many_refs<'a>(list: &'a Value, name: &str) -> AppResult<Vec<(&'a str, &'a str)>> {
+pub(super) fn many_refs<'a>(list: &'a Value, name: &str) -> AppResult<Vec<(&'a str, &'a str)>> {
     let list = list
         .as_array()
         .filter(|l| !l.is_empty())

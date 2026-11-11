@@ -6,6 +6,7 @@ pub mod collate;
 pub mod error;
 pub mod hlc;
 pub mod id;
+pub mod parents;
 pub mod text_search;
 
 pub use access::{Viewer, Visible};
