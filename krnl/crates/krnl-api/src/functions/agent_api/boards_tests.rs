@@ -1186,8 +1186,8 @@ fn an_agent_makes_a_board_in_a_folder() {
     assert_eq!(board["folder"], "Marketing");
 }
 
-// TS: hub/convex/knowledgeBulk.test.ts:202, file with a board among its items (archive and
-// delete_forever are not ported yet).
+// TS: hub/convex/knowledgeBulk.test.ts:202, file with a board among its items and a single selector
+// beside them refused (archive and delete_forever are not ported yet).
 #[test]
 fn an_agent_files_a_board_and_a_doc_together() {
     let (w, s, key) = world("boards-file-items");
@@ -1205,23 +1205,29 @@ fn an_agent_files_a_board_and_a_doc_together() {
         json!({ "filed": 2, "skipped": [], "folder": "HR" })
     );
     assert_eq!(row(&w, Table::Boards, &board)["folderId"], hr);
+    let b = w.ui("docs:create", json!({ "workspaceId": s.ws, "projectId": vale, "title": "B" }));
+    let m = refused(&w, &key, BOT, "file", json!({ "items": [{ "kind": "doc", "id": a }], "doc": b, "folder": "HR" }));
+    assert!(m.contains("not both"), "{m}");
 }
 
-// TS: hub/convex/runLevels.test.ts:122 and hub/convex/promptInjection.test.ts:139, their board_upload_url
-// lines: a chat run cannot upload from its device, and an edit run is not refused for that.
+// TS: hub/convex/runLevels.test.ts:122 and hub/convex/promptInjection.test.ts:108, their board_upload_url
+// lines: a chat run cannot upload from its device, an edit run is not refused for that, and a chat run
+// another member started is refused through the dispatcher with 403, as over HTTP. The hostile content
+// that run was handed in TS is left out: it plays no part in this refusal.
 #[test]
 fn a_chat_run_cannot_ask_for_a_board_upload_link_and_an_edit_run_can() {
     let (w, s, key) = world("boards-run-levels");
     let device = w.first(Table::ApiKeys, &[("tokenHash", json!(key))]).unwrap();
-    let run = |level: &str| {
-        let hash = sha256(&format!("atlasrun_{level}"));
+    let run_by = |level: &str, starter: &str| {
+        let hash = sha256(&format!("atlasrun_{level}_{starter}"));
         w.put(
             Table::Runs,
-            json!({ "workspaceId": s.ws, "agentId": w.member(&s, BOT), "deviceKeyId": device["_id"], "requestedBy": s.owner,
-                    "starterId": s.owner, "tokenHash": hash, "status": "running", "heartbeatAt": now_ms(), "level": level }),
+            json!({ "workspaceId": s.ws, "agentId": w.member(&s, BOT), "deviceKeyId": device["_id"], "requestedBy": starter,
+                    "starterId": starter, "tokenHash": hash, "status": "running", "heartbeatAt": now_ms(), "level": level }),
         );
         hash
     };
+    let run = |level: &str| run_by(level, &s.owner);
     let chat = run("chat");
     match w.call(&chat, BOT, "board_upload_url", json!({ "id": "nothing" })) {
         Err(AppError::App { code, message }) => {
@@ -1237,6 +1243,55 @@ fn a_chat_run_cannot_ask_for_a_board_upload_link_and_an_edit_run_can() {
     let edit = run("edit");
     let m = refused(&w, &edit, BOT, "board_upload_url", json!({ "id": "nothing" }));
     assert_ne!(m, crate::functions::run_policy::CHAT_NO_FILES);
+    w.patch(
+        Table::Runs,
+        &w.id_of(Table::Runs, &[("tokenHash", json!(edit))]),
+        json!({ "status": "done", "endedAt": now_ms() }),
+    );
+
+    let user = w.put(Table::Users, json!({ "tokenIdentifier": "local|priya", "name": "Priya" }));
+    let priya = w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "userId": user, "kind": "human", "name": "Priya", "role": "member" }),
+    );
+    let theirs = run_by("chat", &priya);
+    match w.dispatch(&theirs, BOT, "board_upload_url", json!({ "id": "any" })) {
+        Reply::Refused { status, message, .. } => {
+            assert_eq!((status, message.as_str()), (403, crate::functions::run_policy::CHAT_NO_FILES))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A board as boards:create stores it, with one card whose only part is `part`.
+fn one_part_board(w: &World, s: &Studio, name: &str, part: Value) -> Value {
+    let card = json!({ "id": "c1", "x": 0, "y": 0, "width": { "mode": "hug" }, "height": { "mode": "hug" },
+        "chrome": { "background": true, "border": true, "fill": "white" }, "components": [part], "children": [] });
+    let document = json!({ "id": "b-one", "name": name, "theme": "paper", "links": [], "arrows": [], "cards": [card] });
+    w.ui("boards:create", json!({ "workspaceId": s.ws, "name": name, "board": document.to_string() }))
+}
+
+// A saved part whose id is not a plain value, edited without naming it, is found by where it is.
+#[test]
+fn a_text_edit_finds_the_only_text_part_by_place_whatever_its_id_is() {
+    let (w, s, key) = world("boards-odd-ids");
+    let edit = |board: &Value| {
+        w.ok(&key, BOT, "board_edit", json!({ "id": board, "edits": [{ "op": "text", "card": "c1", "text": "new" }] }))
+    };
+    // An id that is an object, as only a hand-made snapshot has. The answer is the TS one; the op names
+    // the part by that id, which neither side's replay of the stored JSON finds, so the words read back
+    // unchanged on both. The core's own inverse is a noop where TS's is the patch's.
+    let object_id = one_part_board(&w, &s, "Object id", json!({ "id": { "x": 1 }, "kind": "text", "text": "old" }));
+    let done = edit(&object_id);
+    assert_eq!(done["changes"], 1);
+    assert_eq!(done["edits"], json!([{ "op": "text", "card": "c1", "part": { "x": 1 } }]));
+    assert_eq!(seen(&w, &key, &object_id)["cards"][0]["text"], "old");
+    assert_eq!(str_of(&ops(&w, &object_id)[0], "inv"), "{\"type\":\"noop\"}");
+    // No id at all: the op names none, which finds the part on both sides, and the answer has no part.
+    let no_id = one_part_board(&w, &s, "No id", json!({ "kind": "text", "text": "old" }));
+    let done = edit(&no_id);
+    assert_eq!(done["edits"], json!([{ "op": "text", "card": "c1" }]));
+    assert_eq!(seen(&w, &key, &no_id)["cards"][0]["text"], "new");
 }
 
 // ------------------------------------------------------------ refusals no TS test reaches

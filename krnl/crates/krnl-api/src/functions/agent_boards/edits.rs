@@ -162,18 +162,21 @@ fn frame_cards_at(board: &Node, e: &Node, at: &str) -> AppResult<Node> {
     Ok(Node::Array(out))
 }
 
-/// Every part on a card, inside toggles too.
-fn parts_of(card: &Node) -> Vec<&Node> {
-    fn walk<'a>(list: &'a Node, out: &mut Vec<&'a Node>) {
-        for p in list.arr() {
+/// Every part on a card, inside toggles too, with where each one is.
+fn parts_of(card: &Node) -> Vec<PartHit> {
+    fn walk(list: &Node, path: &[String], out: &mut Vec<PartHit>) {
+        for (i, p) in list.arr().iter().enumerate() {
             if p.obj() {
-                out.push(p);
-                walk(p.get("children"), out);
+                let mut here = path.to_vec();
+                here.push(i.to_string());
+                out.push(PartHit { path: here.clone(), cmp: p.clone() });
+                here.push("children".into());
+                walk(p.get("children"), &here, out);
             }
         }
     }
     let mut out = vec![];
-    walk(card.get("components"), &mut out);
+    walk(card.get("components"), &["components".to_owned()], &mut out);
     out
 }
 
@@ -212,9 +215,12 @@ fn part_at(card: &Node, e: &Node, at: &str, kinds: &[&str], what: &str) -> AppRe
         }
         return Ok(hit);
     }
-    let fits: Vec<&Node> = parts_of(card).into_iter().filter(|p| kind_in(p, kinds)).collect();
+    let mut fits: Vec<PartHit> = parts_of(card).into_iter().filter(|p| kind_in(&p.cmp, kinds)).collect();
+    // The one that fits, where it was found. Its op names it by id, and the core's find_part never
+    // matches an id that is an object (only a hand-made snapshot has one), so that op changes nothing
+    // where TS, holding the same object, patches it; strict_eq stays as === is for every other id.
     if fits.len() == 1 {
-        return Ok(part_hit(card, fits[0].get("id"))?.expect("a part just found"));
+        return Ok(fits.remove(0));
     }
     if fits.is_empty() {
         return Err(bad(
@@ -228,7 +234,7 @@ fn part_at(card: &Node, e: &Node, at: &str, kinds: &[&str], what: &str) -> AppRe
             "card {} has {} parts this could be ({}); name one",
             plain(card.get("id")),
             fits.len(),
-            fits.iter().map(|p| plain(p.get("id"))).collect::<Vec<_>>().join(", ")
+            fits.iter().map(|p| plain(p.cmp.get("id"))).collect::<Vec<_>>().join(", ")
         ),
     ))
 }
@@ -330,11 +336,15 @@ fn target_of(inside: Option<&PartHit>) -> Option<Vec<String>> {
 fn op(fields: Vec<(&str, Node)>) -> Node {
     object(fields)
 }
-fn result(op: &str, fields: Vec<(&str, Value)>) -> Value {
+/// An edit's answer. A field that is None (TS `undefined`, a part or frame with no id) is left out, as
+/// JSON leaves it out.
+fn result(op: &str, fields: Vec<(&str, Option<Value>)>) -> Value {
     let mut out = Map::new();
     out.insert("op".into(), Value::String(op.into()));
     for (k, v) in fields {
-        out.insert(k.into(), v);
+        if let Some(v) = v {
+            out.insert(k.into(), v);
+        }
     }
     Value::Object(out)
 }
@@ -372,7 +382,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 ]),
                 Some("Edit text"),
             )?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card))), ("part", id_value(hit.cmp.get("id")))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card)))), ("part", value(hit.cmp.get("id")))]))
         }
         "items" => {
             let card = card_at(board, e, at, "card")?;
@@ -419,7 +429,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 ]),
                 Some("Edit list"),
             )?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card))), ("part", id_value(hit.cmp.get("id")))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card)))), ("part", value(hit.cmp.get("id")))]))
         }
         "tick" => {
             let card = card_at(board, e, at, "card")?;
@@ -476,9 +486,12 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
             let mut done: Vec<bool> = (0..items.len())
                 .map(|i| old.array() && matches!(old.arr().get(i), Some(Node::Scalar(Value::Bool(true)))))
                 .collect();
-            let (card_id, part) = (Value::String(id_of(&card)), id_value(hit.cmp.get("id")));
+            let (card_id, part) = (Some(Value::String(id_of(&card))), value(hit.cmp.get("id")));
             if done[at_item] == want {
-                return Ok(result(name, vec![("card", card_id), ("part", part), ("unchanged", Value::Bool(true))]));
+                return Ok(result(
+                    name,
+                    vec![("card", card_id), ("part", part), ("unchanged", Some(Value::Bool(true)))],
+                ));
             }
             done[at_item] = want;
             let patch = object(vec![
@@ -565,7 +578,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 let targets: Vec<Node> = if has(e, "part") {
                     vec![part_at(&card, e, at, &SIZED, "textSize")?.cmp]
                 } else {
-                    parts_of(&card).into_iter().filter(|p| kind_in(p, &SIZED)).cloned().collect()
+                    parts_of(&card).into_iter().filter(|p| kind_in(&p.cmp, &SIZED)).map(|p| p.cmp).collect()
                 };
                 for p in targets {
                     let now = p.get("textSize").str().filter(|s| matches!(*s, "s" | "l")).unwrap_or("m");
@@ -582,7 +595,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                     }
                 }
             }
-            Ok(result(name, vec![("card", Value::String(id_of(&card)))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card))))]))
         }
         "resize" => {
             let card = card_at(board, e, at, "card")?;
@@ -599,7 +612,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 o.set("height", height.node());
             }
             w.apply(o, None)?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card)))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card))))]))
         }
         "move" => {
             let card = card_at(board, e, at, "card")?;
@@ -615,12 +628,12 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 ]),
                 None,
             )?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card)))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card))))]))
         }
         "delete" => {
             let card = card_at(board, e, at, "card")?;
             w.apply(op(vec![("type", text("deleteCard")), ("cardId", card.get("id").clone())]), None)?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card)))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card))))]))
         }
         "add_part" => {
             let card = card_at(board, e, at, "card")?;
@@ -638,7 +651,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
             let mut part = part_from(&spec, at, &mut lookups, depth)?;
             let found = fill(&lookups)?;
             lookups.link(&mut part, &found);
-            let part_id = id_value(part.get("id"));
+            let part_id = value(part.get("id"));
             let mut o = op(vec![
                 ("type", text("addComponent")),
                 ("cardId", card.get("id").clone()),
@@ -649,7 +662,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
             }
             o.set("component", part);
             w.apply(o, None)?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card))), ("part", part_id)]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card)))), ("part", part_id)]))
         }
         "remove_part" => {
             let card = card_at(board, e, at, "card")?;
@@ -666,7 +679,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 ]),
                 None,
             )?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card))), ("part", id_value(hit.cmp.get("id")))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card)))), ("part", value(hit.cmp.get("id")))]))
         }
         "move_part" => {
             let card = card_at(board, e, at, "card")?;
@@ -701,15 +714,15 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 ]),
                 None,
             )?;
-            Ok(result(name, vec![("card", Value::String(id_of(&card))), ("part", id_value(hit.cmp.get("id")))]))
+            Ok(result(name, vec![("card", Some(Value::String(id_of(&card)))), ("part", value(hit.cmp.get("id")))]))
         }
         "connect" => {
             let from = id_of(&card_at(board, e, at, "from")?);
             let to = id_of(&card_at(board, e, at, "to")?);
             let arrow = w.connect(&from, &to, at)?;
-            let mut out = vec![("arrow", Value::String(arrow.id))];
+            let mut out = vec![("arrow", Some(Value::String(arrow.id)))];
             if arrow.existed {
-                out.push(("existed", Value::Bool(true)));
+                out.push(("existed", Some(Value::Bool(true))));
             }
             Ok(result(name, out))
         }
@@ -745,7 +758,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
             for id in &gone {
                 w.apply(op(vec![("type", text("deleteArrow")), ("arrowId", id.clone())]), None)?;
             }
-            Ok(result(name, vec![("arrows", Value::Array(gone.iter().map(id_value).collect()))]))
+            Ok(result(name, vec![("arrows", Some(Value::Array(gone.iter().map(id_value).collect())))]))
         }
         "board" => {
             // The canvas toolbar's Wrapping and Overlap mode. Overlap off is the board's `push`: cards
@@ -774,7 +787,7 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 op(vec![("type", text("setFrame")), ("frameId", text(&id)), ("frame", frame)]),
                 Some("Frame cards"),
             )?;
-            Ok(result(name, vec![("frame", Value::String(id))]))
+            Ok(result(name, vec![("frame", Some(Value::String(id)))]))
         }
         "edit_frame" => {
             let frame = frame_at(board, e, at)?;
@@ -793,12 +806,12 @@ pub(crate) fn apply_edit(w: &mut BoardWriter, raw: &Node, at: &str, fill: &mut F
                 op(vec![("type", text("setFrame")), ("frameId", frame.get("id").clone()), ("frame", next)]),
                 Some(label),
             )?;
-            Ok(result(name, vec![("frame", id_value(frame.get("id")))]))
+            Ok(result(name, vec![("frame", value(frame.get("id")))]))
         }
         "remove_frame" => {
             let frame = frame_at(board, e, at)?;
             w.apply(op(vec![("type", text("setFrame")), ("frameId", frame.get("id").clone())]), Some("Remove frame"))?;
-            Ok(result(name, vec![("frame", id_value(frame.get("id")))]))
+            Ok(result(name, vec![("frame", value(frame.get("id")))]))
         }
         _ => unreachable!("an edit op checked above"),
     }
