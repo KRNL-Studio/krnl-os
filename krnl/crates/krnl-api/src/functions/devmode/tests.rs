@@ -388,6 +388,13 @@ fn disconnect_rate_limit_and_archive_stop_connections() {
     let f = Fixture::new("dev-disconnect");
     let first = f.connect(&f.priya);
     assert_eq!(f.call(&first, "disconnect", json!({})), json!({"result":null}));
+    let c =
+        f.w.app
+            .store
+            .read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(&first)))]))
+            .unwrap()
+            .unwrap();
+    assert!(c["revokedAt"].is_u64(), "{}", c["revokedAt"]);
     assert_eq!(f.call(&first, "hello", json!({})), signed_out());
     let mut t = first;
     for _ in 0..9 {
@@ -421,6 +428,17 @@ fn oldest_connections_make_way_at_twenty() {
         })
         .unwrap();
     assert_eq!(n, 20);
+    // Clock readings are stored whole, as Date.now() gives them.
+    let old =
+        f.w.app.store.read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!("old-0"))])).unwrap().unwrap();
+    assert!(old["revokedAt"].is_u64(), "{}", old["revokedAt"]);
+    let made =
+        f.w.app
+            .store
+            .read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(&new)))]))
+            .unwrap()
+            .unwrap();
+    assert!(made["expiresAt"].is_u64(), "{}", made["expiresAt"]);
     assert_eq!(f.call(&t, "hello", json!({})), signed_out());
     assert!(f.call(&new, "hello", json!({})).get("result").is_some());
 }
@@ -486,6 +504,11 @@ fn malformed_offsite_and_empty_pins_are_refused() {
 #[test]
 fn browser_names() {
     for (ua,want) in [("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36","Chrome 141 on macOS"),("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1","Safari 18 on iOS"),("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0","Firefox 140 on Windows"),("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0","Edge 141 on Windows"),("curl/8.0","A browser")]{assert_eq!(browser_of(ua),want);}
+}
+// The version is the first `Version/` in the agent, even when a later one is what made it Safari.
+#[test]
+fn a_safari_version_is_the_first_one_named() {
+    assert_eq!(browser_of("Version/1x Version/2.0 Safari"), "Safari 1");
 }
 // TS: hub/convex/devmode.test.ts:382. Nothing left out.
 #[test]
@@ -618,7 +641,7 @@ fn leaving_revokes_dev_mode_connections() {
     assert!(f.call(&s, "hello", json!({})).get("result").is_some());
     let c =
         f.w.app.store.read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(&p)))])).unwrap().unwrap();
-    assert!(c.contains_key("revokedAt"));
+    assert!(c["revokedAt"].is_u64(), "{}", c["revokedAt"]);
 }
 // TS: hub/convex/leave.test.ts:220. Only dev mode is ported; old API keys and MCP sign-ins are left to their units.
 #[test]
@@ -676,7 +699,7 @@ fn frame_pass_refusals_and_budgets() {
     assert_eq!(p, json!({"result":{"member":f.pid,"site":f.site,"origin":APP}}));
     let c =
         f.w.app.store.read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(&t)))])).unwrap().unwrap();
-    assert!(c.contains_key("lastUsedAt"));
+    assert!(c["lastUsedAt"].is_u64(), "{}", c["lastUsedAt"]);
     for _ in 1..30 {
         assert!(f.pass(&t).get("result").is_some());
     }
@@ -706,9 +729,13 @@ fn frame_file_budget_unknown_reads_and_oversize_screenshot() {
         message(&f.file(&t, json!({"shots":[{"storageId":shot,"role":"page"}]}))),
         "Screenshots are PNG, JPEG or WebP, up to 8 MB"
     );
-    for _ in 0..30 {
-        assert!(f.file(&t, json!({})).get("result").is_some());
+    // The refused pin took nothing from the budget: all 30 are still there. Spent here rather than by filing
+    // 30 pins, which on a slow machine take long enough for the bucket to fill again.
+    let mut left = 0;
+    while agent_limits::limit(Limit::DevmodeFile, &f.pid).is_ok() {
+        left += 1;
     }
+    assert_eq!(left, 30);
     let r = f.file(&t, json!({}));
     assert_eq!(message(&r), "Too many pins in a minute. Wait a moment.");
     assert_eq!(r["error"]["code"], "rate_limited");

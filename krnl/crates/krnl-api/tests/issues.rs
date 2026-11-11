@@ -216,7 +216,7 @@ async fn answers_match_todays_backend() {
     assert_eq!(shape(&l.query("github:issueLinks", json!({ "issueId": id })).await), captured(GITHUB_ISSUE_LINKS));
     assert_eq!(shape(&l.query("reviews:list", json!({ "issueId": id })).await), captured(REVIEWS));
     assert_eq!(shape(&l.query("devmode:issuePins", json!({ "issueId": id })).await), captured(PINS));
-    // The former empty stand-in now reads a real pin from the issue.
+    // A pin left on the issue shows on its page, with the site it was left on.
     l.app.store.write(|w| {
         let site = w.insert(Table::Sites, obj(json!({ "workspaceId": workspace, "projectId": project, "name": "App", "origins": ["https://a.test"], "createdBy": me })))?;
         w.insert(Table::Pins, obj(json!({ "workspaceId": workspace, "projectId": project, "siteId": site, "issueId": id, "createdBy": me,

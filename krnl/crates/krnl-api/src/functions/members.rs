@@ -712,7 +712,7 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
         return Ok(());
     }
     let workspace_id = str_of(m, "workspaceId");
-    let revoked_at = now_ms();
+    let now = js_number(now_ms());
     // Each loop takes a batch, and changes every row in it so that the next read no longer finds it.
     loop {
         let theirs = |k: &Doc| set(k, "createdBy") == Some(member_id) && k.get("revoked") != Some(&Value::Bool(true));
@@ -758,8 +758,9 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
             w.patch(Table::RoomCodes, id(c), fields(json!({ "revoked": true })))?;
         }
     }
-    // TS: hub/convex/members.ts:411 MCP revocation is left for its unit.
-    // TS: hub/convex/members.ts:421
+    // TS: hub/convex/members.ts:411 revokes their MCP connections (`mcpGrants` by_userId). The store has the table
+    // but not that index yet; the revocation comes with the rest of the MCP sign-in port.
+    // TS: hub/convex/members.ts:421 their dev mode sign-ins.
     let connections = Index::get(Table::SiteConnections, "by_memberId")?.eq("memberId", member_id);
     loop {
         let sign_ins = for_change(w.walk(&connections, Order::Asc, None)?, 200, |c| !c.contains_key("revokedAt"));
@@ -767,11 +768,10 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
             break;
         }
         for c in sign_ins {
-            w.patch(Table::SiteConnections, id(&c), fields(json!({ "revokedAt": revoked_at })))?;
+            w.patch(Table::SiteConnections, id(&c), fields(json!({ "revokedAt": now })))?;
         }
     }
     // TS: hub/convex/members.ts:430 fails the runs they asked for that have not started.
-    let now = js_number(now_ms());
     loop {
         let queued = w.scan(
             Table::Runs,

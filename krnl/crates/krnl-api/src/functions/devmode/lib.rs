@@ -217,14 +217,15 @@ pub(super) fn pin_issue(input: &Value, pin: &Value, url: &str, route: &str) -> (
 // TS: hub/convex/lib/devmode.ts:163 (browserOf)
 pub(super) fn browser_of(ua: &str) -> String {
     let mut name = "A browser".to_owned();
-    for (p, n) in [
-        (r"Edg/([0-9]+)", "Edge"),
-        (r"Firefox/([0-9]+)", "Firefox"),
-        (r"Chrome/([0-9]+)", "Chrome"),
-        (r"Version/([0-9]+)[0-9.]* .*Safari", "Safari"),
+    // Each pattern says which browser; its version is the first match of the second, as `v(...)` reads it.
+    for (p, version, n) in [
+        (r"Edg/([0-9]+)", r"Edg/([0-9]+)", "Edge"),
+        (r"Firefox/([0-9]+)", r"Firefox/([0-9]+)", "Firefox"),
+        (r"Chrome/([0-9]+)", r"Chrome/([0-9]+)", "Chrome"),
+        (r"Version/([0-9]+)[0-9.]* .*Safari", r"Version/([0-9]+)", "Safari"),
     ] {
-        if let Some(c) = re(p).captures(ua) {
-            name = format!("{n} {}", &c[1]);
+        if re(p).is_match(ua) {
+            name = format!("{n} {}", &re(version).captures(ua).expect("the longer pattern matched")[1]);
             break;
         }
     }

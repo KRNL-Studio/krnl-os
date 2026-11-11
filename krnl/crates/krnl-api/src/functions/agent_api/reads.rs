@@ -980,7 +980,8 @@ pub fn issue(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value
     let shown = try_map(i, |i| {
         let mut o = issue_out(r, &i, &ac)?;
         if let Value::Object(m) = &mut o {
-            // GitHub work follows with its port.
+            // TS: githubOf (repositories and linked GitHub work) adds nothing here: the GitHub port brings its
+            // tables. pinsForAgent adds the issue's dev mode pins and screenshots.
             m.extend(crate::functions::devmode::pins_for_agent(ctx, r, &i)?.as_object().cloned().unwrap());
             if let Some(c) = checklist {
                 m.insert("checklist".into(), c);

@@ -327,8 +327,16 @@ pub(crate) static CASCADE: &[Entry] = &[
     },
     // TS: lib/purge.ts:259-266. Sites and pins export as workspace rows; connections are secrets only.
     Entry { table: Table::Sites, parents: &[under!(Projects, "by_projectId", "projectId")], ..ENTRY },
-    Entry { table: Table::SiteConnections, parents: &[under!(Sites, "by_siteId_and_memberId", "siteId")], ..ENTRY },
-    Entry { table: Table::Pins, parents: &[under!(Issues, "by_issueId", "issueId"), under!(Sites, "by_siteId_and_route", "siteId")], ..ENTRY },
+    Entry {
+        table: Table::SiteConnections,
+        parents: &[under!(Sites, "by_siteId_and_memberId", "siteId")],
+        ..ENTRY
+    },
+    Entry {
+        table: Table::Pins,
+        parents: &[under!(Issues, "by_issueId", "issueId"), under!(Sites, "by_siteId_and_route", "siteId")],
+        ..ENTRY
+    },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
     // database template).
     Entry {
@@ -363,7 +371,13 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[in_workspace!("by_workspaceId"), under!(Docs, "by_docId", "docId")],
         ..ENTRY
     },
-    Entry { table: Table::IssueMedia, parents: &[under!(Issues, "by_issueId", "issueId")], files: &["storageId"], ..ENTRY },
+    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins. After docMedia, in MEDIA_TABLES' order.
+    Entry {
+        table: Table::IssueMedia,
+        files: &["storageId"],
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
     // Databases.
     Entry {
         table: Table::Databases,

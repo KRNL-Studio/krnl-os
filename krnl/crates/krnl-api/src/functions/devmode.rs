@@ -1,4 +1,9 @@
-//! hub/convex/devmode.ts: sites, browser approval and frame calls. HTTP routes follow separately.
+//! hub/convex/devmode.ts: sites, browser approval and frame calls.
+//!
+//! The frame's own routes (`/api/devmode/frame`, `/api/devmode/call`, `/.well-known/devmode-jwks.json`)
+//! are not mounted in the core yet, and stay off in the desktop app for now. Their functions
+//! (`frame_site`, `frame_read`, `frame_pass`, `frame_write`) are here, internal as in the TS, for
+//! those routes to call.
 mod lib;
 mod pass;
 #[cfg(test)]
@@ -13,8 +18,8 @@ use super::js::{js_number, js_number_text, js_trim, truthy};
 use super::keys::{new_secret, sha256};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, decider_for, is_admin, live_project, member_of, require_member, take, unique, visible_folder, Decision,
-    Feature, Level, Place,
+    access, decider_for, is_admin, live_project, member_of, require_member, seen_member, take, unique, visible_folder,
+    Decision, Feature, Level, Place,
 };
 use crate::rpc::{Ctx, Reply};
 use crate::storage::{self, UploadGrant};
@@ -49,8 +54,13 @@ fn id(d: &Doc) -> &str {
 fn opt<'a>(d: &'a Doc, k: &str) -> Option<&'a str> {
     d.get(k).and_then(Value::as_str)
 }
+/// A reply built from no row: a constant, or what this server is configured with.
 fn shown(v: Value) -> Reply {
     Ok(Visible::<Value>::empty().map(|_| v))
+}
+/// A reply about rows the member was just let see, shown to that member.
+fn shown_to(me: Visible<Doc>, v: Value) -> Reply {
+    Ok(me.map(|_| v))
 }
 fn live(d: &Doc) -> bool {
     !truthy(d.get("archived"))
@@ -89,7 +99,14 @@ struct ConnectArgs {
 fn sites(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let ProjectArgs { project_id: project } = args(a)?;
     id_arg(&project, Table::Projects, "projectId")?;
-    shown(sites_for(ctx, r, &project, None)?)
+    let out = sites_for(ctx, r, &project, None)?;
+    let Some(ws) = r.get(Table::Projects, &project)?.map(|p| str_of(&p, "workspaceId").to_owned()) else {
+        return shown(out);
+    };
+    match seen_member(ctx, r, &ws)? {
+        Some((_, me)) => shown_to(me, out),
+        None => shown(out),
+    }
 }
 // TS: hub/convex/devmode.ts:86 (sitesFor)
 pub(crate) fn sites_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<Value> {
@@ -256,11 +273,14 @@ fn connect_info(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let Some((site, origin)) = site.zip(origin).filter(|(s, o)| live(s) && origins_contain(s, o)) else {
         return shown(Value::Null);
     };
-    let me = member_of(ctx, r, str_of(&site, "workspaceId"))?;
+    let me = seen_member(ctx, r, str_of(&site, "workspaceId"))?;
     let project = r.get(Table::Projects, str_of(&site, "projectId"))?;
-    let Some((me, project)) = me.zip(project) else { return shown(Value::Null) };
-    shown(
-        json!({"siteId":id(&site),"site":site["name"],"project":project["name"],"origin":origin,"allowed":access(ctx,r,&me).can(&Place::of(&site),Feature::Issues,Level::Edit)?,"member":me["name"]}),
+    let Some(((_, me), project)) = me.zip(project) else { return shown(Value::Null) };
+    let allowed = access(ctx, r, me.get()).can(&Place::of(&site), Feature::Issues, Level::Edit)?;
+    let member = me.get()["name"].clone();
+    shown_to(
+        me,
+        json!({"siteId":id(&site),"site":site["name"],"project":project["name"],"origin":origin,"allowed":allowed,"member":member}),
     )
 }
 // TS: hub/convex/devmode.ts:265 (connect)
@@ -292,10 +312,10 @@ fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             .take(CONNECTIONS_PER_SITE * 2)
             .collect();
         for old in live.iter().take(live.len().saturating_sub(CONNECTIONS_PER_SITE - 1)) {
-            w.patch(Table::SiteConnections, id(old), fields(json!({"revokedAt":now_ms()})))?;
+            w.patch(Table::SiteConnections, id(old), fields(json!({"revokedAt":js_number(now_ms())})))?;
         }
         let token = new_secret("krnl_dev_");
-        w.insert(Table::SiteConnections,fields(json!({"workspaceId":site["workspaceId"],"siteId":sid,"memberId":id(&me),"origin":origin,"tokenHash":sha256(&token),"expiresAt":now_ms()+CONNECTION_DAYS*24.0*60.0*60000.0})))?;
+        w.insert(Table::SiteConnections,fields(json!({"workspaceId":site["workspaceId"],"siteId":sid,"memberId":id(&me),"origin":origin,"tokenHash":sha256(&token),"expiresAt":js_number(now_ms()+CONNECTION_DAYS*24.0*60.0*60000.0)})))?;
         Ok(json!(token))
     })();
     if result.is_err() {
@@ -303,8 +323,11 @@ fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     result
 }
-// TS: hub/convex/devmode.ts:305 (frameSite). Used by the HTTP unit next.
-#[allow(dead_code)]
+// TS: hub/convex/devmode.ts:305 (frameSite)
+#[allow(
+    dead_code,
+    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
+)]
 pub(crate) fn frame_site(r: &Read, site_id: &str) -> AppResult<Value> {
     let site = if is_id_of(site_id, Table::Sites) { r.get(Table::Sites, site_id)? } else { None };
     Ok(site.filter(live).map(|s| json!({"id":id(&s),"name":s["name"],"origins":s["origins"]})).unwrap_or(Value::Null))
@@ -319,7 +342,10 @@ fn unknown() -> Value {
     json!({"error":{"code":"bad_request","message":"Unknown action"}})
 }
 // TS: hub/convex/devmode.ts:316 (caller)
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
+)]
 fn caller(ctx: &Ctx, r: &Read, hash: &str, origin: &str, need: Level) -> AppResult<Option<(Doc, Doc, Doc)>> {
     let c = unique(r, Table::SiteConnections, &[("tokenHash", json!(hash))])?;
     let Some(c) = c.filter(|c| {
@@ -342,7 +368,10 @@ fn caller(ctx: &Ctx, r: &Read, hash: &str, origin: &str, need: Level) -> AppResu
     Ok(Some((c, site, me)))
 }
 // TS: hub/convex/devmode.ts:334 (frameRead)
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
+)]
 pub(crate) fn frame_read(ctx: &Ctx, r: &Read, hash: &str, origin: &str, action: &str, a: &Value) -> AppResult<Value> {
     let Some((_, site, me)) = caller(ctx, r, hash, origin, Level::View)? else { return Ok(signed_out()) };
     let Some(project) = r.get(Table::Projects, str_of(&site, "projectId"))? else { return Ok(signed_out()) };
@@ -386,7 +415,10 @@ pub(crate) fn frame_read(ctx: &Ctx, r: &Read, hash: &str, origin: &str, action: 
     Ok(unknown())
 }
 // TS: hub/convex/devmode.ts:403 (framePass)
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
+)]
 pub(crate) fn frame_pass(ctx: &Ctx, w: &Write, hash: &str, origin: &str) -> AppResult<Value> {
     let Some((c, site, me)) = caller(ctx, w, hash, origin, Level::View)? else { return Ok(signed_out()) };
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
@@ -397,20 +429,23 @@ pub(crate) fn frame_pass(ctx: &Ctx, w: &Write, hash: &str, origin: &str) -> AppR
             json!({"error":{"code":"rate_limited","message":"Too many passes in a minute. Wait a moment."},"retryAfter":retry}),
         );
     }
-    if let Err(e) = w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":now_ms()}))) {
+    if let Err(e) = w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now_ms())}))) {
         agent_limits::give_back(Limit::DevmodePass, id(&me));
         return Err(e.into());
     }
     Ok(json!({"result":{"member":id(&me),"site":id(&site),"origin":c["origin"]}}))
 }
 // TS: hub/convex/devmode.ts:432 (frameWrite)
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the frame routes (/api/devmode/frame, /api/devmode/call) are its callers, not mounted yet"
+)]
 pub(crate) fn frame_write(ctx: &Ctx, w: &Write, hash: &str, origin: &str, action: &str, a: &Value) -> AppResult<Value> {
     if action == "disconnect" {
         if let Some(c) =
             unique(w, Table::SiteConnections, &[("tokenHash", json!(hash))])?.filter(|c| !truthy(c.get("revokedAt")))
         {
-            w.patch(Table::SiteConnections, id(&c), fields(json!({"revokedAt":now_ms()})))?;
+            w.patch(Table::SiteConnections, id(&c), fields(json!({"revokedAt":js_number(now_ms())})))?;
         }
         return Ok(json!({"result":null}));
     }
@@ -421,7 +456,7 @@ pub(crate) fn frame_write(ctx: &Ctx, w: &Write, hash: &str, origin: &str, action
             signed_out()
         });
     };
-    w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":now_ms()})))?;
+    w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now_ms())})))?;
     if action == "upload" {
         return Ok(
             json!({"result":storage::mint_upload_url(ctx.app,&UploadGrant{target:id(&site).into(),owner:id(&me).into(),workspace:str_of(&site,"workspaceId").into()})}),
@@ -555,14 +590,14 @@ fn issue_pins(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&iid, Table::Issues, "issueId")?;
     let empty = || json!({"pins":[],"shots":[]});
     let Some(issue) = r.get(Table::Issues, &iid)? else { return shown(empty()) };
-    let Some(me) = member_of(ctx, r, str_of(&issue, "workspaceId"))? else { return shown(empty()) };
-    if !access(ctx, r, &me).can(&Place::of(&issue), Feature::Issues, Level::View)? {
+    let Some((_, me)) = seen_member(ctx, r, str_of(&issue, "workspaceId"))? else { return shown(empty()) };
+    if !access(ctx, r, me.get()).can(&Place::of(&issue), Feature::Issues, Level::View)? {
         return shown(empty());
     }
-    shown(pins_of(ctx, r, &issue)?)
+    shown_to(me, pins_of(ctx, r, &issue)?)
 }
 // TS: hub/convex/devmode.ts:613 (pinsOf)
-pub(crate) fn pins_of(ctx: &Ctx, r: &Read, issue: &Doc) -> AppResult<Value> {
+fn pins_of(ctx: &Ctx, r: &Read, issue: &Doc) -> AppResult<Value> {
     let rows = take(r.scan(Table::Pins, &[("issueId", json!(id(issue)))], Order::Asc, None)?, 20, |_| true);
     let mut pins = Vec::new();
     for p in rows {

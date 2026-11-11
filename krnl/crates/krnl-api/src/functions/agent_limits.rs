@@ -22,6 +22,8 @@ pub enum Limit {
     AgentWrite,
     /// A runner asks for work when its live subscription says there is some, plus a heartbeat.
     RunnerPoll,
+    /// Dev mode's own budgets, per member (TS: devmode.ts:51): pins filed, browsers connected and
+    /// passes for the app's dev mode.
     DevmodeFile,
     DevmodeConnect,
     DevmodePass,
