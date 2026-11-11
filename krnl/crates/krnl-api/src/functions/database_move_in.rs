@@ -18,7 +18,7 @@
 //! move in with it, and so do forms kept before the core had their table, whose database moved in before
 //! them (`kept_forms`).
 
-use krnl_core::{table_number_of, AppResult, Table};
+use krnl_core::{id::is_id_of, table_number_of, AppResult, Table};
 use krnl_store::rusqlite::{params, ToSql};
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
@@ -187,7 +187,8 @@ fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
 /// Forms an import kept while the core had no table for them, whose database is here already: they move in
 /// now, as they would have with it. One whose database is neither here nor kept has lost it (deleted for
 /// good since), and goes with it, as a purge of the database would have taken it (TS: hub/convex/lib/purge.ts:388).
-/// One whose database is kept moves in with that database instead.
+/// One whose database is kept moves in with that database instead. A form is taken for an orphan only when
+/// its own id and its database's are ids of those tables.
 fn kept_forms(w: &Write) -> AppResult<()> {
     let forms = kept(
         w,
@@ -202,6 +203,12 @@ fn kept_forms(w: &Write) -> AppResult<()> {
                 same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
                     && own_actor(w, &id, &doc)?
                     && move_one(w, Table::DatabaseForms, &id, created, &doc)?
+            }
+            // Only a form and a database the ids say they are can be known an orphan: anything else is
+            // not this pass's to judge, and stays.
+            None if !is_id_of(&id, Table::DatabaseForms) || !is_id_of(database_id, Table::Databases) => {
+                tracing::warn!(id, "Kept form or its database has an id of another table");
+                false
             }
             None => {
                 let kept_database: i64 = w

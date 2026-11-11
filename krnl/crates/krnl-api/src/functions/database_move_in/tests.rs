@@ -671,3 +671,23 @@ fn a_kept_form_without_a_workspace_stays_kept() {
     run(&w, json!({}));
     assert_eq!(still_kept(&w), vec![format!("databaseForms {form}")]);
 }
+
+/// A kept form is taken for an orphan, and goes, only when its own id is a form's and its database's a
+/// database's: one with an id of another table, or naming a database by what is not a database id, stays.
+#[test]
+fn only_a_kept_form_known_to_be_an_orphan_goes() {
+    let w = World::new("database-move-in-form-orphans");
+    let actor = form_actor(&w, &w.ws, "Contact");
+    let orphan = new_id(Table::DatabaseForms);
+    let other_table = new_id(Table::DatabaseViews);
+    let (not_an_id, a_row) = (new_id(Table::DatabaseForms), new_id(Table::DatabaseForms));
+    kept_form(&w, &orphan, 2.0, &new_id(Table::Databases), &actor);
+    kept_form(&w, &other_table, 3.0, &new_id(Table::Databases), &actor);
+    kept_form(&w, &not_an_id, 4.0, "not-a-database", &actor);
+    kept_form(&w, &a_row, 5.0, &new_id(Table::DatabaseRows), &actor);
+    run(&w, json!({}));
+    let mut expected: Vec<String> =
+        [&other_table, &not_an_id, &a_row].iter().map(|id| format!("databaseForms {id}")).collect();
+    expected.sort();
+    assert_eq!(still_kept(&w), expected);
+}
