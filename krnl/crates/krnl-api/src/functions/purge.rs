@@ -861,8 +861,8 @@ fn kept_rows_sql(field: &str) -> String {
     format!(
         "select rowid, id, {}, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5
          order by rowid limit ?4",
-        kept_field("storageId"),
-        kept_field(HELD),
+        kept_text("storageId"),
+        kept_text(HELD),
         kept_field(field)
     )
 }
@@ -871,9 +871,21 @@ fn kept_rows_sql(field: &str) -> String {
 /// page, the tests check).
 const HELD: &str = "pageId";
 
+/// A claim or hold names something only by a JSON text. `json_extract` also returns arrays and objects as text.
+fn kept_text(field: &str) -> String {
+    format!(
+        "case when json_valid(doc) then case when json_type(doc, '$.{field}') = 'text'
+         then json_extract(doc, '$.{field}') end end"
+    )
+}
+
 /// The query for whether a kept media row (`?1` to `?3`), of any workspace, still claims file `?4`.
 fn kept_claim_sql() -> String {
-    format!("select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and {} = ?4)", kept_field("storageId"))
+    format!(
+        "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and {} = ?4 and {} = ?4)",
+        kept_field("storageId"),
+        kept_text("storageId")
+    )
 }
 
 /// Whether a media row krnl-import kept aside, in any workspace, claims the file. TS: lib/media.ts:12 claimsOf,
@@ -942,7 +954,15 @@ fn kept_rows(
                     _ => None,
                 })
             };
-            Ok(Kept { rowid: row.get(0)?, table, id: row.get(1)?, file: text(2)?, page: text(3)?, edge: 0, after: 0 })
+            Ok(Kept {
+                rowid: row.get(0)?,
+                table,
+                id: row.get(1)?,
+                file: if super::files_access::MEDIA_TABLES.contains(&table) { text(2)? } else { None },
+                page: text(3)?,
+                edge: 0,
+                after: 0,
+            })
         })
         .map_err(anyhow::Error::from)?;
     Ok(found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)

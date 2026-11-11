@@ -1375,6 +1375,80 @@ fn kept_rows_are_found_through_their_fields_indexes() {
     assert!(plans[2].contains("USING INDEX importedRows_by_id"), "{}", plans[2]);
 }
 
+// Only JSON text fields claim files or hold pages, including when checking other kept claims on a file.
+// A non-media row's storageId is ignored in its cost as well as in the sweep and census.
+#[test]
+fn kept_claims_and_holds_require_text_and_only_media_claim_files() {
+    let w = World::new("purge-kept-text");
+    w.app
+        .store
+        .write(|tx| {
+            for value in [json!([]), json!({}), json!(42), json!(true), Value::Null] {
+                tx.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'docMedia', 1, ?2, ?3)",
+                    params![
+                        krnl_core::new_id(Table::DocMedia),
+                        json!({ "docId": "page", "storageId": value, "pageId": value }).to_string(),
+                        w.ws
+                    ],
+                )?;
+            }
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId)
+                 values ('invalid', 'docMedia', 1, '{', ?1)",
+                [&w.ws],
+            )?;
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId)
+                 values ('repo', 'githubRepos', 1, ?1, ?2)",
+                params![json!({ "projectId": "project", "storageId": "file" }).to_string(), w.ws],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    w.app
+        .store
+        .read(|r| {
+            let rows = kept_rows(r, ("docMedia", "docId"), &w.ws, "page", 0, 10)?;
+            assert_eq!(rows.len(), 5);
+            for row in rows {
+                assert!(row.file.is_none() && row.page.is_none());
+                assert_eq!(row.cost(), 1);
+            }
+            let rows = kept_rows(r, ("githubRepos", "projectId"), &w.ws, "project", 0, 10)?;
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].file.is_none());
+            assert_eq!(rows[0].cost(), 1);
+            for file in ["[]", "{}", "42", "true", "file"] {
+                assert!(!kept_claim(r, file)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values ('text', 'docMedia', 1, ?1, ?2)",
+                params![json!({ "docId": "page", "storageId": "[]", "pageId": "held" }).to_string(), w.ws],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    w.app
+        .store
+        .read(|r| {
+            assert!(kept_claim(r, "[]")?);
+            let rows = kept_rows(r, ("docMedia", "docId"), &w.ws, "page", 0, 10)?;
+            let text = rows.iter().find(|row| row.id == "text").unwrap();
+            assert_eq!(text.file.as_deref(), Some("[]"));
+            assert_eq!(text.page.as_deref(), Some("held"));
+            assert_eq!(text.cost(), 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
 // A kept table with no number is never a parent of kept rows, so taking its rows unchecked takes no one else's.
 #[test]
 fn nothing_kept_hangs_under_a_table_with_no_number() {

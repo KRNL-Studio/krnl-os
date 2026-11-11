@@ -1184,6 +1184,48 @@ fn a_project_goes_for_good_with_its_kept_repository_and_the_feeds_under_it() {
     assert_eq!(x.kept_ids(), (names(&["feed-3", "repo-2"]), Vec::new()));
 }
 
+// A field named storageId on a kept row outside the media tables claims no file.
+#[test]
+fn a_kept_repository_goes_with_its_project_without_taking_a_file_it_names() {
+    let x = Fx::new("df-kept-repo-file");
+    x.archive_project(&x.vale);
+    let ws = x.s.ws.as_str();
+    x.keep(ws, &[("repo", "githubRepos", json!({ "workspaceId": ws, "projectId": x.vale, "storageId": "unclaimed" }))]);
+    x.keep_files(ws, &names(&["unclaimed"]));
+
+    let preview = x.what_goes(&x.rohit, "project", &x.vale);
+    assert!(goes(&preview).contains(&json!({ "count": 1, "words": "GitHub repository link" })), "{preview}");
+    assert_eq!(preview["files"], 0);
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Projects, &x.vale));
+    assert_eq!(x.kept_ids(), (names(&["unclaimed"]), names(&["unclaimed"])));
+}
+
+// SQLite returns arrays and objects as text, but neither names a file even when its printed form is a file id.
+#[test]
+fn kept_media_with_array_or_object_storage_ids_go_without_claiming_files() {
+    let x = Fx::new("df-kept-json-files");
+    let page = x.doc(&x.rohit, "Pictures", None);
+    let ws = x.s.ws.as_str();
+    x.keep(
+        ws,
+        &[
+            ("array", "docMedia", json!({ "workspaceId": ws, "docId": page, "storageId": [] })),
+            ("object", "docMedia", json!({ "workspaceId": ws, "docId": page, "storageId": {} })),
+        ],
+    );
+    x.keep_files(ws, &names(&["[]", "{}"]));
+
+    let preview = x.what_goes(&x.rohit, "doc", &page);
+    assert_eq!(other_records(&preview), 2, "{preview}");
+    assert_eq!(preview["files"], 0);
+    x.remove(&x.rohit, "doc", &page, "Pictures").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Docs, &page));
+    assert_eq!(x.kept_ids(), (names(&["[]", "{}"]), names(&["[]", "{}"])));
+}
+
 // TS: hub/convex/lib/purge.ts:650 pass, its batch: kept rows and their files count against the same call's worth as
 // live ones. An issue with live activity and more kept screenshots than one call takes is not done after it: that
 // call removed at most PURGE_BATCH rows and files, live and kept together, and the next steps take the rest.
