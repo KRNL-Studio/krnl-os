@@ -13,16 +13,18 @@ pub enum Scope {
     Chat,
     Issues,
     Docs,
+    Boards,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Scope::Workspace, Scope::Chat, Scope::Issues, Scope::Docs];
+    pub const ALL: [Scope; 5] = [Scope::Workspace, Scope::Chat, Scope::Issues, Scope::Docs, Scope::Boards];
 
     /// The scope a table's rows sync in, or None for a table sync never sends: a device's own
     /// records (its API keys, errors, live sessions, scheduled work, agent status). A new table
     /// fails to build here until someone decides which it is.
     pub fn of(table: Table) -> Option<Scope> {
         match table {
+            Table::Boards | Table::BoardOps | Table::BoardMedia => Some(Scope::Boards),
             Table::Issues
             | Table::Reviews
             | Table::IssueActivity
@@ -115,5 +117,15 @@ mod tests {
             assert_eq!(Scope::of(table), None, "{}", table.name());
         }
         assert_eq!(Scope::of(Table::DeviceSignIns), None);
+    }
+    #[test]
+    fn boards_changes_and_media_share_the_board_scope() {
+        for table in [Table::Boards, Table::BoardOps, Table::BoardMedia] {
+            assert_eq!(Scope::of(table), Some(Scope::Boards));
+        }
+        assert!(Scope::ALL.contains(&Scope::Boards));
+        // New scopes append to the wire enum, so existing streams keep their numbers.
+        assert_eq!(Scope::Docs.stream(), vec![3]);
+        assert_eq!(Scope::Boards.stream(), vec![4]);
     }
 }

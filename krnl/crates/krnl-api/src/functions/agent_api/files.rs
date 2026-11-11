@@ -181,8 +181,8 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
             }
             str_of(&doc_for(ctx, w, me, &args, false)?.into_inner(), "_id").to_owned()
         }
-        // TS boardFor(ctx, me, {id, project}, 'view'), once the boards unit ports it.
-        ItemKind::Board => unported!("folders:file for a board (no Boards table yet)"),
+        // TS boardFor(ctx, me, {id, project}, 'view'), which comes with the agent board actions.
+        ItemKind::Board => unported!("file for a board (the agent board actions are not ported yet)"),
         ItemKind::Database => {
             if !is_id_of(reference, Table::Databases) {
                 return Err(AppError::app("not_found", "No such database"));

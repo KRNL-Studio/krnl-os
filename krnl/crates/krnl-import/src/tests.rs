@@ -59,7 +59,7 @@ struct Sample {
     ended_run: String,
     open_run: String,
     key: String,
-    board: String,
+    repo: String,
     file: String,
     lines: Vec<Value>,
 }
@@ -71,7 +71,7 @@ const BEA_MEMBER: usize = 4;
 const PROJECT: usize = 5;
 const ISSUE: usize = 6;
 const ENDED_RUN: usize = 7;
-const BOARD_ROW: usize = 9;
+const REPO_ROW: usize = 9;
 const ME_USER: usize = 10;
 const BEA_USER: usize = 11;
 const STORAGE: usize = 12;
@@ -96,10 +96,10 @@ fn sample_of(me: String, bea: String) -> Sample {
     let ws = new_id(Table::Workspaces);
     let (project, issue) = (new_id(Table::Projects), new_id(Table::Issues));
     let (ended_run, open_run, key) = (new_id(Table::Runs), new_id(Table::Runs), new_id(Table::ApiKeys));
-    let (board, file) = (other_id("jd7"), other_id("kg2"));
+    let (repo, file) = (other_id("jd7"), other_id("kg2"));
     let bytes = b"hello";
     let digest = b64(&Sha256::digest(bytes));
-    let tables = ["workspaces", "apiKeys", "members", "projects", "issues", "runs", "boards", "users", "_storage"];
+    let tables = ["workspaces", "apiKeys", "members", "projects", "issues", "runs", "githubRepos", "users", "_storage"];
     let lines = vec![
         json!({ "kind": "header", "format": FORMAT, "version": 1, "exportedAt": EXPORTED, "workspace": { "id": ws, "name": "Verify" }, "tables": tables }),
         row("workspaces", &ws, 1793927223251.0, json!({ "name": "Verify", "slug": "verify" })),
@@ -135,7 +135,7 @@ fn sample_of(me: String, bea: String) -> Sample {
             json!({ "workspaceId": ws, "status": "done", "endedAt": 1793927225000.0_f64 }),
         ),
         row("runs", &open_run, 1793927224100.0, json!({ "workspaceId": ws, "status": "queued" })),
-        row("boards", &board, 1793927224200.0, json!({ "workspaceId": ws, "name": "Launch map" })),
+        row("githubRepos", &repo, 1793927224200.0, json!({ "workspaceId": ws, "name": "krnl-os" })),
         row("users", &me, 1793927223250.0, json!({ "name": "Verify Owner", "email": "Verify@Atlas.test" })),
         row("users", &bea, 1793927223260.0, json!({ "name": "Bea", "email": "bea@atlas.test" })),
         row(
@@ -148,7 +148,7 @@ fn sample_of(me: String, bea: String) -> Sample {
         json!({ "kind": "bytes", "id": file, "at": 0, "data": b64(&bytes[..3]) }),
         json!({ "kind": "bytes", "id": file, "at": 3, "data": b64(&bytes[3..]) }),
     ];
-    let mut s = Sample { ws, me, bea, project, issue, ended_run, open_run, key, board, file, lines };
+    let mut s = Sample { ws, me, bea, project, issue, ended_run, open_run, key, repo, file, lines };
     s.lines.push(footer(&s.lines));
     s
 }
@@ -252,7 +252,7 @@ fn a_workspace_moves_in_with_every_row_accounted_for() {
     let want: BTreeMap<String, Count> = [
         ("_storage", count(1, 0, 1)),
         ("apiKeys", count(1, 0, 1)),
-        ("boards", count(1, 0, 1)),
+        ("githubRepos", count(1, 0, 1)),
         ("issues", count(1, 1, 0)),
         ("members", count(2, 2, 0)),
         ("projects", count(1, 1, 0)),
@@ -294,14 +294,14 @@ fn a_workspace_moves_in_with_every_row_accounted_for() {
             let mut want = [
                 format!("_storage {}", s.file),
                 format!("apiKeys {}", s.key),
-                format!("boards {}", s.board),
+                format!("githubRepos {}", s.repo),
                 format!("runs {}", s.open_run),
             ];
             want.sort();
             assert_eq!(kept, want.join(", "));
-            let board: String =
-                r.conn().query_row("select doc from importedRows where id = ?1", [&s.board], |row| row.get(0))?;
-            assert_eq!(serde_json::from_str::<Value>(&board)?, json!({ "workspaceId": s.ws, "name": "Launch map" }));
+            let repo: String =
+                r.conn().query_row("select doc from importedRows where id = ?1", [&s.repo], |row| row.get(0))?;
+            assert_eq!(serde_json::from_str::<Value>(&repo)?, json!({ "workspaceId": s.ws, "name": "krnl-os" }));
             let (content, sha): (Vec<u8>, String) =
                 r.conn().query_row("select content, sha256 from importedFiles where id = ?1", [&s.file], |row| {
                     Ok((row.get(0)?, row.get(1)?))
@@ -366,15 +366,15 @@ fn another_workspaces_rows_are_out_of_reach() {
             b.edited(|l| l[ISSUE]["doc"]["links"] = json!([{ "runs": [a.ended_run] }])),
             "which is in this database already and not in the file",
         ),
-        ("A's board, kept aside", b.edited(|l| l[BOARD_ROW]["id"] = json!(a.board)), "is in this database already"),
+        ("A's repository, kept aside", b.edited(|l| l[REPO_ROW]["id"] = json!(a.repo)), "is in this database already"),
         (
             "a project saying it is A's",
             b.edited(|l| l[PROJECT]["doc"]["workspaceId"] = json!(a.ws)),
             "is not of workspace",
         ),
         (
-            "a board saying it is A's",
-            b.edited(|l| l[BOARD_ROW]["doc"]["workspaceId"] = json!(a.ws)),
+            "a repository saying it is A's",
+            b.edited(|l| l[REPO_ROW]["doc"]["workspaceId"] = json!(a.ws)),
             "is not of workspace",
         ),
         (
@@ -530,8 +530,8 @@ fn a_file_that_does_not_add_up_changes_nothing() {
         (
             "a field the header says was removed",
             edit(&|l| {
-                l[0]["removed"] = json!([{ "table": "boards", "fields": ["secret"] }]);
-                l[BOARD_ROW]["doc"]["secret"] = json!("x");
+                l[0]["removed"] = json!([{ "table": "githubRepos", "fields": ["secret"] }]);
+                l[REPO_ROW]["doc"]["secret"] = json!("x");
             }),
             "has secret, which an export never carries",
         ),
@@ -872,7 +872,7 @@ fn a_row_kept_aside_that_names_the_earlier_account_stops_the_import() {
     let store = t.store();
     let token = format!("local|{}", store.device());
     let earlier = earlier_account(&store, &token);
-    let lines = s.edited(|l| l[BOARD_ROW]["doc"]["ownerId"] = json!(earlier));
+    let lines = s.edited(|l| l[REPO_ROW]["doc"]["ownerId"] = json!(earlier));
     let e = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
     assert!(format!("{e:#}").contains("1 importedRows name it"), "{e:#}");
     assert_eq!(sql_count(&store, "select count(*) from importedRows"), 0);
@@ -989,7 +989,9 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
     let with = |rows: Vec<Value>| {
         s.edited(|l| {
             let tables = l[0]["tables"].as_array_mut().unwrap();
-            tables.extend(["issueDescriptions", "issueActivity", "boardOps", "channels", "messages"].map(|t| json!(t)));
+            tables.extend(
+                ["issueDescriptions", "issueActivity", "releaseFeeds", "channels", "messages"].map(|t| json!(t)),
+            );
             l.extend(rows);
         })
     };
@@ -998,7 +1000,7 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
         row("issueDescriptions", &new_id(Table::IssueDescriptions), 1793927224400.0, fields)
     };
     let activity = |fields: Value| row("issueActivity", &new_id(Table::IssueActivity), 1793927224450.0, fields);
-    let op = |fields: Value| row("boardOps", &other_id("kh3"), 1793927224460.0, fields);
+    let feed = |fields: Value| row("releaseFeeds", &other_id("kh3"), 1793927224460.0, fields);
     let channel = new_id(Table::Channels);
     let in_channel = row("channels", &channel, 1793927224470.0, json!({ "workspaceId": s.ws, "name": "general" }));
     let reply = |root: &str| {
@@ -1026,11 +1028,15 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
             "names no workspace and no parent",
         ),
         (
-            "a board op of a board it does not hold, kept aside",
-            with(vec![op(json!({ "boardId": other_id("jd7"), "seq": 1 }))]),
+            "a feed of a repository it does not hold, kept aside",
+            with(vec![feed(json!({ "githubRepoId": other_id("jd7"), "seq": 1 }))]),
             "which is not in the export of Verify",
         ),
-        ("a board op of no board, kept aside", with(vec![op(json!({ "seq": 1 }))]), "names no workspace and no parent"),
+        (
+            "a feed of no repository, kept aside",
+            with(vec![feed(json!({ "seq": 1 }))]),
+            "names no workspace and no parent",
+        ),
         (
             "a run of an issue it does not hold",
             s.edited(|l| l[ENDED_RUN]["doc"]["issueId"] = json!(elsewhere)),
@@ -1076,12 +1082,12 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
         assert!(format!("{e:#}").contains(says), "{what}: {e:#}");
         assert_eq!((ops(&store), sql_count(&store, "select count(*) from importedRows")), (0, 0), "{what}");
     }
-    // The same rows of the file's own issue, board and thread move in, wherever their parent is in the file.
+    // The same rows of the file's own issue, repository and thread move in, wherever their parent is in the file.
     let root = new_id(Table::Messages);
     let lines = with(vec![
         description(&s.issue),
         activity(json!({ "issueId": s.issue, "authorId": bea, "kind": "comment", "body": "Booked" })),
-        op(json!({ "boardId": s.board, "seq": 1 })),
+        feed(json!({ "githubRepoId": s.repo, "seq": 1 })),
         reply(&root),
         in_channel.clone(),
         row("messages", &root, 1793927224475.0, json!({ "workspaceId": s.ws, "channelId": channel, "body": "Venue?" })),
@@ -1089,7 +1095,7 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
     let t = Temp::new("parents-ok");
     let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
     assert_eq!(
-        ["issueDescriptions", "issueActivity", "boardOps", "messages"].map(|t| report.tables[t]),
+        ["issueDescriptions", "issueActivity", "releaseFeeds", "messages"].map(|t| report.tables[t]),
         [count(1, 1, 0), count(1, 1, 0), count(1, 0, 1), count(2, 2, 0)]
     );
     let early = s.edited(|l| {
@@ -1358,6 +1364,57 @@ fn database_templates_import_into_their_table_not_imported_rows() {
             let kept: i64 =
                 r.conn().query_row("select count(*) from importedRows where id = ?1", [&template], |r| r.get(0))?;
             assert_eq!(kept, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A board and its operations land in their tables. Its media waits beside the file it claims, as a page's
+/// does, until both move into storage together (KOB-181).
+#[test]
+fn a_board_moves_in_with_its_ops_and_its_media_waits_beside_its_file() {
+    let t = Temp::new("boards");
+    let s = sample();
+    let store = t.store();
+    let me = member_of(&s, ME_MEMBER);
+    let (board, op, media) = (new_id(Table::Boards), new_id(Table::BoardOps), new_id(Table::BoardMedia));
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("boards"), json!("boardOps"), json!("boardMedia")]);
+        l.extend([
+            row(
+                "boards",
+                &board,
+                1793927225000.0,
+                json!({
+                    "workspaceId": s.ws, "projectId": s.project, "name": "Launch map", "theme": "light",
+                    "board": "{}", "snapshotAt": 0, "createdBy": me, "updatedBy": me,
+                    "updatedAt": 1793927225000.0, "archived": false
+                }),
+            ),
+            row(
+                "boardOps",
+                &op,
+                1793927225001.0,
+                json!({ "boardId": board, "hid": "h1", "by": me, "label": "Add a card", "op": "{}", "inv": "{}" }),
+            ),
+            row(
+                "boardMedia",
+                &media,
+                1793927225002.0,
+                json!({ "boardId": board, "name": "abc.png", "storageId": s.file }),
+            ),
+        ]);
+    });
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(
+        ["boards", "boardOps", "boardMedia"].map(|t| report.tables[t]),
+        [count(1, 1, 0), count(1, 1, 0), count(1, 0, 1)]
+    );
+    store
+        .read(|r| {
+            assert_eq!(r.get(Table::Boards, &board)?.unwrap()["name"], json!("Launch map"));
+            assert_eq!(r.get(Table::BoardOps, &op)?.unwrap()["boardId"], json!(board));
+            assert!(r.get(Table::BoardMedia, &media)?.is_none());
             Ok(())
         })
         .unwrap();
