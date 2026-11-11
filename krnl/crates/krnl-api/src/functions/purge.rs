@@ -374,13 +374,6 @@ pub(crate) static CASCADE: &[Entry] = &[
         parents: &[in_workspace!("by_workspaceId"), under!(Docs, "by_docId", "docId")],
         ..ENTRY
     },
-    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins. After docMedia, in MEDIA_TABLES' order.
-    Entry {
-        table: Table::IssueMedia,
-        files: &["storageId"],
-        parents: &[under!(Issues, "by_issueId", "issueId")],
-        ..ENTRY
-    },
     // Databases.
     Entry {
         table: Table::Databases,
@@ -420,6 +413,14 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
     Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
     Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
+    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins. Here, after boardMedia, so the tables that
+    // hold files stay in MEDIA_TABLES' order.
+    Entry {
+        table: Table::IssueMedia,
+        files: &["storageId"],
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
     // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
     Entry {
         table: Table::DatabaseChanges,
