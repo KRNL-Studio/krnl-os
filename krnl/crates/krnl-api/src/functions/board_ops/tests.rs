@@ -51,3 +51,74 @@ fn replay_reaches_the_typescript_nesting_guard_past_jsons_default_limit() {
     let snapshot = format!("{}0{}", "{\"next\":".repeat(202), "}".repeat(202));
     assert_eq!(replay_board(&snapshot, &[]).unwrap_err().to_string(), "Board nesting is too deep");
 }
+
+/// `levels` objects, each the only value of the one before, around a 0.
+fn nested(levels: usize) -> String {
+    format!("{}0{}", "{\"next\":".repeat(levels), "}".repeat(levels))
+}
+
+/// Run `f` on a thread with the stack a call runs on: tokio's blocking threads and the scheduler's
+/// job threads both get 2 MiB.
+fn on_a_call_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().stack_size(2 << 20).spawn(f).unwrap().join().unwrap();
+}
+
+#[test]
+fn a_board_at_the_nesting_bound_parses_clones_writes_and_drops_on_a_call_stack() {
+    on_a_call_stack(|| {
+        let lists = format!("{}{}", "[".repeat(MAX_NESTING), "]".repeat(MAX_NESTING));
+        for text in [nested(MAX_NESTING), lists] {
+            let node = Node::parse(&text).unwrap();
+            let copy = node.clone();
+            assert_eq!(copy.json(), text);
+            assert!(copy == node);
+            drop(copy);
+            drop(node);
+            let value: Value = parse_json(&text).unwrap();
+            assert_eq!(value.clone().to_string(), text);
+        }
+        // The walks stop at their own depths, well inside the bound.
+        let board = format!("{{\"cards\":[],\"extra\":{}}}", nested(MAX_NESTING - 1));
+        assert_eq!(replay_board(&board, &[]).unwrap_err().to_string(), "Board nesting is too deep");
+        // Past the bound nothing is parsed, however deep, and the answer is the one TS gives.
+        let far = format!("{{\"cards\":[],\"extra\":{}{}}}", "[".repeat(100_000), "]".repeat(100_000));
+        for snapshot in [format!("{{\"cards\":[],\"extra\":{}}}", nested(MAX_NESTING)), far] {
+            assert!(matches!(Node::parse(&snapshot), Err(ParseError::Deep(_))));
+            assert_eq!(replay_board(&snapshot, &[]).unwrap_err().to_string(), "Board nesting is too deep");
+        }
+    });
+}
+
+#[test]
+fn json_past_the_nesting_bound_is_answered_by_its_top_level() {
+    let deep = nested(MAX_NESTING);
+    for (snapshot, ops, message) in [
+        // Not JSON at all, deep or not.
+        (format!("{{\"cards\":[],\"extra\":{deep}"), vec![], "Invalid board snapshot"),
+        (format!("{deep} x"), vec![], "Invalid board snapshot"),
+        // JSON, but not a board.
+        (format!("[{deep}]"), vec![], "Invalid board content"),
+        (format!("{{\"cards\":{{\"a\":{deep}}}}}"), vec![], "Invalid board content"),
+        (format!("{{\"cards\":[],\"x\":{deep},\"cards\":\"no\"}}"), vec![], "Invalid board content"),
+        (format!("{{\"cards\":[{deep}]}}"), vec![], "Board nesting is too deep"),
+        // A change too deep: an object reaches safeIds, anything else is not a change.
+        ("{}".into(), vec![format!("{{\"type\":\"noop\",\"x\":{deep}}}")], "Board nesting is too deep"),
+        ("{}".into(), vec![format!("[{deep}]")], "Invalid board change"),
+        ("{}".into(), vec![format!("{{\"x\":{deep}")], "Invalid board change"),
+        // Changes are read in order: one before the deep one fails first.
+        (
+            "{}".into(),
+            vec!["{\"type\":\"explode\"}".into(), format!("{{\"x\":{deep}}}")],
+            "Unsupported board change; save a board snapshot first",
+        ),
+    ] {
+        assert_eq!(replay_board(&snapshot, &ops).unwrap_err().to_string(), message, "{}", &snapshot[..20]);
+    }
+    let Err(ParseError::Deep(top)) = Node::parse(&format!("{{\"id\":\"b1\",\"id\":\"b2\",\"x\":{deep}}}")) else {
+        panic!("parsed past the bound")
+    };
+    assert_eq!(top.text("id"), Some("b2"));
+    // Brackets inside strings are text, not nesting.
+    let text = format!("{{\"cards\":[],\"note\":\"{}\\\"{}\"}}", "[{".repeat(MAX_NESTING), "]".repeat(3));
+    assert!(Node::parse(&text).is_ok());
+}

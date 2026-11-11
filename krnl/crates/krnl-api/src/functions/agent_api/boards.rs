@@ -24,7 +24,7 @@ use crate::functions::agent_boards::{
     apply_edit, arrows_from, card_from, cards_from, from_arg, object, read_board, rid, text, BoardWriter, CardNames,
     NewCard, PartLookups, Wanted,
 };
-use crate::functions::board_ops::{replay_board, Node, MAX_BOARD};
+use crate::functions::board_ops::{replay_board, Node, ParseError, MAX_BOARD};
 use crate::functions::boards::{create_board, update_board, CreateBoard};
 use crate::functions::files_access::claims_of;
 use crate::functions::js::{js_len, js_number, js_trim, truthy};
@@ -172,8 +172,12 @@ fn fill_lookups(
                 str_of(&target, "name")
             )));
         }
-        // A board mid-migration may not parse.
-        let key = Node::parse(str_of(&target, "board")).ok().and_then(|n| n.get("id").str().map(str::to_owned));
+        // A board mid-migration may not parse. One nested past the bound still gives its id.
+        let key = match Node::parse(str_of(&target, "board")) {
+            Ok(n) => n.get("id").str().map(str::to_owned),
+            Err(ParseError::Deep(top)) => top.text("id").map(str::to_owned),
+            Err(ParseError::Invalid(_)) => None,
+        };
         let Some(key) = key.filter(|k| !k.is_empty()) else {
             return Err(bad(format!("{}: that board cannot be linked to yet; open it in KRNL OS once first", l.at)));
         };

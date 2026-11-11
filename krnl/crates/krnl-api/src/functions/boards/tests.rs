@@ -440,3 +440,55 @@ fn ops_after_a_point_are_only_the_newer_ones_oldest_first() {
     let last = all[2]["_creationTime"].clone();
     assert_eq!(w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":last})), json!([]));
 }
+
+#[test]
+fn boards_and_changes_past_the_nesting_bound_are_refused_and_nothing_is_written() {
+    use crate::functions::board_ops::MAX_NESTING;
+    let nested = |levels: usize| format!("{}0{}", "{\"next\":".repeat(levels), "}".repeat(levels));
+    // A board and a change at the bound: MAX_NESTING levels with the outer object.
+    let board = move |levels| format!("{{\"cards\":[],\"extra\":{}}}", nested(levels));
+    let change = move |levels| {
+        let mut o = op("deep");
+        o["op"] = json!(format!("{{\"type\":\"noop\",\"extra\":{}}}", nested(levels)));
+        o
+    };
+    // On a thread with the stack a call runs on (tokio's blocking threads have 2 MiB).
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let w = World::new("board-nesting-bound");
+            let b = w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"board":board(MAX_NESTING - 1)}));
+            assert_eq!(w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}))["boards"][0]["cards"], 0);
+            w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":board(MAX_NESTING - 1),"at":1}));
+            append(&w, &b, vec![change(MAX_NESTING - 1)]);
+            let loaded = w.ok(&w.owner, "boards:load", json!({"boardId":b}));
+            let listed = w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}));
+
+            let deep = board(MAX_NESTING);
+            let refused = w.refused(&w.owner, "boards:create", json!({"workspaceId":w.ws,"board":deep}));
+            assert_eq!(refused, "Board nesting is too deep");
+            let refused = w.refused(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":deep,"at":2}));
+            assert_eq!(refused, "Board nesting is too deep");
+            let mut deep_change = change(MAX_NESTING);
+            deep_change["hid"] = json!("deeper");
+            let refused =
+                w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[op("first"), deep_change]}));
+            assert_eq!(refused, "Board nesting is too deep");
+            // Nothing of the refused calls was kept: no board, snapshot, op or update time.
+            assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b})), loaded);
+            assert_eq!(w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws})), listed);
+            assert_eq!(ops(&w, &b).iter().map(|o| o["hid"].clone()).collect::<Vec<_>>(), [json!("deep")]);
+            // A change too deep that is not a board operation is answered as TS answers it.
+            let mut stray = op("stray");
+            stray["inv"] = json!(format!("{{\"type\":\"explode\",\"extra\":{}}}", nested(MAX_NESTING)));
+            let refused = w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[stray]}));
+            assert_eq!(refused, "That change is not a board operation");
+            let mut broken = op("broken");
+            broken["op"] = json!(format!("{{\"type\":\"noop\",\"extra\":{}", nested(MAX_NESTING)));
+            let refused = w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[broken]}));
+            assert_eq!(refused, "That change is not valid JSON");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

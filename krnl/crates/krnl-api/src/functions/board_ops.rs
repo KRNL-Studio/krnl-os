@@ -89,13 +89,145 @@ impl<'de> Deserialize<'de> for Node {
         d.deserialize_any(V)
     }
 }
+/// The most levels of lists and objects a board document or op may nest. Today's backend replays
+/// none deeper than 201 (safeIds stops there), so no board it can open is refused here. A document
+/// past this is never parsed: every recursive walk over a parsed one (Deserialize, Clone, Drop,
+/// `json`, ==) must fit a 2 MiB thread stack, the size of tokio's blocking threads, where calls run,
+/// and of the scheduler's job threads, in a debug build too (tests::a_board_at_the_nesting_bound...).
+pub const MAX_NESTING: usize = 256;
+
+/// Why board JSON did not parse.
+#[derive(Debug)]
+pub enum ParseError {
+    Invalid(serde_json::Error),
+    /// Valid JSON nested past `MAX_NESTING`, read only at its top level.
+    Deep(Top),
+}
+
+/// The top level of JSON too deep to parse: its keys, last one first wins as in JSON.parse, and
+/// whether each value is a list or a string. None when it is not an object.
+#[derive(Debug)]
+pub struct Top(Option<Vec<(String, Shallow)>>);
+
+#[derive(Debug, PartialEq)]
+pub enum Shallow {
+    Array,
+    Text(String),
+    Other,
+}
+
+impl Top {
+    pub(crate) fn is_object(&self) -> bool {
+        self.0.is_some()
+    }
+    pub(crate) fn get(&self, k: &str) -> Option<&Shallow> {
+        self.0.as_ref()?.iter().rev().find(|(key, _)| key == k).map(|(_, v)| v)
+    }
+    pub(crate) fn text(&self, k: &str) -> Option<&str> {
+        match self.get(k) {
+            Some(Shallow::Text(s)) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+// Lists and objects below the top are skipped by serde's IgnoredAny, which serde_json walks
+// without recursion, and still checks as JSON.
+impl<'de> Deserialize<'de> for Top {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Top;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Top, E> {
+                Ok(Top(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Top, E> {
+                Ok(Top(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Top, E> {
+                Ok(Top(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Top, E> {
+                Ok(Top(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Top, E> {
+                Ok(Top(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Top, E> {
+                Ok(Top(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Top, A::Error> {
+                while a.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(Top(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Top, A::Error> {
+                let mut out = vec![];
+                while let Some((k, v)) = a.next_entry::<String, Shallow>()? {
+                    out.push((k, v));
+                }
+                Ok(Top(Some(out)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+impl<'de> Deserialize<'de> for Shallow {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Shallow;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Shallow, E> {
+                Ok(Shallow::Other)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Shallow, E> {
+                Ok(Shallow::Other)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Shallow, E> {
+                Ok(Shallow::Other)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Shallow, E> {
+                Ok(Shallow::Other)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Shallow, E> {
+                Ok(Shallow::Other)
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Shallow, E> {
+                Ok(Shallow::Text(v.into()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Shallow, A::Error> {
+                while a.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(Shallow::Array)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Shallow, A::Error> {
+                while a.next_entry::<de::IgnoredAny, de::IgnoredAny>()?.is_some() {}
+                Ok(Shallow::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// JSON.parse for a board document or op, as a Node or a serde_json Value. One nested past
+/// `MAX_NESTING` is checked as JSON without recursion and answered by its top level only.
+pub(crate) fn parse_json<T: de::DeserializeOwned>(s: &str) -> Result<T, ParseError> {
+    let mut de = serde_json::Deserializer::from_str(s);
+    if !krnl_docs::document::nests_within(s, MAX_NESTING) {
+        let top = Top::deserialize(&mut de).and_then(|t| de.end().map(|()| t)).map_err(ParseError::Invalid)?;
+        return Err(ParseError::Deep(top));
+    }
+    de.disable_recursion_limit();
+    T::deserialize(&mut de).and_then(|v| de.end().map(|()| v)).map_err(ParseError::Invalid)
+}
+
 impl Node {
-    pub fn parse(s: &str) -> Result<Self, serde_json::Error> {
-        let mut de = serde_json::Deserializer::from_str(s);
-        de.disable_recursion_limit();
-        let value = Self::deserialize(&mut de)?;
-        de.end()?;
-        Ok(value)
+    pub fn parse(s: &str) -> Result<Self, ParseError> {
+        parse_json(s)
     }
     pub(crate) fn object() -> Self {
         Self::Object(vec![])
@@ -316,7 +448,7 @@ fn patch_inverse(t: &str, fields: &[(&str, Node)], mut before: Node, mut gone: V
 fn bad(s: &str) -> AppError {
     AppError::app("bad_request", s)
 }
-fn deep() -> AppError {
+pub(crate) fn deep() -> AppError {
     bad("Board nesting is too deep")
 }
 #[derive(Clone, Debug)]
@@ -756,7 +888,15 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
     if js_len(snapshot) + operations.iter().map(|s| js_len(s)).sum::<usize>() > MAX_REPLAY_CHARS {
         return Err(bad("Board changes are too large to read; open the board in KRNL OS to save it first"));
     }
-    let mut b = Node::parse(snapshot).map_err(|_| bad("Invalid board snapshot"))?;
+    let mut b = match Node::parse(snapshot) {
+        Ok(b) => b,
+        Err(ParseError::Invalid(_)) => return Err(bad("Invalid board snapshot")),
+        // Past the bound, safeIds in TS refuses any board that gets past the check of its top.
+        Err(ParseError::Deep(top)) => {
+            let board = top.is_object() && top.get("cards").is_none_or(|c| *c == Shallow::Array);
+            return Err(if board { deep() } else { bad("Invalid board content") });
+        }
+    };
     if !b.obj() || (b.has("cards") && !b.get("cards").array()) {
         return Err(bad("Invalid board content"));
     }
@@ -765,7 +905,11 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
     }
     safe_ids(&mut b, 0)?;
     for encoded in operations {
-        let mut op = Node::parse(encoded).map_err(|_| bad("Invalid board change"))?;
+        let mut op = match Node::parse(encoded) {
+            Ok(op) => op,
+            Err(ParseError::Deep(top)) if top.is_object() => return Err(deep()),
+            Err(_) => return Err(bad("Invalid board change")),
+        };
         if !op.obj() {
             return Err(bad("Invalid board change"));
         }
