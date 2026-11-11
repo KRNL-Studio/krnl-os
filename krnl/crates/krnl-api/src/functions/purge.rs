@@ -171,7 +171,8 @@ macro_rules! in_project {
 /// Everything filed in a folder stays in its project, so a project's folders reach it too. TS: lib/purge.ts:101
 const IN_FOLDER: Link = under!(Folders, "by_folderId", "folderId");
 
-/// Every table, in the order a walk visits them under one parent. Ways in come first, so a purge cuts
+/// Every table, in the order a walk visits them under one parent: today's order, the tables the core lacks left
+/// out, and the core's own (deviceSignIns) beside its nearest sibling. Ways in come first, so a purge cuts
 /// access before it removes what that access led to. TS: lib/purge.ts:107 cascade
 pub(crate) static CASCADE: &[Entry] = &[
     // Ways in: keys, connections, codes and grants.
@@ -321,6 +322,22 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::IssueActivity, parents: &[under!(Issues, "by_issueId", "issueId")], ..ENTRY },
+    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins.
+    Entry {
+        table: Table::IssueMedia,
+        files: &["storageId"],
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
+    // Exports as workspaceRows(), as in lib/purge.ts:249.
+    Entry { table: Table::Reviews, parents: &[under!(Issues, "by_issueId_and_round", "issueId")], ..ENTRY },
+    // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the
+    // key still holds a pull request that only refers to it (github.ts).
+    Entry {
+        table: Table::IssueMoves,
+        parents: &[under!(Issues, "by_issueId", "issueId")],
+        ..ENTRY
+    },
     Entry { table: Table::RetiredKeys, parents: &[under!(Projects, "by_projectId_and_key", "projectId")], ..ENTRY },
     // A person's saved filters go with their project; they point at no issue.
     Entry {
@@ -338,6 +355,15 @@ pub(crate) static CASCADE: &[Entry] = &[
     Entry {
         table: Table::Pins,
         parents: &[under!(Issues, "by_issueId", "issueId"), under!(Sites, "by_siteId_and_route", "siteId")],
+        ..ENTRY
+    },
+    // Exports as workspaceRows(), as in lib/purge.ts:272.
+    Entry {
+        table: Table::WorkingRules,
+        parents: &[
+            under!(Workspaces, "by_workspaceId_and_projectId", "workspaceId"),
+            under!(Projects, "by_projectId", "projectId"),
+        ],
         ..ENTRY
     },
     // Docs. A page is also found from the database row that holds it (and, once they are here, from a
@@ -409,16 +435,13 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("targets", "rows a preview named; one gone since makes the confirm ask for a fresh preview")],
         ..ENTRY
     },
-    // TS: lib/purge.ts:426-436. All three export as workspaceRows; media carries its file.
-    Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
-    Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
-    Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
-    // TS: lib/purge.ts:248. An issue's screenshots, from dev mode pins. Here, after boardMedia, so the tables that
-    // hold files stay in MEDIA_TABLES' order.
+    // TS: hub/convex/lib/purge.ts:398-405
+    // Export leaves these out: the issues keep the changes after the job is forgotten.
+    Entry { table: Table::IssueBulkJobs, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
-        table: Table::IssueMedia,
-        files: &["storageId"],
-        parents: &[under!(Issues, "by_issueId", "issueId")],
+        table: Table::IssueBulkPieces,
+        parents: &[under!(IssueBulkJobs, "by_jobId_and_index", "jobId")],
+        references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
         ..ENTRY
     },
     // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
@@ -434,16 +457,10 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // Both export as workspaceRows(), as in lib/purge.ts:249,272.
-    Entry { table: Table::Reviews, parents: &[under!(Issues, "by_issueId_and_round", "issueId")], ..ENTRY },
-    Entry {
-        table: Table::WorkingRules,
-        parents: &[
-            under!(Workspaces, "by_workspaceId_and_projectId", "workspaceId"),
-            under!(Projects, "by_projectId", "projectId"),
-        ],
-        ..ENTRY
-    },
+    // TS: lib/purge.ts:426-436. All three export as workspaceRows; media carries its file.
+    Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
+    Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
+    Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
     // Runs: found from the workspace, the project, and each thing a run was started from.
     Entry {
         table: Table::Runs,
@@ -456,28 +473,12 @@ pub(crate) static CASCADE: &[Entry] = &[
         ],
         ..ENTRY
     },
-    // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the
-    // key still holds a pull request that only refers to it (github.ts).
-    Entry {
-        table: Table::IssueMoves,
-        parents: &[under!(Issues, "by_issueId", "issueId")],
-        ..ENTRY
-    },
     Entry {
         table: Table::RunIssues,
         parents: &[
             under!(Runs, "by_runId", "runId"),
             under!(Issues, "by_issueId_and_agentId_and_runOrder", "issueId"),
         ],
-        ..ENTRY
-    },
-    // TS: hub/convex/lib/purge.ts:398-405
-    // Export leaves these out: the issues keep the changes after the job is forgotten.
-    Entry { table: Table::IssueBulkJobs, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
-    Entry {
-        table: Table::IssueBulkPieces,
-        parents: &[under!(IssueBulkJobs, "by_jobId_and_index", "jobId")],
-        references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
         ..ENTRY
     },
     // A person's own History: nothing in it belongs to a workspace.

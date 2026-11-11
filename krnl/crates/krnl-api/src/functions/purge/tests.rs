@@ -1115,14 +1115,17 @@ fn a_link_that_keeps_rows_and_a_reference_say_why() {
     }
 }
 
-// TS: tests/purge-map.test.ts:105. The media tables are the ones that hold files.
+// TS: tests/purge-map.test.ts:105. The media tables are the ones that hold files. Both lists are sorted, as today's
+// test sorts both: the map is in today's order, where issueMedia comes before docMedia.
 #[test]
 fn the_files_a_row_holds_are_in_the_media_tables() {
-    let holding: Vec<&str> = CASCADE.iter().filter(|e| !e.files.is_empty()).map(|e| e.table.name()).collect();
-    let media: Vec<&str> = crate::functions::files_access::MEDIA_TABLES
+    let mut holding: Vec<&str> = CASCADE.iter().filter(|e| !e.files.is_empty()).map(|e| e.table.name()).collect();
+    let mut media: Vec<&str> = crate::functions::files_access::MEDIA_TABLES
         .into_iter()
         .filter(|m| Table::ALL.iter().any(|t| t.name() == *m))
         .collect();
+    holding.sort_unstable();
+    media.sort_unstable();
     assert_eq!(holding, media);
     assert_eq!(entry(Table::DocMedia).unwrap().files, ["storageId"]);
 }
@@ -1232,4 +1235,73 @@ fn purging_a_databases_project_takes_its_templates() {
             Ok(())
         })
         .unwrap();
+}
+
+// TS: hub/convex/lib/purge.ts:106 `cascade`, its keys in order (copied from :106 to :525), without the tables the
+// core does not have; deviceSignIns, the core's own, after users. A walk visits a parent's links in this order, so
+// at the census's limit the same rows are met first, and equal counts come out in the same order.
+#[test]
+fn the_map_is_in_todays_order() {
+    let todays = [
+        "apiKeys",
+        "runRefusals",
+        "mcpGrants",
+        "mcpTokens",
+        "pairings",
+        "roomCodes",
+        "grants",
+        "members",
+        "agentStatus",
+        "agentSessions",
+        "liveSessions",
+        "notifications",
+        "projects",
+        "folders",
+        "channels",
+        "messages",
+        "issues",
+        "issueDescriptions",
+        "issueActivity",
+        "issueMedia",
+        "reviews",
+        "issueMoves",
+        "retiredKeys",
+        "issueViews",
+        "sites",
+        "siteConnections",
+        "pins",
+        "workingRules",
+        "docs",
+        "docEdits",
+        "docRevisions",
+        "docLinks",
+        "docMedia",
+        "databases",
+        "databaseRows",
+        "databaseComments",
+        "databaseRelationEdges",
+        "databaseViews",
+        "databaseTemplates",
+        "databaseConfirmations",
+        "issueBulkJobs",
+        "issueBulkPieces",
+        "databaseChanges",
+        "boards",
+        "boardOps",
+        "boardMedia",
+        "runs",
+        "runIssues",
+        "historySessions",
+        "historyNodes",
+        "historyMessages",
+        "historyItems",
+        "clientErrors",
+        "errorDigests",
+        "deletions",
+        "workspaces",
+        "users",
+        "deviceSignIns",
+    ];
+    let ours: Vec<&str> = CASCADE.iter().map(|e| e.table.name()).collect();
+    assert_eq!(ours, todays);
 }
