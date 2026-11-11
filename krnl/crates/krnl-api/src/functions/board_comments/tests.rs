@@ -405,6 +405,37 @@ fn an_inbox_item_names_the_card_as_the_board_stands_now() {
     assert!(x.inbox(&owner).iter().all(|i| i["n"]["kind"] == json!("mention") && i["n"]["preview"] != Value::Null));
 }
 
+/// The card's name is read from the board as it replays, so a value nested deeper than serde_json reads
+/// (128 levels) in a later part leaves the first part's words to name it.
+#[test]
+fn a_card_holding_a_deeply_nested_value_keeps_its_name() {
+    let x = world("board-comments-deep-card");
+    let (bea, _) = x.join("bea", "comment");
+    let me = x.member("Rohit");
+    let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+    let board = format!(
+        r#"{{"id":"b","name":"Plan","theme":"paper","links":[],"arrows":[],"cards":[{{"id":"c1","x":0,"y":0,"components":[{{"id":"k1","kind":"text","text":"Scope"}},{{"id":"k2","kind":"text","deep":{deep}}}],"children":[]}}]}}"#
+    );
+    x.w.patch(Table::Boards, x.board.as_str().unwrap(), json!({ "board": board }));
+    x.add(&bea, "c1", &format!("<@{me}> look")).unwrap();
+    let told = x.inbox(&x.w.owner);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["source"]["name"], json!("Plan: Scope"));
+}
+
+/// A comment the hosted app stored without a field still lists, the field read as null.
+#[test]
+fn a_comment_stored_without_its_body_or_card_still_lists() {
+    let x = world("board-comments-missing-field");
+    let owner = x.w.owner.clone();
+    let thread = x.add(&owner, "c1", "Too wide?").unwrap();
+    let reply = x.reply(&owner, &thread, "Cut it").unwrap();
+    x.w.patch(Table::BoardComments, thread.as_str().unwrap(), json!({ "body": null, "cardId": null }));
+    x.w.patch(Table::BoardComments, reply.as_str().unwrap(), json!({ "body": null }));
+    assert!(x.rows(Table::BoardComments).iter().all(|c| !c.contains_key("body")));
+    assert_eq!(shape(&x.read(&owner)), json!([[null, false, [["Rohit", null], ["Rohit", null]]]]));
+}
+
 // TS: hub/tests/purge-map.test.ts:244, on a real store: a board takes its comments, and they take the inbox
 // items that quote them.
 #[test]

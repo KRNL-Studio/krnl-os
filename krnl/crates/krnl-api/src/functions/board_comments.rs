@@ -77,6 +77,12 @@ pub(crate) fn commentable_board(ctx: &Ctx, r: &Read, me: &Doc, board: Option<Doc
 }
 
 // TS: hub/convex/boardComments.ts:36 (bodyOf)
+/// A stored row's field, null where it has none: a row the hosted app wrote may lack one, and indexing a
+/// `Doc` by a missing key panics.
+fn field(d: &Doc, key: &str) -> Value {
+    d.get(key).cloned().unwrap_or(Value::Null)
+}
+
 fn body_of(body: &str) -> AppResult<&str> {
     let text = js_trim(body);
     if text.is_empty() || js_len(text) > MAX_BODY {
@@ -111,10 +117,10 @@ pub(crate) fn board_threads(ctx: &Ctx, r: &Read, me: &Doc, board: &Doc) -> AppRe
     let mut at: HashMap<String, usize> = HashMap::new();
     for c in &rows {
         let comment = json!({
-            "_id": c["_id"],
-            "body": c["body"],
+            "_id": field(c, "_id"),
+            "body": field(c, "body"),
             "author": name_of(str_of(c, "by"))?,
-            "at": c["_creationTime"],
+            "at": field(c, "_creationTime"),
             "canRemove": str_of(c, "by") == id(me) || can_edit || is_admin(me),
         });
         if !truthy(c.get("threadId")) {
@@ -123,8 +129,8 @@ pub(crate) fn board_threads(ctx: &Ctx, r: &Read, me: &Doc, board: &Doc) -> AppRe
                 _ => Value::Null,
             };
             let thread = json!({
-                "_id": c["_id"],
-                "cardId": c["cardId"],
+                "_id": field(c, "_id"),
+                "cardId": field(c, "cardId"),
                 "resolved": c.get("resolvedAt").is_some(),
                 "resolvedBy": resolved_by,
                 "comments": [comment],
@@ -164,22 +170,20 @@ fn card_name_of(w: &Write, board: &Doc, card_id: &str) -> AppResult<String> {
 fn card_words(snapshot: &str, ops: &[String], card_id: &str) -> Option<String> {
     let board = replay_board(snapshot, ops).ok()?;
     let found = find_card(&board, &Node::Scalar(json!(card_id))).ok()??;
-    let card: Value = serde_json::from_str(&board.at(&found.path).json()).ok()?;
-    let parts = match card.get("components") {
-        None | Some(Value::Null) => return None,
-        Some(Value::Array(parts)) => parts,
-        // A string iterates as characters, none with words; anything else is not iterable and throws.
-        Some(_) => return None,
+    // Read from the replayed card itself: a round trip through serde_json's Value stops at 128 levels, and a
+    // deep value anywhere on the card would lose its name.
+    // No components (undefined or null) means no words; a string iterates as characters, none with words;
+    // anything else is not iterable and throws.
+    let Node::Array(parts) = board.at(&found.path).get("components") else {
+        return None;
     };
     for part in parts {
         // `part.text` on null throws.
-        if part.is_null() {
+        if matches!(part, Node::Undefined | Node::Scalar(Value::Null)) {
             return None;
         }
-        let words = [part.get("text"), part.get("title")]
-            .into_iter()
-            .flatten()
-            .find_map(|x| x.as_str().filter(|s| !js_trim(s).is_empty()));
+        let words =
+            [part.get("text"), part.get("title")].into_iter().find_map(|x| x.str().filter(|s| !js_trim(s).is_empty()));
         if let Some(words) = words {
             return Some(js_slice(js_trim(words).split('\n').next().unwrap_or(""), 60).to_owned());
         }
@@ -317,10 +321,10 @@ pub(crate) fn thread_for(ctx: &Ctx, r: &Read, me: &Doc, thread_id: &str, need: L
 pub(crate) fn reply_in_thread(ctx: &Ctx, w: &Write, me: &Doc, thread_id: &str, body: &str) -> AppResult<String> {
     let (start, board) = thread_for(ctx, w, me, thread_id, Level::Comment)?;
     let row = json!({
-        "workspaceId": start["workspaceId"],
-        "boardId": start["boardId"],
-        "cardId": start["cardId"],
-        "threadId": start["_id"],
+        "workspaceId": field(&start, "workspaceId"),
+        "boardId": field(&start, "boardId"),
+        "cardId": field(&start, "cardId"),
+        "threadId": field(&start, "_id"),
         "body": body_of(body)?,
         "by": me["_id"],
     });
