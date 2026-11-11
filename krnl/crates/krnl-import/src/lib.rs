@@ -809,16 +809,19 @@ fn carried(t: Table) -> bool {
             | Table::Grants
             | Table::IssueActivity
             | Table::IssueDescriptions
+            | Table::IssueMedia
             | Table::IssueMoves
             | Table::Issues
             | Table::Members
             | Table::Messages
+            | Table::Pins
             | Table::Projects
             | Table::RetiredKeys
             | Table::Reviews
             | Table::RoomCodes
             | Table::Runs
             | Table::ScheduledFunctions
+            | Table::Sites
             | Table::Storage
             | Table::Users
             | Table::WorkingRules
@@ -840,9 +843,9 @@ fn place(table: &str, doc: &Map<String, Value>) -> Result<Place> {
         // Its bytes go into `importedFiles`, which file storage does not read yet: the row stays
         // beside them until both move into storage's own tables (KOB-181).
         Table::Storage => Place::Kept,
-        // A page's or a board's claim on one of those files waits beside it, so no claim names a
-        // file storage does not have, and both move in together (KOB-181).
-        Table::DocMedia | Table::BoardMedia => Place::Kept,
+        // A page's, a board's or an issue's claim on one of those files waits beside it, so no claim
+        // names a file storage does not have, and both move in together (KOB-181).
+        Table::DocMedia | Table::BoardMedia | Table::IssueMedia => Place::Kept,
         t => Place::Store(t),
     })
 }

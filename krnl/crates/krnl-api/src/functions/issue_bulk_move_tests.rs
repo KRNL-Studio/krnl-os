@@ -1,6 +1,6 @@
 //! Moving issues to another project (KOB-52): hub/convex/issueBulk.test.ts's move cases, the agent API's issue_move
 //! (agentDecisions.test.ts), and what a move does to a family (subIssues.test.ts) and to old keys
-//! (projectKeys.test.ts). Pins and GitHub links are not in the core, so the parts about them are left out.
+//! (projectKeys.test.ts). GitHub links are not in the core, so the parts about them are left out.
 
 use krnl_core::Table;
 use krnl_store::Doc;
@@ -320,6 +320,11 @@ fn issue_move_refuses_what_it_cannot_take_before_anything_moves() {
     assert_eq!(
         m.agent("issue_move", json!({ "ids": ["VAL-1"], "project": "Vale" })),
         json!({ "moved": [], "skipped": [{ "issue": "VAL-1", "reason": "it is in Vale already" }] })
+    );
+    m.w.put(Table::Pins, json!({ "issueId": one }));
+    assert_eq!(
+        m.agent("issue_move", json!({ "ids": ["VAL-1"], "project": "Ops" })),
+        json!({ "moved": [], "skipped": [{ "issue": "VAL-1", "reason": "it was pinned on a site, which stays in its project" }] })
     );
     assert_eq!(m.key(&one), "VAL-1");
 }

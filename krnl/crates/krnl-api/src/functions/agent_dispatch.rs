@@ -25,6 +25,7 @@ use super::agent_limits::{self, Limit};
 use super::js::{js_slice, js_trim};
 use super::knowledge_transport;
 use crate::rpc::{ActionCtx, Ctx, Identity};
+use crate::storage::StorageCredential;
 use crate::App;
 
 /// TS: agentDispatch.ts:11 `AGENT_STATUS`.
@@ -257,7 +258,12 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         });
     }
     let nobody = nobody();
-    let ctx = Ctx::new(app, &nobody);
+    let ctx = Ctx::new(app, &nobody).with_credential(StorageCredential {
+        token_hash: token_hash.to_owned(),
+        agent: d.agent.to_owned(),
+        mcp: false,
+        grant: d.grant_token_hash.map(str::to_owned),
+    });
     if READ_ACTIONS.contains(&action) && !read_that_writes(action, d.args) {
         // Reads run in a snapshot and write nothing. Throttled per key, so a runaway poll loop cannot
         // use up the device.

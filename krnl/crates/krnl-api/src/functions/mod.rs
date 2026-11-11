@@ -49,6 +49,7 @@ mod database_values;
 mod databases;
 mod delete_forever;
 mod deletions;
+mod devmode;
 mod doc_content;
 mod doc_mentions;
 mod doc_move_in;
@@ -168,6 +169,7 @@ const MODULES: &[Functions] = &[
     database_row_copies::FUNCTIONS,
     databases::FUNCTIONS,
     delete_forever::FUNCTIONS,
+    devmode::FUNCTIONS,
     docs::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
