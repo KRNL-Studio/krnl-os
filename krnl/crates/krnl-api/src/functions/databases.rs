@@ -609,7 +609,7 @@ fn first(r: &Read, range: &IndexRange, order: Order, keep: impl Fn(&Doc) -> bool
 /// `n` rows, then the page, whether it is the last, and the cursor to the next one. With `filter` (a query's
 /// `.filter`), only the rows it accepts count, and the engine reads the index in batches as it does: a page that
 /// fills is the last only when no row at all, accepted or not, follows it in the batch that filled it.
-fn paginate(
+pub(crate) fn paginate(
     r: &Read,
     range: &IndexRange,
     order: Order,
