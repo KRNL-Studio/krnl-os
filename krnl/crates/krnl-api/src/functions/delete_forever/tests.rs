@@ -1089,7 +1089,7 @@ fn other_records(preview: &Value) -> i64 {
 }
 
 // TS: none (today's backend has these rows in their own tables, and lib/purge.ts:106 `cascade` takes them with the
-// page). An imported page goes for good with what krnl-import kept aside for it: its pictures' claims with their
+// page; the editor's with lib/purge.ts:623). An imported page goes for good with what krnl-import kept aside for it: its pictures' claims with their
 // files, and the editor's copy of its text. Another page's, and another workspace's, stay.
 #[test]
 fn a_page_goes_for_good_with_its_kept_pictures_and_editor_text() {
@@ -1113,8 +1113,9 @@ fn a_page_goes_for_good_with_its_kept_pictures_and_editor_text() {
     x.keep_files(ws, &names(&["file-1", "file-2"]));
     x.keep_files("elsewhere", &names(&["file-3"]));
 
+    // The editor's copy goes with the page uncounted, as the component's rows do today: only the picture is counted.
     let preview = x.what_goes(&x.rohit, "doc", &page);
-    assert_eq!(other_records(&preview), 3, "{preview}");
+    assert_eq!(other_records(&preview), 1, "{preview}");
     assert_eq!(preview["files"], 1);
     x.remove(&x.rohit, "doc", &page, "Imported").unwrap();
     x.settle();
@@ -1376,4 +1377,53 @@ fn a_kept_rows_own_page_goes_with_it_and_another_page_stays() {
     assert!(x.gone(Table::Databases, &database) && x.gone(Table::Docs, &own));
     assert!(!x.gone(Table::Docs, &stray));
     assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
+}
+
+// TS: hub/convex/lib/purge.ts:106 `cascade`, its order: under an issue a census meets its GitHub pull request links
+// before its runs, kept or live, so equal counts come out in today's order.
+#[test]
+fn a_census_meets_kept_and_live_tables_in_todays_order() {
+    let x = Fx::new("df-kept-order");
+    let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Linked" }));
+    let id = issue["id"].as_str().unwrap().to_owned();
+    let ws = x.s.ws.as_str();
+    x.w.put(Table::Runs, json!({ "workspaceId": ws, "issueId": id, "status": "done", "endedAt": 1.0 }));
+    x.keep(ws, &[("link", "githubLinks", json!({ "workspaceId": ws, "issueId": id, "number": 7 }))]);
+    let preview = x.what_goes(&x.rohit, "issue", &id);
+    let words: Vec<&str> = goes(&preview).iter().map(|g| g["words"].as_str().unwrap()).collect();
+    let at = |w: &str| words.iter().position(|g| *g == w).unwrap_or_else(|| panic!("{w} in {words:?}"));
+    assert!(at("GitHub pull request link") < at("run"), "{words:?}");
+}
+
+// TS: hub/convex/lib/purge.ts:736 census, its limit: a kept copy of a row already met is passed over before the limit
+// counts it, so the rows past it are still met and the census says when there is more.
+#[test]
+fn a_kept_copy_of_a_row_met_already_does_not_use_up_the_census() {
+    use crate::functions::purge::{census, Root, RootKind};
+    let x = Fx::new("df-kept-limit");
+    let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Shots" }));
+    let id = issue["id"].as_str().unwrap().to_owned();
+    let ws = x.s.ws.as_str();
+    let count = |limit: i64| {
+        x.w.app.store.read(|r| Ok(census(r, &Root { kind: RootKind::Issue, id: id.clone() }, limit)?)).unwrap()
+    };
+    let before = count(2000).rows.iter().map(|(_, n)| n).sum::<i64>();
+    for i in 0..2 {
+        let live =
+            x.w.put(Table::IssueMedia, json!({ "workspaceId": ws, "issueId": id, "storageId": format!("live-{i}") }));
+        x.keep_as(ws, &live, &format!("copy-{i}"), "issueMedia", json!({ "workspaceId": ws, "issueId": id }));
+    }
+    x.keep(
+        ws,
+        &[
+            ("shot-1", "issueMedia", json!({ "workspaceId": ws, "issueId": id })),
+            ("shot-2", "issueMedia", json!({ "workspaceId": ws, "issueId": id })),
+        ],
+    );
+    let all = count(2000);
+    assert_eq!(all.rows.iter().map(|(_, n)| n).sum::<i64>(), before + 4);
+    assert!(!all.more);
+    let cut = count(before + 3);
+    assert_eq!(cut.rows.iter().map(|(_, n)| n).sum::<i64>(), before + 3);
+    assert!(cut.more, "the fourth screenshot is past the limit");
 }

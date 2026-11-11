@@ -1246,15 +1246,17 @@ fn purging_a_databases_project_takes_its_templates() {
         .unwrap();
 }
 
-// TS: hub/convex/lib/purge.ts:106 `cascade`, its keys in order (copied from :106 to :525), without the tables the
-// core does not have; deviceSignIns, the core's own, after users. A walk visits a parent's links in this order, so
-// at the census's limit the same rows are met first, and equal counts come out in the same order.
+// TS: hub/convex/lib/purge.ts:106 `cascade`, its keys in order (copied from :106 to :525). ORDER is the whole list,
+// as a census meets the tables, kept ones among them; the map is the list without the tables the core does not have,
+// with deviceSignIns, the core's own, after users. So at the census's limit the same rows are met first, and equal
+// counts come out in the same order.
 #[test]
 fn the_map_is_in_todays_order() {
     let todays = [
         "apiKeys",
         "runRefusals",
         "mcpGrants",
+        "mcpCodes",
         "mcpTokens",
         "pairings",
         "roomCodes",
@@ -1279,7 +1281,19 @@ fn the_map_is_in_todays_order() {
         "sites",
         "siteConnections",
         "pins",
+        "githubInstallations",
+        "githubRepos",
         "workingRules",
+        "releaseFeeds",
+        "releaseFeedQueue",
+        "releaseSends",
+        "githubLinks",
+        "githubStrays",
+        "githubProposals",
+        "changelogEntries",
+        "whatsTrueLinks",
+        "whatsTrueEvents",
+        "githubDeliveries",
         "docs",
         "docEdits",
         "docRevisions",
@@ -1295,6 +1309,8 @@ fn the_map_is_in_todays_order() {
         "databaseConfirmations",
         "issueBulkJobs",
         "issueBulkPieces",
+        "databaseImports",
+        "databaseImportChunks",
         "databaseChanges",
         "boards",
         "boardOps",
@@ -1307,14 +1323,27 @@ fn the_map_is_in_todays_order() {
         "historyMessages",
         "historyItems",
         "clientErrors",
+        "staleDigests",
         "errorDigests",
         "deletions",
         "workspaces",
         "users",
-        "deviceSignIns",
+        "mcpClients",
+        "signIns",
+        "ssoCodes",
+        "ssoSessions",
     ];
+    assert_eq!(ORDER, todays);
+    let mut core: Vec<&str> =
+        todays.iter().copied().filter(|name| Table::ALL.iter().any(|t| t.name() == *name)).collect();
+    let users = core.iter().position(|t| *t == "users").unwrap();
+    core.insert(users + 1, "deviceSignIns");
     let ours: Vec<&str> = CASCADE.iter().map(|e| e.table.name()).collect();
-    assert_eq!(ours, todays);
+    assert_eq!(ours, core);
+    // Every table krnl-import keeps rows of under a parent is in the order, so a census meets them where today's does.
+    for (table, _) in krnl_core::parents::PARENTS {
+        assert!(EDITOR_TABLES.contains(table) || ORDER.contains(table), "{table}");
+    }
 }
 
 // The sweep of what krnl-import kept aside finds kept rows by their parent, and asks whether a kept file is still
@@ -1337,6 +1366,7 @@ fn kept_rows_are_found_through_their_fields_indexes() {
                 explain(kept_rows_sql("docId"), params!["docMedia", "w", "d", 10, 0])?,
                 explain(kept_claim_sql(), params!["docMedia", "boardMedia", "issueMedia", "f"])?,
                 explain(kept_rows_sql("parentId"), params!["docs", "w", "d", 10, 0])?,
+                explain(kept_editor_text_sql(), params![EDITOR_TABLES[0], EDITOR_TABLES[1], "w", "d"])?,
             ])
         })
         .unwrap();
@@ -1344,6 +1374,7 @@ fn kept_rows_are_found_through_their_fields_indexes() {
     assert!(plans[0].contains("USING INDEX importedRows_by_docId"), "{}", plans[0]);
     assert!(plans[1].contains("USING INDEX importedRows_by_storageId"), "{}", plans[1]);
     assert!(plans[2].contains("USING INDEX importedRows_by_tbl"), "{}", plans[2]);
+    assert!(plans[3].contains("USING INDEX importedRows_by_id"), "{}", plans[3]);
 }
 
 // A kept table with no number is never a parent of kept rows, so taking its rows unchecked takes no one else's.
