@@ -268,11 +268,28 @@ fn cmp_keys(a: &[Option<Value>], b: &[Option<Value>]) -> Ordering {
     Ordering::Equal
 }
 
+/// Whether the (created, id) key `a` is further along a walk in `order` than `b`, as SQLite orders
+/// them: numbers by value, then text by its bytes, then blobs.
+fn further(a: &[Sql], b: &[Sql], order: Order) -> bool {
+    let number = |s: &Sql| match s {
+        Sql::Integer(i) => *i as f64,
+        Sql::Real(f) => *f,
+        _ => 0.0,
+    };
+    let id = |s: &Sql| match s {
+        Sql::Text(t) => (0, t.clone()),
+        _ => (1, String::new()),
+    };
+    let o = number(&a[0]).total_cmp(&number(&b[0])).then_with(|| id(&a[1]).cmp(&id(&b[1])));
+    o == if order == Order::Asc { Ordering::Greater } else { Ordering::Less }
+}
+
 /// Rows of an index range, fetched a batch at a time, each batch resuming after the last row by
 /// its key columns.
 pub(crate) struct IndexScan<'r, 'c> {
     read: &'r Read<'c>,
     table: Table,
+    index: &'static str,
     /// Conditions with their parameters: the equal fields, then the bounds.
     eq: Vec<(String, Vec<Sql>)>,
     bounds: Vec<(String, Vec<Sql>)>,
@@ -295,7 +312,13 @@ impl IndexScan<'_, '_> {
             .as_ref()
             .map(|keys| (format!("({}) {cmp} ({})", self.sort.join(", "), marks(keys.len())), keys.clone()));
         let terms: Vec<&(String, Vec<Sql>)> = self.eq.iter().chain(after.as_ref()).chain(&self.bounds).collect();
-        let mut sql = format!("select id, created, doc, {} from {} where 1", self.sort.join(", "), self.table.name());
+        // Named, as SQLite may take a shorter index on the same fields once every field is equal.
+        let mut sql = format!(
+            "select id, created, doc, {} from {t} indexed by {t}_{} where 1",
+            self.sort.join(", "),
+            self.index,
+            t = self.table.name()
+        );
         for (term, _) in &terms {
             sql += " and ";
             sql += term;
@@ -384,23 +407,40 @@ impl<'c> Read<'c> {
             })
             .collect();
         let mut bounds = Vec::new();
-        for (bound, inclusive_op, op) in [(&range.lower, ">=", ">"), (&range.upper, "<=", "<")] {
+        let mut start = None;
+        for (bound, lower, inclusive_op, op) in [(&range.lower, true, ">=", ">"), (&range.upper, false, "<=", "<")] {
             let Some((value, inclusive)) = bound else { continue };
             let op = if *inclusive { inclusive_op } else { op };
-            match rest.first() {
-                Some(f) => {
-                    let [t, c] = columns(f);
-                    let (kind, v) = arg_key(value);
-                    bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
-                }
+            let Some(f) = rest.first() else {
                 // A bound on _creationTime, checked to be a number in `bound`.
-                None => bounds.push((format!("created {op} ?"), vec![Sql::Real(value.as_f64().unwrap_or(0.0))])),
-            }
+                let at = Sql::Real(value.as_f64().unwrap_or(0.0));
+                if lower == (order == Order::Asc) {
+                    // Where the walk starts, as a key to walk past like a cursor's: SQLite seeks to
+                    // only one of the two, so the walk starts past the one further on. An id sorts
+                    // above '' and below any blob: past (at, '') takes rows at `at` in, past (at, x'')
+                    // leaves them out.
+                    let id = if *inclusive == lower { Sql::Text(String::new()) } else { Sql::Blob(Vec::new()) };
+                    start = Some(vec![at, id]);
+                } else {
+                    bounds.push((format!("created {op} ?"), vec![at]));
+                }
+                continue;
+            };
+            let [t, c] = columns(f);
+            let (kind, v) = arg_key(value);
+            bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
         }
-        let after = after.map(|c| c.resume(index, eq.len())).transpose()?;
+        let mut after = after.map(|c| c.resume(index, eq.len())).transpose()?;
+        if let Some(start) = start {
+            after = Some(match after {
+                Some(cursor) if further(&cursor, &start, order) => cursor,
+                _ => start,
+            });
+        }
         Ok(IndexScan {
             read: self,
             table: index.table,
+            index: index.name,
             eq: eq_terms,
             bounds,
             sort,
@@ -664,6 +704,30 @@ mod tests {
             let all_of = hids(range.clone(), order);
             assert_eq!([first, rest].concat(), all_of);
         }
+
+        // A cursor outside the bound: the walk starts at whichever of the two is further on.
+        let at = |hid: &str| {
+            let (id, created, hid) = rows.iter().find(|r| r.2 == hid).unwrap();
+            index.cursor(&obj(json!({"_id": id, "_creationTime": created, "boardId": "b", "hid": hid})))
+        };
+        let from = |range: &IndexRange, order, cursor: &Cursor| -> Vec<Value> {
+            store
+                .read(|r| {
+                    let (rows, _) = r.walk(range, order, Some(cursor))?.visible_page(&anyone(), &all, 100);
+                    Ok(rows.iter().map(|d| d.get()["hid"].clone()).collect())
+                })
+                .unwrap()
+        };
+        assert_eq!(from(&board.clone().gt("_creationTime", 20), Order::Asc, &at("a")), [json!("z")]);
+        assert_eq!(
+            from(&board.clone().gte("_creationTime", 20), Order::Asc, &at("a")),
+            [ties.clone(), vec![json!("z")]].concat()
+        );
+        assert_eq!(
+            from(&board.clone().lte("_creationTime", 20), Order::Desc, &at("z")),
+            [reversed(ties.clone()), vec![json!("a")]].concat()
+        );
+        assert_eq!(from(&board.clone().gte("_creationTime", 20), Order::Asc, &at(ties[0].as_str().unwrap())).len(), 3);
 
         // Every field of a longer index equal first.
         store
