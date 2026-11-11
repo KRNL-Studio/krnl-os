@@ -1604,3 +1604,20 @@ fn in_workspace_follows_the_hosted_schema() {
         .collect();
     assert!(wrong.is_empty(), "in_workspace disagrees with schema.ts for {wrong:?}");
 }
+
+/// Every field by which a row this importer keeps aside names its parent (krnl-core's `parents`) has an index
+/// in the store (`KEPT_FIELDS`, migration import/002-kept-fields), so deleting the parent for good finds the
+/// kept rows under it without reading every kept row. A table added to the map, or kept aside, fails here
+/// until its field is indexed. A run is kept only while it has not ended, so it is asked with no fields.
+#[test]
+fn each_parent_field_of_a_kept_table_has_an_index() {
+    let unindexed: Vec<String> = krnl_core::parents::PARENTS
+        .iter()
+        .filter(|(table, _)| matches!(place(table, &Map::new()), Ok(Place::Kept)))
+        .flat_map(|(table, links)| links.iter().map(move |(field, _)| (*table, *field)))
+        .filter(|(_, field)| !krnl_store::KEPT_FIELDS.contains(field))
+        .map(|(table, field)| format!("{table}.{field}"))
+        .collect();
+    assert!(unindexed.is_empty(), "kept rows found by an unindexed field: {unindexed:?}");
+    assert!(krnl_store::KEPT_FIELDS.contains(&"storageId"));
+}

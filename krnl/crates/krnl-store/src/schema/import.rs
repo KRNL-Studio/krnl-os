@@ -8,15 +8,139 @@
 //! app: the issue moved in without it, so it is never run twice, and the work queue's port decides.
 //! Under `databases.timeRefresh` it notes, by database id, a database moved in whose round of clock
 //! formulas is to start again here (database_move_in.rs starts it).
+//!
+//! A kept row is found by a field of its JSON: the parent it goes with when that parent is deleted for good
+//! (krnl-core's `parents`), or the file it claims. Each such field has a partial index on the field's value,
+//! guarded against a `doc` that is not JSON (`kept_field`); a query that reads the field writes the same
+//! expression, or SQLite does not use the index.
 
 use super::{Migration, Schema};
 
+/// The expression a kept row's `field` is read by, in an index and in every query that would use it.
+pub fn kept_field(field: &str) -> String {
+    format!("case when json_valid(doc) then json_extract(doc, '$.{field}') end")
+}
+
+/// The fields of a kept row that have an index (`import/002-kept-fields`): every parent field of a table
+/// krnl-import keeps aside (krnl-import's tests check this), and `storageId`, the file a media row claims.
+pub const KEPT_FIELDS: &[&str] = &[
+    "boardId",
+    "channelId",
+    "databaseId",
+    "docId",
+    "githubRepoId",
+    "id",
+    "issueId",
+    "projectId",
+    "threadId",
+    "storageId",
+];
+
+/// One partial index on a kept row's field, by table, workspace and the field's value (`kept_field`).
+macro_rules! kept_index {
+    ($field:literal) => {
+        concat!(
+            "create index importedRows_by_",
+            $field,
+            " on importedRows (tbl, workspaceId, ",
+            "(case when json_valid(doc) then json_extract(doc, '$.",
+            $field,
+            "') end))",
+            " where (case when json_valid(doc) then json_extract(doc, '$.",
+            $field,
+            "') end) is not null;\n"
+        )
+    };
+}
+
 pub(super) static SCHEMA: Schema = Schema {
-    migrations: &[Migration {
-        name: "import/001-held",
-        sql: "create table importedRows (id text primary key, tbl text not null, created real not null, doc text not null, workspaceId text not null);
+    migrations: &[
+        Migration {
+            name: "import/001-held",
+            sql: "create table importedRows (id text primary key, tbl text not null, created real not null, doc text not null, workspaceId text not null);
 create index importedRows_by_tbl on importedRows (tbl, workspaceId);
 create table importedFiles (id text primary key, workspaceId text not null, contentType text, size integer not null, sha256 text not null, content blob not null);",
-    }],
+        },
+        Migration {
+            name: "import/002-kept-fields",
+            sql: concat!(
+                kept_index!("boardId"),
+                kept_index!("channelId"),
+                kept_index!("databaseId"),
+                kept_index!("docId"),
+                kept_index!("githubRepoId"),
+                kept_index!("id"),
+                kept_index!("issueId"),
+                kept_index!("projectId"),
+                kept_index!("threadId"),
+                kept_index!("storageId"),
+            ),
+        },
+    ],
     indexes: &[],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    fn store(name: &str) -> Store {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("krnl-kept-{}-{name}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap()
+    }
+
+    // Each field named in KEPT_FIELDS has its index, written with `kept_field`, and no other has one.
+    #[test]
+    fn each_kept_field_has_its_index_with_the_same_expression() {
+        let store = store("indexes");
+        let indexes: Vec<(String, String)> = store
+            .read(|r| {
+                let mut stmt = r.conn().prepare(
+                    "select name, sql from sqlite_master where type = 'index' and tbl_name = 'importedRows'
+                     and name like 'importedRows_by_%' and name != 'importedRows_by_tbl' order by name",
+                )?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        let mut fields: Vec<&str> = KEPT_FIELDS.to_vec();
+        fields.sort_unstable();
+        let names: Vec<String> = indexes.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(names, fields.iter().map(|f| format!("importedRows_by_{f}")).collect::<Vec<_>>());
+        for ((_, sql), field) in indexes.iter().zip(&fields) {
+            let expression = kept_field(field);
+            assert!(sql.contains(&format!("(tbl, workspaceId, ({expression}))")), "{sql}");
+            assert!(sql.contains(&format!("where ({expression}) is not null")), "{sql}");
+        }
+    }
+
+    // A lookup of kept rows by a parent, and the check whether a kept file is still claimed, each read one
+    // index range rather than every kept row of the workspace.
+    #[test]
+    fn a_lookup_by_a_kept_field_uses_its_index() {
+        let store = store("plans");
+        let plan = |sql: &str| -> String {
+            store
+                .read(|r| {
+                    let mut stmt = r.conn().prepare(&format!("explain query plan {sql}"))?;
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(3))?;
+                    Ok(rows.collect::<Result<Vec<_>, _>>()?.join("; "))
+                })
+                .unwrap()
+        };
+        let by_parent = plan(&format!(
+            "select id, tbl, doc from importedRows where tbl = 'docMedia' and workspaceId = 'w' and {} = 'd' limit 10",
+            kept_field("docId")
+        ));
+        assert!(by_parent.contains("USING INDEX importedRows_by_docId"), "{by_parent}");
+        let claimed = plan(&format!(
+            "select exists(select 1 from importedRows where tbl in ('docMedia', 'boardMedia', 'issueMedia')
+             and workspaceId = 'w' and {} = 'f')",
+            kept_field("storageId")
+        ));
+        assert!(claimed.contains("USING INDEX importedRows_by_storageId"), "{claimed}");
+    }
+}
