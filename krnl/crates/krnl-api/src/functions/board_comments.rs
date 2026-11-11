@@ -76,13 +76,13 @@ pub(crate) fn commentable_board(ctx: &Ctx, r: &Read, me: &Doc, board: Option<Doc
     Ok(board)
 }
 
-// TS: hub/convex/boardComments.ts:36 (bodyOf)
-/// A stored row's field, null where it has none: a row the hosted app wrote may lack one, and indexing a
-/// `Doc` by a missing key panics.
+/// A stored row's field, null where it has none: an imported row is not checked against the schema and may
+/// lack one, and indexing a `Doc` by a missing key panics.
 fn field(d: &Doc, key: &str) -> Value {
     d.get(key).cloned().unwrap_or(Value::Null)
 }
 
+// TS: hub/convex/boardComments.ts:36 (bodyOf)
 fn body_of(body: &str) -> AppResult<&str> {
     let text = js_trim(body);
     if text.is_empty() || js_len(text) > MAX_BODY {
