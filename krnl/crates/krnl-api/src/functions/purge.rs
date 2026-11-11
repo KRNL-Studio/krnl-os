@@ -857,6 +857,7 @@ fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
 
 /// The query for the kept rows of `?1` in workspace `?2` whose `field` is `?3`, after rowid `?5` in rowid order
 /// (the index's own order past its fields), at most `?4`, each with the file it claims and the page it holds.
+/// The cursor starts at i64::MIN so zero and negative rowids are read too.
 fn kept_rows_sql(field: &str) -> String {
     format!(
         "select rowid, id, {}, {} from importedRows where tbl = ?1 and workspaceId = ?2 and {} = ?3 and rowid > ?5
@@ -961,7 +962,7 @@ fn kept_rows(
                 file: if super::files_access::MEDIA_TABLES.contains(&table) { text(2)? } else { None },
                 page: text(3)?,
                 edge: 0,
-                after: 0,
+                after: i64::MIN,
             })
         })
         .map_err(anyhow::Error::from)?;
@@ -1050,8 +1051,15 @@ fn drop_kept_under(
     let page_of = |kept: &Kept| -> AppResult<Option<Doc>> {
         Ok(held_page(w, kept, workspace)?.filter(|page| !live.contains(&(Table::Docs, id_of(page)))))
     };
-    let top =
-        Kept { rowid: 0, table: frame.table.name(), id: frame.id.clone(), file: None, page: None, edge: 0, after: 0 };
+    let top = Kept {
+        rowid: 0,
+        table: frame.table.name(),
+        id: frame.id.clone(),
+        file: None,
+        page: None,
+        edge: 0,
+        after: i64::MIN,
+    };
     let mut open: HashSet<(&str, String)> = HashSet::from([(top.table, top.id.clone())]);
     let mut stack = vec![top];
     while let Some(kept) = stack.last() {
@@ -1080,7 +1088,7 @@ fn drop_kept_under(
         let rows = kept_rows(w, (child, field), workspace, &parent, after, take)?;
         if rows.is_empty() {
             stack[last].edge += 1;
-            stack[last].after = 0;
+            stack[last].after = i64::MIN;
             continue;
         }
         for row in rows {
@@ -1432,7 +1440,7 @@ fn count_kept(
     tally: &mut Tally,
     stack: &mut Vec<Node>,
 ) -> AppResult<bool> {
-    let mut after = 0;
+    let mut after = i64::MIN;
     loop {
         let rows = kept_rows(r, (child, field), workspace, parent, after, tally.left() + 1)?;
         let Some(last) = rows.last() else { return Ok(true) };

@@ -1124,6 +1124,34 @@ fn a_page_goes_for_good_with_its_kept_pictures_and_editor_text() {
     assert_eq!(x.kept_ids(), (left, names(&["file-2", "file-3"])));
 }
 
+// Kept rows can have zero or negative SQLite rowids: the sweep and preview must start before those too.
+#[test]
+fn kept_rows_with_negative_and_zero_rowids_go_with_their_page() {
+    use krnl_store::rusqlite::params;
+    let x = Fx::new("df-kept-negative-rowid");
+    let page = x.doc(&x.rohit, "Pictures", None);
+    x.w.app
+        .store
+        .write(|tx| {
+            for rowid in [-5, 0] {
+                tx.conn().execute(
+                    "insert into importedRows (rowid, id, tbl, created, doc, workspaceId)
+                     values (?1, ?2, 'docMedia', 1, ?3, ?4)",
+                    params![rowid, krnl_core::new_id(Table::DocMedia), json!({ "docId": page }).to_string(), x.s.ws],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let preview = x.what_goes(&x.rohit, "doc", &page);
+    assert_eq!(other_records(&preview), 2, "{preview}");
+    x.remove(&x.rohit, "doc", &page, "Pictures").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Docs, &page));
+    assert_eq!(x.kept_ids(), (Vec::new(), Vec::new()));
+}
+
 // TS: none, as above. A board's kept pictures and comments go with it, and are said as today's dialog says them: the
 // comments in words, the pictures as other records.
 #[test]
