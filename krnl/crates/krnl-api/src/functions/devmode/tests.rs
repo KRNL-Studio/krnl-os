@@ -549,19 +549,26 @@ fn titles_cut_at_whole_words_and_do_not_split_emoji() {
     assert_eq!(pin_title(None, &"x".repeat(300)), "x".repeat(120));
     assert_eq!(pin_title(None, &format!("x{}", "😀".repeat(100))), format!("x{}", "😀".repeat(59)));
 }
-// TS: hub/convex/devmode.test.ts:421. Nothing left out.
+// TS: hub/convex/devmode.test.ts:421. Nothing left out. The best of three runs counts, so a busy machine pausing the
+// test once does not fail it, while a pattern that backtracks takes seconds every time.
 #[test]
 fn long_notes_and_titles_take_linear_time() {
     let n = 200000;
-    for (title, note) in [
-        (None, format!("{}x", ".".repeat(n))),
-        (Some(format!("{}x", ".".repeat(n))), "note".into()),
-        (Some(format!("{}x", ", ".repeat(n / 2))), "note".into()),
-        (None, "a. ".repeat(n / 3)),
+    for (name, title, note) in [
+        ("full stops in the note", None, format!("{}x", ".".repeat(n))),
+        ("full stops in the title", Some(format!("{}x", ".".repeat(n))), "note".into()),
+        ("commas and spaces", Some(format!("{}x", ", ".repeat(n / 2))), "note".into()),
+        ("short sentences", None, "a. ".repeat(n / 3)),
     ] {
-        let start = std::time::Instant::now();
-        pin_title(title.as_deref(), &note);
-        assert!(start.elapsed().as_millis() < 500);
+        let took = (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                pin_title(title.as_deref(), &note);
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(took.as_millis() < 500, "{name}: {took:?}");
     }
 }
 // TS: hub/convex/devmode.test.ts:437. Frame functions replace HTTP calls; nothing else left out.
