@@ -959,3 +959,19 @@ fn a_publisher_and_database_without_a_workspace_answer_no_form() {
     let e = f.internal(|ctx, w| submit(ctx, w, &token, &values, now_ms())).unwrap_err();
     assert_eq!(e.to_string(), "This form is no longer available");
 }
+
+// Not in TS: save's arguments are checked as its validator checks them: an argument it does not name is
+// refused, and so is `defaults` left out (`v.any()` is required).
+#[test]
+fn save_refuses_an_unknown_argument_and_a_missing_defaults() {
+    let f = fixture("forms-save-args");
+    let base = json!({"databaseId":f.db,"name":"Extra","fields":[],"defaults":{},"thankYou":""});
+    let mut extra = base.clone();
+    extra["colour"] = json!("blue");
+    assert!(matches!(f.w.call(&f.w.owner, "databaseForms:save", extra), Err(AppError::BadArgs(_))));
+    let mut missing = base.clone();
+    missing.as_object_mut().unwrap().remove("defaults");
+    assert!(matches!(f.w.call(&f.w.owner, "databaseForms:save", missing), Err(AppError::BadArgs(_))));
+    assert_eq!(f.forms().len(), 1);
+    assert!(f.w.call(&f.w.owner, "databaseForms:save", base).is_ok());
+}

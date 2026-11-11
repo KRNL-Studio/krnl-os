@@ -44,6 +44,9 @@ export default [
   // little-endian bytes in base64, which today's handler decodes before the function runs.
   ...['AAAAAAAA+H8=', 'AAAAAAAA8H8=', 'AAAAAAAA8P8='].map((bytes) => m('databaseForms:save', (s) => form(s, { dailyLimit: { $float: bytes } }))),
   m('databaseForms:save', (s) => form(s, { formId: NO_FORM })),
+  // An argument the validator does not name, and the required `defaults` left out.
+  m('databaseForms:save', (s) => form(s, { colour: 'blue' })),
+  m('databaseForms:save', (s) => { const { defaults, ...rest } = form(s); return rest; }),
   m('databaseForms:save', (s) => form(s, { formId: s.contactForm, name: 'Enquiries', redirect: 'https://example.com/thanks', dailyLimit: 20 })),
   // Without a number or a redirect, the number stays and the redirect goes.
   m('databaseForms:save', (s) => form(s, { formId: s.contactForm, name: 'Enquiries' })),
