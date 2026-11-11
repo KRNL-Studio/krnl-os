@@ -815,6 +815,10 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
 // they go with the row they hang under, found by krnl-core's `parents`. Each lookup reads one range of a
 // kept field's index (krnl-store's `import/002-kept-fields`), and the queries here write the field as
 // `kept_field` does, or SQLite would not use it.
+//
+// `importedRows` is this device's alone (krnl-store's schema/import.rs): another device that imported the
+// same workspace keeps its own, which a purge here never reaches. Decided: tracked with the sync blockers,
+// since sync is not on.
 
 /// Whether a link of `parents` from a kept row of `child` to `parent` is walked down. For a table the core has,
 /// only a link this map walks for its live rows: not one the map holds as a reference (a reply's root, a
@@ -836,9 +840,9 @@ fn followed(child: &str, field: &str, parent: &str) -> bool {
 /// The kept tables found under a row of `parent` (by today's name), each with the field that names the parent, in
 /// today's order. Not the editor's copy of a page: it goes with the page, as the component's rows do
 /// (`remove_editor_text`).
-/// Not a kept database: databases:moveIn drops one whose project has gone, with what it holds, and moves the rest
-/// in, and its copy here may already be in another project (database_move_in.rs). A database's kept rows do go
-/// with it once it is here.
+/// Not a kept database: databases:moveIn drops one whose project has gone, with what it holds (its forms among
+/// it), and moves the rest in, and its copy here may already be in another project (database_move_in.rs). A
+/// database's kept rows do go with it once it is here. Decided: the dialog does not count a kept database.
 fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
     let mut out: Vec<(&'static str, &'static str)> = PARENTS
         .iter()
@@ -1466,6 +1470,9 @@ fn is_beneath(r: &Read, table: Table, row: &Doc, root: &Root, seen: &mut HashSet
 /// deletes runs with everything else, and a run that a device is working on would vanish under its
 /// runner. Reading every run of the workspace in those two states is bounded by what can be live at
 /// once; each is then placed under the root or not. TS: lib/purge.ts:823 liveRunsUnder
+///
+/// Decided: a run krnl-import kept aside because it had not ended does not refuse the purge as a live one
+/// does. It came in inert, nothing on this device runs or can stop it, so it goes with its issue or project.
 fn live_runs_under(r: &Read, root: &Root) -> AppResult<(usize, bool)> {
     let table = root.kind.table();
     // An account, a doc and a database have no run beneath them.

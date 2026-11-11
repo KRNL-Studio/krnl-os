@@ -231,7 +231,8 @@ fn links_of(project: &Doc) -> Vec<Value> {
 /// The project's what's true? link: any link row of the project, as `linkOf` takes the first by `by_projectId`.
 /// TS: whatsTrue.ts:45 linkOf. The core has no `whatsTrueLinks` table yet, but an export carries those rows
 /// (without their credential) and krnl-import keeps them aside, so an imported project's link is there. The
-/// lookup reads the kept links of the project's workspace, at most one a project.
+/// lookup reads the kept links of the project's workspace, at most one a project. Decided: such a project
+/// stays refused until what's true? is ported with its unlink, which revokes the token (tracked).
 fn link_of(r: &Read, project: &Doc) -> AppResult<Option<String>> {
     let found = r
         .conn()
