@@ -97,6 +97,7 @@ mod docs;
 mod files_access;
 mod history;
 mod import;
+pub use import::{kept_field, KEPT_FIELDS};
 mod inbox;
 mod issue_bulk;
 mod issue_moves;

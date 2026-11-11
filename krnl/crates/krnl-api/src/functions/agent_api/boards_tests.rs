@@ -1433,3 +1433,330 @@ fn an_upload_this_board_holds_under_another_name_is_not_taken_twice() {
         "That upload already belongs to another board"
     );
 }
+
+// ------------------------------------------------------------ the comment actions
+
+fn comment_card(id: &str, x: i64, words: &str) -> Value {
+    json!({
+        "id": id, "x": x, "y": 0,
+        "width": { "mode": "fixed", "value": 300 }, "height": { "mode": "hug" },
+        "chrome": { "background": true, "border": true, "fill": "white" },
+        "components": [{ "id": format!("k{id}"), "kind": "text", "text": words }],
+        "children": [],
+    })
+}
+
+/// As boardComments.test.ts `world()`, with the agent checked in: Rohit's board Plan, cards c1 (Scope)
+/// and c2 (Build).
+fn comment_world(name: &str) -> (World, Studio, String, Value) {
+    let (w, s, key) = world(name);
+    let board = json!({
+        "id": "b", "name": "Plan", "theme": "paper", "links": [], "arrows": [],
+        "cards": [comment_card("c1", 0, "Scope"), comment_card("c2", 400, "Build")],
+    })
+    .to_string();
+    let board = w.ui("boards:create", json!({ "workspaceId": s.ws, "name": "Plan", "board": board }));
+    (w, s, key, board)
+}
+
+fn board_comments(w: &World, key: &str, args: Value) -> Value {
+    read(w, key, BOT, "board_comments", args).unwrap()
+}
+
+fn comment_rows(w: &World) -> u64 {
+    w.app.store.read(|r| r.count(Table::BoardComments, &[])).unwrap()
+}
+
+// TS: hub/convex/boardComments.test.ts:207. Nothing left out.
+#[test]
+fn an_agent_comments_on_a_card_replies_resolves_reads_and_deletes_as_a_person_may() {
+    let (w, _, key, board) = comment_world("board-comments-agent");
+    let made = w.ok(&key, BOT, "board_comment", json!({ "id": board, "card": "c2", "text": "Who builds this?" }));
+    assert_eq!(made["thread"], made["id"]);
+    refused_like(
+        &w,
+        &key,
+        "board_comment",
+        json!({ "id": board, "card": "gone", "text": "x" }),
+        "gone.{0,3} on that board",
+    );
+    refused_like(&w, &key, "board_comment", json!({ "id": board, "card": "c2", "resolved": true }), "needs the thread");
+    refused_like(&w, &key, "board_comment", json!({ "thread": made["thread"] }), "Give text to reply");
+    let reply = w.ui("boardComments:reply", json!({ "threadId": made["thread"], "body": "Eve does" }));
+    assert_like(
+        &w.ok(&key, BOT, "board_comment", json!({ "thread": made["thread"], "text": "Thanks", "resolved": true })),
+        json!({ "thread": made["thread"], "resolved": true }),
+    );
+
+    let all = board_comments(&w, &key, json!({ "id": board }));
+    let threads = all["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_like(
+        &threads[0],
+        json!({ "id": made["thread"], "card": "c2", "resolved": true, "resolvedBy": "claude@rog" }),
+    );
+    let said: Vec<Value> =
+        threads[0]["comments"].as_array().unwrap().iter().map(|c| json!([c["author"], c["text"]])).collect();
+    assert_eq!(
+        said,
+        [json!(["claude@rog", "Who builds this?"]), json!(["Rohit", "Eve does"]), json!(["claude@rog", "Thanks"])]
+    );
+    assert_eq!(board_comments(&w, &key, json!({ "id": board, "card": "c1" }))["threads"], json!([]));
+
+    assert_eq!(w.ok(&key, BOT, "board_comment_delete", json!({ "comment": reply })), json!({ "ok": true }));
+    assert_eq!(w.ok(&key, BOT, "board_comment_delete", json!({ "comment": made["thread"] })), json!({ "ok": true }));
+    assert_eq!(board_comments(&w, &key, json!({ "id": board }))["threads"], json!([]));
+    assert_eq!(comment_rows(&w), 0);
+}
+
+/// Each answer in full: a thread's fields, a reply, a resolve and a reopen alone, and what is left out.
+#[test]
+fn the_comment_actions_answer_in_full() {
+    let (w, _, key, board) = comment_world("board-comments-agent-shapes");
+    let made = w.ok(&key, BOT, "board_comment", json!({ "id": board, "card": "c1", "text": "  Too wide?  " }));
+    assert_eq!(made, json!({ "id": made["id"], "thread": made["id"] }));
+    let thread = made["thread"].clone();
+    let reply = w.ok(&key, BOT, "board_comment", json!({ "thread": thread, "text": "Cut it" }));
+    assert_eq!(reply, json!({ "thread": thread, "id": reply["id"] }));
+    assert_ne!(reply["id"], thread);
+    assert_eq!(
+        w.ok(&key, BOT, "board_comment", json!({ "thread": thread, "resolved": true })),
+        json!({ "thread": thread, "resolved": true })
+    );
+    // Resolving what is resolved changes nothing, and says so the same way.
+    assert_eq!(
+        w.ok(&key, BOT, "board_comment", json!({ "thread": thread, "resolved": true })),
+        json!({ "thread": thread, "resolved": true })
+    );
+    let all = board_comments(&w, &key, json!({ "id": board }));
+    let at = |i: usize| all["threads"][0]["comments"][i]["at"].clone();
+    assert!(at(0).is_number() && at(1).is_number());
+    let me = |id: &Value, text: &str, at: Value| json!({ "id": id, "author": BOT, "text": text, "at": at, "canRemove": true });
+    assert_eq!(
+        all,
+        json!({ "id": board, "threads": [{ "id": thread, "card": "c1", "resolved": true, "resolvedBy": BOT,
+            "comments": [me(&thread, "Too wide?", at(0)), me(&reply["id"], "Cut it", at(1))] }] })
+    );
+    // Opened again, a thread names no one who resolved it.
+    assert_eq!(
+        w.ok(&key, BOT, "board_comment", json!({ "thread": thread, "resolved": false })),
+        json!({ "thread": thread, "resolved": false })
+    );
+    let open = board_comments(&w, &key, json!({ "id": "Plan" }));
+    assert_eq!(open["threads"][0]["resolved"], json!(false));
+    assert!(open["threads"][0].get("resolvedBy").is_none());
+    assert!(open.get("truncated").is_none());
+    // A reply to a resolved thread opens it; resolved: true in the same call closes it again.
+    w.ok(&key, BOT, "board_comment", json!({ "thread": thread, "resolved": true }));
+    w.ok(&key, BOT, "board_comment", json!({ "thread": thread, "text": "More" }));
+    assert_eq!(board_comments(&w, &key, json!({ "id": board }))["threads"][0]["resolved"], json!(false));
+}
+
+/// Every refusal of the three actions that the TS test does not reach, in the TS's order of checks.
+#[test]
+fn each_comment_action_refuses_in_the_order_today_does() {
+    let (w, _, key, board) = comment_world("board-comments-agent-refusals");
+    let no = |action: &str, args: Value| refused(&w, &key, BOT, action, args);
+    let made = w.ok(&key, BOT, "board_comment", json!({ "id": board, "card": "c1", "text": "Start" }));
+    let thread = made["thread"].clone();
+    let reply = w.ok(&key, BOT, "board_comment", json!({ "thread": thread, "text": "A reply" }))["id"].clone();
+    let gone = json!(krnl_core::new_id(Table::BoardComments));
+
+    // resolved is read first, then the thread.
+    assert_eq!(
+        no("board_comment", json!({ "thread": 5, "resolved": "yes" })),
+        "resolved must be true or false; got \"yes\""
+    );
+    assert_eq!(
+        no("board_comment", json!({ "thread": thread, "resolved": null })),
+        "resolved must be true or false; got null"
+    );
+    assert_eq!(no("board_comment", json!({ "thread": 5 })), "thread must be text");
+    for not_a_thread in [json!("nonsense"), board.clone(), gone.clone(), reply.clone()] {
+        assert_eq!(no("board_comment", json!({ "thread": not_a_thread, "text": "x" })), "No such comment thread");
+    }
+    // An id of another table is refused before the text is read.
+    assert_eq!(no("board_comment", json!({ "thread": board, "text": 5 })), "No such comment thread");
+    assert_eq!(no("board_comment", json!({ "thread": thread, "text": 5 })), "text must be text");
+    assert_eq!(
+        no("board_comment", json!({ "thread": thread, "text": "x".repeat(10_001) })),
+        "text is 10,001 characters; the limit is 10,000"
+    );
+    assert_eq!(
+        no("board_comment", json!({ "thread": thread, "text": "" })),
+        "Give text to reply, or resolved: true or false"
+    );
+    assert_eq!(
+        no("board_comment", json!({ "thread": thread, "text": "   " })),
+        "Write a comment of 10,000 characters or less"
+    );
+    // An empty thread is none: the call is about a card.
+    assert_eq!(no("board_comment", json!({ "thread": "", "resolved": true })), "resolved needs the thread it is for");
+
+    // On a card: the board, then the card, then that it is on the board, then the text.
+    assert_eq!(no("board_comment", json!({ "card": "c1", "text": "x" })), "Give a board id or name");
+    assert_eq!(no("board_comment", json!({ "id": "Nope" })), "No board \"Nope\". The boards tool lists them.");
+    assert_eq!(no("board_comment", json!({ "id": board })), "card is required");
+    assert_eq!(
+        no("board_comment", json!({ "id": board, "card": "c".repeat(65) })),
+        "card is 65 characters; the limit is 64"
+    );
+    assert_eq!(
+        no("board_comment", json!({ "id": board, "card": "c 1" })),
+        "No card \"c 1\" on that board. board_read lists the cards with their ids."
+    );
+    assert_eq!(no("board_comment", json!({ "id": board, "card": "c2" })), "text is required");
+    assert_eq!(
+        no("board_comment", json!({ "id": board, "card": "c2", "text": "x".repeat(10_001) })),
+        "text is 10,001 characters; the limit is 10,000"
+    );
+    assert_eq!(
+        no("board_comment", json!({ "id": board, "card": "c2", "text": "  " })),
+        "Write a comment of 10,000 characters or less"
+    );
+
+    // board_comments: the board, then the card's length.
+    assert_eq!(refused_read(&w, &key, json!({})), "Give a board id or name");
+    assert_eq!(refused_read(&w, &key, json!({ "id": board, "card": 5 })), "card must be text");
+    assert_eq!(
+        refused_read(&w, &key, json!({ "id": board, "card": "c".repeat(65) })),
+        "card is 65 characters; the limit is 64"
+    );
+    assert_eq!(board_comments(&w, &key, json!({ "id": board, "card": "" }))["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(board_comments(&w, &key, json!({ "id": board, "card": "c9" }))["threads"], json!([]));
+
+    // board_comment_delete.
+    assert_eq!(no("board_comment_delete", json!({})), "comment is required");
+    for not_a_comment in [json!("nonsense"), board.clone(), gone] {
+        assert_eq!(no("board_comment_delete", json!({ "comment": not_a_comment })), "No such comment");
+    }
+
+    // An archived board is not there, by any of the three.
+    w.ui("boards:update", json!({ "boardId": board, "archived": true }));
+    let missing = format!("No board \"{}\". The boards tool lists them.", board.as_str().unwrap());
+    assert_eq!(refused_read(&w, &key, json!({ "id": board })), missing);
+    assert_eq!(no("board_comment", json!({ "id": board, "card": "c1", "text": "x" })), missing);
+    assert_eq!(no("board_comment", json!({ "thread": thread, "text": "x" })), "No such board");
+    assert_eq!(no("board_comment", json!({ "thread": thread, "resolved": true })), "No such board");
+    assert_eq!(no("board_comment_delete", json!({ "comment": reply })), "No such board");
+    w.ui("boards:update", json!({ "boardId": board, "archived": false }));
+
+    // A thread in another workspace is not one.
+    let other = w.studio("Other");
+    let elsewhere = w.ui(
+        "boards:create",
+        json!({ "workspaceId": other.ws, "name": "Away", "board": json!({ "id": "a", "name": "Away", "theme": "paper",
+            "links": [], "arrows": [], "cards": [comment_card("c1", 0, "There")] }).to_string() }),
+    );
+    let theirs = w.ui("boardComments:add", json!({ "boardId": elsewhere, "cardId": "c1", "body": "Not yours" }));
+    assert_eq!(no("board_comment", json!({ "thread": theirs, "text": "x" })), "No such comment thread");
+    assert_eq!(no("board_comment_delete", json!({ "comment": theirs })), "No such comment");
+}
+
+fn refused_read(w: &World, key: &str, args: Value) -> String {
+    read(w, key, BOT, "board_comments", args).unwrap_err()
+}
+
+/// What an agent may do follows its key's level for boards: one that may look reads and is refused the
+/// rest; one that may comment removes only its own comment.
+#[test]
+fn an_agent_comments_only_as_far_as_its_key_lets_it() {
+    let (w, s, key, board) = comment_world("board-comments-agent-levels");
+    let thread =
+        w.ok(&key, BOT, "board_comment", json!({ "id": board, "card": "c1", "text": "Start" }))["thread"].clone();
+    let limited = |label: &str, agent: &str, boards: &str| {
+        let (id, hash) = w.key(&s, label);
+        let perms = json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": boards, "agents": "edit" });
+        w.patch(Table::ApiKeys, &id, json!({ "perms": perms }));
+        w.ok(&hash, agent, "checkin", json!({}));
+        hash
+    };
+    let looker = limited("Looker", "looker@rog", "view");
+    let commenter = limited("Commenter", "commenter@rog", "comment");
+
+    let seen = read(&w, &looker, "looker@rog", "board_comments", json!({ "id": board })).unwrap();
+    assert_eq!(seen["threads"][0]["comments"][0]["canRemove"], json!(false));
+    for args in [
+        json!({ "id": board, "card": "c1", "text": "x" }),
+        json!({ "thread": thread, "text": "x" }),
+        json!({ "thread": thread, "resolved": true }),
+    ] {
+        assert_eq!(refused(&w, &looker, "looker@rog", "board_comment", args), "You cannot comment on this board");
+    }
+    assert_eq!(
+        refused(&w, &looker, "looker@rog", "board_comment_delete", json!({ "comment": thread })),
+        "You cannot comment on this board"
+    );
+
+    let own = w.ok(
+        &commenter,
+        "commenter@rog",
+        "board_comment",
+        json!({ "thread": thread, "text": "Mine", "resolved": true }),
+    );
+    assert_eq!(own, json!({ "thread": thread, "id": own["id"], "resolved": true }));
+    assert_eq!(
+        refused(&w, &commenter, "commenter@rog", "board_comment_delete", json!({ "comment": thread })),
+        "You can only remove your own comment"
+    );
+    assert_eq!(
+        w.ok(&commenter, "commenter@rog", "board_comment_delete", json!({ "comment": own["id"] })),
+        json!({ "ok": true })
+    );
+    let left = board_comments(&w, &key, json!({ "id": board }));
+    assert_eq!(left["threads"][0]["resolvedBy"], json!("commenter@rog"));
+    assert_eq!(left["threads"][0]["comments"].as_array().unwrap().len(), 1);
+}
+
+/// board_comments is a read: it answers through `read`, and a read-only key may use it.
+#[test]
+fn board_comments_is_a_read_and_the_other_two_are_not() {
+    let (w, _, key, board) = comment_world("board-comments-agent-read");
+    assert!(super::READ_ACTIONS.contains(&"board_comments"));
+    let Reply::Result(listed) = w.dispatch(&key, BOT, "board_comments", json!({ "id": board })) else {
+        panic!("board_comments did not answer")
+    };
+    assert_eq!(listed, json!({ "id": board, "threads": [] }));
+    for action in ["board_comment", "board_comment_delete"] {
+        assert_eq!(read(&w, &key, BOT, action, json!({})).unwrap_err(), format!("\"{action}\" is not a read"));
+    }
+}
+
+/// A comment the hosted app stored without its words or its card lists without them, as TS leaves an
+/// undefined field out of an answer, and no card filter finds it.
+#[test]
+fn a_comment_stored_without_a_field_lists_without_it() {
+    let (w, _, key, board) = comment_world("board-comments-agent-missing");
+    let thread =
+        w.ok(&key, BOT, "board_comment", json!({ "id": board, "card": "c1", "text": "Too wide?" }))["thread"].clone();
+    w.patch(Table::BoardComments, thread.as_str().unwrap(), json!({ "body": null, "cardId": null }));
+    let all = board_comments(&w, &key, json!({ "id": board }));
+    let t = all["threads"][0].as_object().unwrap();
+    assert!(!t.contains_key("card"));
+    let c = t["comments"][0].as_object().unwrap();
+    assert!(!c.contains_key("text"));
+    assert_eq!(c["author"], json!(BOT));
+    assert_eq!(board_comments(&w, &key, json!({ "id": board, "card": "c1" }))["threads"], json!([]));
+}
+
+/// Past 2,000 comments the oldest are left out, and the answer says so.
+#[test]
+fn a_board_with_more_comments_than_are_shown_says_it_is_truncated() {
+    let (w, s, key, board) = comment_world("board-comments-agent-truncated");
+    let ws = s.ws.clone();
+    w.app
+        .store
+        .write(|tx| {
+            for i in 0..2001 {
+                let row = json!({ "workspaceId": ws, "boardId": board, "cardId": "c1", "body": format!("n{i}"), "by": s.owner });
+                tx.insert(Table::BoardComments, crate::functions::fields(row))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let all = board_comments(&w, &key, json!({ "id": board }));
+    assert_eq!(all["truncated"], json!(true));
+    let threads = all["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 2000);
+    assert_eq!(threads[0]["comments"][0]["text"], json!("n1"));
+}
