@@ -5,6 +5,9 @@
 //! held in memory, by database, as keys.rs and rooms.rs hold theirs: they start full again when the app starts.
 //! A take is given back if its write does not commit (`Write::on_rollback`), as a rolled-back row would be, and
 //! a refused take writes nothing, as the limiter writes a bucket only when it allows.
+//!
+//! The buckets must be stored before the public route (`/api/forms/`) is mounted: held only in memory, a
+//! restart gives every form its day's allowance again.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

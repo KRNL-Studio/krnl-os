@@ -295,7 +295,8 @@ fn confirmations_bind_resolved_relation_ids() {
     d.refuses("db_rows_update", update, "Preview this exact update");
     assert!(d.rows().iter().all(|r| r["values"]["Company"].is_null()));
 }
-// TS: hub/convex/databaseAgent.test.ts:331. The catalogue's read-only flag is READ_ACTIONS here.
+// TS: hub/convex/databaseAgent.test.ts:331. Nothing left out: the remote catalogue the core serves marks the
+// reads read-only and the form writes not, and the reads run as reads (READ_ACTIONS).
 #[test]
 fn template_defaults_and_overrides() {
     let d = fixture("db-defaults");
@@ -312,6 +313,12 @@ fn template_defaults_and_overrides() {
     assert_eq!(d.get(Table::Databases, &d.db)["defaultTemplateId"], t["id"]);
     for name in ["db_templates", "db_forms"] {
         assert!(crate::functions::agent_api::READ_ACTIONS.contains(&name), "{name}");
+    }
+    for (name, read_only) in
+        [("db_templates", true), ("db_forms", true), ("db_form_save", false), ("db_form_delete", false)]
+    {
+        let tool = krnl_mcp::find_tool(krnl_mcp::remote_tools(), name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(tool.read_only, read_only, "{name}");
     }
 }
 // TS: hub/convex/databaseAgent.test.ts:352. Nothing left out.
@@ -1824,4 +1831,21 @@ fn a_form_takes_the_apps_text_refuses_what_is_not_a_boolean_or_number_and_keeps_
     d.refuses("db_form_save", json!({"form":form["id"],"daily_limit":true}), "daily_limit must be a number");
     let renamed = d.call("db_form_save", json!({"form":form["id"],"name":"Enquiries"}));
     assert_eq!(renamed["dailyLimit"], 20);
+}
+// Not in TS: a published form, as an agent reads it, carries neither its link's token nor the token's hash.
+#[test]
+fn the_agents_forms_carry_neither_token_nor_hash() {
+    let d = fixture("db-form-secrets");
+    let form = d.w.ui(
+        "databaseForms:save",
+        json!({"databaseId":d.db,"name":"Website","fields":[{"propertyId":"title","label":"Name","help":"","required":true}],"defaults":{},"thankYou":"Thanks"}),
+    );
+    d.w.ui("databaseForms:publish", json!({"databaseId":d.db,"formId":form,"enabled":true}));
+    let stored = d.get(Table::DatabaseForms, &form);
+    let (token, hash) = (stored["token"].as_str().unwrap(), stored["tokenHash"].as_str().unwrap());
+    let forms = d.call("db_forms", json!({}));
+    assert_eq!((&forms[0]["id"], &forms[0]["public"]), (&form, &json!(true)));
+    assert!(forms[0].get("token").is_none() && forms[0].get("tokenHash").is_none());
+    let shown = forms.to_string();
+    assert!(!shown.contains(token) && !shown.contains(hash), "{shown}");
 }

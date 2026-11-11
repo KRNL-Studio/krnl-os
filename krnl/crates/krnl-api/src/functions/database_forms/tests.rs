@@ -919,7 +919,9 @@ fn saving_a_form_refuses_what_it_cannot_keep() {
     assert_eq!(save(json!({})), "Use at most 50 forms");
 }
 
-// Not in TS: the other refusals of the form functions, and that no caller is given a token's hash.
+// Not in TS: the other refusals of the form functions, and that `databaseForms:list` gives the token but not
+// its hash. The agent's `db_forms`, which gives neither, is checked in database_agent/tests.rs
+// (`the_agents_forms_carry_neither_token_nor_hash`).
 #[test]
 fn the_form_functions_refuse_an_unknown_form_and_too_many_watchers() {
     let f = fixture("forms-other-refusals");
