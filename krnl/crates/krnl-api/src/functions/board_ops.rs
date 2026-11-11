@@ -1,6 +1,5 @@
 //! The canvas's operations, inverses and replay. TS: hub/convex/lib/boardOps.ts.
 //! Objects keep insertion order here because a rebuilt board is saved as JSON text.
-#![allow(dead_code, reason = "replay and inverses are also used by the forthcoming agent board actions")]
 
 use super::agent_api::args::js_number_json;
 use super::js::{js_len, truthy};
@@ -249,7 +248,7 @@ fn copy(target: &mut Node, k: &str, source: &Node, from: &str) {
 fn nullish(x: &Node) -> bool {
     matches!(x, Node::Undefined | Node::Scalar(Value::Null))
 }
-fn strict_eq(a: &Node, b: &Node) -> bool {
+pub(crate) fn strict_eq(a: &Node, b: &Node) -> bool {
     match (a, b) {
         (Node::Undefined, Node::Undefined) => true,
         (Node::Scalar(Value::Number(a)), Node::Scalar(Value::Number(b))) => a.as_f64() == b.as_f64(),
@@ -364,7 +363,7 @@ fn card_of(board: &Node, id: &Node) -> AppResult<Option<Found>> {
     }
 }
 // TS: hub/convex/lib/boardOps.ts:62 (findPart)
-fn find_part(card: &Node, id: &Node) -> AppResult<Option<Vec<String>>> {
+pub(crate) fn find_part(card: &Node, id: &Node) -> AppResult<Option<Vec<String>>> {
     fn walk(c: &Node, id: &Node, path: Vec<String>, depth: usize) -> AppResult<Option<Vec<String>>> {
         if depth > 100 {
             return Err(deep());

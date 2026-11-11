@@ -8,6 +8,9 @@
 
 mod admin;
 pub(crate) mod args;
+mod boards;
+#[cfg(test)]
+mod boards_tests;
 mod bulk;
 mod caller;
 mod checklist;
@@ -227,9 +230,17 @@ fn action_of(name: &str) -> Option<Action> {
         "file" => Action::Write(files::file),
         "history_search" => Action::Read(history::history_search),
         "history_session" => Action::Read(history::history_session),
+        "boards" => Action::Read(boards::boards),
+        "board_create" => Action::Write(boards::board_create),
+        "board_add" => Action::Write(boards::board_add),
+        "board_edit" => Action::Write(boards::board_edit),
+        "board_upload_url" => Action::Write(boards::board_upload_url),
+        "board_image" => Action::Write(boards::board_image),
+        "board_read" => Action::Read(boards::board_read),
         "runner_poll" => Action::Write(runner::runner_poll),
         "run_claim" => Action::Write(runner::run_claim),
         "run_update" => Action::Write(runner::run_update),
+        "board_update" => Action::Write(boards::board_update),
         "db_list" => Action::Read(databases::db_list),
         "db_create" => Action::Write(databases::db_create),
         "db_templates" => Action::Read(databases::db_templates),
