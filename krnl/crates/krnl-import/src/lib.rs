@@ -49,6 +49,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
+use krnl_core::parents::parents;
 use krnl_core::{table_number_of, Hlc, Table};
 use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::sign_in::{self, Binding, Via};
@@ -874,51 +875,6 @@ fn never_carried(table: &str, field: &str) -> bool {
         "whatsTrueLinks" => matches!(field, "credential" | "tokenId"),
         "databaseForms" => matches!(field, "token" | "tokenHash"),
         _ => false,
-    }
-}
-
-/// The fields that link a row of `table` to its parent, with the parent's table: the hosted app's
-/// cascade map (TS: hub/convex/lib/purge.ts:106 `cascade`, each table's `parents`) for the tables a
-/// workspace export carries, besides a row's workspace and its person, which are checked on their own.
-/// The export finds each row from its parent (TS: krnl/tools/export/export.mts:153 `walk`), and the
-/// hosted app deletes a row's children with it, so a real export holds every parent its rows name.
-/// The editor's copy of a page names the page as `id` (export.mts `EDITOR_TABLES`). Three links the map
-/// calls references count too, because the hosted app never leaves them pointing at a row that went,
-/// and the core writes through them: a reply's root, a sub-issue's parent and a sub-item's row (the
-/// map's `references` for messages, issues and databaseRows `parentId`). And a row or template holds
-/// its page (the map's `held: 'pageId'` for docs): the page goes with it and never on its own
-/// (TS: hub/convex/deleteForever.ts:198), and the core writes the page's title through it.
-fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
-    const PROJECT: (&str, &str) = ("projectId", "projects");
-    const FOLDER: (&str, &str) = ("folderId", "folders");
-    const ISSUE: (&str, &str) = ("issueId", "issues");
-    const DATABASE: (&str, &str) = ("databaseId", "databases");
-    const ROW: (&str, &str) = ("rowId", "databaseRows");
-    const BOARD: (&str, &str) = ("boardId", "boards");
-    const PAGE: (&str, &str) = ("pageId", "docs");
-    match table {
-        "roomCodes" | "grants" | "folders" | "retiredKeys" | "sites" | "githubRepos" | "workingRules"
-        | "changelogEntries" | "whatsTrueLinks" => &[PROJECT],
-        "channels" | "databases" | "boards" => &[PROJECT, FOLDER],
-        "issues" => &[PROJECT, FOLDER, ("parentId", "issues")],
-        "messages" => &[("channelId", "channels"), ("parentId", "messages")],
-        "issueDescriptions" | "issueActivity" | "issueMedia" | "reviews" | "issueMoves" => &[ISSUE],
-        "pins" => &[ISSUE, ("siteId", "sites")],
-        "githubLinks" => &[ISSUE, PROJECT],
-        "releaseFeeds" => &[PROJECT, ("githubRepoId", "githubRepos")],
-        "docs" => &[PROJECT, ("parentId", "docs"), FOLDER],
-        "docRevisions" | "docMedia" => &[("docId", "docs")],
-        "docLinks" => &[("fromId", "docs"), ("toId", "docs")],
-        "databaseRows" => &[DATABASE, ("parentId", "databaseRows"), PAGE],
-        "databaseTemplates" => &[DATABASE, PAGE],
-        "databaseViews" | "databaseForms" => &[DATABASE],
-        "databaseComments" => &[ROW],
-        "databaseRelationEdges" => &[("sourceId", "databaseRows"), ("targetId", "databaseRows")],
-        "databaseChanges" => &[DATABASE, ROW],
-        "boardOps" | "boardComments" | "boardMedia" => &[BOARD],
-        "runs" => &[PROJECT, ISSUE, ("channelId", "channels"), ("threadId", "messages")],
-        "prosemirrorSync/snapshots" | "prosemirrorSync/deltas" => &[("id", "docs")],
-        _ => &[],
     }
 }
 
