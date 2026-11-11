@@ -1,5 +1,5 @@
 //! Agent database actions and preview expiry. TS: hub/convex/databaseAgent.ts:1-1098.
-//! Forms and row comments wait for databaseForms.ts and databasePages.ts.
+//! Forms wait for databaseForms.ts. Row comments are database_pages.rs.
 
 use super::agent_api::{
     args::{js_to_number, Args},

@@ -193,6 +193,9 @@ jobs:
           echo "checked=yes" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always() && steps.report.outputs.checked == 'yes'
+        # The report is evidence, not the verdict: the step above already failed on any new difference.
+        # A full artifact store must not turn a passing comparison red.
+        continue-on-error: true
         with:
           name: side-by-side-report
           # The folder's files at its top, so the artifact keeps short paths a download can write back.

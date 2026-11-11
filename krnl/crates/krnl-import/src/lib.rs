@@ -790,6 +790,9 @@ fn carried(t: Table) -> bool {
     matches!(
         t,
         Table::ApiKeys
+            | Table::BoardMedia
+            | Table::BoardOps
+            | Table::Boards
             | Table::Channels
             | Table::DatabaseChanges
             | Table::DatabaseComments
@@ -840,11 +843,9 @@ fn place(table: &str, doc: &Map<String, Value>) -> Result<Place> {
         // Its bytes go into `importedFiles`, which file storage does not read yet: the row stays
         // beside them until both move into storage's own tables (KOB-181).
         Table::Storage => Place::Kept,
-        // A page's claim on one of those files waits beside it, so no claim names a file storage
-        // does not have, and both move in together (KOB-181).
-        Table::DocMedia => Place::Kept,
-        // An issue's screenshot claims its file the same way, and waits beside it for the same reason.
-        Table::IssueMedia => Place::Kept,
+        // A page's, a board's or an issue's claim on one of those files waits beside it, so no claim
+        // names a file storage does not have, and both move in together (KOB-181).
+        Table::DocMedia | Table::BoardMedia | Table::IssueMedia => Place::Kept,
         t => Place::Store(t),
     })
 }

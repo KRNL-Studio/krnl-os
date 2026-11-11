@@ -629,8 +629,13 @@ fn an_inbox_item_is_seen_only_while_everything_it_names_is() {
     assert!(!sees(json!({ "messageId": message })));
     w.patch(Table::Channels, &channel, json!({ "archivedAt": 1 }));
     assert!(!sees(json!({ "channelId": channel })));
-    // No boards table yet, so a board's item is hidden, and never fails the whole inbox.
-    assert!(!sees(json!({ "boardId": "k1234567890abcdefghijklmnopqrstu" })));
+    let board = w.put(Table::Boards, json!({"workspaceId":s.ws,"projectId":s.p,"archived":false}));
+    assert!(sees(json!({"boardId":board})));
+    w.patch(Table::Boards, &board, json!({"archived":true}));
+    assert!(!sees(json!({"boardId":board})));
+    w.patch(Table::Boards, &board, json!({"archived":false,"folderId":shut}));
+    assert!(!sees(json!({"boardId":board})));
+    assert!(!sees(json!({"boardId":krnl_core::new_id(Table::Boards)})));
 }
 
 #[test]

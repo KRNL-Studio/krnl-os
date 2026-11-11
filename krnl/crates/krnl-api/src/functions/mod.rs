@@ -23,6 +23,8 @@ mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
 mod agents;
+mod board_ops;
+mod boards;
 mod boot;
 mod branch_name;
 mod channels;
@@ -34,6 +36,7 @@ mod database_agent;
 mod database_computed;
 mod database_formula;
 mod database_move_in;
+mod database_pages;
 mod database_query;
 mod database_relations;
 mod database_row_copies;
@@ -70,6 +73,7 @@ mod scan;
 mod search;
 mod session_route;
 mod sessions;
+mod text_merge;
 mod users;
 mod work_queue;
 mod work_queue_state;
@@ -154,8 +158,10 @@ pub type Jobs = &'static [(&'static str, Job)];
 const MODULES: &[Functions] = &[
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
+    boards::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
     database_templates::FUNCTIONS,
     database_row_copies::FUNCTIONS,

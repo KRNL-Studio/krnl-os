@@ -2,7 +2,7 @@
 //! written here. A member gets the room's topic and a pass for their own id there, signed by this
 //! core (`crate::presence`), so a "here" counts only with a pass the core signed for that member.
 
-use krnl_core::{unported, AppError, Table};
+use krnl_core::{AppError, Table};
 use krnl_store::Read;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,10 +35,34 @@ pub fn room(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(me.map(|m| json!({ "key": key, "memberId": m["_id"], "pass": pass, "topic": topic })))
 }
 
-/// Who is on a board, and where (KOB-109). Boards have no table here until their port (T7), so
-/// there is no board to check the caller against. TS: presence.ts:40
-pub fn board_room(_ctx: &Ctx, _r: &Read, _a: Value) -> Reply {
-    unported!("presence:boardRoom");
+// TS: hub/convex/presence.ts:40 (boardRoom)
+pub fn board_room(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct A {
+        board_id: String,
+    }
+    let A { board_id } = args(a)?;
+    super::args::id_arg(&board_id, Table::Boards, "boardId")?;
+    let Some(board) = r.get(Table::Boards, &board_id)?.filter(|b| !super::js::truthy(b.get("archived"))) else {
+        return Ok(krnl_core::access::Visible::empty());
+    };
+    let Some((_, me)) = seen_member(ctx, r, str_of(&board, "workspaceId"))? else {
+        return Ok(krnl_core::access::Visible::empty());
+    };
+    if !crate::access::access(ctx, r, me.get()).can(
+        &crate::access::Place::of(&board),
+        crate::access::Feature::Boards,
+        crate::access::Level::View,
+    )? {
+        return Ok(krnl_core::access::Visible::empty());
+    }
+    let topic =
+        ctx.app.topics.topic(&format!("board-presence:{board_id}"), &format!("p{}", str_of(&board, "workspaceId")));
+    let claim = json!([me.get()["_id"], me.get()["name"]]).to_string();
+    let pass = ctx.app.presence.pass(&topic, &claim);
+    let key = ctx.app.presence.public_jwk();
+    Ok(me.map(|m| json!({ "topic": topic, "memberId": m["_id"], "name": m["name"], "pass": pass, "key": key })))
 }
 
 #[cfg(test)]
@@ -78,5 +102,28 @@ mod tests {
         assert!(!verify(key, topic, &w.me, pass));
         assert!(!verify(key, "atlas-p-other", &priya_id, pass));
         assert!(!verify(key, topic, &w.me, None));
+    }
+    // TS: hub/convex/collab.test.ts:225
+    #[test]
+    fn a_board_presence_pass_names_its_member_and_their_name() {
+        let w = World::new("board-presence");
+        let (priya, pid) = w.join("priya");
+        let p = w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Vale"}));
+        let board = |name: &str| w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"projectId":p,"name":name}));
+        let b = board("Plan");
+        let mine = w.ok(&priya, "presence:boardRoom", json!({"boardId":b}));
+        assert_eq!(json!([mine["memberId"], mine["name"]]), json!([pid, "Priya"]));
+        let topic = mine["topic"].as_str().unwrap();
+        for (id, name, want) in [(&pid, "Priya", true), (&pid, "Rohit", false), (&w.me, "Priya", false)] {
+            assert_eq!(verify(&mine["key"], topic, &json!([id, name]).to_string(), mine["pass"].as_str()), want);
+        }
+        assert_ne!(w.ok(&priya, "presence:room", json!({"roomId":w.ws}))["topic"], mine["topic"]);
+        let other = board("Other");
+        assert_ne!(w.ok(&priya, "presence:boardRoom", json!({"boardId":other}))["topic"], mine["topic"]);
+        assert!(w
+            .ok(&crate::functions::world::person("stranger"), "presence:boardRoom", json!({"boardId":b}))
+            .is_null());
+        w.ok(&w.owner, "boards:update", json!({"boardId":b,"archived":true}));
+        assert!(w.ok(&priya, "presence:boardRoom", json!({"boardId":b})).is_null());
     }
 }
