@@ -505,6 +505,7 @@ fn guests_keep_exactly_the_access_they_had() {
     );
 }
 
+// TS: hub/convex/folders.test.ts:245
 #[test]
 fn deleting_a_folder_moves_what_is_in_it_up_to_its_parent() {
     let w = world("delete");
@@ -514,14 +515,18 @@ fn deleting_a_folder_moves_what_is_in_it_up_to_its_parent() {
     let q4 = w.make(p, &w.res, Some(&campaigns), "Q4");
     let issue = w.new_issue(p, &w.res, Some(&campaigns), "Ads");
     let page = w.page(&w.priya_id, &w.res, None, Some(&campaigns), "Copy");
-    // TS also files a board here: the store has no Boards table yet, so four things move up, not five.
+    let board = text(&w.l.m(
+        p,
+        "boards:create",
+        json!({ "workspaceId":w.ws,"projectId":w.res,"folderId":campaigns,"name":"Plan" }),
+    ));
     let channel = text(&w.l.m(
         p,
         "channels:create",
         json!({ "workspaceId": w.ws, "projectId": w.res, "folderId": campaigns, "name": "ads" }),
     ));
 
-    assert_eq!(w.l.m(p, "folders:remove", json!({ "folderId": campaigns })), json!({ "moved": 4 }));
+    assert_eq!(w.l.m(p, "folders:remove", json!({ "folderId": campaigns })), json!({ "moved": 5 }));
     let got = w.get(o);
     let folders: Vec<(String, Value)> = got["folders"]
         .as_array()
@@ -533,6 +538,7 @@ fn deleting_a_folder_moves_what_is_in_it_up_to_its_parent() {
     assert!(got["folders"].as_array().unwrap().iter().any(|f| f["_id"] == q4.as_str()));
     assert_eq!(w.issue(o, &issue)["issue"]["folderId"], marketing.as_str());
     assert_eq!(w.l.row(Table::Docs, &page)["folderId"], marketing.as_str());
+    assert_eq!(w.l.row(Table::Boards, &board)["folderId"], marketing.as_str());
     let filed = got["channels"].as_array().unwrap().iter().find(|c| c["_id"] == channel.as_str()).unwrap().clone();
     assert_eq!(filed["folderId"], marketing.as_str());
 
@@ -794,7 +800,7 @@ fn what_cannot_be_resolved_counts_as_restricted() {
 }
 
 /// knowledgeBulk.test.ts "file several in a folder", with pages only: a subpage and one in another project are
-/// skipped, saying why, and the rest are filed. A board or database cannot be filed here yet.
+/// skipped, saying why, and the rest are filed. Boards use the same filing path.
 #[test]
 fn filing_several_at_once_skips_what_cannot_go_saying_why() {
     let w = world("many");
@@ -826,7 +832,11 @@ fn filing_several_at_once_skips_what_cannot_go_saying_why() {
         "ids: change at most 100 things at once, not 101"
     );
     let board = json!({ "workspaceId": w.ws, "folderId": hr, "items": [{ "kind": "board", "id": plan }] });
-    assert!(matches!(w.l.call(o, "mutation", "folders:fileMany", board), Err(AppError::Unported(_))));
+    assert_eq!(w.l.m(o, "folders:fileMany", board), json!({"done":0,"skipped":[{"id":plan,"reason":"No such board"}]}));
+    let board_id = text(&w.l.m(o, "boards:create", json!({"workspaceId":w.ws,"projectId":vale,"name":"Hiring"})));
+    let board = json!({"workspaceId":w.ws,"folderId":hr,"items":[{"kind":"board","id":board_id}]});
+    assert_eq!(w.l.m(o, "folders:fileMany", board), json!({"done":1,"skipped":[]}));
+    assert_eq!(w.l.row(Table::Boards, &board_id)["folderId"], hr.as_str());
 }
 
 /// workQueue.test.ts "open queue work stays in its folder": an issue with an open job, or one an open job

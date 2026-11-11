@@ -3,17 +3,14 @@
 //! A storage id alone never grants access; credential hashes are accepted only by internal calls
 //! (the download route, `storage::serve_file`).
 //!
-//! The core has no `boardMedia` or `issueMedia` table yet. `claims_of` reads each media table the
-//! core has, so a file claimed by one of those once it is ported is counted at once; until then no
-//! such claim can exist here (an export's rows of them wait in `importedRows`). A board's file is
-//! unported until boards are (KOB-187).
+//! Issue media is counted once its table is ported.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::id::is_id_of;
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -184,7 +181,15 @@ fn attachment_for(
         }
         return Ok(Some(Attachment { name: str_of(&a, "name").to_owned(), claim: a }));
     }
-    unported!("filesAccess attachmentFor of a board's file (boards are not in the core yet, KOB-187)")
+    let Some(mut a) = claims.board_media.into_iter().next() else { return Ok(None) };
+    let Some(board) = r.get(Table::Boards, str_of(&a, "boardId"))?.filter(|b| !archived(b)) else { return Ok(None) };
+    let Some(me) = member_in(str_of(&board, "workspaceId"))? else { return Ok(None) };
+    if access(ctx, r, &me).at(&Place::of(&board))?.boards < Level::View {
+        return Ok(None);
+    }
+    // Board media gets its workspace from the board for the reply proof.
+    a.insert("workspaceId".into(), board["workspaceId"].clone());
+    Ok(Some(Attachment { name: str_of(&a, "name").to_owned(), claim: a }))
 }
 
 /// A file's metadata, with a link to it, for a member who may see what holds it.
@@ -370,14 +375,16 @@ fn read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let StorageArgs { storage_id } = args(a)?;
     id_arg(&storage_id, Table::Storage, "storageId")?;
     let claims = claims_of(r, &storage_id)?;
-    if !claims.board_media.is_empty() {
-        unported!("filesAccess:read of a board's file (boards are not in the core yet, KOB-187)");
-    }
+    let board = match claims.board_media.first() {
+        Some(a) => r.get(Table::Boards, str_of(a, "boardId"))?,
+        None => None,
+    };
     let workspace_id = claims
         .doc_media
         .first()
         .and_then(|a| a.get("workspaceId"))
         .or_else(|| claims.issue_media.first().and_then(|a| a.get("workspaceId")))
+        .or_else(|| board.as_ref().and_then(|b| b.get("workspaceId")))
         .and_then(Value::as_str)
         .filter(|w| !w.is_empty());
     let Some(workspace_id) = workspace_id else { return Ok(Visible::empty()) };

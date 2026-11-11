@@ -545,27 +545,32 @@ fn a_board_stops_at_the_first_board_read() {
     let (_, key) = w.key(&s, "Files");
     let p = w.project(&s, "Launch");
     let page = doc(&w, &s, Some(&p), "Plan");
-    for args in [
-        json!({ "board": "Map", "folder": "" }),
-        json!({ "items": [{ "kind": "board", "id": "Map" }], "project": false, "folder": "" }),
-        json!({ "items": [{ "kind": "doc", "id": page }, { "kind": "board", "id": "Map" }], "folder": "" }),
-    ] {
-        assert!(matches!(
-            w.call(&key, BOT, "file", args),
-            Err(AppError::Unported("folders:file for a board (no Boards table yet)"))
-        ));
-    }
-    folder(&w, &p, "Research");
+    // One board is found by boardFor, which comes with the agent board actions.
     assert!(matches!(
-        w.dispatch(
+        w.call(&key, BOT, "file", json!({ "board": "Map", "folder": "" })),
+        Err(AppError::Unported("file for a board (the agent board actions are not ported yet)"))
+    ));
+    // In a list a board is filed by id, as TS fileManyFor does: a name finds none, and the rest still go.
+    refusal(
+        &w,
+        &key,
+        "file",
+        json!({ "items": [{ "kind": "board", "id": "Map" }], "project": false, "folder": "" }),
+        "bad_request",
+        "project must name one; leave it out to name none",
+    );
+    let research = folder(&w, &p, "Research");
+    assert_eq!(
+        w.call(
             &key,
             BOT,
             "file",
             json!({ "items": [{ "kind": "doc", "id": page }, { "kind": "board", "id": "Map" }], "folder": "Research" })
-        ),
-        Reply::Refused { status: 501, .. }
-    ));
-    assert!(!row(&w, Table::Docs, &page).contains_key("folderId"));
+        )
+        .unwrap(),
+        json!({ "filed": 1, "skipped": [{ "id": "Map", "reason": "No such board" }], "folder": "Research" })
+    );
+    assert_eq!(row(&w, Table::Docs, &page)["folderId"], json!(research));
     refusal(
         &w,
         &key,
