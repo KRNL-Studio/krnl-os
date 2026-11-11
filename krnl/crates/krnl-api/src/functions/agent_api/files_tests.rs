@@ -148,7 +148,7 @@ fn an_agent_files_a_database_and_takes_it_out() {
 }
 
 // TS: hub/convex/agentParity.test.ts:1454
-// Only the second thing to file is kept; property settings and other actions belong to other units.
+// The second thing to file and doc_update are kept; property settings and board_update belong to other units.
 #[test]
 fn a_second_thing_to_file_is_refused_before_either_moves() {
     let w = World::new("files-two");
@@ -168,10 +168,19 @@ fn a_second_thing_to_file_is_refused_before_either_moves() {
     );
     assert!(!row(&w, Table::Docs, &page).contains_key("folderId"));
     assert!(!row(&w, Table::Databases, &venues).contains_key("folderId"));
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "project": false, "title": "Renamed" }),
+        "bad_request",
+        "project must name one; leave it out to name none",
+    );
+    assert_eq!(row(&w, Table::Docs, &page)["title"], "Plan");
 }
 
 // TS: hub/convex/agentParity.test.ts:1660
-// Only file is kept; board_update and doc_update belong to other units.
+// file and doc_update are kept; board_update belongs to another unit.
 #[test]
 fn a_project_named_beside_an_id_must_be_the_items_own() {
     let w = World::new("files-project");
@@ -192,6 +201,15 @@ fn a_project_named_beside_an_id_must_be_the_items_own() {
         "That database is in Vale, not Ops",
     );
     assert!(!row(&w, Table::Databases, &venues).contains_key("folderId"));
+    let page = doc(&w, &s, Some(&ops), "Plan");
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "project": "Vale", "title": "Moved" }),
+        "bad_request",
+        "That doc is not in Vale",
+    );
 }
 
 // TS: hub/convex/agentParity.test.ts:1679
@@ -795,4 +813,233 @@ fn session_waiting_does_not_scan_beyond_two_hundred_notices() {
         Ok(())
     }).unwrap();
     assert_eq!(session_ok(&w, &key, A, "session_waiting", json!({})), json!({ "waiting": [] }));
+}
+
+fn perms(docs: &str) -> Value {
+    json!({ "chat": "edit", "issues": "edit", "docs": docs, "boards": "edit", "agents": "edit" })
+}
+
+// TS: hub/convex/agentParity.test.ts:134 "an agent renames a page, sets its icon and font, and archives and
+// restores it with its subpages". Nothing left out.
+#[test]
+fn an_agent_renames_a_page_sets_its_icon_and_font_and_archives_and_restores_it() {
+    let w = World::new("doc-update");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let page = doc(&w, &s, None, "Launch plan");
+    let sub = w.ui("docs:create", json!({ "workspaceId": s.ws, "parentId": page, "title": "Venues" }));
+    let sub = sub.as_str().unwrap();
+    assert_eq!(
+        w.ok(&key, BOT, "doc_update", json!({ "id": page, "title": "Launch brief", "icon": "🚀", "font": "serif" })),
+        json!({ "id": page, "title": "Launch brief", "icon": "🚀", "font": "serif", "archived": false })
+    );
+    let cleared = w.ok(&key, BOT, "doc_update", json!({ "id": page, "icon": null, "font": "default" }));
+    assert_eq!((&cleared["icon"], &cleared["font"]), (&Value::Null, &json!("default")));
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "font": "comic" }),
+        "bad_request",
+        "Invalid font: use default, sans, serif",
+    );
+    assert_eq!(w.ok(&key, BOT, "doc_update", json!({ "id": "Launch brief", "archived": true }))["archived"], true);
+    assert_eq!(row(&w, Table::Docs, sub)["archived"], true);
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": "Launch brief", "archived": false }),
+        "not_found",
+        "No doc \"Launch brief\". The docs tool lists them.",
+    );
+    w.ok(&key, BOT, "doc_update", json!({ "id": page, "archived": false }));
+    assert_eq!(
+        (&row(&w, Table::Docs, &page)["archived"], &row(&w, Table::Docs, sub)["archived"]),
+        (&json!(false), &json!(false))
+    );
+
+    w.set_access(&w.member(&s, BOT), None, perms("view"));
+    let refused = w.call(&key, BOT, "doc_update", json!({ "id": page, "title": "Mine now" })).unwrap_err();
+    assert!(message(refused).contains("edit access to docs"));
+    assert_eq!(row(&w, Table::Docs, &page)["title"], "Launch brief");
+
+    let elsewhere = w.studio("Private");
+    let hidden = doc(&w, &elsewhere, None, "Private");
+    let refused = w.call(&key, "claude@test", "doc_update", json!({ "id": hidden, "archived": true })).unwrap_err();
+    assert_eq!(message(refused), format!("No doc \"{hidden}\". The docs tool lists them."));
+    assert_eq!(row(&w, Table::Docs, &hidden)["archived"], false);
+}
+
+// TS: hub/convex/agentParity.test.ts:902
+// Only doc_update is kept here; board_update belongs to another unit and project_update is in admin_tests.rs.
+#[test]
+fn an_empty_title_becomes_untitled() {
+    let w = World::new("doc-update-untitled");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let page = doc(&w, &s, None, "Document");
+    assert_eq!(w.ok(&key, BOT, "doc_update", json!({ "id": page, "title": "" }))["title"], "Untitled");
+}
+
+// TS: hub/convex/agentParity.test.ts:1147
+// Only doc_update is kept here; the database actions are in database_agent/tests.rs, and board, project and
+// folder changes belong to other units.
+#[test]
+fn a_null_title_is_refused_and_a_row_page_takes_its_rows_longer_title() {
+    let w = World::new("doc-update-row-title");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let page = doc(&w, &s, None, "Document");
+    refusal(&w, &key, "doc_update", json!({ "id": page, "title": null }), "bad_request", "title must be text");
+    let database = database(&w, &s, None);
+    let row_id =
+        w.ok(&key, BOT, "db_rows_add", json!({ "database": database, "rows": [{ "Name": "Row" }] }))["ids"][0].clone();
+    let page_id = w.ok(&key, BOT, "db_row_files", json!({ "database": database, "row": row_id }))["pageId"].clone();
+    let long = "r".repeat(300);
+    assert_eq!(w.ok(&key, BOT, "doc_update", json!({ "id": page_id, "title": long }))["title"], json!(long));
+    let title = row(&w, Table::Databases, &database)["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["type"] == "title")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(row(&w, Table::DatabaseRows, row_id.as_str().unwrap())["values"][&title], json!(long));
+}
+
+// TS: hub/convex/agentParity.test.ts:1236
+// Only doc_update is kept here; board_update, done, project_update, message_edit and db_update are other units'.
+#[test]
+fn a_null_archived_is_refused_before_the_title_changes() {
+    let w = World::new("doc-update-null");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let page = doc(&w, &s, None, "Document");
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "title": "Renamed", "archived": null }),
+        "bad_request",
+        "archived must be true or false; got null",
+    );
+    assert_eq!(row(&w, Table::Docs, &page)["title"], "Document");
+}
+
+// TS: hub/convex/agentParity.test.ts:1358
+// Only the page icon is kept here; the template, conversion and database icon cases are in
+// database_agent/tests.rs.
+#[test]
+fn a_page_icon_takes_the_apps_limit_and_an_empty_one_is_kept() {
+    let w = World::new("doc-update-icon");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let page = doc(&w, &s, None, "Plan");
+    let ui = w.ui_as(&w.app.identity, "docs:update", json!({ "docId": page, "icon": "x".repeat(33) })).unwrap_err();
+    assert_eq!(message(ui), "An icon is at most 32 characters");
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "icon": "x".repeat(33) }),
+        "bad_request",
+        "An icon is at most 32 characters",
+    );
+    assert_eq!(w.ok(&key, BOT, "doc_update", json!({ "id": page, "icon": "" }))["icon"], "");
+    assert_eq!(row(&w, Table::Docs, &page)["icon"], "");
+}
+
+// TS: hub/convex/agentParity.test.ts:1712
+// Only doc_update is kept here; doc_metadata, file, board_update, board_read and the MCP catalogue are
+// other units', and the database parts are in database_agent/tests.rs.
+#[test]
+fn a_null_project_beside_a_page_is_refused() {
+    let w = World::new("doc-update-null-project");
+    let s = w.studio("KRNL");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let old = doc(&w, &s, Some(&vale), "Old plan");
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": old, "project": null, "title": "Renamed" }),
+        "bad_request",
+        "project must name one; leave it out to name none",
+    );
+}
+
+// TS: hub/convex/agentParity.test.ts:1742
+// Only doc_update is kept here; the database selectors are in database_agent/tests.rs, and board_update,
+// folder_update, file and project_update are other units'.
+#[test]
+fn an_empty_project_or_an_unknown_font_is_refused() {
+    let w = World::new("doc-update-empty-project");
+    let s = w.studio("KRNL");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let page = doc(&w, &s, Some(&vale), "Plan");
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "project": "", "title": "Changed" }),
+        "bad_request",
+        "project must name one; leave it out to name none",
+    );
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "font": "mono" }),
+        "bad_request",
+        "Invalid font: use default, sans, serif",
+    );
+}
+
+#[test]
+fn a_page_title_is_held_to_two_hundred_and_a_row_pages_to_two_thousand() {
+    let w = World::new("doc-update-limits");
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "Rohit's device");
+    let page = doc(&w, &s, None, "Plan");
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page, "title": format!("  {}  ", "t".repeat(201)) }),
+        "bad_request",
+        "title is 201 characters; the limit is 200",
+    );
+    assert_eq!(
+        w.ok(&key, BOT, "doc_update", json!({ "id": page, "title": format!("  {}  ", "t".repeat(200)) }))["title"],
+        json!("t".repeat(200))
+    );
+    refusal(&w, &key, "doc_update", json!({ "id": page, "icon": 5 }), "bad_request", "icon must be text");
+    refusal(&w, &key, "doc_update", json!({}), "bad_request", "id is required");
+    let database = database(&w, &s, None);
+    let row_id =
+        w.ok(&key, BOT, "db_rows_add", json!({ "database": database, "rows": [{ "Name": "Row" }] }))["ids"][0].clone();
+    let page_id = w.ok(&key, BOT, "db_row_files", json!({ "database": database, "row": row_id }))["pageId"].clone();
+    refusal(
+        &w,
+        &key,
+        "doc_update",
+        json!({ "id": page_id, "title": "t".repeat(2001) }),
+        "bad_request",
+        "title is 2,001 characters; the limit is 2,000",
+    );
+    // Archiving a row's page archives its row. The page of an archived row is no page to docPlace,
+    // so it comes back with its row, not by itself.
+    assert_eq!(w.ok(&key, BOT, "doc_update", json!({ "id": page_id, "archived": true }))["archived"], true);
+    assert_eq!(row(&w, Table::DatabaseRows, row_id.as_str().unwrap())["archived"], true);
+    refusal(&w, &key, "doc_update", json!({ "id": page_id, "archived": false }), "not_found", "No such row page");
+    w.ui(
+        "databases:rowsUpdate",
+        json!({ "databaseId": database, "edits": [{ "rowId": row_id, "values": {}, "archived": false }] }),
+    );
+    assert_eq!(row(&w, Table::Docs, page_id.as_str().unwrap())["archived"], false);
 }

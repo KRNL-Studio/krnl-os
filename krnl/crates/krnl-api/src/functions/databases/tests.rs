@@ -630,17 +630,12 @@ fn an_undone_later_edit_does_not_block_undoing_the_earlier_one() {
     assert_eq!(d.row(&row)["values"]["amount"], 0);
 }
 
-/// The comment is put in as databasePages:comment writes one, and the page edit as a revision a
-/// write leaves, since neither call is on the core yet.
+/// The page edit is put in as a revision a write leaves, since that call is not on the core yet.
 #[test]
 fn undoing_a_row_import_leaves_rows_that_gained_a_comment_or_a_page_edit_alone() {
     let d = fixture("undo-row-work");
     let commented = d.add(json!([{ "title": "Commented" }]));
-    d.w.put(
-        Table::DatabaseComments,
-        json!({ "workspaceId": d.w.ws, "databaseId": d.db, "rowId": ids(&commented)[0], "body": "Follow up",
-            "authorId": d.w.me }),
-    );
+    d.call("databasePages:comment", json!({ "rowId": ids(&commented)[0], "body": "Follow up" }));
     let undone = d.undo(&commented["batchId"], "undo-commented");
     assert_eq!((&undone["conflicts"], &undone["restored"]), (&json!(1), &json!(0)));
     let edited = d.add(json!([{ "title": "Edited page" }]));
@@ -1823,11 +1818,7 @@ fn filled(w: &World, ws: &str, place: Value, name: &str) -> (String, Vec<Value>)
         })
         .unwrap();
     call("databases:appendFiles", json!({ "rowId": rows[0], "propertyId": "docs", "storageIds": [file] }));
-    // No call writes a row's comment on the core yet: put in as databaseComments.ts writes one.
-    w.put(
-        Table::DatabaseComments,
-        json!({ "workspaceId": ws, "databaseId": db, "rowId": rows[1], "body": "a note", "by": w.me }),
-    );
+    call("databasePages:comment", json!({ "rowId": rows[1], "body": "a note" }));
     (db, rows)
 }
 

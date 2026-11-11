@@ -133,7 +133,7 @@ fn id_of(d: &Value) -> String {
     js_string(Some(field(d, "_id")))
 }
 
-fn title_property(database: &Value) -> Value {
+pub(crate) fn title_property(database: &Value) -> Value {
     properties(database).iter().find(|p| field(p, "type") == "title").cloned().unwrap_or(Value::Null)
 }
 
