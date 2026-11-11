@@ -28,9 +28,7 @@ use crate::rpc::Ctx;
 const LEVELS: [&str; 4] = ["none", "view", "comment", "edit"];
 const FEATURE_NAMES: [&str; 5] = ["chat", "issues", "docs", "boards", "agents"];
 const ROLES: [&str; 4] = ["owner", "admin", "member", "guest"];
-// TS: hub/convex/workingRules.ts:31
-const AGENTS_CANNOT_WRITE: &str =
-    "Working rules are written by people, so an agent can't change the rules it works under. Ask an owner or admin to change them.";
+use crate::functions::working_rules::AGENTS_CANNOT_WRITE;
 
 fn bad(message: impl Into<String>) -> AppError {
     AppError::app("bad_request", message)

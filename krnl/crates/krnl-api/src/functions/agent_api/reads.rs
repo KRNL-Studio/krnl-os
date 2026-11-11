@@ -346,16 +346,23 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
             }
         }
     }
+    let mut project_rules = Vec::new();
     let mut unmoved = Vec::new();
     for pid in &project_ids {
         let Some(project) = r.get(Table::Projects, pid)? else { continue };
         // lib/mergeMoves.ts mergesMove reads the project's connected GitHub repositories. Connecting one is
         // the GitHub module's port; until then no project here has one, so a merge moves nothing.
         unmoved.push(format!("{} ({})", str_of(&project, "name"), str_of(&project, "key")));
-        // KOB-124: the working rules of each project. workingRules.ts is not ported and this store has no
-        // workingRules table, so no project has rules yet.
+        if let Some(mut rules) = crate::functions::working_rules::rules_out(
+            crate::functions::working_rules::rules_of(r, str_of(me, "workspaceId"), Some(pid))?.as_ref(),
+        ) {
+            rules["project"] = json!(format!("{} ({})", str_of(&project, "name"), str_of(&project, "key")));
+            project_rules.push(rules);
+        }
     }
-    // The workspace's own working rules: none yet, for the same reason.
+    let wr = crate::functions::working_rules::rules_out(
+        crate::functions::working_rules::rules_of(r, str_of(me, "workspaceId"), None)?.as_ref(),
+    );
     let issues_out: Vec<Visible<Value>> = open
         .into_iter()
         .filter_map(|i| allowed(&viewer, i, true))
@@ -390,6 +397,13 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
         );
     }
     answer = answer.with("waiting", waiting).with("yourIssues", list(issues_out));
+    if wr.is_some() || !project_rules.is_empty() {
+        let mut rules = json!({ "projects": project_rules });
+        if let Some(wr) = wr {
+            rules["workspace"] = wr;
+        }
+        answer = answer.text("rules", rules);
+    }
     if !unmoved.is_empty() {
         answer = answer.text("afterMerge", json!(after_merge(&unmoved)));
     }
