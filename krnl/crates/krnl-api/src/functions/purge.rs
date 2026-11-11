@@ -814,9 +814,7 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
 // files until KOB-181, a database's rows until databases:moveIn) would be rows of the workspace today, so
 // they go with the row they hang under, found by krnl-core's `parents`. Each lookup reads one range of a
 // kept field's index (krnl-store's `import/002-kept-fields`), and the queries here write the field as
-// `kept_field` does, or SQLite would not use it. A field with no index (a link of a core table only, such
-// as a page's sub-pages) reads that table's kept rows in the workspace instead, which the importer leaves
-// empty.
+// `kept_field` does, or SQLite would not use it.
 
 /// Whether a link of `parents` from a kept row of `child` to `parent` is walked down. For a table the core has,
 /// only a link this map walks for its live rows: not one the map holds as a reference (a reply's root, a

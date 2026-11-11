@@ -1365,7 +1365,6 @@ fn kept_rows_are_found_through_their_fields_indexes() {
             Ok([
                 explain(kept_rows_sql("docId"), params!["docMedia", "w", "d", 10, 0])?,
                 explain(kept_claim_sql(), params!["docMedia", "boardMedia", "issueMedia", "f"])?,
-                explain(kept_rows_sql("parentId"), params!["docs", "w", "d", 10, 0])?,
                 explain(kept_editor_text_sql(), params![EDITOR_TABLES[0], EDITOR_TABLES[1], "w", "d"])?,
             ])
         })
@@ -1373,8 +1372,7 @@ fn kept_rows_are_found_through_their_fields_indexes() {
     println!("{plans:#?}");
     assert!(plans[0].contains("USING INDEX importedRows_by_docId"), "{}", plans[0]);
     assert!(plans[1].contains("USING INDEX importedRows_by_storageId"), "{}", plans[1]);
-    assert!(plans[2].contains("USING INDEX importedRows_by_tbl"), "{}", plans[2]);
-    assert!(plans[3].contains("USING INDEX importedRows_by_id"), "{}", plans[3]);
+    assert!(plans[2].contains("USING INDEX importedRows_by_id"), "{}", plans[2]);
 }
 
 // A kept table with no number is never a parent of kept rows, so taking its rows unchecked takes no one else's.
@@ -1426,4 +1424,24 @@ fn every_held_link_holds_its_page_in_the_one_field_the_sweep_reads() {
             }
         }
     }
+}
+
+// Every field by which the sweep finds kept rows under a parent has its index (krnl-store's KEPT_FIELDS, migration
+// import/002-kept-fields), for every table of krnl-core's `parents`, whatever krnl-import keeps today: an older import
+// kept rows of tables it now stores, which databases:moveIn has not moved in yet. A link added to the map fails here
+// until its field is indexed. The editor's copy of a page is found by `id` and the claims on a file by `storageId`.
+#[test]
+fn every_field_the_sweep_finds_kept_rows_by_has_an_index() {
+    let mut parents: Vec<&str> = krnl_core::parents::PARENTS.iter().flat_map(|(_, links)| links.iter().map(|l| l.1)).collect();
+    parents.sort_unstable();
+    parents.dedup();
+    let mut unindexed: Vec<String> = parents
+        .iter()
+        .flat_map(|parent| kept_under(parent))
+        .filter(|(_, field)| !krnl_store::KEPT_FIELDS.contains(field))
+        .map(|(table, field)| format!("{table}.{field}"))
+        .collect();
+    unindexed.dedup();
+    assert!(unindexed.is_empty(), "kept rows found by an unindexed field: {unindexed:?}");
+    assert!(krnl_store::KEPT_FIELDS.contains(&"id") && krnl_store::KEPT_FIELDS.contains(&"storageId"));
 }

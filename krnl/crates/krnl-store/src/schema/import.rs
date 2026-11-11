@@ -21,8 +21,10 @@ pub fn kept_field(field: &str) -> String {
     format!("case when json_valid(doc) then json_extract(doc, '$.{field}') end")
 }
 
-/// The fields of a kept row that have an index (`import/002-kept-fields`): every parent field of a table
-/// krnl-import keeps aside (krnl-import's tests check this), each by table, workspace and value, and
+/// The fields of a kept row that have an index (`import/002-kept-fields`): every field by which krnl-api's
+/// purge finds kept rows under their parent, through krnl-core's `parents` (krnl-api's purge tests check this
+/// for every table there, whatever krnl-import keeps today: an older import kept rows of tables it now
+/// stores), each by table, workspace and value, and
 /// `storageId`, the file a media row claims, by table and value alone: a file is claimed whatever the
 /// workspace of the row that claims it, as today's `claimsOf` asks.
 pub const KEPT_FIELDS: &[&str] = &[
@@ -30,11 +32,19 @@ pub const KEPT_FIELDS: &[&str] = &[
     "channelId",
     "databaseId",
     "docId",
+    "folderId",
+    "fromId",
     "githubRepoId",
     "id",
     "issueId",
+    "parentId",
     "projectId",
+    "rowId",
+    "siteId",
+    "sourceId",
+    "targetId",
     "threadId",
+    "toId",
     "storageId",
 ];
 
@@ -70,11 +80,19 @@ create table importedFiles (id text primary key, workspaceId text not null, cont
                 kept_index!("channelId"),
                 kept_index!("databaseId"),
                 kept_index!("docId"),
+                kept_index!("folderId"),
+                kept_index!("fromId"),
                 kept_index!("githubRepoId"),
                 kept_index!("id"),
                 kept_index!("issueId"),
+                kept_index!("parentId"),
                 kept_index!("projectId"),
+                kept_index!("rowId"),
+                kept_index!("siteId"),
+                kept_index!("sourceId"),
+                kept_index!("targetId"),
                 kept_index!("threadId"),
+                kept_index!("toId"),
                 "create index importedRows_by_storageId on importedRows (tbl, ",
                 "(case when json_valid(doc) then json_extract(doc, '$.storageId') end))",
                 " where (case when json_valid(doc) then json_extract(doc, '$.storageId') end) is not null;\n",
