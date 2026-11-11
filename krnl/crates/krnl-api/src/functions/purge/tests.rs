@@ -1335,7 +1335,7 @@ fn kept_rows_are_found_through_their_fields_indexes() {
             };
             Ok([
                 explain(kept_rows_sql("docId"), params!["docMedia", "w", "d", 10, 0])?,
-                explain(kept_claim_sql(), params!["docMedia", "boardMedia", "issueMedia", "w", "f"])?,
+                explain(kept_claim_sql(), params!["docMedia", "boardMedia", "issueMedia", "f"])?,
                 explain(kept_rows_sql("parentId"), params!["docs", "w", "d", 10, 0])?,
             ])
         })

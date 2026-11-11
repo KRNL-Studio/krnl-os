@@ -22,7 +22,9 @@ pub fn kept_field(field: &str) -> String {
 }
 
 /// The fields of a kept row that have an index (`import/002-kept-fields`): every parent field of a table
-/// krnl-import keeps aside (krnl-import's tests check this), and `storageId`, the file a media row claims.
+/// krnl-import keeps aside (krnl-import's tests check this), each by table, workspace and value, and
+/// `storageId`, the file a media row claims, by table and value alone: a file is claimed whatever the
+/// workspace of the row that claims it, as today's `claimsOf` asks.
 pub const KEPT_FIELDS: &[&str] = &[
     "boardId",
     "channelId",
@@ -73,7 +75,9 @@ create table importedFiles (id text primary key, workspaceId text not null, cont
                 kept_index!("issueId"),
                 kept_index!("projectId"),
                 kept_index!("threadId"),
-                kept_index!("storageId"),
+                "create index importedRows_by_storageId on importedRows (tbl, ",
+                "(case when json_valid(doc) then json_extract(doc, '$.storageId') end))",
+                " where (case when json_valid(doc) then json_extract(doc, '$.storageId') end) is not null;\n",
             ),
         },
     ],
@@ -92,7 +96,8 @@ mod tests {
         Store::open(&dir.join("krnl.db"), &[7u8; 32]).unwrap()
     }
 
-    // Each field named in KEPT_FIELDS has its index, written with `kept_field`, and no other has one.
+    // Each field named in KEPT_FIELDS has its index, written with `kept_field`, and no other has one. A file's
+    // claims are found in every workspace, so `storageId`'s index has no workspace.
     #[test]
     fn each_kept_field_has_its_index_with_the_same_expression() {
         let store = store("indexes");
@@ -112,7 +117,8 @@ mod tests {
         assert_eq!(names, fields.iter().map(|f| format!("importedRows_by_{f}")).collect::<Vec<_>>());
         for ((_, sql), field) in indexes.iter().zip(&fields) {
             let expression = kept_field(field);
-            assert!(sql.contains(&format!("(tbl, workspaceId, ({expression}))")), "{sql}");
+            let columns = if *field == "storageId" { "tbl" } else { "tbl, workspaceId" };
+            assert!(sql.contains(&format!("({columns}, ({expression}))")), "{sql}");
             assert!(sql.contains(&format!("where ({expression}) is not null")), "{sql}");
         }
     }
@@ -138,7 +144,7 @@ mod tests {
         assert!(by_parent.contains("USING INDEX importedRows_by_docId"), "{by_parent}");
         let claimed = plan(&format!(
             "select exists(select 1 from importedRows where tbl in ('docMedia', 'boardMedia', 'issueMedia')
-             and workspaceId = 'w' and {} = 'f')",
+             and {} = 'f')",
             kept_field("storageId")
         ));
         assert!(claimed.contains("USING INDEX importedRows_by_storageId"), "{claimed}");

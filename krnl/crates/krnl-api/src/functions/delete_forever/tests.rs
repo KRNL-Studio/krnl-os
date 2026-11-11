@@ -1293,3 +1293,35 @@ fn a_kept_row_whose_id_is_another_tables_stays_and_is_no_parent() {
     assert!(x.gone(Table::Databases, &database));
     assert_eq!(x.kept_ids(), (names(&["change-1", "not-a-row"]), Vec::new()));
 }
+
+// TS: hub/convex/lib/purge.ts:606 dropFile and lib/media.ts:12 claimsOf, which asks by the file alone: a file goes only
+// once no claim on it is left, live or kept, in any workspace. A kept claim whose field is not a text claims nothing.
+#[test]
+fn a_file_goes_only_once_no_claim_is_left_live_or_kept_in_any_workspace() {
+    let x = Fx::new("df-kept-claims");
+    let page = x.doc(&x.rohit, "Pictures", None);
+    let issue = x.ok(&x.rohit, "issues:create", json!({ "projectId": x.vale, "title": "Shots" }));
+    let (issue, key) = (issue["id"].as_str().unwrap().to_owned(), issue["key"].as_str().unwrap().to_owned());
+    let ws = x.s.ws.as_str();
+    // A live file of the page, which a row krnl-import kept for another workspace also claims.
+    let live = x.w.put(Table::Storage, json!({ "path": "picture", "contentType": "image/png", "size": 3 }));
+    x.w.put(Table::DocMedia, json!({ "workspaceId": ws, "docId": page, "storageId": live, "name": "picture" }));
+    x.keep("elsewhere", &[("theirs", "boardMedia", json!({ "workspaceId": "elsewhere", "storageId": live }))]);
+    // A kept file of the issue, which another workspace's kept page also claims; and a claim that is a number.
+    x.keep(
+        ws,
+        &[
+            ("shot", "issueMedia", json!({ "workspaceId": ws, "issueId": issue, "storageId": "shared" })),
+            ("odd", "issueMedia", json!({ "workspaceId": ws, "issueId": issue, "storageId": 42 })),
+        ],
+    );
+    x.keep("elsewhere", &[("their-page", "docMedia", json!({ "workspaceId": "elsewhere", "storageId": "shared" }))]);
+    x.keep_files(ws, &names(&["shared"]));
+
+    x.remove(&x.rohit, "doc", &page, "Pictures").unwrap();
+    x.remove(&x.rohit, "issue", &issue, &key).unwrap();
+    x.settle();
+    assert!(x.gone(Table::Docs, &page) && x.gone(Table::Issues, &issue));
+    assert!(!x.gone(Table::Storage, &live), "a kept row elsewhere still claims the page's file");
+    assert_eq!(x.kept_ids(), (names(&["shared", "their-page", "theirs"]), names(&["shared"])));
+}

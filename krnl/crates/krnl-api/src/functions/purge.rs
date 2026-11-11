@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use krnl_core::id::is_id_of;
 use krnl_core::parents::{is_id_of_table, number_of, PARENTS};
 use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::types::Value as SqlValue;
 use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{kept_field, Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
@@ -652,9 +653,10 @@ fn id_of(row: &Doc) -> String {
     str_of(row, "_id").to_owned()
 }
 
-/// A file goes when the last row that claims it does. TS: lib/purge.ts:606 dropFile
+/// A file goes when the last row that claims it does: a live media row, or one krnl-import kept aside, in any
+/// workspace. TS: lib/purge.ts:606 dropFile
 fn drop_file(w: &Write, storage_id: &str, counts: &mut Counts) -> AppResult<()> {
-    if claims_of(w, storage_id)?.count > 0 {
+    if claims_of(w, storage_id)?.count > 0 || kept_claim(w, storage_id)? {
         return Ok(());
     }
     let Some(file) = w.get(Table::Storage, storage_id)? else { return Ok(()) };
@@ -739,12 +741,16 @@ fn kept_rows_sql(field: &str) -> String {
     )
 }
 
-/// The query for whether a kept media row of workspace `?4` (`?1` to `?3`) still claims file `?5`.
+/// The query for whether a kept media row (`?1` to `?3`), of any workspace, still claims file `?4`.
 fn kept_claim_sql() -> String {
-    format!(
-        "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and workspaceId = ?4 and {} = ?5)",
-        kept_field("storageId")
-    )
+    format!("select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and {} = ?4)", kept_field("storageId"))
+}
+
+/// Whether a media row krnl-import kept aside, in any workspace, claims the file. TS: lib/media.ts:12 claimsOf,
+/// for the claims that wait in `importedRows`.
+fn kept_claim(r: &Read, file: &str) -> AppResult<bool> {
+    let [a, b, c] = super::files_access::MEDIA_TABLES;
+    Ok(r.conn().query_row(&kept_claim_sql(), params![a, b, c, file], |row| row.get(0)).map_err(anyhow::Error::from)?)
 }
 
 /// A kept row: its table, its id, the file it claims, the next kept table under it to look in, and the rowid
@@ -789,15 +795,12 @@ fn kept_rows(
     let mut stmt = r.conn().prepare_cached(&kept_rows_sql(field)).map_err(anyhow::Error::from)?;
     let found = stmt
         .query_map(params![table, workspace, parent, take.max(0), after], |row| {
-            let file: Option<String> = row.get(2)?;
-            Ok(Kept {
-                rowid: row.get(0)?,
-                table,
-                id: row.get(1)?,
-                file: file.filter(|f| !f.is_empty()),
-                edge: 0,
-                after: 0,
-            })
+            // A claim is a text: anything else in the field (a number, say) claims nothing.
+            let file = match row.get(2)? {
+                SqlValue::Text(f) if !f.is_empty() => Some(f),
+                _ => None,
+            };
+            Ok(Kept { rowid: row.get(0)?, table, id: row.get(1)?, file, edge: 0, after: 0 })
         })
         .map_err(anyhow::Error::from)?;
     Ok(found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?)
@@ -809,15 +812,10 @@ fn workspace_of(frame: &Frame) -> Option<&str> {
     frame.row.as_ref().map(|row| str_of(row, "workspaceId")).filter(|ws| !ws.is_empty())
 }
 
-/// A kept file goes with its last claim, kept or live, as `drop_file` drops a live one: its kept `_storage`
-/// row and its bytes in `importedFiles`.
-fn drop_kept_file(w: &Write, file: &str, workspace: &str, counts: &mut Counts) -> AppResult<()> {
-    let [a, b, c] = super::files_access::MEDIA_TABLES;
-    let kept: bool = w
-        .conn()
-        .query_row(&kept_claim_sql(), params![a, b, c, workspace, file], |row| row.get(0))
-        .map_err(anyhow::Error::from)?;
-    if kept || claims_of(w, file)?.count > 0 {
+/// A kept file goes with its last claim, kept or live, in any workspace, as `drop_file` drops a live one: its
+/// kept `_storage` row and its bytes in `importedFiles`.
+fn drop_kept_file(w: &Write, file: &str, counts: &mut Counts) -> AppResult<()> {
+    if kept_claim(w, file)? || claims_of(w, file)?.count > 0 {
         return Ok(());
     }
     w.conn()
@@ -836,11 +834,11 @@ fn drop_kept_file(w: &Write, file: &str, workspace: &str, counts: &mut Counts) -
     Ok(())
 }
 
-fn drop_kept_row(w: &Write, row: &Kept, workspace: &str, counts: &mut Counts) -> AppResult<()> {
+fn drop_kept_row(w: &Write, row: &Kept, counts: &mut Counts) -> AppResult<()> {
     w.conn().execute("delete from importedRows where id = ?1", [&row.id]).map_err(anyhow::Error::from)?;
     counts.rows += 1;
     match &row.file {
-        Some(file) => drop_kept_file(w, file, workspace, counts),
+        Some(file) => drop_kept_file(w, file, counts),
         None => Ok(()),
     }
 }
@@ -862,7 +860,7 @@ fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) ->
                 if counts.room(batch) < kept.cost() {
                     return Ok(false);
                 }
-                drop_kept_row(w, &kept, workspace, counts)?;
+                drop_kept_row(w, &kept, counts)?;
             }
             continue;
         };
@@ -892,7 +890,7 @@ fn drop_kept_under(w: &Write, frame: &Frame, counts: &mut Counts, batch: i64) ->
             if counts.room(batch) < row.cost() {
                 return Ok(false);
             }
-            drop_kept_row(w, &row, workspace, counts)?;
+            drop_kept_row(w, &row, counts)?;
         }
     }
     Ok(true)
