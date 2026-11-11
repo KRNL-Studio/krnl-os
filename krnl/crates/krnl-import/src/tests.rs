@@ -1420,6 +1420,96 @@ fn a_board_moves_in_with_its_ops_and_its_media_waits_beside_its_file() {
         .unwrap();
 }
 
+/// A board's comment threads land in their table with the board, a reply beside the comment it answers. A
+/// reply must answer a thread in the file, on its own board, that is not itself a reply: removing a thread
+/// removes every reply naming it, so one naming another board's thread would go with it. Each such file is
+/// refused whole, as a row whose parent is not in the file is (`needed`), and changes nothing.
+#[test]
+fn a_boards_comments_move_in_with_it_and_a_reply_answers_a_thread_on_its_own_board() {
+    let s = sample();
+    let me = member_of(&s, ME_MEMBER);
+    let (board, other) = (new_id(Table::Boards), new_id(Table::Boards));
+    let (start, reply, elsewhere) =
+        (new_id(Table::BoardComments), new_id(Table::BoardComments), new_id(Table::BoardComments));
+    let board_row = |id: &str| {
+        row(
+            "boards",
+            id,
+            1793927225000.0,
+            json!({
+                "workspaceId": s.ws, "name": "Launch map", "theme": "paper", "board": "{}", "snapshotAt": 0,
+                "createdBy": me, "updatedBy": me, "updatedAt": 1793927225000.0, "archived": false
+            }),
+        )
+    };
+    let comment = |id: &str, on: &str, thread: Option<&str>, at: f64| {
+        let mut doc = json!({ "workspaceId": s.ws, "boardId": on, "cardId": "c1", "body": "Words", "by": me });
+        if let Some(thread) = thread {
+            doc["threadId"] = json!(thread);
+        }
+        row("boardComments", id, at, doc)
+    };
+    let with = |rows: Vec<Value>| {
+        s.edited(|l| {
+            l[0]["tables"].as_array_mut().unwrap().extend([json!("boards"), json!("boardComments")]);
+            l.extend([board_row(&board), board_row(&other)]);
+            l.extend(rows);
+        })
+    };
+
+    let t = Temp::new("board-comments");
+    let store = t.store();
+    let lines = with(vec![
+        comment(&start, &board, None, 1793927225001.0),
+        comment(&reply, &board, Some(&start), 1793927225002.0),
+    ]);
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["boardComments"], count(2, 2, 0));
+    store
+        .read(|r| {
+            assert_eq!(r.get(Table::BoardComments, &reply)?.unwrap()["threadId"], json!(start));
+            Ok(())
+        })
+        .unwrap();
+
+    let cases = [
+        (
+            "a reply whose thread is not in the file",
+            with(vec![comment(&reply, &board, Some(&start), 1793927225002.0)]),
+            "which is not in the export of",
+        ),
+        (
+            "a reply naming a thread on another board",
+            with(vec![
+                comment(&start, &board, None, 1793927225001.0),
+                comment(&elsewhere, &other, Some(&start), 1793927225002.0),
+            ]),
+            "which is not a thread on its board",
+        ),
+        (
+            "a reply naming a reply",
+            with(vec![
+                comment(&start, &board, None, 1793927225001.0),
+                comment(&reply, &board, Some(&start), 1793927225002.0),
+                comment(&elsewhere, &board, Some(&reply), 1793927225003.0),
+            ]),
+            "which is not a thread on its board",
+        ),
+        (
+            "a reply naming a board as its thread",
+            with(vec![comment(&reply, &board, Some(&other), 1793927225002.0)]),
+            "as its parent, which is a row of boards, not of boardComments",
+        ),
+    ];
+    for (what, lines, says) in cases {
+        let t = Temp::new("board-comment-threads");
+        let store = t.store();
+        let e = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{e:#}").contains(says), "{what}: {e:#}");
+        assert_eq!((ops(&store), sql_count(&store, "select count(*) from importedRows")), (0, 0), "{what}");
+    }
+}
+
 /// Every core table the hosted app's cascade map exports with a workspace (`workspaceRows` or `sharedRows`,
 /// TS: hub/convex/lib/purge.ts:67-71) is carried, and no other is, besides the people and stored files the
 /// export's header adds (export.mts:276) and scheduled jobs, which are kept aside. A table ported without
@@ -1620,4 +1710,84 @@ fn each_parent_field_of_a_kept_table_has_an_index() {
         .collect();
     assert!(unindexed.is_empty(), "kept rows found by an unindexed field: {unindexed:?}");
     assert!(krnl_store::KEPT_FIELDS.contains(&"storageId"));
+}
+
+/// A form lands in its table with its own actor. One whose actor is a person, of another workspace, named
+/// for another form or shared with another form is refused, so deleting it can never mark a person removed.
+#[test]
+fn a_form_moves_in_only_with_an_actor_of_its_own() {
+    let s = sample();
+    let database = new_id(Table::Databases);
+    let me = member_of(&s, ME_MEMBER);
+    let actor = |id: &str, name: &str| {
+        row(
+            "members",
+            id,
+            1793927225002.0,
+            json!({ "workspaceId": s.ws, "name": name, "kind": "agent", "role": "member" }),
+        )
+    };
+    let form = |id: &str, name: &str, actor: &str| {
+        row(
+            "databaseForms",
+            id,
+            1793927225003.0,
+            json!({
+                "workspaceId": s.ws, "databaseId": database, "name": name, "fields": [], "defaults": {},
+                "thankYou": "Thanks", "enabled": true, "actorId": actor, "publishedBy": me
+            }),
+        )
+    };
+    let with = |rows: Vec<Value>| {
+        s.edited(|l| {
+            l[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseForms")]);
+            l.push(row(
+                "databases",
+                &database,
+                1793927225000.0,
+                json!({
+                    "workspaceId":s.ws,"projectId":s.project,"name":"Leads","description":"",
+                    "properties":[{"id":"title","name":"Name","type":"title"}],
+                    "rowCount":0,"nextSequence":1,"createdBy":me,"archived":false
+                }),
+            ));
+            l.extend(rows);
+        })
+    };
+    let (own, other) = (new_id(Table::Members), new_id(Table::Members));
+    let (contact, newsletter) = (new_id(Table::DatabaseForms), new_id(Table::DatabaseForms));
+    let refused = |rows: Vec<Value>| {
+        let t = Temp::new("form-actor-refused");
+        format!("{:#}", import(&t.store(), &t.file(&with(rows)), "verify@atlas.test").unwrap_err())
+    };
+    let e = refused(vec![form(&contact, "Contact", &me)]);
+    assert!(e.contains(&format!("databaseForms {contact}: its actor {me} is not an agent")), "{e}");
+    let elsewhere = new_id(Table::Members);
+    let e = refused(vec![form(&contact, "Contact", &elsewhere)]);
+    assert!(e.contains(&format!("points at {elsewhere}, which is not in the export")), "{e}");
+    let e = refused(vec![actor(&own, "Form: Newsletter"), form(&contact, "Contact", &own)]);
+    assert!(e.contains(&format!("databaseForms {contact}: its actor {own} is not named Form: Contact")), "{e}");
+    let e = refused(vec![
+        actor(&own, "Form: Contact"),
+        form(&contact, "Contact", &own),
+        form(&newsletter, "Contact", &own),
+    ]);
+    assert!(e.contains(&format!("is the actor of databaseForms {contact} too")), "{e}");
+    let mut stranger = actor(&own, "Form: Contact");
+    stranger["doc"]["workspaceId"] = json!(new_id(Table::Workspaces));
+    let e = refused(vec![stranger, form(&contact, "Contact", &own)]);
+    assert!(e.contains("is not of workspace"), "{e}");
+
+    let t = Temp::new("form-actor");
+    let store = t.store();
+    let lines = with(vec![
+        actor(&own, "Form: Contact"),
+        actor(&other, "Form: Newsletter"),
+        form(&contact, "Contact", &own),
+        form(&newsletter, "Newsletter", &other),
+    ]);
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["databaseForms"], count(2, 2, 0));
+    let stored = store.read(|r| r.get(Table::DatabaseForms, &contact)).unwrap().unwrap();
+    assert_eq!(stored["actorId"], json!(own));
 }

@@ -56,7 +56,7 @@ macro_rules! writes {
         pub(super) fn $name(ctx:&Ctx,w:&Write,me:&Doc,a:&Args,_:&Verified)->AppResult<Visible<Value>> {Ok(plain(database_action(ctx,w,Some(w),me,stringify!($name),a)?))}
     )*};
 }
-reads!(db_templates, db_schema, db_query, db_row_page);
+reads!(db_templates, db_forms, db_schema, db_query, db_row_page);
 writes!(
     db_update,
     db_rows_add,
@@ -71,6 +71,8 @@ writes!(
     db_property_convert,
     db_property_convert_cancel,
     db_row_files,
+    db_form_save,
+    db_form_delete,
     db_view_save,
     db_view_delete,
     db_template_save,

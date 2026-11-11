@@ -16,6 +16,7 @@ pub mod paging;
 pub mod people;
 
 pub(crate) mod agent_api;
+mod agent_boards;
 mod agent_dispatch;
 mod agent_hooks;
 #[cfg(test)]
@@ -24,6 +25,7 @@ mod agent_limits;
 mod agent_live;
 mod agents;
 mod archive;
+mod board_comments;
 mod board_ops;
 mod boards;
 mod boot;
@@ -35,6 +37,8 @@ pub(crate) mod client_errors;
 mod colors;
 mod database_agent;
 mod database_computed;
+mod database_form_limits;
+mod database_forms;
 mod database_formula;
 mod database_move_in;
 mod database_pages;
@@ -160,9 +164,11 @@ const MODULES: &[Functions] = &[
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     archive::FUNCTIONS,
+    board_comments::FUNCTIONS,
     boards::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    database_forms::FUNCTIONS,
     database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
     database_templates::FUNCTIONS,

@@ -8,7 +8,7 @@
 //! from the map, and when a link fixes fields its index does not start with.
 //!
 //! Only the core's tables are here. Today's map also has GitHub,
-//! releases, what's true?, database forms, templates and imports: each comes into the
+//! releases, what's true? and database imports: each comes into the
 //! map with its table. Until then the rows of those tables that krnl-import kept aside go with the row
 //! they hang under (`drop_kept_under`), and the census the confirm dialog reads (`census`, for
 //! deleteForever.ts's `whatGoes`) counts them under their tables' names.
@@ -240,8 +240,7 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // The inbox. An item goes with whatever it points at, as well as with the person it was for. Today's
-    // links from a board comment come with the comments table.
+    // The inbox. An item goes with whatever it points at, as well as with the person it was for.
     Entry {
         table: Table::Notifications,
         parents: &[
@@ -252,6 +251,7 @@ pub(crate) static CASCADE: &[Entry] = &[
             under!(Boards, "by_boardId", "boardId"),
             under!(Runs, "by_runId", "runId"),
             under!(Channels, "by_channelId", "channelId"),
+            under!(BoardComments, "by_boardCommentId", "boardCommentId"),
         ],
         references: &[(
             "issueIds",
@@ -429,6 +429,8 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::DatabaseViews, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
+    // TS: hub/convex/lib/purge.ts:388
+    Entry { table: Table::DatabaseForms, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
     // TS: hub/convex/lib/purge.ts:392
     Entry { table: Table::DatabaseTemplates, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
     Entry {
@@ -459,9 +461,11 @@ pub(crate) static CASCADE: &[Entry] = &[
         )],
         ..ENTRY
     },
-    // TS: lib/purge.ts:426-436. All three export as workspaceRows; media carries its file.
+    // TS: lib/purge.ts:426-436. Boards, ops and media export as workspaceRows, comments as sharedRows;
+    // media carries its file.
     Entry { table: Table::Boards, root: Some(RootKind::Board), parents: &[in_workspace!("by_workspaceId"), in_project!("by_workspaceId_and_projectId"), IN_FOLDER], ..ENTRY },
     Entry { table: Table::BoardOps, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
+    Entry { table: Table::BoardComments, parents: &[under!(Boards, "by_boardId", "boardId")], ..ENTRY },
     Entry { table: Table::BoardMedia, files: &["storageId"], parents: &[under!(Boards, "by_boardId_and_name", "boardId")], ..ENTRY },
     // Runs: found from the workspace, the project, and each thing a run was started from.
     Entry {
@@ -695,17 +699,21 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
 // as a page's sub-pages) reads that table's kept rows in the workspace instead, which the importer leaves
 // empty.
 
-/// Whether a link of `parents` from a kept row of `child` is walked down, as this map walks it: not one the
-/// map holds as a reference (a reply's root, a sub-issue's parent, a sub-item's row), nor a parent's hold on
-/// it (a row's page goes with the row, never the row with its page).
-fn followed(child: &str, field: &str) -> bool {
+/// Whether a link of `parents` from a kept row of `child` to `parent` is walked down. For a table the core has,
+/// only a link this map walks for its live rows: not one the map holds as a reference (a reply's root, a
+/// sub-issue's parent, a sub-item's row, a board reply's thread), nor a parent's hold on it (a row's page goes
+/// with the row, never the row with its page), nor a form's actor or publisher (members, whose purge must not
+/// take the forms). A table the core lacks has no such links in `parents`.
+fn followed(child: &str, field: &str, parent: &str) -> bool {
     let Some(table) = Table::ALL.into_iter().find(|t| t.name() == child) else { return true };
-    let referenced = entry(table).is_some_and(|e| e.references.iter().any(|(f, _)| *f == field));
-    let held = CASCADE
-        .iter()
-        .flat_map(|e| e.parents)
-        .any(|l| matches!(l, Link::Held { parent, held } if *parent == table && *held == field));
-    !referenced && !held
+    entry(table).is_some_and(|e| {
+        e.parents.iter().any(|l| match l {
+            Link::Under { parent: p, eq, keep: None, .. } => {
+                p.name() == parent && eq.iter().any(|&(f, from)| f == field && from == "_id")
+            }
+            _ => false,
+        })
+    })
 }
 
 /// The kept tables found under a row of `parent` (by today's name), each with the field that names the parent.
@@ -716,7 +724,7 @@ fn kept_under(parent: &str) -> Vec<(&'static str, &'static str)> {
     PARENTS
         .iter()
         .flat_map(|&(table, links)| links.iter().filter(move |l| l.1 == parent).map(move |&(field, _)| (table, field)))
-        .filter(|&(table, field)| table != Table::Databases.name() && followed(table, field))
+        .filter(|&(table, field)| table != Table::Databases.name() && followed(table, field, parent))
         .collect()
 }
 

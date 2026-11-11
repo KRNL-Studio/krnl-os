@@ -94,7 +94,7 @@ pub(super) fn engine_number(n: f64) -> Value {
     }
 }
 /// A number `engine_number` wrote, back as itself.
-pub(super) fn number_in(v: &Value) -> Option<f64> {
+pub(crate) fn number_in(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| {
         let bytes = STANDARD.decode(v.get("$float")?.as_str()?).ok()?;
         Some(f64::from_le_bytes(bytes.try_into().ok()?))

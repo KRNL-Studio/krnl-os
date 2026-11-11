@@ -14,10 +14,11 @@
 //! (TS: hub/convex/lib/databaseComputed.ts:405 scheduleTimeRefresh). A formula can read the clock through
 //! a relation, so a round waits for the databases it reads.
 //!
-//! A bulk edit waiting to be confirmed (`databaseConfirmations`) is never in an export, and a database's
-//! forms wait for their own port.
+//! A bulk edit waiting to be confirmed (`databaseConfirmations`) is never in an export. A database's forms
+//! move in with it, and so do forms kept before the core had their table, whose database moved in before
+//! them (`kept_forms`).
 
-use krnl_core::{table_number_of, AppResult, Table};
+use krnl_core::{id::is_id_of, table_number_of, AppResult, Table};
 use krnl_store::rusqlite::{params, ToSql};
 use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
@@ -36,6 +37,7 @@ const TIME_REFRESH: &str = "databases.timeRefresh";
 const CHILDREN: &[(Table, &str)] = &[
     (Table::DatabaseTemplates, "databaseId"),
     (Table::DatabaseViews, "databaseId"),
+    (Table::DatabaseForms, "databaseId"),
     (Table::DatabaseRows, "databaseId"),
     (Table::DatabaseRelationEdges, "databaseId"),
     (Table::DatabaseChanges, "databaseId"),
@@ -71,14 +73,14 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         if !move_one(w, Table::Databases, &id, created, &doc)? {
             continue;
         }
-        if w.get(Table::Databases, &id)?.is_none() {
+        let Some(database) = w.get(Table::Databases, &id)? else {
             // Moved in on another device and deleted since: its rows stay where they are, as no
             // database of theirs is here to show them.
             w.conn()
                 .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, Table::Databases.name()])
                 .map_err(anyhow::Error::from)?;
             continue;
-        }
+        };
         // Its kept copy becomes the note that its round of clock formulas is to start again.
         w.conn()
             .execute(
@@ -97,6 +99,16 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             )?;
             for (row, created, doc) in rows {
                 looked += 1;
+                // A row of another workspace that names this database never moves into it. Every table
+                // here names its workspace but the relation edges, whose rows mirror a cell of a row that
+                // does (`mirrors_its_cell`).
+                if table.in_workspace() && !of_workspace(&doc, database.get("workspaceId")) {
+                    tracing::warn!(id = row, table = table.name(), "Kept row is not of its database's workspace");
+                    continue;
+                }
+                if table == Table::DatabaseForms && !own_actor(w, &row, &doc)? {
+                    continue;
+                }
                 if move_one(w, table, &row, created, &doc)? {
                     w.conn()
                         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![row, table.name()])
@@ -109,6 +121,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             return Ok(Value::Null);
         }
     }
+    kept_forms(w)?;
     // Every database has moved in that can, so a formula that reads another's clock finds it.
     let noted = kept(w, "select id, created, doc from importedRows where tbl = ?1 order by id", params![TIME_REFRESH])?;
     for (id, _, _) in noted {
@@ -169,6 +182,98 @@ fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, Table::Databases.name()])
         .map_err(anyhow::Error::from)?;
     Ok(())
+}
+
+/// Forms an import kept while the core had no table for them, whose database is here already: they move in
+/// now, as they would have with it. One whose database is neither here nor kept has lost it (deleted for
+/// good since), and goes with it, as a purge of the database would have taken it (TS: hub/convex/lib/purge.ts:388).
+/// One whose database is kept moves in with that database instead. A form is taken for an orphan only when
+/// its own id and its database's are ids of those tables.
+fn kept_forms(w: &Write) -> AppResult<()> {
+    let forms = kept(
+        w,
+        "select id, created, doc from importedRows where tbl = ?1 order by id",
+        params![Table::DatabaseForms.name()],
+    )?;
+    for (id, created, doc) in forms {
+        let Ok(fields) = serde_json::from_str::<Doc>(&doc) else { continue };
+        let Some(database_id) = fields.get("databaseId").and_then(Value::as_str) else { continue };
+        let go = match w.get(Table::Databases, database_id)? {
+            Some(database) => {
+                same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
+                    && own_actor(w, &id, &doc)?
+                    && move_one(w, Table::DatabaseForms, &id, created, &doc)?
+            }
+            // Only a form and a database the ids say they are can be known an orphan: anything else is
+            // not this pass's to judge, and stays.
+            None if !is_id_of(&id, Table::DatabaseForms) || !is_id_of(database_id, Table::Databases) => {
+                tracing::warn!(id, "Kept form or its database has an id of another table");
+                false
+            }
+            None => {
+                let kept_database: i64 = w
+                    .conn()
+                    .query_row(
+                        "select count(*) from importedRows where id = ?1 and tbl = ?2",
+                        params![database_id, Table::Databases.name()],
+                        |row| row.get(0),
+                    )
+                    .map_err(anyhow::Error::from)?;
+                kept_database == 0
+            }
+        };
+        if go {
+            w.conn()
+                .execute(
+                    "delete from importedRows where id = ?1 and tbl = ?2",
+                    params![id, Table::DatabaseForms.name()],
+                )
+                .map_err(anyhow::Error::from)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a kept row's fields name this workspace. A workspace that is missing on either side is no match.
+fn of_workspace(doc: &str, workspace: Option<&Value>) -> bool {
+    // Fields that do not read are `move_one`'s to keep.
+    let Ok(fields) = serde_json::from_str::<Doc>(doc) else { return true };
+    same_workspace(fields.get("workspaceId"), workspace)
+}
+
+/// Two rows' `workspaceId`s are the same workspace only when both name one.
+pub(crate) fn same_workspace(a: Option<&Value>, b: Option<&Value>) -> bool {
+    a.and_then(Value::as_str).is_some_and(|a| Some(a) == b.and_then(Value::as_str))
+}
+
+/// Whether a kept form's actor is its own, as the importer asks of a form it places (krnl-import
+/// `check_forms`): an agent of the form's workspace, named for the form, that no other form here has.
+/// Deleting a form marks its actor removed, which must never reach a person (TS:
+/// hub/tests/membership-gate.test.ts). One that is not stays kept.
+fn own_actor(w: &Write, id: &str, doc: &str) -> AppResult<bool> {
+    let Ok(form) = serde_json::from_str::<Doc>(doc) else { return Ok(true) };
+    let text = |d: &Doc, f: &str| d.get(f).and_then(Value::as_str).map(str::to_owned);
+    let own = match text(&form, "actorId") {
+        None => false,
+        Some(actor) => match w.get(Table::Members, &actor)? {
+            None => false,
+            Some(m) => {
+                text(&m, "workspaceId").is_some()
+                    && text(&m, "workspaceId") == text(&form, "workspaceId")
+                    && text(&m, "kind").as_deref() == Some("agent")
+                    && text(&m, "name") == Some(format!("Form: {}", text(&form, "name").unwrap_or_default()))
+                    && w.count(Table::DatabaseForms, &[("actorId", json!(actor))])?
+                        == u64::from(
+                            w.get(Table::DatabaseForms, id)?
+                                .is_some_and(|f| text(&f, "actorId") == Some(actor.clone())),
+                        )
+            }
+        },
+    };
+    if !own {
+        tracing::warn!(id, "Kept form's actor is not its own");
+    }
+    Ok(own)
 }
 
 fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64, String)>> {

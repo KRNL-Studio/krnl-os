@@ -201,6 +201,10 @@ struct Run<'a, 'c> {
     counts: BTreeMap<String, Count>,
     /// Each member's person, and whether they are still a member.
     members: HashMap<String, bool>,
+    /// Each member row by its id, for checks across rows.
+    member_rows: HashMap<String, Map<String, Value>>,
+    /// Each form, by its id: its actor must be its own (`check_forms`).
+    forms: Vec<(String, Map<String, Value>)>,
     me: Option<String>,
     /// Whether `me` was here before the import.
     me_here: bool,
@@ -232,6 +236,8 @@ impl<'a, 'c> Run<'a, 'c> {
             placed: Vec::new(),
             counts: BTreeMap::new(),
             members: HashMap::new(),
+            member_rows: HashMap::new(),
+            forms: Vec::new(),
             me: None,
             me_here: false,
             needed: Vec::new(),
@@ -385,7 +391,9 @@ impl<'a, 'c> Run<'a, 'c> {
                     let active = doc.get("removed").and_then(Value::as_bool) != Some(true);
                     *self.members.entry(user.to_owned()).or_default() |= active;
                 }
+                self.member_rows.insert(id.clone(), doc.clone());
             }
+            "databaseForms" => self.forms.push((id.clone(), doc.clone())),
             "users" => {
                 let email = doc.get("email").and_then(Value::as_str).map(|e| e.trim().to_lowercase());
                 if email.as_deref() == Some(self.email.as_str()) {
@@ -635,6 +643,8 @@ impl<'a, 'c> Run<'a, 'c> {
             }
         }
 
+        self.check_forms()?;
+
         let me = self.me.clone().with_context(|| format!("no one in the export has the email {}", self.email))?;
         match self.members.get(&me) {
             None => bail!("{} is not a member of {}", self.email, header.name),
@@ -643,6 +653,7 @@ impl<'a, 'c> Run<'a, 'c> {
         }
         let replaced = self.replace_earlier_account(&me)?;
         self.check_landed()?;
+        self.check_threads()?;
         self.sign_in(&me)?;
         Ok(Report {
             workspace: header.workspace,
@@ -657,6 +668,42 @@ impl<'a, 'c> Run<'a, 'c> {
             people_here: self.people_here,
             queue_jobs: self.queue_jobs,
         })
+    }
+
+    /// Each form's actor is its own: an agent of the form's workspace, named for the form, and no other
+    /// form's. Today's backend makes one for each new form and renames it on every save (TS:
+    /// hub/convex/databaseForms.ts:125,131), and deleting a form marks its actor removed, which must never
+    /// reach a person (TS: hub/tests/membership-gate.test.ts).
+    fn check_forms(&self) -> Result<()> {
+        let mut actors = HashMap::new();
+        for (id, form) in &self.forms {
+            let actor = form
+                .get("actorId")
+                .and_then(Value::as_str)
+                .with_context(|| format!("databaseForms {id} has no actor"))?;
+            let m = self
+                .member_rows
+                .get(actor)
+                .with_context(|| format!("databaseForms {id}: its actor {actor} is not a member"))?;
+            let text = |d: &Map<String, Value>, f: &str| d.get(f).and_then(Value::as_str).map(str::to_owned);
+            ensure!(
+                text(m, "workspaceId").is_some() && text(m, "workspaceId") == text(form, "workspaceId"),
+                "databaseForms {id}: its actor {actor} is not a member of its workspace"
+            );
+            ensure!(
+                text(m, "kind").as_deref() == Some("agent"),
+                "databaseForms {id}: its actor {actor} is not an agent"
+            );
+            let name = text(form, "name").unwrap_or_default();
+            ensure!(
+                text(m, "name") == Some(format!("Form: {name}")),
+                "databaseForms {id}: its actor {actor} is not named Form: {name}"
+            );
+            if let Some(other) = actors.insert(actor, id) {
+                bail!("databaseForms {id}: its actor {actor} is the actor of databaseForms {other} too");
+            }
+        }
+        Ok(())
     }
 
     /// The binding to an account the app made before may give way when no local rows name it.
@@ -766,6 +813,31 @@ impl<'a, 'c> Run<'a, 'c> {
         }
         Ok(())
     }
+
+    /// Each reply of the file answers a thread on its own board, and a thread is a first comment, never a
+    /// reply. The hosted app writes them so (boardComments.ts replyInThread); removing a thread removes
+    /// every reply naming it, so a reply that named another board's thread would go with that thread.
+    fn check_threads(&self) -> Result<()> {
+        let conn = self.w.conn();
+        let mut stmt = conn.prepare_cached(
+            "select r.id, t.id from boardComments r join boardComments t on t.id = r.doc ->> '$.threadId' \
+             where r.id = ?1 and (t.doc ->> '$.boardId' is not r.doc ->> '$.boardId' \
+             or t.doc ->> '$.threadId' is not null)",
+        )?;
+        for (place, _, id) in &self.placed {
+            if *place != Place::Store(Table::BoardComments) {
+                continue;
+            }
+            let wrong: Option<(String, String)> = stmt.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((reply, thread)) = wrong {
+                bail!(
+                    "boardComments {reply} replies in {thread}, which is not a thread on its board: \
+                     a reply answers the first comment of a thread on its own board"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A core table an export may name. Device-local bindings never come from a file, and nor does any
@@ -791,12 +863,14 @@ fn carried(t: Table) -> bool {
     matches!(
         t,
         Table::ApiKeys
+            | Table::BoardComments
             | Table::BoardMedia
             | Table::BoardOps
             | Table::Boards
             | Table::Channels
             | Table::DatabaseChanges
             | Table::DatabaseComments
+            | Table::DatabaseForms
             | Table::DatabaseRelationEdges
             | Table::DatabaseRows
             | Table::DatabaseTemplates

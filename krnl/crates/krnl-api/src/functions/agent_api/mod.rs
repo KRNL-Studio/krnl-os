@@ -8,6 +8,9 @@
 
 mod admin;
 pub(crate) mod args;
+mod boards;
+#[cfg(test)]
+mod boards_tests;
 mod bulk;
 mod caller;
 mod checklist;
@@ -230,12 +233,21 @@ fn action_of(name: &str) -> Option<Action> {
         "file" => Action::Write(files::file),
         "history_search" => Action::Read(history::history_search),
         "history_session" => Action::Read(history::history_session),
+        "boards" => Action::Read(boards::boards),
+        "board_create" => Action::Write(boards::board_create),
+        "board_add" => Action::Write(boards::board_add),
+        "board_edit" => Action::Write(boards::board_edit),
+        "board_upload_url" => Action::Write(boards::board_upload_url),
+        "board_image" => Action::Write(boards::board_image),
+        "board_read" => Action::Read(boards::board_read),
         "runner_poll" => Action::Write(runner::runner_poll),
         "run_claim" => Action::Write(runner::run_claim),
         "run_update" => Action::Write(runner::run_update),
+        "board_update" => Action::Write(boards::board_update),
         "db_list" => Action::Read(databases::db_list),
         "db_create" => Action::Write(databases::db_create),
         "db_templates" => Action::Read(databases::db_templates),
+        "db_forms" => Action::Read(databases::db_forms),
         "db_schema" => Action::Read(databases::db_schema),
         "db_query" => Action::ReadThatWrites(databases::db_query, databases::db_query_write),
         "db_update" => Action::Write(databases::db_update),
@@ -252,6 +264,8 @@ fn action_of(name: &str) -> Option<Action> {
         "db_property_convert" => Action::Write(databases::db_property_convert),
         "db_property_convert_cancel" => Action::Write(databases::db_property_convert_cancel),
         "db_row_files" => Action::Write(databases::db_row_files),
+        "db_form_save" => Action::Write(databases::db_form_save),
+        "db_form_delete" => Action::Write(databases::db_form_delete),
         "db_view_save" => Action::Write(databases::db_view_save),
         "db_view_delete" => Action::Write(databases::db_view_delete),
         "db_template_save" => Action::Write(databases::db_template_save),

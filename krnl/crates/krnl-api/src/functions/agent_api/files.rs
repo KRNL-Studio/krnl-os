@@ -2,12 +2,13 @@
 
 use krnl_core::access::Visible;
 use krnl_core::id::is_id_of;
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Value};
 
 use super::admin::new_text;
 use super::args::{optional_ref, str, Args, TEXT_MAX};
+use super::boards::board_for;
 use super::names::{decide, find_issue, folder_for, issue_for, project_for};
 use super::reads::Take;
 use super::writes::{bool, plain};
@@ -181,8 +182,14 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
             }
             str_of(&doc_for(ctx, w, me, &args, false)?.into_inner(), "_id").to_owned()
         }
-        // TS boardFor(ctx, me, {id, project}, 'view'), which comes with the agent board actions.
-        ItemKind::Board => unported!("file for a board (the agent board actions are not ported yet)"),
+        ItemKind::Board => {
+            let mut args = Args::new();
+            args.insert("id".into(), json!(reference));
+            if let Some(p) = &project {
+                args.insert("project".into(), p["_id"].clone());
+            }
+            str_of(&board_for(ctx, w, me, &args, Level::View)?, "_id").to_owned()
+        }
         ItemKind::Database => {
             if !is_id_of(reference, Table::Databases) {
                 return Err(AppError::app("not_found", "No such database"));

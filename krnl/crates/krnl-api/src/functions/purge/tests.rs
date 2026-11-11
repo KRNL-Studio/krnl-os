@@ -568,8 +568,8 @@ fn set(x: &mut Atlas, label: &str, project: Option<&str>) -> Set {
         &with(&[family("doc")]),
     );
 
-    // A database: rows (one with a page of its own), a relation, a comment, a view, a pending change, and
-    // the history of its edits.
+    // A database: rows (one with a page of its own), a relation, a comment, a view, a form, a pending change,
+    // and the history of its edits.
     let property = json!({ "id": "p1", "name": "Name", "type": "title" });
     let mut database = at(json!({ "name": format!("Tasks {label}"), "description": "", "properties": [property],
                                   "rowCount": 2, "nextSequence": 3, "createdBy": me, "archived": false }));
@@ -614,6 +614,13 @@ fn set(x: &mut Atlas, label: &str, project: Option<&str>) -> Set {
     x.insert(
         Table::DatabaseViews,
         json!({ "workspaceId": ws, "databaseId": db, "name": "All", "type": "table", "config": {}, "order": 0 }),
+        &with(&[family("database")]),
+    );
+    // TS: hub/convex/purge.test.ts:826
+    x.insert(
+        Table::DatabaseForms,
+        json!({ "workspaceId": ws, "databaseId": db, "name": "Report", "fields": [], "defaults": {}, "thankYou": "Thanks",
+                "enabled": true, "actorId": me }),
         &with(&[family("database")]),
     );
     x.insert(
@@ -788,7 +795,7 @@ fn a_doc_takes_its_child_pages_revisions_edits_links_files_and_inbox_items_and_i
 
 // TS: purge.test.ts:1112
 #[test]
-fn a_database_takes_its_rows_row_pages_comments_relations_views_confirmations_and_changes() {
+fn a_database_takes_its_rows_row_pages_comments_relations_views_forms_confirmations_and_changes() {
     let x = atlas("purge-database");
     let s = &x.sets["p1"];
     purge_and_check(
@@ -1155,7 +1162,7 @@ fn a_workspace_reaches_every_table_that_names_one_and_an_account_its_history_and
 // TS: tests/purge-map.test.ts:216 and :230
 #[test]
 fn every_other_root_reaches_what_the_design_lists() {
-    let takes: [(Table, &[Table]); 4] = [
+    let takes: [(Table, &[Table]); 5] = [
         (
             Table::Issues,
             &[Table::IssueDescriptions, Table::IssueActivity, Table::Notifications, Table::Runs, Table::RunIssues],
@@ -1177,6 +1184,7 @@ fn every_other_root_reaches_what_the_design_lists() {
                 Table::DatabaseRows,
                 Table::DatabaseViews,
                 Table::DatabaseTemplates,
+                Table::DatabaseForms,
                 Table::DatabaseComments,
                 Table::DatabaseChanges,
                 Table::DatabaseConfirmations,
@@ -1184,6 +1192,7 @@ fn every_other_root_reaches_what_the_design_lists() {
                 Table::Docs,
             ],
         ),
+        (Table::Boards, &[Table::BoardOps, Table::BoardMedia, Table::BoardComments]),
         (Table::Channels, &[Table::Messages, Table::Notifications, Table::Runs]),
     ];
     for (root, list) in takes {
@@ -1281,6 +1290,7 @@ fn the_map_is_in_todays_order() {
         "databaseComments",
         "databaseRelationEdges",
         "databaseViews",
+        "databaseForms",
         "databaseTemplates",
         "databaseConfirmations",
         "issueBulkJobs",
@@ -1288,6 +1298,7 @@ fn the_map_is_in_todays_order() {
         "databaseChanges",
         "boards",
         "boardOps",
+        "boardComments",
         "boardMedia",
         "runs",
         "runIssues",
@@ -1343,4 +1354,33 @@ fn nothing_kept_hangs_under_a_table_with_no_number() {
             assert!(kept_under(table).is_empty(), "{table}");
         }
     }
+}
+
+// The sweep walks down from a kept row of a table the core has only by a link this map walks for live rows. The links
+// of krnl-core's `parents` it leaves are exactly the references (a reply's root, a sub-issue's parent, a sub-item's
+// row, a board reply's thread), the pages a row or template holds, and a form's actor and publisher: none of these
+// owns the row, so deleting a member never takes the forms that name it, nor a thread another board's replies.
+#[test]
+fn the_sweep_leaves_only_references_holds_and_a_forms_members() {
+    let left: Vec<String> = krnl_core::parents::PARENTS
+        .iter()
+        .flat_map(|(table, links)| links.iter().map(move |(field, parent)| (*table, *field, *parent)))
+        .filter(|&(table, field, parent)| !followed(table, field, parent))
+        .map(|(table, field, _)| format!("{table}.{field}"))
+        .collect();
+    let want = [
+        "issues.parentId",
+        "messages.parentId",
+        "databaseRows.parentId",
+        "databaseRows.pageId",
+        "databaseTemplates.pageId",
+        "databaseForms.actorId",
+        "databaseForms.publishedBy",
+        "boardComments.threadId",
+    ];
+    let mut left_sorted = left.clone();
+    left_sorted.sort();
+    let mut want_sorted: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+    want_sorted.sort();
+    assert_eq!(left_sorted, want_sorted);
 }

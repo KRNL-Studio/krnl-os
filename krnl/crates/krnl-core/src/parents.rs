@@ -11,7 +11,10 @@
 //! through them: a reply's root, a sub-issue's parent and a sub-item's row (the map's `references` for
 //! messages, issues and databaseRows `parentId`). And a row or template holds its page (the map's
 //! `held: 'pageId'` for docs): the page goes with it and never on its own (TS:
-//! hub/convex/deleteForever.ts:198), and the core writes the page's title through it.
+//! hub/convex/deleteForever.ts:198), and the core writes the page's title through it. A form's actor and the
+//! person who published it are members of the file too, as the core writes through both; krnl-import's
+//! `check_forms` then asks that the actor is the form's own. And a board reply names its thread, which
+//! krnl-import's `check_threads` asks is a first comment on the reply's own board.
 
 use crate::{table_number_of, Table};
 
@@ -55,12 +58,12 @@ pub static PARENTS: &[(&str, &[(&str, &str)])] = &[
     ("databaseRows", &[DATABASE, ("parentId", "databaseRows"), PAGE]),
     ("databaseTemplates", &[DATABASE, PAGE]),
     ("databaseViews", &[DATABASE]),
-    ("databaseForms", &[DATABASE]),
+    ("databaseForms", &[DATABASE, ("actorId", "members"), ("publishedBy", "members")]),
     ("databaseComments", &[ROW]),
     ("databaseRelationEdges", &[("sourceId", "databaseRows"), ("targetId", "databaseRows")]),
     ("databaseChanges", &[DATABASE, ROW]),
     ("boardOps", &[BOARD]),
-    ("boardComments", &[BOARD]),
+    ("boardComments", &[BOARD, ("threadId", "boardComments")]),
     ("boardMedia", &[BOARD]),
     ("runs", &[PROJECT, ISSUE, ("channelId", "channels"), ("threadId", "messages")]),
     ("prosemirrorSync/snapshots", EDITED),
@@ -82,8 +85,6 @@ pub static NUMBERS: &[(&str, u32)] = &[
     ("whatsTrueLinks", 10360),
     ("githubLinks", 10182),
     ("releaseFeeds", 10260),
-    ("databaseForms", 10131),
-    ("boardComments", 10390),
 ];
 
 /// The number today's backend gives `table`, by its name: the core's, or one of NUMBERS.
