@@ -99,6 +99,9 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             )?;
             for (row, created, doc) in rows {
                 looked += 1;
+                if table == Table::DatabaseForms && !own_actor(w, &row, &doc)? {
+                    continue;
+                }
                 if move_one(w, table, &row, created, &doc)? {
                     w.conn()
                         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![row, table.name()])
@@ -190,6 +193,7 @@ fn kept_forms(w: &Write) -> AppResult<()> {
         let go = match w.get(Table::Databases, database_id)? {
             Some(database) => {
                 database.get("workspaceId") == fields.get("workspaceId")
+                    && own_actor(w, &id, &doc)?
                     && move_one(w, Table::DatabaseForms, &id, created, &doc)?
             }
             None => {
@@ -214,6 +218,36 @@ fn kept_forms(w: &Write) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a kept form's actor is its own, as the importer asks of a form it places (krnl-import
+/// `check_forms`): an agent of the form's workspace, named for the form, that no other form here has.
+/// Deleting a form marks its actor removed, which must never reach a person (TS:
+/// hub/tests/membership-gate.test.ts). One that is not stays kept.
+fn own_actor(w: &Write, id: &str, doc: &str) -> AppResult<bool> {
+    let Ok(form) = serde_json::from_str::<Doc>(doc) else { return Ok(true) };
+    let text = |d: &Doc, f: &str| d.get(f).and_then(Value::as_str).map(str::to_owned);
+    let own = match text(&form, "actorId") {
+        None => false,
+        Some(actor) => match w.get(Table::Members, &actor)? {
+            None => false,
+            Some(m) => {
+                text(&m, "workspaceId").is_some()
+                    && text(&m, "workspaceId") == text(&form, "workspaceId")
+                    && text(&m, "kind").as_deref() == Some("agent")
+                    && text(&m, "name") == Some(format!("Form: {}", text(&form, "name").unwrap_or_default()))
+                    && w.count(Table::DatabaseForms, &[("actorId", json!(actor))])?
+                        == u64::from(
+                            w.get(Table::DatabaseForms, id)?
+                                .is_some_and(|f| text(&f, "actorId") == Some(actor.clone())),
+                        )
+            }
+        },
+    };
+    if !own {
+        tracing::warn!(id, "Kept form's actor is not its own");
+    }
+    Ok(own)
 }
 
 fn kept(w: &Write, sql: &str, args: &[&dyn ToSql]) -> AppResult<Vec<(String, f64, String)>> {

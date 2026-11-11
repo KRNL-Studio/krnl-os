@@ -200,6 +200,10 @@ struct Run<'a, 'c> {
     counts: BTreeMap<String, Count>,
     /// Each member's person, and whether they are still a member.
     members: HashMap<String, bool>,
+    /// Each member row by its id, for checks across rows.
+    member_rows: HashMap<String, Map<String, Value>>,
+    /// Each form, by its id: its actor must be its own (`check_forms`).
+    forms: Vec<(String, Map<String, Value>)>,
     me: Option<String>,
     /// Whether `me` was here before the import.
     me_here: bool,
@@ -231,6 +235,8 @@ impl<'a, 'c> Run<'a, 'c> {
             placed: Vec::new(),
             counts: BTreeMap::new(),
             members: HashMap::new(),
+            member_rows: HashMap::new(),
+            forms: Vec::new(),
             me: None,
             me_here: false,
             needed: Vec::new(),
@@ -384,7 +390,9 @@ impl<'a, 'c> Run<'a, 'c> {
                     let active = doc.get("removed").and_then(Value::as_bool) != Some(true);
                     *self.members.entry(user.to_owned()).or_default() |= active;
                 }
+                self.member_rows.insert(id.clone(), doc.clone());
             }
+            "databaseForms" => self.forms.push((id.clone(), doc.clone())),
             "users" => {
                 let email = doc.get("email").and_then(Value::as_str).map(|e| e.trim().to_lowercase());
                 if email.as_deref() == Some(self.email.as_str()) {
@@ -634,6 +642,8 @@ impl<'a, 'c> Run<'a, 'c> {
             }
         }
 
+        self.check_forms()?;
+
         let me = self.me.clone().with_context(|| format!("no one in the export has the email {}", self.email))?;
         match self.members.get(&me) {
             None => bail!("{} is not a member of {}", self.email, header.name),
@@ -656,6 +666,42 @@ impl<'a, 'c> Run<'a, 'c> {
             people_here: self.people_here,
             queue_jobs: self.queue_jobs,
         })
+    }
+
+    /// Each form's actor is its own: an agent of the form's workspace, named for the form, and no other
+    /// form's. Today's backend makes one for each new form and renames it on every save (TS:
+    /// hub/convex/databaseForms.ts:125,131), and deleting a form marks its actor removed, which must never
+    /// reach a person (TS: hub/tests/membership-gate.test.ts).
+    fn check_forms(&self) -> Result<()> {
+        let mut actors = HashMap::new();
+        for (id, form) in &self.forms {
+            let actor = form
+                .get("actorId")
+                .and_then(Value::as_str)
+                .with_context(|| format!("databaseForms {id} has no actor"))?;
+            let m = self
+                .member_rows
+                .get(actor)
+                .with_context(|| format!("databaseForms {id}: its actor {actor} is not a member"))?;
+            let text = |d: &Map<String, Value>, f: &str| d.get(f).and_then(Value::as_str).map(str::to_owned);
+            ensure!(
+                text(m, "workspaceId").is_some() && text(m, "workspaceId") == text(form, "workspaceId"),
+                "databaseForms {id}: its actor {actor} is not a member of its workspace"
+            );
+            ensure!(
+                text(m, "kind").as_deref() == Some("agent"),
+                "databaseForms {id}: its actor {actor} is not an agent"
+            );
+            let name = text(form, "name").unwrap_or_default();
+            ensure!(
+                text(m, "name") == Some(format!("Form: {name}")),
+                "databaseForms {id}: its actor {actor} is not named Form: {name}"
+            );
+            if let Some(other) = actors.insert(actor, id) {
+                bail!("databaseForms {id}: its actor {actor} is the actor of databaseForms {other} too");
+            }
+        }
+        Ok(())
     }
 
     /// The binding to an account the app made before may give way when no local rows name it.
@@ -889,6 +935,8 @@ fn never_carried(table: &str, field: &str) -> bool {
 /// map's `references` for messages, issues and databaseRows `parentId`). And a row or template holds
 /// its page (the map's `held: 'pageId'` for docs): the page goes with it and never on its own
 /// (TS: hub/convex/deleteForever.ts:198), and the core writes the page's title through it.
+/// A form's actor and the person who published it are members of the file too, as the core writes
+/// through both; `check_forms` then asks that the actor is the form's own.
 fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
     const PROJECT: (&str, &str) = ("projectId", "projects");
     const FOLDER: (&str, &str) = ("folderId", "folders");
@@ -912,7 +960,8 @@ fn parents(table: &str) -> &'static [(&'static str, &'static str)] {
         "docLinks" => &[("fromId", "docs"), ("toId", "docs")],
         "databaseRows" => &[DATABASE, ("parentId", "databaseRows"), PAGE],
         "databaseTemplates" => &[DATABASE, PAGE],
-        "databaseViews" | "databaseForms" => &[DATABASE],
+        "databaseViews" => &[DATABASE],
+        "databaseForms" => &[DATABASE, ("actorId", "members"), ("publishedBy", "members")],
         "databaseComments" => &[ROW],
         "databaseRelationEdges" => &[("sourceId", "databaseRows"), ("targetId", "databaseRows")],
         "databaseChanges" => &[DATABASE, ROW],
