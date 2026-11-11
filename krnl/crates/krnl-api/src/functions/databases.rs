@@ -2322,7 +2322,7 @@ fn calendar_days(anchor: &str, mode: &str) -> Option<(String, String)> {
 }
 
 /// The request a view of this type and config opens with. TS: hub/shared/databaseViewRequest.ts:5 requestForView
-fn request_for_view(properties: &[Value], ty: &str, config: &Value, anchor: &str) -> Value {
+pub(crate) fn request_for_view(properties: &[Value], ty: &str, config: &Value, anchor: &str) -> Value {
     let date_property = config.pointer("/settings/dateProperty");
     let property = properties
         .iter()

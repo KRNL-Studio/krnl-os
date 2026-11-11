@@ -39,6 +39,7 @@ mod database_computed;
 mod database_form_limits;
 mod database_forms;
 mod database_formula;
+mod database_linked;
 mod database_move_in;
 mod database_pages;
 mod database_query;
@@ -167,6 +168,7 @@ const MODULES: &[Functions] = &[
     channels::FUNCTIONS,
     chat::FUNCTIONS,
     database_forms::FUNCTIONS,
+    database_linked::FUNCTIONS,
     database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
     database_templates::FUNCTIONS,
