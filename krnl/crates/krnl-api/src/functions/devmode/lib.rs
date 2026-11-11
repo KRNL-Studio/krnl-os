@@ -1,5 +1,6 @@
 //! hub/convex/lib/devmode.ts: origins, pin bounds, issue text and browser names.
 use crate::functions::js::{js_len, js_number, js_trim};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
 use serde_json::{json, Value};
 use url::Url;
@@ -18,6 +19,10 @@ fn re(p: &str) -> Regex {
 }
 pub(super) fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
+}
+/// A list the browser sent, none when it is not one.
+pub(super) fn items(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
 }
 // TS: hub/convex/lib/devmode.ts:23 (cleanOrigin)
 pub(super) fn clean_origin(value: &str) -> Option<String> {
@@ -42,7 +47,8 @@ pub(super) fn clean_url(value: &str, origin: &str) -> Option<String> {
     }
     let _ = u.set_username("");
     let _ = u.set_password(None);
-    let secret = re("(?i)token|secret|key|pass|auth|code|session|sig|jwt|otp|nonce|state");
+    // JavaScript's /i without /u folds ASCII only: "ſecret" and a Kelvin sign "Key" are not secret keys.
+    let secret = re("(?i-u)token|secret|key|pass|auth|code|session|sig|jwt|otp|nonce|state");
     let keys: Vec<String> = u.query_pairs().map(|(k, _)| k.into_owned()).collect();
     for key in keys {
         if !secret.is_match(&key) {
@@ -70,30 +76,58 @@ pub(super) fn clean_url(value: &str, origin: &str) -> Option<String> {
     }
     Some(clip(u.as_str(), 2000).into())
 }
-fn rounded(v: &Value) -> Value {
+// TS: Math.round(n * 1000) / 1000. Math.round gives -0 for a small negative, and 1e308 * 1000 is
+// Infinity, which stays Infinity.
+fn rounded(v: &Value) -> f64 {
     let n = v.as_f64().unwrap_or(0.0);
-    js_number(if n.is_finite() { (n * 1000.0 + 0.5).floor() / 1000.0 } else { 0.0 })
+    let r = (n * 1000.0 + 0.5).floor();
+    (if r == 0.0 && n.is_sign_negative() { -0.0 } else { r }) / 1000.0
+}
+/// A number as today's engine stores and answers it: as itself, or, when JSON cannot hold it (Infinity,
+/// -0), in Convex's `$float` form, the little-endian bytes in base64, which the app's client decodes back
+/// to the same number (hub/server/engine/runtime.ts documentJson).
+pub(super) fn engine_number(n: f64) -> Value {
+    if n.is_finite() && !(n == 0.0 && n.is_sign_negative()) {
+        js_number(n)
+    } else {
+        json!({"$float": STANDARD.encode(n.to_le_bytes())})
+    }
+}
+/// A number `engine_number` wrote, back as itself.
+pub(super) fn number_in(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| {
+        let bytes = STANDARD.decode(v.get("$float")?.as_str()?).ok()?;
+        Some(f64::from_le_bytes(bytes.try_into().ok()?))
+    })
 }
 // TS: hub/convex/lib/devmode.ts:58 (cleanPin)
 pub(super) fn clean_pin(p: &Value) -> Value {
     let t = &p["target"];
     let page = &p["page"];
     let e = &p["evidence"];
-    let mut target = json!({"tag":clip(&text(t,"tag").to_lowercase(),40), "css":t["css"].as_array().unwrap().iter().take(3).map(|s|clip(s.as_str().unwrap(),500)).collect::<Vec<_>>(), "rect":{}, "point":{}});
+    let mut target = json!({"tag":clip(&text(t,"tag").to_lowercase(),40), "css":items(&t["css"]).iter().take(3).map(|s|clip(s.as_str().unwrap_or(""),500)).collect::<Vec<_>>(), "rect":{}, "point":{}});
     for (k, n) in [("testId", 200), ("domId", 200), ("role", 60), ("name", 200), ("text", 200)] {
         if let Some(s) = t[k].as_str().filter(|s| !s.is_empty()) {
             target[k] = json!(clip(s, n));
         }
     }
     for k in ["x", "y", "w", "h"] {
-        target["rect"][k] = rounded(&t["rect"][k]);
+        target["rect"][k] = engine_number(rounded(&t["rect"][k]));
     }
     for k in ["x", "y"] {
-        target["point"][k] = js_number(rounded(&t["point"][k]).as_f64().unwrap().clamp(0.0, 1.0));
+        // Math.min(1, Math.max(0, n)): Math.max takes 0 over -0.
+        let n = rounded(&t["point"][k]);
+        target["point"][k] = js_number(if n > 1.0 {
+            1.0
+        } else if n > 0.0 {
+            n
+        } else {
+            0.0
+        });
     }
-    let mut page_out = json!({"title":clip(text(page,"title"),300),"viewport":{},"scrollY":rounded(&page["scrollY"]),"userAgent":clip(text(page,"userAgent"),300)});
+    let mut page_out = json!({"title":clip(text(page,"title"),300),"viewport":{},"scrollY":engine_number(rounded(&page["scrollY"])),"userAgent":clip(text(page,"userAgent"),300)});
     for k in ["w", "h", "dpr"] {
-        page_out["viewport"][k] = rounded(&page["viewport"][k]);
+        page_out["viewport"][k] = engine_number(rounded(&page["viewport"][k]));
     }
     if let Some(theme) = page.get("theme") {
         page_out["theme"] = theme.clone();
@@ -104,7 +138,7 @@ pub(super) fn clean_pin(p: &Value) -> Value {
         ("network", 20, vec![("method", 10), ("url", 500)], vec!["status", "ms", "at"]),
         ("steps", 15, vec![("kind", 20), ("label", 200)], vec!["at"]),
     ] {
-        let rows = e[kind].as_array().unwrap();
+        let rows = items(&e[kind]);
         evidence[kind] = json!(rows
             .iter()
             .skip(rows.len().saturating_sub(max))
@@ -114,7 +148,7 @@ pub(super) fn clean_pin(p: &Value) -> Value {
                     o[k] = json!(clip(text(row, k), *n));
                 }
                 for k in &nums {
-                    o[k] = rounded(&row[k]);
+                    o[k] = engine_number(rounded(&row[k]));
                 }
                 o
             })

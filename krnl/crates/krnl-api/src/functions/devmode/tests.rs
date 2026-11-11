@@ -120,7 +120,7 @@ fn member_connects_and_files_screenshots_agents_can_read() {
     let filed = f.file(&t, json!({"shots":[{"storageId":page,"role":"page"},{"storageId":element,"role":"element"}]}));
     assert!(filed.get("error").is_none(), "{filed}");
     let result = &filed["result"];
-    assert!(text(result, "key").ends_with("-1"));
+    assert!(regex::Regex::new("^[A-Z]+-1$").unwrap().is_match(text(result, "key")), "{result}");
     assert_eq!(result["path"], format!("/w/{}/p/{}/issues/{}", f.w.ws, f.project, text(result, "issueId")));
     let i = f.issue(&filed);
     assert_eq!(i["title"], "Save does nothing");
@@ -811,6 +811,18 @@ fn pin_bounds_urls_and_issue_text_follow_javascript() {
         Some("https://app.example.com/x?token=redacted&a=hello+world&sessionId=redacted#route".into())
     );
     assert_eq!(clean_url("https://evil.test/", APP), None);
+    // Only ASCII case folds, as in JavaScript's /i: a long s and a Kelvin sign name no secret.
+    for left in [
+        format!("{APP}/x?%C5%BFecret=1"),
+        format!("{APP}/x?%E2%84%AAey=1"),
+        format!("{APP}/x?%C5%BFecret=1&%E2%84%AAey=1"),
+    ] {
+        assert_eq!(clean_url(&left, APP), Some(left.clone()));
+    }
+    assert_eq!(
+        clean_url(&format!("{APP}/x?SECRET=1&%C5%BFecret=2"), APP),
+        Some(format!("{APP}/x?SECRET=redacted&%C5%BFecret=2"))
+    );
     let mut p = pin();
     p["target"]["tag"] = json!("BUTTON".repeat(20));
     p["target"]["css"] = json!(vec!["x".repeat(600); 10]);
@@ -835,6 +847,58 @@ fn pin_bounds_urls_and_issue_text_follow_javascript() {
     assert_eq!(title, "Something on /");
     assert_eq!(description, "Pinned in dev mode on [Page (/)](https://a.test/), at `'thing'`.");
 }
+// TS rounds with Math.round(n * 1000) / 1000, so 1e308 becomes Infinity and a small negative -0. The point is
+// clamped to 0 to 1; the rest is kept as today's engine keeps a number JSON cannot hold, in Convex's
+// `$float` form, which the app's client decodes back to Infinity or -0.
+#[test]
+fn huge_and_tiny_coordinates_are_kept_as_today_and_never_panic() {
+    let mut p = pin();
+    p["target"]["rect"] = json!({"x":1e308,"y":-1e308,"w":-0.0001,"h":32});
+    p["target"]["point"] = json!({"x":1e308,"y":-1e308});
+    p["page"]["scrollY"] = json!(1e308);
+    p["page"]["viewport"]["w"] = json!(1e308);
+    p["evidence"]["network"][0]["ms"] = json!(1e308);
+    let c = clean_pin(&p);
+    let (inf, minus_inf, minus_zero) =
+        (json!({"$float":"AAAAAAAA8H8="}), json!({"$float":"AAAAAAAA8P8="}), json!({"$float":"AAAAAAAAAIA="}));
+    assert_eq!(c["target"]["rect"], json!({"x":inf,"y":minus_inf,"w":minus_zero,"h":32}));
+    assert_eq!(c["target"]["point"], json!({"x":1,"y":0}));
+    assert_eq!(c["page"]["scrollY"], inf);
+    assert_eq!(number_in(&inf), Some(f64::INFINITY));
+    assert!(number_in(&minus_zero).is_some_and(|n| n == 0.0 && n.is_sign_negative()));
+    assert_eq!(engine_number(-1.234), json!(-1.234));
+    let f = Fixture::new("dev-huge");
+    let t = f.connect(&f.priya);
+    let filed = f.file(&t, json!({"target":p["target"],"page":p["page"],"evidence":p["evidence"]}));
+    assert!(filed.get("result").is_some(), "{filed}");
+    let shown = f.pins(&f.w.owner, &filed);
+    assert_eq!(shown["pins"][0]["target"]["rect"]["x"], inf);
+    assert_eq!(shown["pins"][0]["target"]["point"], json!({"x":1,"y":0}));
+    let (agent, _) = agent_issue(&f, &filed["result"]["key"]);
+    assert_eq!(agent["pins"][0]["viewport"], "Infinityx900 at 2x, dark");
+    assert_eq!(agent["pins"][0]["requests"], json!(["POST /api/settings → 500 in Infinity ms"]));
+}
+/// The `issue` an agent reads through the dispatcher with a new workspace key, and that key's hash.
+fn agent_issue(f: &Fixture, key: &Value) -> (Value, String) {
+    use super::super::agent_dispatch::{dispatch, Dispatch, Reply};
+    let made = f.w.ok(&f.w.owner, "keys:create", json!({"workspaceId":f.w.ws,"label":"MacBook"}));
+    let hash = sha256(text(&made, "key"));
+    let args = json!({"id":key});
+    let read = dispatch(
+        &f.w.app,
+        &Dispatch {
+            token_hash: &hash,
+            agent: "claude@mac",
+            action: "issue",
+            args: &args,
+            arg_keys: vec!["id".into()],
+            grant_token_hash: None,
+            session: None,
+        },
+    );
+    let Reply::Result(agent) = read else { panic!("{read:?}") };
+    (agent, hash)
+}
 #[test]
 fn project_purge_removes_sites_connections_pins_and_screenshots() {
     use super::super::purge::{purge, Options, Root, RootKind};
@@ -858,6 +922,155 @@ fn project_purge_removes_sites_connections_pins_and_screenshots() {
         assert!(f.w.app.store.read(|r| r.first(table, &[])).unwrap().is_none(), "{}", table.name());
     }
     assert!(f.w.app.store.read(|r| r.get(Table::Storage, &shot)).unwrap().is_none());
+}
+// An agent reads an issue as no one: its screenshot links carry the credential the dispatcher verified,
+// so they download for that agent (TS: runtime.ts:1514 puts root.credential in every link), and that
+// credential opens nothing in another workspace.
+#[tokio::test]
+async fn an_agents_screenshot_links_download_with_its_credential() {
+    use crate::storage::{StorageContext, StorageCredential, UploadRecord};
+    use axum::{body::Body, extract::State, http::StatusCode};
+    let f = Fixture::new("dev-agent-shot");
+    let stored = |owner: &str, ws: &str, bytes: &[u8], grant: Option<UploadGrant>| -> String {
+        let path = new_secret("shot-");
+        f.w.app
+            .store
+            .write(|w| {
+                storage::put_bytes(w, &path, bytes)?;
+                storage::record_upload(
+                    w,
+                    &UploadRecord {
+                        path: path.clone(),
+                        store: "postgres".into(),
+                        key: path.clone(),
+                        workspace_id: ws.into(),
+                        owner: owner.into(),
+                        size: bytes.len() as u64,
+                        sha256: String::new(),
+                        content_type: Some("image/png".into()),
+                        grant: grant.clone(),
+                    },
+                )
+            })
+            .unwrap()
+    };
+    let grant = UploadGrant { target: f.site.clone(), owner: f.pid.clone(), workspace: f.w.ws.clone() };
+    let shot = stored(&f.pid, &f.w.ws, b"\x89PNG pixels", Some(grant));
+    let t = f.connect(&f.priya);
+    let filed = f.file(&t, json!({"shots":[{"storageId":shot,"role":"page"}]}));
+    let (agent, hash) = agent_issue(&f, &filed["result"]["key"]);
+    let url = text(&agent["screenshots"][0], "url").to_owned();
+    let get = |url: String| {
+        let app = f.w.app.clone();
+        async move {
+            let at = url.find("/api/").map_or(url.as_str(), |i| &url[i..]).to_owned();
+            let req = axum::extract::Request::builder().uri(at).body(Body::empty()).unwrap();
+            let answer = storage::serve_file(State(app), req).await;
+            let status = answer.status();
+            (status, axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap().to_vec())
+        }
+    };
+    assert_eq!(get(url).await, (StatusCode::OK, b"\x89PNG pixels".to_vec()));
+    let outsider = person("outsider");
+    f.w.ok(&outsider, "users:ensure", json!({}));
+    let foreign = f.w.ok(&outsider, "workspaces:create", json!({"name":"Foreign"})).as_str().unwrap().to_owned();
+    let them =
+        f.w.ok(&outsider, "workspaces:get", json!({"workspaceId":foreign}))["me"]["_id"].as_str().unwrap().to_owned();
+    let page = f.w.put(
+        Table::Docs,
+        json!({"workspaceId":foreign,"title":"Foreign","markdown":"","createdBy":them,"updatedBy":them,"updatedAt":now_ms(),"archived":false}),
+    );
+    let theirs = stored(&them, &foreign, b"foreign bytes", None);
+    f.w.ok(&outsider, "filesAccess:attach", json!({"docId":page,"storageId":theirs,"name":"theirs.png"}));
+    let path = f.row(Table::Storage, &theirs)["path"].as_str().unwrap().to_owned();
+    let link = |context: StorageContext| storage::public_url(&f.w.app, &path, Some(&theirs), Some(&context));
+    assert_eq!(get(link(storage::context_for(&outsider))).await, (StatusCode::OK, b"foreign bytes".to_vec()));
+    let credential =
+        StorageCredential { token_hash: hash.clone(), agent: "claude@mac".into(), mcp: false, grant: None };
+    let (status, _) = get(link(StorageContext { identity: None, credential: Some(credential) })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+// An imported issue's screenshot waits in importedRows beside its file's kept `_storage` row and bytes, as a
+// page's docMedia does, until KOB-181 moves both into storage. Until then the issue's page shows its pin
+// without the shot, and purging the issue takes the kept claim and the file it alone held.
+#[test]
+fn an_imported_screenshot_waits_beside_its_file_and_goes_with_its_issue() {
+    use super::super::purge::{purge, Options, Root, RootKind};
+    use krnl_core::id::new_id;
+    use krnl_store::rusqlite::params;
+    let f = Fixture::new("dev-kept-shot");
+    let t = f.connect(&f.priya);
+    let filed = f.file(&t, json!({}));
+    let other = f.file(&t, json!({}));
+    let issue = text(&filed["result"], "issueId").to_owned();
+    let (alone, shared) = (new_id(Table::Storage), new_id(Table::Storage));
+    let kept = [
+        ("issueMedia", new_id(Table::IssueMedia), json!({"issueId":issue,"storageId":alone,"role":"page"})),
+        ("issueMedia", new_id(Table::IssueMedia), json!({"issueId":issue,"storageId":shared,"role":"element"})),
+        ("issueMedia", new_id(Table::IssueMedia), json!({"issueId":other["result"]["issueId"],"storageId":alone})),
+        ("docMedia", new_id(Table::DocMedia), json!({"docId":"kept","storageId":shared})),
+    ];
+    let other_claim = kept[2].1.clone();
+    f.w.app
+        .store
+        .write(|w| {
+            for (tbl, id, doc) in &kept {
+                w.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, 1.0, ?3, ?4)",
+                    params![id, tbl, doc.to_string(), f.w.ws],
+                )?;
+            }
+            for file in [&alone, &shared] {
+                w.conn().execute(
+                    "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, '_storage', 1.0, '{}', ?2)",
+                    params![file, f.w.ws],
+                )?;
+                w.conn().execute(
+                    "insert into importedFiles (id, workspaceId, contentType, size, sha256, content) values (?1, ?2, 'image/png', 3, '', x'010203')",
+                    params![file, f.w.ws],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let shown = f.pins(&f.w.owner, &filed);
+    assert_eq!(shown["pins"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["shots"], json!([]));
+    let left = |sql: &str| -> Vec<String> {
+        f.w.app
+            .store
+            .read(|r| {
+                let mut stmt = r.conn().prepare(sql)?;
+                let ids = stmt.query_map([], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                Ok(ids)
+            })
+            .unwrap()
+    };
+    let purge_issue = |id: &str| {
+        f.w.app
+            .store
+            .write(|w| {
+                purge(
+                    w,
+                    &Root { kind: RootKind::Issue, id: id.to_owned() },
+                    Options { by: Some(f.w.me.clone()), deletion_id: None },
+                )
+                .map_err(anyhow::Error::from)
+            })
+            .unwrap()
+    };
+    purge_issue(&issue);
+    let mut rows = left("select id from importedRows where tbl = '_storage' or tbl like '%Media'");
+    rows.sort();
+    let mut want = vec![other_claim, kept[3].1.clone(), alone.clone(), shared.clone()];
+    want.sort();
+    // The other issue still claims `alone`, and the kept page still claims `shared`: both files stay.
+    assert_eq!(rows, want);
+    assert_eq!(left("select id from importedFiles").len(), 2);
+    purge_issue(text(&other["result"], "issueId"));
+    assert!(left("select id from importedRows where tbl = 'issueMedia'").is_empty());
+    assert_eq!(left("select id from importedFiles"), vec![shared.clone()]);
+    assert_eq!(left("select id from importedRows where tbl = '_storage'"), vec![shared]);
 }
 #[test]
 fn public_registry_leaves_frame_calls_internal() {

@@ -12,9 +12,10 @@ mod tests;
 use self::lib::*;
 use super::agent_limits::{self, Limit};
 use super::args::{args, id_arg, optional};
+use super::database_shared::number_text;
 use super::files_access::claims_of;
 use super::issues::{create_issue, CreateIssueArgs};
-use super::js::{js_number, js_number_text, js_trim, truthy};
+use super::js::{js_number, js_trim, truthy};
 use super::keys::{new_secret, sha256};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
@@ -297,31 +298,25 @@ fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Err(fail("forbidden", "You need edit access to issues where this site files them"));
     }
-    if agent_limits::limit(Limit::DevmodeConnect, id(&me)).is_err() {
+    if agent_limits::limit_in(w, Limit::DevmodeConnect, id(&me)).is_err() {
         return Err(fail("rate_limited", "Too many connections. Wait a minute and try again."));
     }
-    let result = (|| {
-        let rows = take(
-            w.scan(Table::SiteConnections, &[("siteId", json!(sid)), ("memberId", json!(id(&me)))], Order::Asc, None)?,
-            500,
-            |_| true,
-        );
-        let live: Vec<_> = rows
-            .into_iter()
-            .filter(|c| !truthy(c.get("revokedAt")) && c["expiresAt"].as_f64().unwrap_or(0.0) > now_ms())
-            .take(CONNECTIONS_PER_SITE * 2)
-            .collect();
-        for old in live.iter().take(live.len().saturating_sub(CONNECTIONS_PER_SITE - 1)) {
-            w.patch(Table::SiteConnections, id(old), fields(json!({"revokedAt":js_number(now_ms())})))?;
-        }
-        let token = new_secret("krnl_dev_");
-        w.insert(Table::SiteConnections,fields(json!({"workspaceId":site["workspaceId"],"siteId":sid,"memberId":id(&me),"origin":origin,"tokenHash":sha256(&token),"expiresAt":js_number(now_ms()+CONNECTION_DAYS*24.0*60.0*60000.0)})))?;
-        Ok(json!(token))
-    })();
-    if result.is_err() {
-        agent_limits::give_back(Limit::DevmodeConnect, id(&me));
+    let rows = take(
+        w.scan(Table::SiteConnections, &[("siteId", json!(sid)), ("memberId", json!(id(&me)))], Order::Asc, None)?,
+        500,
+        |_| true,
+    );
+    let live: Vec<_> = rows
+        .into_iter()
+        .filter(|c| !truthy(c.get("revokedAt")) && c["expiresAt"].as_f64().unwrap_or(0.0) > now_ms())
+        .take(CONNECTIONS_PER_SITE * 2)
+        .collect();
+    for old in live.iter().take(live.len().saturating_sub(CONNECTIONS_PER_SITE - 1)) {
+        w.patch(Table::SiteConnections, id(old), fields(json!({"revokedAt":js_number(now_ms())})))?;
     }
-    result
+    let token = new_secret("krnl_dev_");
+    w.insert(Table::SiteConnections,fields(json!({"workspaceId":site["workspaceId"],"siteId":sid,"memberId":id(&me),"origin":origin,"tokenHash":sha256(&token),"expiresAt":js_number(now_ms()+CONNECTION_DAYS*24.0*60.0*60000.0)})))?;
+    Ok(json!(token))
 }
 // TS: hub/convex/devmode.ts:305 (frameSite)
 #[allow(
@@ -424,15 +419,12 @@ pub(crate) fn frame_pass(ctx: &Ctx, w: &Write, hash: &str, origin: &str) -> AppR
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Ok(forbidden("You can see pins here but not test as other accounts"));
     }
-    if let Err(retry) = agent_limits::limit(Limit::DevmodePass, id(&me)) {
+    if let Err(retry) = agent_limits::limit_in(w, Limit::DevmodePass, id(&me)) {
         return Ok(
             json!({"error":{"code":"rate_limited","message":"Too many passes in a minute. Wait a moment."},"retryAfter":retry}),
         );
     }
-    if let Err(e) = w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now_ms())}))) {
-        agent_limits::give_back(Limit::DevmodePass, id(&me));
-        return Err(e.into());
-    }
+    w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now_ms())})))?;
     Ok(json!({"result":{"member":id(&me),"site":id(&site),"origin":c["origin"]}}))
 }
 // TS: hub/convex/devmode.ts:432 (frameWrite)
@@ -463,16 +455,12 @@ pub(crate) fn frame_write(ctx: &Ctx, w: &Write, hash: &str, origin: &str, action
         );
     }
     if action == "file" {
-        if let Err(retry) = agent_limits::limit(Limit::DevmodeFile, id(&me)) {
+        if let Err(retry) = agent_limits::limit_in(w, Limit::DevmodeFile, id(&me)) {
             return Ok(
                 json!({"error":{"code":"rate_limited","message":"Too many pins in a minute. Wait a moment."},"retryAfter":retry}),
             );
         }
-        let result = file(ctx, w, &site, &me, origin, a);
-        if result.is_err() {
-            agent_limits::give_back(Limit::DevmodeFile, id(&me));
-        }
-        return result.map(|v| json!({"result":v}));
+        return file(ctx, w, &site, &me, origin, a).map(|v| json!({"result":v}));
     }
     Ok(unknown())
 }
@@ -487,7 +475,7 @@ fn file(ctx: &Ctx, w: &Write, site: &Doc, me: &Doc, origin: &str, raw: &Value) -
     let parsed = url::Url::parse(&url).map_err(|e| AppError::Internal(e.into()))?;
     let route = clip(parsed.path(), 300);
     let pin = clean_pin(input);
-    let shots = input["shots"].as_array().unwrap();
+    let shots = items(&input["shots"]);
     if shots.len() > 2 {
         return Err(bad("At most two screenshots a pin"));
     }
@@ -557,7 +545,7 @@ fn parse_pin(raw: &Value) -> AppResult<&Value> {
         && list(&e["steps"], &["kind", "label"], &["at"])
         && optstr(raw, "build")
         && optstr(raw, "title")
-        && raw["shots"].as_array().unwrap().iter().all(|s| {
+        && items(&raw["shots"]).iter().all(|s| {
             s.is_object() && s["storageId"].is_string() && [json!("page"), json!("element")].contains(&s["role"])
         });
     if !valid {
@@ -610,9 +598,7 @@ fn pins_of(ctx: &Ctx, r: &Read, issue: &Doc) -> AppResult<Value> {
     let media = take(r.scan(Table::IssueMedia, &[("issueId", json!(id(issue)))], Order::Asc, None)?, 40, |_| true);
     let mut shots = Vec::new();
     for m in media {
-        if let Some(url) =
-            storage::get_url(ctx.app, r, str_of(&m, "storageId"), Some(&storage::context_for(ctx.identity)))?
-        {
+        if let Some(url) = storage::get_url(ctx.app, r, str_of(&m, "storageId"), Some(&storage::context_of(ctx)))? {
             shots.push(json!({"role":m["role"],"url":url,"name":m["name"]}));
         }
     }
@@ -627,8 +613,8 @@ pub(crate) fn pins_for_agent(ctx: &Ctx, r: &Read, issue: &Doc) -> AppResult<Valu
         return Ok(json!({}));
     }
     let pins=pins.iter().map(|p|{let t=&p["target"];let page=&p["page"];let e=&p["evidence"];let mut find=json!({"css":t["css"]});for (a,b) in [("test_id","testId"),("id","domId"),("role","role"),("name","name"),("text","text")]{if let Some(v)=t.get(b){find[a]=v.clone();}}
-        let n=|k|js_number_text(page["viewport"][k].as_f64().unwrap_or(0.0));let theme=text(page,"theme");let theme=if theme.is_empty(){String::new()}else{format!(", {theme}")};
-        let mut o=json!({"site":p["site"],"page":p["url"],"element":p["label"],"find_by":find,"viewport":format!("{}x{} at {}x{theme}",n("w"),n("h"),n("dpr")),"browser":p["browser"],"console":e["console"].as_array().unwrap().iter().map(|c|format!("{}: {}",text(c,"level"),text(c,"text"))).collect::<Vec<_>>(),"requests":e["network"].as_array().unwrap().iter().map(|r|format!("{} {} → {} in {} ms",text(r,"method"),text(r,"url"),js_number_text(r["status"].as_f64().unwrap_or(0.0)),js_number_text((r["ms"].as_f64().unwrap_or(0.0)+0.5).floor()))).collect::<Vec<_>>(),"steps":e["steps"].as_array().unwrap().iter().map(|s|format!("{}: {}",text(s,"kind"),text(s,"label"))).collect::<Vec<_>>(),"by":p["by"],"at":super::agent_api::shapes::iso(p["at"].as_f64().unwrap_or(0.0))?});if let Some(b)=p.get("build").filter(|v|truthy(Some(v))){o["build"]=b.clone();}Ok(o)
+        let n=|k|number_text(number_in(&page["viewport"][k]).unwrap_or(0.0));let theme=text(page,"theme");let theme=if theme.is_empty(){String::new()}else{format!(", {theme}")};
+        let mut o=json!({"site":p["site"],"page":p["url"],"element":p["label"],"find_by":find,"viewport":format!("{}x{} at {}x{theme}",n("w"),n("h"),n("dpr")),"browser":p["browser"],"console":items(&e["console"]).iter().map(|c|format!("{}: {}",text(c,"level"),text(c,"text"))).collect::<Vec<_>>(),"requests":items(&e["network"]).iter().map(|r|format!("{} {} → {} in {} ms",text(r,"method"),text(r,"url"),number_text(number_in(&r["status"]).unwrap_or(0.0)),number_text((number_in(&r["ms"]).unwrap_or(0.0)+0.5).floor()))).collect::<Vec<_>>(),"steps":items(&e["steps"]).iter().map(|s|format!("{}: {}",text(s,"kind"),text(s,"label"))).collect::<Vec<_>>(),"by":p["by"],"at":super::agent_api::shapes::iso(p["at"].as_f64().unwrap_or(0.0))?});if let Some(b)=p.get("build").filter(|v|truthy(Some(v))){o["build"]=b.clone();}Ok(o)
     }).collect::<AppResult<Vec<_>>>()?;
     Ok(
         json!({"pins":pins,"screenshots":shots.iter().map(|s|json!({"kind":s["role"],"url":s["url"]})).collect::<Vec<_>>()}),

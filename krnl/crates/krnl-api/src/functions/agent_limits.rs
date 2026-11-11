@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use krnl_store::Write;
+
 use crate::functions::now_ms;
 
 const MINUTE: f64 = 60_000.0;
@@ -87,6 +89,15 @@ pub fn give_back(limit: Limit, key: &str) {
     if let Some(b) = limits.get_mut(&(limit, key.to_owned())) {
         b.value = (b.value + 1.0).min(limit.per_minute());
     }
+}
+
+/// Take one call from `key`'s bucket inside a write, given back if the write does not commit, as a
+/// change that fails today takes nothing. A refused call took nothing, so nothing is given back.
+pub fn limit_in(w: &Write, limit: Limit, key: &str) -> Result<(), f64> {
+    self::limit(limit, key)?;
+    let key = key.to_owned();
+    w.on_rollback(move || give_back(limit, &key));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -194,7 +194,7 @@ pub(crate) fn read_file_for(ctx: &Ctx, r: &Read, me: &Doc, storage_id: &str) -> 
     let Some(Attachment { claim, name }) = attachment else { return Err(forbidden("No access to that file")) };
     let meta = r.get(Table::Storage, storage_id)?;
     let url = match &meta {
-        Some(_) => storage::get_url(ctx.app, r, storage_id, Some(&storage::context_for(ctx.identity)))?,
+        Some(_) => storage::get_url(ctx.app, r, storage_id, Some(&storage::context_of(ctx)))?,
         None => None,
     };
     let (Some(meta), Some(url)) = (meta, url) else { return Err(fail("not_found", "No such file")) };

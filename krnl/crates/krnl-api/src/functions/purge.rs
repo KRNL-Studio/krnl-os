@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::rusqlite::params;
+use krnl_store::rusqlite::{params, OptionalExtension};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -665,9 +665,64 @@ fn remove_row(w: &Write, table: Table, row: &Doc, counts: &mut Counts) -> AppRes
     if table == Table::Docs {
         remove_editor_text(w, str_of(row, "_id"))?;
     }
+    if table == Table::Issues {
+        drop_kept_shots(w, row, counts)?;
+    }
     for field in entry(table).map_or(&[][..], |e| e.files) {
         if let Some(id) = row.get(*field).and_then(Value::as_str).filter(|id| !id.is_empty()) {
             drop_file(w, id, counts)?;
+        }
+    }
+    Ok(())
+}
+
+/// An issue's screenshots that krnl-import kept aside with their files (`importedRows` issueMedia,
+/// until KOB-181 moves both into storage), going with the issue as its live ones do. A kept file goes
+/// with its last kept claim, as `drop_file` drops a live one: its kept `_storage` row and its bytes.
+fn drop_kept_shots(w: &Write, issue: &Doc, counts: &mut Counts) -> AppResult<()> {
+    let workspace_id = str_of(issue, "workspaceId");
+    let shots: Vec<(String, Option<String>)> = {
+        let mut stmt = w
+            .conn()
+            .prepare_cached(
+                "select id, json_extract(doc, '$.storageId') from importedRows
+                 where tbl = 'issueMedia' and workspaceId = ?1 and json_extract(doc, '$.issueId') = ?2",
+            )
+            .map_err(anyhow::Error::from)?;
+        let found = stmt
+            .query_map(params![workspace_id, str_of(issue, "_id")], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(anyhow::Error::from)?;
+        found.collect::<Result<_, _>>().map_err(anyhow::Error::from)?
+    };
+    for (id, file) in shots {
+        w.conn().execute("delete from importedRows where id = ?1", [&id]).map_err(anyhow::Error::from)?;
+        counts.rows += 1;
+        let Some(file) = file else { continue };
+        let [a, b, c] = super::files_access::MEDIA_TABLES;
+        let claimed: bool = w
+            .conn()
+            .query_row(
+                "select exists(select 1 from importedRows where tbl in (?1, ?2, ?3) and workspaceId = ?4
+                 and json_extract(doc, '$.storageId') = ?5)",
+                params![a, b, c, workspace_id, file],
+                |row| row.get(0),
+            )
+            .map_err(anyhow::Error::from)?;
+        if claimed {
+            continue;
+        }
+        w.conn()
+            .execute("delete from importedRows where tbl = '_storage' and id = ?1", [&file])
+            .map_err(anyhow::Error::from)?;
+        let size: Option<f64> = w
+            .conn()
+            .query_row("select size from importedFiles where id = ?1", [&file], |row| row.get(0))
+            .optional()
+            .map_err(anyhow::Error::from)?;
+        if let Some(size) = size {
+            w.conn().execute("delete from importedFiles where id = ?1", [&file]).map_err(anyhow::Error::from)?;
+            counts.files += 1;
+            counts.bytes += size;
         }
     }
     Ok(())
