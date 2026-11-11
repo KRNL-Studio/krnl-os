@@ -1,11 +1,12 @@
 //! Agent database actions and preview expiry. TS: hub/convex/databaseAgent.ts:1-1098.
-//! Forms wait for databaseForms.ts. Row comments are database_pages.rs.
+//! Row comments are database_pages.rs.
 
 use super::agent_api::{
     args::{js_to_number, Args},
     names::decide,
 };
 use super::database_computed::{computed_references, prepare_local_computed, properties};
+use super::database_forms as forms;
 use super::database_relations::{random_uuid, resolve_relations};
 use super::database_runtime::{database_descendants, database_rows_for, RowSelector};
 use super::database_shared::{automatic, field, join_known, parse_cell, stable_serialize};
@@ -585,6 +586,41 @@ fn shown(p: Option<&Value>, value: Option<&Value>) -> Value {
         _ => value.cloned().unwrap_or(Value::Null),
     }
 }
+/// A form as an agent reads it: questions by property name. Publishing one is a person's to do.
+/// TS: hub/convex/databaseAgent.ts:338 formShown
+fn form_shown(database: &Value, f: &Value) -> Value {
+    let p = properties(database);
+    let questions: Vec<Value> = f["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| {
+            let mut out = json!({"label":q["label"],"help":q["help"],"required":q["required"]});
+            if let Some(name) = p.iter().find(|p| p["id"] == q["propertyId"]).map(|p| &p["name"]) {
+                out["property"] = name.clone();
+            }
+            out
+        })
+        .collect();
+    let defaults: Args = f["defaults"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(id, value)| match p.iter().find(|p| p["id"] == *id) {
+            Some(property) => {
+                (property["name"].as_str().unwrap_or_default().into(), shown(Some(property), Some(value)))
+            }
+            None => (id.clone(), value.clone()),
+        })
+        .collect();
+    let mut out = json!({"id":f["_id"],"name":f["name"],"public":f["enabled"],"questions":questions,"defaults":defaults,"thankYou":f["thankYou"]});
+    for key in ["redirect", "dailyLimit"] {
+        if let Some(v) = f.get(key) {
+            out[key] = v.clone();
+        }
+    }
+    out
+}
 fn row_snapshot(row: &Value) -> String {
     let o: Args = ["values", "order", "editedAt", "archived", "pageId"]
         .into_iter()
@@ -836,6 +872,103 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
         }
         templates::configure_templates_for(ctx, w, me, &database, templates::ConfigureArgs { default_id, order })?;
         return Ok(json!({"ok":true}));
+    }
+    if action == "db_forms" {
+        return Ok(json!(forms::list_forms_for(ctx, r, me, id)?
+            .into_iter()
+            .map(|f| form_shown(&database, &Value::Object(f)))
+            .collect::<Vec<_>>()));
+    }
+    if action == "db_form_save" || action == "db_form_delete" {
+        let w = writing(w)?;
+        let all = forms::list_forms_for(ctx, r, me, id)?.into_iter().map(Value::Object).collect::<Vec<_>>();
+        let form = match a.get("form") {
+            None => None,
+            Some(v) => Some(by_ref(&all, text(Some(v), "Form")?, "_id", "form", "db_forms", "")?),
+        };
+        if action == "db_form_delete" {
+            let form = form.ok_or_else(|| bad("Name the form to delete"))?;
+            forms::remove_form_for(ctx, w, me, &database, form["_id"].as_str().unwrap_or_default())?;
+            return Ok(json!({"ok":true}));
+        }
+        if form.is_none() && !a.contains_key("questions") {
+            return Err(bad("Give a new form its questions"));
+        }
+        let fields = match a.get("questions") {
+            // A form found by name has its questions: the check above leaves no other way here.
+            None => serde_json::from_value::<Vec<forms::FormField>>(form.map_or(Value::Null, |f| f["fields"].clone()))
+                .map_err(anyhow::Error::from)?,
+            Some(questions) => questions
+                .as_array()
+                .ok_or_else(|| bad("questions must be a list"))?
+                .iter()
+                .map(|q| {
+                    let question = match q {
+                        Value::String(_) => {
+                            let mut o = Args::new();
+                            o.insert("property".into(), q.clone());
+                            o
+                        }
+                        _ => only_known(q, "A question", &["property", "label", "help", "required"])?.clone(),
+                    };
+                    let property = property_for(p, question.get("property"))?;
+                    Ok(forms::FormField {
+                        property_id: property["id"].as_str().unwrap_or_default().into(),
+                        label: match question.get("label") {
+                            None => property["name"].as_str().unwrap_or_default().into(),
+                            Some(v) => words(Some(v), "Question label")?.into(),
+                        },
+                        help: match question.get("help") {
+                            None => String::new(),
+                            Some(v) => words(Some(v), "Question help")?.into(),
+                        },
+                        required: match question.get("required") {
+                            None => false,
+                            Some(v) => yes_no(v, "required")?,
+                        },
+                    })
+                })
+                .collect::<AppResult<Vec<_>>>()?,
+        };
+        let name = match a.get("name") {
+            None => form.and_then(|f| f["name"].as_str()).ok_or_else(|| bad("Give the form a name"))?,
+            Some(v) => words(Some(v), "Form name")?,
+        };
+        let defaults = match a.get("defaults") {
+            None => form.and_then(|f| f.get("defaults")).cloned().unwrap_or(json!({})),
+            Some(v) => values_for(p, Some(v), &members, false)?,
+        };
+        let thank_you = match a.get("thank_you") {
+            None => form.and_then(|f| f["thankYou"].as_str()).unwrap_or_default(),
+            Some(v) => words(Some(v), "Thank-you message")?,
+        };
+        let redirect = match a.get("redirect") {
+            None => form.and_then(|f| f["redirect"].as_str()).map(str::to_owned),
+            Some(Value::Null) => None,
+            Some(v) => Some(words(Some(v), "Redirect")?.to_owned()),
+        };
+        // Left out, save_form_for keeps the limit the form has.
+        let daily_limit = match a.get("daily_limit") {
+            None => None,
+            Some(v) => Some(v.as_f64().ok_or_else(|| bad("daily_limit must be a number of responses a day"))?),
+        };
+        let saved = forms::save_form_for(
+            ctx,
+            w,
+            me,
+            &database,
+            forms::FormInput {
+                form_id: form.and_then(|f| f["_id"].as_str()).map(str::to_owned),
+                name: name.into(),
+                fields,
+                defaults,
+                thank_you: thank_you.into(),
+                redirect,
+                daily_limit,
+            },
+        )?;
+        let row = w.get(Table::DatabaseForms, &saved)?.ok_or_else(|| fail("not_found", "No such form"))?;
+        return Ok(form_shown(&database, &Value::Object(row)));
     }
     if action == "db_schema" {
         let views = views_of(r, id)?;

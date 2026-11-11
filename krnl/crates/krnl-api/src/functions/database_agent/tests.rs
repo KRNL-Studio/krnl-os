@@ -75,7 +75,7 @@ impl Fixture {
         self.call("db_query", json!({}))["rows"].as_array().unwrap().clone()
     }
 }
-// TS: hub/convex/databaseAgent.test.ts:39. Forms and MCP catalogue checks are outside this unit.
+// TS: hub/convex/databaseAgent.test.ts:39. The MCP catalogue checks are outside this unit.
 // The HTTP append is exercised through the same action handler; the HTTP transport is left out.
 #[test]
 fn typed_databases_paging_and_guarded_rich_pages() {
@@ -86,6 +86,13 @@ fn typed_databases_paging_and_guarded_rich_pages() {
     assert_eq!(templates[0]["name"], "Agent lead");
     assert_eq!(d.call("db_list", json!({}))[0]["id"], d.db);
     assert_eq!(templates[0]["default"], false);
+    let form = d.w.ui(
+        "databaseForms:save",
+        json!({"databaseId":d.db,"name":"Website","fields":[{"propertyId":"title","label":"Name","help":"","required":true}],"defaults":{},"thankYou":"Thanks"}),
+    );
+    let forms = d.call("db_forms", json!({}));
+    assert_eq!((&forms[0]["id"], &forms[0]["name"], &forms[0]["public"]), (&form, &json!("Website"), &json!(false)));
+    assert!(d.run("db_form_publish", json!({"form":form,"enabled":true})).is_err());
     assert_eq!(d.call("db_list", json!({}))[0]["rowCount"], 0);
     let ids=d.add(json!([{"Name":"Acme","Amount":"25","Status":"New","Notes":"quoted"},{"Name":"Bee","Amount":100,"Status":"Done"}]));
     let request = json!({"sorts":[{"property":"Amount","direction":"asc"}],"totals":{"Amount":"sum"},"limit":1});
@@ -288,7 +295,8 @@ fn confirmations_bind_resolved_relation_ids() {
     d.refuses("db_rows_update", update, "Preview this exact update");
     assert!(d.rows().iter().all(|r| r["values"]["Company"].is_null()));
 }
-// TS: hub/convex/databaseAgent.test.ts:331. Forms and remote MCP catalogue flags left out, as required.
+// TS: hub/convex/databaseAgent.test.ts:331. Nothing left out: the remote catalogue the core serves marks the
+// reads read-only and the form writes not, and the reads run as reads (READ_ACTIONS).
 #[test]
 fn template_defaults_and_overrides() {
     let d = fixture("db-defaults");
@@ -303,6 +311,15 @@ fn template_defaults_and_overrides() {
     assert_eq!(row["values"]["Status"], "New");
     d.refuses("db_rows_add", json!({"template":"Missing","rows":[{}]}), "No template Missing");
     assert_eq!(d.get(Table::Databases, &d.db)["defaultTemplateId"], t["id"]);
+    for name in ["db_templates", "db_forms"] {
+        assert!(crate::functions::agent_api::READ_ACTIONS.contains(&name), "{name}");
+    }
+    for (name, read_only) in
+        [("db_templates", true), ("db_forms", true), ("db_form_save", false), ("db_form_delete", false)]
+    {
+        let tool = krnl_mcp::find_tool(krnl_mcp::remote_tools(), name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(tool.read_only, read_only, "{name}");
+    }
 }
 // TS: hub/convex/databaseAgent.test.ts:352. Nothing left out.
 #[test]
@@ -745,10 +762,16 @@ fn row_archive_order_restore() {
     assert_eq!(d.get(Table::DatabaseRows, &row)["archived"], false);
     d.refuses("db_rows_update", json!({"edits":[{"id":row,"archived":"no"}]}), "archived must be true or false");
 }
-// TS: hub/convex/agentParity.test.ts:954. Form assertions left out because forms are outside this unit.
+// TS: hub/convex/agentParity.test.ts:954. Nothing left out.
 #[test]
 fn ambiguous_view_names_never_delete_a_view() {
     let d = fixture("db-view-names");
+    let data = json!({"databaseId":d.db,"name":"Sign up","fields":[{"propertyId":"title","label":"Name","help":"","required":true}],"defaults":{},"thankYou":""});
+    let first = d.w.ui("databaseForms:save", data.clone());
+    d.w.ui("databaseForms:save", data);
+    d.refuses("db_form_delete", json!({"form":"sign up"}), "2 forms are called sign up. Use its ID from db_forms");
+    assert_eq!(d.w.ui("databaseForms:list", json!({"databaseId":d.db})).as_array().unwrap().len(), 2);
+    assert_eq!(d.call("db_form_delete", json!({"form":first})), json!({"ok":true}));
     d.w.ui("databases:saveView", json!({"databaseId":d.db,"name":"Table","type":"table","config":{}}));
     let before = d.call("db_schema", json!({}))["views"].clone();
     d.refuses("db_view_delete", json!({"view":"Table"}), "views are called Table");
@@ -882,7 +905,7 @@ fn database_and_view_limits_do_not_cut_values() {
     let row = d.add(json!([{"Name":"Row"}]))[0].clone();
     assert!(d.call("db_row_files", json!({"row":row}))["pageId"].is_string());
 }
-// TS: hub/convex/agentParity.test.ts:1196. Form actions left out as outside this unit.
+// TS: hub/convex/agentParity.test.ts:1196. Nothing left out.
 #[test]
 fn edits_keep_id_order_and_refuse_unknown_fields_and_mixed_confirmation() {
     let d = fixture("db-edit-order");
@@ -901,6 +924,12 @@ fn edits_keep_id_order_and_refuse_unknown_fields_and_mixed_confirmation() {
         json!({"edits":[{"id":ids[1],"archive":true}]}),
         "An edit takes id, values, order, archived, archive_children; not archive",
     );
+    d.refuses(
+        "db_form_save",
+        json!({"name":"Intake","questions":[{"property":"Name","requred":true}]}),
+        "A question takes property, label, help, required; not requred",
+    );
+    assert_eq!(d.call("db_forms", json!({})), json!([]));
     d.refuses(
         "db_rows_update",
         json!({"row_ids":[ids[1]],"values":{"Name":"X"},"dry_run":true,"confirmation":"x"}),
@@ -1601,12 +1630,13 @@ fn expiry_removes_only_expired_confirmations() {
         .is_some());
 }
 #[test]
-fn only_forms_remain_unported() {
+fn no_database_action_is_unported() {
     let d = fixture("db-dispatch");
     for action in [
         "db_list",
         "db_create",
         "db_templates",
+        "db_forms",
         "db_schema",
         "db_query",
         "db_update",
@@ -1623,6 +1653,8 @@ fn only_forms_remain_unported() {
         "db_property_convert",
         "db_property_convert_cancel",
         "db_row_files",
+        "db_form_save",
+        "db_form_delete",
         "db_view_save",
         "db_view_delete",
         "db_template_save",
@@ -1634,9 +1666,6 @@ fn only_forms_remain_unported() {
         "db_row_comment_delete",
     ] {
         assert!(!matches!(d.w.call(&d.key, AS, action, json!({})), Err(AppError::Unported(_))), "{action}");
-    }
-    for action in ["db_forms", "db_form_save", "db_form_delete"] {
-        assert!(matches!(d.w.call(&d.key, AS, action, json!({})), Err(AppError::Unported(_))), "{action}");
     }
 }
 #[test]
@@ -1732,4 +1761,91 @@ fn prepared_query_through_agent_route_writes_and_plain_query_uses_read_path() {
             .unwrap();
     assert_eq!(read, prepared);
     assert_eq!(d.w.dispatch(&key, "query-route", "db_query", args), Reply::Result(read));
+}
+
+// TS: hub/convex/agentParity.test.ts:688. Nothing left out.
+#[test]
+fn an_agent_makes_changes_and_deletes_a_form_which_stays_unpublished() {
+    let d = fixture("db-agent-forms");
+    let database = d.w.ui("databases:create", json!({"workspaceId":d.s.ws,"name":"Leads"}));
+    let on = |more: Value| {
+        let mut a = more;
+        a["database"] = database.clone();
+        a
+    };
+    d.call("db_property_add", on(json!({"property":{"name":"Email","type":"email"}})));
+    d.call(
+        "db_property_add",
+        on(json!({"property":{"name":"Stage","type":"select","settings":{"options":["New","Called"]}}})),
+    );
+    d.call("db_property_add", on(json!({"property":{"name":"Owner","type":"person"}})));
+    let form = d.call(
+        "db_form_save",
+        on(json!({"name":"Sign up","questions":["Name",{"property":"email","label":"Your email","required":true}],
+            "defaults":{"Stage":"New"},"thank_you":"Thanks, we will be in touch.","redirect":"https://example.com/thanks"})),
+    );
+    assert_eq!(form["name"], "Sign up");
+    assert_eq!(form["public"], false);
+    assert_eq!(
+        form["questions"],
+        json!([{"property":"Name","label":"Name","help":"","required":false},{"property":"Email","label":"Your email","help":"","required":true}])
+    );
+    assert_eq!(form["defaults"], json!({"Stage":"New"}));
+    assert_eq!(form["thankYou"], "Thanks, we will be in touch.");
+    assert_eq!(form["redirect"], "https://example.com/thanks");
+    assert_eq!(d.w.ok(&d.key, "claude@test", "db_forms", on(json!({}))), json!([form]));
+    // A change replaces only what it gives, and null takes the redirect away.
+    let changed = d.call("db_form_save", on(json!({"form":"sign up","name":"Enquiries","redirect":null})));
+    assert_eq!((&changed["id"], &changed["name"]), (&form["id"], &json!("Enquiries")));
+    assert_eq!((&changed["questions"], &changed["defaults"]), (&form["questions"], &json!({"Stage":"New"})));
+    assert!(changed.get("redirect").is_none());
+    let actor = d.get(Table::DatabaseForms, &form["id"])["actorId"].clone();
+    assert_eq!(d.get(Table::Members, &actor)["name"], "Form: Enquiries");
+    d.refuses("db_form_save", on(json!({"name":"Empty"})), "its questions");
+    d.refuses("db_form_save", on(json!({"name":"X","questions":["Missing"]})), "No property Missing");
+    d.refuses("db_form_save", on(json!({"name":"X","questions":["Owner"]})), "Invalid form field");
+    d.refuses("db_form_save", on(json!({"form":form["id"],"redirect":"ftp://example.com"})), "http or https");
+    d.refuses("db_form_delete", on(json!({"form":"Nope"})), "No form Nope");
+    docs_access(&d, "comment");
+    d.refuses("db_form_delete", on(json!({"form":form["id"]})), "edit access to docs");
+    assert_eq!(d.w.ok(&d.key, "claude@test", "db_form_delete", on(json!({"form":"Enquiries"}))), json!({"ok":true}));
+    assert_eq!(d.w.ok(&d.key, "claude@test", "db_forms", on(json!({}))), json!([]));
+    assert_eq!(d.get(Table::Members, &actor)["removed"], true);
+}
+// TS: hub/convex/agentParity.test.ts:878. Nothing left out.
+#[test]
+fn a_form_takes_the_apps_text_refuses_what_is_not_a_boolean_or_number_and_keeps_what_is_left_out() {
+    let d = fixture("db-form-text");
+    let form = d.call(
+        "db_form_save",
+        json!({"name":"Sign up","questions":[{"property":"Name","help":"h".repeat(250)}],"thank_you":"t".repeat(250),
+            "redirect":format!("https://example.com/{}", "r".repeat(220)),"daily_limit":20}),
+    );
+    assert_eq!(form["questions"][0]["help"].as_str().unwrap().len(), 250);
+    assert_eq!(form["thankYou"].as_str().unwrap().len(), 250);
+    d.refuses(
+        "db_form_save",
+        json!({"name":"X","questions":[{"property":"Name","required":"true"}]}),
+        "required must be true or false",
+    );
+    d.refuses("db_form_save", json!({"form":form["id"],"daily_limit":true}), "daily_limit must be a number");
+    let renamed = d.call("db_form_save", json!({"form":form["id"],"name":"Enquiries"}));
+    assert_eq!(renamed["dailyLimit"], 20);
+}
+// Not in TS: a published form, as an agent reads it, carries neither its link's token nor the token's hash.
+#[test]
+fn the_agents_forms_carry_neither_token_nor_hash() {
+    let d = fixture("db-form-secrets");
+    let form = d.w.ui(
+        "databaseForms:save",
+        json!({"databaseId":d.db,"name":"Website","fields":[{"propertyId":"title","label":"Name","help":"","required":true}],"defaults":{},"thankYou":"Thanks"}),
+    );
+    d.w.ui("databaseForms:publish", json!({"databaseId":d.db,"formId":form,"enabled":true}));
+    let stored = d.get(Table::DatabaseForms, &form);
+    let (token, hash) = (stored["token"].as_str().unwrap(), stored["tokenHash"].as_str().unwrap());
+    let forms = d.call("db_forms", json!({}));
+    assert_eq!((&forms[0]["id"], &forms[0]["public"]), (&form, &json!(true)));
+    assert!(forms[0].get("token").is_none() && forms[0].get("tokenHash").is_none());
+    let shown = forms.to_string();
+    assert!(!shown.contains(token) && !shown.contains(hash), "{shown}");
 }
