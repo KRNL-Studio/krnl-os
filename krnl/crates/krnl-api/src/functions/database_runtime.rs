@@ -167,6 +167,8 @@ pub(crate) fn database_rows_for(
                 && values.len() <= 500
                 && properties.as_array().is_some_and(|p| p.iter().any(|p| field(p, "id") == key)) =>
         {
+            // Postgres receives these lookup parameters raw, without storedJson cleanup.
+            krnl_store::validate_borrowed_json(&json!({"key":key,"values":values}))?;
             By::Key(key, values)
         }
         _ => return Err(engine_error("Invalid row lookup")),

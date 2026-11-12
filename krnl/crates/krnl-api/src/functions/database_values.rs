@@ -377,6 +377,11 @@ pub fn validate_cell(p: &Value, value: &Value) -> AppResult<Value> {
             return Err(bad("Use an http or https URL"));
         }
     }
+    if ["select", "status", "multi_select"].contains(&ty) {
+        // New option ids already pass key(); NUL here can only match old invalid metadata.
+        // Check after membership/type errors so ordinary refusal order is unchanged.
+        krnl_store::validate_borrowed_json(value)?;
+    }
     Ok(value.clone())
 }
 fn coerce_number(v: &Value) -> f64 {

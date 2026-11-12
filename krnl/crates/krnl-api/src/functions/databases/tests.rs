@@ -2581,3 +2581,75 @@ fn staging_boundary_direct_template_preset_does_not_alias_an_option() {
     assert_eq!(d.row(&added["ids"][0])["values"]["status"], "X");
     assert_eq!(d.row(&added["ids"][0])["values"]["text"], "fresh");
 }
+
+#[test]
+fn lookup_boundary_raw_key_refuses_before_creating_a_clean_duplicate() {
+    let d = fixture("raw-key-lookup");
+    let row = ids(&d.add(json!([{"title":"A"}])))[0].clone();
+    let before = external_documents(&d.w);
+    let result = d.w.call(
+        d.owner(),
+        "databases:rowsAdd",
+        json!({"databaseId":d.db,"keyProperty":"title","rows":[{"title":"A\0","text":"fresh\0"}]}),
+    );
+    assert_eq!(d.row_count(), 1, "raw key lookup created a second clean A row: {result:?}");
+    let error = result.expect_err("hosted key lookup refuses the raw JSONB parameter");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(external_documents(&d.w), before);
+    let updated = d.call("databases:rowsAdd", json!({"keyProperty":"title","rows":[{"title":"A","text":"fresh\0"}]}));
+    assert_eq!(updated["ids"], json!([row]));
+    assert_eq!(updated["added"], 0);
+    assert_eq!(d.row(&row)["values"]["text"], "fresh");
+}
+
+fn lookup_boundary_enum_input(ty: &str, mode: &str) {
+    let d = fixture("raw-option-input");
+    let row = ids(&d.add(json!([{"title":"A"}])))[0].clone();
+    let mut database = d.stored(Table::Databases, &json!(d.db));
+    database["properties"][2]["type"] = json!(ty);
+    database["properties"][2]["settings"]["options"] = json!([
+        {"id":"X\0","name":"Old","color":"blue","group":"todo"},
+        {"id":"X","name":"Other","color":"green","group":"done"}]);
+    external_raw(&d.w, Table::Databases, &d.db, database);
+    let raw = if ty == "multi_select" { json!(["X\0", "X"]) } else { json!("X\0") };
+    let before = external_documents(&d.w);
+    let (path, args) = if mode == "edit" {
+        ("databases:rowsUpdate", json!({"databaseId":d.db,"edits":[{"rowId":row,"values":{"status":raw}}]}))
+    } else {
+        let mut args = json!({"databaseId":d.db,"rows":[{"title":"A","status":raw}]});
+        if mode == "upsert" {
+            args["keyProperty"] = json!("title");
+        }
+        ("databases:rowsAdd", args)
+    };
+    let result = d.w.call(d.owner(), path, args);
+    if let Ok(added) = &result {
+        let id = if mode == "edit" { row.clone() } else { added["ids"][0].clone() };
+        assert_eq!(d.row(&id)["values"]["status"], raw, "{ty}/{mode} changed the selected option ids");
+    }
+    let error = result.expect_err("old raw option ids cannot alias clean ids");
+    assert!(error.to_string().contains("U+0000"), "{ty}/{mode}: {error}");
+    assert_eq!(external_documents(&d.w), before);
+    let clean = if ty == "multi_select" { json!(["X"]) } else { json!("X") };
+    d.update(json!([{"rowId":row,"values":{"status":clean,"text":"fresh\0"}}]));
+    assert_eq!(d.row(&row)["values"]["status"], clean);
+    assert_eq!(d.row(&row)["values"]["text"], "fresh");
+}
+
+macro_rules! enum_input_case {
+    ($name:ident,$ty:literal,$mode:literal) => {
+        #[test]
+        fn $name() {
+            lookup_boundary_enum_input($ty, $mode);
+        }
+    };
+}
+enum_input_case!(lookup_boundary_select_edit, "select", "edit");
+enum_input_case!(lookup_boundary_select_add, "select", "add");
+enum_input_case!(lookup_boundary_select_upsert, "select", "upsert");
+enum_input_case!(lookup_boundary_status_edit, "status", "edit");
+enum_input_case!(lookup_boundary_status_add, "status", "add");
+enum_input_case!(lookup_boundary_status_upsert, "status", "upsert");
+enum_input_case!(lookup_boundary_multi_edit, "multi_select", "edit");
+enum_input_case!(lookup_boundary_multi_add, "multi_select", "add");
+enum_input_case!(lookup_boundary_multi_upsert, "multi_select", "upsert");
