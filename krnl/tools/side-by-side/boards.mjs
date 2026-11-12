@@ -6,6 +6,8 @@ import { m, q, missing } from './lib.mjs';
 const document = JSON.stringify({ id: 'side-board', name: 'Side plan', theme: 'paper', links: [], arrows: [], cards: [] });
 const noop = (hid) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"noop"}' });
 const splitPrefix = 'p'.repeat(79);
+const splitLabel = `${splitPrefix}😀`;
+const splitName = `${'n'.repeat(119)}😀`;
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
   m('folders:create', (s) => ({ projectId: s.boardsProject, name: 'Board folder' }), 'boardsFolder'),
@@ -28,6 +30,14 @@ export default [
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('before-surrogate-not-written'), noop(`${splitPrefix}😀`)] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop(`${splitPrefix}😀`), { ...noop('invalid-before-surrogate'), inv: '{' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('one')] })),
+  // A sent ID skips its invalid sliced label; new IDs validate labels only at insertion.
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('one'), label: splitLabel }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-label'), label: splitLabel }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('before-bad-label'), { ...noop('bad-label'), label: splitLabel }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-label'), label: splitLabel }, { ...noop('bad-label-json-order'), inv: '{' }] })),
+  m('boards:create', (s) => ({ workspaceId: s.ws, name: splitName })),
+  m('boards:create', (s) => ({ workspaceId: s.ws, name: splitName, board: '{' })),
+  m('boards:update', (s) => ({ boardId: s.boardsPlan, name: splitName, archived: true })),
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: s.boardsAt })),

@@ -258,12 +258,16 @@ pub(crate) fn create_board(ctx: &Ctx, w: &Write, me: &Doc, a: CreateBoard) -> Ap
     }
     let place = Place { project_id: a.project_id.clone(), folder_id: a.folder_id.clone() };
     assert_can_at(ctx, w, me, &place, Feature::Boards, Level::Edit, "folder")?;
-    let name = clean_name(a.name.as_deref().unwrap_or(""));
-    let board = a.board.unwrap_or_else(|| starter(&name));
+    let raw_name = a.name.as_deref().unwrap_or("");
+    let starter_name = js_slice(js_trim(raw_name), 120);
+    let board =
+        a.board.unwrap_or_else(|| starter(if starter_name.is_empty() { "Untitled board" } else { starter_name }));
     if js_len(&board) > MAX_BOARD {
         return Err(bad("That board is too large"));
     }
     let theme = theme_of(&board, a.theme.as_ref().map(|s| json!(s)).unwrap_or(json!("paper")), a.theme.is_some())?;
+    // The host rejects a sliced lone surrogate on insertion, after board size/JSON checks.
+    let name = clean_name(raw_name)?;
     let mut row = fields(
         json!({"workspaceId":me["workspaceId"],"name":name,"theme":theme,"board":board,"snapshotAt":0,"createdBy":me["_id"],"updatedBy":me["_id"],"updatedAt":js_number(now_ms()),"archived":false}),
     );
@@ -275,12 +279,15 @@ pub(crate) fn create_board(ctx: &Ctx, w: &Write, me: &Doc, a: CreateBoard) -> Ap
     }
     Ok(w.insert(Table::Boards, row)?)
 }
-fn clean_name(s: &str) -> String {
-    let s = js_slice(js_trim(s), 120);
+fn jsonb_slice(s: &str, units: usize) -> AppResult<String> {
+    String::from_utf16(&s.encode_utf16().take(units).collect::<Vec<_>>()).map_err(|e| AppError::Internal(e.into()))
+}
+fn clean_name(s: &str) -> AppResult<String> {
+    let s = jsonb_slice(js_trim(s), 120)?;
     if s.is_empty() {
-        "Untitled board".into()
+        Ok("Untitled board".into())
     } else {
-        s.into()
+        Ok(s)
     }
 }
 fn theme_of(board: &str, fallback: Value, explicit: bool) -> AppResult<Value> {
@@ -447,14 +454,17 @@ fn append_ops(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     for o in ops {
         // TS slice can leave a lone surrogate, which its raw JSONB lookup refuses. Do not drop
         // that unit and accidentally deduplicate against a different, shorter operation ID.
-        let hid = String::from_utf16(&o.hid.encode_utf16().take(80).collect::<Vec<_>>())
-            .map_err(|e| AppError::Internal(e.into()))?;
+        let hid = jsonb_slice(&o.hid, 80)?;
         let range =
             Index::get(Table::BoardOps, "by_boardId_and_hid")?.eq("boardId", board_id.as_str()).eq("hid", hid.as_str());
         if !take_rows(w.walk(&range, Order::Asc, None)?, 1).is_empty() {
             continue;
         }
-        w.insert(Table::BoardOps,fields(json!({"boardId":board_id,"hid":hid,"by":me["_id"],"label":js_slice(&o.label,80),"op":o.op,"inv":o.inv})))?;
+        let label = jsonb_slice(&o.label, 80)?;
+        w.insert(
+            Table::BoardOps,
+            fields(json!({"boardId":board_id,"hid":hid,"by":me["_id"],"label":label,"op":o.op,"inv":o.inv})),
+        )?;
     }
     w.patch(Table::Boards, &board_id, fields(json!({"updatedAt":js_number(now_ms()),"updatedBy":me["_id"]})))?;
     Ok(Value::Null)
@@ -511,7 +521,7 @@ pub(crate) fn update_board(
     assert_can_at(ctx, w, me, &Place::of(b), Feature::Boards, Level::Edit, "board")?;
     let mut patch = fields(json!({"updatedAt":js_number(now_ms()),"updatedBy":me["_id"]}));
     if let Some(n) = name {
-        patch.insert("name".into(), json!(clean_name(n)));
+        patch.insert("name".into(), json!(clean_name(n)?));
     }
     if let Some(a) = archived {
         patch.insert("archived".into(), json!(a));

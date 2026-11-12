@@ -891,7 +891,7 @@ pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
     let mut b = match Node::parse(snapshot) {
         Ok(b) => b,
         Err(ParseError::Invalid) => return Err(bad("Invalid board snapshot")),
-        // Past the bound, safeIds in TS refuses any board that gets past the check of its top.
+        // This safety refusal also catches deep duplicate values TS can overwrite before safeIds.
         Err(ParseError::Deep(top)) => {
             let board = top.is_object() && top.get("cards").is_none_or(|c| *c == Shallow::Array);
             return Err(if board { deep() } else { bad("Invalid board content") });

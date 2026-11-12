@@ -243,12 +243,16 @@ async fn board_nul_hid_rpc_refusal_is_generic_and_rolls_back_the_batch() {
     };
     let log = mutation_log();
     let split = format!("{}😀", "p".repeat(79));
+    let mut bad_label = op("new-label");
+    bad_label["label"] = json!(split);
     for batch in [
         vec![op("h\u{0}id"), op("h\u{0}id")],
         vec![op("h\u{0}id")],
         vec![op("staged"), op("h\u{0}id")],
         vec![op(&split)],
         vec![op("staged"), op(&split)],
+        vec![bad_label.clone()],
+        vec![op("staged"), bad_label],
     ] {
         assert_eq!(l.call("mutation", "boards:appendOps", json!({"boardId":board,"ops":batch})).await, server_error());
         assert_eq!(l.ok("query", "boards:ops", json!({"boardId":board,"after":0})).await, json!([]));
