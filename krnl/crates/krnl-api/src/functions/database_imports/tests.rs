@@ -632,3 +632,44 @@ fn members_of_uses_kind_order_and_filters_removed_members_while_walking() {
     assert!(members.iter().any(|m| m["id"] == human));
     assert!(members.iter().all(|m| m["id"] != removed));
 }
+
+// Integration: process -> addFor copies a linked default page through the helper supplied by #382.
+#[test]
+fn import_copies_a_default_template_with_a_configured_linked_database() {
+    let t = ImportWorld::new();
+    let view = t.w.ok(&t.w.owner, "databases:get", json!({"databaseId":t.db}))["views"][0]["_id"].clone();
+    let template =
+        t.w.ok(&t.w.owner, "databaseTemplates:save", json!({"databaseId":t.db,"name":"Linked default","values":{}}));
+    let source = t.w.ok(&t.w.owner, "databaseTemplates:list", json!({"databaseId":t.db}))[0]["pageId"].clone();
+    t.w.app.store.write(|tx| {
+        let page = source.as_str().unwrap();
+        let row = tx.get(Table::Docs, page)?.unwrap();
+        let me = tx.get(Table::Members, &t.w.me)?.unwrap();
+        let live = super::super::prosemirror::live_document(tx, page)?;
+        let blocks = json!([{"type":"databaseView","props":{"databaseId":t.db,"viewId":view,"config":"{}"}}]);
+        super::super::prosemirror::commit_prepared_document(
+            &Ctx::new(&t.w.app, &t.w.owner), tx, &me,
+            json!({"docId":page,"content":krnl_docs::document::blocks_node(&blocks)?.to_json_string(),
+                   "baseVersion":live.version,"expectedRevision":row.get("revision"),"reason":"linked import template"}),
+        )?;
+        Ok(())
+    }).unwrap();
+    t.w.ok(&t.w.owner, "databaseTemplates:configure", json!({"databaseId":t.db,"defaultId":template}));
+    let import = t.start(1);
+    t.upload(&import, 0, json!([["Imported with a linked page"]]));
+    t.call("run", json!({"importId":import}));
+    t.work(&import);
+    assert_eq!(t.job(&import)["status"], "done");
+    let rows = t.rows();
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0]["pageId"], source);
+    let linked = t.w.ok(
+        &t.w.owner,
+        "databaseLinked:open",
+        json!({
+            "docId":rows[0]["pageId"],"databaseId":t.db,"viewId":view,"config":{}
+        }),
+    );
+    assert_eq!(linked["status"], "ready");
+    assert_eq!(linked["initial"]["rows"][0]["values"]["title"], "Imported with a linked page");
+}

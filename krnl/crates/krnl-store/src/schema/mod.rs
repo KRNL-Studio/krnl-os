@@ -107,6 +107,7 @@ mod issues;
 mod keys;
 mod live_sessions;
 mod mcp_oauth;
+mod people;
 mod projects;
 mod reviews;
 mod rooms;
@@ -146,6 +147,7 @@ impl Schema {
 /// modules whose tables its migrations touch.
 pub static SCHEMAS: &[&Schema] = &[
     &slice::SCHEMA,
+    &people::SCHEMA,
     &access::SCHEMA,
     &agent_api::SCHEMA,
     &scheduler::SCHEMA,
