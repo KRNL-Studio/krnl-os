@@ -1022,6 +1022,8 @@ fn prepared_document_commits_share_the_single_step_and_guard_rules() {
     assert_eq!(result.markdown, "\n");
 }
 
+// TS: hub/convex/databaseLinked.ts:84-114, nested refs, placeholder and kept-reference skips,
+// and the source refusal; :145-160, the no-access description's names and URL.
 #[test]
 fn linked_database_placeholders_and_unchanged_references_keep_their_skips() {
     let (w, id) = world("docs-linked-skips");
@@ -1029,19 +1031,21 @@ fn linked_database_placeholders_and_unchanged_references_keep_their_skips() {
     let placeholder = w.ok(&w.owner, "docs:write", json!({ "docId": id, "blocks": [{ "id": "placeholder", "type": "databaseView" }], "expectedRevision": before["revision"] }));
     let stored = w.ok(&w.owner, "docs:get", json!({ "docId": id }));
     assert_eq!(stored["doc"]["blocks"], placeholder["blocks"]);
-    assert!(matches!(
-        docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.owner)), json!({ "docId": id })),
-        Err(AppError::Unported("describe for a linked database"))
-    ));
+    let described = docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.owner)), json!({ "docId": id })).unwrap();
+    let props = &described["blocks"][0]["props"];
+    assert_eq!(json!([props["databaseName"], props["viewName"], props["url"]]), json!(["No access", "", ""]));
     let linked = json!([{ "id": "linked", "type": "paragraph", "children": [{ "id": "nested-view", "type": "databaseView", "props": { "databaseId": "missing", "viewId": "view", "config": "{}" } }] }]);
-    assert!(matches!(
-        w.call(
+    let refused = w
+        .call(
             &w.owner,
             "docs:write",
-            json!({ "docId": id, "blocks": linked, "expectedRevision": placeholder["revision"] })
-        ),
-        Err(AppError::Unported("checkLinkedBlocks for a linked database"))
-    ));
+            json!({ "docId": id, "blocks": linked, "expectedRevision": placeholder["revision"] }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused.to_result()["errorData"],
+        json!({ "code": "forbidden", "message": "You cannot link this database" })
+    );
     w.app
         .store
         .write(|wr| {
