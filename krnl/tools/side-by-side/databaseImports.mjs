@@ -10,7 +10,7 @@
    so HTTP byte limits do not intercept them. No sleeps or direct internal calls here. */
 import { by, jobs, m, mayFail, missing, q, signIn } from './lib.mjs';
 const own = (step) => by('importer', step);
-const other = (step) => by('importmember', step);
+const other = (step) => by('imppeer', step);
 const start = (patch = {}, keep) => own(m('databaseImports:start', (s) => ({
   databaseId: s.importDb, batchId: 'import-batch', total: 2,
   columns: ['title', 'email', 'number'], newProperties: [], ...patch,
@@ -65,7 +65,7 @@ export default [
   upload(1, [['Two', 'two@example.com', '']]),
   get(), latest(),
   own(m('rooms:createCode', (s) => ({ workspaceId: s.importWs }), 'importCode')),
-  signIn('importmember'),
+  signIn('imppeer'),
   other(m('rooms:enter', (s) => ({ code: s.importCode.display }))),
   other(q('databaseImports:get', (s) => ({ importId: s.importJob }))),
   other(m('databaseImports:addChunk', (s) => ({ importId: s.importJob, offset: 0, records: [['x']] }))),
