@@ -2198,3 +2198,248 @@ fn parent_boundary_undo_history_must_not_activate_a_legacy_reference() {
     }
     assert_eq!(l.d.stored(Table::DatabaseRows, &l.targets[0]), target_before);
 }
+
+// Old persisted data is seeded through SQL: new history insertion already refuses it.
+fn external_raw(w: &World, table: Table, id: &str, mut doc: Value) {
+    if let Some(o) = doc.as_object_mut() {
+        o.remove("_id");
+        o.remove("_creationTime");
+    }
+    w.app
+        .store
+        .write(|tx| {
+            Ok(tx.conn().execute(&format!("update {} set doc=?2 where id=?1", table.name()), [id, &doc.to_string()])?)
+        })
+        .unwrap();
+}
+
+fn external_documents(w: &World) -> Vec<(String, String, f64, String)> {
+    w.app
+        .store
+        .read(|r| {
+            let mut out = Vec::new();
+            for table in Table::ALL {
+                let mut s = r.conn().prepare(&format!("select id,created,doc from {} order by id", table.name()))?;
+                let rows = s.query_map([], |r| Ok((table.name().to_owned(), r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                out.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+            let mut ops = r.conn().prepare("select seq,hlc,tbl,id,field,value from ops order by seq")?;
+            let rows = ops.query_map([], |row| {
+                let values = (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                );
+                Ok(("ops".to_owned(), values.0.to_string(), 0.0, serde_json::to_string(&values).unwrap()))
+            })?;
+            out.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            Ok(out)
+        })
+        .unwrap()
+}
+
+#[test]
+fn external_provenance_old_history_refuses_hidden_relation_and_rolls_back_earlier_undo() {
+    let l = linked("external-history", false);
+    let w = &l.d.w;
+    let source = ids(&l.d.add(json!([{"title":"Source","company":[]}])))[0].clone();
+    let earlier = ids(&l.d.add(json!([{"title":"Earlier"}])))[0].clone();
+    let (guest, _) = w.join("external-guest");
+    let project = w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Private"}));
+    let folder = w.ok(&w.owner, "folders:create", json!({"projectId":project,"name":"Hidden"}));
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":folder,"members":[]}));
+    w.patch(Table::Databases, &l.b, json!({"projectId":project,"folderId":folder}));
+    assert!(w.call(&guest, "databases:get", json!({"databaseId":l.b})).is_err());
+    assert!(w.call(&guest, "databaseRelations:pick", json!({"databaseId":l.b})).is_err());
+    let raw = format!("{}\0", l.targets[0].as_str().unwrap());
+    w.app
+        .store
+        .write(|tx| {
+            // Ascending creation times make the safe title change run first in descending undo.
+            for (created, row, property, before, after) in [
+                (now_ms() + 1000.0, source.clone(), "company", json!([raw]), json!([])),
+                (now_ms() + 2000.0, earlier.clone(), "title", json!("Before"), json!("Earlier")),
+            ] {
+                tx.conn().execute(
+                    "insert into databaseChanges(id,created,doc) values(?1,?2,?3)",
+                    krnl_store::rusqlite::params![
+                        krnl_core::new_id(Table::DatabaseChanges),
+                        created,
+                        json!({"workspaceId":w.ws,"databaseId":l.d.db,"rowId":row,"propertyId":property,
+                "before":before,"after":after,"by":w.me,"at":created,"batchId":"old-history"})
+                        .to_string()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(l.d.stored(Table::DatabaseRows, &source)["values"]["company"], json!([]));
+    let docs = external_documents(w);
+    let ops = w.app.store.ops_since(0, 10000).unwrap();
+    let target = l.d.stored(Table::DatabaseRows, &l.targets[0]);
+    let result =
+        w.call(&guest, "databases:undo", json!({"databaseId":l.d.db,"batchId":"old-history","undoId":"restore-old"}));
+    // On the baseline this fails on the actual hidden reciprocal write, before the refusal assertion.
+    assert_eq!(
+        l.d.stored(Table::DatabaseRows, &l.targets[0]),
+        target,
+        "old history activated an inaccessible reciprocal row: {result:?}"
+    );
+    let error = result.expect_err("unsafe old history must refuse");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(external_documents(w), docs, "source, hidden row, edges, history and scheduled effects roll back");
+    assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), ops);
+}
+
+// TS: databaseRelations.test.ts:59,128. Valid undo still inherits the source edit's permission.
+#[test]
+fn external_provenance_normal_history_undo_control() {
+    let l = linked("external-history-control", false);
+    let row = ids(&l.d.add(json!([{"title":"Normal","company":[l.targets[0]]}])))[0].clone();
+    let edited = l.d.update(json!([{"rowId":row,"values":{"company":[]}}]));
+    let (guest, _) = l.d.w.join("undo-control");
+    let project = l.d.w.ok(l.d.owner(), "projects:create", json!({"workspaceId":l.d.w.ws,"name":"Private"}));
+    let folder = l.d.w.ok(l.d.owner(), "folders:create", json!({"projectId":project,"name":"Hidden"}));
+    l.d.w.ok(l.d.owner(), "folders:setAccess", json!({"folderId":folder,"members":[]}));
+    l.d.w.patch(Table::Databases, &l.b, json!({"projectId":project,"folderId":folder}));
+    assert!(l.d.w.call(&guest, "databases:get", json!({"databaseId":l.b})).is_err());
+    let result = l.d.w.ok(
+        &guest,
+        "databases:undo",
+        json!({"databaseId":l.d.db,"batchId":edited["batchId"],"undoId":"valid-undo"}),
+    );
+    assert_eq!(result["restored"], 1);
+    assert_eq!(l.d.stored(Table::DatabaseRows, &l.targets[0])["values"][l.paired()], json!([row]));
+}
+
+#[test]
+fn external_provenance_cancel_does_not_alias_colliding_conversion_batch() {
+    let d = fixture("external-cancel");
+    let added = d.add(many(101, |i| json!({"title":format!("Row {i}"),"text":i.to_string()})));
+    let rows = ids(&added);
+    let property = json!({"id":"text","name":"Notes","type":"number"});
+    let first = d.call("databases:convertProperty", json!({"property":property,"batchId":"X"}));
+    let original = d.stored(Table::Databases, &json!(d.db));
+    let mut old = original.clone();
+    old["conversion"]["batchId"] = json!("X\0");
+    external_raw(&d.w, Table::Databases, &d.db, old);
+    let legacy = krnl_core::new_id(Table::DatabaseChanges);
+    let mut staged = d.stored(Table::DatabaseRows, &rows[100]);
+    staged["pendingConversion"] = json!({"propertyId":"text","batchId":"X\0","value":100,"searchText":"legacy"});
+    external_raw(&d.w, Table::DatabaseRows, rows[100].as_str().unwrap(), staged);
+    d.w.app
+        .store
+        .write(|tx| {
+            Ok(tx.conn().execute(
+                "insert into databaseChanges(id,created,doc) values(?1,1,?2)",
+                krnl_store::rusqlite::params![
+                    legacy,
+                    json!({"workspaceId":d.w.ws,"databaseId":d.db,"rowId":rows[100],"propertyId":"text",
+        "before":"100","after":100,"pending":true,"batchId":"X\0"})
+                    .to_string()
+                ],
+            )?)
+        })
+        .unwrap();
+    let docs = external_documents(&d.w);
+    let ops = d.w.app.store.ops_since(0, 10000).unwrap();
+    let result = d.w.call(d.owner(), "databases:cancelConversion", json!({"databaseId":d.db}));
+    if result.is_ok() {
+        for _ in 0..3 {
+            crate::scheduler::run_due(&d.w.app, now_ms() + 10000.0).unwrap();
+        }
+        let staged = d.stored(Table::DatabaseRows, &rows[0]).get("pendingConversion").is_some();
+        d.w.patch(Table::Databases, &d.db, json!({"conversion":original["conversion"]}));
+        let finished =
+            d.call("databases:convertProperty", json!({"property":property,"batchId":"X","cursor":first["cursor"]}));
+        assert!(finished["cursor"].is_null());
+        assert_eq!(d.stored(Table::DatabaseRows,&rows[0])["values"]["text"],json!(0),
+            "cancel of raw X+NUL deleted X staging (present={staged}); conversion finished with an old text value under the number schema");
+    }
+    let error = result.expect_err("legacy conversion must refuse before unlocking/scheduling");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(external_documents(&d.w), docs);
+    assert_eq!(d.w.app.store.ops_since(0, 10000).unwrap(), ops);
+    // Explicitly repair only the legacy batch, cancel it, then resume the distinct valid conversion.
+    d.w.app
+        .store
+        .write(|tx| {
+            for (table, id) in [
+                (Table::Databases, d.db.as_str()),
+                (Table::DatabaseRows, rows[100].as_str().unwrap()),
+                (Table::DatabaseChanges, legacy.as_str()),
+            ] {
+                let text: String =
+                    tx.conn()
+                        .query_row(&format!("select doc from {} where id=?1", table.name()), [id], |r| r.get(0))?;
+                tx.conn().execute(
+                    &format!("update {} set doc=?2 where id=?1", table.name()),
+                    [id, &text.replace("X\\u0000", "legacy-X")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    d.call("databases:cancelConversion", json!({}));
+    for _ in 0..3 {
+        crate::scheduler::run_due(&d.w.app, now_ms() + 10000.0).unwrap();
+    }
+    assert!(d.stored(Table::DatabaseRows, &rows[100]).get("pendingConversion").is_none());
+    assert!(d.stored(Table::DatabaseRows, &rows[0]).get("pendingConversion").is_some());
+    assert!(d.w.app.store.read(|r| r.get(Table::DatabaseChanges, &legacy)).unwrap().is_none());
+    assert_eq!(
+        d.w.app
+            .store
+            .read(|r| r.count(Table::DatabaseChanges, &[("databaseId", json!(d.db)), ("batchId", json!("X"))]))
+            .unwrap(),
+        100
+    );
+    d.w.patch(Table::Databases, &d.db, json!({"conversion":original["conversion"]}));
+    let last = d.call("databases:convertProperty", json!({"property":property,"batchId":"X","cursor":first["cursor"]}));
+    assert!(last["cursor"].is_null());
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(d.stored(Table::DatabaseRows, row)["values"]["text"], json!(i));
+        assert!(d.stored(Table::DatabaseRows, row).get("pendingConversion").is_none());
+    }
+    assert_eq!(
+        d.w.app
+            .store
+            .read(|r| r.count(Table::DatabaseChanges, &[("databaseId", json!(d.db)), ("batchId", json!("X"))]))
+            .unwrap(),
+        101
+    );
+    assert_eq!(
+        d.call("databases:get", json!({}))["database"]["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "text")
+            .unwrap()["type"],
+        "number"
+    );
+}
+
+#[test]
+fn external_provenance_persisted_discard_rows_job_refuses_before_continuation() {
+    let d = fixture("external-discard-job");
+    d.add(many(201, |i| json!({"title":format!("Row {i}")})));
+    let job=d.w.put(Table::ScheduledFunctions,json!({"name":"databases:discardConversion","args":[{"databaseId":d.db,"batchId":"raw"}],"state":{"kind":"pending"},"scheduledTime":0}));
+    let mut stored = d.stored(Table::ScheduledFunctions, &json!(job));
+    stored["args"][0]["batchId"] = json!("X\0");
+    stored["args"][0]["rows"] = json!(true);
+    external_raw(&d.w, Table::ScheduledFunctions, &job, stored.clone());
+    let docs = external_documents(&d.w);
+    let ops = d.w.app.store.ops_since(0, 10000).unwrap();
+    let error =
+        d.w.app
+            .store
+            .write(|tx| discard_conversion(&d.w.app, tx, stored["args"][0].clone()).map_err(anyhow::Error::from))
+            .expect_err("raw persisted rows job must refuse before emitting a cleaned X continuation");
+    assert!(format!("{error:#}").contains("U+0000"), "{error:#}");
+    assert_eq!(external_documents(&d.w), docs);
+    assert_eq!(d.w.app.store.ops_since(0, 10000).unwrap(), ops);
+}

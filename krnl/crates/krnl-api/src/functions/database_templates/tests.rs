@@ -390,3 +390,270 @@ fn copying_a_template_to_a_page_without_revision_metadata_uses_its_live_version(
         .unwrap();
     assert!(d.markdown(&page).contains("Copied body"));
 }
+
+fn external_template_raw(w: &World, table: Table, id: &str, key: &str, value: Value) {
+    w.app
+        .store
+        .write(|tx| {
+            let text: String =
+                tx.conn().query_row(&format!("select doc from {} where id=?1", table.name()), [id], |r| r.get(0))?;
+            let mut doc: Value = serde_json::from_str(&text)?;
+            doc[key] = value;
+            Ok(tx.conn().execute(&format!("update {} set doc=?2 where id=?1", table.name()), [id, &doc.to_string()])?)
+        })
+        .unwrap();
+}
+
+type TemplateSnapshot = (Vec<(String, String, f64, String)>, Vec<(String, i64, Vec<u8>)>);
+fn external_template_snapshot(w: &World) -> TemplateSnapshot {
+    w.app
+        .store
+        .read(|r| {
+            let mut out = Vec::new();
+            for table in Table::ALL {
+                let mut s = r.conn().prepare(&format!("select id,created,doc from {} order by id", table.name()))?;
+                out.extend(
+                    s.query_map([], |r| Ok((table.name().to_owned(), r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            let mut ops = r.conn().prepare("select seq,hlc,tbl,id,field,value from ops order by seq")?;
+            let rows = ops.query_map([], |row| {
+                let values = (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                );
+                Ok(("ops".to_owned(), values.0.to_string(), 0.0, serde_json::to_string(&values).unwrap()))
+            })?;
+            out.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            let mut s = r.conn().prepare("select id,n,bytes from fileChunks order by id,n")?;
+            let bytes = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((out, bytes))
+        })
+        .unwrap()
+}
+
+fn external_template_image(d: &Fixture, id: &Value) -> (Value, String, String) {
+    let page = d.templates().iter().find(|t| t["_id"] == *id).unwrap()["pageId"].clone();
+    let storage =
+        d.w.app
+            .store
+            .write(|tx| {
+                storage::put_bytes(tx, "external-image", b"old image bytes")?;
+                storage::record_upload(
+                    tx,
+                    &UploadRecord {
+                        path: "external-image".into(),
+                        store: "postgres".into(),
+                        key: "external-image".into(),
+                        workspace_id: d.w.ws.clone(),
+                        owner: d.w.me.clone(),
+                        size: 15,
+                        sha256: "fixture".into(),
+                        content_type: Some("image/png".into()),
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap();
+    let media=d.w.put(Table::DocMedia,json!({"workspaceId":d.w.ws,"docId":page,"storageId":storage,"name":"Image","size":15,"contentType":"image/png","createdBy":d.w.me}));
+    d.body(&page, json!([{"type":"image","props":{"url":format!("atlas://file/{storage}")}}]));
+    (page, storage, media)
+}
+
+fn external_provenance_template_presets_remain_inert_across_duplicate_with_and_without_page(with_page: bool) {
+    let d = fixture("external-template-preset");
+    let target = d.w.ok(&d.w.owner, "databases:create", json!({"workspaceId":d.w.ws,"name":"Targets"}));
+    let target_row = d.w.ok(&d.w.owner, "databases:rowsAdd", json!({"databaseId":target,"rows":[{"title":"Target"}]}))
+        ["ids"][0]
+        .clone();
+    let mut props = d.call("databases:get", json!({}))["database"]["properties"].clone();
+    props.as_array_mut().unwrap().push(json!({"id":"rel","name":"Link","type":"relation","settings":{"relation":{"databaseId":target,"twoWay":false}}}));
+    d.call("databases:properties", json!({"properties":props}));
+    let id = d.save("Preset", json!({}));
+    if with_page {
+        let (_, storage, _) = external_template_image(&d, &id);
+        d.call("databaseTemplates:save", json!({"templateId":id,"name":"Preset","values":{"files":[storage]}}));
+    } else {
+        d.w.patch(Table::DatabaseTemplates, id.as_str().unwrap(), json!({"pageId":null}));
+    }
+    let mut values = d.templates().iter().find(|t| t["_id"] == id).unwrap()["values"].clone();
+    values["rel"] = json!([format!("{}\0", target_row.as_str().unwrap())]);
+    external_template_raw(&d.w, Table::DatabaseTemplates, id.as_str().unwrap(), "values", values.clone());
+    let original = d.call("databases:rowsAdd", json!({"template":"Preset","rows":[{}]}));
+    assert_eq!(d.row(&original["ids"][0])["values"]["rel"], json!([]), "old raw preset is inert");
+    let before = external_template_snapshot(&d.w);
+    let ops = d.w.app.store.ops_since(0, 10000).unwrap();
+    let result = d.w.call(&d.w.owner, "databaseTemplates:duplicate", json!({"databaseId":d.db,"templateId":id}));
+    if let Ok(copy) = &result {
+        let name = d.templates().iter().find(|t| t["_id"] == *copy).unwrap()["name"].clone();
+        let added = d.call("databases:rowsAdd", json!({"template":name,"rows":[{}]}));
+        assert_eq!(
+            d.row(&added["ids"][0])["values"]["rel"],
+            json!([]),
+            "duplicate cleaned an inert preset into a live link"
+        );
+    }
+    let error = result.expect_err("unsafe borrowed template must refuse");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(
+        external_template_snapshot(&d.w),
+        before,
+        "templates, pages, content, media, storage, file bytes, edges and jobs roll back"
+    );
+    assert_eq!(d.w.app.store.ops_since(0, 10000).unwrap(), ops);
+    values["rel"] = json!([target_row]);
+    external_template_raw(&d.w, Table::DatabaseTemplates, id.as_str().unwrap(), "values", values);
+    let copy = d.call("databaseTemplates:duplicate", json!({"templateId":id}));
+    let name = d.templates().iter().find(|t| t["_id"] == copy).unwrap()["name"].clone();
+    let added = d.call("databases:rowsAdd", json!({"template":name,"rows":[{}]}));
+    assert_eq!(d.row(&added["ids"][0])["values"]["rel"], json!([target_row]));
+    assert_eq!(d.row(&added["ids"][0]).get("pageId").is_some(), with_page);
+}
+
+#[test]
+fn external_provenance_template_preset_without_page() {
+    external_provenance_template_presets_remain_inert_across_duplicate_with_and_without_page(false);
+}
+#[test]
+fn external_provenance_template_preset_with_page_and_file() {
+    external_provenance_template_presets_remain_inert_across_duplicate_with_and_without_page(true);
+}
+
+fn external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files(field: &str) {
+    let d = fixture("external-template-fields");
+    let id = d.save("Safe", json!({}));
+    let (page, mut storage, mut media) = external_template_image(&d, &id);
+    if ["mediaName", "storageKey", "storageHash"].contains(&field) {
+        // The first safe attachment is copied before the late unsafe claim refuses.
+        storage =
+            d.w.app
+                .store
+                .write(|tx| {
+                    storage::put_bytes(tx, "external-late-image", b"later")?;
+                    storage::record_upload(
+                        tx,
+                        &UploadRecord {
+                            path: "external-late-image".into(),
+                            store: "postgres".into(),
+                            key: "external-late-image".into(),
+                            workspace_id: d.w.ws.clone(),
+                            owner: d.w.me.clone(),
+                            size: 5,
+                            sha256: "fixture".into(),
+                            content_type: Some("image/png".into()),
+                            grant: None,
+                        },
+                    )
+                })
+                .unwrap();
+        media=d.w.put(Table::DocMedia,json!({"workspaceId":d.w.ws,"docId":page,"storageId":storage,"name":"Late","size":5,"contentType":"image/png","createdBy":d.w.me}));
+    }
+    match field {
+        "name" => {
+            external_template_raw(&d.w, Table::DatabaseTemplates, id.as_str().unwrap(), "name", json!("old\0name"))
+        }
+        "pageId" => external_template_raw(
+            &d.w,
+            Table::DatabaseTemplates,
+            id.as_str().unwrap(),
+            "pageId",
+            json!(format!("{}\0", page.as_str().unwrap())),
+        ),
+        "projectId" | "folderId" => external_template_raw(
+            &d.w,
+            Table::Docs,
+            page.as_str().unwrap(),
+            field,
+            json!(format!(
+                "{}\0",
+                krnl_core::new_id(if field == "projectId" { Table::Projects } else { Table::Folders })
+            )),
+        ),
+        "body" => {
+            // Yjs is a persisted borrowed body, not a new document JSON write.
+            let node=blocks_node(&json!([{"type":"paragraph","content":"old\0body"},{"type":"image","props":{"url":format!("atlas://file/{storage}")}}])).unwrap();
+            d.w.app
+                .store
+                .write(|tx| {
+                    super::super::doc_content::write_content(
+                        tx,
+                        page.as_str().unwrap(),
+                        &d.w.ws,
+                        Some(live_document(tx, page.as_str().unwrap())?),
+                        &node,
+                        100,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        "mediaName" => external_template_raw(&d.w, Table::DocMedia, &media, "name", json!("old\0name")),
+        "storageKey" => external_template_raw(&d.w, Table::Storage, &storage, "key", json!("external-late-image\0")),
+        _ => external_template_raw(&d.w, Table::Storage, &storage, "sha256", json!("old\0hash")),
+    }
+    let before = external_template_snapshot(&d.w);
+    let ops = d.w.app.store.ops_since(0, 10000).unwrap();
+    let result = d.w.call(&d.w.owner, "databaseTemplates:duplicate", json!({"databaseId":d.db,"templateId":id}));
+    let error = result.expect_err(&format!("borrowed {field} must refuse"));
+    assert!(error.to_string().contains("U+0000"), "{field}: {error}");
+    assert_eq!(external_template_snapshot(&d.w), before, "{field}: partial copies must roll back");
+    assert_eq!(d.w.app.store.ops_since(0, 10000).unwrap(), ops, "{field}");
+}
+#[test]
+fn external_provenance_template_name() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("name");
+}
+
+#[test]
+fn external_provenance_template_page_id() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("pageId");
+}
+
+#[test]
+fn external_provenance_template_project_id() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("projectId");
+}
+
+#[test]
+fn external_provenance_template_folder_id() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("folderId");
+}
+
+#[test]
+fn external_provenance_template_body() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("body");
+}
+
+#[test]
+fn external_provenance_template_media_name() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("mediaName");
+}
+
+#[test]
+fn external_provenance_template_storage_key() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("storageKey");
+}
+
+#[test]
+fn external_provenance_template_storage_hash() {
+    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("storageHash");
+}
+
+#[test]
+fn external_provenance_fresh_template_text_still_strips_nul_control() {
+    let d = fixture("external-fresh-text");
+    let id = d.save("New\0template", json!({"text":"new\0 value","title":"literal\\u0000"}));
+    let template = d.templates().into_iter().find(|t| t["_id"] == id).unwrap();
+    assert_eq!(template["name"], "Newtemplate");
+    assert_eq!(template["values"]["text"], "new value");
+    assert_eq!(template["values"]["title"], "literal\\u0000");
+    let copy = d.call("databaseTemplates:duplicate", json!({"templateId":id}));
+    let name = d.templates().into_iter().find(|t| t["_id"] == copy).unwrap()["name"].clone();
+    let added = d.call("databases:rowsAdd", json!({"template":name,"rows":[{}]}));
+    assert_eq!(d.row(&added["ids"][0])["values"]["text"], "new value");
+}

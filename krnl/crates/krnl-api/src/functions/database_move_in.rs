@@ -19,8 +19,8 @@
 //! them (`kept_forms`).
 
 use krnl_core::{id::is_id_of, table_number_of, AppResult, Table};
-use krnl_store::rusqlite::{params, ToSql};
-use krnl_store::{validate_moved, Doc, Write};
+use krnl_store::rusqlite::{params, OptionalExtension, ToSql};
+use krnl_store::{validate_borrowed_json, validate_moved, Doc, Write};
 use serde_json::{json, Value};
 
 use super::database_computed::schedule_time_refresh;
@@ -130,12 +130,12 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             if table == Table::DatabaseForms && noted == 0 {
                 continue;
             }
-            let rows = children(w, table, by, &id)?;
+            let rows = children(w, table, by, &id, database.get("workspaceId").and_then(Value::as_str))?;
             for (row, created, doc) in rows {
                 looked += 1;
                 // A row of another workspace that names this database never moves into it. Every table
-                // here names its workspace but the relation edges, whose rows mirror a cell of a row that
-                // does (`mirrors_its_cell`).
+                // here names its workspace but the relation edges, selected by their kept ownership
+                // stamp and checked against their source cell (`mirrors_its_cell`).
                 if table.in_workspace() && !of_workspace(&doc, database.get("workspaceId")) {
                     tracing::warn!(id = row, table = table.name(), "Kept row is not of its database's workspace");
                     continue;
@@ -194,15 +194,23 @@ fn continue_after(w: &Write, id: &str) -> AppResult<()> {
 }
 
 /// SQLite JSON extraction truncates NUL text. Compare the decoded reference too, so a
-/// malformed reference cannot claim a valid family.
-fn children(w: &Write, table: Table, by: &str, id: &str) -> AppResult<Vec<(String, f64, String)>> {
+/// malformed reference cannot claim a valid family. Edges have no document workspace;
+/// their kept ownership stamp governs quarantine, movement and deletion alike.
+fn children(
+    w: &Write,
+    table: Table,
+    by: &str,
+    id: &str,
+    workspace: Option<&str>,
+) -> AppResult<Vec<(String, f64, String)>> {
     let mut rows = kept(
         w,
         &format!(
             "select id, created, doc from importedRows where tbl = ?1
-         and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2 order by id"
+         and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2
+         and (?3 = 0 or workspaceId = ?4) order by id"
         ),
-        params![table.name(), id],
+        params![table.name(), id, table == Table::DatabaseRelationEdges, workspace],
     )?;
     rows.retain(|(_, _, doc)| {
         serde_json::from_str::<Doc>(doc).ok().is_some_and(|d| d.get(by).and_then(Value::as_str) == Some(id))
@@ -214,22 +222,7 @@ fn tainted(id: &str, doc: &str) -> bool {
     if id.contains('\0') {
         return true;
     }
-    let Ok(value) = serde_json::from_str::<Value>(doc) else { return false };
-    let mut pending = vec![&value];
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::String(s) if s.contains('\0') => return true,
-            Value::Array(a) => pending.extend(a),
-            Value::Object(o) => {
-                if o.keys().any(|k| k.contains('\0')) {
-                    return true;
-                }
-                pending.extend(o.values());
-            }
-            _ => {}
-        }
-    }
-    false
+    serde_json::from_str::<Value>(doc).is_ok_and(|value| validate_borrowed_json(&value).is_err())
 }
 
 /// Keep owned tainted families intact. A live parent is also a retry anchor: ordinary
@@ -240,7 +233,7 @@ fn family_tainted(w: &Write, id: &str, doc: &str) -> AppResult<bool> {
     }
     let database = w.get(Table::Databases, id)?.or_else(|| serde_json::from_str::<Doc>(doc).ok()).unwrap_or_default();
     for &(table, by) in CHILDREN {
-        for (row, _, doc) in children(w, table, by, id)? {
+        for (row, _, doc) in children(w, table, by, id, database.get("workspaceId").and_then(Value::as_str))? {
             if (!table.in_workspace() || of_workspace(&doc, database.get("workspaceId"))) && tainted(&row, &doc) {
                 return Ok(true);
             }
@@ -280,8 +273,17 @@ fn homeless(w: &Write, doc: &str) -> AppResult<bool> {
 /// A kept database goes, with every kept row of its own, as a purge of its home would have taken them.
 /// Only rows kept for the database's own workspace go: a row another import kept is never one of its.
 fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
+    let workspace: Option<String> = w
+        .conn()
+        .query_row(
+            "select workspaceId from importedRows where id=?1 and tbl=?2",
+            params![id, Table::Databases.name()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
     for &(table, by) in CHILDREN {
-        for (row, _, _) in children(w, table, by, id)? {
+        for (row, _, _) in children(w, table, by, id, workspace.as_deref())? {
             w.conn()
                 .execute(
                     "delete from importedRows where tbl = ?1 and id = ?4

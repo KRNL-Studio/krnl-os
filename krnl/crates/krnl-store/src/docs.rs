@@ -109,6 +109,13 @@ pub(crate) fn check_json(value: &Value, strings: bool) -> Result<()> {
     Ok(())
 }
 
+/// Checks persisted JSON before it is borrowed into a new write or scheduled job.
+/// Old core-only NUL data must not become a different value through new-write cleanup.
+/// This pure check leaves ordinary new application strings' storage rules unchanged.
+pub fn validate_borrowed_json(value: &Value) -> Result<()> {
+    check_json(value, true)
+}
+
 pub(crate) fn check_keys(body: &Doc) -> Result<()> {
     for (key, value) in body {
         if key.contains('\0') {
@@ -713,6 +720,18 @@ mod tests {
 
     fn me() -> Viewer {
         Viewer { user_id: "u".into(), memberships: Default::default() }
+    }
+
+    #[test]
+    fn borrowed_json_refuses_nul_without_cleaning_its_input() {
+        for value in [json!("old\0text"), json!({"nested":[{"id":"row\0"}]}), json!({"bad\0key":null})] {
+            let before = value.to_string();
+            assert!(validate_borrowed_json(&value).unwrap_err().to_string().contains("U+0000"));
+            assert_eq!(value.to_string(), before);
+        }
+        for value in [json!("literal\\u0000"), json!({"ordinary":[1,1.0,null,true,"text"]})] {
+            validate_borrowed_json(&value).unwrap();
+        }
     }
 
     #[test]
