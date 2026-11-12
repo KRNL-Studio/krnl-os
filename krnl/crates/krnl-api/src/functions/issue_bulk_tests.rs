@@ -1379,3 +1379,56 @@ fn parent_bulk_sync_refuses_normalizing_carried_legacy_labels() {
 fn parent_bulk_scheduled_refuses_normalizing_carried_legacy_labels() {
     parent_bulk_carried_label_normalization(true);
 }
+
+// TRACKER m-label-job-noop remains OPEN: cleanup of a fresh persisted selector can miss an old raw label.
+#[test]
+fn known_limit_m_label_job_noop_single_label_and_combined_priority() {
+    let b = Bulk::new("known-label-job-noop");
+    for priority in [None, Some(2)] {
+        let old = b.file("Only raw label");
+        legacy_patch(&b.w.app.store, Table::Issues, &old, json!({"labels":["x\0"]}));
+        let original = b.issue(&old);
+        let mut change = json!({"issueIds":[old],"removeLabels":["x\0"]});
+        if let Some(priority) = priority {
+            change["priority"] = json!(priority);
+        }
+        let job = b.start(change.clone());
+        let stored = b.w.app.store.read(|r| r.get(Table::IssueBulkJobs, &job)).unwrap().unwrap();
+        assert_eq!(stored["change"]["removeLabels"], json!(["x"]));
+        b.worker(&job).unwrap();
+        assert_eq!(b.issue(&old)["labels"], json!(["x\0"]));
+        assert_eq!(b.issue(&old)["priority"], json!(priority.unwrap_or(0)));
+        b.worker(&job).unwrap();
+        b.worker(&job).unwrap();
+        let progress = b.progress(&job);
+        assert_eq!(progress["updated"], json!(usize::from(priority.is_some())));
+        assert_eq!(progress["skipped"], 0);
+        assert_eq!(progress["finished"], true);
+        if priority.is_none() {
+            assert_eq!(b.issue(&old), original);
+        }
+        // Public synchronous removal consumes the raw selector and removes the requested label.
+        let sync = b.update(&b.rohit, change).unwrap();
+        assert_eq!(sync["updated"], 1);
+        assert_eq!(b.issue(&old)["labels"], json!([]));
+    }
+    let clean = b.file("Fresh clean selector control");
+    b.w.ui("issues:update", json!({"issueId":clean,"labels":["x"]}));
+    let job = b.start(json!({"issueIds":[clean],"removeLabels":["x\0"]}));
+    b.worker(&job).unwrap();
+    assert_eq!(b.issue(&clean)["labels"], json!([]));
+    b.worker(&job).unwrap();
+    b.worker(&job).unwrap();
+    assert_eq!(b.progress(&job)["updated"], 1);
+    let invalid = b.file("Ordinary per-item priority refusal");
+    legacy_patch(&b.w.app.store, Table::Issues, &invalid, json!({"labels":["x\0"]}));
+    let before = b.issue(&invalid);
+    let job = b.start(json!({"issueIds":[invalid],"priority":99,"removeLabels":["x\0"]}));
+    b.worker(&job).unwrap();
+    assert_eq!(b.issue(&invalid), before);
+    assert_eq!(b.progress(&job)["updated"], 0);
+    assert_eq!(b.progress(&job)["skipped"], 1);
+    let sync = b.update(&b.rohit, json!({"issueIds":[invalid],"priority":99,"removeLabels":["x\0"]})).unwrap();
+    assert!(sync["skipped"][0]["reason"].as_str().unwrap().contains("priority must be a whole number"));
+    assert_eq!(b.issue(&invalid), before);
+}

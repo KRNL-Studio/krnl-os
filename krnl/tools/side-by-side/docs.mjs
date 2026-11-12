@@ -2,6 +2,8 @@
    presentation, archiving subpages, and who may read and write, with the refusals.
    Agent and OAuth callers, databaseView blocks, database row and template pages are left out: the
    core marks those paths as unported. Editor typing and its sync API are in prosemirror.mjs.
+   Raw older local NUL-bearing live/history fixtures require SQL/Yjs seeding and are covered in Rust.
+   Fresh encoded body text, decoded history cleanup and a restore of that stored history are covered here.
    Every page is read only after jobs(): docs:create schedules docsNode:seed, which each side runs
    in the background after answering, so a read before jobs() would race that side's seed (the core
    usually wins, so docs:get there already shows the seeded markdown, blocks and revision). jobs()
@@ -106,6 +108,15 @@ function writing() {
     q('docs:revision', (s) => ({ docId: s.docsPage, revision: s.docsVersion.revision })),
     restore((s) => ({ revision: 999999, expectedRevision: s.docsVersion.revision })),
     restore((s) => ({ revision: s.docsCreatedRevision })),
+    // JSON-encoded bodies retain fresh NUL text; decoded history fields use ordinary hosted cleanup.
+    write((s) => ({
+      blocks: [{ id: 'docs-fresh-encoded', type: 'paragraph', content: text('Fresh\0body literal\\u0000') }],
+      expectedRevision: s.docsVersion.revision,
+    }), 'docsVersion'),
+    q('docs:revision', (s) => ({ docId: s.docsPage, revision: s.docsVersion.revision })),
+    history(),
+    restore((s) => ({ revision: s.docsVersion.revision, expectedRevision: s.docsVersion.revision }), 'docsVersion'),
+    get('docsPage'),
   ];
 }
 

@@ -182,13 +182,40 @@ pub(crate) fn record_document(
     accepted: Option<&Node>,
     options: RecordOptions,
 ) -> AppResult<i64> {
+    let content = match accepted {
+        Some(doc) => RecordedDocument::Accepted(doc),
+        None => RecordedDocument::Borrowed(None),
+    };
+    record_content(ctx, w, doc_id, created_by, reason, content, options)
+}
+
+/// Accepted encoded bodies keep ordinary new-write semantics. Capturing existing live content
+/// into decoded history must not clean its only exact public revision copy.
+enum RecordedDocument<'a> {
+    Accepted(&'a Node),
+    Borrowed(Option<&'a Node>),
+}
+
+fn record_content(
+    ctx: &Ctx,
+    w: &Write,
+    doc_id: &str,
+    created_by: &str,
+    reason: Option<&str>,
+    content: RecordedDocument<'_>,
+    options: RecordOptions,
+) -> AppResult<i64> {
     let row = w.get(Table::Docs, doc_id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?;
-    let doc = match accepted {
-        Some(doc) => doc.clone(),
-        None => live_document(w, doc_id)?.doc,
+    let borrowed = matches!(&content, RecordedDocument::Borrowed(_));
+    let doc = match content {
+        RecordedDocument::Accepted(doc) | RecordedDocument::Borrowed(Some(doc)) => doc.clone(),
+        RecordedDocument::Borrowed(None) => live_document(w, doc_id)?.doc,
     };
     let markdown = document_markdown(&doc)?;
     let blocks = document_blocks(&doc)?;
+    if borrowed {
+        krnl_store::validate_borrowed_json(&json!({ "blocks": blocks, "markdown": markdown }))?;
+    }
     if options.kind != Some(RevisionKind::Restore) {
         super::doc_mentions::notify_mentions(ctx, w, &row, row.get("blocks"), &blocks, created_by)?;
     }
@@ -201,6 +228,13 @@ pub(crate) fn record_document(
             .eq("docId", doc_id)
             .eq("revision", js_number(restored_from));
         let source = unique_row(w, &range)?.ok_or_else(|| AppError::app("not_found", "No such revision"))?;
+        // Restore consumes persisted content, even after docsNode has prepared it as encoded JSON.
+        // Inspect the selected raw body: Markdown preparation may already have hidden an old NUL.
+        // Redundant Markdown and metadata are not body input when restore selected rich blocks (docs.ts:387).
+        let body = if truthy(source.get("blocks")) { source.get("blocks") } else { source.get("markdown") };
+        if let Some(body) = body {
+            krnl_store::validate_borrowed_json(body)?;
+        }
         w.patch(Table::DocRevisions, str_of(&source, "_id"), fields(json!({ "protected": true })))?;
     }
     let status = row.get("status").and_then(Value::as_str);
@@ -311,13 +345,13 @@ pub(crate) fn settle_edits(ctx: &Ctx, w: &Write, doc_id: &str) -> AppResult<Opti
     snapshot(w, doc_id, &live.doc, live.version);
     let before = revision_of(&row).unwrap_or(0);
     let by = str_of(&pending[0], "memberId").to_owned();
-    record_document(
+    record_content(
         ctx,
         w,
         doc_id,
         &by,
         Some("human edit"),
-        Some(&live.doc),
+        RecordedDocument::Borrowed(Some(&live.doc)),
         RecordOptions { kind: Some(RevisionKind::Edit), ..Default::default() },
     )?;
     Ok(Some(Settled { before, by }))
@@ -417,13 +451,13 @@ pub(crate) fn accept_steps(
     let version = doc_content::write_steps(w, doc_id, str_of(row, "workspaceId"), live, &accepted, steps, client_id)?;
     snapshot(w, doc_id, &accepted, version);
     if !truthy(row.get("revision")) {
-        record_document(
+        record_content(
             ctx,
             w,
             doc_id,
             str_of(row, "updatedBy"),
             Some("Before tracked edits"),
-            Some(&before),
+            RecordedDocument::Borrowed(Some(&before)),
             RecordOptions::default(),
         )?;
     }
@@ -528,13 +562,13 @@ pub(crate) fn initialize_document(
         let revision = if truthy(row.get("revision")) {
             revision_of(&row).unwrap_or(0)
         } else {
-            record_document(
+            record_content(
                 ctx,
                 w,
                 doc_id,
                 created_by,
                 Some(reason),
-                Some(&live.doc),
+                RecordedDocument::Borrowed(Some(&live.doc)),
                 RecordOptions { kind: Some(kind), ..Default::default() },
             )?
         };
@@ -694,13 +728,13 @@ fn accept_typing(
     }
     // A page written before revisions existed keeps its prior content as revision 1.
     if !truthy(w.get(Table::Docs, doc_id)?.as_ref().and_then(|d| d.get("revision"))) {
-        record_document(
+        record_content(
             ctx,
             w,
             doc_id,
             str_of(row, "updatedBy"),
             Some("Before tracked edits"),
-            Some(&live.doc),
+            RecordedDocument::Borrowed(Some(&live.doc)),
             RecordOptions::default(),
         )?;
     }

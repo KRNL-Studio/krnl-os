@@ -1117,3 +1117,334 @@ fn a_content_row_that_builds_on_a_missing_one_leaves_the_page_not_ready() {
     let markdown = read(&w, &id)["markdown"].as_str().unwrap().to_owned();
     assert!(markdown.contains("Second") && markdown.contains("Third"), "{markdown}");
 }
+
+// m-doc-revision-capture: an older local page can have encoded live content but no tracked history.
+fn borrowed_page(w: &World, text: &str) -> String {
+    let id = w.put(
+        Table::Docs,
+        json!({"workspaceId":w.ws,"title":"Older page","markdown":"",
+        "createdBy":w.me,"updatedBy":w.me,"updatedAt":1,"archived":false}),
+    );
+    let doc = blocks_node(&json!([{"id":"old","type":"paragraph","content":text}])).unwrap();
+    w.app
+        .store
+        .write(|tx| {
+            doc_content::write_content(tx, &id, &w.ws, None, &doc, 1)?;
+            Ok(())
+        })
+        .unwrap();
+    // SQL models the previous local format, including its uncleaned decoded fields.
+    crate::functions::issues_tests::legacy_patch(
+        &w.app.store,
+        Table::Docs,
+        &id,
+        json!({"blocks":document_blocks(&doc).unwrap(),"markdown":format!("{text}\n")}),
+    );
+    let live = w.app.store.read(|r| Ok(prosemirror::live_document(r, &id)?.doc.text_content())).unwrap();
+    assert_eq!(live, text);
+    assert!(history(w, &id).is_empty());
+    assert!(w.ok(&w.owner, "docs:get", json!({"docId":id}))["doc"].get("revision").is_none());
+    id
+}
+
+fn borrowed_integrity(result: AppResult<Value>) {
+    assert!(
+        matches!(result, Err(AppError::Internal(ref e)) if e.to_string().contains("U+0000")),
+        "borrowed content must refuse before decoded history cleanup: {result:?}"
+    );
+}
+
+fn document_state(w: &World) -> Vec<(String, Vec<String>)> {
+    // All live tables, raw ops, kept rows/files and local file chunks, including edits/jobs/notices.
+    crate::functions::issues_tests::issue_snapshot(&w.app.store, true)
+}
+
+#[test]
+fn borrowed_document_public_write_history_and_restore_refuse_loss() {
+    let w = World::new("borrowed-public-history");
+    let id = borrowed_page(&w, "A\0B");
+    let before = document_state(&w);
+    let result = w.call(&w.owner, "docs:write", json!({"docId":id,"markdown":"C","expectedRevision":0}));
+    let first = w.ok(&w.owner, "docs:revision", json!({"docId":id,"revision":1}));
+    let revisions = history(&w, &id);
+    // Observe the public consequence on the broken baseline before asserting the chosen refusal.
+    let restored = if let Ok(ref changed) = result {
+        Some(w.call(&w.owner, "docs:restore", json!({"docId":id,"revision":1,"expectedRevision":changed["revision"]})))
+    } else {
+        None
+    };
+    println!("public capture: result={result:?}; revision1={first}; revisions={revisions:?}; restore={restored:?}");
+    borrowed_integrity(result);
+    assert!(first.is_null());
+    assert!(revisions.is_empty());
+    assert_error(
+        w.call(&w.owner, "docs:restore", json!({"docId":id,"revision":1,"expectedRevision":0})),
+        "not_found",
+        "No such revision",
+    );
+    assert_eq!(read(&w, &id)["blocks"][0]["content"][0]["text"], "A\0B");
+    assert_eq!(document_state(&w), before);
+}
+
+#[test]
+fn borrowed_document_refusal_rolls_back_proven_prior_content_history_typing_jobs_and_notice() {
+    let w = World::new("borrowed-document-rollback");
+    let (_, target) = w.join("priya");
+    let good = borrowed_page(&w, "Good");
+    let bad = borrowed_page(&w, "A\0B");
+    let before = document_state(&w);
+    let super::Run::Mutation(type_steps) = super::super::find("prosemirror:submitSteps", "mutation").unwrap() else {
+        panic!()
+    };
+    let ctx = Ctx::new(&w.app, &w.owner);
+    let result = w.app.store.write(|tx| {
+        let live = prosemirror::live_document(tx, &good)?;
+        let incoming = blocks_node(&json!([{"id":"new","type":"paragraph","content":[
+            {"type":"text","text":"Staged ","styles":{}},
+            {"type":"mention","props":{"memberId":target,"name":"Priya"}}
+        ]}]))?;
+        let (step, doc) = prosemirror::replace_step(&live.doc, &incoming, false)?;
+        prosemirror::commit_document(
+            &ctx,
+            tx,
+            json!({"docId":good,"expectedRevision":0,
+            "baseVersion":live.version,"steps":[step],"content":doc.to_json_string()}),
+        )?;
+        assert_eq!(tx.get(Table::Docs, &good)?.unwrap()["revision"], 2);
+        assert_eq!(tx.count(Table::DocRevisions, &[("docId", json!(good))])?, 2);
+        assert_eq!(tx.count(Table::DocUpdates, &[("docId", json!(good))])?, 2);
+        assert_eq!(tx.count(Table::Notifications, &[("docId", json!(good))])?, 1);
+        let live = prosemirror::live_document(tx, &good)?;
+        assert!(live.doc.text_content().contains("Staged"));
+        let (step, _) = prosemirror::replace_step(
+            &live.doc,
+            &blocks_node(&json!([{"type":"paragraph","content":"Pending"}]))?,
+            false,
+        )?;
+        type_steps(&ctx, tx, json!({"id":good,"version":live.version,"clientId":"probe","steps":[step]}))?;
+        assert_eq!(tx.count(Table::DocEdits, &[("docId", json!(good))])?, 1);
+        assert_eq!(tx.count(Table::DocUpdates, &[("docId", json!(good))])?, 3);
+        let jobs: i64 = tx.conn().query_row(
+            "select count(*) from _scheduled_functions where doc ->> '$.name' = 'prosemirror:settle'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(jobs, 1);
+        let live = prosemirror::live_document(tx, &bad)?;
+        let (step, doc) =
+            prosemirror::replace_step(&live.doc, &blocks_node(&json!([{"type":"paragraph","content":"C"}]))?, false)?;
+        prosemirror::commit_document(
+            &ctx,
+            tx,
+            json!({"docId":bad,"expectedRevision":0,"baseVersion":live.version,
+            "steps":[step],"content":doc.to_json_string()}),
+        )?;
+        Ok(())
+    });
+    let error = result.expect_err("unsafe capture must roll back the proven earlier writes");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(document_state(&w), before);
+}
+
+fn borrowed_restore(rich: bool) {
+    let (w, id) = world(if rich { "borrowed-restore-rich" } else { "borrowed-restore-markdown" });
+    let source = history(&w, &id).pop().unwrap();
+    let patch = if rich {
+        json!({"blocks":[{"id":"old","type":"paragraph","content":"A\0B"}],"markdown":null})
+    } else {
+        json!({"blocks":null,"markdown":"A\0B\n"})
+    };
+    crate::functions::issues_tests::legacy_patch(
+        &w.app.store,
+        Table::DocRevisions,
+        source["_id"].as_str().unwrap(),
+        patch,
+    );
+    let selected = w.ok(&w.owner, "docs:revision", json!({"docId":id,"revision":source["revision"]}));
+    assert!(selected["markdown"].as_str().unwrap().contains('\0'));
+    let prior = read(&w, &id);
+    let before = document_state(&w);
+    assert_error(
+        w.call(&w.owner, "docs:restore", json!({"docId":id,"revision":source["revision"]})),
+        "bad_request",
+        "Replacement requires expectedRevision or baseVersion",
+    );
+    assert_error(
+        w.call(&w.owner, "docs:restore", json!({"docId":id,"revision":source["revision"],"expectedRevision":999})),
+        "conflict",
+        "Document changed; read it again before editing",
+    );
+    let result = w.call(
+        &w.owner,
+        "docs:restore",
+        json!({"docId":id,"revision":source["revision"],"expectedRevision":prior["revision"]}),
+    );
+    println!("restore rich={rich}: {result:?}");
+    borrowed_integrity(result);
+    assert_eq!(document_state(&w), before);
+    assert_eq!(w.ok(&w.owner, "docs:revision", json!({"docId":id,"revision":source["revision"]})), selected);
+}
+
+#[test]
+fn borrowed_document_restore_checks_the_selected_raw_rich_revision() {
+    borrowed_restore(true);
+}
+
+#[test]
+fn borrowed_document_restore_checks_the_selected_raw_markdown_revision() {
+    borrowed_restore(false);
+}
+
+#[test]
+fn borrowed_document_clean_first_track_restore_and_fresh_encoded_text_controls() {
+    let w = World::new("borrowed-clean-history");
+    let id = borrowed_page(&w, "AB");
+    let changed = w.ok(&w.owner, "docs:write", json!({"docId":id,"markdown":"C","expectedRevision":0}));
+    let first = w.ok(&w.owner, "docs:revision", json!({"docId":id,"revision":1}));
+    assert_eq!(first["markdown"], "AB\n");
+    assert_eq!(history(&w, &id).len(), 2);
+    let restored =
+        w.ok(&w.owner, "docs:restore", json!({"docId":id,"revision":1,"expectedRevision":changed["revision"]}));
+    assert_eq!(restored["blocks"], first["blocks"]);
+    assert_eq!(restored["markdown"], "AB\n");
+    assert_eq!(history(&w, &id)[0]["kind"], "restore");
+    // Fresh encoded body text remains valid. Decoded history uses hosted cleanup as before.
+    let text = "fresh\0body literal\\u0000";
+    let fresh = w.ok(
+        &w.owner,
+        "docs:write",
+        json!({"docId":id,"expectedRevision":restored["revision"],
+        "blocks":[{"id":"fresh","type":"paragraph","content":text}]}),
+    );
+    assert_eq!(fresh["blocks"][0]["content"][0]["text"], text);
+    assert_eq!(read(&w, &id)["blocks"][0]["content"][0]["text"], text);
+    assert_eq!(history(&w, &id)[0]["blocks"][0]["content"][0]["text"], "freshbody literal\\u0000");
+    let latest = read(&w, &id);
+    let literal = w.ok(
+        &w.owner,
+        "docs:write",
+        json!({"docId":id,"expectedRevision":latest["revision"],
+        "blocks":[{"id":"literal","type":"paragraph","content":r"literal\u0000"}]}),
+    );
+    let restore = w.ok(
+        &w.owner,
+        "docs:restore",
+        json!({"docId":id,"revision":literal["revision"],"expectedRevision":literal["revision"]}),
+    );
+    assert_eq!(restore["blocks"][0]["content"][0]["text"], r"literal\u0000");
+}
+
+#[test]
+fn borrowed_document_keeps_access_version_file_mismatch_and_empty_step_order() {
+    let w = World::new("borrowed-document-order");
+    let id = borrowed_page(&w, "A\0B");
+    let (sam, sam_id) = w.join("sam");
+    set_docs_access(&w, &sam_id, "view");
+    let before = document_state(&w);
+    assert_error(
+        w.call(&sam, "docs:write", json!({"docId":id,"markdown":"C","expectedRevision":999})),
+        "forbidden",
+        "You cannot edit this doc",
+    );
+    assert_error(
+        w.call(&w.owner, "docs:write", json!({"docId":id,"markdown":"C","expectedRevision":999})),
+        "conflict",
+        "Document changed; read it again before editing",
+    );
+    let original = w.app.store.read(|r| Ok(prosemirror::live_document(r, &id)?.doc)).unwrap();
+    let incoming = blocks_node(&json!([{"type":"paragraph","content":"C"}])).unwrap();
+    let (step, _) = prosemirror::replace_step(&original, &incoming, false).unwrap();
+    let args = json!({"docId":id,"baseVersion":1,"steps":[step],"content":original.to_json_string()});
+    assert_error(commit_as(&w, &w.owner, args), "bad_request", "Content does not match submitted steps");
+    let empty = json!({"docId":id,"baseVersion":1,"steps":[],"content":original.to_json_string()});
+    assert_eq!(commit_as(&w, &w.owner, empty).unwrap()["revision"], 0);
+    assert_eq!(document_state(&w), before);
+    let other = borrowed_page(&w, "Other");
+    let storage = krnl_core::new_id(Table::Storage);
+    w.put(
+        Table::DocMedia,
+        json!({"docId":other,"workspaceId":w.ws,"storageId":storage,"createdBy":w.me,"name":"image"}),
+    );
+    let before = document_state(&w);
+    assert_error(
+        w.call(
+            &w.owner,
+            "docs:write",
+            json!({"docId":id,"expectedRevision":0,
+        "blocks":[{"type":"image","props":{"url":format!("atlas://file/{storage}")}}]}),
+        ),
+        "forbidden",
+        "That file is attached to another page. Upload it to this page instead.",
+    );
+    assert_eq!(document_state(&w), before);
+}
+
+#[test]
+fn borrowed_document_status_preserves_raw_content() {
+    let w = World::new("borrowed-document-status-seed");
+    let id = borrowed_page(&w, "A\0B");
+    let before = document_state(&w);
+    let result =
+        w.call(&w.owner, "knowledge:updateMetadata", json!({"docId":id,"status":"in_review","expectedRevision":0}));
+    borrowed_integrity(result);
+    assert_eq!(document_state(&w), before);
+}
+
+#[test]
+fn borrowed_document_delayed_existing_seed_preserves_raw_content() {
+    let w = World::new("borrowed-document-seed");
+    let id = borrowed_page(&w, "A\0B");
+    let before = document_state(&w);
+    let result = docs_node::seed(&ActionCtx::new(&w.app, None), json!({"docId":id,"markdown":"Delayed"}));
+    borrowed_integrity(result);
+    assert_eq!(document_state(&w), before);
+}
+
+#[test]
+fn borrowed_document_restore_ignores_unconsumed_markdown_and_metadata() {
+    let (w, id) = world("borrowed-restore-projection");
+    let source = history(&w, &id).pop().unwrap();
+    // restore chooses rich blocks when present; its redundant Markdown and reason are not body input.
+    crate::functions::issues_tests::legacy_patch(
+        &w.app.store,
+        Table::DocRevisions,
+        source["_id"].as_str().unwrap(),
+        json!({"markdown":"unused\0markdown","reason":"unused\0reason"}),
+    );
+    let before = read(&w, &id);
+    let restored = w.ok(
+        &w.owner,
+        "docs:restore",
+        json!({"docId":id,"revision":source["revision"],"expectedRevision":before["revision"]}),
+    );
+    assert_eq!(restored["blocks"], source["blocks"]);
+    assert_ne!(restored["markdown"], "unused\0markdown");
+}
+
+#[test]
+fn borrowed_document_status_noop_tracked_seed_and_noadvance_settle_controls() {
+    let (w, id) = world("borrowed-noop-controls");
+    let fresh = w.ok(
+        &w.owner,
+        "docs:write",
+        json!({"docId":id,"expectedRevision":read(&w,&id)["revision"],
+        "blocks":[{"id":"fresh","type":"paragraph","content":"fresh\0body"}]}),
+    );
+    w.ok(
+        &w.owner,
+        "knowledge:updateMetadata",
+        json!({"docId":id,"status":"draft","expectedRevision":fresh["revision"]}),
+    );
+    assert_eq!(read(&w, &id)["revision"], fresh["revision"]);
+    let before = document_state(&w);
+    docs_node::seed(&ActionCtx::new(&w.app, None), json!({"docId":id,"markdown":"Delayed"})).unwrap();
+    assert_eq!(document_state(&w), before);
+    let live = read(&w, &id);
+    let edit = w
+        .put(Table::DocEdits, json!({"docId":id,"workspaceId":w.ws,"memberId":w.me,"fromVersion":live["baseVersion"]}));
+    let settled = w.app.store.write(|tx| Ok(prosemirror::settle_edits(&Ctx::new(&w.app, &w.owner), tx, &id)?)).unwrap();
+    assert!(settled.is_none());
+    assert!(w.app.store.read(|r| r.get(Table::DocEdits, &edit)).unwrap().is_none());
+    assert_eq!(read(&w, &id)["revision"], fresh["revision"]);
+    assert_eq!(read(&w, &id)["blocks"][0]["content"][0]["text"], "fresh\0body");
+}

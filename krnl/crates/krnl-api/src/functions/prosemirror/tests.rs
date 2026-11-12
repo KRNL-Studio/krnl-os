@@ -595,3 +595,95 @@ fn get_snapshot_gives_the_newest_snapshot_which_waits_for_typing_to_settle() {
     assert_eq!(w.ok(&w.owner, "prosemirror:getSnapshot", json!({ "id": empty })), json!({ "content": null }));
     assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": empty })), Value::Null);
 }
+
+fn borrowed_live(w: &World, text: &str) -> String {
+    let id = w.put(
+        Table::Docs,
+        json!({"workspaceId":w.ws,"title":"Older editor page","markdown":"",
+        "createdBy":w.me,"updatedBy":w.me,"updatedAt":1,"archived":false}),
+    );
+    let doc = blocks_node(&json!([{"id":"old","type":"paragraph","content":text}])).unwrap();
+    w.app
+        .store
+        .write(|tx| {
+            doc_content::write_content(tx, &id, &w.ws, None, &doc, 1)?;
+            Ok(())
+        })
+        .unwrap();
+    crate::functions::issues_tests::legacy_patch(
+        &w.app.store,
+        Table::Docs,
+        &id,
+        json!({"blocks":document_blocks(&doc).unwrap(),"markdown":format!("{text}\n")}),
+    );
+    assert_eq!(live(w, &w.owner, &id).0.text_content(), text);
+    assert!(history(w, &id).is_empty());
+    assert!(row(w, &id).get("revision").is_none());
+    id
+}
+
+// m-doc-revision-capture, TS: prosemirror.ts:313 before the first person's typing.
+#[test]
+fn borrowed_document_editor_first_capture_refuses_and_preserves_all_exercised_state() {
+    let w = World::new("borrowed-editor");
+    let id = borrowed_live(&w, "A\0B");
+    let before = crate::functions::issues_tests::issue_snapshot(&w.app.store, true);
+    let result = type_as(&w, &w.owner, &id, "C", &[]);
+    let captured = history(&w, &id);
+    println!(
+        "editor capture result={result:?}, history={captured:?}, live={:?}",
+        live(&w, &w.owner, &id).0.text_content()
+    );
+    assert!(matches!(result,Err(AppError::Internal(ref e)) if e.to_string().contains("U+0000")), "{result:?}");
+    assert!(captured.is_empty());
+    assert_eq!(crate::functions::issues_tests::issue_snapshot(&w.app.store, true), before);
+    assert_eq!(live(&w, &w.owner, &id).0.text_content(), "A\0B");
+}
+
+#[test]
+fn borrowed_document_editor_clean_first_track_and_empty_stale_fresh_controls() {
+    let w = World::new("borrowed-editor-controls");
+    let raw = borrowed_live(&w, "A\0B");
+    let before = crate::functions::issues_tests::issue_snapshot(&w.app.store, true);
+    assert_eq!(
+        w.ok(&w.owner, "prosemirror:submitSteps", json!({"id":raw,"version":1,"clientId":"empty","steps":[]})),
+        synced()
+    );
+    assert_error(
+        w.call(&w.owner, "prosemirror:submitSteps", json!({"id":raw,"version":2,"clientId":"bad","steps":[]})),
+        "conflict",
+        "Invalid document step version",
+    );
+    assert_eq!(crate::functions::issues_tests::issue_snapshot(&w.app.store, true), before);
+    let id = borrowed_live(&w, "AB");
+    assert_eq!(type_as(&w, &w.owner, &id, "C", &[]).unwrap(), synced());
+    assert_eq!(history(&w, &id)[0]["markdown"], "AB\n");
+    assert_eq!(history(&w, &id)[0]["revision"], 1);
+    finish(&w);
+    assert_eq!(history(&w, &id)[0]["markdown"], "C\n");
+    assert_eq!(history(&w, &id)[0]["revision"], 2);
+    let text = "fresh\0editor literal\\u0000";
+    assert_eq!(type_as(&w, &w.owner, &id, text, &[]).unwrap(), synced());
+    assert_eq!(live(&w, &w.owner, &id).0.text_content(), text);
+    // Rebase is answered before any attempted capture or settlement, without accepting a step.
+    let before = crate::functions::issues_tests::issue_snapshot(&w.app.store, true);
+    let response =
+        w.ok(&w.owner, "prosemirror:submitSteps", json!({"id":id,"version":2,"clientId":"stale","steps":[]}));
+    assert_eq!(response["status"], "needs-rebase");
+    assert_eq!(crate::functions::issues_tests::issue_snapshot(&w.app.store, true), before);
+}
+
+#[test]
+fn borrowed_document_settlement_rolls_back_edit_deletion_and_keeps_pending_content() {
+    let (w, id) = typing("borrowed-settlement");
+    type_as(&w, &w.owner, &id, "A\0B", &[]).unwrap();
+    assert_eq!(live(&w, &w.owner, &id).0.text_content(), "A\0B");
+    let before = crate::functions::issues_tests::issue_snapshot(&w.app.store, true);
+    let result = docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.owner)), json!({"docId":id}));
+    assert!(matches!(result,Err(AppError::Internal(ref e)) if e.to_string().contains("U+0000")), "{result:?}");
+    assert_eq!(crate::functions::issues_tests::issue_snapshot(&w.app.store, true), before);
+    // Replacing that pending accepted content with clean typing lets the ordinary settle run finish.
+    type_as(&w, &w.owner, &id, "Repaired explicitly", &[]).unwrap();
+    finish(&w);
+    assert_eq!(read(&w, &id)["markdown"], "Repaired explicitly\n");
+}

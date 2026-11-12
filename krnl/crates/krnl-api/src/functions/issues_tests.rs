@@ -414,3 +414,24 @@ fn legacy_single_labels_keep_fresh_cleanup_unchanged_carries_and_explicit_remova
         json!(["fresh", r"literal\u0000"])
     );
 }
+
+// TRACKER m-label-displacement remains OPEN: the positional store guard conservatively refuses this safe carry.
+#[test]
+fn known_limit_m_label_displacement_refuses_clean_removal_before_raw_carry() {
+    use krnl_core::Table;
+    let (w, _, id, _) = single_label_fixture("known-label-displacement", "x");
+    legacy_patch(&w.app.store, Table::Issues, &id, json!({"labels":["x","y\0"]}));
+    let before = issue_snapshot(&w.app.store, true);
+    assert!(w
+        .refused(&w.owner, "issues:update", json!({"issueId":id,"labels":["y\0"],"priority":99}))
+        .contains("priority must be a whole number"));
+    let error = w.call(&w.owner, "issues:update", json!({"issueId":id,"labels":["y\0"]})).unwrap_err();
+    assert!(error.to_string().contains("U+0000 in a displaced legacy string"), "{error}");
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["labels"], json!(["x", "y\0"]));
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"labels":["x"]}));
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["labels"], json!(["x"]));
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"labels":["x","y"]}));
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"labels":["y"]}));
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["labels"], json!(["y"]));
+}
