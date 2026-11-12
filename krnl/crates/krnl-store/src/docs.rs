@@ -137,6 +137,16 @@ fn stored_json(body: &mut Doc) -> Result<String> {
     Ok(Value::Object(body.clone()).to_string())
 }
 
+// Like an index walk, a scan compares raw JSONB values; storage cleanup never applies to a lookup.
+fn query_eq(eq: &[(&str, Value)]) -> Result<Vec<(String, Value)>> {
+    eq.iter()
+        .map(|(field, value)| {
+            check_json(value, true)?;
+            Ok(((*field).to_owned(), value.clone()))
+        })
+        .collect()
+}
+
 /// Rows along an index, fetched a batch at a time, in creation order.
 pub struct Scan<'r, 'c> {
     read: &'r Read<'c>,
@@ -270,7 +280,7 @@ impl<'c> Read<'c> {
         order: Order,
         after: Option<Page>,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+        let eq = query_eq(eq)?;
         let pinned = track::note_range_read(self, table, &eq)?;
         let scan = Scan { read: self, table, eq, order, after, batch: Vec::new().into_iter(), done: false };
         Ok(Walk::new(Tracked::new(self, table, pinned, Rows::Scan(scan))))
@@ -278,7 +288,7 @@ impl<'c> Read<'c> {
 
     /// The first row matching `eq`, for lookups by a unique field. Not a listing: the caller checks access.
     pub fn first(&self, table: Table, eq: &[(&str, Value)]) -> Result<Option<Doc>> {
-        let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+        let eq = query_eq(eq)?;
         let pinned = track::note_range_read(self, table, &eq)?;
         let mut scan =
             Scan { read: self, table, eq, order: Order::Asc, after: None, batch: Vec::new().into_iter(), done: false };
@@ -294,7 +304,7 @@ impl<'c> Read<'c> {
 
     /// How many rows match `eq`, without reading them.
     pub fn count(&self, table: Table, eq: &[(&str, Value)]) -> Result<u64> {
-        let eq: Vec<(String, Value)> = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+        let eq = query_eq(eq)?;
         track::note_range_read(self, table, &eq)?;
         let mut sql = format!("select count(*) from {} where 1", table.name());
         let mut params = Vec::new();
@@ -981,6 +991,31 @@ mod tests {
             }
         }
     }
+
+    // TS: hub/server/engine/sql.ts:172 compare casts raw query values to JSONB.
+    #[test]
+    fn scans_first_and_count_refuse_raw_nul_query_values() {
+        let store = Store::open(&temp_db("scan-nul-query"), &[27u8; 32]).unwrap();
+        store.write(|w| w.insert(Table::BoardMedia, obj(json!({"storageId":"ab","probe":"ab"})))).unwrap();
+        let log = store.ops_since(0, 10000).unwrap();
+        for field in ["storageId", "probe"] {
+            for value in [json!("a\u{0}b"), json!(["a\u{0}b"]), json!({"bad\u{0}key":"x"})] {
+                let eq = [(field, value)];
+                store
+                    .read(|r| {
+                        assert!(r.scan(Table::BoardMedia, &eq, Order::Asc, None).is_err());
+                        assert!(r.first(Table::BoardMedia, &eq).is_err());
+                        assert!(r.count(Table::BoardMedia, &eq).is_err());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(store.read(|r| r.count(Table::BoardMedia, &[(field, json!("ab"))])).unwrap(), 1);
+            assert_eq!(store.read(|r| r.count(Table::BoardMedia, &[(field, json!(r"a\u0000b"))])).unwrap(), 0);
+        }
+        assert_eq!(store.ops_since(0, 10000).unwrap(), log);
+    }
+
     #[test]
     fn nul_keys_refuse_mutations_and_received_changes_atomically() {
         let store = Store::open(&temp_db("docs-key-refusal"), &[13u8; 32]).unwrap();
