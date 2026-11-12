@@ -4,7 +4,9 @@
    databaseFormulas.ts, databases.ts, rooms.ts and folders.ts. Imported incomplete rows, archived
    databases, removed memberships and missing/purging projects need direct store fixtures, so are
    covered in Rust. The inherited read_only refusal needs workspace deletion and a recent sign-in;
-   that session flow is outside the runner and is covered in Rust too. No clock formulas are used. */
+   that session flow is outside the runner and is covered in Rust too. Old raw-NUL dependencies
+   require SQL-only fixtures that hosted JSONB cannot seed; Rust covers their persistence refusal.
+   The final fresh escaped-output control covers ordinary storedJson behaviour. No clock formulas are used. */
 import { by, m, missing, q, signIn } from './lib.mjs';
 
 const owner = (step) => by('fpo', step);
@@ -79,4 +81,21 @@ export default [
   owner(m('databases:create', (s) => ({ workspaceId: s.formulaWs, projectId: s.formulaProject, folderId: s.formulaFolder,
     name: 'Private preview' }), 'formulaPrivateDb')),
   viewer(q('databaseFormulas:preview', (s) => args(s, 'eval("1")', 'number', { databaseId: s.formulaPrivateDb }))),
+  // Fresh decoded NUL output is allowed on materialisation and conversion, then storedJson cleans it.
+  owner(m('databases:create', (s) => ({ workspaceId: s.formulaWs, name: 'Fresh computation', properties: [
+    { id: 'title', name: 'Name', type: 'title' }, { id: 'notes', name: 'Notes', type: 'text' },
+    { id: 'calc', name: 'Computed', type: 'formula', settings: { formula: {
+      expression: 'prop("Notes") + "\\u0000!"', resultType: 'text',
+    } } },
+  ] }), 'formulaFreshDb')),
+  owner(m('databases:rowsAdd', (s) => ({ databaseId: s.formulaFreshDb, rows: [{ title: 'Fresh', notes: 'A' }] }),
+    'formulaFreshRows', (v) => v.ids)),
+  owner(m('databases:saveView', (s) => ({ databaseId: s.formulaFreshDb, name: 'Computed', type: 'table',
+    config: { sorts: [{ propertyId: 'calc', direction: 'asc' }] } }), 'formulaFreshView')),
+  owner(m('databases:saveView', (s) => ({ databaseId: s.formulaFreshDb, viewId: s.formulaFreshView,
+    name: 'Computed', type: 'table', config: {} }))),
+  owner(m('databases:convertProperty', (s) => ({ databaseId: s.formulaFreshDb,
+    property: { id: 'calc', name: 'Computed', type: 'text' }, batchId: 'fresh-formula-output' }))),
+  owner(q('databases:row', (s) => ({ databaseId: s.formulaFreshDb, rowId: s.formulaFreshRows[0] }))),
+  owner(q('databases:history', (s) => ({ databaseId: s.formulaFreshDb, rowId: s.formulaFreshRows[0] }))),
 ];
