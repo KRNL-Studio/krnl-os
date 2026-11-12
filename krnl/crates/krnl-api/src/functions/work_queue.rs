@@ -869,6 +869,109 @@ mod tests {
         }
     }
 
+    // Old core-only upgrade fixture, not hosted JSONB data or a newly accepted import.
+    #[test]
+    fn legacy_nul_queue_state_stays_inactive_after_title_and_carried_job_edits() {
+        let w = World::new("legacy-nul-queue");
+        let q = w.queue();
+        let issue = w.make(&q, "Old source work", &[], true).unwrap();
+        let mut job = w.job(&issue);
+        job["state"] = json!("que\u{0}ued");
+        job["extra"] = json!({"inert":"raw\u{0}value"});
+        let mut body = w.row(Table::Issues, &issue);
+        body.remove("_id");
+        body.remove("_creationTime");
+        body.insert("workQueue".into(), job.clone());
+        w.app
+            .store
+            .write(|tx| {
+                tx.conn().execute(
+                    "update issues set doc = ?2 where id = ?1",
+                    [&issue, &Value::Object(body.clone()).to_string()],
+                )?;
+                // Reproduce the old raw operation too; apply/import would now clean or refuse it.
+                tx.conn().execute(
+                    "update ops set value = ?2 where id = ?1 and field = 'workQueue'",
+                    [&issue, &job.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let path = w.app.store.path().to_owned();
+        let history = w.app.store.ops_since(0, 10000).unwrap();
+        assert!(history
+            .0
+            .iter()
+            .any(|op| op.id == issue && op.field == "workQueue" && op.value.as_ref() == Some(&job)));
+        let raw_history = w
+            .app
+            .store
+            .read(|r| {
+                let mut stmt = r.conn().prepare("select seq, value from ops order by seq")?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))?
+                    .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        drop(w);
+        let w = World { app: App::new(Store::open(&path, &[5u8; 32]).unwrap(), q.owner.clone(), None) };
+        assert_eq!(w.job(&issue), job);
+        refused(w.claim(&q.worker, &issue, 1), "already claimed or awaiting review");
+        ok(w.call(&q.owner, "issues:update", json!({"issueId":issue,"title":"Edited\u{0} title"})));
+        assert_eq!(w.row(Table::Issues, &issue).get("title"), Some(&json!("Edited title")));
+        assert_eq!(w.job(&issue), job);
+        let mut expected = body;
+        expected.insert("title".into(), json!("Edited title"));
+        // Activity intentionally updates the issue's time and revision.
+        let revision = expected.get("revision").unwrap().as_f64().unwrap();
+        expected.insert("revision".into(), js_number(revision + 1.0));
+        let mut actual = w.row(Table::Issues, &issue);
+        actual.remove("_id");
+        actual.remove("_creationTime");
+        expected.insert("updatedAt".into(), actual.get("updatedAt").unwrap().clone());
+        assert_eq!(actual, expected);
+        assert!(w.app.store.ops_since(history.1, 10000).unwrap().0.iter().all(|op| op.field != "workQueue"));
+        // Internal callers carry whole jobs when a sibling changes. This must preserve state too.
+        job["reviewNote"] = json!("new\u{0} note");
+        w.patch(Table::Issues, &issue, json!({"workQueue":job}));
+        job["reviewNote"] = json!("new note");
+        assert_eq!(w.job(&issue), job);
+        assert!(!crate::functions::work_queue_state::open_queue_job(&w.row(Table::Issues, &issue)));
+        let before_claim = w.app.store.ops_since(0, 10000).unwrap();
+        let row_before_claim = w.row(Table::Issues, &issue);
+        refused(w.claim(&q.worker, &issue, 1), "already claimed or awaiting review");
+        assert_eq!(w.row(Table::Issues, &issue), row_before_claim);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), before_claim);
+        assert_eq!(&before_claim.0[..history.0.len()], history.0.as_slice());
+        let raw_after = w
+            .app
+            .store
+            .read(|r| {
+                let mut stmt = r.conn().prepare("select seq, value from ops where seq <= ?1 order by seq")?;
+                let rows = stmt
+                    .query_map([history.1], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))?
+                    .collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(raw_after, raw_history);
+        let raw = w
+            .app
+            .store
+            .read(|r| {
+                Ok(r.conn()
+                    .query_row("select doc from issues where id = ?1", [&issue], |row| row.get::<_, String>(0))?)
+            })
+            .unwrap();
+        assert!(raw.contains("que\\u0000ued"));
+        assert!(raw.contains("raw\\u0000value"));
+        // A genuinely queued job still reaches the actual claim path successfully.
+        let control = w.make(&q, "Valid control", &[], true).unwrap();
+        ok(w.claim(&q.worker, &control, 1));
+        assert_eq!(w.job(&control)["state"], "working");
+    }
+
     fn row<'v>(list: &'v Value, issue: &str) -> &'v Value {
         list["rows"].as_array().unwrap().iter().find(|r| r["issue"]["_id"] == issue).unwrap()
     }

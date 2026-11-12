@@ -834,6 +834,74 @@ mod tests {
         who
     }
 
+    // TS: members.ts:367 patches removed before clearing grants. Upgrade-only core fixtures
+    // must not make that first patch fail and roll back revocation.
+    #[test]
+    fn legacy_nul_keys_do_not_block_member_removal_or_grant_revocation() {
+        let w = World::new("legacy-member-removal");
+        let s = w.studio("Studio");
+        let project = w.project(&s, "Visible");
+        let who = join(&w, &s.ws, "legacy", json!({}));
+        let member = w.member(&s, "Legacy");
+        w.set_access(&member, None, json!(Perms::ALL_EDIT));
+        w.set_access(&member, Some(&project), json!(Perms::ALL_EDIT));
+        assert_eq!(w.app.store.read(|r| r.count(Table::Grants, &[("memberId", json!(member))])).unwrap(), 2);
+        let opened = w.ui_as(&who, "workspaces:get", json!({"workspaceId":s.ws})).unwrap();
+        assert!(opened["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["project"].get("_id") == Some(&json!(project))));
+        let mut row = w.app.store.read(|r| r.get(Table::Members, &member)).unwrap().unwrap();
+        row.remove("_id");
+        row.remove("_creationTime");
+        let top = json!({"note":"raw\u{0}"});
+        let nested = json!({"items":[{"bad\u{0}nested":["kept\u{0}",7]}]});
+        row.insert("bad\u{0}top".into(), top.clone());
+        row.insert("legacySettings".into(), nested.clone());
+        w.app
+            .store
+            .write(|tx| {
+                tx.conn()
+                    .execute("update members set doc = ?2 where id = ?1", [&member, &Value::Object(row).to_string()])?;
+                for (i, (field, value)) in [("bad\u{0}top", &top), ("legacySettings", &nested)].iter().enumerate() {
+                    tx.conn().execute(
+                        "insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, ?4, ?5)",
+                        krnl_store::rusqlite::params![
+                            krnl_core::Hlc { millis: 1, counter: i as u32, device: 94 }.encode(),
+                            Table::Members.number(),
+                            member,
+                            field,
+                            value.to_string()
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let history = w.app.store.ops_since(0, 10000).unwrap();
+        assert_eq!(w.ui("members:remove", json!({"memberId":member})), Value::Null);
+        let row = w.app.store.read(|r| r.get(Table::Members, &member)).unwrap().unwrap();
+        assert_eq!(row.get("removed"), Some(&json!(true)));
+        assert_eq!(row.get("bad\u{0}top"), Some(&top));
+        assert_eq!(row.get("legacySettings"), Some(&nested));
+        assert_eq!(w.app.store.read(|r| r.count(Table::Grants, &[("memberId", json!(member))])).unwrap(), 0);
+        assert_eq!(w.ui_as(&who, "workspaces:get", json!({"workspaceId":s.ws})).unwrap(), Value::Null);
+        match w.ui_as(&who, "issues:create", json!({"projectId":project,"title":"Must be refused"})) {
+            Err(AppError::App { code, message }) => {
+                assert_eq!(code, "forbidden");
+                assert_eq!(message, "You are not in this workspace");
+            }
+            other => panic!("removed member retained access: {other:?}"),
+        }
+        let after = w.app.store.ops_since(0, 10000).unwrap();
+        assert_eq!(&after.0[..history.0.len()], history.0.as_slice());
+        assert!(after.0[history.0.len()..].iter().all(|op| !op.field.contains('\0')));
+        let member_edits = after.0[history.0.len()..].iter().filter(|op| op.id == member).collect::<Vec<_>>();
+        assert_eq!(member_edits.len(), 1);
+        assert_eq!(member_edits[0].field, "removed");
+    }
+
     #[test]
     fn list_shows_an_agents_status_and_its_work_only_to_those_who_may_see_it() {
         let w = World::new("members-list-status");

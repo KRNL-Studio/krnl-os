@@ -1916,3 +1916,81 @@ fn purging_a_project_or_a_workspace_takes_its_databases_and_nothing_of_another_w
     }
     assert!(side_rows.values().any(|(t, _)| *t == Table::DatabaseRows), "the other workspace has rows to keep");
 }
+
+// Upgrade-only local settings: JSONB could never hold these old NUL keys/values.
+#[test]
+fn legacy_settings_can_be_carried_edited_and_explicitly_replaced_without_relaxing_new_writes() {
+    let d = fixture("legacy-settings");
+    let mut properties = leads();
+    let bad = json!({"raw":"old\u{0}","nested":[1,"kept\u{0}"]});
+    properties[1]["settings"]["bad\u{0}key"] = bad.clone();
+    let mut database = d.stored(Table::Databases, &json!(d.db));
+    database.as_object_mut().unwrap().remove("_id");
+    database.as_object_mut().unwrap().remove("_creationTime");
+    database["properties"] = properties.clone();
+    d.w.app
+        .store
+        .write(|tx| {
+            tx.conn().execute("update databases set doc = ?2 where id = ?1", [&d.db, &database.to_string()])?;
+            tx.conn().execute(
+                "update ops set value = ?2 where id = ?1 and field = 'properties'",
+                [&d.db, &properties.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let history = d.w.app.store.ops_since(0, 10000).unwrap();
+    // Public schema save carries the whole properties/settings object while editing siblings.
+    properties[0]["name"] = json!("New\u{0} name");
+    properties[1]["settings"]["min"] = json!(1);
+    properties[1]["settings"]["note"] = json!("new\u{0} text");
+    properties[1]["settings"]["literal"] = json!("\\u0000");
+    d.properties(properties.clone());
+    properties[0]["name"] = json!("New name");
+    properties[1]["settings"]["note"] = json!("new text");
+    assert_eq!(d.stored(Table::Databases, &json!(d.db))["properties"], properties);
+    assert_eq!(properties[1]["settings"]["bad\u{0}key"], bad);
+    let after = d.w.app.store.ops_since(0, 10000).unwrap();
+    assert_eq!(&after.0[..history.0.len()], history.0.as_slice());
+    assert!(after.0[history.0.len()..].iter().all(|op| !op.field.contains('\0')));
+    let view = d.call("databases:get", json!({}))["views"][0]["_id"].clone();
+    let before_db = d.stored(Table::Databases, &json!(d.db));
+    let before_view = d.stored(Table::DatabaseViews, &view);
+    let log = d.w.app.store.ops_since(0, 10000).unwrap();
+    let mut changed = properties.clone();
+    changed[1]["settings"]["bad\u{0}key"]["raw"] = json!("changed");
+    let mut new_key = properties.clone();
+    new_key[1]["settings"]["new\u{0}key"] = json!(1);
+    let mut copied = properties.clone();
+    copied[3]["settings"] = properties[1]["settings"].clone();
+    let mut relocated = properties.clone();
+    relocated[1]["settings"]["copy"] = json!({"bad\u{0}key":bad});
+    for invalid in [changed, new_key, copied, relocated] {
+        // Run the registered public handler after an earlier staged edit in the same transaction.
+        let ctx = Ctx::new(&d.w.app, d.owner());
+        let error =
+            d.w.app
+                .store
+                .write(|tx| {
+                    tx.patch(Table::DatabaseViews, view.as_str().unwrap(), fields(json!({"name":"staged"})))?;
+                    assert_eq!(
+                        tx.get(Table::DatabaseViews, view.as_str().unwrap())?.unwrap().get("name"),
+                        Some(&json!("staged"))
+                    );
+                    Ok(save_properties(&ctx, tx, json!({"databaseId":d.db,"properties":invalid}))?)
+                })
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("U+0000"), "{error:#}");
+        assert_eq!(d.stored(Table::Databases, &json!(d.db)), before_db);
+        assert_eq!(d.stored(Table::DatabaseViews, &view), before_view);
+        assert_eq!(d.w.app.store.ops_since(0, 10000).unwrap(), log);
+    }
+    // Deliberately replacing a valid settings parent removes its malformed descendants.
+    properties[1]["settings"] = json!({"min":2});
+    d.properties(properties.clone());
+    assert_eq!(d.stored(Table::Databases, &json!(d.db))["properties"], properties);
+    properties[1].as_object_mut().unwrap().remove("settings");
+    d.properties(properties.clone());
+    assert_eq!(d.stored(Table::Databases, &json!(d.db))["properties"], properties);
+    assert_eq!(&d.w.app.store.ops_since(0, 10000).unwrap().0[..history.0.len()], history.0.as_slice());
+}
