@@ -37,11 +37,13 @@ pub(crate) mod client_errors;
 mod colors;
 mod database_agent;
 mod database_computed;
+mod database_csv;
 mod database_export;
 mod database_form_limits;
 mod database_forms;
 mod database_formula;
 mod database_formulas;
+mod database_imports;
 mod database_linked;
 mod database_move_in;
 mod database_pages;
@@ -173,6 +175,7 @@ const MODULES: &[Functions] = &[
     chat::FUNCTIONS,
     database_export::FUNCTIONS,
     database_forms::FUNCTIONS,
+    database_imports::FUNCTIONS,
     database_formulas::FUNCTIONS,
     database_linked::FUNCTIONS,
     database_pages::FUNCTIONS,
@@ -217,6 +220,7 @@ const MODULE_JOBS: &[Jobs] = &[
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,
+    database_imports::JOBS,
     database_move_in::JOBS,
     databases::JOBS,
     deletions::JOBS,

@@ -88,6 +88,7 @@ mod boards;
 mod chat;
 mod client_errors;
 mod database_forms;
+mod database_imports;
 mod database_relations;
 mod databases;
 mod deletions;
@@ -172,6 +173,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &databases::SCHEMA,
     &database_relations::SCHEMA,
     &database_forms::SCHEMA,
+    &database_imports::SCHEMA,
     &issues::SCHEMA,
     &chat::SCHEMA,
     &deletions::SCHEMA,

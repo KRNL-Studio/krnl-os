@@ -1,0 +1,99 @@
+/* databaseImports.ts: all six public functions, upload/replay/order/limits, owner-only access,
+   mapped properties, two-pass failures, key updates and a write-time duplicate-key failure.
+   Own people/workspace/project/databases/state; jobs() settles the action before reading endings.
+   Seeds equivalent parsed records and mapped properties: raw CSV/PapaParse, inference and client
+   importMapping are outside this server port. The 40-second worker reschedule branch is implemented
+   but not exercised here or by Rust tests. Internal process/stop, stale timers, 50-row scan budget,
+   100-error cap, member removal between steps, mid-write cancellation,
+   process rollback, template file copying and partial committed chunks need controlled storage/time
+   and are covered in Rust or inherited helper tests. Non-BMP character limits use direct Rust calls
+   so HTTP byte limits do not intercept them. No sleeps or direct internal calls here. */
+import { by, jobs, m, mayFail, missing, q, signIn } from './lib.mjs';
+const own = (step) => by('importer', step);
+const other = (step) => by('importmember', step);
+const start = (patch = {}, keep) => own(m('databaseImports:start', (s) => ({
+  databaseId: s.importDb, batchId: 'import-batch', total: 2,
+  columns: ['title', 'email', 'number'], newProperties: [], ...patch,
+}), keep));
+const upload = (offset, records, patch = {}) => own(m('databaseImports:addChunk', (s) => ({ importId: s.importJob, offset, records, ...patch })));
+const run = () => own(m('databaseImports:run', (s) => ({ importId: s.importJob })));
+const get = () => own(q('databaseImports:get', (s) => ({ importId: s.importJob })));
+const cancel = () => own(m('databaseImports:cancel', (s) => ({ importId: s.importJob })));
+const latest = () => own(q('databaseImports:latest', (s) => ({ databaseId: s.importDb })));
+const newNote = [{ id: 'notes', name: 'Notes', type: 'text' }];
+export default [
+  signIn('importer'),
+  own(m('workspaces:create', () => ({ name: 'Import staging' }), 'importWs')),
+  own(m('projects:create', (s) => ({ workspaceId: s.importWs, name: 'Import fixtures' }), 'importProject')),
+  own(m('databases:create', (s) => ({ workspaceId: s.importWs, projectId: s.importProject, name: 'Import leads', properties: [
+    { id: 'title', name: 'Name', type: 'title' }, { id: 'email', name: 'Email', type: 'email' },
+    { id: 'number', name: 'Amount', type: 'number' }, { id: 'created', name: 'Created', type: 'created_time' },
+  ] }), 'importDb')),
+  latest(),
+  start({ databaseId: missing(10110) }),
+  own(q('databaseImports:latest', () => ({ databaseId: missing(10110) }))),
+  own(q('databaseImports:get', () => ({ importId: missing(10250) }))),
+  own(m('databaseImports:cancel', () => ({ importId: missing(10250) }))),
+  own(m('databaseImports:run', () => ({ importId: missing(10250) }))),
+  own(m('databaseImports:addChunk', () => ({ importId: missing(10250), offset: 0, records: [] }))),
+  ...[0, -1, 1.5, 50001].map((total) => start({ total })),
+  ...['', '😀'.repeat(101)].map((batchId) => start({ batchId })),
+  start({ columns: Array(101).fill(null) }),
+  start({ columns: ['missing'] }),
+  start({ columns: ['email'] }),
+  start({ columns: ['title', 'title'] }),
+  start({ columns: ['title', 'created'] }),
+  start({ keyProperty: 'notes' }),
+  start({ keyProperty: null }),
+  start({ extra: true }),
+  start({ newProperties: [{ ...newNote[0], extra: true }] }),
+  // Property creation must roll back when the mapping subsequently refuses.
+  start({ columns: ['missing'], newProperties: newNote }),
+  mayFail(start({}, 'importJob')),
+  start(),
+  run(),
+  upload(1, [['x']]),
+  upload(0.5, []),
+  upload(0, []),
+  upload(0, Array(501).fill(['x'])),
+  upload(0, [['x'], ['y'], ['z']]),
+  upload(0, [['x', '', '', 'too many']]),
+  upload(0, [['x'.repeat(2_000_001)]]),
+  upload(0, [['One', 'one@example.com', '1,25,000']]),
+  upload(0, []),
+  upload(-0.5, Array(501).fill(['too', 'many', 'cells', 'ignored'])),
+  upload(1, [['Two', 'two@example.com', '']]),
+  get(), latest(),
+  own(m('rooms:createCode', (s) => ({ workspaceId: s.importWs }), 'importCode')),
+  signIn('importmember'),
+  other(m('rooms:enter', (s) => ({ code: s.importCode.display }))),
+  other(q('databaseImports:get', (s) => ({ importId: s.importJob }))),
+  other(m('databaseImports:addChunk', (s) => ({ importId: s.importJob, offset: 0, records: [['x']] }))),
+  other(m('databaseImports:run', (s) => ({ importId: s.importJob }))),
+  other(m('databaseImports:cancel', (s) => ({ importId: s.importJob }))),
+  other(q('databaseImports:latest', (s) => ({ databaseId: s.importDb }))),
+  upload(0, [], { extra: true }),
+  run(), jobs(), get(), latest(), run(),
+  upload(0, []), cancel(), get(),
+  // Key updates plus one new mapped property.
+  mayFail(start({ keyProperty: 'email', columns: ['title', 'email', 'number', 'notes'], newProperties: newNote }, 'importJob')),
+  upload(0, [['Changed', 'one@example.com', '2', 'note'], ['Three', 'three@example.com', '3', 'new']]),
+  run(), jobs(), get(),
+  own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
+  // Check pass collects errors and writes no rows, even though the first chunk is valid.
+  mayFail(start({}, 'importJob')),
+  upload(0, [['Fine', 'fine@example.com', '1']]),
+  upload(1, [['Bad', 'bad@example.com', 'abc']]), run(), jobs(), get(), latest(),
+  // A key matches two existing rows: checking succeeds, writing fails in addFor.
+  own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, rows: [
+    { title: 'Duplicate one', email: 'duplicate@example.com' }, { title: 'Duplicate two', email: 'duplicate@example.com' },
+  ] }))),
+  mayFail(start({ total: 1, keyProperty: 'email' }, 'importJob')),
+  upload(0, [['Duplicate three', 'duplicate@example.com', '1']]), run(), jobs(), get(),
+  // Cancellation drops uploads, run is then a no-op and a fresh job is accepted.
+  mayFail(start({}, 'importJob')), upload(0, [['Cancelled']]), cancel(), get(), run(), cancel(),
+  mayFail(start({}, 'importJob')), cancel(),
+  own(q('databaseImports:get', (s) => ({ importId: s.importDb }))),
+  own(q('databaseImports:latest', (s) => ({ databaseId: s.importDb, extra: 1 }))),
+  own(m('databaseImports:cancel', (s) => ({ importId: s.importJob, extra: 1 }))),
+];

@@ -538,6 +538,13 @@ pub(crate) static CASCADE: &[Entry] = &[
         references: &[("issueIds", "an issue gone since is skipped, as it is in any bulk change")],
         ..ENTRY
     },
+    // TS: hub/convex/lib/purge.ts:407-414. Transient, export-leftOut rows.
+    Entry { table: Table::DatabaseImports, parents: &[under!(Databases, "by_databaseId", "databaseId")], ..ENTRY },
+    Entry {
+        table: Table::DatabaseImportChunks,
+        parents: &[under!(DatabaseImports, "by_importId_and_offset", "importId")],
+        ..ENTRY
+    },
     // A row deleted for good takes its history with it; an undo of a change that touched it skips it.
     Entry {
         table: Table::DatabaseChanges,
