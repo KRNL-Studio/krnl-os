@@ -2138,3 +2138,63 @@ fn legacy_boundary_numeric_settings_browser_roundtrip() {
         assert!(d.w.call(d.owner(), "databases:properties", json!({"databaseId":d.db,"properties":props})).is_err());
     }
 }
+
+#[test]
+fn parent_boundary_undo_history_must_not_activate_a_legacy_reference() {
+    let l = linked("legacy-history-reference", false);
+    let w = &l.d.w;
+    let source = ids(&l.d.add(json!([{"title":"Source"}])))[0].clone();
+    let raw = format!("{}\u{0}", l.targets[0].as_str().unwrap());
+    let mut row = l.d.stored(Table::DatabaseRows, &source);
+    row["values"]["company"] = json!([raw]);
+    row.as_object_mut().unwrap().remove("_id");
+    row.as_object_mut().unwrap().remove("_creationTime");
+    w.app
+        .store
+        .write(|tx| {
+            Ok(tx
+                .conn()
+                .execute("update databaseRows set doc=?2 where id=?1", [source.as_str().unwrap(), &row.to_string()])?)
+        })
+        .unwrap();
+    let code = w.ok(&w.owner, "rooms:createCode", json!({"workspaceId":w.ws}));
+    let guest = person("history-guest");
+    w.ok(&guest, "users:ensure", json!({}));
+    w.ok(&guest, "rooms:enter", json!({"code":code["display"]}));
+    let project = w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Private"}));
+    let folder = w.ok(&w.owner, "folders:create", json!({"projectId":project,"name":"Hidden"}));
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":folder,"members":[]}));
+    w.patch(Table::Databases, &l.b, json!({"projectId":project,"folderId":folder}));
+    assert!(w.call(&guest, "databases:get", json!({"databaseId":l.b})).is_err());
+    let target_before = l.d.stored(Table::DatabaseRows, &l.targets[0]);
+    let source_before = l.d.stored(Table::DatabaseRows, &source);
+    let log = w.app.store.ops_since(0, 10000).unwrap();
+    match w.call(
+        &guest,
+        "databases:rowsUpdate",
+        json!({"databaseId":l.d.db,"edits":[{"rowId":source,"values":{"company":[]}}]}),
+    ) {
+        Err(error) => {
+            assert!(error.to_string().contains("U+0000"), "{error}");
+            assert_eq!(l.d.stored(Table::DatabaseRows, &source), source_before);
+            assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+        }
+        Ok(changed) => {
+            w.ok(
+                &guest,
+                "databases:undo",
+                json!({"databaseId":l.d.db,"batchId":changed["batchId"],"undoId":"legacy-reference-undo"}),
+            );
+            assert_eq!(
+                l.d.stored(Table::DatabaseRows, &l.targets[0]),
+                target_before,
+                "undo must not mutate the inaccessible paired row"
+            );
+            assert!(!l.d.stored(Table::DatabaseRows, &source)["values"]["company"]
+                .as_array()
+                .unwrap()
+                .contains(&l.targets[0]));
+        }
+    }
+    assert_eq!(l.d.stored(Table::DatabaseRows, &l.targets[0]), target_before);
+}

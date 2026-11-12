@@ -708,6 +708,131 @@ fn only_a_kept_form_known_to_be_an_orphan_goes() {
 type KeptRow = (String, String, f64, String, String);
 type KeptFile = (String, String, String, i64, String, Vec<u8>);
 
+#[test]
+fn parent_boundary_quarantine_keeps_existing_clock_notes_until_repair() {
+    let w = World::new("quarantine-clock-note");
+    let db = kept_database(&w, &w.ws, None);
+    let props = json!([{"id":"clock","name":"Clock","type":"formula","settings":{"formula":{
+        "expression":"dateAdd(now(), 1, \"days\")","resultType":"date","bindings":{}}}}]);
+    w.app
+        .store
+        .write(|tx| {
+            let text: String = tx.conn().query_row("select doc from importedRows where id=?1", [&db], |r| r.get(0))?;
+            let mut fields: serde_json::Map<String, Value> = serde_json::from_str(&text)?;
+            fields.insert("properties".into(), props);
+            fields.insert("storedComputed".into(), json!(["clock"]));
+            tx.insert_moved(Table::Databases, &db, 1.0, fields)?;
+            tx.conn()
+                .execute("update importedRows set tbl=?2, doc='{}' where id=?1", params![db, super::TIME_REFRESH])?;
+            Ok(())
+        })
+        .unwrap();
+    let bad = new_id(Table::DatabaseRows);
+    kept(&w, "databaseRows", &bad, 2.0, json!({"workspaceId":w.ws,"databaseId":db,"values":{"bad\u{0}":1}}));
+    let before = raw_kept(&w);
+    let history = w.app.store.ops_since(0, 10000).unwrap();
+    run(&w, json!({}));
+    assert_eq!(raw_kept(&w), before, "quarantine must retain its existing clock note");
+    assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), history);
+    w.app
+        .store
+        .write(|tx| {
+            Ok(tx.conn().execute(
+                "update importedRows set doc=?2 where id=?1",
+                params![bad, json!({"workspaceId":w.ws,"databaseId":db,"values":{}}).to_string()],
+            )?)
+        })
+        .unwrap();
+    run(&w, json!({}));
+    assert!(still_kept(&w).is_empty());
+    assert!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().unwrap().get("timeRefreshAt").is_some());
+}
+
+#[test]
+fn parent_boundary_quarantined_families_obey_the_continuation_budget() {
+    let w = World::new("quarantine-budget");
+    let mut ids: Vec<_> = (0..super::BATCH + 2).map(|_| new_id(Table::Databases)).collect();
+    ids.sort();
+    w.app
+        .store
+        .write(|tx| {
+            for (i, id) in ids.iter().enumerate() {
+                let name = if i + 1 == ids.len() { "Healthy" } else { "old\u{0}" };
+                tx.conn().execute(
+                    "insert into importedRows(id,tbl,created,doc,workspaceId) values(?1,'databases',1,?2,?3)",
+                    params![id, json!({"workspaceId":w.ws,"name":name,"properties":[]}).to_string(), w.ws],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let before = raw_kept(&w);
+    run(&w, json!({}));
+    let jobs = follow_ups(&w);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["args"][0]["after"], ids[super::BATCH - 1]);
+    assert_eq!(raw_kept(&w), before, "first pass should inspect only quarantined families");
+    run(&w, jobs[0]["args"][0].clone());
+    assert!(w.app.store.read(|r| r.get(Table::Databases, ids.last().unwrap())).unwrap().is_some());
+    assert_eq!(raw_kept(&w), before[..before.len() - 1]);
+    assert_eq!(follow_ups(&w).len(), 1, "continuation must finish without another zero-progress job");
+}
+
+#[test]
+fn parent_boundary_continuations_preserve_quarantined_id_bytes() {
+    let w = World::new("quarantine-id-budget");
+    let mut valid = [new_id(Table::Databases), new_id(Table::Databases)];
+    valid.sort();
+    let ids: Vec<_> = (1..=super::BATCH + 1).map(|n| format!("{}{}", valid[0], "\0".repeat(n))).collect();
+    w.app
+        .store
+        .write(|tx| {
+            for id in ids.iter().chain(std::iter::once(&valid[1])) {
+                tx.conn().execute(
+                    "insert into importedRows(id,tbl,created,doc,workspaceId) values(?1,'databases',1,?2,?3)",
+                    params![id, json!({"workspaceId":w.ws,"name":"Kept","properties":[]}).to_string(), w.ws],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    run(&w, json!({}));
+    let jobs = follow_ups(&w);
+    assert_eq!(jobs.len(), 1);
+    let raw = jobs[0]["args"][0]["afterJson"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<String>(raw).unwrap(), ids[super::BATCH - 1]);
+    assert!(!raw.contains('\0'));
+    assert!(w.app.store.read(|r| r.get(Table::Databases, &valid[1])).unwrap().is_none());
+    run(&w, jobs[0]["args"][0].clone());
+    assert!(w.app.store.read(|r| r.get(Table::Databases, &valid[1])).unwrap().is_some());
+    assert_eq!(raw_kept(&w).len(), ids.len());
+    assert_eq!(follow_ups(&w).len(), 1, "the stored continuation must advance past the exact raw id");
+}
+
+#[test]
+fn parent_boundary_known_purged_home_removes_even_tainted_kept_data() {
+    let w = World::new("quarantine-purged-home");
+    let project = w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Gone"}));
+    purge_all(&w, Root { kind: RootKind::Project, id: project.as_str().unwrap().to_owned() });
+    // Simulate leftovers from an older purge that did not sweep the kept pile.
+    let db = kept_database(&w, &w.ws, project.as_str());
+    let bad = new_id(Table::DatabaseRows);
+    kept(
+        &w,
+        "databaseRows",
+        &bad,
+        2.0,
+        json!({"workspaceId":w.ws,"databaseId":db,"values":{"bad\u{0}key":"raw\u{0}"}}),
+    );
+    let stray = new_id(Table::DatabaseRows);
+    kept(&w, "databaseRows", &stray, 3.0, json!({"workspaceId":w.ws,"databaseId":format!("{db}\u{0}"),"values":{}}));
+    let history = w.app.store.ops_since(0, 10000).unwrap();
+    run(&w, json!({}));
+    assert_eq!(still_kept(&w), [format!("databaseRows {stray}")], "only the proven family should be deleted");
+    assert!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().is_none());
+    assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), history);
+}
+
 fn raw_kept(w: &World) -> Vec<KeptRow> {
     w.app
         .store

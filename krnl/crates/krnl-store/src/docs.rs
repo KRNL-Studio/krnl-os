@@ -502,6 +502,13 @@ impl<'c> Write<'c> {
     pub fn insert(&self, table: Table, fields: Doc) -> Result<String> {
         check_keys(&fields)?;
         fields.keys().try_for_each(|k| own_field(table, k))?;
+        if table == Table::DatabaseChanges {
+            // An undo snapshot is existing data, not new pasted text. Cleaning an
+            // old inert reference here would make a later undo restore a live one.
+            if let Some(before) = fields.get("before") {
+                check_json(before, true)?;
+            }
+        }
         let id = new_id(table);
         let created = self.created();
         let mut body = body_of(&fields);
@@ -909,6 +916,35 @@ mod tests {
                 Ok(rows)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn undo_snapshots_refuse_legacy_nul_without_cleaning_existing_references() {
+        let store = Store::open(&temp_db("history-nul"), &[5u8; 32]).unwrap();
+        let row = new_id(Table::DatabaseRows);
+        let history = store.ops_since(0, 10000).unwrap();
+        let failed = store
+            .write(|w| {
+                w.insert(Table::Messages, obj(json!({"body":"staged first"})))?;
+                w.insert(
+                    Table::DatabaseChanges,
+                    obj(json!({"before":[format!("{row}\u{0}")],"after":[],"propertyId":"relation"})),
+                )
+            })
+            .unwrap_err();
+        assert!(failed.to_string().contains("U+0000"));
+        assert_eq!(store.ops_since(0, 10000).unwrap(), history);
+        assert_eq!(store.read(|r| r.count(Table::Messages, &[])).unwrap(), 0);
+        assert_eq!(store.read(|r| r.count(Table::DatabaseChanges, &[])).unwrap(), 0);
+        // Fresh application text still follows storedJson, including new history values.
+        let id = store
+            .write(|w| {
+                w.insert(Table::DatabaseChanges, obj(json!({"before":"literal\\u0000","after":"new\u{0} text"})))
+            })
+            .unwrap();
+        let change = store.read(|r| r.get(Table::DatabaseChanges, &id)).unwrap().unwrap();
+        assert_eq!(change.get("before"), Some(&json!("literal\\u0000")));
+        assert_eq!(change.get("after"), Some(&json!("new text")));
     }
 
     /// Today's backend drops U+0000 from every string as it stores a row (runtime.ts:100,

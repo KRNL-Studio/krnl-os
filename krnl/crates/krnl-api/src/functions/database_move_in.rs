@@ -4,9 +4,9 @@
 //! came with, through the change log (`Write::insert_moved`), so sync sends them on as it sends what an
 //! import writes.
 //!
-//! A database moves in whole, in one write: its views, rows, relation edges, history and comments with
-//! it. So nothing here ever reads one that is part way in (a conversion that would finish over half its
-//! rows, an edge whose row is not here yet), and no edit falls between a row and the edges that mirror it.
+//! A database and its eligible views, rows, relation edges, history and comments move in in one write.
+//! Known-invalid children stay kept for repair; periodic passes revisit those under live parents too.
+//! An edge whose source is still kept stays deferred, and no edit falls between eligible rows and edges.
 //!
 //! A database moves in without the time its next round of clock formulas was due, as an import moves one
 //! in: that round's job stayed with the hosted app. Each one that moves in, here or in an import, is noted
@@ -58,7 +58,15 @@ const BATCH: usize = 200;
 /// This is a deliberate integrity exception for core-only legacy data, which hosted exports cannot hold.
 /// Periodic passes also revisit ordinary kept children whose database is live already.
 fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
-    let after = args.get("after").and_then(Value::as_str).unwrap_or("");
+    // Scheduler writes clean ordinary strings. Encode malformed legacy ids once more
+    // so their bytes survive that cleanup and the next pass can advance past them.
+    let decoded = args
+        .get("afterJson")
+        .and_then(Value::as_str)
+        .map(serde_json::from_str::<String>)
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let after = decoded.as_deref().or_else(|| args.get("after").and_then(Value::as_str)).unwrap_or("");
     let databases = kept(
         w,
         &format!(
@@ -79,16 +87,23 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         params![Table::Databases.name(), after],
     )?;
     let mut looked = 0;
+    let mut last = String::new();
     for (id, created, doc) in databases {
+        if looked >= BATCH {
+            continue_after(w, &last)?;
+            return Ok(Value::Null);
+        }
         looked += 1;
+        last.clone_from(&id);
+        // A proven permanent deletion also applies to malformed children. Validate
+        // home ids before raw lookups; malformed homes remain quarantined instead.
+        if is_id_of(&id, Table::Databases) && !w.moved_in_already(&id)? && homeless(w, &doc)? {
+            drop_kept(w, &id)?;
+            continue;
+        }
         // Core-only legacy data could never come from hosted JSONB. Keep the original
         // family before ownership lookups, parent consumption or clock writes.
         if family_tainted(w, &id, &doc)? {
-            continue;
-        }
-        // One here already (moved in, or arrived by sync) is `move_one`'s to settle, wherever it is now.
-        if !w.moved_in_already(&id)? && homeless(w, &doc)? {
-            drop_kept(w, &id)?;
             continue;
         }
         if w.get(Table::Databases, &id)?.is_none() && !move_one(w, Table::Databases, &id, created, &doc)? {
@@ -136,7 +151,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             }
         }
         if looked >= BATCH {
-            crate::scheduler::run_after(w, 0.0, "databases:moveIn", json!({ "after": id }))?;
+            continue_after(w, &id)?;
             return Ok(Value::Null);
         }
     }
@@ -147,6 +162,9 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         // A round that cannot start (a formula that does not read) holds up no other.
         match w.get(Table::Databases, &id)? {
             Some(database) => {
+                if family_tainted(w, &id, &Value::Object(database.clone()).to_string())? {
+                    continue;
+                }
                 if let Err(error) = schedule_time_refresh(w, &Value::Object(database)) {
                     if let krnl_core::AppError::Internal(inner) = &error {
                         if inner.chain().any(|e| e.is::<krnl_store::rusqlite::Error>()) {
@@ -163,6 +181,16 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             .map_err(anyhow::Error::from)?;
     }
     Ok(Value::Null)
+}
+
+fn continue_after(w: &Write, id: &str) -> AppResult<()> {
+    let args = if id.contains('\0') {
+        json!({ "afterJson": serde_json::to_string(id).map_err(anyhow::Error::from)? })
+    } else {
+        json!({ "after": id })
+    };
+    crate::scheduler::run_after(w, 0.0, "databases:moveIn", args)?;
+    Ok(())
 }
 
 /// SQLite JSON extraction truncates NUL text. Compare the decoded reference too, so a
@@ -232,11 +260,17 @@ fn homeless(w: &Write, doc: &str) -> AppResult<bool> {
     let Ok(fields) = serde_json::from_str::<Doc>(doc) else { return Ok(false) };
     let named = |field: &str| fields.get(field).and_then(Value::as_str);
     if let Some(ws) = named("workspaceId") {
+        if !is_id_of(ws, Table::Workspaces) {
+            return Ok(false);
+        }
         if w.get(Table::Workspaces, ws)?.is_none() {
             return Ok(true);
         }
     }
     let Some(project) = named("projectId") else { return Ok(false) };
+    if !is_id_of(project, Table::Projects) {
+        return Ok(false);
+    }
     if w.get(Table::Projects, project)?.is_some() {
         return Ok(false);
     }
@@ -247,16 +281,15 @@ fn homeless(w: &Write, doc: &str) -> AppResult<bool> {
 /// Only rows kept for the database's own workspace go: a row another import kept is never one of its.
 fn drop_kept(w: &Write, id: &str) -> AppResult<()> {
     for &(table, by) in CHILDREN {
-        w.conn()
-            .execute(
-                &format!(
-                    "delete from importedRows where tbl = ?1
-                     and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2
-                     and workspaceId = (select workspaceId from importedRows where id = ?2 and tbl = ?3)"
-                ),
-                params![table.name(), id, Table::Databases.name()],
-            )
-            .map_err(anyhow::Error::from)?;
+        for (row, _, _) in children(w, table, by, id)? {
+            w.conn()
+                .execute(
+                    "delete from importedRows where tbl = ?1 and id = ?4
+                     and workspaceId = (select workspaceId from importedRows where id = ?2 and tbl = ?3)",
+                    params![table.name(), id, Table::Databases.name(), row],
+                )
+                .map_err(anyhow::Error::from)?;
+        }
     }
     w.conn()
         .execute("delete from importedRows where id = ?1 and tbl = ?2", params![id, Table::Databases.name()])
