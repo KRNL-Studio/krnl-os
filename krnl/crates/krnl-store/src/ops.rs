@@ -14,7 +14,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::docs::strip_nul;
+use crate::docs::{check_json, check_keys, strip_nul};
 use crate::{track, Store, Write};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
@@ -79,6 +79,13 @@ impl<'c> Write<'c> {
 
     /// Apply changes from another device. Returns how many changed a row here.
     pub fn apply(&self, ops: &[Op]) -> Result<usize> {
+        // Validate before staging any received change. The raw log stays as received.
+        for op in ops {
+            anyhow::ensure!(!op.field.contains('\0'), "U+0000 in a JSON object key");
+            if let Some(value) = &op.value {
+                check_json(value, false)?;
+            }
+        }
         let mut changed = 0;
         for op in ops {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;
@@ -212,6 +219,7 @@ impl<'c> Write<'c> {
                 }
                 None => body.remove(field),
             };
+            check_keys(&body)?;
             self.conn
                 .prepare_cached(&format!(
                     "insert into {} (id, created, doc) values (?1, 0, ?2) on conflict (id) do update set doc = ?2",

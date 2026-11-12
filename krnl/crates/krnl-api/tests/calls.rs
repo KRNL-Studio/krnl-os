@@ -221,3 +221,31 @@ async fn pagination_options_are_read_as_the_engine_reads_them() {
     assert_eq!(bodies(&next), ["m1", "m0"]);
     assert_eq!(next["isDone"], true);
 }
+
+// TS: boards.ts:236-260 raw JSONB index NUL refusal maps to the generic RPC error.
+#[tokio::test(flavor = "multi_thread")]
+async fn board_nul_hid_rpc_refusal_is_generic_and_rolls_back_the_batch() {
+    let l = local();
+    let (ws, ..) = l.launch().await;
+    let board = l.ok("mutation", "boards:create", json!({"workspaceId":ws,"name":"RPC rollback"})).await;
+    let op = |hid: &str| json!({"hid":hid,"label":"step","op":"{\"type\":\"noop\"}","inv":"{\"type\":\"noop\"}"});
+    let before = l.app.store.read(|r| r.get(Table::Boards, board.as_str().unwrap())).unwrap();
+    // RPC records its generic error separately in clientErrors after the mutation rolls back.
+    let mutation_log = || {
+        l.app
+            .store
+            .ops_since(0, 10000)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|op| op.table != Table::ClientErrors.number())
+            .collect::<Vec<_>>()
+    };
+    let log = mutation_log();
+    for batch in [vec![op("h\u{0}id"), op("h\u{0}id")], vec![op("h\u{0}id")], vec![op("staged"), op("h\u{0}id")]] {
+        assert_eq!(l.call("mutation", "boards:appendOps", json!({"boardId":board,"ops":batch})).await, server_error());
+        assert_eq!(l.ok("query", "boards:ops", json!({"boardId":board,"after":0})).await, json!([]));
+        assert_eq!(l.app.store.read(|r| r.get(Table::Boards, board.as_str().unwrap())).unwrap(), before);
+        assert_eq!(mutation_log(), log);
+    }
+}

@@ -492,3 +492,38 @@ fn boards_and_changes_past_the_nesting_bound_are_refused_and_nothing_is_written(
         .join()
         .unwrap();
 }
+
+// TS: hub/convex/boards.ts:236-260 validates the entire batch before raw JSONB index lookups.
+#[test]
+fn nul_hids_refuse_duplicates_retries_and_roll_back_earlier_ops_after_validation() {
+    let w = World::new("board-nul-hid");
+    let b = create(&w, "Plan");
+    append(&w, &b, vec![op("existing")]);
+    let before = ops(&w, &b);
+    let board = w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap();
+    let log = w.app.store.ops_since(0, 10000).unwrap();
+    let nul = op("exis\u{0}ting");
+    for batch in [vec![nul.clone(), nul.clone()], vec![nul.clone()], vec![op("staged"), nul.clone()]] {
+        assert!(matches!(
+            w.call(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":batch})),
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(ops(&w, &b), before);
+        assert_eq!(w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap(), board);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    }
+    let mut invalid = op("invalid");
+    invalid["inv"] = json!("{");
+    assert_eq!(
+        w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[nul,invalid]})),
+        "That change is not valid JSON"
+    );
+    assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    // 40 astral characters use all 80 UTF-16 units. The suffix is never queried or stored.
+    let prefix = "😀".repeat(40);
+    append(&w, &b, vec![op(&format!("{prefix}\u{0}")), op(&prefix), op("existing")]);
+    assert_eq!(
+        ops(&w, &b).iter().map(|v| v.get("hid").unwrap().clone()).collect::<Vec<_>>(),
+        vec![json!("existing"), json!(prefix)]
+    );
+}

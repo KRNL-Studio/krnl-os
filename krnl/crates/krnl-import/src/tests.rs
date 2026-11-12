@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use base64::Engine as _;
 use krnl_core::new_id;
+use krnl_store::rusqlite;
 use serde_json::json;
 
 use super::*;
@@ -1773,4 +1774,150 @@ fn a_form_moves_in_only_with_an_actor_of_its_own() {
     assert_eq!(report.tables["databaseForms"], count(2, 2, 0));
     let stored = store.read(|r| r.get(Table::DatabaseForms, &contact)).unwrap().unwrap();
     assert_eq!(stored["actorId"], json!(own));
+}
+
+/// Snapshot live rows, raw ops, sign-in bindings, kept sidecars and actual file bytes.
+fn import_state(store: &Store) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    store
+        .read(|r| {
+            let mut out = Vec::new();
+            for table in [
+                "workspaces",
+                "users",
+                "members",
+                "projects",
+                "issues",
+                "runs",
+                "grants",
+                "importedRows",
+                "importedFiles",
+                "deviceSignIns",
+                "ops",
+            ] {
+                let mut stmt = r.conn().prepare(&format!("select * from {table} order by 1, 2"))?;
+                let columns = stmt.column_count();
+                let rows = stmt
+                    .query_map([], |row| (0..columns).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<_>>>())?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.push((table.to_owned(), rows));
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+#[test]
+fn nul_rows_refuse_hidden_foreign_grants_and_disguised_queue_work_with_full_rollback() {
+    let t = Temp::new("nul-import-rollback");
+    let store = t.store();
+    let foreign = sample();
+    import(&store, &t.file(&foreign.lines), "verify@atlas.test").unwrap();
+    let foreign_member = member_of(&foreign, BEA_MEMBER);
+    store
+        .write(|w| {
+            w.insert(
+                Table::Grants,
+                json!({"workspaceId":foreign.ws,"memberId":foreign_member,"perms":{"boards":"edit"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+        })
+        .unwrap();
+    let before = import_state(&store);
+    let s = sample();
+    let issue = new_id(Table::Issues);
+    let mut hidden = foreign_member.clone();
+    hidden.insert(5, '\0');
+    let cases = [
+        row(
+            "grants",
+            &new_id(Table::Grants),
+            1793927224500.0,
+            json!({"workspaceId":s.ws,"memberId":hidden,"perms":{"boards":"edit"}}),
+        ),
+        row(
+            "issues",
+            &issue,
+            1793927224500.0,
+            json!({"workspaceId":s.ws,"projectId":s.project,"title":"Must not run","workQueue":{"state":"que\u{0}ued"}}),
+        ),
+        row("issues", &issue, 1793927224500.0, json!({"workspaceId":s.ws,"meta":[{"k\u{0}ey":"x"}]})),
+    ];
+    for bad in cases {
+        let lines = s.edited(|l| {
+            l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
+            l[ISSUE]["doc"]["workQueue"] = json!({"state":"queued"});
+            // Last row, after live rows, ops, kept rows and file bytes.
+            l.push(bad.clone());
+        });
+        // Prove the fixture really stages each kind before the same refusal boundary.
+        let error = store
+            .write(|w| {
+                let mut run = Run::new(w, "test|staged".into(), "verify@atlas.test", 87, millis_now());
+                for line in &lines[..lines.len() - 2] {
+                    run.take(line.clone())?;
+                }
+                run.end_file()?;
+                assert_eq!(w.get(Table::Issues, &s.issue)?.unwrap().get("workQueue"), None);
+                let kept: String = w.conn().query_row(
+                    "select doc from importedRows where id=?1 and tbl=?2",
+                    [&s.issue, QUEUE_JOBS],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(serde_json::from_str::<Value>(&kept)?, json!({"workQueue":{"state":"queued"}}));
+                let bytes: Vec<u8> =
+                    w.conn().query_row("select content from importedFiles where id=?1", [&s.file], |r| r.get(0))?;
+                assert_eq!(bytes, b"hello");
+                assert!(w.moved_in_already(&s.issue)?);
+                run.take(bad.clone())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("U+0000"), "{error:#}");
+        assert_eq!(import_state(&store), before);
+        let error = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{error:#}").contains("U+0000"), "{error:#}");
+        assert_eq!(import_state(&store), before, "no live, grant, queue, sidecar, byte or log leakage");
+    }
+}
+
+#[test]
+fn import_preserves_explicit_null_grant_shape_literal_escape_text_and_binary_nuls() {
+    let t = Temp::new("import-shape");
+    let store = t.store();
+    let s = sample();
+    let grant = new_id(Table::Grants);
+    // Paired with access::tests::explicit_null_import_shape_is_not_a_workspace_grant.
+    // krnl-api deliberately has no krnl-import dependency.
+    let shape = json!({"workspaceId":s.ws,"memberId":member_of(&s,BEA_MEMBER),"projectId":null,
+        "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}});
+    let bytes = b"a\0b\0c";
+    let digest = b64(&Sha256::digest(bytes));
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
+        l[ISSUE]["doc"]["title"] = json!(r"literal \u0000");
+        l[REPO_ROW]["doc"]["name"] = json!(r"literal \u0000");
+        l[STORAGE]["doc"]["sha256"] = json!(digest);
+        l[FILE_LINE]["sha256"] = json!(digest);
+        l[FILE_LINE + 1]["data"] = json!(b64(&bytes[..3]));
+        l[FILE_LINE + 2]["data"] = json!(b64(&bytes[3..]));
+        l.push(row("grants", &grant, 1793927224500.0, shape.clone()));
+    });
+    import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    store
+        .read(|r| {
+            let mut got = r.get(Table::Grants, &grant)?.unwrap();
+            got.remove("_id");
+            got.remove("_creationTime");
+            assert_eq!(Value::Object(got), shape);
+            assert_eq!(r.get(Table::Issues, &s.issue)?.unwrap().get("title"), Some(&json!(r"literal \u0000")));
+            let content: Vec<u8> =
+                r.conn().query_row("select content from importedFiles where id=?1", [&s.file], |r| r.get(0))?;
+            assert_eq!(content, bytes);
+            let kept: String =
+                r.conn().query_row("select doc from importedRows where id=?1", [&s.repo], |r| r.get(0))?;
+            assert_eq!(serde_json::from_str::<Value>(&kept)?.get("name"), Some(&json!(r"literal \u0000")));
+            Ok(())
+        })
+        .unwrap();
 }
