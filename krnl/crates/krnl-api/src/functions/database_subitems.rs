@@ -34,6 +34,9 @@ fn record_parent(
     after: Option<&str>,
     batch_id: &str,
 ) -> AppResult<()> {
+    if let Some(before) = before {
+        krnl_store::validate_borrowed_json(before)?;
+    }
     w.insert(
         Table::DatabaseChanges,
         fields(json!({

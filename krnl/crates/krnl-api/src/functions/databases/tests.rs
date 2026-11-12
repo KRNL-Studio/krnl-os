@@ -2443,3 +2443,141 @@ fn external_provenance_persisted_discard_rows_job_refuses_before_continuation() 
     assert_eq!(external_documents(&d.w), docs);
     assert_eq!(d.w.app.store.ops_since(0, 10000).unwrap(), ops);
 }
+
+// TS: databases.ts:529 stages intermediate input before runtime.ts:550 stores history.
+#[test]
+fn staging_boundary_repeated_existing_key_keeps_fresh_text_history() {
+    let d = fixture("fresh-upsert-history");
+    let row = ids(&d.add(json!([{"title":"Same","text":"old"}])))[0].clone();
+    let added = d.call(
+        "databases:rowsAdd",
+        json!({"keyProperty":"title","batchId":"fresh-history","rows":[
+        {"title":"Same","text":"new\0"},{"title":"Same","text":"final"}]}),
+    );
+    assert_eq!(added["ids"], json!([row, row]));
+    assert_eq!(d.row(&row)["values"]["text"], "final");
+    let mut changes: Vec<_> =
+        d.history(&row).into_iter().filter(|c| c["batchId"] == "fresh-history" && c["propertyId"] == "text").collect();
+    changes.sort_by(|a, b| a["_creationTime"].as_f64().unwrap().total_cmp(&b["_creationTime"].as_f64().unwrap()));
+    assert_eq!(changes.len(), 2);
+    assert_eq!((&changes[0]["before"], &changes[0]["after"]), (&json!("old"), &json!("new")));
+    assert_eq!((&changes[1]["before"], &changes[1]["after"]), (&json!("new"), &json!("final")));
+}
+
+#[test]
+fn staging_boundary_persisted_before_still_refuses_upsert_atomically() {
+    let d = fixture("borrowed-upsert-history");
+    let row = ids(&d.add(json!([{"title":"Same","text":"old"}])))[0].clone();
+    let mut old = d.stored(Table::DatabaseRows, &row);
+    old["values"]["text"] = json!("old\0");
+    external_raw(&d.w, Table::DatabaseRows, row.as_str().unwrap(), old);
+    let before = external_documents(&d.w);
+    let error =
+        d.w.call(
+            d.owner(),
+            "databases:rowsAdd",
+            json!({"databaseId":d.db,"keyProperty":"title","rows":[
+        {"title":"First","text":"staged"},{"title":"Same","text":"new\0"},{"title":"Same","text":"final"}]}),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(external_documents(&d.w), before);
+}
+
+#[test]
+fn staging_boundary_resumed_legacy_conversion_does_not_feed_other_cleanup() {
+    let d = fixture("borrowed-resume");
+    let rows = ids(&d.add(many(201, |i| json!({"title":format!("Row {i}"),"text":i.to_string()}))));
+    let property = json!({"id":"text","name":"Notes","type":"number"});
+    let first = d.call("databases:convertProperty", json!({"property":property,"batchId":"X"}));
+    d.w.app
+        .store
+        .write(|w| {
+            // Simulate old persisted conversion/staging, keeping exact raw batch bytes.
+            for table in [Table::Databases, Table::DatabaseRows, Table::DatabaseChanges] {
+                let mut s = w.conn().prepare(&format!("select id,doc from {}", table.name()))?;
+                let rows = s
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (id, text) in rows {
+                    w.conn().execute(
+                        &format!("update {} set doc=?2 where id=?1", table.name()),
+                        [&id, &text.replace("\"batchId\":\"X\"", "\"batchId\":\"X\\u0000\"")],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    d.w.put(Table::ScheduledFunctions,json!({"name":"databases:discardConversion","args":[{"databaseId":d.db,"batchId":"X"}],"state":{"kind":"pending"},"scheduledTime":0}));
+    let before = external_documents(&d.w);
+    let result = d.w.call(
+        d.owner(),
+        "databases:convertProperty",
+        json!({"databaseId":d.db,"property":property,"batchId":"X\0","cursor":first["cursor"]}),
+    );
+    if let Ok(next) = &result {
+        assert!(!next["cursor"].is_null());
+        let staged = d.stored(Table::DatabaseRows, &rows[100]);
+        assert_eq!(staged["pendingConversion"]["batchId"], "X");
+        for _ in 0..3 {
+            crate::scheduler::run_due(&d.w.app, now_ms() + 10000.0).unwrap();
+        }
+        assert_eq!(
+            d.stored(Table::DatabaseRows, &rows[100]),
+            staged,
+            "a different cleanup batch removed resumed staging"
+        );
+    }
+    let error = result.expect_err("unsafe persisted conversion must refuse before staging");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(external_documents(&d.w), before);
+}
+
+#[test]
+fn staging_boundary_fresh_conversion_batch_input_retains_hosted_cleanup() {
+    let d = fixture("fresh-conversion-batch");
+    let rows = ids(&d.add(many(201, |i| json!({"title":format!("Row {i}"),"text":i.to_string()}))));
+    let property = json!({"id":"text","name":"Notes","type":"number"});
+    let mut page = d.call("databases:convertProperty", json!({"property":property,"batchId":"fresh\0"}));
+    assert_eq!(d.stored(Table::Databases, &json!(d.db))["conversion"]["batchId"], "fresh");
+    while !page["cursor"].is_null() {
+        page =
+            d.call("databases:convertProperty", json!({"property":property,"batchId":"fresh","cursor":page["cursor"]}));
+    }
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(d.row(row)["values"]["text"], json!(i));
+    }
+}
+
+#[test]
+fn staging_boundary_direct_template_preset_does_not_alias_an_option() {
+    let d = fixture("borrowed-select-preset");
+    let mut database = d.stored(Table::Databases, &json!(d.db));
+    database["properties"][2]["settings"]["options"] = json!([
+        {"id":"X\0","name":"Old option","color":"blue","group":"todo"},
+        {"id":"X","name":"Different option","color":"green","group":"done"}]);
+    external_raw(&d.w, Table::Databases, &d.db, database);
+    let template = d.call("databaseTemplates:save", json!({"name":"Legacy","values":{"status":"X"}}));
+    let mut old = d.stored(Table::DatabaseTemplates, &template);
+    old["values"]["status"] = json!("X\0");
+    external_raw(&d.w, Table::DatabaseTemplates, template.as_str().unwrap(), old);
+    let before = external_documents(&d.w);
+    let result = d.w.call(d.owner(), "databases:rowsAdd", json!({"databaseId":d.db,"template":"Legacy","rows":[{}]}));
+    if let Ok(created) = &result {
+        assert_eq!(
+            d.row(&created["ids"][0])["values"]["status"],
+            "X\0",
+            "direct template use selected a different option"
+        );
+    }
+    let error = result.expect_err("unsafe borrowed default must refuse");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(external_documents(&d.w), before);
+    let mut repaired = d.stored(Table::DatabaseTemplates, &template);
+    repaired["values"]["status"] = json!("X");
+    external_raw(&d.w, Table::DatabaseTemplates, template.as_str().unwrap(), repaired);
+    let added = d.call("databases:rowsAdd", json!({"template":"Legacy","rows":[{"text":"fresh\0"}]}));
+    assert_eq!(d.row(&added["ids"][0])["values"]["status"], "X");
+    assert_eq!(d.row(&added["ids"][0])["values"]["text"], "fresh");
+}

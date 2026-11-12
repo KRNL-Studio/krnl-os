@@ -662,6 +662,9 @@ fn change(
     undo_database_id: &str,
     undo: bool,
 ) -> AppResult<()> {
+    if let Some(before) = before {
+        krnl_store::validate_borrowed_json(before)?;
+    }
     let mut doc = json!({
         "workspaceId": me["workspaceId"],
         "databaseId": database_id,
@@ -912,6 +915,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     let expanded = resolve_template_values(&preset_values, me, now_ms());
     let defaults =
         validate_values(&props_value, &Value::Object(preset_relations(ctx, w, me, props, &spread(&expanded))?))?;
+    krnl_store::validate_borrowed_json(&defaults)?;
     let defaults = defaults.as_object().cloned().unwrap_or_default();
     let mut inputs: Vec<Map<String, Value>> = Vec::new();
     for input in rows {
@@ -952,6 +956,7 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     let mut staged: Vec<String> = Vec::new();
     let mut fresh: Vec<String> = Vec::new();
     let mut changes: Vec<Value> = Vec::new();
+    let mut recorded_cells = HashSet::new();
     let mut ids: Vec<String> = Vec::new();
     let mut originals: HashMap<String, Map<String, Value>> = HashMap::new();
     let now = js_number(now_ms());
@@ -1009,6 +1014,11 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         let had = values_of(&row);
         for (pid, after) in &input {
             if !is_fresh && stable_serialize(had.get(pid).unwrap_or(&Value::Null)) != stable_serialize(after) {
+                // Only the first before is borrowed. Later values were staged from fresh input
+                // in this request and follow storedJson when the history batch is inserted.
+                if recorded_cells.insert((id.clone(), pid.clone())) {
+                    krnl_store::validate_borrowed_json(had.get(pid).unwrap_or(&Value::Null))?;
+                }
                 changes.push(json!({
                     "workspaceId": me["workspaceId"], "databaseId": database_id, "rowId": id, "propertyId": pid,
                     "before": had.get(pid).cloned().unwrap_or(Value::Null), "after": after, "by": actor_id, "at": now,
@@ -1639,6 +1649,7 @@ pub(crate) fn convert_property_for(
         {
             return Err(fail("conflict", "Another conversion is in progress"));
         }
+        krnl_store::validate_borrowed_json(conversion)?;
     } else if cursor.as_deref().is_some_and(|c| !c.is_empty()) {
         return Err(fail("conflict", "Conversion has not started"));
     }
@@ -1653,6 +1664,10 @@ pub(crate) fn convert_property_for(
     let single = json!({ "properties": [property] });
     for row in &converted {
         let before = values_of(row).get(&old_id).cloned().unwrap_or(Value::Null);
+        // Computed answers are fresh results; ordinary cell values came from stored rows.
+        if !computed(field(&old, "type")) {
+            krnl_store::validate_borrowed_json(&before)?;
+        }
         let mut after = Value::Null;
         if computed(field(&property, "type")) {
             after = Value::Null;

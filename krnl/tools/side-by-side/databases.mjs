@@ -5,8 +5,8 @@
    Every call that would make a batch id of its own is given one, since a random id differs on each
    side. A row's cells are written with their keys in alphabetical order: the core keeps an object's
    keys sorted, so a multi-cell edit is recorded in key order (see databases.rs), and these edits are
-   written so both orders are the same. Templates are left out: the core has no databaseTemplates
-   table yet. setup.mjs makes the projects used here. */
+   written so both orders are the same. Templates are covered by databaseTemplates.mjs.
+   setup.mjs makes the projects used here. */
 
 import { by, m, missing, NO_FOLDER, NO_PROJECT, q, signIn } from './lib.mjs';
 
@@ -237,4 +237,15 @@ function others() {
   ];
 }
 
-export default [...making(), ...finding(), ...editing(), ...views(), ...schema(), ...pages(), ...others()];
+// Fresh staged text is cleaned when rows/history are stored, including a repeated existing key.
+function stagedText() {
+  return [
+    m('databases:create', (s) => ({ workspaceId: s.ws, name: 'Staged text', properties: [leads[0], leads[3]] }), 'stagingDb'),
+    m('databases:rowsAdd', (s) => ({ databaseId: s.stagingDb, batchId: 'staging-create', rows: [{ title: 'Same', text: 'old' }] }), 'stagingRows'),
+    m('databases:rowsAdd', (s) => ({ databaseId: s.stagingDb, batchId: 'staging-fresh', keyProperty: 'title', rows: [{ title: 'Same', text: 'new\0' }, { title: 'Same', text: 'final' }] })),
+    q('databases:row', (s) => ({ databaseId: s.stagingDb, rowId: s.stagingRows.ids[0] })),
+    q('databases:history', (s) => ({ databaseId: s.stagingDb, rowId: s.stagingRows.ids[0] })),
+  ];
+}
+
+export default [...making(), ...finding(), ...editing(), ...views(), ...schema(), ...pages(), ...others(), ...stagedText()];

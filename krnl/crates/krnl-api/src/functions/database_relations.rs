@@ -331,6 +331,9 @@ fn record(
     undo_database_id: Option<&Value>,
     derived: bool,
 ) -> AppResult<()> {
+    if let Some(before) = before {
+        krnl_store::validate_borrowed_json(before)?;
+    }
     let change = json!({
         "workspaceId": me.get("workspaceId"),
         "databaseId": field(row, "databaseId"),
