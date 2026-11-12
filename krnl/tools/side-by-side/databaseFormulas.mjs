@@ -88,7 +88,7 @@ export default [
       expression: 'prop("Notes") + "\\u0000!"', resultType: 'text',
     } } },
   ] }), 'formulaFreshDb')),
-  owner(m('databases:rowsAdd', (s) => ({ databaseId: s.formulaFreshDb, rows: [{ title: 'Fresh', notes: 'A' }] }),
+  owner(m('databases:rowsAdd', (s) => ({ databaseId: s.formulaFreshDb, batchId: 'fresh-formula-rows', rows: [{ title: 'Fresh', notes: 'A' }] }),
     'formulaFreshRows', (v) => v.ids)),
   owner(m('databases:saveView', (s) => ({ databaseId: s.formulaFreshDb, name: 'Computed', type: 'table',
     config: { sorts: [{ propertyId: 'calc', direction: 'asc' }] } }), 'formulaFreshView')),
