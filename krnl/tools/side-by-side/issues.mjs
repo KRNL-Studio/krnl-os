@@ -1,5 +1,6 @@
 /* issues: making and changing them, sub-issues, assignees, earlier descriptions, "Done when" ticks,
-   the board and triage, with the refusals. setup.mjs makes i1 and, in the other workspace, far. */
+   the board and triage, with the refusals. setup.mjs makes i1 and, in the other workspace, far.
+   Raw legacy NUL fixtures are Rust-only: hosted JSONB cannot hold them. Fresh text still uses hosted cleanup. */
 
 import { by, idOf, m, NO_FOLDER, NO_ISSUE, NO_PROJECT, q, signIn } from './lib.mjs';
 
@@ -16,6 +17,14 @@ function basics() {
     q('issues:list', (s) => ({ projectId: s.project, closedLimit: 200 })),
     q('issues:get', (s) => ({ issueId: s.i1 })),
     q('issues:activity', (s) => ({ issueId: s.i1, paginationOpts: { cursor: null, numItems: 50 } })),
+    // Fresh description cleanup, captured clean history and literal escape text.
+    m('issues:create', (s) => ({ projectId: s.project, title: 'Fresh history', description: 'A\0B' }), 'freshHistory', idOf),
+    m('issues:update', (s) => ({ issueId: s.freshHistory, description: 'C\0D', descriptionRevision: 0 })),
+    q('issues:get', (s) => ({ issueId: s.freshHistory })),
+    q('issues:descriptionHistory', (s) => ({ issueId: s.freshHistory })),
+    m('issues:update', (s) => ({ issueId: s.freshHistory, description: String.raw`literal\u0000` })),
+    q('issues:get', (s) => ({ issueId: s.freshHistory })),
+    q('issues:descriptionHistory', (s) => ({ issueId: s.freshHistory })),
     // A well-formed id from another database.
     m('issues:update', () => ({ issueId: 'k17fnzcp53v1ngh3aq3nt2qbqdeh0bw1', status: 'done' })),
   ];

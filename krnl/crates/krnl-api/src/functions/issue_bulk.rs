@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, nullable, optional, required};
-use super::issues::{runs_to_start, status_arg, tell_all, update_issue_told, Finished, Given, Told, UpdateIssueArgs};
+use super::issues::{
+    runs_to_start, status_arg, tell_all, update_issue_told_checked, Finished, Given, Told, UpdateIssueArgs,
+};
 use super::js::{js_number, js_trim, truthy};
 use super::prosemirror::{take_rows, unique_row};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
@@ -262,7 +264,7 @@ pub(crate) struct Updated {
 pub(crate) fn update_many_for(ctx: &Ctx, w: &Write, me: &Doc, change: BulkUpdate) -> AppResult<Updated> {
     let mut told = Told::default();
     let ids = ids_of(&change.issue_ids)?;
-    let mut done = change_issues(ctx, w, me, &change, &ids, &mut told)?;
+    let mut done = change_issues(ctx, w, me, &change, &ids, &mut told, false)?;
     if change.runs.is_some_and(|runs| runs_to_start(me, &told) as f64 > runs) {
         return Err(AppError::app(
             "conflict",
@@ -284,6 +286,7 @@ fn change_issues(
     change: &BulkUpdate,
     ids: &[String],
     told: &mut Told,
+    scheduled: bool,
 ) -> AppResult<Updated> {
     nothing_to_change(change)?;
     let add = change.add_labels.as_deref().unwrap_or_default();
@@ -316,7 +319,20 @@ fn change_issues(
                 a.labels = Some(all.filter(|l| !off.contains(&js_trim(l).to_lowercase())).collect());
             }
         }
-        if let Err(e) = update_issue_told(ctx, w, me, &a, false, None, Some(&mut *told)) {
+        let check = |issue: &Doc, patch: &Doc| {
+            if scheduled && patch.contains_key("labels") {
+                // Job strings are fresh input and keep hosted cleanup. Refuse only where
+                // a removal can select the clean alias of an old label (or an old raw selector).
+                for label in Fields::of(issue).labels.into_iter().filter(|l| l.contains('\0')) {
+                    let clean = label.replace('\0', "");
+                    if off.contains(&js_trim(&label).to_lowercase()) || off.contains(&js_trim(&clean).to_lowercase()) {
+                        krnl_store::validate_borrowed_json(&json!(label))?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = update_issue_told_checked(ctx, w, me, &a, told, check) {
             skipped.push(Skip { issue_id: issue_id.clone(), reason: reason(e)? });
             continue;
         }
@@ -443,7 +459,18 @@ fn restore_issues(ctx: &Ctx, w: &Write, me: &Doc, items: &[UndoItem], told: &mut
                 Field::Labels => back.labels = Some(before.labels.clone()),
             }
         }
-        match update_issue_told(ctx, w, me, &back, false, None, Some(&mut *told)) {
+        let borrowed = before.to_json();
+        let check = |_: &Doc, patch: &Doc| {
+            // Only before fields actually written are consumed. Unchanged labels and
+            // fields normalised to a no-op must not reject an otherwise safe Undo.
+            for (field, value) in borrowed.as_object().expect("the before fields are an object") {
+                if patch.contains_key(field) {
+                    krnl_store::validate_borrowed_json(value)?;
+                }
+            }
+            Ok(())
+        };
+        match update_issue_told_checked(ctx, w, me, &back, told, check) {
             Ok(()) => restored += 1,
             Err(e) => skipped.push(Skip { issue_id: item.issue_id.clone(), reason: reason(e)? }),
         }
@@ -700,7 +727,7 @@ fn work(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     if updating {
         let change = args::<JobChange>(job.get("change").cloned().unwrap_or(json!({})))?.into_bulk();
         let ids: Vec<String> = serde_json::from_value(piece["issueIds"].clone())?;
-        let done = change_issues(&ctx, w, &me, &change, &ids, &mut told)?;
+        let done = change_issues(&ctx, w, &me, &change, &ids, &mut told, true)?;
         w.patch(
             Table::IssueBulkPieces,
             piece_id,

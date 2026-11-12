@@ -1,7 +1,8 @@
 /* issueBulk: changing many issues at once and Undo (KOB-52), with the refusals, background jobs (KOB-153) and moving
    issues to another project. setup.mjs makes far, in the other workspace, which is skipped as one the person cannot
    edit here. Parents go last, so a parent closes together with its sub-issue. A job's progress is its starter's
-   alone. A sub-issue that moves leaves its parent. */
+   alone. A sub-issue that moves leaves its parent. Raw legacy NUL fixtures are Rust-only because hosted JSONB cannot
+   hold them; the fresh controls below keep the synchronous/scheduled selector difference. */
 
 import { by, idOf, jobs, m, q } from './lib.mjs';
 
@@ -59,6 +60,21 @@ export default [
   q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkUndoJob })),
   m('issueBulk:start', (s) => ({ workspaceId: s.ws, issueIds: [s.b1, s.b2] })),
   by('bea', q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.bulkJob }))),
+
+  // A raw fresh selector misses synchronously, but job persistence cleans it before scheduled work.
+  m('issues:create', (s) => ({ projectId: s.bulk, title: 'Fresh label handoff', labels: ['x', String.raw`literal\u0000`] }), 'freshBulkLabels', idOf),
+  update((s) => ({ issueIds: [s.freshBulkLabels], removeLabels: ['x\0'] })),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
+  m('issueBulk:start', (s) => ({ workspaceId: s.ws, issueIds: [s.freshBulkLabels], removeLabels: ['x\0'], addLabels: ['Y\0'] }), 'freshBulkJob'),
+  jobs(),
+  q('issueBulk:job', (s) => ({ workspaceId: s.ws, jobId: s.freshBulkJob })),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
+  m('issueBulk:undoJob', (s) => ({ workspaceId: s.ws, jobId: s.freshBulkJob }), 'freshBulkUndo'),
+  jobs(),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
+  update((s) => ({ issueIds: [s.freshBulkLabels], removeLabels: [String.raw`literal\u0000`] }), 'freshLiteralUndo', (v) => v.undo),
+  undo((s) => s.freshLiteralUndo),
+  q('issues:get', (s) => ({ issueId: s.freshBulkLabels })),
 
   // Moving issues: each once, with a new key there; one from another workspace is skipped.
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Elsewhere' }), 'elsewhere'),

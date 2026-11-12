@@ -917,10 +917,9 @@ fn keep_description(w: &Write, issue: &Doc) -> AppResult<()> {
     let issue_id = str_of(issue, "_id");
     let author = opt_str(issue, "descriptionBy").unwrap_or_else(|| str_of(issue, "creatorId"));
     let revision = issue.get("descriptionRevision").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0));
-    w.insert(
-        Table::IssueDescriptions,
-        fields(json!({ "authorId": author, "description": description, "issueId": issue_id, "revision": revision })),
-    )?;
+    let capture = json!({ "authorId": author, "description": description, "issueId": issue_id, "revision": revision });
+    krnl_store::validate_borrowed_json(&capture)?;
+    w.insert(Table::IssueDescriptions, fields(capture))?;
     let kept = walk_for_change(w, &descriptions_of(issue_id)?, Order::Desc, DESCRIPTIONS_KEPT + 5, |_| true)?;
     for old in kept.iter().skip(DESCRIPTIONS_KEPT) {
         w.delete(Table::IssueDescriptions, str_of(old, "_id"))?;
@@ -1567,6 +1566,37 @@ pub(crate) fn update_issue_told(
     status_note: Option<String>,
     told: Option<&mut Told>,
 ) -> AppResult<()> {
+    update_issue_told_inner(ctx, w, me, a, from_queue, status_note, IssueEffects { told, check: None })
+}
+
+/// Bulk handoffs check consumed old values after the ordinary issue refusals, at the write.
+pub(crate) fn update_issue_told_checked(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &UpdateIssueArgs,
+    told: &mut Told,
+    check: impl Fn(&Doc, &Doc) -> AppResult<()>,
+) -> AppResult<()> {
+    update_issue_told_inner(ctx, w, me, a, false, None, IssueEffects { told: Some(told), check: Some(&check) })
+}
+
+type IssueWriteCheck<'a> = &'a dyn Fn(&Doc, &Doc) -> AppResult<()>;
+
+struct IssueEffects<'a> {
+    told: Option<&'a mut Told>,
+    check: Option<IssueWriteCheck<'a>>,
+}
+
+fn update_issue_told_inner(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    a: &UpdateIssueArgs,
+    from_queue: bool,
+    status_note: Option<String>,
+    effects: IssueEffects<'_>,
+) -> AppResult<()> {
     let to_status = a.status.as_deref().map(status_arg).transpose()?;
     let found = w.get(Table::Issues, &a.issue_id)?.filter(|i| str_of(i, "workspaceId") == str_of(me, "workspaceId"));
     let issue = found.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
@@ -1748,6 +1778,9 @@ pub(crate) fn update_issue_told(
             patch.insert("claim".into(), Value::Null);
         }
     }
+    if let Some(check) = effects.check {
+        check(&issue, &patch)?;
+    }
     w.patch(Table::Issues, issue_id, patch)?;
     for c in &changes {
         add_activity(w, issue_id, me_id, "change", c)?;
@@ -1766,7 +1799,7 @@ pub(crate) fn update_issue_told(
     }
     // TS: hub/convex/issues.ts:799
     let updated = w.get(Table::Issues, issue_id)?.expect("the patched issue exists");
-    if let Some(told) = told {
+    if let Some(told) = effects.told {
         if let Some(assignee) = new_assignee {
             told.assigned.push(Given { assignee, issue: updated.clone(), key: key.clone() });
         }
