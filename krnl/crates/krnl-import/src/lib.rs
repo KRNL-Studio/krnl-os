@@ -1063,3 +1063,17 @@ impl fmt::Display for Report {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod database_import_exclusions {
+    use super::*;
+    #[test]
+    fn database_imports_never_come_from_an_export() {
+        for table in [Table::DatabaseImports, Table::DatabaseImportChunks] {
+            assert!(!carried(table));
+            assert!(table.is_local());
+            assert!(table_of(table.name()).unwrap_err().to_string().contains("device-local"));
+            assert!(place(table.name(), &Map::new()).is_err());
+        }
+    }
+}

@@ -47,6 +47,8 @@ tables! {
     DatabaseComments = 10114 => "databaseComments",
     DatabaseConfirmations = 10115 => "databaseConfirmations",
     DatabaseForms = 10131 => "databaseForms",
+    DatabaseImportChunks = 10251 => "databaseImportChunks",
+    DatabaseImports = 10250 => "databaseImports",
     DatabaseRelationEdges = 10120 => "databaseRelationEdges",
     DatabaseRows = 10111 => "databaseRows",
     DatabaseTemplates = 10130 => "databaseTemplates",
@@ -109,6 +111,7 @@ impl Table {
             Table::ScheduledFunctions
                 | Table::BoardMedia
                 | Table::BoardOps
+                | Table::DatabaseImportChunks
                 | Table::DatabaseRelationEdges
                 | Table::DeviceSignIns
                 | Table::ErrorDigests
@@ -130,7 +133,10 @@ impl Table {
     /// a copy on a second device would run each of them twice. Who this device signs in as is its
     /// own choice too: a row from another device must never change it.
     pub fn is_local(self) -> bool {
-        matches!(self, Table::ScheduledFunctions | Table::DeviceSignIns)
+        matches!(
+            self,
+            Table::ScheduledFunctions | Table::DatabaseImportChunks | Table::DatabaseImports | Table::DeviceSignIns
+        )
     }
 
     pub fn number(self) -> u32 {

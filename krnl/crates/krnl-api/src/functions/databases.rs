@@ -257,7 +257,7 @@ fn property_arg(p: &Value) -> AppResult<()> {
     Ok(())
 }
 
-fn properties_arg(properties: &Value) -> AppResult<()> {
+pub(crate) fn properties_arg(properties: &Value) -> AppResult<()> {
     let Some(items) = properties.as_array() else {
         return Err(AppError::BadArgs(format!("properties must be an array, not {properties}")));
     };

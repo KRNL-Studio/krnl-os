@@ -90,6 +90,7 @@ impl Scope {
             // The log of what this device deleted for good, and the job carrying each deletion on. The
             // rows a deletion removes travel as deletes of their own; whether the log travels too waits
             // for sync to decide who may delete what on another device (KOB-183).
+            Table::DatabaseImportChunks | Table::DatabaseImports => None,
             Table::Deletions => None,
             // Like deletion jobs, these carry local scheduled work; their issue changes travel.
             // TS: hub/convex/issueBulk.ts:234-255
