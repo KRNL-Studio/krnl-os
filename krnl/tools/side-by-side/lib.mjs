@@ -283,6 +283,14 @@ export function answerOf(result, name, path) {
     const cursor = conversionCursor(result.value?.cursor, name);
     if (cursor !== undefined) out.value.cursor = cursor;
   }
+  // These endpoints return an import job stamped by this backend's clock. Do not normalise
+  // similarly named caller cells, nested values, malformed fields or error answers.
+  if ((path === 'databaseImports:get' || path === 'databaseImports:latest') && result.status === 'success'
+      && out.value && typeof out.value === 'object' && !Array.isArray(out.value)) {
+    for (const key of ['startedAt', 'finishedAt']) {
+      if (typeof out.value[key] === 'number' && Number.isFinite(out.value[key])) out.value[key] = '<time>';
+    }
+  }
   if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
   // workspaces:get sorts the sidebar's folders by `order` alone (workspaces.ts:41), so two projects'
   // folders with the same order stay in their projects' raw id order, random in today's backend. Those
