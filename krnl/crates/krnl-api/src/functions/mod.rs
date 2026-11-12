@@ -37,9 +37,11 @@ pub(crate) mod client_errors;
 mod colors;
 mod database_agent;
 mod database_computed;
+mod database_export;
 mod database_form_limits;
 mod database_forms;
 mod database_formula;
+mod database_formulas;
 mod database_move_in;
 mod database_pages;
 mod database_query;
@@ -168,7 +170,9 @@ const MODULES: &[Functions] = &[
     boards::FUNCTIONS,
     channels::FUNCTIONS,
     chat::FUNCTIONS,
+    database_export::FUNCTIONS,
     database_forms::FUNCTIONS,
+    database_formulas::FUNCTIONS,
     database_pages::FUNCTIONS,
     database_relations::FUNCTIONS,
     database_templates::FUNCTIONS,
