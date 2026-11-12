@@ -49,6 +49,9 @@ pub(crate) fn duplicate_rows_for(
                 }
             }
         }
+        // These cells came from storage; add_for treats explicit values as fresh input.
+        let values = Value::Object(values);
+        krnl_store::validate_borrowed_json(&values)?;
         let added = add_for(
             ctx,
             w,
