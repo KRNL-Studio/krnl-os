@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_docs::revisions::RevisionKind;
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{validate_borrowed_json, Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -190,7 +190,9 @@ fn copy_body(
     source: &str,
     target: &str,
 ) -> AppResult<(String, HashMap<String, String>)> {
-    let mut content = live_document(w, source)?.doc.to_json_string();
+    let live = live_document(w, source)?;
+    validate_borrowed_json(&live.doc.to_json())?;
+    let mut content = live.doc.to_json_string();
     let mut copied = HashMap::new();
     let range = Index::get(Table::DocMedia, "by_docId")?.eq("docId", source);
     let (files, truncated) = take_visible(
@@ -205,7 +207,11 @@ fn copy_body(
     }
     for file in files {
         let file = file.into_inner();
+        validate_borrowed_json(&Value::Object(file.clone()))?;
         let old = str_of(&file, "storageId");
+        if let Some(stored) = w.get(Table::Storage, old)? {
+            validate_borrowed_json(&Value::Object(stored))?;
+        }
         let storage_id =
             copy_stored_file(w, ctx.app, old, str_of(me, "workspaceId"), str_of(me, "_id"), Limits::default())
                 .map_err(crate::rpc::app_error)?;
@@ -502,17 +508,20 @@ pub(crate) fn duplicate_template_for(
     if rows.len() >= 100 {
         return Err(AppError::app("bad_request", "Use at most 100 templates"));
     }
+    // A duplicate borrows old JSON; ordinary new-write cleanup must not activate it.
+    validate_borrowed_json(&Value::Object(source.clone()))?;
+    let values = source.get("values").unwrap_or(&Value::Null);
     let prefix = js_slice(str_of(source, "name"), 85);
     let mut name = format!("{prefix} copy");
     let mut i = 2;
-    while rows.iter().any(|r| r["name"] == name) {
+    while rows.iter().any(|r| r.get("name").and_then(Value::as_str) == Some(name.as_str())) {
         name = format!("{prefix} copy {i}");
         i += 1;
     }
     let id = w.insert(
         Table::DatabaseTemplates,
         fields(json!({
-            "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "values": source["values"],
+            "workspaceId": me["workspaceId"], "databaseId": database_id, "name": name, "values": values,
             "order": rows.len()
         })),
     )?;
@@ -524,6 +533,7 @@ pub(crate) fn duplicate_template_for(
         }));
         for key in ["projectId", "folderId"] {
             if let Some(v) = doc.get(key) {
+                validate_borrowed_json(v)?;
                 page.insert(key.into(), v.clone());
             }
         }
@@ -534,7 +544,7 @@ pub(crate) fn duplicate_template_for(
         w.patch(
             Table::DatabaseTemplates,
             &id,
-            fields(json!({ "values": copy_file_values(properties(database), &source["values"], &copied) })),
+            fields(json!({ "values": copy_file_values(properties(database), values, &copied) })),
         )?;
     }
     Ok(id)

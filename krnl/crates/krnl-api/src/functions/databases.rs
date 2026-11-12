@@ -1749,6 +1749,8 @@ fn cancel_conversion(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 pub(crate) fn cancel_conversion_for(w: &Write, database: &Value) -> AppResult<()> {
     let Some(conversion) = database.get("conversion").filter(|c| truthy(Some(c))) else { return Ok(()) };
     let database_id = id_of(database);
+    // This id came from persisted state, not a new application value.
+    krnl_store::validate_borrowed_json(field(conversion, "batchId"))?;
     patch(w, Table::Databases, &database_id, json!({ "conversion": null }))?;
     crate::scheduler::run_after(
         w,
@@ -1775,6 +1777,8 @@ struct DiscardArgs {
 fn discard_conversion(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     let DiscardArgs { database_id, batch_id, rows, cursor } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
+    // Also protect old persisted jobs, including their rows-phase continuations.
+    krnl_store::validate_borrowed_json(&json!({ "batchId": batch_id, "cursor": cursor }))?;
     let next = |rows: bool, cursor: &str| {
         crate::scheduler::run_after(
             w,
@@ -2092,6 +2096,9 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             conflicts += 1;
             continue;
         }
+        // A borrowed old snapshot must not pass through new-write string cleanup.
+        // Keep this after eligibility checks, and before every cell or hierarchy handoff.
+        krnl_store::validate_borrowed_json(&c_before)?;
         match property_id.as_str() {
             "__created" => {
                 if !archived {

@@ -33,7 +33,7 @@ use anyhow::{bail, Context, Result};
 use krnl_core::{Clock, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
 
-pub use docs::{validate_moved, Doc, Order, Page, Tracked};
+pub use docs::{validate_borrowed_json, validate_moved, Doc, Order, Page, Tracked};
 pub use index::{Cursor, Index, IndexRange};
 pub use ops::{Op, TOMBSTONE};
 pub use rusqlite;

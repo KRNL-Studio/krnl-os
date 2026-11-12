@@ -1101,3 +1101,167 @@ fn legacy_boundary_deferred_page_source_keeps_edge_until_repair() {
     assert!(still_kept(&w).is_empty());
     assert!(w.app.store.read(|r| r.get(Table::DatabaseRelationEdges, &edge)).unwrap().is_some());
 }
+
+fn external_foreign_ops(w: &World, ids: [&str; 5]) -> Vec<String> {
+    w.app
+        .store
+        .read(|r| {
+            let mut s = r
+                .conn()
+                .prepare("select seq,hlc,tbl,id,field,value from ops where id in (?1,?2,?3,?4,?5) order by seq")?;
+            let rows = s.query_map(ids, |row| {
+                let values = (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                );
+                Ok(serde_json::to_string(&values).unwrap())
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+fn external_provenance_foreign_stamped_edges_do_not_quarantine_move_or_delete_with_b_family(tainted: bool) {
+    let w = World::new("external-foreign-edge");
+    let foreign = w.ok(&w.owner, "workspaces:create", json!({"name":"Foreign A"}));
+    let db = kept_database(&w, &w.ws, None);
+    let source = new_id(Table::DatabaseRows);
+    let target = new_id(Table::DatabaseRows);
+    let owned = new_id(Table::DatabaseRelationEdges);
+    let alien = new_id(Table::DatabaseRelationEdges);
+    for (row, values) in [(&source, json!({"rel":[target]})), (&target, json!({}))] {
+        kept(&w, "databaseRows", row, 2.0, json!({"workspaceId":w.ws,"databaseId":db,"values":values}));
+    }
+    kept(
+        &w,
+        "databaseRelationEdges",
+        &owned,
+        3.0,
+        json!({"databaseId":db,"sourceId":source,"targetId":target,"propertyId":"rel"}),
+    );
+    // A's live source and target belong to A; only the old edge names the later B database.
+    let a_db = w.put(Table::Databases, json!({"workspaceId":foreign,"name":"A","properties":[]}));
+    let a_target = w.put(Table::DatabaseRows, json!({"workspaceId":foreign,"databaseId":a_db,"values":{}}));
+    let a_source =
+        w.put(Table::DatabaseRows, json!({"workspaceId":foreign,"databaseId":a_db,"values":{"rel":[a_target]}}));
+    kept(
+        &w,
+        "databaseRelationEdges",
+        &alien,
+        5.0,
+        json!({"databaseId":db,"sourceId":a_source,"targetId":a_target,"propertyId":if tainted {"rel\0"}else{"rel"}}),
+    );
+    let stale_alien = new_id(Table::DatabaseRelationEdges);
+    kept(
+        &w,
+        "databaseRelationEdges",
+        &stale_alien,
+        6.0,
+        json!({"databaseId":db,"sourceId":a_source,"targetId":a_target,"propertyId":"stale"}),
+    );
+    w.app.store.write(|tx| {
+        tx.conn().execute("update importedRows set workspaceId=?2 where id in (?1,?3)",params![alien,foreign.as_str().unwrap(),stale_alien])?;
+        tx.conn().execute("insert into importedFiles(id,workspaceId,contentType,size,sha256,content) values('foreign-file',?1,'text/plain',3,'fixture',x'610062')",params![foreign.as_str().unwrap()])?;
+        let text:String=tx.conn().query_row("select doc from importedRows where id=?1",[&db],|r|r.get(0))?;
+        let mut fields:serde_json::Map<String,Value>=serde_json::from_str(&text)?;
+        fields.insert("properties".into(),json!([{"id":"clock","name":"Clock","type":"formula","settings":{"formula":{"expression":"dateAdd(now(), 1, \"days\")","resultType":"date","bindings":{}}}}]));
+        fields.insert("storedComputed".into(),json!(["clock"]));
+        tx.insert_moved(Table::Databases,&db,1.0,fields)?;
+        tx.conn().execute("update importedRows set tbl=?2,doc='{}' where id=?1",params![db,super::TIME_REFRESH])?;
+        Ok(())
+    }).unwrap();
+    let foreign_before: Vec<_> = raw_kept(&w).into_iter().filter(|r| r.4 == foreign.as_str().unwrap()).collect();
+    let files = raw_files(&w);
+    let foreign_ids = [alien.as_str(), stale_alien.as_str(), a_source.as_str(), a_target.as_str(), a_db.as_str()];
+    let foreign_ops = external_foreign_ops(&w, foreign_ids);
+    let a_rows = w
+        .app
+        .store
+        .read(|r| {
+            Ok((
+                r.get(Table::Databases, &a_db)?,
+                r.get(Table::DatabaseRows, &a_source)?,
+                r.get(Table::DatabaseRows, &a_target)?,
+            ))
+        })
+        .unwrap();
+    for _ in 0..2 {
+        run(&w, json!({}));
+        assert_eq!(raw_kept(&w), foreign_before, "neither matching nor stale foreign edges may move or be deleted");
+        assert_eq!(raw_files(&w), files);
+        assert_eq!(external_foreign_ops(&w, foreign_ids), foreign_ops);
+    }
+    assert!(
+        w.app.store.read(|r| r.get(Table::DatabaseRows, &source)).unwrap().is_some(),
+        "foreign taint stalled healthy B"
+    );
+    assert!(w.app.store.read(|r| r.get(Table::DatabaseRelationEdges, &owned)).unwrap().is_some());
+    assert!(w.app.store.read(|r| r.get(Table::DatabaseRelationEdges, &alien)).unwrap().is_none());
+    assert!(w.app.store.read(|r| r.get(Table::DatabaseRelationEdges, &stale_alien)).unwrap().is_none());
+    assert_eq!(raw_kept(&w), foreign_before, "foreign edges and rows must not move or be called stale");
+    assert_eq!(raw_files(&w), files);
+    assert_eq!(external_foreign_ops(&w, foreign_ids), foreign_ops);
+    assert_eq!(
+        w.app
+            .store
+            .read(|r| Ok((
+                r.get(Table::Databases, &a_db)?,
+                r.get(Table::DatabaseRows, &a_source)?,
+                r.get(Table::DatabaseRows, &a_target)?
+            )))
+            .unwrap(),
+        a_rows
+    );
+    let database = w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().unwrap();
+    let at = database.get("timeRefreshAt").expect("B clock must progress");
+    let jobs = w
+        .app
+        .store
+        .read(|r| {
+            let mut s = r.conn().prepare("select doc from _scheduled_functions")?;
+            let rows = s.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert!(jobs.iter().map(|s| serde_json::from_str::<Value>(s).unwrap()).any(|j| j["name"]
+        == "databases:refreshTimeFormulas"
+        && j["args"][0]["databaseId"] == db
+        && j["args"][0]["at"] == *at
+        && j["state"]["kind"] == "pending"));
+}
+
+#[test]
+fn external_provenance_foreign_tainted_edge_progress() {
+    external_provenance_foreign_stamped_edges_do_not_quarantine_move_or_delete_with_b_family(true);
+}
+#[test]
+fn external_provenance_foreign_clean_edge_stays_foreign() {
+    external_provenance_foreign_stamped_edges_do_not_quarantine_move_or_delete_with_b_family(false);
+}
+
+#[test]
+fn external_provenance_owned_tainted_edge_quarantines_family_control() {
+    let w = World::new("external-owned-edge");
+    let db = kept_database(&w, &w.ws, None);
+    let row = new_id(Table::DatabaseRows);
+    let edge = new_id(Table::DatabaseRelationEdges);
+    kept(&w, "databaseRows", &row, 2.0, json!({"workspaceId":w.ws,"databaseId":db,"values":{}}));
+    kept(
+        &w,
+        "databaseRelationEdges",
+        &edge,
+        3.0,
+        json!({"databaseId":db,"sourceId":row,"targetId":row,"propertyId":"rel\0"}),
+    );
+    let before = raw_kept(&w);
+    let ops = w.app.store.ops_since(0, 10000).unwrap();
+    for _ in 0..2 {
+        run(&w, json!({}));
+    }
+    assert_eq!(raw_kept(&w), before);
+    assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), ops);
+}
