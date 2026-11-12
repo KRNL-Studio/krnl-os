@@ -321,3 +321,96 @@ fn legacy_description_fresh_strings_keep_hosted_cleanup_and_clean_history_prunes
     w.ok(&w.owner, "issues:update", json!({"issueId":id,"description":r"literal\u0000"}));
     assert_eq!(w.app.store.read(|r| r.get(Table::Issues, id)).unwrap().unwrap()["description"], r"literal\u0000");
 }
+
+fn single_label_fixture(name: &str, label: &str) -> (World, String, String, Identity) {
+    let (w, project, priya, _) = vale(name);
+    let made = w.ok(&w.owner, "issues:create", json!({"projectId":project,"title":"Legacy labels"}));
+    let id = made["id"].as_str().unwrap().to_owned();
+    legacy_patch(&w.app.store, krnl_core::Table::Issues, &id, json!({"labels":[label,"x"]}));
+    (w, project, id, priya)
+}
+
+// IssueDetail.tsx:230 sends the retained raw labels plus the newly entered label.
+#[test]
+fn legacy_single_labels_uppercase_editor_payload_refuses_without_aliasing() {
+    let (w, _, id, _) = single_label_fixture("single-label-uppercase", "X\0");
+    let before = issue_snapshot(&w.app.store, true);
+    let result = w.call(&w.owner, "issues:update", json!({"issueId":id,"labels":["X\0","x","new"]}));
+    let error = result.expect_err("the editor must not turn the retained X+NUL into a second clean x");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+}
+
+#[test]
+fn legacy_single_labels_whitespace_editor_payload_refuses_and_rolls_back_earlier_writes() {
+    use krnl_core::Table;
+    let (w, project, id, _) = single_label_fixture("single-label-whitespace", " x\0 ");
+    let good = w.ok(&w.owner, "issues:create", json!({"projectId":project,"title":"Before"}));
+    let args = json!({"issueId":id,"labels":[" x\0 ","x","new"]});
+    let before = issue_snapshot(&w.app.store, true);
+    let error = w.call(&w.owner, "issues:update", args.clone()).expect_err("trimming a retained old label must refuse");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+    let super::Run::Mutation(update) = super::find("issues:update", "mutation").unwrap() else { panic!() };
+    let ctx = crate::rpc::Ctx::new(&w.app, &w.owner);
+    let result = w.app.store.write(|tx| {
+        update(&ctx, tx, json!({"issueId":good["id"],"title":"Staged","priority":2}))?;
+        assert_eq!(tx.get(Table::Issues, good["id"].as_str().unwrap())?.unwrap()["title"], "Staged");
+        assert!(tx.count(Table::IssueActivity, &[("issueId", good["id"].clone())])? > 1);
+        update(&ctx, tx, args)?;
+        Ok(())
+    });
+    let error = result.expect_err("the unsafe editor write must roll back the earlier actual update");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+}
+
+#[test]
+fn legacy_single_labels_keep_canonical_refusal_order_and_non_label_edits() {
+    use krnl_core::{AppError, Table};
+    let (w, project, id, priya) = single_label_fixture("single-label-order", "X\0");
+    let before = issue_snapshot(&w.app.store, true);
+    assert!(w
+        .refused(&w.owner, "issues:update", json!({"issueId":id,"labels":["X\0","x","new"],"priority":99}))
+        .contains("priority must be a whole number"));
+    assert!(w
+        .refused(&w.owner, "issues:update", json!({"issueId":id,"labels":["X\0","x","a".repeat(31)]}))
+        .contains("Labels can be at most 30 characters"));
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+    w.patch(Table::Issues, &id, json!({"workQueue":{"state":"queued"}}));
+    let before = issue_snapshot(&w.app.store, true);
+    assert_eq!(
+        w.refused(&w.owner, "issues:update", json!({"issueId":id,"labels":["X\0","x","new"],"status":"in_progress"})),
+        "Use Work queue to claim, review or cancel this issue"
+    );
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+    w.patch(Table::Issues, &id, json!({"workQueue":null}));
+    let shut = w.ok(&w.owner, "folders:create", json!({"projectId":project,"name":"Private"}));
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":shut,"members":[w.me]}));
+    w.patch(Table::Issues, &id, json!({"folderId":shut}));
+    let before = issue_snapshot(&w.app.store, true);
+    assert!(matches!(
+        w.call(&priya, "issues:update", json!({"issueId":id,"labels":["X\0","x","new"]})),
+        Err(AppError::App { code: "not_found" | "forbidden", .. })
+    ));
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"priority":2}));
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["labels"], json!(["X\0", "x"]));
+}
+
+#[test]
+fn legacy_single_labels_keep_fresh_cleanup_unchanged_carries_and_explicit_removals() {
+    use krnl_core::Table;
+    let (w, _, id, _) = single_label_fixture("single-label-fresh", "x\0");
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"labels":["x\0","x","new\0"]}));
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["labels"], json!(["x\0", "x", "new"]));
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"labels":["x","new"]}));
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["labels"], json!(["x", "new"]));
+    legacy_patch(&w.app.store, Table::Issues, &id, json!({"labels":["X\0","x"]}));
+    // The old label is explicitly removed; these are fresh strings, not carried values.
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"labels":["fresh\0",r"literal\u0000"]}));
+    assert_eq!(
+        w.app.store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap()["labels"],
+        json!(["fresh", r"literal\u0000"])
+    );
+}

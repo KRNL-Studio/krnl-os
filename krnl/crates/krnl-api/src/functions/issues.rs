@@ -1778,6 +1778,16 @@ fn update_issue_told_inner(
             patch.insert("claim".into(), Value::Null);
         }
     }
+    if let Some(labels) = a.labels.as_ref().filter(|_| patch.contains_key("labels")) {
+        // The editor and bulk callers can carry raw existing labels. Refuse before
+        // normalisation makes a retained legacy value look like fresh input to storage.
+        let requested: HashSet<_> = labels.iter().map(String::as_str).collect();
+        for label in labels_of(&issue) {
+            if label.contains('\0') && requested.contains(label) && js_trim(label).to_lowercase() != label {
+                krnl_store::validate_borrowed_json(&json!(label))?;
+            }
+        }
+    }
     if let Some(check) = effects.check {
         check(&issue, &patch)?;
     }

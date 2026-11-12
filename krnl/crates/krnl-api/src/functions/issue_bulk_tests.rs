@@ -1164,6 +1164,9 @@ fn legacy_scheduled_clean_selector_refuses_only_after_normal_item_validation() {
     b.legacy_labels(&sync);
     assert_eq!(b.update(&b.rohit, json!({"issueIds":[sync],"removeLabels":["x"]})).unwrap()["updated"], 1);
     assert_eq!(b.issue(&sync)["labels"], json!(["x\0"]));
+    // Open m-issue-label-activity: the safe source carry survives, but activity storage
+    // cleans its derived text. This documents the known gap, not legacy-history parity.
+    assert_eq!(b.lines(&sync)[0], "set labels to x");
     let old = b.file("Scheduled clean selector");
     b.legacy_labels(&old);
     let invalid = b.start(json!({"issueIds":[old],"removeLabels":["x"],"priority":99}));

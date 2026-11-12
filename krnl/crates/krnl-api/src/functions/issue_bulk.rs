@@ -320,16 +320,13 @@ fn change_issues(
             }
         }
         let check = |issue: &Doc, patch: &Doc| {
-            if patch.contains_key("labels") {
-                // Retained labels are borrowed even when normalisation changes their bytes.
+            if scheduled && patch.contains_key("labels") {
                 // Fresh job strings keep hosted cleanup; removals cannot select an old alias.
+                // The shared issue writer checks retained-label normalisation for every caller.
                 for label in Fields::of(issue).labels.into_iter().filter(|l| l.contains('\0')) {
                     let normalized = js_trim(&label).to_lowercase();
-                    let changed_carry = !off.contains(&normalized) && normalized != label;
                     let clean = label.replace('\0', "");
-                    let removed_alias =
-                        scheduled && (off.contains(&normalized) || off.contains(&js_trim(&clean).to_lowercase()));
-                    if changed_carry || removed_alias {
+                    if off.contains(&normalized) || off.contains(&js_trim(&clean).to_lowercase()) {
                         krnl_store::validate_borrowed_json(&json!(label))?;
                     }
                 }
