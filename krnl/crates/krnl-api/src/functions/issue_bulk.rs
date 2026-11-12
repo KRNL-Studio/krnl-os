@@ -320,12 +320,16 @@ fn change_issues(
             }
         }
         let check = |issue: &Doc, patch: &Doc| {
-            if scheduled && patch.contains_key("labels") {
-                // Job strings are fresh input and keep hosted cleanup. Refuse only where
-                // a removal can select the clean alias of an old label (or an old raw selector).
+            if patch.contains_key("labels") {
+                // Retained labels are borrowed even when normalisation changes their bytes.
+                // Fresh job strings keep hosted cleanup; removals cannot select an old alias.
                 for label in Fields::of(issue).labels.into_iter().filter(|l| l.contains('\0')) {
+                    let normalized = js_trim(&label).to_lowercase();
+                    let changed_carry = !off.contains(&normalized) && normalized != label;
                     let clean = label.replace('\0', "");
-                    if off.contains(&js_trim(&label).to_lowercase()) || off.contains(&js_trim(&clean).to_lowercase()) {
+                    let removed_alias =
+                        scheduled && (off.contains(&normalized) || off.contains(&js_trim(&clean).to_lowercase()));
+                    if changed_carry || removed_alias {
                         krnl_store::validate_borrowed_json(&json!(label))?;
                     }
                 }

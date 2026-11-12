@@ -1009,7 +1009,7 @@ fn legacy_public_undo_consumes_the_returned_before_without_cleaning_and_rolls_ba
     let super::Run::Mutation(undo) = super::find("issueBulk:undo", "mutation").unwrap() else { panic!() };
     let ctx = crate::rpc::Ctx::new(&b.w.app, &b.rohit);
     let before = issue_snapshot(&b.w.app.store, true);
-    let probe = b.w.app.store.write(|tx| {
+    let probe: anyhow::Result<()> = b.w.app.store.write(|tx| {
         let notices = tx.count(Table::Notifications, &[("recipientId", json!(b.lead))])?;
         let runs = tx.count(Table::Runs, &[])?;
         assert_eq!(undo(&ctx, tx, json!({"workspaceId":b.s.ws,"items":first}))?["restored"], 1);
@@ -1019,7 +1019,7 @@ fn legacy_public_undo_consumes_the_returned_before_without_cleaning_and_rolls_ba
         assert_eq!(tx.count(Table::Runs, &[])?, runs);
         anyhow::bail!("rollback eligibility probe")
     });
-    let _: anyhow::Result<()> = probe;
+    assert_eq!(probe.unwrap_err().to_string(), "rollback eligibility probe");
     assert_eq!(issue_snapshot(&b.w.app.store, true), before);
     let result = b.w.app.store.write(|tx| {
         let activity = tx.count(Table::IssueActivity, &[("issueId", json!(good))])?;
@@ -1336,4 +1336,43 @@ fn legacy_job_keeps_public_argument_membership_empty_limit_and_runs_refusal_orde
         "Some of these issues are in other folders now, so this would start more runs. Look again."
     );
     assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+}
+
+fn parent_bulk_carried_label_normalization(scheduled: bool) {
+    for label in ["X\0", " x\0 "] {
+        let b = Bulk::new("parent-carried-label-normalization");
+        let good = b.file("Clean first");
+        b.w.ui("issues:update", json!({"issueId":good,"labels":["x"]}));
+        let old = b.file("Legacy second");
+        legacy_patch(&b.w.app.store, Table::Issues, &old, json!({"labels":[label,"x"]}));
+        let args = json!({"workspaceId":b.s.ws,"issueIds":[good,old],"addLabels":["new"],"priority":2});
+        let job = scheduled.then(|| b.start(args.clone()));
+        let before = issue_snapshot(&b.w.app.store, true);
+        let ctx = crate::rpc::Ctx::new(&b.w.app, &b.rohit);
+        let super::Run::Mutation(update) = super::find("issueBulk:update", "mutation").unwrap() else { panic!() };
+        let super::Job::Mutation(work) = super::job("issueBulk:work").unwrap() else { panic!() };
+        let result = b.w.app.store.write(|tx| {
+            let result = if let Some(job) = &job {
+                work(&b.w.app, tx, json!({"jobId":job}))
+            } else {
+                update(&ctx, tx, args.clone())
+            };
+            assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["priority"], 2);
+            assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["labels"], json!(["x", "new"]));
+            Ok(result?)
+        });
+        let error = result.expect_err(&format!("carried label {label:?} became {:?}", b.issue(&old)["labels"]));
+        assert!(error.to_string().contains("U+0000"), "{error}");
+        assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+    }
+}
+
+#[test]
+fn parent_bulk_sync_refuses_normalizing_carried_legacy_labels() {
+    parent_bulk_carried_label_normalization(false);
+}
+
+#[test]
+fn parent_bulk_scheduled_refuses_normalizing_carried_legacy_labels() {
+    parent_bulk_carried_label_normalization(true);
 }
