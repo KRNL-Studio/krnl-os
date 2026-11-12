@@ -2653,3 +2653,492 @@ enum_input_case!(lookup_boundary_status_upsert, "status", "upsert");
 enum_input_case!(lookup_boundary_multi_edit, "multi_select", "edit");
 enum_input_case!(lookup_boundary_multi_add, "multi_select", "add");
 enum_input_case!(lookup_boundary_multi_upsert, "multi_select", "upsert");
+
+fn derived_formula(id: &str, name: &str, expression: &str, result_type: &str) -> Value {
+    json!({"id":id,"name":name,"type":"formula",
+        "settings":{"formula":{"expression":expression,"resultType":result_type}}})
+}
+
+fn derived_fixture(name: &str, expression: &str) -> Db {
+    let w = World::new(name);
+    let db = create(
+        &w,
+        "Derived",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"text","name":"Notes","type":"text"},
+            {"id":"unused","name":"Unused","type":"text"},
+            derived_formula("calc", "Computed", expression, "text"),
+        ]),
+    );
+    Db { w, db }
+}
+
+fn derived_raw_cell(d: &Db, row: &Value, key: &str, value: Value) {
+    let mut old = d.stored(Table::DatabaseRows, row);
+    old["values"][key] = value;
+    external_raw(&d.w, Table::DatabaseRows, row.as_str().unwrap(), old);
+}
+
+fn derived_view(d: &Db, property: &str) -> Value {
+    json!({"databaseId":d.db,"name":"Stored computation","type":"table",
+        "config":{"sorts":[{"propertyId":property,"direction":"asc"}]}})
+}
+
+// Old-core-only regression at TS databases.ts:907 and databaseComputed.ts:269/414.
+// Hosted JSONB cannot seed this dependency; the public conversion must not clean its provenance away.
+#[test]
+fn derived_persistence_conversion_refuses_legacy_dependency_before_staging_or_completion() {
+    let d = derived_fixture("derived-convert", r#"prop("Notes") + "!""#);
+    let rows = ids(&d.add(many(101, |i| json!({"title":format!("Row {i}"),"text":"A"}))));
+    for row in &rows {
+        derived_raw_cell(&d, row, "text", json!("A\0"));
+    }
+    assert_eq!(d.row(&rows[0])["values"]["calc"], "A\0!");
+    let before = external_documents(&d.w);
+    let property = json!({"id":"calc","name":"Computed","type":"text"});
+    // Invoke the actual public handler in a real store transaction, after an earlier write/job.
+    let ctx = Ctx::new(&d.w.app, &d.w.owner);
+    let result = d.w.app.store.write(|tx| {
+        tx.patch(Table::DatabaseRows, rows[0].as_str().unwrap(), fields(json!({"order":42})))?;
+        crate::scheduler::run_after(tx, 60_000.0, "databases:refreshTimeFormulas", json!({"databaseId":d.db,"at":1}))?;
+        convert_property(&ctx, tx, json!({"databaseId":d.db,"property":property,"batchId":"derived"}))
+            .map_err(anyhow::Error::from)
+    });
+    if let Ok(first) = &result {
+        let staged = rows
+            .iter()
+            .map(|r| d.stored(Table::DatabaseRows, r))
+            .find(|r| r.get("pendingConversion").is_some())
+            .unwrap();
+        assert_eq!(staged["values"]["text"], "A\0");
+        assert_eq!(staged["pendingConversion"]["value"], "A!");
+        let pending_history = external_documents(&d.w).into_iter().any(|(table, _, _, doc)| {
+            let h: Value = serde_json::from_str(&doc).unwrap();
+            table == "databaseChanges"
+                && h["rowId"] == staged["_id"]
+                && h["batchId"] == "derived"
+                && h["pending"] == true
+                && h["before"] == "A!"
+                && h["after"] == "A!"
+        });
+        assert!(pending_history, "the raw staged history must already have lost the NUL");
+        d.call("databases:convertProperty", json!({"property":property,"batchId":"derived","cursor":first["cursor"]}));
+        assert_eq!(d.stored(Table::DatabaseRows, &staged["_id"])["values"]["calc"], "A!");
+        panic!("baseline staged/history/final A! from computed A+NUL+!; source A+NUL remains");
+    }
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("U+0000"), "{error:#}");
+    assert_eq!(
+        external_documents(&d.w),
+        before,
+        "source, computed cells, schema/conversion, history, jobs and raw ops roll back, including the earlier write"
+    );
+}
+
+#[test]
+fn derived_persistence_view_materialization_refuses_legacy_dependency_atomically() {
+    let d = derived_fixture("derived-materialize", r#"prop("Notes") + "!""#);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    derived_raw_cell(&d, &row, "text", json!("A\0"));
+    let before = external_documents(&d.w);
+    let result = d.w.call(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    if result.is_ok() {
+        assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["calc"], "A!");
+        panic!("baseline saveView/store_computed/store_rows persisted A! from A+NUL+!");
+    }
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before, "view, storedComputed, rows, history, jobs and ops roll back");
+}
+
+#[test]
+fn derived_persistence_refresh_refusal_rolls_back_earlier_public_edit_and_history() {
+    let d = derived_fixture("derived-refresh", r#"prop("Notes") + "!""#);
+    let row = ids(&d.add(json!([{"title":"Before","text":"A"}])))[0].clone();
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    derived_raw_cell(&d, &row, "text", json!("A\0"));
+    let before = external_documents(&d.w);
+    let result = d.w.call(
+        d.owner(),
+        "databases:rowsUpdate",
+        json!({"databaseId":d.db,
+        "edits":[{"rowId":row,"values":{"title":"Earlier staged edit"}}]}),
+    );
+    if result.is_ok() {
+        assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["calc"], "A!");
+        panic!("baseline rowsUpdate/refresh_computed/store_rows committed A! and the earlier edit");
+    }
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before, "edit, cell history, computed errors/values and ops roll back");
+}
+
+// TS databaseComputed.test.ts typed formula materialisation/conversion controls, plus storedJson's
+// fresh output boundary (runtime.ts:100). The expression itself contains ASCII backslash-u0000.
+#[test]
+fn derived_persistence_fresh_escaped_output_keeps_read_answers_and_cleans_on_writes() {
+    let expression = r#"prop("Notes") + "\u0000!""#;
+    assert!(!expression.contains('\0'));
+    let d = derived_fixture("derived-fresh", expression);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    derived_raw_cell(&d, &row, "unused", json!("unread\0"));
+    assert_eq!(d.row(&row)["values"]["calc"], "A\0!");
+    let view = d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["calc"], "A!");
+    d.update(json!([{"rowId":row,"values":{"text":"B"}}]));
+    assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["calc"], "B!");
+    assert_eq!(d.row(&row)["values"]["calc"], "B\0!");
+    // Match the existing TS lifecycle: remove the stored reference before changing its type.
+    d.call("databases:saveView", json!({"viewId":view,"name":"Stored computation","type":"table","config":{}}));
+    d.call(
+        "databases:convertProperty",
+        json!({"property":{"id":"calc","name":"Computed","type":"text"},"batchId":"fresh-output"}),
+    );
+    assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["calc"], "B!");
+    assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["unused"], "unread\0");
+    assert!(d
+        .history(&row)
+        .iter()
+        .any(|h| h["batchId"] == "fresh-output" && h["before"] == "B!" && h["after"] == "B!"));
+}
+
+#[test]
+fn derived_persistence_lazy_unvisited_and_unstored_computations_do_not_freeze_other_values() {
+    let d = derived_fixture("derived-lazy", r#"if(false, prop("Notes"), "fresh\u0000!")"#);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    // Another computed property is evaluated for display but neither stored nor read by calc.
+    let mut db = d.stored(Table::Databases, &json!(d.db));
+    db["properties"].as_array_mut().unwrap().push(derived_formula("other", "Other", r#"prop("Notes") + "?""#, "text"));
+    external_raw(&d.w, Table::Databases, &d.db, db);
+    derived_raw_cell(&d, &row, "text", json!("A\0"));
+    assert_eq!(d.row(&row)["values"]["other"], "A\0?");
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["calc"], "fresh!");
+    assert!(d.stored(Table::DatabaseRows, &row)["values"].get("other").is_none());
+    d.call(
+        "databases:convertProperty",
+        json!({"property":{"id":"calc","name":"Computed","type":"text"},"batchId":"lazy-output"}),
+    );
+    assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["text"], "A\0");
+}
+
+#[test]
+fn derived_persistence_selected_lazy_branch_refuses_legacy_input() {
+    let d = derived_fixture("derived-selected", r#"if(true, prop("Notes"), "fresh\u0000!") + "!""#);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    derived_raw_cell(&d, &row, "text", json!("A\0"));
+    let before = external_documents(&d.w);
+    let result = d.w.call(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert!(
+        result.is_err(),
+        "selected dependency was cleaned to {:?}",
+        d.stored(Table::DatabaseRows, &row)["values"]["calc"]
+    );
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before);
+}
+
+#[test]
+fn derived_persistence_transitive_dependency_cannot_reuse_unchecked_read_cache() {
+    let d = derived_fixture("derived-transitive", r#""placeholder""#);
+    // Install both valid dependencies together; Middle is displayed before calc, warming the read cache.
+    let mut db = d.stored(Table::Databases, &json!(d.db));
+    db["properties"][3] = derived_formula("calc", "Computed", r#"prop("Middle") + "!""#, "text");
+    db["properties"]
+        .as_array_mut()
+        .unwrap()
+        .insert(3, derived_formula("middle", "Middle", r#"prop("Notes") + "?""#, "text"));
+    external_raw(&d.w, Table::Databases, &d.db, db);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    derived_raw_cell(&d, &row, "text", json!("A\0"));
+    assert_eq!(d.row(&row)["values"]["calc"], "A\0?!");
+    let before = external_documents(&d.w);
+    let result = d.w.call(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert!(
+        result.is_err(),
+        "read-evaluated Middle laundered the stored calc to {:?}",
+        d.stored(Table::DatabaseRows, &row)["values"]["calc"]
+    );
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before);
+    derived_raw_cell(&d, &row, "text", json!("A"));
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert_eq!(d.stored(Table::DatabaseRows, &row)["values"]["calc"], "A?!");
+}
+
+fn derived_related_case(option: bool, rollup: bool) {
+    let w = World::new("derived-related");
+    let input = if option {
+        json!({"id":"input","name":"Input","type":"select","settings":{"options":[{"id":"x","name":"A","color":"blue"}]}})
+    } else {
+        json!({"id":"input","name":"Input","type":"text"})
+    };
+    let middle = if rollup { r#"length(prop("Input"))"# } else { r#"prop("Input") + "?""# };
+    let target = create(
+        &w,
+        "Inputs",
+        json!([
+            {"id":"title","name":"Name","type":"title"}, input,
+            derived_formula("middle", "Middle", middle, if rollup {"number"} else {"text"}),
+        ]),
+    );
+    let linked = ids(&at(
+        &w,
+        &target,
+        "databases:rowsAdd",
+        json!({"rows":[{"title":"Input","input":if option {"x"} else {"A"}}]}),
+    ))[0]
+        .clone();
+    let output = if rollup {
+        json!({"id":"calc","name":"Computed","type":"rollup","settings":{"rollup":{"relationId":"rel","propertyId":"middle","operation":"sum"}}})
+    } else {
+        derived_formula("calc", "Computed", r#"format(prop("Links").prop("Middle")) + "!""#, "text")
+    };
+    let db = create(
+        &w,
+        "Outputs",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"rel","name":"Links","type":"relation","settings":{"relation":{"databaseId":target}}},output,
+        ]),
+    );
+    let d = Db { w, db };
+    let row = ids(&d.add(json!([{"title":"Output","rel":[linked]}])))[0].clone();
+    let valid = if rollup { json!(1) } else { json!("A?!") };
+    assert_eq!(d.row(&row)["values"]["calc"], valid);
+    if option {
+        let mut old = d.stored(Table::Databases, &json!(target));
+        old["properties"][1]["settings"]["options"][0]["name"] = json!("A\0");
+        external_raw(&d.w, Table::Databases, &target, old);
+    } else {
+        let mut old = d.stored(Table::DatabaseRows, &linked);
+        old["values"]["input"] = json!("A\0");
+        external_raw(&d.w, Table::DatabaseRows, linked.as_str().unwrap(), old);
+    }
+    assert_eq!(d.row(&row)["values"]["calc"], if rollup { json!(2) } else { json!("A\0?!") });
+    let before = external_documents(&d.w);
+    let result = d.w.call(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert!(
+        result.is_err(),
+        "baseline related intermediate (option={option}, rollup={rollup}) persisted {:?}",
+        stored_values(&d.w, &row)["calc"]
+    );
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before);
+    if option {
+        let mut old = d.stored(Table::Databases, &json!(target));
+        old["properties"][1]["settings"]["options"][0]["name"] = json!("A");
+        external_raw(&d.w, Table::Databases, &target, old);
+    } else {
+        let mut old = d.stored(Table::DatabaseRows, &linked);
+        old["values"]["input"] = json!("A");
+        external_raw(&d.w, Table::DatabaseRows, linked.as_str().unwrap(), old);
+    }
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert_eq!(stored_values(&d.w, &row)["calc"], valid);
+}
+
+#[test]
+fn derived_persistence_related_intermediate_refuses_legacy_text() {
+    derived_related_case(false, false);
+}
+
+#[test]
+fn derived_persistence_related_intermediate_refuses_consumed_option_metadata() {
+    derived_related_case(true, false);
+}
+
+#[test]
+fn derived_persistence_rollup_through_intermediate_refuses_legacy_dependency() {
+    derived_related_case(false, true);
+}
+
+#[test]
+fn derived_persistence_raw_formula_metadata_is_borrowed_but_escaped_literal_is_fresh() {
+    let d = derived_fixture("derived-config", r#""A\u0000!""#);
+    let row = ids(&d.add(json!([{"title":"Row"}])))[0].clone();
+    let mut old = d.stored(Table::Databases, &json!(d.db));
+    old["properties"][3]["settings"]["formula"]["expression"] = json!("\"A\0!\"");
+    external_raw(&d.w, Table::Databases, &d.db, old);
+    assert_eq!(d.row(&row)["values"]["calc"], "A\0!");
+    let before = external_documents(&d.w);
+    let result = d.w.call(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert!(result.is_err(), "baseline borrowed raw expression persisted {:?}", stored_values(&d.w, &row)["calc"]);
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before);
+}
+
+#[test]
+fn derived_persistence_clock_refresh_refuses_and_rolls_back_the_handler_transaction() {
+    let d = derived_fixture("derived-clock", r#"if(empty(now()), "", prop("Notes") + "!")"#);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    derived_raw_cell(&d, &row, "text", json!("A\0"));
+    let at = d.stored(Table::Databases, &json!(d.db))["timeRefreshAt"].clone();
+    assert!(at.is_number());
+    let before = external_documents(&d.w);
+    let result = d.w.app.store.write(|tx| {
+        tx.patch(Table::DatabaseRows, row.as_str().unwrap(), fields(json!({"order":77})))?;
+        refresh_time_formulas(&d.w.app, tx, json!({"databaseId":d.db,"at":at})).map_err(anyhow::Error::from)
+    });
+    if result.is_ok() {
+        assert_eq!(stored_values(&d.w, &row)["calc"], "A!");
+        panic!("baseline clock handler/store_computed_rows/store_rows persisted A! and rescheduled");
+    }
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before, "handler writes, clock schedule, values and ops roll back");
+}
+
+#[test]
+fn derived_persistence_fresh_intermediate_output_is_not_mistaken_for_borrowed_data() {
+    let d = derived_fixture("derived-fresh-middle", r#""placeholder""#);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    let mut db = d.stored(Table::Databases, &json!(d.db));
+    db["properties"][3] = derived_formula("calc", "Computed", r#"prop("Middle") + "!""#, "text");
+    db["properties"].as_array_mut().unwrap().insert(3, derived_formula("middle", "Middle", r#""A\u0000?""#, "text"));
+    external_raw(&d.w, Table::Databases, &d.db, db);
+    derived_raw_cell(&d, &row, "text", json!("unread\0"));
+    assert_eq!(d.row(&row)["values"]["calc"], "A\0?!");
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert_eq!(stored_values(&d.w, &row)["calc"], "A?!");
+    assert_eq!(d.row(&row)["values"]["calc"], "A\0?!");
+}
+
+#[test]
+fn derived_persistence_normal_formula_errors_still_materialize_null_without_visiting_later_inputs() {
+    let d = derived_fixture("derived-error", r#"if(1 / 0 > 0, prop("Notes"), "")"#);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    derived_raw_cell(&d, &row, "text", json!("unvisited\0"));
+    let read = d.row(&row);
+    assert!(read["values"]["calc"].is_null());
+    assert!(read["computedErrors"]["calc"].as_str().unwrap().contains("not finite"));
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    let stored = d.stored(Table::DatabaseRows, &row);
+    assert!(stored["values"]["calc"].is_null());
+    assert_eq!(stored["computedErrors"]["calc"], read["computedErrors"]["calc"]);
+    assert_eq!(stored["values"]["text"], "unvisited\0");
+}
+
+#[test]
+fn derived_persistence_representable_related_sql_failure_is_fatal_and_atomic() {
+    let w = World::new("derived-sql");
+    let target = amounts_db(&w, "Inputs");
+    let linked = ids(&at(&w, &target, "databases:rowsAdd", json!({"rows":[{"title":"Input","amount":3}]})))[0].clone();
+    let db = create(
+        &w,
+        "Outputs",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"rel","name":"Links","type":"relation","settings":{"relation":{"databaseId":target}}},
+            derived_formula("calc", "Computed", r#"sum(prop("Links").prop("Amount"))"#, "number"),
+        ]),
+    );
+    let d = Db { w, db };
+    let row = ids(&d.add(json!([{"title":"Output","rel":[linked]}])))[0].clone();
+    let original = d.stored(Table::DatabaseRows, &row);
+    let mut database = d.stored(Table::Databases, &json!(d.db));
+    database["storedComputed"] = json!(["calc"]);
+    let before = external_documents(&d.w);
+    let result = d.w.app.store.write(|tx| {
+        crate::scheduler::run_after(tx, 60_000.0, "databases:refreshTimeFormulas", json!({"databaseId":d.db,"at":1}))?;
+        // Test-only transactional fault: preload ignores it, actual related evaluation must propagate it.
+        tx.conn().execute_batch("drop table databaseRows")?;
+        store_computed_rows(tx, &database, &[original]).map_err(anyhow::Error::from)
+    });
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("no such table"), "{error:#}");
+    assert_eq!(external_documents(&d.w), before, "SQL schema fault injection, earlier job and ops all roll back");
+}
+
+#[test]
+fn derived_persistence_runtime_cycles_and_depth_limits_remain_cell_errors() {
+    for cycle in [true, false] {
+        let d = derived_fixture("derived-runtime-errors", r#""placeholder""#);
+        let row = ids(&d.add(json!([{"title":"Row"}])))[0].clone();
+        let mut db = d.stored(Table::Databases, &json!(d.db));
+        db["properties"][3] = derived_formula(
+            "calc",
+            "Computed",
+            if cycle { r#"prop("Computed")"# } else { r#"prop("Depth 0")"# },
+            "text",
+        );
+        if !cycle {
+            for i in 0..26 {
+                let expression = if i == 25 { r#""end""#.to_owned() } else { format!("prop(\"Depth {}\")", i + 1) };
+                db["properties"].as_array_mut().unwrap().push(derived_formula(
+                    &format!("depth{i}"),
+                    &format!("Depth {i}"),
+                    &expression,
+                    "text",
+                ));
+            }
+        }
+        external_raw(&d.w, Table::Databases, &d.db, db);
+        let read = d.row(&row);
+        let expected = if cycle { "Circular computed dependency" } else { "Computed dependency limit reached" };
+        assert!(read["values"]["calc"].is_null());
+        assert_eq!(read["computedErrors"]["calc"], expected);
+        d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+        let stored = d.stored(Table::DatabaseRows, &row);
+        assert!(stored["values"]["calc"].is_null());
+        assert_eq!(stored["computedErrors"]["calc"], expected);
+    }
+}
+
+#[test]
+fn derived_persistence_related_fresh_escaped_output_keeps_unread_legacy_fields() {
+    let w = World::new("derived-related-fresh");
+    let target = create(
+        &w,
+        "Inputs",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"text","name":"Notes","type":"text"},
+            derived_formula("middle", "Middle", r#""A\u0000?""#, "text"),
+        ]),
+    );
+    let linked = ids(&at(&w, &target, "databases:rowsAdd", json!({"rows":[{"title":"Input","text":"A"}]})))[0].clone();
+    let db = create(
+        &w,
+        "Outputs",
+        json!([
+            {"id":"title","name":"Name","type":"title"},
+            {"id":"rel","name":"Links","type":"relation","settings":{"relation":{"databaseId":target}}},
+            derived_formula("calc", "Computed", r#"format(prop("Links").prop("Middle")) + "!""#, "text"),
+        ]),
+    );
+    let d = Db { w, db };
+    let row = ids(&d.add(json!([{"title":"Output","rel":[linked]}])))[0].clone();
+    let mut old = d.stored(Table::DatabaseRows, &linked);
+    old["values"]["text"] = json!("unread\0");
+    external_raw(&d.w, Table::DatabaseRows, linked.as_str().unwrap(), old);
+    assert_eq!(d.row(&row)["values"]["calc"], "A\0?!");
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert_eq!(stored_values(&d.w, &row)["calc"], "A?!");
+    assert_eq!(d.row(&row)["values"]["calc"], "A\0?!");
+    assert_eq!(stored_values(&d.w, &linked)["text"], "unread\0");
+}
+
+#[test]
+fn derived_persistence_binding_keys_are_checked_only_when_consumed() {
+    let d = derived_fixture("derived-binding", r#""placeholder""#);
+    let row = ids(&d.add(json!([{"title":"Row","text":"A"}])))[0].clone();
+    let mut db = d.stored(Table::Databases, &json!(d.db));
+    db["properties"][3]["settings"]["formula"] =
+        json!({"expression":r#"prop("\u0000") + "!""#,"resultType":"text","bindings":{"\0":"text"}});
+    external_raw(&d.w, Table::Databases, &d.db, db.clone());
+    assert_eq!(d.row(&row)["values"]["calc"], "A!");
+    let before = external_documents(&d.w);
+    let result = d.w.call(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(external_documents(&d.w), before);
+    db["properties"][3]["settings"]["formula"]["expression"] = json!(r#"if(false, prop("\u0000"), "fresh\u0000!")"#);
+    // Put an unrequested, unsafe computation before calc to exercise provenance isolation between roots.
+    db["properties"]
+        .as_array_mut()
+        .unwrap()
+        .insert(3, derived_formula("other", "Other", r#"prop("Notes") + "?""#, "text"));
+    external_raw(&d.w, Table::Databases, &d.db, db);
+    derived_raw_cell(&d, &row, "text", json!("unread\0"));
+    d.w.ok(d.owner(), "databases:saveView", derived_view(&d, "calc"));
+    assert_eq!(stored_values(&d.w, &row)["calc"], "fresh!");
+}

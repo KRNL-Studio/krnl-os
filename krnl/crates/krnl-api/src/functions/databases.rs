@@ -17,9 +17,10 @@ use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, optional};
 use super::database_computed::{
-    assert_computed_visible, compute_rows, computed_references, computed_relations, each_row_page, list, properties,
-    reads_clock, refresh_computed, refresh_database_computed, refresh_inserted_computed, schedule_time_refresh,
-    store_computed, store_computed_rows, sync_stored_computed, validate_computed,
+    assert_computed_visible, compute_rows, compute_rows_for_persistence, computed_references, computed_relations,
+    each_row_page, list, properties, reads_clock, refresh_computed, refresh_database_computed,
+    refresh_inserted_computed, schedule_time_refresh, store_computed, store_computed_rows, sync_stored_computed,
+    validate_computed,
 };
 use super::database_query::database_view;
 use super::database_relations::{
@@ -1656,15 +1657,18 @@ pub(crate) fn convert_property_for(
     let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(database_id));
     let (page, is_done, continue_cursor) = paginate(w, &range, Order::Asc, cursor.as_deref(), 100, None)?;
     let page: Vec<Value> = page.into_iter().map(Value::Object).collect();
-    let converted =
-        if computed(field(&old, "type")) { compute_rows(w, Some((ctx, me)), database, &page)? } else { page.clone() };
+    let converted = if computed(field(&old, "type")) {
+        compute_rows_for_persistence(w, Some((ctx, me)), database, &page, &[field(&old, "id").clone()])?
+    } else {
+        page.clone()
+    };
     let mut cleared = 0;
     let mut changes: Vec<Value> = Vec::new();
     let mut rows: Vec<Doc> = Vec::new();
     let single = json!({ "properties": [property] });
     for row in &converted {
         let before = values_of(row).get(&old_id).cloned().unwrap_or(Value::Null);
-        // Computed answers are fresh results; ordinary cell values came from stored rows.
+        // Computed dependencies were checked during evaluation; ordinary cells are borrowed directly.
         if !computed(field(&old, "type")) {
             krnl_store::validate_borrowed_json(&before)?;
         }

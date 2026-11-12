@@ -257,6 +257,11 @@ fn message(m: impl Into<String>) -> Fault {
 
 type Computed<T> = Result<T, Fault>;
 
+struct CachedValue {
+    value: Value,
+    unsafe_dependency: Option<String>,
+}
+
 /// One call's computation: the databases and rows it has read, and the values it has worked out.
 /// TS: databaseComputed.ts:99 class Computation
 struct Computation<'a> {
@@ -265,7 +270,9 @@ struct Computation<'a> {
     me: Option<(&'a Doc, Access<'a>)>,
     databases: RefCell<HashMap<String, Value>>,
     rows: RefCell<HashMap<String, Value>>,
-    results: RefCell<HashMap<String, Value>>,
+    results: RefCell<HashMap<String, CachedValue>>,
+    persisting: Cell<bool>,
+    unsafe_dependency: RefCell<Option<String>>,
     visiting: RefCell<HashSet<String>>,
     steps: Cell<u64>,
     expressions: RefCell<HashMap<String, Rc<Node>>>,
@@ -282,12 +289,51 @@ impl<'a> Computation<'a> {
             databases: RefCell::default(),
             rows: RefCell::default(),
             results: RefCell::default(),
+            persisting: Cell::new(false),
+            unsafe_dependency: RefCell::default(),
             visiting: RefCell::default(),
             steps: Cell::new(0),
             expressions: RefCell::default(),
             now: now_ms(),
             fatal: RefCell::default(),
         }
+    }
+
+    // Old core-only raw NUL data cannot be borrowed into a new stored answer. Reads keep their
+    // answers, but remember actual consumption so a cached read cannot bypass a later write check.
+    fn inherit_dependency(&self, reason: Option<&str>) -> Computed<()> {
+        if let Some(reason) = reason {
+            if self.persisting.get() {
+                return Err(Fault::Fatal(thrown(reason)));
+            }
+            self.unsafe_dependency.borrow_mut().get_or_insert_with(|| reason.to_owned());
+        }
+        Ok(())
+    }
+
+    fn borrowed(&self, value: &Value) -> Computed<()> {
+        if let Err(error) = krnl_store::validate_borrowed_json(value) {
+            self.inherit_dependency(Some(&error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn input(&self, property: &Value, value: &Value) -> Computed<Value> {
+        let input = formula_input(property, Some(value));
+        if ["select", "status", "multi_select"].contains(&field(property, "type").as_str().unwrap_or_default()) {
+            for choice in input.as_array().map_or(std::slice::from_ref(&input), Vec::as_slice) {
+                if choice.get("option").is_some() {
+                    self.borrowed(field(choice, "option"))?;
+                    self.borrowed(field(choice, "label"))?;
+                    // All option ids participate in resolving label/id ambiguity. Other options'
+                    // labels and inert settings are not consumed by formulaInput.
+                    for option in list(choice.get("options")) {
+                        self.borrowed(field(option, "id"))?;
+                    }
+                }
+            }
+        }
+        Ok(input)
     }
 
     fn database(&self, id: &Value) -> Computed<Value> {
@@ -436,12 +482,18 @@ impl<'a> Computation<'a> {
                 field(p, "name").as_str() == Some(property_name) || field(p, "id").as_str() == Some(property_name)
             })
             .ok_or_else(|| message("Related property is missing"))?;
+        self.borrowed(field(relation, if field(relation, "name") == relation_name { "name" } else { "id" }))?;
+        self.borrowed(field(property, if field(property, "name") == property_name { "name" } else { "id" }))?;
+        self.borrowed(field(relation, "id"))?;
+        self.borrowed(relation_target(relation))?;
+        let refs = list(cell(row, field(relation, "id")));
         let mut values = Vec::new();
-        for id in list(cell(row, field(relation, "id"))) {
+        for id in refs {
+            self.borrowed(id)?;
             if let Some(linked) = self.linked(id)? {
                 if !truthy(linked.get("archived")) && field(&linked, "databaseId") == field(&target, "_id") {
                     let value = self.value(&target, &linked, property, depth + 1)?;
-                    values.push(formula_input(property, Some(&value)));
+                    values.push(self.input(property, &value)?);
                 }
             }
         }
@@ -466,19 +518,26 @@ impl<'a> Computation<'a> {
             return Err(message("Computed dependency limit reached"));
         }
         if !computed(field(property, "type")) {
-            return Ok(cell(row, field(property, "id")).cloned().unwrap_or(Value::Null));
+            self.borrowed(field(property, "id"))?;
+            let value = cell(row, field(property, "id")).cloned().unwrap_or(Value::Null);
+            self.borrowed(&value)?;
+            return Ok(value);
         }
         let key = format!("{}:{}", js_string(Some(field(row, "_id"))), js_string(Some(field(property, "id"))));
-        if let Some(v) = self.results.borrow().get(&key) {
-            return Ok(v.clone());
+        if let Some(cached) = self.results.borrow().get(&key) {
+            self.inherit_dependency(cached.unsafe_dependency.as_deref())?;
+            return Ok(cached.value.clone());
         }
         if !self.visiting.borrow_mut().insert(key.clone()) {
             return Err(message("Circular computed dependency"));
         }
-        let result = self.compute(database, row, property, depth);
+        let parent = self.unsafe_dependency.take();
+        let result = self.borrowed(field(property, "id")).and_then(|()| self.compute(database, row, property, depth));
+        let dependency = self.unsafe_dependency.replace(parent);
         self.visiting.borrow_mut().remove(&key);
         let result = result?;
-        self.results.borrow_mut().insert(key, result.clone());
+        self.inherit_dependency(dependency.as_deref())?;
+        self.results.borrow_mut().insert(key, CachedValue { value: result.clone(), unsafe_dependency: dependency });
         Ok(result)
     }
 
@@ -496,19 +555,30 @@ impl<'a> Computation<'a> {
                     root
                 }
             };
+            self.borrowed(field(config, "expression"))?;
             let prop = |name: &str| -> Result<Value, String> {
                 let bound = binding(config, "bindings", name);
                 let p = properties(database).iter().find(|p| names(p, name, bound));
                 let p = p.ok_or_else(|| format!("Unknown property {name}"))?;
                 let value = self.carry(self.value(database, row, p, depth + 1))?;
-                Ok(formula_input(p, Some(&value)))
+                // A bound lookup also consumes its binding's key, not just the selected id.
+                self.carry(self.borrowed(&json!(name)))?;
+                self.carry(self.input(p, &value))
             };
             let related = |relation: &str, name: &str| -> Result<Vec<Value>, String> {
                 let relation_ref =
                     binding(config, "bindings", relation).map_or(relation.to_owned(), |v| js_string(Some(v)));
                 let property_ref = binding(config, "relatedBindings", &format!("{relation}:{name}"))
                     .map_or(name.to_owned(), |v| js_string(Some(v)));
-                self.carry(self.related(database, row, &relation_ref, &property_ref, depth + 1))
+                let values = self.carry(self.related(database, row, &relation_ref, &property_ref, depth + 1))?;
+                if binding(config, "bindings", relation).is_some() {
+                    self.carry(self.borrowed(&json!(relation)))?;
+                }
+                let key = format!("{relation}:{name}");
+                if binding(config, "relatedBindings", &key).is_some() {
+                    self.carry(self.borrowed(&json!(key)))?;
+                }
+                Ok(values)
             };
             let evaluated = evaluate_formula(
                 &root,
@@ -517,8 +587,9 @@ impl<'a> Computation<'a> {
             if let Some(e) = self.fatal.borrow_mut().take() {
                 return Err(Fault::Fatal(e));
             }
-            return evaluated
-                .and_then(|v| formula_result(&v, field(config, "resultType").as_str().unwrap_or_default()))
+            let evaluated = evaluated.map_err(Fault::Message)?;
+            self.borrowed(field(config, "resultType"))?;
+            return formula_result(&evaluated, field(config, "resultType").as_str().unwrap_or_default())
                 .map_err(Fault::Message);
         }
         let config = property.pointer("/settings/rollup").filter(|c| truthy(Some(c)));
@@ -535,8 +606,12 @@ impl<'a> Computation<'a> {
         if field(config, "operation") != "count" && target_property.is_none() {
             return Err(message("Rollup property is missing"));
         }
+        self.borrowed(field(relation, "id"))?;
+        self.borrowed(relation_target(relation))?;
+        let refs = list(cell(row, field(relation, "id")));
         let mut values = Vec::new();
-        for id in list(cell(row, field(relation, "id"))) {
+        for id in refs {
+            self.borrowed(id)?;
             if let Some(linked) = self.linked(id)? {
                 if !truthy(linked.get("archived")) && field(&linked, "databaseId") == field(&target, "_id") {
                     values.push(match target_property {
@@ -546,6 +621,7 @@ impl<'a> Computation<'a> {
                 }
             }
         }
+        self.borrowed(field(config, "operation"))?;
         rollup_value(property, &values, values.len()).map_err(Fault::Message)
     }
 }
@@ -577,6 +653,19 @@ pub fn compute_rows<'a>(
     database: &Value,
     rows: &[Value],
 ) -> AppResult<Vec<Value>> {
+    compute_rows_for_persistence(r, me, database, rows, &[])
+}
+
+/// The same evaluation, with borrowed-dependency checks for only the answers about to be stored.
+/// Decoding a literal from valid formula metadata is fresh output, even when it contains NUL.
+/// Preload, unused properties and unvisited lazy branches do not confer borrowed provenance.
+pub(super) fn compute_rows_for_persistence<'a>(
+    r: &'a Read<'a>,
+    me: Option<(&'a Ctx<'a>, &'a Doc)>,
+    database: &Value,
+    rows: &[Value],
+    persisted: &[Value],
+) -> AppResult<Vec<Value>> {
     if !properties(database).iter().any(|p| computed(field(p, "type"))) {
         return Ok(rows.to_vec());
     }
@@ -588,6 +677,7 @@ pub fn compute_rows<'a>(
         let mut errors = Map::new();
         for property in properties(database).iter().filter(|p| computed(field(p, "type"))) {
             let id = js_string(Some(field(property, "id")));
+            engine.persisting.set(persisted.contains(field(property, "id")));
             match engine.value(database, row, property, 0) {
                 Ok(v) => {
                     values.insert(id, v);
@@ -857,7 +947,7 @@ fn store_rows(w: &Write, database: &Value, rows: &[Value]) -> AppResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let results = compute_rows(w, None, database, rows)?;
+    let results = compute_rows_for_persistence(w, None, database, rows, ids)?;
     let mut changes: Vec<Doc> = Vec::new();
     for (result, original) in results.iter().zip(rows) {
         let mut values = original.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
