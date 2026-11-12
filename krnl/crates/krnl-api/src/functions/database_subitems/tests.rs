@@ -37,6 +37,30 @@ impl Fixture {
     fn count(&self) -> f64 {
         self.ui("databases:get", json!({}))["database"]["rowCount"].as_f64().unwrap()
     }
+    fn stored_state(&self) -> Value {
+        self.w
+            .app
+            .store
+            .read(|r| {
+                let mut state = serde_json::Map::new();
+                for table in [
+                    Table::Databases,
+                    Table::DatabaseRows,
+                    Table::DatabaseChanges,
+                    Table::Docs,
+                    Table::DocUpdates,
+                    Table::DocMedia,
+                ] {
+                    let rows = super::super::prosemirror::take_rows(
+                        r.scan(table, &[], krnl_store::Order::Asc, None)?,
+                        usize::MAX,
+                    );
+                    state.insert(table.name().into(), json!(rows));
+                }
+                Ok(Value::Object(state))
+            })
+            .unwrap()
+    }
     fn refused(&self, path: &str, more: Value, code: &str, message: &str) {
         self.refused_as(&self.w.owner, path, more, code, message);
     }
@@ -367,11 +391,13 @@ fn converting_database() {
     let f = Fixture::simple("nested-converting");
     f.w.patch(Table::Databases, &f.db, json!({"conversion":{"batchId":"conversion"}}));
     let missing = krnl_core::new_id(Table::DatabaseRows);
+    let before = f.stored_state();
     for (path, a) in [
         ("databaseSubitems:setParent", json!({"rowId":missing,"parentId":missing})),
         ("databaseSubitems:add", json!({"rowId":missing})),
     ] {
         f.refused(path, a, "conflict", "A property is being converted. Try again when it finishes.");
+        assert_eq!(f.stored_state(), before);
     }
     assert_eq!(f.count(), 0.0);
 }
@@ -385,6 +411,7 @@ fn invalid_rows_and_parents() {
     let other = f.w.ok(&f.w.owner, "databases:create", json!({"workspaceId":f.w.ws,"name":"Other"}));
     let foreign = f.w.ok(&f.w.owner, "databases:rowsAdd", json!({"databaseId":other,"rows":[{}]}))["ids"][0].clone();
     for invalid in [json!(krnl_core::new_id(Table::DatabaseRows)), ids[1].clone(), foreign] {
+        let before = f.stored_state();
         f.refused("databaseSubitems:setParent", json!({"rowId":invalid,"parentId":ids[0]}), "not_found", "No such row");
         f.refused(
             "databaseSubitems:setParent",
@@ -393,6 +420,7 @@ fn invalid_rows_and_parents() {
             "No such parent",
         );
         f.refused("databaseSubitems:add", json!({"rowId":invalid}), "not_found", "No such parent");
+        assert_eq!(f.stored_state(), before);
         assert_eq!(f.count(), 1.0);
     }
     f.refused(
@@ -486,6 +514,59 @@ fn legacy_paths_descendants_and_history() {
     let legacy = f.w.put(Table::DatabaseRows, json!({"workspaceId":f.w.ws,"databaseId":f.db,"order":7000}));
     f.parent(&json!(legacy), &ids[4]);
     assert_eq!(f.row(&json!(legacy))["hierarchyOrder"], json!([5120, 7000]));
+    let legacy_parent = f.w.put(Table::DatabaseRows, json!({"workspaceId":f.w.ws,"databaseId":f.db,"order":9000}));
+    let legacy_child = f.w.put(
+        Table::DatabaseRows,
+        json!({"workspaceId":f.w.ws,"databaseId":f.db,"order":8000,"parentId":legacy,"ancestors":[ids[4],legacy]}),
+    );
+    f.parent(&json!(legacy), &json!(legacy_parent));
+    assert_eq!(f.row(&json!(legacy))["ancestors"], json!([legacy_parent]));
+    assert_eq!(f.row(&json!(legacy))["hierarchyOrder"], json!([9000, 7000]));
+    assert_eq!(f.row(&json!(legacy_child))["ancestors"], json!([legacy_parent, legacy]));
+    // TS slices the missing descendant path's [order] fallback after the old ancestry prefix.
+    assert_eq!(f.row(&json!(legacy_child))["hierarchyOrder"], json!([9000, 7000]));
+}
+
+// Regression: addFor copies the default template through the linked-block checks supplied by #382.
+#[test]
+fn add_copies_default_template_with_linked_database() {
+    let f = Fixture::simple("nested-linked-template");
+    let parent = f.add(json!([{"title":"Parent"}]))["ids"][0].clone();
+    let view = f.ui("databases:get", json!({}))["views"][0]["_id"].clone();
+    let template = f.ui("databaseTemplates:save", json!({"name":"Linked","values":{}}));
+    let source_page = f.ui("databaseTemplates:list", json!({}))[0]["pageId"].clone();
+    f.w.app
+        .store
+        .write(|w| {
+            let page = source_page.as_str().unwrap();
+            let doc = w.get(Table::Docs, page)?.unwrap();
+            let me = w.get(Table::Members, &f.w.me)?.unwrap();
+            let live = super::super::prosemirror::live_document(w, page)?;
+            let blocks = json!([{"type":"databaseView","props":{"databaseId":f.db,"viewId":view,"config":"{}"}}]);
+            super::super::prosemirror::commit_prepared_document(
+                &Ctx::new(&f.w.app, &f.w.owner),
+                w,
+                &me,
+                json!({"docId":page,"content":krnl_docs::document::blocks_node(&blocks)?.to_json_string(),
+                "baseVersion":live.version,"expectedRevision":doc.get("revision"),"reason":"test template"}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.ui("databaseTemplates:configure", json!({"defaultId":template}));
+    let child = f.ui("databaseSubitems:add", json!({"rowId":parent}));
+    let row = f.row(&child["ids"][0]);
+    assert_eq!(row["parentId"], parent);
+    assert_ne!(row["pageId"], source_page);
+    let linked = f.w.ok(
+        &f.w.owner,
+        "databaseLinked:open",
+        json!({
+            "docId":row["pageId"],"databaseId":f.db,"viewId":view,"config":{}
+        }),
+    );
+    assert_eq!(linked["status"], "ready");
+    assert_eq!(linked["initial"]["rows"].as_array().unwrap().len(), 2);
 }
 
 // TS: hub/convex/databaseSubitems.performance.test.ts:11 all answer assertions on 10k rows/2k sub-items.
@@ -560,8 +641,8 @@ fn parent_expansion_answers() {
 }
 
 // TS: hub/convex/databaseCombined.test.ts:6 nested hierarchy, hydration and unchanged source settings.
-// Linked open/block writing is not ported (prosemirror.rs check_linked_blocks stops at unported!), so
-// these answer checks use databases:view with the same prepared request. Link lifecycle/ACL is outside this unit.
+// These hierarchy checks use databases:view with the prepared request. Linked opening, personal-view
+// selection and link lifecycle/ACL are covered by database_linked::tests on this PR's base, not here.
 #[test]
 fn combined_nested_answers() {
     let f = Fixture::simple("nested-combined");
@@ -605,7 +686,7 @@ fn combined_nested_answers() {
 }
 
 // TS: hub/tests/backend.test.ts:431 computed root key changes follow setParent's hierarchy.
-// The unported linked open call and browser subscriptions/fetch counts are omitted; view supplies its answer.
+// Linked opening and browser subscriptions/fetch counts are omitted; view supplies its answer.
 #[test]
 fn nested_computed_root_keys() {
     let f = Fixture::new(
@@ -708,7 +789,7 @@ fn agent_child_first_archives() {
     }
 }
 
-// TS: hub/convex/databases.test.ts:565 creation undo takes the hierarchy change recorded in the creation batch.
+// TS: hub/convex/databases.test.ts:567 creation undo takes the hierarchy change recorded in the creation batch.
 // Page archiving and incoming relations are already in databases::tests::creation_undo_keeps_page_hierarchy_and_incoming_relation_side_effects.
 #[test]
 fn creation_batch_hierarchy_undo() {

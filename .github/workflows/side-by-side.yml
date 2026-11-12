@@ -96,6 +96,8 @@ jobs:
       - name: Install the hub's packages
         working-directory: hub
         run: npm ci
+      - name: Test answer normalisation
+        run: node --test krnl/tools/side-by-side/tests/*.test.mjs
       # The verify skill's start ends with a picture of the app's first page, in headless Chromium.
       - name: Install Chromium for the verify skill
         working-directory: hub

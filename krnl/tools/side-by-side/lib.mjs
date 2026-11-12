@@ -254,6 +254,21 @@ const nameNumber = (n) => Number(/#(\d+)>$/.exec(String(n))?.[1] ?? 0);
 /** Calls whose whole answer is a clock reading: the stamp inbox:restoreDone takes to undo a move. */
 const TIME_VALUE = new Set(['inbox:markManyDone']);
 
+// databases:convertProperty returns by_databaseId's index cursor under `cursor`, rather than
+// `continueCursor`. Keep its database and row position; only the embedded clock reading differs.
+function conversionCursor(value, name) {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const encoded = JSON.parse(value);
+    if (!Array.isArray(encoded) || encoded.length !== 3 || !encoded.every((k) => typeof k === 'string')) return undefined;
+    const [database, created, row] = encoded.map((k) => JSON.parse(k));
+    if (!isId(database) || tableOf(database) !== 'databases' || !isId(row) || tableOf(row) !== 'databaseRows' || typeof created !== 'number' || !Number.isFinite(created)) return undefined;
+    return JSON.stringify([name(database), normalise(created, name, '_creationTime'), name(row)].map((k) => JSON.stringify(k)));
+  } catch {
+    return undefined;
+  }
+}
+
 /** A call's answer, normalised. `deps` and `writes` are left out: their topics are keyed hashes made
  *  with each backend's own secret, so they never match. The tables they name are compared on their
  *  own (`tablesOf`). The envelope's keys are compared as a set and their order is counted on its own:
@@ -263,6 +278,10 @@ export function answerOf(result, name, path) {
   for (const k of Object.keys(result).sort()) {
     if (k === 'deps' || k === 'writes') continue;
     out[k] = normalise(result[k], name, k);
+  }
+  if (path === 'databases:convertProperty' && result.status === 'success') {
+    const cursor = conversionCursor(result.value?.cursor, name);
+    if (cursor !== undefined) out.value.cursor = cursor;
   }
   if (BY_RAW_ID.has(path) && Array.isArray(out.value)) out.value = [...out.value].sort((a, b) => String(a?._id).localeCompare(String(b?._id)));
   // workspaces:get sorts the sidebar's folders by `order` alone (workspaces.ts:41), so two projects'
