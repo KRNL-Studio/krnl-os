@@ -1265,3 +1265,75 @@ fn external_provenance_owned_tainted_edge_quarantines_family_control() {
     assert_eq!(raw_kept(&w), before);
     assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), ops);
 }
+
+fn collision_parent(w: &World, logged_parent: bool, keep_parent: bool) -> String {
+    let db = kept_database(w, &w.ws, None);
+    kept_form(w, &new_id(Table::DatabaseForms), 2.0, &db, &form_actor(w, &w.ws, "Contact"));
+    let live = json!({"workspaceId":w.ws,"name":"Independent live copy",
+        "properties":[{"id":"title","name":"Name","type":"title"}]});
+    w.app
+        .store
+        .write(|tx| {
+            if logged_parent {
+                tx.insert_moved(Table::Databases, &db, 20.0, serde_json::from_value(live.clone())?)?;
+            } else {
+                // Older independently materialised state, with no operation proving a move.
+                tx.conn()
+                    .execute("insert into databases(id,created,doc) values(?1,20,?2)", params![db, live.to_string()])?;
+            }
+            if !keep_parent {
+                tx.conn().execute("delete from importedRows where id=?1 and tbl='databases'", [&db])?;
+            }
+            tx.conn().execute(
+                "insert into importedFiles(id,workspaceId,contentType,size,sha256,content)
+            values('collision-file',?1,'text/plain',3,'sha',x'000102')",
+                [&w.ws],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    db
+}
+
+#[test]
+fn retry_boundary_unlogged_live_collision_retains_the_kept_parent_family() {
+    let w = World::new("kept-parent-collision");
+    let db = collision_parent(&w, false, true);
+    assert_eq!(logged(&w, &db), 0);
+    let before = raw_kept(&w);
+    let files = raw_files(&w);
+    let ops = w.app.store.ops_since(0, 10000).unwrap();
+    let live = w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap();
+    assert_eq!(before.len(), 4, "the kept parent, row, view and form must be present");
+    for _ in 0..2 {
+        run(&w, json!({}));
+        assert_eq!(raw_kept(&w), before, "an unlogged collision must retain the original parent and children");
+        assert_eq!(raw_files(&w), files);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), ops);
+        assert_eq!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap(), live);
+        assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseRows, &[("databaseId", json!(db))])).unwrap(), 0);
+        assert!(follow_ups(&w).is_empty());
+    }
+}
+
+#[test]
+fn retry_boundary_logged_or_live_only_parents_still_retry_children() {
+    for (logged_parent, keep_parent) in [(true, true), (false, false), (true, false)] {
+        let w = World::new("kept-parent-retry-control");
+        let db = collision_parent(&w, logged_parent, keep_parent);
+        let live = w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap();
+        let parent_ops = logged(&w, &db);
+        let files = raw_files(&w);
+        run(&w, json!({}));
+        assert!(still_kept(&w).is_empty());
+        assert_eq!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap(), live);
+        assert_eq!(logged(&w, &db), parent_ops, "retry must not rewrite the live parent");
+        for table in [Table::DatabaseRows, Table::DatabaseViews, Table::DatabaseForms] {
+            assert_eq!(w.app.store.read(|r| r.count(table, &[("databaseId", json!(db))])).unwrap(), 1);
+        }
+        let moved = w.app.store.ops_since(0, 10000).unwrap();
+        run(&w, json!({}));
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), moved, "retry must not duplicate child operations");
+        assert_eq!(raw_files(&w), files);
+    }
+}

@@ -2582,6 +2582,66 @@ fn staging_boundary_direct_template_preset_does_not_alias_an_option() {
     assert_eq!(d.row(&added["ids"][0])["values"]["text"], "fresh");
 }
 
+fn unused_legacy_default(name: &str) -> (Db, Value) {
+    let d = fixture(name);
+    let row = ids(&d.add(json!([{"title":"Same","text":"old"}])))[0].clone();
+    let template = d.call("databaseTemplates:save", json!({"name":"Legacy","values":{"text":"safe"}}));
+    let mut old = d.stored(Table::DatabaseTemplates, &template);
+    old["values"]["text"] = json!("A\0");
+    external_raw(&d.w, Table::DatabaseTemplates, template.as_str().unwrap(), old);
+    (d, row)
+}
+
+#[test]
+fn retry_boundary_existing_key_does_not_consume_legacy_template_defaults() {
+    let (d, row) = unused_legacy_default("unused-default-upsert");
+    let added = d.call(
+        "databases:rowsAdd",
+        json!({"template":"Legacy","keyProperty":"title",
+        "rows":[{"title":"Same","amount":3}]}),
+    );
+    assert_eq!(added["ids"], json!([row]));
+    assert_eq!(d.row_count(), 1);
+    let values = d.row(&row)["values"].clone();
+    assert_eq!(values["text"], "old");
+    assert_eq!(values["amount"], 3);
+}
+
+#[test]
+fn retry_boundary_explicit_cells_override_legacy_template_defaults() {
+    let (d, _) = unused_legacy_default("unused-default-override");
+    let added = d.call(
+        "databases:rowsAdd",
+        json!({"template":"Legacy","rows":[
+        {"title":"Fresh","text":"fresh\0"},{"title":"Null","text":null}]}),
+    );
+    assert_eq!(d.row(&added["ids"][0])["values"]["text"], "fresh");
+    assert_eq!(d.row(&added["ids"][1])["values"]["text"], Value::Null);
+}
+
+#[test]
+fn retry_boundary_used_legacy_default_refuses_with_earlier_edit_rollback() {
+    let (d, _) = unused_legacy_default("used-default-rollback");
+    let before = external_documents(&d.w);
+    let result = d.w.call(
+        d.owner(),
+        "databases:rowsAdd",
+        json!({"databaseId":d.db,"template":"Legacy",
+        "keyProperty":"title","rows":[{"title":"Same","text":"updated"},{"title":"Needs default"}]}),
+    );
+    let error = result.expect_err("a copied old default must not be cleaned into new data");
+    assert!(error.to_string().contains("U+0000"), "{error}");
+    assert_eq!(external_documents(&d.w), before);
+}
+
+#[test]
+fn retry_boundary_default_consumption_guard_keeps_input_validation_order() {
+    let (d, _) = unused_legacy_default("unused-default-validation");
+    let without = d.refused("databases:rowsAdd", json!({"template":"","rows":[{"amount":"invalid"}]}));
+    let with = d.refused("databases:rowsAdd", json!({"template":"Legacy","rows":[{"amount":"invalid"}]}));
+    assert_eq!(with, without, "validate defaults and inputs before deciding which defaults will be copied");
+}
+
 #[test]
 fn lookup_boundary_raw_key_refuses_before_creating_a_clean_duplicate() {
     let d = fixture("raw-key-lookup");

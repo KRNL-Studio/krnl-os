@@ -106,7 +106,9 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         if family_tainted(w, &id, &doc)? {
             continue;
         }
-        if w.get(Table::Databases, &id)?.is_none() && !move_one(w, Table::Databases, &id, created, &doc)? {
+        // A live-only parent is a retry anchor. A kept parent colliding with an
+        // unlogged live copy must retain its own fields and children instead.
+        if !move_one(w, Table::Databases, &id, created, &doc)? && kept_parent_exists(w, &id)? {
             continue;
         }
         let Some(database) = w.get(Table::Databases, &id)? else {
@@ -181,6 +183,16 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             .map_err(anyhow::Error::from)?;
     }
     Ok(Value::Null)
+}
+
+fn kept_parent_exists(w: &Write, id: &str) -> AppResult<bool> {
+    Ok(w.conn()
+        .query_row(
+            "select exists(select 1 from importedRows where id = ?1 and tbl = ?2)",
+            params![id, Table::Databases.name()],
+            |r| r.get(0),
+        )
+        .map_err(anyhow::Error::from)?)
 }
 
 fn continue_after(w: &Write, id: &str) -> AppResult<()> {
@@ -318,7 +330,9 @@ fn kept_forms(w: &Write) -> AppResult<()> {
         let Some(database_id) = fields.get("databaseId").and_then(Value::as_str) else { continue };
         let go = match w.get(Table::Databases, database_id)? {
             Some(database) => {
-                !family_tainted(w, database_id, &Value::Object(database.clone()).to_string())?
+                // The separate form pass must honour the kept parent's collision refusal.
+                (!kept_parent_exists(w, database_id)? || w.moved_in_already(database_id)?)
+                    && !family_tainted(w, database_id, &Value::Object(database.clone()).to_string())?
                     && same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
                     && own_actor(w, &id, &doc)?
                     && move_one(w, Table::DatabaseForms, &id, created, &doc)?

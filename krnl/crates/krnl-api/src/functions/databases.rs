@@ -916,7 +916,6 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
     let expanded = resolve_template_values(&preset_values, me, now_ms());
     let defaults =
         validate_values(&props_value, &Value::Object(preset_relations(ctx, w, me, props, &spread(&expanded))?))?;
-    krnl_store::validate_borrowed_json(&defaults)?;
     let defaults = defaults.as_object().cloned().unwrap_or_default();
     let mut inputs: Vec<Map<String, Value>> = Vec::new();
     for input in rows {
@@ -971,6 +970,14 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         let mut row = match existing {
             Some(id) => rows_by_id[&id].clone(),
             None => {
+                // TS merges defaults only for new rows. Check only the borrowed
+                // cells that explicit inputs do not replace, including null overrides.
+                let borrowed = defaults
+                    .iter()
+                    .filter(|(pid, _)| !input.contains_key(*pid))
+                    .map(|(pid, value)| (pid.clone(), value.clone()))
+                    .collect();
+                krnl_store::validate_borrowed_json(&Value::Object(borrowed))?;
                 let mut with_defaults = defaults.clone();
                 with_defaults.extend(input);
                 input = with_defaults;
