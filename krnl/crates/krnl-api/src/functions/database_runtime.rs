@@ -247,13 +247,10 @@ pub(crate) fn replace_documents(w: &Write, table: Table, documents: &[Doc]) -> A
     for document in documents {
         let id = string(&document["_id"]);
         match w.get(table, id)? {
-            Some(before) => {
-                let mut fields: Doc =
-                    before.keys().filter(|k| !k.starts_with('_')).map(|k| (k.clone(), Value::Null)).collect();
-                for (k, v) in document.iter().filter(|(k, _)| !k.starts_with('_')) {
-                    fields.insert(k.clone(), v.clone());
-                }
-                w.patch(table, id, fields)?;
+            Some(_) => {
+                let fields =
+                    document.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect();
+                w.replace(table, id, fields)?;
             }
             None => w.announce(table, document)?,
         }
@@ -594,5 +591,62 @@ mod tests {
         assert_eq!(get(&a)["computedErrors"], json!({ "g": "bad" }));
         assert_eq!(get(&b)["values"], json!({}));
         assert_eq!(get(&b)["computedErrors"], json!({}));
+    }
+
+    #[test]
+    fn legacy_boundary_replacement_distinguishes_null_and_absence() {
+        let x = fixture("boundary-replace-null");
+        let id = x.row(&x.database, json!({"kept":null,"removed":null}));
+        let mut row = x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap();
+        row.insert("bad\u{0}extra".into(), Value::Null);
+        x.store
+            .write(|w| {
+                let mut body = row.clone();
+                body.remove("_id");
+                body.remove("_creationTime");
+                Ok(w.conn()
+                    .execute("update databaseRows set doc=?2 where id=?1", [&id, &Value::Object(body).to_string()])?)
+            })
+            .unwrap();
+        row.remove("removed");
+        row.insert("explicit".into(), Value::Null);
+        x.store
+            .write(|w| replace_documents(w, Table::DatabaseRows, &[row.clone()]).map_err(anyhow::Error::from))
+            .unwrap();
+        assert_eq!(x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap(), row);
+        x.store
+            .write(|w| w.patch(Table::DatabaseRows, &id, serde_json::from_value(json!({"kept":null})).unwrap()))
+            .unwrap();
+        assert!(!x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap().contains_key("kept"));
+    }
+
+    #[test]
+    fn legacy_boundary_replacement_checks_the_batch_before_writes() {
+        let x = fixture("boundary-replace-batch");
+        let id = x.row(&x.database, json!({"kept":null}));
+        let before = x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap();
+        let log = x.store.ops_since(0, 10000).unwrap();
+        let mut changed = before.clone();
+        changed.insert("searchText".into(), json!("must roll back"));
+        let mut invalid = before.clone();
+        invalid.insert("_id".into(), json!(x.database));
+        let error = x
+            .store
+            .write(|w| {
+                replace_documents(w, Table::DatabaseRows, &[changed.clone(), invalid.clone()])
+                    .map_err(anyhow::Error::from)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("expected an ID in table"));
+        let too_many = vec![invalid; 501];
+        assert_eq!(
+            x.store
+                .write(|w| replace_documents(w, Table::DatabaseRows, &too_many).map_err(anyhow::Error::from))
+                .unwrap_err()
+                .to_string(),
+            "Batch is too large"
+        );
+        assert_eq!(x.store.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap(), before);
+        assert_eq!(x.store.ops_since(0, 10000).unwrap(), log);
     }
 }

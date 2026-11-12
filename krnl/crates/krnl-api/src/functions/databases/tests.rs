@@ -1994,3 +1994,147 @@ fn legacy_settings_can_be_carried_edited_and_explicitly_replaced_without_relaxin
     assert_eq!(d.stored(Table::Databases, &json!(d.db))["properties"], properties);
     assert_eq!(&d.w.app.store.ops_since(0, 10000).unwrap().0[..history.0.len()], history.0.as_slice());
 }
+
+#[test]
+fn legacy_boundary_reordered_relation_refuses_without_activating_hidden_target() {
+    let d = fixture("legacy-boundary-reorder");
+    let other = stranger();
+    d.w.ok(&other, "users:ensure", json!({}));
+    let ws = d.w.ok(&other, "workspaces:create", json!({"name":"Hidden"}));
+    let target = d.w.ok(&other, "databases:create", json!({"workspaceId":ws,"name":"Secret"}));
+    let target_row =
+        ids(&d.w.ok(&other, "databases:rowsAdd", json!({"databaseId":target,"rows":[{"title":"Hidden row"}]})))[0]
+            .clone();
+    assert!(d.w.call(d.owner(), "databases:get", json!({"databaseId":target})).is_err());
+    let source_row = ids(&d.add(json!([{"title":"Source"}])))[0].clone();
+    let mut source_body = d.stored(Table::DatabaseRows, &source_row);
+    source_body["values"]["rel"] = json!([target_row]);
+    source_body.as_object_mut().unwrap().remove("_id");
+    source_body.as_object_mut().unwrap().remove("_creationTime");
+    d.w.app
+        .store
+        .write(|w| {
+            Ok(w.conn().execute(
+                "update databaseRows set doc=?2 where id=?1",
+                [source_row.as_str().unwrap(), &source_body.to_string()],
+            )?)
+        })
+        .unwrap();
+    let relation = json!({"id":"rel","name":"Link","type":"relation","settings":{"relation":{
+        "databaseId":format!("{}\0",target.as_str().unwrap()),"twoWay":true,"pairedPropertyId":"back"}}});
+    let mut props = leads();
+    props.as_array_mut().unwrap().push(relation);
+    let mut source = d.stored(Table::Databases, &json!(d.db));
+    source["properties"] = props.clone();
+    let mut hidden = d.stored(Table::Databases, &target);
+    hidden["properties"].as_array_mut().unwrap().push(json!({"id":"back","name":"Back","type":"relation",
+        "settings":{"relation":{"databaseId":d.db,"twoWay":true,"pairedPropertyId":"rel"}}}));
+    d.w.app
+        .store
+        .write(|w| {
+            for (id, mut doc) in [(json!(d.db), source.clone()), (target.clone(), hidden.clone())] {
+                doc.as_object_mut().unwrap().remove("_id");
+                doc.as_object_mut().unwrap().remove("_creationTime");
+                w.conn()
+                    .execute("update databases set doc=?2 where id=?1", [id.as_str().unwrap(), &doc.to_string()])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let source_before = d.stored(Table::Databases, &json!(d.db));
+    let target_before = d.stored(Table::Databases, &target);
+    let row_before = d.stored(Table::DatabaseRows, &target_row);
+    let history = d.w.app.store.ops_since(0, 10000).unwrap();
+    props.as_array_mut().unwrap().rotate_right(1);
+    let ctx = Ctx::new(&d.w.app, d.owner());
+    let error =
+        d.w.app
+            .store
+            .write(|w| {
+                w.patch(Table::DatabaseRows, target_row.as_str().unwrap(), fields(json!({"searchText":"staged"})))?;
+                assert_eq!(w.get(Table::DatabaseRows, target_row.as_str().unwrap())?.unwrap()["searchText"], "staged");
+                Ok(save_properties(&ctx, w, json!({"databaseId":d.db,"properties":props}))?)
+            })
+            .expect_err("reordering must refuse displaced legacy reference");
+    assert!(format!("{error:#}").contains("U+0000"), "{error:#}");
+    assert_eq!(d.stored(Table::Databases, &json!(d.db)), source_before);
+    assert_eq!(d.stored(Table::Databases, &target), target_before);
+    assert_eq!(d.stored(Table::DatabaseRows, &target_row), row_before);
+    assert_eq!(d.w.app.store.ops_since(0, 10000).unwrap(), history);
+    assert_eq!(d.w.app.store.read(|r| r.count(Table::DatabaseRelationEdges, &[])).unwrap(), 0);
+    let shown = d.row(&source_row);
+    assert_eq!(shown["relations"]["rel"]["rows"], json!([]), "hidden target must not be exposed");
+    assert_eq!(shown["relations"]["rel"]["available"], false);
+    assert_eq!(d.stored(Table::DatabaseRows, &source_row)["values"]["rel"], json!([target_row]));
+    // A valid paired relation can be reordered and still edits its permitted target.
+    let l = linked("legacy-boundary-reorder-control", false);
+    let mut good = l.d.call("databases:get", json!({}))["database"]["properties"].clone();
+    good.as_array_mut().unwrap().rotate_right(1);
+    l.d.properties(good);
+    let added = ids(&l.d.add(json!([{"title":"Allowed","company":[l.targets[0]]}])))[0].clone();
+    assert!(l.on_b("databases:row", json!({"rowId":l.targets[0]}))["values"][l.paired()]
+        .as_array()
+        .unwrap()
+        .contains(&added));
+}
+
+#[test]
+fn legacy_boundary_public_migrations_preserve_null_extras() {
+    for automatic in [false, true] {
+        let d = fixture("legacy-boundary-null-migration");
+        let id = ids(&d.add(json!([{"title":"Row","text":"Remove"}])))[0].clone();
+        let mut row = d.stored(Table::DatabaseRows, &id);
+        row["bad\u{0}extra"] = Value::Null;
+        row["ordinaryNull"] = Value::Null;
+        row.as_object_mut().unwrap().remove("_id");
+        row.as_object_mut().unwrap().remove("_creationTime");
+        d.w.app
+            .store
+            .write(|w| {
+                Ok(w.conn()
+                    .execute("update databaseRows set doc=?2 where id=?1", [id.as_str().unwrap(), &row.to_string()])?)
+            })
+            .unwrap();
+        let history = d.w.app.store.ops_since(0, 10000).unwrap();
+        let mut props = leads();
+        if automatic {
+            props.as_array_mut().unwrap().push(json!({"id":"made","name":"Made","type":"created_time"}));
+        } else {
+            props.as_array_mut().unwrap().retain(|p| p["id"] != "text");
+        }
+        d.properties(props);
+        let after = d.stored(Table::DatabaseRows, &id);
+        assert_eq!(after.get("bad\u{0}extra"), Some(&Value::Null));
+        assert_eq!(after.get("ordinaryNull"), Some(&Value::Null));
+        if automatic {
+            assert!(after["values"]["made"].is_number());
+        } else {
+            assert!(after["values"].get("text").is_none());
+        }
+        let log = d.w.app.store.ops_since(0, 10000).unwrap();
+        assert_eq!(&log.0[..history.0.len()], history.0.as_slice());
+        assert!(log.0[history.0.len()..].iter().all(|o| !o.field.contains('\0')));
+    }
+}
+
+#[test]
+fn legacy_boundary_numeric_settings_browser_roundtrip() {
+    for (old, next) in [(json!(1.0), json!(1)), (json!(1), json!(1.0)), (json!(-0.0), json!(0))] {
+        let d = fixture("legacy-boundary-number");
+        let mut props = leads();
+        props[1]["settings"]["bad\u{0}key"] = old;
+        let mut db = d.stored(Table::Databases, &json!(d.db));
+        db["properties"] = props.clone();
+        db.as_object_mut().unwrap().remove("_id");
+        db.as_object_mut().unwrap().remove("_creationTime");
+        d.w.app
+            .store
+            .write(|w| Ok(w.conn().execute("update databases set doc=?2 where id=?1", [&d.db, &db.to_string()])?))
+            .unwrap();
+        props[1]["settings"]["bad\u{0}key"] = next;
+        props[0]["name"] = json!("Renamed");
+        d.properties(props.clone());
+        props[1]["settings"]["new\u{0}key"] = json!(1);
+        assert!(d.w.call(d.owner(), "databases:properties", json!({"databaseId":d.db,"properties":props})).is_err());
+    }
+}

@@ -273,8 +273,21 @@ fn a_row_the_store_refuses_stays_kept() {
         4.0,
         json!({ "workspaceId": w.ws, "databaseId": db, "pageId": page, "values": {} }),
     );
+    let duplicate = new_id(Table::DatabaseRows);
+    let body = json!({"workspaceId":w.ws,"databaseId":db,"values":{}});
+    kept(&w, "databaseRows", &duplicate, 5.0, body.clone());
+    w.app
+        .store
+        .write(|t| {
+            Ok(t.conn().execute(
+                "insert into databaseRows(id,created,doc) values(?1,5,?2)",
+                params![duplicate, body.to_string()],
+            )?)
+        })
+        .unwrap();
     run(&w, json!({}));
-    let mut refused = [format!("databaseRows {odd}"), format!("databaseRows {paged}")];
+    let mut refused =
+        [format!("databaseRows {odd}"), format!("databaseRows {paged}"), format!("databaseRows {duplicate}")];
     refused.sort();
     assert_eq!(still_kept(&w), refused);
     assert!(w.app.store.read(|r| r.get(Table::DatabaseRows, &fine)).unwrap().is_some());
@@ -690,4 +703,276 @@ fn only_a_kept_form_known_to_be_an_orphan_goes() {
         [&other_table, &not_an_id, &a_row].iter().map(|id| format!("databaseForms {id}")).collect();
     expected.sort();
     assert_eq!(still_kept(&w), expected);
+}
+
+type KeptRow = (String, String, f64, String, String);
+type KeptFile = (String, String, String, i64, String, Vec<u8>);
+
+fn raw_kept(w: &World) -> Vec<KeptRow> {
+    w.app
+        .store
+        .read(|r| {
+            let mut s = r.conn().prepare("select id,tbl,created,doc,workspaceId from importedRows order by tbl,id")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+fn raw_files(w: &World) -> Vec<KeptFile> {
+    w.app
+        .store
+        .read(|r| {
+            let mut s = r
+                .conn()
+                .prepare("select id,workspaceId,contentType,size,sha256,content from importedFiles order by id")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn legacy_boundary_kept_references_and_ids_are_quarantined_without_cleanup() {
+    for kind in 0..4 {
+        let w = World::new("boundary-kept-nul");
+        let db = kept_database(&w, &w.ws, None);
+        let row = new_id(Table::DatabaseRows);
+        let row = if kind == 2 { format!("{row}\0") } else { row };
+        let mut fields =
+            json!({"workspaceId":w.ws,"databaseId":db,"values":{"rel":[format!("{}\0",new_id(Table::DatabaseRows))]}});
+        if kind == 2 {
+            fields["values"] = json!({});
+        }
+        kept(&w, "databaseRows", &row, 3.5, fields);
+        if kind == 0 {
+            w.app.store.write(|t|Ok(t.conn().execute(
+                "update importedRows set doc=json_set(doc,'$.properties',json(?2)) where id=?1",
+                params![db,json!([{"id":"rel","name":"Link","type":"relation","settings":{"relation":{"databaseId":format!("{}\0",new_id(Table::Databases)),"twoWay":false}}}]).to_string()])?)).unwrap();
+        }
+        if kind == 3 {
+            w.app
+                .store
+                .write(|t| {
+                    Ok(t.conn().execute(
+                        "update importedRows set doc=?2 where id=?1",
+                        params![
+                            row,
+                            json!({"workspaceId":w.ws,"databaseId":db,"values":{r"literal\u0000":["ok"]}}).to_string()
+                        ],
+                    )?)
+                })
+                .unwrap();
+        }
+        w.app.store.write(|t|Ok(t.conn().execute(
+            "insert into importedFiles(id,workspaceId,contentType,size,sha256,content) values('file',?1,'text/plain',3,'sha',x'000102')",
+            [&w.ws])?)).unwrap();
+        let before = raw_kept(&w);
+        let files = raw_files(&w);
+        let log = w.app.store.ops_since(0, 10000).unwrap();
+        for _ in 0..2 {
+            run(&w, json!({}));
+            if kind < 3 {
+                assert_eq!(raw_kept(&w), before, "unsafe family changed");
+                assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+                assert!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().is_none());
+            } else {
+                assert!(still_kept(&w).is_empty(), "literal escapes are safe");
+            }
+            assert_eq!(raw_files(&w), files);
+            assert!(follow_ups(&w).is_empty(), "quarantine must not reschedule itself");
+        }
+    }
+}
+
+#[test]
+fn legacy_boundary_kept_family_retry_and_live_parent_pending_children() {
+    for already_live in [false, true] {
+        let w = World::new("boundary-kept-retry");
+        let db = kept_database(&w, &w.ws, None);
+        if already_live {
+            let doc = raw_kept(&w).into_iter().find(|r| r.0 == db).unwrap().3;
+            w.app
+                .store
+                .write(|t| {
+                    t.insert_moved(Table::Databases, &db, 1.0, serde_json::from_str(&doc)?)?;
+                    Ok(t.conn().execute("delete from importedRows where id=?1", [&db])?)
+                })
+                .unwrap();
+        }
+        let row = new_id(Table::DatabaseRows);
+        let target = new_id(Table::DatabaseRows);
+        let edge = new_id(Table::DatabaseRelationEdges);
+        let bad = json!({"workspaceId":w.ws,"databaseId":db,"values":{"bad\u{0}key":1,"rel":[target]}});
+        kept(&w, "databaseRows", &row, 4.5, bad.clone());
+        kept(
+            &w,
+            "databaseRelationEdges",
+            &edge,
+            5.5,
+            json!({"databaseId":db,"sourceId":row,"propertyId":"rel","targetId":target}),
+        );
+        let snapshot = raw_kept(&w);
+        let log = w.app.store.ops_since(0, 10000).unwrap();
+        for _ in 0..2 {
+            run(&w, json!({}));
+            assert_eq!(raw_kept(&w), snapshot, "keep the retry anchor, sibling, view and edge");
+            assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+        }
+        let mut repaired = bad;
+        repaired["values"].as_object_mut().unwrap().remove("bad\u{0}key");
+        w.app
+            .store
+            .write(|t| {
+                Ok(t.conn()
+                    .execute("update importedRows set doc=?2 where id=?1", params![row, repaired.to_string()])?)
+            })
+            .unwrap();
+        run(&w, json!({}));
+        assert!(still_kept(&w).is_empty(), "repaired ordinary children must be rediscovered");
+        assert!(w.app.store.read(|r| r.get(Table::DatabaseRelationEdges, &edge)).unwrap().is_some());
+        assert_eq!(w.app.store.read(|r| r.get(Table::DatabaseRows, &row)).unwrap().unwrap()["_creationTime"], 4.5);
+        let moved = w.app.store.ops_since(0, 10000).unwrap();
+        run(&w, json!({}));
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), moved, "no duplicate move ops");
+    }
+}
+
+#[test]
+fn legacy_boundary_invalid_project_does_not_poison_batch_or_continuation() {
+    let w = World::new("boundary-kept-project");
+    let mut ids = [new_id(Table::Databases), new_id(Table::Databases), new_id(Table::Databases)];
+    ids.sort();
+    for (i, id) in ids.iter().enumerate() {
+        let mut fields = json!({"workspaceId":w.ws,"name":"Family","properties":[]});
+        if i == 1 {
+            fields["projectId"] = json!(format!("{}\0", new_id(Table::Projects)));
+        }
+        kept(&w, "databases", id, 1.0, fields);
+    }
+    for _ in 0..201 {
+        kept(
+            &w,
+            "databaseRows",
+            &new_id(Table::DatabaseRows),
+            2.0,
+            json!({"workspaceId":w.ws,"databaseId":ids[0],"values":{}}),
+        );
+    }
+
+    let unsafe_row = new_id(Table::DatabaseRows);
+    kept(
+        &w,
+        "databaseRows",
+        &unsafe_row,
+        3.0,
+        json!({"workspaceId":w.ws,"databaseId":ids[1],"values":{"rel":["kept"]}}),
+    );
+    kept(
+        &w,
+        "databaseViews",
+        &new_id(Table::DatabaseViews),
+        4.0,
+        json!({"workspaceId":w.ws,"databaseId":ids[1],"name":"Kept"}),
+    );
+    kept(
+        &w,
+        "databaseRelationEdges",
+        &new_id(Table::DatabaseRelationEdges),
+        5.0,
+        json!({"databaseId":ids[1],"sourceId":unsafe_row,"propertyId":"rel","targetId":"kept"}),
+    );
+    let unsafe_before: Vec<_> = raw_kept(&w)
+        .into_iter()
+        .filter(|r| r.0 == ids[1] || serde_json::from_str::<Value>(&r.3).unwrap()["databaseId"] == ids[1])
+        .collect();
+    run(&w, json!({}));
+    let jobs = follow_ups(&w);
+    assert_eq!(jobs.len(), 1);
+    run(&w, jobs[0]["args"][0].clone());
+    for _ in 0..2 {
+        run(&w, json!({}));
+    }
+    assert_eq!(raw_kept(&w), unsafe_before);
+    for id in [&ids[0], &ids[2]] {
+        assert!(w.app.store.read(|r| r.get(Table::Databases, id)).unwrap().is_some());
+    }
+    assert_eq!(follow_ups(&w).len(), 1, "no zero-progress continuation");
+}
+
+#[test]
+fn legacy_boundary_late_storage_failure_rolls_back_whole_move() {
+    for clock in [false, true] {
+        let w = World::new("boundary-kept-sql-failure");
+        let db = kept_database(&w, &w.ws, None);
+        if clock {
+            let props = json!([{"id":"clock","name":"Clock","type":"formula","settings":{"formula":{
+                "expression":"dateAdd(now(), 1, \"days\")","resultType":"date","bindings":{}}}}]);
+            w.app.store.write(|t|Ok(t.conn().execute(
+                "update importedRows set doc=json_set(doc,'$.properties',json(?2),'$.storedComputed',json('[\"clock\"]')) where id=?1",
+                params![db,props.to_string()])?)).unwrap();
+        }
+        let before = raw_kept(&w);
+        let log = w.app.store.ops_since(0, 10000).unwrap();
+        let sql = if clock {
+            "create trigger fail_move before insert on _scheduled_functions begin select raise(abort,'injected late move failure'); end;".to_owned()
+        } else {
+            format!(
+            "create trigger fail_move before insert on ops when new.tbl = {} begin select raise(abort,'injected late move failure'); end;",
+            Table::DatabaseRows.number())
+        };
+        w.app.store.write(|t| Ok(t.conn().execute_batch(&sql)?)).unwrap();
+        let error = w
+            .app
+            .store
+            .write(|t| move_in(&w.app, t, json!({})).map_err(anyhow::Error::from))
+            .expect_err("unexpected late SQL failures must propagate");
+        assert!(format!("{error:#}").contains("injected late move failure"), "{error:#}");
+        assert_eq!(raw_kept(&w), before);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+        assert!(w.app.store.read(|r| r.get(Table::Databases, &db)).unwrap().is_none());
+    }
+}
+
+#[test]
+fn legacy_boundary_deferred_page_source_keeps_edge_until_repair() {
+    let w = World::new("boundary-deferred-edge");
+    let db = w.ok(&w.owner, "databases:create", json!({"workspaceId":w.ws,"name":"Live"}));
+    let row = new_id(Table::DatabaseRows);
+    let target = new_id(Table::DatabaseRows);
+    let page = new_id(Table::Docs);
+    let edge = new_id(Table::DatabaseRelationEdges);
+    kept(
+        &w,
+        "databaseRows",
+        &row,
+        4.0,
+        json!({"workspaceId":w.ws,"databaseId":db,"pageId":page,"values":{"rel":[target]}}),
+    );
+    kept(
+        &w,
+        "databaseRelationEdges",
+        &edge,
+        5.0,
+        json!({"databaseId":db,"sourceId":row,"propertyId":"rel","targetId":target}),
+    );
+    let before = raw_kept(&w);
+    for _ in 0..2 {
+        run(&w, json!({}));
+        assert_eq!(raw_kept(&w), before);
+    }
+    w.app
+        .store
+        .write(|t| {
+            t.insert_moved(
+                Table::Docs,
+                &page,
+                3.0,
+                serde_json::from_value(json!({"workspaceId":w.ws,"databaseRowId":row,"title":"Owned"})).unwrap(),
+            )
+        })
+        .unwrap();
+    run(&w, json!({}));
+    assert!(still_kept(&w).is_empty());
+    assert!(w.app.store.read(|r| r.get(Table::DatabaseRelationEdges, &edge)).unwrap().is_some());
 }

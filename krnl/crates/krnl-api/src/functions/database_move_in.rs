@@ -20,7 +20,7 @@
 
 use krnl_core::{id::is_id_of, table_number_of, AppResult, Table};
 use krnl_store::rusqlite::{params, ToSql};
-use krnl_store::{Doc, Write};
+use krnl_store::{validate_moved, Doc, Write};
 use serde_json::{json, Value};
 
 use super::database_computed::schedule_time_refresh;
@@ -53,24 +53,45 @@ const BATCH: usize = 200;
 /// A database whose id this device has a change for already (it arrived by sync from a device that moved
 /// it in) is not moved again: its kept copy goes, and so does each of its rows that is here too, while
 /// the others move in. When it was deleted since, its rows stay kept. A row that cannot move (an id of another table, fields that do not read
-/// or the store refuses) keeps its place and is skipped, so it never holds the others up; its database's
-/// rows wait with a database that cannot move.
+/// or the store refuses) keeps its place and is skipped; unexpected storage errors abort the job.
+/// A family with NUL in an owned row's id, keys or values stays intact for explicit repair.
+/// This is a deliberate integrity exception for core-only legacy data, which hosted exports cannot hold.
+/// Periodic passes also revisit ordinary kept children whose database is live already.
 fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     let after = args.get("after").and_then(Value::as_str).unwrap_or("");
     let databases = kept(
         w,
-        "select id, created, doc from importedRows where tbl = ?1 and id > ?2 order by id",
+        &format!(
+            "select id, created, doc from importedRows where tbl = ?1 and id > ?2
+             union all
+             select id, created, doc from databases d where id > ?2
+             and not exists (select 1 from importedRows k where k.id = d.id and k.tbl = ?1)
+             and id in (select case when json_valid(doc) then json_extract(doc, '$.databaseId') end
+                        from importedRows where tbl in ({}))
+             order by id",
+            CHILDREN
+                .iter()
+                .filter(|(t, _)| *t != Table::DatabaseForms)
+                .map(|(t, _)| format!("'{}'", t.name()))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         params![Table::Databases.name(), after],
     )?;
     let mut looked = 0;
     for (id, created, doc) in databases {
         looked += 1;
+        // Core-only legacy data could never come from hosted JSONB. Keep the original
+        // family before ownership lookups, parent consumption or clock writes.
+        if family_tainted(w, &id, &doc)? {
+            continue;
+        }
         // One here already (moved in, or arrived by sync) is `move_one`'s to settle, wherever it is now.
         if !w.moved_in_already(&id)? && homeless(w, &doc)? {
             drop_kept(w, &id)?;
             continue;
         }
-        if !move_one(w, Table::Databases, &id, created, &doc)? {
+        if w.get(Table::Databases, &id)?.is_none() && !move_one(w, Table::Databases, &id, created, &doc)? {
             continue;
         }
         let Some(database) = w.get(Table::Databases, &id)? else {
@@ -82,21 +103,19 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             continue;
         };
         // Its kept copy becomes the note that its round of clock formulas is to start again.
-        w.conn()
+        let noted = w
+            .conn()
             .execute(
                 "update importedRows set tbl = ?2, doc = '{}' where id = ?1 and tbl = ?3",
                 params![id, TIME_REFRESH, Table::Databases.name()],
             )
             .map_err(anyhow::Error::from)?;
         for &(table, by) in CHILDREN {
-            let rows = kept(
-                w,
-                &format!(
-                    "select id, created, doc from importedRows where tbl = ?1
-                     and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2 order by id"
-                ),
-                params![table.name(), id],
-            )?;
+            // Existing live parents leave forms to the original actor-ownership pass.
+            if table == Table::DatabaseForms && noted == 0 {
+                continue;
+            }
+            let rows = children(w, table, by, &id)?;
             for (row, created, doc) in rows {
                 looked += 1;
                 // A row of another workspace that names this database never moves into it. Every table
@@ -129,6 +148,11 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
         match w.get(Table::Databases, &id)? {
             Some(database) => {
                 if let Err(error) = schedule_time_refresh(w, &Value::Object(database)) {
+                    if let krnl_core::AppError::Internal(inner) = &error {
+                        if inner.chain().any(|e| e.is::<krnl_store::rusqlite::Error>()) {
+                            return Err(error);
+                        }
+                    }
                     tracing::warn!(id, ?error, "Could not start a moved database's clock round");
                 }
             }
@@ -139,6 +163,62 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
             .map_err(anyhow::Error::from)?;
     }
     Ok(Value::Null)
+}
+
+/// SQLite JSON extraction truncates NUL text. Compare the decoded reference too, so a
+/// malformed reference cannot claim a valid family.
+fn children(w: &Write, table: Table, by: &str, id: &str) -> AppResult<Vec<(String, f64, String)>> {
+    let mut rows = kept(
+        w,
+        &format!(
+            "select id, created, doc from importedRows where tbl = ?1
+         and case when json_valid(doc) then json_extract(doc, '$.{by}') end = ?2 order by id"
+        ),
+        params![table.name(), id],
+    )?;
+    rows.retain(|(_, _, doc)| {
+        serde_json::from_str::<Doc>(doc).ok().is_some_and(|d| d.get(by).and_then(Value::as_str) == Some(id))
+    });
+    Ok(rows)
+}
+
+fn tainted(id: &str, doc: &str) -> bool {
+    if id.contains('\0') {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(doc) else { return false };
+    let mut pending = vec![&value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(s) if s.contains('\0') => return true,
+            Value::Array(a) => pending.extend(a),
+            Value::Object(o) => {
+                if o.keys().any(|k| k.contains('\0')) {
+                    return true;
+                }
+                pending.extend(o.values());
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Keep owned tainted families intact. A live parent is also a retry anchor: ordinary
+/// pending children are rediscovered by the next periodic pass after an explicit repair.
+fn family_tainted(w: &Write, id: &str, doc: &str) -> AppResult<bool> {
+    if tainted(id, doc) {
+        return Ok(true);
+    }
+    let database = w.get(Table::Databases, id)?.or_else(|| serde_json::from_str::<Doc>(doc).ok()).unwrap_or_default();
+    for &(table, by) in CHILDREN {
+        for (row, _, doc) in children(w, table, by, id)? {
+            if (!table.in_workspace() || of_workspace(&doc, database.get("workspaceId"))) && tainted(&row, &doc) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a kept database's workspace, or the project it is in, has been deleted for good while it was
@@ -196,11 +276,15 @@ fn kept_forms(w: &Write) -> AppResult<()> {
         params![Table::DatabaseForms.name()],
     )?;
     for (id, created, doc) in forms {
+        if tainted(&id, &doc) {
+            continue;
+        }
         let Ok(fields) = serde_json::from_str::<Doc>(&doc) else { continue };
         let Some(database_id) = fields.get("databaseId").and_then(Value::as_str) else { continue };
         let go = match w.get(Table::Databases, database_id)? {
             Some(database) => {
-                same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
+                !family_tainted(w, database_id, &Value::Object(database.clone()).to_string())?
+                    && same_workspace(database.get("workspaceId"), fields.get("workspaceId"))
                     && own_actor(w, &id, &doc)?
                     && move_one(w, Table::DatabaseForms, &id, created, &doc)?
             }
@@ -293,10 +377,18 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
     if w.moved_in_already(id)? {
         return Ok(true);
     }
+    if w.get(table, id)?.is_some() {
+        // An old live row without a log is a known insertion refusal, not a SQL failure.
+        return Ok(false);
+    }
     let Ok(mut fields) = serde_json::from_str::<Doc>(doc) else {
         tracing::warn!(id, table = table.name(), "Kept row's fields do not read");
         return Ok(false);
     };
+    if let Err(error) = validate_moved(table, id, &fields) {
+        tracing::warn!(id, table = table.name(), %error, "Kept row could not move in");
+        return Ok(false);
+    }
     if table == Table::Databases {
         fields.remove("timeRefreshAt");
     }
@@ -304,15 +396,29 @@ fn move_one(w: &Write, table: Table, id: &str, created: f64, doc: &str) -> AppRe
         tracing::warn!(id, "Kept row names a page that is not its own");
         return Ok(false);
     }
+    if table == Table::DatabaseRelationEdges {
+        let source = fields.get("sourceId").and_then(Value::as_str).unwrap_or_default();
+        if w.get(Table::DatabaseRows, source)?.is_none() {
+            let pending: bool = w
+                .conn()
+                .query_row(
+                    "select exists(select 1 from importedRows where id = ?1 and tbl = ?2)",
+                    params![source, Table::DatabaseRows.name()],
+                    |r| r.get(0),
+                )
+                .map_err(anyhow::Error::from)?;
+            if pending {
+                return Ok(false);
+            }
+        }
+    }
     if table == Table::DatabaseRelationEdges && !mirrors_its_cell(w, &fields)? {
         tracing::warn!(id, "Kept relation edge no longer matches its row's cell");
         return Ok(true);
     }
-    // The store checks a row before it writes anything of it.
-    if let Err(error) = w.insert_moved(table, id, created, fields) {
-        tracing::warn!(id, table = table.name(), %error, "Kept row could not move in");
-        return Ok(false);
-    }
+    // Known validation refusals were handled before writing. A late storage failure
+    // must roll back this whole job, including earlier rows and their operations.
+    w.insert_moved(table, id, created, fields)?;
     Ok(true)
 }
 
