@@ -493,6 +493,40 @@ fn boards_and_changes_past_the_nesting_bound_are_refused_and_nothing_is_written(
         .unwrap();
 }
 
+// TS: hub/convex/boards.ts:250, a split UTF-16 pair is refused by the raw JSONB lookup.
+#[test]
+fn split_surrogate_hids_refuse_instead_of_colliding_with_the_shorter_prefix() {
+    let w = World::new("board-split-hid");
+    let b = create(&w, "Plan");
+    let prefix = "p".repeat(79);
+    append(&w, &b, vec![op(&prefix)]);
+    let before = ops(&w, &b);
+    let board = w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap();
+    let log = w.app.store.ops_since(0, 10000).unwrap();
+    let split = op(&format!("{prefix}😀"));
+    for batch in [vec![split.clone(), split.clone()], vec![split.clone()], vec![op("staged"), split.clone()]] {
+        assert!(matches!(
+            w.call(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":batch})),
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(ops(&w, &b), before);
+        assert_eq!(w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap(), board);
+        assert_eq!(w.app.store.ops_since(0, 10000).unwrap(), log);
+    }
+    let mut invalid = op("invalid");
+    invalid["inv"] = json!("{");
+    assert_eq!(
+        w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[split,invalid]})),
+        "That change is not valid JSON"
+    );
+    let intact = format!("{}😀", "p".repeat(78));
+    append(&w, &b, vec![op(&format!("{intact}suffix")), op(&intact)]);
+    assert_eq!(
+        ops(&w, &b).iter().map(|v| v.get("hid").unwrap().clone()).collect::<Vec<_>>(),
+        vec![json!(prefix), json!(intact)]
+    );
+}
+
 // TS: hub/convex/boards.ts:236-260 validates the entire batch before raw JSONB index lookups.
 #[test]
 fn nul_hids_refuse_duplicates_retries_and_roll_back_earlier_ops_after_validation() {

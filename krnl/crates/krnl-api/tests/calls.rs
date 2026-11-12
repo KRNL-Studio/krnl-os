@@ -222,7 +222,7 @@ async fn pagination_options_are_read_as_the_engine_reads_them() {
     assert_eq!(next["isDone"], true);
 }
 
-// TS: boards.ts:236-260 raw JSONB index NUL refusal maps to the generic RPC error.
+// TS: boards.ts:236-260 raw JSONB NUL or split-surrogate refusal maps to the generic RPC error.
 #[tokio::test(flavor = "multi_thread")]
 async fn board_nul_hid_rpc_refusal_is_generic_and_rolls_back_the_batch() {
     let l = local();
@@ -242,7 +242,14 @@ async fn board_nul_hid_rpc_refusal_is_generic_and_rolls_back_the_batch() {
             .collect::<Vec<_>>()
     };
     let log = mutation_log();
-    for batch in [vec![op("h\u{0}id"), op("h\u{0}id")], vec![op("h\u{0}id")], vec![op("staged"), op("h\u{0}id")]] {
+    let split = format!("{}😀", "p".repeat(79));
+    for batch in [
+        vec![op("h\u{0}id"), op("h\u{0}id")],
+        vec![op("h\u{0}id")],
+        vec![op("staged"), op("h\u{0}id")],
+        vec![op(&split)],
+        vec![op("staged"), op(&split)],
+    ] {
         assert_eq!(l.call("mutation", "boards:appendOps", json!({"boardId":board,"ops":batch})).await, server_error());
         assert_eq!(l.ok("query", "boards:ops", json!({"boardId":board,"after":0})).await, json!([]));
         assert_eq!(l.app.store.read(|r| r.get(Table::Boards, board.as_str().unwrap())).unwrap(), before);

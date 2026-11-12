@@ -1826,6 +1826,7 @@ fn nul_rows_refuse_hidden_foreign_grants_and_disguised_queue_work_with_full_roll
         .unwrap();
     let before = import_state(&store);
     let s = sample();
+    let staged_grant = new_id(Table::Grants);
     let issue = new_id(Table::Issues);
     let mut hidden = foreign_member.clone();
     hidden.insert(5, '\0');
@@ -1848,10 +1849,17 @@ fn nul_rows_refuse_hidden_foreign_grants_and_disguised_queue_work_with_full_roll
         let lines = s.edited(|l| {
             l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
             l[ISSUE]["doc"]["workQueue"] = json!({"state":"queued"});
-            // Last row, after live rows, ops, kept rows and file bytes.
+            l.push(row(
+                "grants",
+                &staged_grant,
+                1793927224400.0,
+                json!({"workspaceId":s.ws,"memberId":member_of(&s, BEA_MEMBER),"perms":{"boards":"edit"}}),
+            ));
+            // Last row, after live rows, a grant, ops, kept rows and file bytes.
             l.push(bad.clone());
         });
-        // Prove the fixture really stages each kind before the same refusal boundary.
+        // Prove these rows/bytes/ops were staged. Bindings are written only in finish, which is
+        // not reached here; the snapshot checks only that existing bindings remain unchanged.
         let error = store
             .write(|w| {
                 let mut run = Run::new(w, "test|staged".into(), "verify@atlas.test", 87, millis_now());
@@ -1859,6 +1867,7 @@ fn nul_rows_refuse_hidden_foreign_grants_and_disguised_queue_work_with_full_roll
                     run.take(line.clone())?;
                 }
                 run.end_file()?;
+                assert!(w.get(Table::Grants, &staged_grant)?.is_some());
                 assert_eq!(w.get(Table::Issues, &s.issue)?.unwrap().get("workQueue"), None);
                 let kept: String = w.conn().query_row(
                     "select doc from importedRows where id=?1 and tbl=?2",

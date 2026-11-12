@@ -288,8 +288,8 @@ fn theme_of(board: &str, fallback: Value, explicit: bool) -> AppResult<Value> {
     if explicit {
         return Ok(fallback);
     }
-    // TS stores a board of any depth. Past the bound it is refused: every read of it would be
-    // refused anyway (replay's safeIds), and parsing it could overflow the stack. A deliberate difference.
+    // TS can store deeper boards, including unused nested fields. Refusing them before recursive
+    // parsing protects the call stack and is a deliberate difference from those accepted snapshots.
     let parsed = match parse_json(board) {
         Ok(parsed) => parsed,
         Err(ParseError::Invalid) => return Err(bad("Board is not valid JSON")),
@@ -445,8 +445,12 @@ fn append_ops(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         check_op_json(&o.inv)?;
     }
     for o in ops {
-        let hid = js_slice(&o.hid, 80);
-        let range = Index::get(Table::BoardOps, "by_boardId_and_hid")?.eq("boardId", board_id.as_str()).eq("hid", hid);
+        // TS slice can leave a lone surrogate, which its raw JSONB lookup refuses. Do not drop
+        // that unit and accidentally deduplicate against a different, shorter operation ID.
+        let hid = String::from_utf16(&o.hid.encode_utf16().take(80).collect::<Vec<_>>())
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let range =
+            Index::get(Table::BoardOps, "by_boardId_and_hid")?.eq("boardId", board_id.as_str()).eq("hid", hid.as_str());
         if !take_rows(w.walk(&range, Order::Asc, None)?, 1).is_empty() {
             continue;
         }

@@ -209,6 +209,10 @@ impl Cursor {
         let (Some(created), Some(id), true) = (created, id, self.keys.len() == n + 2) else {
             bail!("the cursor is not one of {}.{}", index.table.name(), index.name)
         };
+        // TS compares every decoded cursor key, including keys fixed by the range's equal prefix.
+        for value in self.keys.iter().flatten() {
+            crate::docs::check_json(value, true)?;
+        }
         let mut out = Vec::with_capacity(2 * (n - eq) + 2);
         for k in &self.keys[eq..n] {
             let (t, v) = sort_key(k.as_ref());
@@ -935,6 +939,31 @@ mod tests {
             })
             .unwrap();
         assert_eq!(revisions, vec![json!(5), json!(4)]);
+    }
+
+    #[test]
+    fn decoded_cursor_values_refuse_nul_even_in_the_equal_prefix() {
+        let store = Store::open(&temp_db("cursor-nul"), &[32u8; 32]).unwrap();
+        let index = Index::get(Table::BoardOps, "by_boardId_and_hid").unwrap();
+        let valid = index.cursor(&obj(json!({"boardId":"b","hid":"a","_creationTime":0,"_id":"id"})));
+        let log = store.ops_since(0, 10000).unwrap();
+        for (key, value) in
+            [(0, json!("b\u{0}")), (1, json!("a\u{0}")), (1, json!({"bad\u{0}key":"a"})), (3, json!("id\u{0}"))]
+        {
+            let mut cursor = valid.clone();
+            cursor.keys[key] = Some(value);
+            let cursor = Cursor::decode(&cursor.encode()).unwrap();
+            for range in [index.all(), index.eq("boardId", "b"), index.eq("boardId", "b").eq("hid", "a")] {
+                for order in [Order::Asc, Order::Desc] {
+                    let error = store.read(|r| r.walk(&range, order, Some(&cursor)).map(|_| ())).unwrap_err();
+                    assert!(error.to_string().contains("U+0000"), "{error:#}");
+                }
+            }
+        }
+        let mut literal = valid;
+        literal.keys[1] = Some(json!(r"a\u0000"));
+        assert!(store.read(|r| r.walk(&index.all(), Order::Asc, Some(&literal)).map(|_| ())).is_ok());
+        assert_eq!(store.ops_since(0, 10000).unwrap(), log);
     }
 
     /// The cursor is written as today's backend writes it, so the UI holds the same text.

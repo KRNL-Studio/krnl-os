@@ -89,8 +89,8 @@ impl<'de> Deserialize<'de> for Node {
         d.deserialize_any(V)
     }
 }
-/// The most levels of lists and objects a board document or op may nest. Today's backend replays
-/// none deeper than 201 (safeIds stops there), so no board it can open is refused here. A document
+/// The most levels of lists and objects a board document or op may nest. This deliberately refuses
+/// some snapshots TS accepts, including deep unused fields that safeIds does not visit. A document
 /// past this is never parsed: every recursive walk over a parsed one (Deserialize, Clone, Drop,
 /// `json`, ==) must fit a 2 MiB thread stack, the size of tokio's blocking threads, where calls run,
 /// and of the scheduler's job threads, in a debug build too (tests::a_board_at_the_nesting_bound...).

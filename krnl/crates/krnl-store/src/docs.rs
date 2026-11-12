@@ -466,8 +466,13 @@ impl<'c> Write<'c> {
             .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
         // Materialised cleanup is not a new edit to an untouched field.
         for k in fields.keys() {
-            if before.get(k) != after.get(k) {
-                self.log_change(table, id, k, before.get(k), after.get(k))?;
+            // Whole per-key objects can carry unchanged legacy cells; compare both sides cleaned.
+            let mut old = before.get(k).cloned();
+            if let Some(value) = &mut old {
+                strip_nul(value);
+            }
+            if old.as_ref() != after.get(k) {
+                self.log_change(table, id, k, old.as_ref(), after.get(k))?;
             }
         }
         track::note_write(self, table, Some(&before), Some(&after))?;
@@ -1101,6 +1106,50 @@ mod tests {
         b.write(|w| w.apply(&a_ops)).unwrap();
         assert_eq!(stored(&a, Table::Messages, &id), stored(&b, Table::Messages, &id));
         assert_eq!(a.read(|r| r.get(Table::Messages, &id)).unwrap().unwrap().get("body"), Some(&json!("offline edit")));
+        assert!(a.ops_since(0, 10000).unwrap().0.contains(&old));
+    }
+
+    #[test]
+    fn legacy_cell_cleanup_does_not_clock_unchanged_cells_carried_in_a_patch() {
+        let a = Store::open(&temp_db("legacy-cells-a"), &[28u8; 32]).unwrap();
+        let b = Store::open(&temp_db("legacy-cells-b"), &[29u8; 32]).unwrap();
+        let id = new_id(Table::DatabaseRows);
+        let old = crate::Op {
+            hlc: krnl_core::Hlc { millis: 1, counter: 0, device: 99 }.encode(),
+            table: Table::DatabaseRows.number(),
+            id: id.clone(),
+            field: "values.legacy".into(),
+            value: Some(json!("o\u{0}ld")),
+        };
+        for store in [&a, &b] {
+            store.write(|w| w.apply(std::slice::from_ref(&old))).unwrap();
+        }
+        a.write(|w| {
+            Ok(w.conn().execute(
+                "update databaseRows set doc = ?2 where id = ?1",
+                [&id, &json!({"values":{"legacy":"o\u{0}ld"}}).to_string()],
+            )?)
+        })
+        .unwrap();
+        b.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values":{"legacy":"offline edit"}})))).unwrap();
+        // Relation and cell callers carry the whole object, including unchanged legacy cells.
+        a.write(|w| {
+            let mut values = w.get(Table::DatabaseRows, &id)?.unwrap().get("values").unwrap().clone();
+            values["relation"] = json!(["linked"]);
+            w.patch(Table::DatabaseRows, &id, obj(json!({"values":values})))
+        })
+        .unwrap();
+        assert_eq!(logged(&a, &id, "values.legacy"), [Some(json!("o\u{0}ld").to_string())]);
+        assert_eq!(logged(&a, &id, "values.relation"), [Some(json!(["linked"]).to_string())]);
+        let a_ops = a.ops_since(0, 10000).unwrap().0;
+        let b_ops = b.ops_since(0, 10000).unwrap().0;
+        a.write(|w| w.apply(&b_ops)).unwrap();
+        b.write(|w| w.apply(&a_ops)).unwrap();
+        assert_eq!(stored(&a, Table::DatabaseRows, &id), stored(&b, Table::DatabaseRows, &id));
+        assert_eq!(
+            a.read(|r| r.get(Table::DatabaseRows, &id)).unwrap().unwrap().get("values"),
+            Some(&json!({"legacy":"offline edit","relation":["linked"]}))
+        );
         assert!(a.ops_since(0, 10000).unwrap().0.contains(&old));
     }
 }

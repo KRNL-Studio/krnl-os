@@ -5,6 +5,7 @@
 import { m, q, missing } from './lib.mjs';
 const document = JSON.stringify({ id: 'side-board', name: 'Side plan', theme: 'paper', links: [], arrows: [], cards: [] });
 const noop = (hid) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"noop"}' });
+const splitPrefix = 'p'.repeat(79);
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
   m('folders:create', (s) => ({ projectId: s.boardsProject, name: 'Board folder' }), 'boardsFolder'),
@@ -20,6 +21,12 @@ export default [
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne')] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('before-nul-not-written'), noop('o\0ne')] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne'), { ...noop('invalid-before-lookup'), inv: '{' }] })),
+  // Slicing the emoji after 79 units leaves a lone surrogate, refused by the JSONB lookup.
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop(splitPrefix)] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop(`${splitPrefix}😀`), noop(`${splitPrefix}😀`)] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop(`${splitPrefix}😀`)] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('before-surrogate-not-written'), noop(`${splitPrefix}😀`)] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop(`${splitPrefix}😀`), { ...noop('invalid-before-surrogate'), inv: '{' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('one')] })),
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),
