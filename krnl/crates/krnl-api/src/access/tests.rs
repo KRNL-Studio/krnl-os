@@ -890,3 +890,58 @@ fn explicit_null_import_shape_is_not_a_workspace_grant() {
     assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::ALL_EDIT);
     assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::All);
 }
+
+// Old core-only grant references must not become valid as a side effect of an unrelated edit.
+#[test]
+fn legacy_nul_member_reference_stays_inert_after_unrelated_grant_edits() {
+    let w = World::new("legacy-grant-reference");
+    let s = w.studio();
+    let grant = krnl_core::new_id(Table::Grants);
+    let malformed = format!("{}\u{0}", s.sam);
+    let body = json!({"workspaceId":s.ws,"memberId":malformed,"perms":Perms::ALL_EDIT});
+    w.app
+        .store
+        .write(|tx| {
+            tx.conn()
+                .execute("insert into grants (id, created, doc) values (?1, 1, ?2)", [&grant, &body.to_string()])?;
+            for (i, (field, value)) in body.as_object().unwrap().iter().enumerate() {
+                tx.conn().execute(
+                    "insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, ?4, ?5)",
+                    krnl_store::rusqlite::params![
+                        krnl_core::Hlc { millis: 1, counter: i as u32, device: 95 }.encode(),
+                        Table::Grants.number(),
+                        grant,
+                        field,
+                        value.to_string()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let history = w.app.store.ops_since(0, 10000).unwrap();
+    let member = w.row(Table::Members, &s.sam);
+    for edited in [false, true] {
+        if edited {
+            w.patch(Table::Grants, &grant, json!({"note":"edited\u{0}"}));
+        }
+        assert_eq!(w.perms(&s.sam, None), Perms::NONE);
+        assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::NONE);
+        assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::Only(vec![]));
+        assert_eq!(w.row(Table::Grants, &grant).get("memberId"), Some(&json!(malformed)));
+    }
+    let after = w.app.store.ops_since(0, 10000).unwrap();
+    assert_eq!(&after.0[..history.0.len()], history.0.as_slice());
+    assert_eq!(after.0[history.0.len()..].iter().map(|op| op.field.as_str()).collect::<Vec<_>>(), ["note"]);
+    assert_eq!(w.row(Table::Grants, &grant).get("note"), Some(&json!("edited")));
+    let raw: String = w
+        .app
+        .store
+        .read(|r| Ok(r.conn().query_row("select doc from grants where id = ?1", [&grant], |r| r.get(0))?))
+        .unwrap();
+    assert!(raw.contains("\\u0000"));
+    // Same permissions with a real reference are effective, while the malformed grant stays inert.
+    w.grant(&s.ws, &s.sam, None, Perms::ALL_EDIT);
+    assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::ALL_EDIT);
+    assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::All);
+}

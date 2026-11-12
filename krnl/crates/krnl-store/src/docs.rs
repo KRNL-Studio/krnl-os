@@ -137,6 +137,58 @@ fn stored_json(body: &mut Doc) -> Result<String> {
     Ok(Value::Object(body.clone()).to_string())
 }
 
+/// Old core-only rows could hold data JSONB refuses. Carry identical data at the same
+/// location without cleaning or revalidating it; clean new strings and refuse new bad keys.
+/// Pair arrays by position, not by value, so moving a legacy subtree is not grandfathered.
+fn patch_json(value: &mut Value, before: Option<&Value>) -> Result<()> {
+    let mut pending = vec![(value, before)];
+    while let Some((value, before)) = pending.pop() {
+        if before.is_some_and(|old| same_json(old, value)) {
+            continue;
+        }
+        match value {
+            Value::String(s) => s.retain(|c| c != '\0'),
+            Value::Array(items) => {
+                let old = before.and_then(Value::as_array);
+                pending.extend(items.iter_mut().enumerate().map(|(i, v)| (v, old.and_then(|a| a.get(i)))));
+            }
+            Value::Object(fields) => {
+                let old = before.and_then(Value::as_object);
+                for (key, value) in fields {
+                    let prior = old.and_then(|o| o.get(key));
+                    if key.contains('\0') && !prior.is_some_and(|old| same_json(old, value)) {
+                        bail!("U+0000 in a JSON object key");
+                    }
+                    pending.push((value, prior));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn same_json(a: &Value, b: &Value) -> bool {
+    let mut pending = vec![(a, b)];
+    while let Some((a, b)) = pending.pop() {
+        match (a, b) {
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => pending.extend(a.iter().zip(b)),
+            (Value::Object(a), Value::Object(b)) if a.len() == b.len() => {
+                for (key, value) in a {
+                    let Some(other) = b.get(key) else { return false };
+                    pending.push((value, other));
+                }
+            }
+            (Value::Null, Value::Null) => {}
+            (Value::Bool(a), Value::Bool(b)) if a == b => {}
+            (Value::Number(a), Value::Number(b)) if a == b => {}
+            (Value::String(a), Value::String(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 // Like an index walk, a scan compares raw JSONB values; storage cleanup never applies to a lookup.
 fn query_eq(eq: &[(&str, Value)]) -> Result<Vec<(String, Value)>> {
     eq.iter()
@@ -441,10 +493,16 @@ impl<'c> Write<'c> {
 
     /// Change fields of a row: a value sets the field, null removes it. Returns the row after.
     pub fn patch(&self, table: Table, id: &str, fields: Doc) -> Result<Doc> {
-        check_keys(&fields)?;
         let Some(before) = self.read_untracked(table, id)? else { bail!("{} {id} is gone", table.name()) };
         let mut after = before.clone();
         for (k, v) in &fields {
+            // A changed/deleted top-level bad key would need a new invalid log field name.
+            if k.contains('\0') {
+                if !v.is_null() && before.get(k).is_some_and(|old| same_json(old, v)) {
+                    continue;
+                }
+                bail!("U+0000 in a JSON object key");
+            }
             if k.starts_with('_') {
                 bail!("{k} cannot be changed");
             }
@@ -452,27 +510,34 @@ impl<'c> Write<'c> {
             if v.is_null() {
                 after.remove(k);
             } else {
-                after.insert(k.clone(), v.clone());
+                let mut value = v.clone();
+                patch_json(&mut value, before.get(k))?;
+                // Per-key edits must never introduce an invalid operation field name either.
+                if let (true, Value::Object(new)) = (merged_per_key(table, k), &value) {
+                    let old = before.get(k).and_then(Value::as_object);
+                    if old.is_some_and(|o| {
+                        o.iter()
+                            .any(|(key, v)| key.contains('\0') && !new.get(key).is_some_and(|next| same_json(v, next)))
+                    }) {
+                        bail!("U+0000 in a JSON object key");
+                    }
+                }
+                after.insert(k.clone(), value);
             }
         }
-        check_keys(&after)?;
-        // The whole row, as TS stores it: a field this patch leaves alone can hold U+0000 from before.
-        after.values_mut().for_each(strip_nul);
         if after == before {
             return Ok(after);
         }
+        // Preserve even old extra fields starting with '_'; only these two are row metadata.
+        let mut body = after.clone();
+        body.remove("_id");
+        body.remove("_creationTime");
         self.conn
             .prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?
-            .execute(rusqlite::params![id, Value::Object(body_of(&after)).to_string()])?;
-        // Materialised cleanup is not a new edit to an untouched field.
+            .execute(rusqlite::params![id, Value::Object(body).to_string()])?;
         for k in fields.keys() {
-            // Whole per-key objects can carry unchanged legacy cells; compare both sides cleaned.
-            let mut old = before.get(k).cloned();
-            if let Some(value) = &mut old {
-                strip_nul(value);
-            }
-            if old.as_ref() != after.get(k) {
-                self.log_change(table, id, k, old.as_ref(), after.get(k))?;
+            if before.get(k) != after.get(k) {
+                self.log_change(table, id, k, before.get(k), after.get(k))?;
             }
         }
         track::note_write(self, table, Some(&before), Some(&after))?;
@@ -765,7 +830,7 @@ mod tests {
     }
 
     /// Today's backend drops U+0000 from every string as it stores a row (runtime.ts:100,
-    /// storedJson): at the top, nested and inside lists, whatever wrote it. Keys containing NUL are refused.
+    /// storedJson): at the top, nested and inside lists for new writes. New NUL keys are refused.
     #[test]
     fn text_is_stored_without_u0000_by_insert_patch_and_a_moved_row() {
         let store = Store::open(&temp_db("docs-nul"), &[5u8; 32]).unwrap();
@@ -779,7 +844,7 @@ mod tests {
         assert_eq!(logged(&store, &id, "body"), [Some("\"ab\"".to_owned())]);
         assert_eq!(logged(&store, &id, "tags"), [Some("[\"pq\",2,null]".to_owned())]);
 
-        // A patch strips what it writes, and what the row held from before (written here by hand).
+        // A patch cleans newly changed strings, preserving untouched old core-only data.
         let mut old: Value = serde_json::from_str(&stored(&store, Table::Messages, &id)).unwrap();
         old["old"] = json!("o\u{0}k");
         store
@@ -791,7 +856,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&stored(&store, Table::Messages, &id)).unwrap(),
-            json!({"body": "c", "meta": {"deep": [""]}, "tags": ["pq", 2, null], "old": "ok"})
+            json!({"body": "c", "meta": {"deep": [""]}, "tags": ["pq", 2, null], "old": "o\u{0}k"})
         );
         assert!(logged(&store, &id, "old").is_empty());
         // A patch that only writes what stripping makes of the row as it is changes nothing.
@@ -1074,7 +1139,119 @@ mod tests {
     }
 
     #[test]
-    fn legacy_cleanup_does_not_overwrite_an_offline_edit_with_a_new_clock() {
+    fn legacy_keys_are_preserved_only_unchanged_at_the_same_location_and_can_be_repaired_under_a_valid_parent() {
+        let path = temp_db("legacy-keys");
+        let store = Store::open(&path, &[30u8; 32]).unwrap();
+        let id = new_id(Table::Messages);
+        let legacy = json!({"bad\u{0}top":{"text":"raw\u{0}"}, "_bad\u{0}extra":"kept\u{0}",
+            "meta":{"list":[{"bad\u{0}key":{"text":"old\u{0}"}}],"sibling":1}});
+        store
+            .write(|w| {
+                w.conn().execute(
+                    "insert into messages (id, created, doc) values (?1, 1, ?2)",
+                    [&id, &legacy.to_string()],
+                )?;
+                for (i, (field, value)) in legacy.as_object().unwrap().iter().enumerate() {
+                    w.conn().execute(
+                        "insert into ops (hlc, tbl, id, field, value) values (?1, ?2, ?3, ?4, ?5)",
+                        rusqlite::params![
+                            krnl_core::Hlc { millis: 1, counter: i as u32, device: 98 }.encode(),
+                            Table::Messages.number(),
+                            id,
+                            field,
+                            value.to_string()
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, &[30u8; 32]).unwrap();
+        let history = store.ops_since(0, 10000).unwrap();
+        // An unchanged top-level legacy key can be carried, but never changed or removed by patch.
+        let mut carried = legacy.clone();
+        carried.as_object_mut().unwrap().remove("_bad\u{0}extra");
+        store.write(|w| w.patch(Table::Messages, &id, obj(carried))).unwrap();
+        assert_eq!(store.ops_since(0, 10000).unwrap(), history);
+        let mut meta = legacy["meta"].clone();
+        meta["sibling"] = json!(2);
+        meta["new"] = json!(["n\u{0}ew", "\\u0000"]);
+        store.write(|w| w.patch(Table::Messages, &id, obj(json!({"meta":meta,"body":"edited\u{0}"})))).unwrap();
+        meta["new"] = json!(["new", "\\u0000"]);
+        let mut want = legacy.clone();
+        want["meta"] = meta.clone();
+        want["body"] = json!("edited");
+        assert_eq!(stored(&store, Table::Messages, &id), want.to_string());
+        let log = store.ops_since(0, 10000).unwrap();
+        assert_eq!(&log.0[..history.0.len()], history.0.as_slice());
+        assert!(log.0[history.0.len()..].iter().all(|op| !op.field.contains('\0')));
+        let mut changed = meta.clone();
+        changed["list"][0]["bad\u{0}key"]["text"] = json!("changed");
+        let mut relocated = meta.clone();
+        relocated["elsewhere"] = meta["list"].clone();
+        let mut shifted = meta.clone();
+        shifted["list"] = json!([null, meta["list"][0]]);
+        for patch in [
+            json!({"bad\u{0}top":null}),
+            json!({"bad\u{0}top":{"text":"changed"}}),
+            json!({"new\u{0}top":1}),
+            json!({"meta":changed}),
+            json!({"meta":relocated}),
+            json!({"meta":shifted}),
+            json!({"copy":meta}),
+        ] {
+            assert!(store
+                .write(|w| {
+                    w.patch(Table::Messages, &id, obj(json!({"body":"staged"})))?;
+                    w.patch(Table::Messages, &id, obj(patch))
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("U+0000"));
+            assert_eq!(stored(&store, Table::Messages, &id), want.to_string());
+            assert_eq!(store.ops_since(0, 10000).unwrap(), log);
+        }
+        // Replacing or deleting a valid parent explicitly repairs its malformed descendants.
+        store.write(|w| w.patch(Table::Messages, &id, obj(json!({"meta":{"repaired":true}})))).unwrap();
+        store.write(|w| w.patch(Table::Messages, &id, obj(json!({"meta":null})))).unwrap();
+        let got: Value = serde_json::from_str(&stored(&store, Table::Messages, &id)).unwrap();
+        assert!(got.get("meta").is_none());
+        assert_eq!(got["bad\u{0}top"], legacy["bad\u{0}top"]);
+    }
+
+    #[test]
+    fn legacy_per_key_names_never_gain_new_invalid_log_field_names() {
+        let store = Store::open(&temp_db("legacy-cell-key"), &[31u8; 32]).unwrap();
+        let id = new_id(Table::DatabaseRows);
+        let values = json!({"bad\u{0}cell":{"raw":"old\u{0}"},"good":1});
+        store
+            .write(|w| {
+                Ok(w.conn().execute(
+                    "insert into databaseRows (id, created, doc) values (?1, 1, ?2)",
+                    [&id, &json!({"values":values}).to_string()],
+                )?)
+            })
+            .unwrap();
+        let mut next = values.clone();
+        next["good"] = json!(2);
+        store.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values":next})))).unwrap();
+        assert_eq!(
+            store.ops_since(0, 10000).unwrap().0.iter().map(|o| o.field.as_str()).collect::<Vec<_>>(),
+            ["values.good"]
+        );
+        let before = stored(&store, Table::DatabaseRows, &id);
+        let log = store.ops_since(0, 10000).unwrap();
+        assert!(store.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values":{"good":3}})))).is_err());
+        assert_eq!(stored(&store, Table::DatabaseRows, &id), before);
+        assert_eq!(store.ops_since(0, 10000).unwrap(), log);
+        // A whole-field deletion has a valid log name and clears all cells without naming them.
+        store.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values":null})))).unwrap();
+        assert_eq!(store.ops_since(0, 10000).unwrap().0.last().unwrap().field, "values");
+    }
+
+    #[test]
+    fn legacy_field_preservation_does_not_overwrite_an_offline_edit_with_a_new_clock() {
         let a = Store::open(&temp_db("legacy-a"), &[14u8; 32]).unwrap();
         let b = Store::open(&temp_db("legacy-b"), &[15u8; 32]).unwrap();
         let id = new_id(Table::Messages);
@@ -1088,7 +1265,7 @@ mod tests {
         for store in [&a, &b] {
             store.write(|w| w.apply(std::slice::from_ref(&old))).unwrap();
         }
-        // A's materialised copy predates string cleanup. Its sealed log remains raw.
+        // A's materialised copy predates string cleanup. Its raw operation log stays unchanged.
         a.write(|w| {
             Ok(w.conn().execute(
                 "update messages set doc = ?2 where id = ?1",
@@ -1096,9 +1273,12 @@ mod tests {
             )?)
         })
         .unwrap();
+        let history = a.ops_since(0, 10000).unwrap().0;
         // B edited offline before A patches a different field.
         b.write(|w| w.patch(Table::Messages, &id, obj(json!({"body":"offline edit"})))).unwrap();
         a.write(|w| w.patch(Table::Messages, &id, obj(json!({"extra":"local edit"})))).unwrap();
+        assert_eq!(stored(&a, Table::Messages, &id), json!({"body":"o\u{0}ld","extra":"local edit"}).to_string());
+        assert_eq!(&a.ops_since(0, 10000).unwrap().0[..history.len()], history.as_slice());
         assert_eq!(logged(&a, &id, "body"), [Some(json!("o\u{0}ld").to_string())]);
         let a_ops = a.ops_since(0, 10000).unwrap().0;
         let b_ops = b.ops_since(0, 10000).unwrap().0;
@@ -1110,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_cell_cleanup_does_not_clock_unchanged_cells_carried_in_a_patch() {
+    fn legacy_cell_preservation_does_not_clock_unchanged_cells_carried_in_a_patch() {
         let a = Store::open(&temp_db("legacy-cells-a"), &[28u8; 32]).unwrap();
         let b = Store::open(&temp_db("legacy-cells-b"), &[29u8; 32]).unwrap();
         let id = new_id(Table::DatabaseRows);
@@ -1139,6 +1319,10 @@ mod tests {
             w.patch(Table::DatabaseRows, &id, obj(json!({"values":values})))
         })
         .unwrap();
+        assert_eq!(
+            stored(&a, Table::DatabaseRows, &id),
+            json!({"values":{"legacy":"o\u{0}ld","relation":["linked"]}}).to_string()
+        );
         assert_eq!(logged(&a, &id, "values.legacy"), [Some(json!("o\u{0}ld").to_string())]);
         assert_eq!(logged(&a, &id, "values.relation"), [Some(json!(["linked"]).to_string())]);
         let a_ops = a.ops_since(0, 10000).unwrap().0;
