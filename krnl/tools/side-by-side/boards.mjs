@@ -15,6 +15,11 @@ export default [
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('good-not-written'), { ...noop('bad'), op: '{' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-type'), op: '{"type":"explode"}' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-inverse'), inv: '[]' }] })),
+  // Raw JSONB lookup refuses NUL hids. Also covers retry and rollback after a valid staged op.
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne'), noop('o\0ne')] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne')] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('before-nul-not-written'), noop('o\0ne')] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne'), { ...noop('invalid-before-lookup'), inv: '{' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('one')] })),
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),

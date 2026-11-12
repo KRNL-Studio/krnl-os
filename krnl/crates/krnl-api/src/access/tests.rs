@@ -854,3 +854,39 @@ fn a_page_whose_check_fails_stops_there_and_fails() {
     assert!(failed.is_err());
     assert_eq!(asked.get(), 2, "no row after the failed check is asked about");
 }
+
+// TS: hub/convex/lib/access.ts:348,376 queries absent projectId, not JSON null.
+#[test]
+fn explicit_null_import_shape_is_not_a_workspace_grant() {
+    let w = World::new("null-grant");
+    let s = w.studio();
+    let grant = krnl_core::new_id(Table::Grants);
+    // Same materialised shape as krnl-import's import_preserves_explicit_null_grant_shape_literal_escape_text_and_binary_nuls.
+    let shape = json!({"workspaceId":s.ws,"memberId":s.sam,"projectId":null,
+        "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}});
+    let changes: Vec<krnl_store::Op> = shape
+        .as_object()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, (field, value))| krnl_store::Op {
+            hlc: krnl_core::Hlc { millis: 1, counter: i as u32, device: 91 }.encode(),
+            table: Table::Grants.number(),
+            id: grant.clone(),
+            field: field.clone(),
+            value: Some(value.clone()),
+        })
+        .collect();
+    w.app.store.write(|db| db.apply(&changes)).unwrap();
+    assert_eq!(w.row(Table::Grants, &grant).get("projectId"), Some(&Value::Null));
+    let member = w.row(Table::Members, &s.sam);
+    assert_eq!(w.perms(&s.sam, None), Perms::NONE);
+    assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::NONE);
+    assert_eq!(w.perms(&s.sam, Some(&s.q)), Perms::NONE);
+    assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::Only(vec![]));
+    // True absent-project grant control, with the malformed grant still present.
+    w.grant(&s.ws, &s.sam, None, Perms::ALL_EDIT);
+    assert_eq!(w.perms(&s.sam, None), Perms::ALL_EDIT);
+    assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::ALL_EDIT);
+    assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::All);
+}

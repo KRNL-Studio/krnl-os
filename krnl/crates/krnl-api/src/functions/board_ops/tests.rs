@@ -125,3 +125,28 @@ fn json_past_the_nesting_bound_is_answered_by_its_top_level() {
     let text = format!("{{\"cards\":[],\"note\":\"{}\\\"{}\"}}", "[{".repeat(MAX_NESTING), "]".repeat(3));
     assert!(Node::parse(&text).is_ok());
 }
+
+#[test]
+fn malformed_partial_values_unwind_on_a_call_stack_at_and_below_the_bound() {
+    on_a_call_stack(|| {
+        for depth in [MAX_NESTING - 1, MAX_NESTING] {
+            let deep = nested(depth - 1);
+            let lists = format!("{}0{}", "[".repeat(depth - 1), "]".repeat(depth - 1));
+            for text in [
+                // A deep completed child must drop while its parent's parse fails.
+                format!("{{\"built\":{deep},\"bad\":}}"),
+                format!("[{lists},]"),
+                // Every ancestor has built a sibling when the deepest value fails.
+                format!("{}!{}", "{\"built\":0,\"next\":".repeat(depth), "}".repeat(depth)),
+                format!("{}!{}", "[0,".repeat(depth), "]".repeat(depth)),
+                // A fully built value is dropped when trailing input is refused.
+                format!("{} x", nested(depth)),
+                // Duplicate replacement drops the deep child before the next error.
+                format!("{{\"x\":{deep},\"x\":0,\"bad\":}}"),
+            ] {
+                assert!(matches!(Node::parse(&text), Err(ParseError::Invalid)));
+                assert!(matches!(parse_json::<Value>(&text), Err(ParseError::Invalid)));
+            }
+        }
+    });
+}

@@ -245,7 +245,7 @@ fn sort_key(v: Option<&Value>) -> (i64, Sql) {
 }
 
 /// The key of a value a caller gives, where null means the field is absent.
-fn arg_key(v: &Value) -> (i64, Sql) {
+pub(crate) fn arg_key(v: &Value) -> (i64, Sql) {
     sort_key(Some(v).filter(|v| !v.is_null()))
 }
 
@@ -280,7 +280,8 @@ fn further(a: &[Sql], b: &[Sql], order: Order) -> bool {
         Sql::Text(t) => (0, t.clone()),
         _ => (1, String::new()),
     };
-    let o = number(&a[0]).total_cmp(&number(&b[0])).then_with(|| id(&a[1]).cmp(&id(&b[1])));
+    let o =
+        number(&a[0]).partial_cmp(&number(&b[0])).unwrap_or(Ordering::Equal).then_with(|| id(&a[1]).cmp(&id(&b[1])));
     o == if order == Order::Asc { Ordering::Greater } else { Ordering::Less }
 }
 
@@ -378,6 +379,10 @@ impl<'c> Read<'c> {
         let index = range.index;
         if let Some(m) = &range.mistake {
             bail!("{}.{}: {m}", index.table.name(), index.name);
+        }
+        for value in range.eq.iter().chain(range.lower.iter().map(|(v, _)| v)).chain(range.upper.iter().map(|(v, _)| v))
+        {
+            crate::docs::check_json(value, true)?;
         }
         let eq: Vec<(String, Value)> =
             index.fields.iter().zip(&range.eq).map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
@@ -994,5 +999,85 @@ mod tests {
         );
         let other = Cursor::decode(r#"["\"w\"",null,"1","\"c\""]"#).unwrap();
         assert!(store.read(|r| r.walk(&index.all(), Order::Asc, Some(&other)).map(|_| ())).is_err());
+    }
+    #[test]
+    fn signed_zero_creation_bounds_and_cursors_compare_numbers_before_ids() {
+        let store = Store::open(&temp_db("index-zero"), &[25u8; 32]).unwrap();
+        store
+            .write(|w| {
+                for (id, created) in [("before", -1.0), ("a", 0.0), ("b", 0.0), ("after", 1.0)] {
+                    w.conn().execute(
+                        "insert into boardOps (id,created,doc) values (?1,?2,?3)",
+                        rusqlite::params![id, created, json!({"boardId":"board"}).to_string()],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let index = Index::get(Table::BoardOps, "by_boardId").unwrap();
+        for zero in [-0.0, 0.0] {
+            for bound in 0..4 {
+                let base = index.eq("boardId", "board");
+                let range = match bound {
+                    0 => base.gt(CREATED, zero),
+                    1 => base.gte(CREATED, zero),
+                    2 => base.lt(CREATED, zero),
+                    _ => base.lte(CREATED, zero),
+                };
+                for order in [Order::Asc, Order::Desc] {
+                    for cursor_zero in [-0.0, 0.0] {
+                        for cursor in [
+                            None,
+                            Some(index.cursor(&obj(json!({"boardId":"board","_creationTime":cursor_zero,"_id":"a"})))),
+                        ] {
+                            let mut want: Vec<&str> = [("before", -1.0), ("a", 0.0), ("b", 0.0), ("after", 1.0)]
+                                .into_iter()
+                                .filter(|(id, t)| {
+                                    let within = match bound {
+                                        0 => *t > 0.0,
+                                        1 => *t >= 0.0,
+                                        2 => *t < 0.0,
+                                        _ => *t <= 0.0,
+                                    };
+                                    within
+                                        && (cursor.is_none()
+                                            || match order {
+                                                Order::Asc => *t > 0.0 || (*t == 0.0 && *id > "a"),
+                                                Order::Desc => *t < 0.0 || (*t == 0.0 && *id < "a"),
+                                            })
+                                })
+                                .map(|(id, _)| id)
+                                .collect();
+                            if order == Order::Desc {
+                                want.reverse();
+                            }
+                            let got: Vec<String> = store
+                                .read(|r| {
+                                    Ok(r.walk(&range, order, cursor.as_ref())?
+                                        .visible_take(&anyone(), &all, 100)
+                                        .iter()
+                                        .map(|d| d.get().get("_id").unwrap().as_str().unwrap().to_owned())
+                                        .collect())
+                                })
+                                .unwrap();
+                            assert_eq!(got, want, "{zero} {bound} {order:?} {cursor:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_query_values_are_refused_instead_of_storage_normalised() {
+        let store = Store::open(&temp_db("index-nul-query"), &[26u8; 32]).unwrap();
+        let index = Index::get(Table::BoardOps, "by_boardId_and_hid").unwrap();
+        for range in [
+            index.eq("boardId", "b").eq("hid", "h\u{0}id"),
+            index.eq("boardId", "b").gt("hid", "h\u{0}id"),
+            index.eq("boardId", "b").lt("hid", json!({"bad\u{0}key":"x"})),
+        ] {
+            assert!(store.read(|r| r.walk(&range, Order::Asc, None).map(|_| ())).is_err());
+        }
     }
 }

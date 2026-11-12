@@ -339,6 +339,20 @@ impl<'a, 'c> Run<'a, 'c> {
     }
 
     fn row(&mut self, r: Value) -> Result<()> {
+        // Hosted JSONB exports cannot contain NUL. Refuse the raw row before classification,
+        // reference checks or materialisation could give it a different meaning.
+        let mut pending = vec![&r];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(s) => ensure!(!s.contains('\0'), "U+0000 in an imported row"),
+                Value::Array(items) => pending.extend(items),
+                Value::Object(fields) => {
+                    ensure!(!fields.keys().any(|k| k.contains('\0')), "U+0000 in an imported row key");
+                    pending.extend(fields.values());
+                }
+                _ => {}
+            }
+        }
         let table = text(&r, "table")?.to_owned();
         let id = text(&r, "id")?.to_owned();
         let created = r["creationTime"].as_f64().with_context(|| format!("{table} {id} has no creation time"))?;
