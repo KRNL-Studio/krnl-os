@@ -574,24 +574,6 @@ fn external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back
                 krnl_core::new_id(if field == "projectId" { Table::Projects } else { Table::Folders })
             )),
         ),
-        "body" => {
-            // Yjs is a persisted borrowed body, not a new document JSON write.
-            let node=blocks_node(&json!([{"type":"paragraph","content":"old\0body"},{"type":"image","props":{"url":format!("atlas://file/{storage}")}}])).unwrap();
-            d.w.app
-                .store
-                .write(|tx| {
-                    super::super::doc_content::write_content(
-                        tx,
-                        page.as_str().unwrap(),
-                        &d.w.ws,
-                        Some(live_document(tx, page.as_str().unwrap())?),
-                        &node,
-                        100,
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-        }
         "mediaName" => external_template_raw(&d.w, Table::DocMedia, &media, "name", json!("old\0name")),
         "storageKey" => external_template_raw(&d.w, Table::Storage, &storage, "key", json!("external-late-image\0")),
         _ => external_template_raw(&d.w, Table::Storage, &storage, "sha256", json!("old\0hash")),
@@ -625,11 +607,6 @@ fn external_provenance_template_folder_id() {
 }
 
 #[test]
-fn external_provenance_template_body() {
-    external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("body");
-}
-
-#[test]
 fn external_provenance_template_media_name() {
     external_provenance_template_copy_checks_other_borrowed_fields_and_rolls_back_files("mediaName");
 }
@@ -656,4 +633,28 @@ fn external_provenance_fresh_template_text_still_strips_nul_control() {
     let name = d.templates().into_iter().find(|t| t["_id"] == copy).unwrap()["name"].clone();
     let added = d.call("databases:rowsAdd", json!({"template":name,"rows":[{}]}));
     assert_eq!(d.row(&added["ids"][0])["values"]["text"], "new value");
+}
+
+// TS: databaseTemplates.ts:100 and prosemirror.ts:447 keep bodies as JSON-encoded strings.
+#[test]
+fn parent_encoded_template_body_preserves_nul_text() {
+    let d = fixture("encoded-template-body");
+    let id = d.save("Body", json!({}));
+    let (page, storage, _) = external_template_image(&d, &id);
+    let text = "pasted\0body literal\\u0000";
+    // Use the normal prepared-document writer, rather than a raw legacy row fixture.
+    d.body(
+        &page,
+        json!([{"type":"paragraph","content":text},
+               {"type":"image","props":{"url":format!("atlas://file/{storage}")}}]),
+    );
+    let text_of = |page: &Value| {
+        d.w.app.store.read(|r| Ok(live_document(r, page.as_str().unwrap())?.doc.text_content())).unwrap()
+    };
+    assert!(text_of(&page).contains(text));
+    let copy = d.call("databaseTemplates:duplicate", json!({"templateId":id}));
+    let template = d.templates().into_iter().find(|t| t["_id"] == copy).unwrap();
+    assert!(text_of(&template["pageId"]).contains(text));
+    let added = d.call("databases:rowsAdd", json!({"template":template["name"],"rows":[{}]}));
+    assert!(text_of(&d.row(&added["ids"][0])["pageId"]).contains(text));
 }

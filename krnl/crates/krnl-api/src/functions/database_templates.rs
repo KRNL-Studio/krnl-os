@@ -190,9 +190,8 @@ fn copy_body(
     source: &str,
     target: &str,
 ) -> AppResult<(String, HashMap<String, String>)> {
-    let live = live_document(w, source)?;
-    validate_borrowed_json(&live.doc.to_json())?;
-    let mut content = live.doc.to_json_string();
+    // Bodies stay JSON-encoded: their text escapes are not raw JSONB string values.
+    let mut content = live_document(w, source)?.doc.to_json_string();
     let mut copied = HashMap::new();
     let range = Index::get(Table::DocMedia, "by_docId")?.eq("docId", source);
     let (files, truncated) = take_visible(
