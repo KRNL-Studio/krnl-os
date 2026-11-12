@@ -121,3 +121,203 @@ fn a_comment_tells_those_it_mentions_and_then_the_rest() {
     assert_eq!(n, 1);
     assert_eq!(inbox(&w, &priya)[0]["preview"], "@claude@mac again");
 }
+
+// SQL-only legacy fixtures: hosted JSONB cannot hold these bytes.
+pub(super) fn legacy_patch(store: &krnl_store::Store, table: krnl_core::Table, id: &str, patch: Value) {
+    store
+        .write(|tx| {
+            let mut row = tx.get(table, id)?.unwrap();
+            row.extend(super::fields(patch));
+            row.remove("_id");
+            row.remove("_creationTime");
+            assert_eq!(
+                tx.conn().execute(
+                    &format!("update {} set doc=?2 where id=?1", table.name()),
+                    [id, &json!(row).to_string()]
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Raw documents and operations, including activity, history, notices, runs and job pieces.
+/// Scheduler failure bookkeeping is compared separately when `scheduler` is false.
+pub(super) fn issue_snapshot(store: &krnl_store::Store, scheduler: bool) -> Vec<(String, Vec<String>)> {
+    store
+        .read(|r| {
+            let mut out = Vec::new();
+            for table in krnl_core::Table::ALL.iter().map(|t| t.name()).chain([
+                "ops",
+                "fileChunks",
+                "importedRows",
+                "importedFiles",
+            ]) {
+                if !scheduler && table == krnl_core::Table::ScheduledFunctions.name() {
+                    continue;
+                }
+                let order = if table == "ops" {
+                    "seq"
+                } else if table == "fileChunks" {
+                    "id,n"
+                } else {
+                    "id"
+                };
+                let mut s = r.conn().prepare(&format!("select * from {table} order by {order}"))?;
+                let columns = s.column_count();
+                let rows = s.query_map([], |row| {
+                    (0..columns)
+                        .map(|i| Ok(format!("{:?}", row.get_ref(i)?)))
+                        .collect::<krnl_store::rusqlite::Result<Vec<_>>>()
+                        .map(|r| r.join("|"))
+                })?;
+                out.push((table.to_owned(), rows.collect::<krnl_store::rusqlite::Result<Vec<_>>>()?));
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+#[test]
+fn legacy_description_capture_refuses_loss_and_keeps_public_history_and_pruning_intact() {
+    use krnl_core::Table;
+    let (w, p, _, _) = vale("legacy-description");
+    let i = w.ok(&w.owner, "issues:create", json!({"projectId":p,"title":"Old", "description":"seed"}));
+    let id = i["id"].as_str().unwrap();
+    // Fill the pruning boundary, so a successful bad capture would also delete an old entry.
+    for revision in 0..50 {
+        w.put(
+            Table::IssueDescriptions,
+            json!({"issueId":id,"authorId":w.me,"description":format!("History {revision}"),"revision":revision}),
+        );
+    }
+    legacy_patch(&w.app.store, Table::Issues, id, json!({"description":"A\0B","descriptionRevision":50}));
+    let history = w.ok(&w.owner, "issues:descriptionHistory", json!({"issueId":id}));
+    assert_eq!(history.as_array().unwrap().len(), 50);
+    let before = issue_snapshot(&w.app.store, true);
+    let result =
+        w.call(&w.owner, "issues:update", json!({"issueId":id,"description":"replacement","descriptionRevision":50}));
+    let after = w.ok(&w.owner, "issues:descriptionHistory", json!({"issueId":id}));
+    assert!(result.is_err(), "capture lost original bytes: {after}");
+    assert!(matches!(result.unwrap_err(), krnl_core::AppError::Internal(e) if e.to_string().contains("U+0000")));
+    assert_eq!(after, history);
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+}
+
+#[test]
+fn legacy_description_capture_rolls_back_a_proven_earlier_registered_update() {
+    use krnl_core::Table;
+    let (w, p, _, _) = vale("legacy-description-rollback");
+    let good = w.ok(&w.owner, "issues:create", json!({"projectId":p,"title":"Good","description":"before"}));
+    let bad = w.ok(&w.owner, "issues:create", json!({"projectId":p,"title":"Bad"}));
+    legacy_patch(&w.app.store, Table::Issues, bad["id"].as_str().unwrap(), json!({"description":"A\0B"}));
+    let before = issue_snapshot(&w.app.store, true);
+    let super::Run::Mutation(update) = super::find("issues:update", "mutation").unwrap() else { panic!() };
+    let ctx = crate::rpc::Ctx::new(&w.app, &w.owner);
+    let result = w.app.store.write(|tx| {
+        update(&ctx, tx, json!({"issueId":good["id"],"description":"after","priority":2}))?;
+        assert_eq!(tx.get(Table::Issues, good["id"].as_str().unwrap())?.unwrap()["description"], "after");
+        assert_eq!(tx.count(Table::IssueDescriptions, &[("issueId", good["id"].clone())])?, 1);
+        assert!(tx.count(Table::IssueActivity, &[("issueId", good["id"].clone())])? > 1);
+        update(&ctx, tx, json!({"issueId":bad["id"],"description":"replacement"}))?;
+        Ok(())
+    });
+    assert!(result.is_err(), "unsafe history capture committed after an earlier actual edit");
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+}
+
+#[test]
+fn legacy_description_capture_checks_borrowed_author_and_revision_only_when_used() {
+    use krnl_core::Table;
+    let (w, p, _, _) = vale("legacy-description-metadata");
+    for metadata in [
+        json!({"descriptionBy":format!("{}\0",w.me)}),
+        json!({"descriptionRevision":{"old":"r\0"}}),
+        json!({"creatorId":format!("{}\0",w.me)}),
+    ] {
+        let made = w.ok(&w.owner, "issues:create", json!({"projectId":p,"title":"Metadata","description":"clean"}));
+        let id = made["id"].as_str().unwrap();
+        legacy_patch(&w.app.store, Table::Issues, id, metadata);
+        let before = issue_snapshot(&w.app.store, true);
+        let result = w.call(&w.owner, "issues:update", json!({"issueId":id,"description":"new"}));
+        assert!(
+            matches!(result,Err(krnl_core::AppError::Internal(ref e)) if e.to_string().contains("U+0000")),
+            "borrowed metadata cleaned: {result:?}"
+        );
+        assert_eq!(issue_snapshot(&w.app.store, true), before);
+    }
+    let empty = w.ok(&w.owner, "issues:create", json!({"projectId":p,"title":"Empty"}));
+    legacy_patch(&w.app.store, Table::Issues, empty["id"].as_str().unwrap(), json!({"descriptionBy":"old\0"}));
+    w.ok(&w.owner, "issues:update", json!({"issueId":empty["id"],"description":"fresh\0text"}));
+    assert_eq!(
+        w.app.store.read(|r| r.get(Table::Issues, empty["id"].as_str().unwrap())).unwrap().unwrap()["description"],
+        "freshtext"
+    );
+}
+
+// TS: hub/convex/issueFixes.test.ts:93-106 (stale revision refusal only, plus legacy order controls).
+#[test]
+fn legacy_description_capture_keeps_stale_access_queue_and_same_value_order() {
+    use krnl_core::{AppError, Table};
+    let (w, p, priya, _) = vale("legacy-description-order");
+    let i = w.ok(&w.owner, "issues:create", json!({"projectId":p,"title":"Old"}));
+    let id = i["id"].as_str().unwrap();
+    legacy_patch(&w.app.store, Table::Issues, id, json!({"description":"A\0B","descriptionRevision":4}));
+    let before = issue_snapshot(&w.app.store, true);
+    assert_eq!(
+        w.refused(&w.owner, "issues:update", json!({"issueId":id,"description":"new","descriptionRevision":3})),
+        "The description changed since you opened it. Copy your text, reload, and add it to the new version."
+    );
+    assert_eq!(issue_snapshot(&w.app.store, true), before);
+    for (state, message) in [
+        ("queued", "Queued scope is fixed. Cancel this job and create a new issue to change it"),
+        ("accepted", "Reviewed scope is fixed. Create a new issue to change it"),
+    ] {
+        w.patch(Table::Issues, id, json!({"workQueue":{"state":state}}));
+        assert_eq!(
+            w.refused(&w.owner, "issues:update", json!({"issueId":id,"description":"new","descriptionRevision":3})),
+            message
+        );
+    }
+    let shut = w.ok(&w.owner, "folders:create", json!({"projectId":p,"name":"Private"}));
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":shut,"members":[w.me]}));
+    w.patch(Table::Issues, id, json!({"folderId":shut}));
+    assert!(matches!(
+        w.call(&priya, "issues:update", json!({"issueId":id,"description":"new","descriptionRevision":3})),
+        Err(AppError::App { code: "not_found" | "forbidden", .. })
+    ));
+    w.patch(Table::Issues, id, json!({"workQueue":null}));
+    // An unchanged description with a stale revision is not captured; unrelated edits do not consume it.
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"description":"A\0B","descriptionRevision":0,"priority":2}));
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"priority":3}));
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, id)).unwrap().unwrap()["description"], "A\0B");
+    assert_eq!(w.ok(&w.owner, "issues:descriptionHistory", json!({"issueId":id})), json!([]));
+}
+
+#[test]
+fn legacy_description_fresh_strings_keep_hosted_cleanup_and_clean_history_prunes() {
+    use krnl_core::Table;
+    let (w, p, _, _) = vale("fresh-description-history");
+    let i = w.ok(&w.owner, "issues:create", json!({"projectId":p,"title":"Fresh","description":"A\0B"}));
+    let id = i["id"].as_str().unwrap();
+    for revision in 0..50 {
+        w.put(
+            Table::IssueDescriptions,
+            json!({"issueId":id,"authorId":w.me,"description":format!("old{revision}"),"revision":revision}),
+        );
+    }
+    w.patch(Table::Issues, id, json!({"descriptionRevision":50}));
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"description":"new\0text","descriptionRevision":50}));
+    let row = w.app.store.read(|r| r.get(Table::Issues, id)).unwrap().unwrap();
+    assert_eq!(row["description"], "newtext");
+    assert_eq!(row["descriptionRevision"], 51);
+    let history = w.ok(&w.owner, "issues:descriptionHistory", json!({"issueId":id}));
+    assert_eq!(history.as_array().unwrap().len(), 50);
+    assert_eq!(history[0]["description"], "AB");
+    assert_eq!(history[0]["revision"], 50);
+    assert_eq!(history[0]["author"]["_id"], w.me);
+    assert_eq!(history[49]["revision"], 1);
+    w.ok(&w.owner, "issues:update", json!({"issueId":id,"description":r"literal\u0000"}));
+    assert_eq!(w.app.store.read(|r| r.get(Table::Issues, id)).unwrap().unwrap()["description"], r"literal\u0000");
+}

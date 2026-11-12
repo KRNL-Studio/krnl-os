@@ -926,3 +926,414 @@ fn jobs_act_as_their_starter_keep_progress_private_and_forget_their_pieces_after
         assert_eq!(b.progress(id.as_str().unwrap()), Value::Null);
     }
 }
+
+use super::issues_tests::{issue_snapshot, legacy_patch};
+
+impl Bulk {
+    fn legacy_labels(&self, id: &str) {
+        legacy_patch(&self.w.app.store, Table::Issues, id, json!({"labels":["x\0","x"]}));
+        assert_eq!(self.issue(id)["labels"], json!(["x\0", "x"]));
+    }
+
+    fn worker(&self, id: &str) -> anyhow::Result<Value> {
+        let super::Job::Mutation(work) = super::job("issueBulk:work").unwrap() else { panic!() };
+        self.w.app.store.write(|tx| Ok(work(&self.w.app, tx, json!({"jobId":id}))?))
+    }
+
+    fn failed_work(&self, id: &str) {
+        let pass = crate::scheduler::run_due(&self.w.app, super::now_ms()).unwrap();
+        for a in pass.actions {
+            a.join().unwrap();
+        }
+        let scheduled = self.w.app.store.read(|r| {
+            let scheduled_id:String=r.conn().query_row("select id from _scheduled_functions where doc ->> '$.name' = 'issueBulk:work' and doc ->> '$.args[0].jobId' = ?1 order by created,id limit 1",[id],|row|row.get(0))?;
+            r.get(Table::ScheduledFunctions,&scheduled_id)
+        }).unwrap().unwrap();
+        assert_eq!(scheduled["args"], json!([{"jobId":id}]));
+        assert_eq!(scheduled["state"]["kind"], "failed", "worker succeeded: {:?}", self.pieces(id));
+        assert!(scheduled["state"]["error"].as_str().unwrap().contains("U+0000"));
+    }
+}
+
+#[test]
+fn legacy_scheduled_removal_never_removes_a_clean_alias_and_rolls_back_the_piece() {
+    let b = Bulk::new("legacy-scheduled-removal");
+    let sync = b.file("Synchronous");
+    b.legacy_labels(&sync);
+    let removed = b.update(&b.rohit, json!({"issueIds":[sync],"removeLabels":["x\0"]})).unwrap();
+    assert_eq!(removed["updated"], 1);
+    assert_eq!(b.issue(&sync)["labels"], json!(["x"]));
+    assert_eq!(removed["undo"][0]["before"]["labels"], json!(["x\0", "x"]));
+    let good = b.file("Earlier clean edit");
+    b.w.ui("issues:update", json!({"issueId":good,"labels":["x"]}));
+    let old = b.file("Scheduled");
+    b.legacy_labels(&old);
+    let job = b.start(json!({"issueIds":[good,old],"removeLabels":["x\0"],"priority":2}));
+    let stored = b.w.app.store.read(|r| r.get(Table::IssueBulkJobs, &job)).unwrap().unwrap();
+    assert_eq!(stored["change"]["removeLabels"], json!(["x"]));
+    assert_eq!(b.pieces(&job)[0]["issueIds"], json!([good, old]));
+    // Observe earlier writes in the registered worker transaction before propagating its error.
+    let before = issue_snapshot(&b.w.app.store, true);
+    let super::Job::Mutation(work) = super::job("issueBulk:work").unwrap() else { panic!() };
+    let result = b.w.app.store.write(|tx| {
+        let result = work(&b.w.app, tx, json!({"jobId":job}));
+        assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["priority"], 2);
+        assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["labels"], json!([]));
+        assert!(tx.count(Table::IssueActivity, &[("issueId", json!(good))])? > 2);
+        Ok(result?)
+    });
+    assert!(result.is_err(), "selector removed another label: {:?}", b.issue(&old));
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+    let before = issue_snapshot(&b.w.app.store, false);
+    b.failed_work(&job);
+    assert_eq!(issue_snapshot(&b.w.app.store, false), before);
+    assert_eq!(b.issue(&old)["labels"], json!(["x\0", "x"]));
+}
+
+#[test]
+fn legacy_public_undo_consumes_the_returned_before_without_cleaning_and_rolls_back_prior_items() {
+    let b = Bulk::new("legacy-public-undo");
+    let good = b.file("Clean undo first");
+    b.w.ui("issues:update", json!({"issueId":good,"labels":["x"]}));
+    b.w.patch(Table::Issues, &good, json!({"assigneeId":b.lead}));
+    let old = b.file("Legacy undo second");
+    b.legacy_labels(&old);
+    let changed = b
+        .update(&b.rohit, json!({"issueIds":[good,old],"removeLabels":["x\0"],"priority":2,"assigneeId":b.priya_id}))
+        .unwrap();
+    assert_eq!(changed["updated"], 2);
+    assert_eq!(changed["undo"][1]["before"]["labels"], json!(["x\0", "x"]));
+    assert_eq!(b.issue(&old)["labels"], json!(["x"]));
+    // The first item really restores, including its activity, when submitted alone.
+    let first = json!([changed["undo"][0]]);
+    let super::Run::Mutation(undo) = super::find("issueBulk:undo", "mutation").unwrap() else { panic!() };
+    let ctx = crate::rpc::Ctx::new(&b.w.app, &b.rohit);
+    let before = issue_snapshot(&b.w.app.store, true);
+    let probe = b.w.app.store.write(|tx| {
+        let notices = tx.count(Table::Notifications, &[("recipientId", json!(b.lead))])?;
+        let runs = tx.count(Table::Runs, &[])?;
+        assert_eq!(undo(&ctx, tx, json!({"workspaceId":b.s.ws,"items":first}))?["restored"], 1);
+        assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["priority"], 0);
+        assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["assigneeId"], b.lead);
+        assert!(tx.count(Table::Notifications, &[("recipientId", json!(b.lead))])? > notices);
+        assert_eq!(tx.count(Table::Runs, &[])?, runs);
+        anyhow::bail!("rollback eligibility probe")
+    });
+    let _: anyhow::Result<()> = probe;
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+    let result = b.w.app.store.write(|tx| {
+        let activity = tx.count(Table::IssueActivity, &[("issueId", json!(good))])?;
+        let ops: i64 = tx.conn().query_row("select count(*) from ops", [], |r| r.get(0))?;
+        let result = undo(&ctx, tx, json!({"workspaceId":b.s.ws,"items":changed["undo"]}));
+        assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["priority"], 0);
+        assert!(tx.count(Table::IssueActivity, &[("issueId", json!(good))])? > activity);
+        assert!(tx.conn().query_row("select count(*) from ops", [], |r| r.get::<_, i64>(0))? > ops);
+        Ok(result?)
+    });
+    assert!(result.is_err(), "undo reported success with changed bytes: {result:?}; {:?}", b.issue(&old));
+    assert!(result.unwrap_err().to_string().contains("U+0000"));
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+    assert!(
+        matches!(b.w.ui_as(&b.rohit,"issueBulk:undo",json!({"workspaceId":b.s.ws,"items":changed["undo"]})),Err(krnl_core::AppError::Internal(e)) if e.to_string().contains("U+0000"))
+    );
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+}
+
+#[test]
+fn legacy_scheduled_undo_checks_decoded_before_and_rolls_back_worker_writes() {
+    let b = Bulk::new("legacy-scheduled-undo");
+    let good = b.file("Clean first");
+    let old = b.file("Old second");
+    b.legacy_labels(&old);
+    let job = b.start(json!({"issueIds":[good,old],"removeLabels":[r"x\u0000"],"priority":2}));
+    // Use a raw legacy selector in a pre-cleanup persisted job, as an upgraded local database can contain.
+    legacy_patch(&b.w.app.store, Table::IssueBulkJobs, &job, json!({"change":{"priority":2,"removeLabels":["x\0"]}}));
+    // A sync removal supplies the same real undo payload the old worker used to persist.
+    let changed = b.update(&b.rohit, json!({"issueIds":[good,old],"priority":2,"removeLabels":["x\0"]})).unwrap();
+    let piece = b.pieces(&job)[0]["_id"].as_str().unwrap().to_owned();
+    b.w.patch(Table::IssueBulkPieces, &piece, json!({"undo":serde_json::to_string(&changed["undo"]).unwrap()}));
+    b.w.patch(Table::IssueBulkJobs, &job, json!({"phase":"done"}));
+    let undo = b.undo_job(&job);
+    let encoded = b.pieces(&undo)[0]["undo"].as_str().unwrap().to_owned();
+    assert!(!encoded.contains('\0'));
+    assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), changed["undo"]);
+    let before = issue_snapshot(&b.w.app.store, true);
+    let super::Job::Mutation(work) = super::job("issueBulk:work").unwrap() else { panic!() };
+    let result = b.w.app.store.write(|tx| {
+        let activity = tx.count(Table::IssueActivity, &[("issueId", json!(good))])?;
+        let result = work(&b.w.app, tx, json!({"jobId":undo}));
+        assert_eq!(tx.get(Table::Issues, &good)?.unwrap()["priority"], 0);
+        assert!(tx.count(Table::IssueActivity, &[("issueId", json!(good))])? > activity);
+        Ok(result?)
+    });
+    assert!(result.is_err(), "decoded undo silently cleaned legacy labels");
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+    let before = issue_snapshot(&b.w.app.store, false);
+    b.failed_work(&undo);
+    assert_eq!(issue_snapshot(&b.w.app.store, false), before);
+    assert_eq!(b.progress(&undo)["processed"], 0);
+    assert_eq!(b.w.app.store.read(|r| r.get(Table::IssueBulkJobs, &job)).unwrap().unwrap()["undone"], true);
+}
+
+#[test]
+fn legacy_clean_scheduled_controls_retain_fresh_sync_and_job_string_differences() {
+    let b = Bulk::new("fresh-job-strings");
+    let sync = b.file("Sync");
+    let scheduled = b.file("Scheduled");
+    for id in [&sync, &scheduled] {
+        b.w.ui("issues:update", json!({"issueId":id,"labels":["x"]}));
+    }
+    assert_eq!(b.update(&b.rohit, json!({"issueIds":[sync],"removeLabels":["x\0"]})).unwrap()["updated"], 0);
+    assert_eq!(b.issue(&sync)["labels"], json!(["x"]));
+    let job = b.start(json!({"issueIds":[scheduled],"removeLabels":["x\0"],"addLabels":["Y\0",r"literal\u0000"]}));
+    let stored = b.w.app.store.read(|r| r.get(Table::IssueBulkJobs, &job)).unwrap().unwrap();
+    assert_eq!(stored["change"]["removeLabels"], json!(["x"]));
+    assert_eq!(stored["change"]["addLabels"], json!(["Y", r"literal\u0000"]));
+    b.jobs();
+    assert_eq!(b.issue(&scheduled)["labels"], json!(["y", r"literal\u0000"]));
+    assert_eq!(b.progress(&job)["updated"], 1);
+    let undo = b.undo_job(&job);
+    b.jobs();
+    assert_eq!(b.issue(&scheduled)["labels"], json!(["x"]));
+    assert_eq!(b.progress(&undo)["updated"], 1);
+    let clean = b.start(json!({"issueIds":[sync],"removeLabels":["x"]}));
+    b.jobs();
+    assert_eq!(b.issue(&sync)["labels"], json!([]));
+    assert_eq!(b.progress(&clean)["updated"], 1);
+}
+
+#[test]
+fn legacy_undo_ignores_unchanged_labels_and_keeps_stale_changed_after_and_hidden_results() {
+    let b = Bulk::new("legacy-undo-order");
+    let old = b.file("Old");
+    b.legacy_labels(&old);
+    let priority = b.update(&b.rohit, json!({"issueIds":[old],"priority":2})).unwrap();
+    assert_eq!(priority["undo"][0]["before"]["labels"], json!(["x\0", "x"]));
+    assert_eq!(b.undo(&b.rohit, &priority["undo"]), json!({"restored":1,"kept":0,"skipped":[]}));
+    assert_eq!(b.issue(&old)["labels"], json!(["x\0", "x"]));
+    let changed = b.update(&b.rohit, json!({"issueIds":[old],"removeLabels":["x\0"]})).unwrap();
+    let mut stale = changed["undo"].clone();
+    stale[0]["seen"] = json!(-1);
+    assert_eq!(b.undo(&b.rohit, &stale), json!({"restored":0,"kept":1,"skipped":[]}));
+    let mut mismatch = changed["undo"].clone();
+    mismatch[0]["after"]["labels"] = json!(["elsewhere"]);
+    assert_eq!(b.undo(&b.rohit, &mismatch), json!({"restored":0,"kept":1,"skipped":[]}));
+    let shut = b.shut("Closed");
+    b.file_into(&old, &shut);
+    assert_eq!(
+        b.undo(&b.priya, &changed["undo"]),
+        json!({"restored":0,"kept":0,"skipped":[{"issueId":old,"reason":"you can’t edit it"}]})
+    );
+}
+
+#[test]
+fn legacy_undo_preserves_canonical_queue_and_field_refusals_before_consumed_data() {
+    let b = Bulk::new("legacy-undo-refusals");
+    let old = b.file("Old");
+    b.legacy_labels(&old);
+    let changed = b.update(&b.rohit, json!({"issueIds":[old],"removeLabels":["x\0"],"status":"in_progress"})).unwrap();
+    b.w.patch(Table::Issues, &old, json!({"workQueue":{"state":"queued"}}));
+    let refused = b.undo(&b.rohit, &changed["undo"]);
+    assert_eq!(
+        refused,
+        json!({"restored":0,"kept":0,"skipped":[{"issueId":old,"reason":"Use Work queue to claim, review or cancel this issue"}]})
+    );
+    b.w.patch(Table::Issues, &old, json!({"workQueue":null}));
+    let mut invalid = changed["undo"].clone();
+    invalid[0]["before"]["priority"] = json!(99);
+    assert_eq!(
+        b.undo(&b.rohit, &invalid)["skipped"][0]["reason"],
+        "priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got 99"
+    );
+    b.w.patch(Table::Issues, &old, json!({"claim":{"memberId":b.priya_id,"at":super::now_ms()}}));
+    let me = b.w.app.store.read(|r| r.get(Table::Members, &b.lead)).unwrap().unwrap();
+    let items: Vec<super::issue_bulk::UndoItem> = serde_json::from_value(changed["undo"].clone()).unwrap();
+    let before = issue_snapshot(&b.w.app.store, true);
+    let ctx = crate::rpc::Ctx::new(&b.w.app, &b.rohit);
+    let done = b.w.app.store.write(|tx| Ok(super::issue_bulk::undo_many_for(&ctx, tx, &me, &items)?)).unwrap();
+    assert_eq!(done.restored, 0);
+    assert_eq!(done.skipped.len(), 1);
+    assert!(done.skipped[0].reason.contains("holds this issue"));
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+}
+
+#[test]
+fn legacy_scheduled_clean_selector_refuses_only_after_normal_item_validation() {
+    let b = Bulk::new("legacy-clean-selector");
+    let sync = b.file("Sync clean selector");
+    b.legacy_labels(&sync);
+    assert_eq!(b.update(&b.rohit, json!({"issueIds":[sync],"removeLabels":["x"]})).unwrap()["updated"], 1);
+    assert_eq!(b.issue(&sync)["labels"], json!(["x\0"]));
+    let old = b.file("Scheduled clean selector");
+    b.legacy_labels(&old);
+    let invalid = b.start(json!({"issueIds":[old],"removeLabels":["x"],"priority":99}));
+    b.jobs();
+    assert_eq!(b.progress(&invalid)["skipped"], 1);
+    assert_eq!(b.issue(&old)["labels"], json!(["x\0", "x"]));
+    let job = b.start(json!({"issueIds":[old],"removeLabels":["x"]}));
+    let before = issue_snapshot(&b.w.app.store, true);
+    assert!(b.worker(&job).is_err(), "scheduled removal chose the clean alias");
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+}
+
+#[test]
+fn legacy_scheduled_removal_masks_ineligible_issues_and_rechecks_revoked_permissions() {
+    let b = Bulk::new("legacy-job-permissions");
+    let shut = b.shut("Private");
+    let hidden = b.filed_at("Hidden", &shut);
+    b.legacy_labels(&hidden);
+    let stranger = person("stranger");
+    b.w.ui_as(&stranger, "users:ensure", json!({})).unwrap();
+    let foreign_ws = b.w.ui_as(&stranger, "workspaces:create", json!({"name":"Foreign"})).unwrap();
+    let foreign_project =
+        b.w.ui_as(&stranger, "projects:create", json!({"workspaceId":foreign_ws,"name":"Foreign"})).unwrap();
+    let far = b.w.ui_as(&stranger, "issues:create", json!({"projectId":foreign_project,"title":"Far"})).unwrap();
+    b.legacy_labels(far["id"].as_str().unwrap());
+    let missing = krnl_core::new_id(Table::Issues);
+    let job =
+        b.w.ui_as(
+            &b.priya,
+            "issueBulk:start",
+            json!({"workspaceId":b.s.ws,"issueIds":[hidden,far["id"],missing],"removeLabels":["x\0"]}),
+        )
+        .unwrap();
+    b.jobs();
+    let progress = b.w.ui_as(&b.priya, "issueBulk:job", json!({"workspaceId":b.s.ws,"jobId":job})).unwrap();
+    assert_eq!(progress["updated"], 0);
+    assert_eq!(progress["skipped"], 3);
+    assert_eq!(progress["finished"], true);
+    assert_eq!(b.issue(&hidden)["labels"], json!(["x\0", "x"]));
+    assert_eq!(b.issue(far["id"].as_str().unwrap())["labels"], json!(["x\0", "x"]));
+    let old = b.file("Revoked after start");
+    b.legacy_labels(&old);
+    let job =
+        b.w.ui_as(&b.priya, "issueBulk:start", json!({"workspaceId":b.s.ws,"issueIds":[old],"removeLabels":["x\0"]}))
+            .unwrap();
+    b.file_into(&old, &shut);
+    b.jobs();
+    assert_eq!(b.w.ui_as(&b.priya, "issueBulk:job", json!({"workspaceId":b.s.ws,"jobId":job})).unwrap()["skipped"], 1);
+    let empty = b.start(json!({"issueIds":[],"removeLabels":["x\0"]}));
+    b.jobs();
+    assert_eq!(b.progress(&empty)["finished"], true);
+    let removed =
+        b.w.ui_as(&b.priya, "issueBulk:start", json!({"workspaceId":b.s.ws,"issueIds":[old],"removeLabels":["x\0"]}))
+            .unwrap();
+    b.w.patch(Table::Members, &b.priya_id, json!({"removed":true}));
+    b.jobs();
+    let stopped = b.w.app.store.read(|r| r.get(Table::IssueBulkJobs, removed.as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(stopped["phase"], "done");
+    assert_eq!(stopped["processed"], 0);
+    assert_eq!(b.issue(&old)["labels"], json!(["x\0", "x"]));
+}
+
+#[test]
+fn legacy_scheduled_removal_keeps_committed_pieces_and_rolls_back_only_the_failing_piece() {
+    let b = Bulk::new("legacy-job-pieces");
+    let ids = b.many(501, &[None]);
+    b.w.app
+        .store
+        .write(|tx| {
+            for id in &ids[..500] {
+                tx.patch(Table::Issues, id, fields(json!({"labels":["x"]})))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    b.legacy_labels(&ids[500]);
+    let job = b.start(json!({"issueIds":ids,"removeLabels":["x\0"],"priority":2}));
+    assert_eq!(b.pieces(&job).len(), 2);
+    b.worker(&job).unwrap();
+    assert_eq!(b.progress(&job)["processed"], 500);
+    assert_eq!(b.progress(&job)["updated"], 500);
+    for id in &ids[..500] {
+        assert_eq!(b.issue(id)["labels"], json!([]));
+    }
+    let first = b.pieces(&job)[0].clone();
+    assert_eq!(serde_json::from_str::<Value>(first["undo"].as_str().unwrap()).unwrap().as_array().unwrap().len(), 500);
+    let before = issue_snapshot(&b.w.app.store, true);
+    assert!(b.worker(&job).is_err(), "second piece removed a clean alias");
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+    assert_eq!(b.pieces(&job)[0], first);
+    assert_eq!(b.issue(&ids[500])["priority"], 0);
+    assert_eq!(b.issue(&ids[500])["labels"], json!(["x\0", "x"]));
+}
+
+#[test]
+fn legacy_persisted_raw_selector_is_guarded_but_literal_escape_undo_is_safe() {
+    let b = Bulk::new("legacy-persisted-removal");
+    let old = b.file("Old job");
+    b.legacy_labels(&old);
+    let job = b.start(json!({"issueIds":[old],"removeLabels":["x"]}));
+    legacy_patch(&b.w.app.store, Table::IssueBulkJobs, &job, json!({"change":{"removeLabels":["x\0"]}}));
+    assert_eq!(
+        b.w.app.store.read(|r| r.get(Table::IssueBulkJobs, &job)).unwrap().unwrap()["change"]["removeLabels"],
+        json!(["x\0"])
+    );
+    let before = issue_snapshot(&b.w.app.store, true);
+    assert!(b.worker(&job).is_err());
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+    // Leave the refused old job for the scheduler to mark failed, then test another real job.
+    b.failed_work(&job);
+    let clean = b.file("Literal before");
+    b.w.ui("issues:update", json!({"issueId":clean,"labels":[r"literal\u0000"]}));
+    let job = b.start(json!({"issueIds":[clean],"removeLabels":[r"literal\u0000"]}));
+    // Drive each registered worker transaction without draining the intentionally failed old job.
+    for _ in 0..3 {
+        b.worker(&job).unwrap();
+    }
+    assert_eq!(b.progress(&job)["finished"], true);
+    assert_eq!(b.issue(&clean)["labels"], json!([]));
+    let undo = b.undo_job(&job);
+    let decoded: Value = serde_json::from_str(b.pieces(&undo)[0]["undo"].as_str().unwrap()).unwrap();
+    assert_eq!(decoded[0]["before"]["labels"], json!([r"literal\u0000"]));
+    for _ in 0..2 {
+        b.worker(&undo).unwrap();
+    }
+    assert_eq!(b.progress(&undo)["finished"], true);
+    assert_eq!(b.progress(&undo)["updated"], 1);
+    assert_eq!(b.issue(&clean)["labels"], json!([r"literal\u0000"]));
+}
+
+#[test]
+fn legacy_job_keeps_public_argument_membership_empty_limit_and_runs_refusal_order() {
+    let b = Bulk::new("legacy-job-refusal-order");
+    let old = b.file("Old");
+    b.legacy_labels(&old);
+    let outsider = person("outsider");
+    let bad =
+        b.w.ui_as(
+            &outsider,
+            "issueBulk:start",
+            json!({"workspaceId":b.s.ws,"issueIds":[old],"status":"invalid","removeLabels":["x\0"]}),
+        )
+        .unwrap_err();
+    assert!(bad.to_string().contains("ArgumentValidationError"));
+    let not_member =
+        b.w.ui_as(&outsider, "issueBulk:start", json!({"workspaceId":b.s.ws,"issueIds":[old],"removeLabels":["x\0"]}))
+            .unwrap_err();
+    assert!(matches!(not_member, krnl_core::AppError::App { .. }));
+    let many: Vec<_> = (0..5001).map(|_| krnl_core::new_id(Table::Issues)).collect();
+    assert_eq!(
+        b.w.ui_as(&b.rohit, "issueBulk:start", json!({"workspaceId":b.s.ws,"issueIds":many})).unwrap_err().to_string(),
+        "Choose what to change"
+    );
+    assert_eq!(
+        b.w.ui_as(&b.rohit, "issueBulk:start", json!({"workspaceId":b.s.ws,"issueIds":many,"removeLabels":["x\0"]}))
+            .unwrap_err()
+            .to_string(),
+        "Change at most 5000 issues at once, not 5001"
+    );
+    let before = issue_snapshot(&b.w.app.store, true);
+    let runs =
+        b.w.ui_as(
+            &b.rohit,
+            "issueBulk:start",
+            json!({"workspaceId":b.s.ws,"issueIds":[old],"removeLabels":["x\0"],"assigneeId":b.lead,"runs":0}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        runs.to_string(),
+        "Some of these issues are in other folders now, so this would start more runs. Look again."
+    );
+    assert_eq!(issue_snapshot(&b.w.app.store, true), before);
+}
