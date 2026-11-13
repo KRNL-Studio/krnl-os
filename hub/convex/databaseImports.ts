@@ -107,7 +107,25 @@ async function dropChunks(ctx: MutationCtx, importId: Id<'databaseImports'>) {
     .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId))
     .take(IMPORT_MAX_ROWS / IMPORT_CHUNK_ROWS + 1);
   for (const chunk of chunks) await ctx.db.delete('databaseImportChunks', chunk._id);
+  if (chunks.length === IMPORT_MAX_ROWS / IMPORT_CHUNK_ROWS + 1) {
+    const next = await ctx.db
+      .query('databaseImportChunks')
+      .withIndex('by_importId_and_offset', (q) => q.eq('importId', importId))
+      .first();
+    if (next) await ctx.scheduler.runAfter(0, internal.databaseImports.cleanup, { importId });
+  }
 }
+
+/** A bounded deletion batch and its next step commit together, including across a restart. */
+export const cleanup = internalMutation({
+  args: { importId: v.id('databaseImports') },
+  returns: v.null(),
+  handler: async (ctx, { importId }) => {
+    const job = await ctx.db.get('databaseImports', importId);
+    if (job?.status === 'failed') await dropChunks(ctx, importId);
+    return null;
+  },
+});
 
 /** Ends an import that cannot go on. Rows already added stay in their batch, and the message says so. */
 async function stopJob(ctx: MutationCtx, job: Job, message: string) {

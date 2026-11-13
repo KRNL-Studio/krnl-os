@@ -122,15 +122,84 @@ function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { se
     </div>
   );
 }
+function FailedImportUndo({
+  batchId,
+  undoImport,
+  disabled,
+}: {
+  batchId: string;
+  undoImport: (batchId: string) => Promise<void>;
+  disabled: boolean;
+}) {
+  const [status, setStatus] = useState<'ready' | 'undoing' | 'done'>('ready');
+  const phase = useRef(status);
+  const [error, setError] = useState('');
+  const restore = async () => {
+    if (disabled || phase.current !== 'ready') return;
+    phase.current = 'undoing';
+    setStatus('undoing');
+    setError('');
+    try {
+      await undoImport(batchId);
+      phase.current = 'done';
+      setStatus('done');
+    } catch (error) {
+      phase.current = 'ready';
+      setStatus('ready');
+      setError(errorText(error));
+    }
+  };
+  if (status === 'done')
+    return (
+      <p role="status" className="text-base">
+        Undo finished.
+      </p>
+    );
+  return (
+    <div className="space-y-2">
+      <Button variant="outline" disabled={disabled || status === 'undoing'} onClick={restore}>
+        {status === 'undoing' ? 'Undoing…' : 'Undo imported rows'}
+      </Button>
+      {error && (
+        <p className="text-base text-destructive" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
 /** The status sits under a long column list, so when an import ends it is scrolled into view. */
-function ImportStatus(props: { job?: ImportJob; sending?: { sent: number; total: number }; earlier?: boolean }) {
+function ImportStatus(props: {
+  job?: ImportJob;
+  sending?: { sent: number; total: number };
+  earlier?: boolean;
+  editable: boolean;
+  undoImport: (batchId: string) => Promise<void>;
+  busy: boolean;
+}) {
   const end = useRef<HTMLDivElement>(null);
   const ended = !props.sending && !props.earlier && (props.job?.status === 'done' || props.job?.status === 'failed');
   useEffect(() => {
     if (ended) end.current?.scrollIntoView?.({ block: 'nearest' });
   }, [ended]);
   const body = statusBody(props);
-  return body ? <div ref={end}>{body}</div> : null;
+  return body ? (
+    <div ref={end} className="space-y-2">
+      {body}
+      {!props.sending &&
+        props.editable &&
+        props.job?.status === 'failed' &&
+        props.job.added + props.job.updated > 0 &&
+        props.job.batchId && (
+          <FailedImportUndo
+            key={props.job._id}
+            batchId={props.job.batchId}
+            undoImport={props.undoImport}
+            disabled={props.busy}
+          />
+        )}
+    </div>
+  ) : null;
 }
 export function ImportExport({
   database,
@@ -138,6 +207,7 @@ export function ImportExport({
   visible,
   editable,
   imported,
+  undoImport,
   members,
   mode,
   onClose,
@@ -151,6 +221,7 @@ export function ImportExport({
   visible: Property[];
   editable: boolean;
   imported: (batchId: string) => void;
+  undoImport: (batchId: string) => Promise<void>;
   members: { id: string; name: string }[];
 }) {
   const relatedDatabases = useQuery(api.databaseRelations.targets, { databaseId: database._id });
@@ -686,6 +757,9 @@ export function ImportExport({
               job={job ?? (parsed || busy ? undefined : recent(lastImport))}
               earlier={!job && !parsed && !busy}
               sending={busy && !job && parsed ? { sent, total: parsed.records.length } : undefined}
+              editable={editable}
+              undoImport={undoImport}
+              busy={busy || fetching}
             />
             {notice && (
               <p className="text-base text-destructive" role="alert">

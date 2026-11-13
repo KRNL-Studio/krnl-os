@@ -249,6 +249,11 @@ pub fn job(path: &str) -> Option<Job> {
     MODULE_JOBS.iter().flat_map(|m| m.iter()).find(|(p, _)| *p == path).map(|(_, j)| *j)
 }
 
+/// Import-specific settlement in the scheduler's native recovery transaction.
+pub(crate) fn recover_database_import(w: &Write, scheduled: &krnl_store::Doc) -> AppResult<()> {
+    database_imports::recover_interrupted(w, scheduled)
+}
+
 /// The paths of the jobs that are mutations, for the scheduler.
 pub fn mutation_jobs() -> impl Iterator<Item = &'static str> {
     MODULE_JOBS.iter().flat_map(|m| m.iter()).filter(|(_, j)| matches!(j, Job::Mutation(_))).map(|(p, _)| *p)

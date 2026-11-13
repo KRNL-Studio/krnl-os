@@ -4,6 +4,25 @@ use crate::functions::world::{person, World};
 use crate::storage::{self, UploadRecord};
 use krnl_docs::document::{blocks_node, document_markdown};
 
+#[test]
+fn import_repair_e_absent_member_name_in_a_scalar_preset_does_not_panic() {
+    let d = fixture("nameless-template");
+    let id = d.save("Missing name", json!({"text":"@me","person":["@me"]}));
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    d.w.patch(Table::Members, &d.w.me, json!({"name":null}));
+    // NOTE 2E: the paired importer fixture proves this member shape is accepted and carried.
+    let added = d.call("databases:rowsAdd", json!({"rows":[{"title":"Normal row"}]}));
+    let row = d.row(&added["ids"][0]);
+    assert_eq!(row["values"]["text"], Value::Null);
+    assert_eq!(row["values"]["person"], json!([d.w.me]));
+    // No consumed name: normal ID tokens and explicit values remain usable.
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"ID only","values":{"person":["@me"]}}));
+    d.call("databases:rowsAdd", json!({"rows":[{"title":"Still usable"}]}));
+    // A required title cannot take an absent name as its value.
+    d.w.patch(Table::DatabaseTemplates, id.as_str().unwrap(), json!({"values":{"title":"@me"}}));
+    assert_eq!(d.refused("databases:rowsAdd", json!({"rows":[{}]})), "Title is required");
+}
+
 struct Fixture {
     w: World,
     db: Value,

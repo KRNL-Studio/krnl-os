@@ -5,8 +5,12 @@
    importMapping are outside this server port. The 40-second worker reschedule branch is implemented
    but not exercised here or by Rust tests. Internal process/stop, stale timers, 50-row scan budget,
    100-error cap, member removal between steps, mid-write cancellation,
-   process rollback, template file copying and partial committed chunks need controlled storage/time
-   and are covered in Rust or inherited helper tests. Non-BMP character limits use direct Rust calls
+   process rollback, template file copying, partial committed chunks, malformed carried members and
+   cleanup past 101 chunks need controlled storage/time and are covered in local regression tests.
+   Native interrupted-worker recovery differs from hosted restart recovery and is tested by reopening
+   the native store, not by this harness. Failed-import Undo needs separate visible UI verification.
+   Fresh NUL record/key storage is exercised below through the public upload and worker paths.
+   Non-BMP character limits use direct Rust calls
    so HTTP byte limits do not intercept them. No sleeps or direct internal calls here. */
 import { by, jobs, m, mayFail, missing, q, signIn } from './lib.mjs';
 const own = (step) => by('importer', step);
@@ -78,6 +82,12 @@ export default [
   // Key updates plus one new mapped property.
   mayFail(start({ keyProperty: 'email', columns: ['title', 'email', 'number', 'notes'], newProperties: newNote }, 'importJob')),
   upload(0, [['Changed', 'one@example.com', '2', 'note'], ['Three', 'three@example.com', '3', 'new']]),
+  run(), jobs(), get(),
+  own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
+  // Fresh staging must clean a key before the worker looks it up, without adding a duplicate.
+  own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, rows: [{ title: 'Clean key', notes: 'ab' }], batchId: 'clean-key' }))),
+  mayFail(start({ total: 1, columns: ['title', 'notes'], keyProperty: 'notes', batchId: 'fresh-nul-key' }, 'importJob')),
+  upload(0, [['U\0pdated clean key', 'a\0b']]),
   run(), jobs(), get(),
   own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
   // Check pass collects errors and writes no rows, even though the first chunk is valid.
