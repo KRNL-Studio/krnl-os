@@ -1385,6 +1385,27 @@ fn database_templates_import_into_their_table_not_imported_rows() {
         .unwrap();
 }
 
+#[test]
+fn carried_database_template_may_lack_values_without_being_rewritten() {
+    let t = Temp::new("template-without-values");
+    let s = sample();
+    let store = t.store();
+    let database = new_id(Table::Databases);
+    let template = new_id(Table::DatabaseTemplates);
+    let lines = s.edited(|lines| {
+        lines[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseTemplates")]);
+        lines.extend([
+            row("databases", &database, 1793927225000.0, json!({"workspaceId":s.ws,"projectId":s.project,"name":"Leads","properties":[{"id":"title","name":"Name","type":"title"}],"rowCount":0,"nextSequence":1,"createdBy":member_of(&s, ME_MEMBER),"archived":false})),
+            row("databaseTemplates", &template, 1793927225001.0, json!({"workspaceId":s.ws,"databaseId":database,"name":"Carried","order":0})),
+        ]);
+    });
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["databaseTemplates"], count(1, 1, 0));
+    let imported = store.read(|r| r.get(Table::DatabaseTemplates, &template)).unwrap().unwrap();
+    assert!(imported.get("values").is_none());
+    assert_eq!(imported.get("databaseId"), Some(&json!(database)));
+}
+
 /// A board and its operations land in their tables. Its media waits beside the file it claims, as a page's
 /// does, until both move into storage together (KOB-181).
 #[test]

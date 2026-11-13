@@ -958,3 +958,40 @@ fn import_repair_d_partial_writes_survive_the_cleanup_continuation() {
     assert_eq!(t.count(Table::DatabaseChanges), history);
     assert_eq!(t.job(&id)["added"], 1);
 }
+
+#[test]
+fn import_start_prunes_a_carried_template_without_values_and_rolls_back_a_later_refusal() {
+    let t = ImportWorld::new();
+    let save = |name: &str, values: Value| {
+        t.w.ok(&t.w.owner, "databaseTemplates:save", json!({"databaseId":t.db,"name":name,"values":values}))
+    };
+    let missing = save("Carried missing values", json!({}));
+    let valid = save("Valid preset", json!({"title":"Keep preset"}));
+    // NOTE 2E: the paired importer regression accepts this identical missing-values shape.
+    t.patch(Table::DatabaseTemplates, missing.as_str().unwrap(), json!({"values":null}));
+    let template =
+        |id: &Value| t.w.app.store.read(|r| r.get(Table::DatabaseTemplates, id.as_str().unwrap())).unwrap().unwrap();
+    assert!(template(&missing).get("values").is_none());
+    let original = template(&valid);
+    let operations = || {
+        t.w.app.store.read(|r| Ok(r.conn().query_row("select count(*) from ops", [], |r| r.get::<_, i64>(0))?)).unwrap()
+    };
+    let before = operations();
+    let mut a = t.start_args(1);
+    a["newProperties"] = json!([{"id":"notes","name":"Notes","type":"text"}]);
+    a["columns"] = json!(["title", "missing"]);
+    t.refuses("start", a.clone(), "A column maps to a property that does not exist");
+    assert!(template(&missing).get("values").is_none());
+    assert_eq!(template(&valid), original);
+    assert_eq!(operations(), before);
+    assert_eq!(t.count(Table::DatabaseImports), 0);
+    let database = t.w.app.store.read(|r| r.get(Table::Databases, &t.db)).unwrap().unwrap();
+    assert!(!database["properties"].as_array().unwrap().iter().any(|p| p["id"] == "notes"));
+    a["columns"] = json!(["title", "notes"]);
+    let id = t.call("start", a);
+    assert_eq!(t.job(id.as_str().unwrap())["status"], "uploading");
+    assert_eq!(template(&missing).get("values"), Some(&json!({})));
+    assert_eq!(template(&valid), original);
+    assert!(t.rows().is_empty());
+    assert_eq!(t.count(Table::DatabaseChanges), 0);
+}
