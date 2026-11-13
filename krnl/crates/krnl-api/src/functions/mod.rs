@@ -65,6 +65,11 @@ mod doc_mentions;
 mod doc_move_in;
 mod docs;
 mod docs_node;
+mod export_format;
+mod export_map;
+mod export_rows;
+mod export_walk;
+mod exports;
 pub(crate) mod files_access;
 mod folders;
 mod github_read;
@@ -192,6 +197,7 @@ const MODULES: &[Functions] = &[
     delete_forever::FUNCTIONS,
     devmode::FUNCTIONS,
     docs::FUNCTIONS,
+    exports::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
     github_read::FUNCTIONS,
