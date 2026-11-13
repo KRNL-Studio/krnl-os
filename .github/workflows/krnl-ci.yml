@@ -67,11 +67,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --exclude krnl-desktop --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --exclude krnl-desktop --locked
+        # The fixtures leave temporary databases behind. Release each suite's files before the next build.
+        run: |
+          krnl_test_tmp=$(mktemp -d "$RUNNER_TEMP/krnl-tests.XXXXXX")
+          trap 'rm -rf -- "$krnl_test_tmp"' EXIT
+          TMPDIR="$krnl_test_tmp" cargo test --workspace --exclude krnl-desktop --locked
       - name: The side-by-side build, which serves several people
         run: |
           cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
-          cargo test -p krnl-api --features test-identities --lib --locked
+          krnl_test_tmp=$(mktemp -d "$RUNNER_TEMP/krnl-tests.XXXXXX")
+          trap 'rm -rf -- "$krnl_test_tmp"' EXIT
+          TMPDIR="$krnl_test_tmp" cargo test -p krnl-api --features test-identities --lib --locked
 
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job: the core job above
   # does not wait for those packages.
