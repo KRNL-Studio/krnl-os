@@ -13,10 +13,7 @@ use crate::{
     access::{in_workspace, is_admin, require_member, require_user, take, viewer_for},
     rpc::{Ctx, Reply},
 };
-use krnl_core::{
-    access::{check, Visible},
-    AppError, AppResult, Table,
-};
+use krnl_core::{access::check, AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};

@@ -5,6 +5,7 @@ use crate::functions::{
     world::{person, World},
 };
 use crate::Identity;
+use krnl_core::access::Visible;
 use krnl_core::id::new_id_numbered;
 use krnl_store::rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -372,7 +373,7 @@ fn carries_no_secret_and_reports_every_removed_field_and_skipped_table() {
     let mut sentinels = Vec::new();
     for e in export_map::MAP {
         if let Rule::Open { never, .. } = e.rule {
-            for field in never {
+            for &field in never {
                 let sentinel = format!("SECRET_{}_{}_12345678", e.table, field);
                 sentinels.push(sentinel.clone());
                 if let Some(id) = f.seeded.get(e.table) {
@@ -1164,4 +1165,35 @@ fn kept_media_is_exported_but_kept_file_bytes_get_no_unauthorised_link() {
             .unwrap(),
         b"PNG"
     );
+}
+
+// Direct native integration gap: a mixed live/kept index must merge in the store's SQL order.
+// Choosing UTF-16 order here could put the last row ahead of an unreturned kept row and skip it.
+#[test]
+fn mixed_live_and_kept_unicode_file_names_preserve_index_order_at_page_boundary() {
+    let w = World::new("exports-mixed-unicode");
+    let board = w.put(Table::Boards, json!({"workspaceId":w.ws,"name":"Board"}));
+    w.app.store.write(|t| {
+        for i in 0..199 {t.insert(Table::BoardMedia,fields(json!({"boardId":board,"name":format!("A{i:03}"),"storageId":krnl_core::id::new_id(Table::Storage)})))?;}
+        Ok(())
+    }).unwrap();
+    let live = w.put(
+        Table::BoardMedia,
+        json!({"boardId":board,"name":"\u{10000}","storageId":krnl_core::id::new_id(Table::Storage)}),
+    );
+    let held = kept(
+        &w,
+        "boardMedia",
+        Table::BoardMedia.number(),
+        json!({"boardId":board,"name":"\u{e000}","storageId":krnl_core::id::new_id(Table::Storage)}),
+    );
+    let first = page(&w, &w.owner, "boardMedia", None);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 200);
+    assert_eq!(first["rows"][199]["_id"], held);
+    let rest = page(&w, &w.owner, "boardMedia", first["cursor"].as_str());
+    assert_eq!(rest["rows"][0]["_id"], live);
+    assert_eq!(rest["cursor"], Value::Null);
+    let all = drain(|c| page(&w, &w.owner, "boardMedia", c));
+    assert_eq!(all["rows"].as_array().unwrap().len(), 201);
+    assert_eq!(ids(&all).len(), 201);
 }
