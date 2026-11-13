@@ -31,7 +31,8 @@ export default [
   own(m('projects:create', (s) => ({ workspaceId: s.importWs, name: 'Import fixtures' }), 'importProject')),
   own(m('databases:create', (s) => ({ workspaceId: s.importWs, projectId: s.importProject, name: 'Import leads', properties: [
     { id: 'title', name: 'Name', type: 'title' }, { id: 'email', name: 'Email', type: 'email' },
-    { id: 'number', name: 'Amount', type: 'number' }, { id: 'created', name: 'Created', type: 'created_time' },
+    // This automatic cell uses the harness's clock name; arbitrary numeric cells stay literal.
+    { id: 'number', name: 'Amount', type: 'number' }, { id: 'createdAt', name: 'Created', type: 'created_time' },
   ] }), 'importDb')),
   latest(),
   start({ databaseId: missing(10110) }),
@@ -46,7 +47,7 @@ export default [
   start({ columns: ['missing'] }),
   start({ columns: ['email'] }),
   start({ columns: ['title', 'title'] }),
-  start({ columns: ['title', 'created'] }),
+  start({ columns: ['title', 'createdAt'] }),
   start({ keyProperty: 'notes' }),
   start({ keyProperty: null }),
   start({ extra: true }),

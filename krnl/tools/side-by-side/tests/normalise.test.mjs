@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { answerOf, diff, missing, namer } from '../lib.mjs';
+import importSteps from '../databaseImports.mjs';
 
 const database = missing(10110);
 const otherDatabase = `${database.slice(0, -1)}${database.endsWith('0') ? '1' : '0'}`;
@@ -76,4 +77,18 @@ test('other endpoints, errors and arbitrary created cells keep literal clock-sha
   }
   assert.notDeepEqual(answer({ rows: [{ values: { created: 1000 } }] }, 'databases:view'),
     answer({ rows: [{ values: { created: 2000 } }] }, 'databases:view'));
+});
+
+test('the import fixture names only its automatic creation-time cell for clock comparison', () => {
+  const create = importSteps.find(([, path]) => path === 'databases:create');
+  const properties = create[2]({}).properties;
+  assert.deepEqual(properties.filter((p) => p.type === 'created_time'),
+    [{ id: 'createdAt', name: 'Created', type: 'created_time' }]);
+  assert.equal(importSteps.some(([, path, args]) => path === 'databaseImports:start'
+    && args({}).columns.includes('createdAt')), true);
+  const row = { values: { title: 'Imported', number: 7, createdAt: 1000 } };
+  const out = answer({ rows: [row] }, 'databases:view');
+  assert.deepEqual(out.value.rows[0].values, { title: 'Imported', number: 7, createdAt: '<time>' });
+  assert.deepEqual(diff(out, answer({ rows: [{ values: { ...row.values, createdAt: 2000 } }] }, 'databases:view')), []);
+  assert.notDeepEqual(out, answer({ rows: [{ values: { ...row.values, number: 8 } }] }, 'databases:view'));
 });
