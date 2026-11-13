@@ -32,6 +32,7 @@ pub(super) const JOBS: Jobs = &[
     ("databaseImports:work", Job::Action(work)),
     ("databaseImports:process", Job::Mutation(process)),
     ("databaseImports:stop", Job::Mutation(stop)),
+    ("databaseImports:cleanup", Job::Mutation(cleanup)),
 ];
 const IMPORT_MAX_ROWS: f64 = 50_000.0;
 const IMPORT_CHUNK_ROWS: usize = 500;
@@ -135,10 +136,24 @@ fn members_of(r: &Read, me: &Doc) -> AppResult<Vec<Value>> {
 // TS: hub/convex/databaseImports.ts:104 (dropChunks)
 fn drop_chunks(w: &Write, id: &str) -> AppResult<()> {
     let range = Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", id);
-    for chunk in take_rows(w.walk(&range, Order::Asc, None)?, 101) {
+    let chunks = take_rows(w.walk(&range, Order::Asc, None)?, 101);
+    let full = chunks.len() == 101;
+    for chunk in chunks {
         w.delete(Table::DatabaseImportChunks, str_of(&chunk, "_id"))?;
     }
+    if full && !take_rows(w.walk(&range, Order::Asc, None)?, 1).is_empty() {
+        scheduler::run_after(w, 0.0, "databaseImports:cleanup", json!({"importId":id}))?;
+    }
     Ok(())
+}
+
+// TS: hub/convex/databaseImports.ts (cleanup). Each deletion batch and its continuation commit together.
+fn cleanup(_: &App, w: &Write, a: Value) -> AppResult<Value> {
+    let id = import_args(a)?;
+    if w.get(Table::DatabaseImports, &id)?.is_some_and(|job| str_of(&job, "status") == "failed") {
+        drop_chunks(w, &id)?;
+    }
+    Ok(Value::Null)
 }
 fn indian_count(n: f64) -> String {
     let digits = format!("{n:.0}");
@@ -169,6 +184,37 @@ fn stop_job(w: &Write, job: &Doc, message: &str) -> AppResult<()> {
         fields(json!({"status":"failed", "message":message, "finishedAt":js_number(now_ms())})),
     )?;
     drop_chunks(w, str_of(job, "_id"))
+}
+
+/// Native startup settles only the import named by a well-formed interrupted worker. It never replays it.
+pub(super) fn recover_interrupted(w: &Write, scheduled: &Doc) -> AppResult<()> {
+    if str_of(scheduled, "name") != "databaseImports:work"
+        || scheduled.get("component").and_then(Value::as_str) != Some("")
+    {
+        return Ok(());
+    }
+    let Some(a) = scheduled.get("args").and_then(Value::as_array).filter(|a| a.len() == 1).and_then(|a| a.first())
+    else {
+        return Ok(());
+    };
+    let Ok(id) = import_args(a.clone()) else { return Ok(()) };
+    let Some(job) = w.get(Table::DatabaseImports, &id)? else { return Ok(()) };
+    if !matches!(str_of(&job, "status"), "checking" | "writing") {
+        return Ok(());
+    }
+    // Malformed old progress cannot authorise an invented count or Undo target.
+    if !job.get("batchId").and_then(Value::as_str).is_some_and(|batch| !batch.is_empty() && js_len(batch) <= 200)
+        || ["total", "received", "done", "added", "updated"].iter().any(|key| {
+            let n = number(&job, key);
+            !n.is_finite() || n.fract() != 0.0 || !(0.0..=IMPORT_MAX_ROWS).contains(&n)
+        })
+        || number(&job, "done") > number(&job, "received")
+        || number(&job, "received") > number(&job, "total")
+        || number(&job, "added") + number(&job, "updated") > number(&job, "done")
+    {
+        return Ok(());
+    }
+    stop_job(w, &job, "The import stopped before it finished.")
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -294,11 +340,15 @@ fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if chars > CHUNK_CHARS {
         return Err(fail("bad_request", "These rows are too large to send together"));
     }
+    let received = received + a.records.len() as f64;
+    // TS storedJson cleans fresh record strings at persistence, after all raw chunk checks.
+    // Do not apply this boundary to old chunks, existing database rows or other job fields.
+    let records: Vec<Vec<String>> =
+        a.records.into_iter().map(|row| row.into_iter().map(|s| s.replace('\0', "")).collect()).collect();
     w.insert(
         Table::DatabaseImportChunks,
-        fields(json!({"importId":a.import_id, "offset":js_number(a.offset), "records":a.records})),
+        fields(json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records})),
     )?;
-    let received = received + a.records.len() as f64;
     w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"received":js_number(received)})))?;
     Ok(json!({"received":js_number(received)}))
 }

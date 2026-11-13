@@ -109,7 +109,7 @@ impl ImportWorld {
     }
 }
 
-// TS: hub/convex/databaseImports.test.ts:70. All backend assertions including Undo;
+// TS: hub/convex/databaseImports.test.ts:72. All backend assertions including Undo;
 // excludes raw readCsv parsing and client inference/importMapping, seeds their equivalent output.
 #[test]
 fn audit_28_rows_and_undo() {
@@ -141,7 +141,7 @@ fn audit_28_rows_and_undo() {
     assert_eq!(undo["conflicts"], 0);
     assert!(t.rows().is_empty());
 }
-// TS: hub/convex/databaseImports.test.ts:86. Backend bad-row numbering, messages, no writes,
+// TS: hub/convex/databaseImports.test.ts:88. Backend bad-row numbering, messages, no writes,
 // and latest ending; excludes CSV parser and client mapping.
 #[test]
 fn bad_rows_write_nothing_and_latest_reports_errors() {
@@ -174,7 +174,7 @@ fn bad_rows_write_nothing_and_latest_reports_errors() {
     assert_eq!(t.call("latest", json!({"databaseId":t.db})), job);
     assert_eq!(t.count(Table::DatabaseImportChunks), 0);
 }
-// TS: hub/convex/databaseImports.test.ts:109. Same 1200/1210 row key update and chunk sizes;
+// TS: hub/convex/databaseImports.test.ts:111. Same 1200/1210 row key update and chunk sizes;
 // equivalent records and mapped Notes property replace CSV parsing/client mapping.
 #[test]
 fn chunked_key_import_updates_1200_and_adds_10() {
@@ -189,7 +189,7 @@ fn chunked_key_import_updates_1200_and_adds_10() {
     let db = t.w.app.store.read(|r| r.get(Table::Databases, &t.db)).unwrap().unwrap();
     assert_eq!(db.get("rowCount"), Some(&json!(1210)));
 }
-// TS: hub/convex/databaseImports.test.ts:119. Backend duplicate-key failure with seeded records,
+// TS: hub/convex/databaseImports.test.ts:121. Backend duplicate-key failure with seeded records,
 // excludes raw CSV parsing and client mapping.
 #[test]
 fn duplicate_key_write_fails_after_successful_check() {
@@ -210,7 +210,7 @@ fn duplicate_key_write_fails_after_successful_check() {
     titles.sort();
     assert_eq!(titles, vec!["One", "Two"]);
 }
-// TS: hub/convex/databaseImports.test.ts:134. All backend ownership, conflict, order, replay,
+// TS: hub/convex/databaseImports.test.ts:136. All backend ownership, conflict, order, replay,
 // cancel and restart assertions; no CSV parser/client mapping in this test.
 #[test]
 fn one_job_owner_order_replay_cancel() {
@@ -672,4 +672,289 @@ fn import_copies_a_default_template_with_a_configured_linked_database() {
     );
     assert_eq!(linked["status"], "ready");
     assert_eq!(linked["initial"]["rows"][0]["values"]["title"], "Imported with a linked page");
+}
+
+#[test]
+fn import_repair_a_partial_batch_undo_preserves_prior_work_and_later_edits() {
+    let t = ImportWorld::new();
+    let prior = t.w.ok(
+        &t.w.owner,
+        "databases:rowsAdd",
+        json!({"databaseId":t.db,"batchId":"prior","rows":[{"title":"Prior"}]}),
+    );
+    let id = t.start(3);
+    t.upload(&id, 0, json!([["Imported"], ["Later edited"]]));
+    t.upload(&id, 2, json!([["Cannot write"]]));
+    t.call("run", json!({"importId":id}));
+    t.step(&id).unwrap();
+    t.step(&id).unwrap();
+    t.step(&id).unwrap();
+    let edited = t.rows().into_iter().find(|r| r["values"]["title"] == "Later edited").unwrap();
+    t.w.ok(&t.w.owner, "databases:rowsUpdate", json!({"databaseId":t.db,"batchId":"later","edits":[{"rowId":edited["_id"],"values":{"title":"Keep later edit"}}]}));
+    t.w.app.store.write(|w|Ok(w.conn().execute_batch("create trigger partial_import_refusal before insert on databaseRows when new.doc ->> '$.values.title' = 'Cannot write' begin select raise(abort, 'write refused'); end;")?)).unwrap();
+    t.work(&id);
+    let job = t.call("latest", json!({"databaseId":t.db}));
+    assert_eq!(job["status"], "failed");
+    assert_eq!(job["added"], 2);
+    assert_eq!(job["batchId"], "batch");
+    let undone = t.w.ok(
+        &t.w.owner,
+        "databases:undo",
+        json!({"databaseId":t.db,"batchId":job["batchId"],"undoId":"explicit-partial"}),
+    );
+    assert_eq!(undone["restored"], 1);
+    assert_eq!(undone["conflicts"], 1);
+    let rows = t.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r["_id"] == prior["ids"][0]));
+    assert!(rows.iter().any(|r| r["values"]["title"] == "Keep later edit"));
+}
+
+#[test]
+fn import_repair_b_fresh_key_nul_updates_without_rewriting_legacy_bytes() {
+    let mut t = ImportWorld::new();
+    t.db = t.w.ok(&t.w.owner,"databases:create",json!({"workspaceId":t.w.ws,"name":"Text keys","properties":[{"id":"title","name":"Name","type":"title"},{"id":"key","name":"Key","type":"text"}]})).as_str().unwrap().to_owned();
+    t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":t.db,"rows":[{"title":"Existing","key":"ab"},{"title":"Legacy\u{0} untouched","key":"legacy"}]}));
+    let legacy = t.rows().into_iter().find(|r| r["values"]["key"] == "legacy").unwrap();
+    let raw = || {
+        t.w.app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select doc from databaseRows where id=?1",
+                    [legacy["_id"].as_str().unwrap()],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let before = raw();
+    let mut a = t.start_args(1);
+    a["columns"] = json!(["title", "key"]);
+    a["keyProperty"] = json!("key");
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Updated", "a\u{0}b"]]));
+    t.call("run", json!({"importId":id}));
+    for action in scheduler::run_due(&t.w.app, now_ms() + 1000.0).unwrap().actions {
+        action.join().unwrap();
+    }
+    let job = t.job(&id);
+    eprintln!("fresh NUL key job={job}, rows={:?}", t.rows());
+    assert_eq!(job["status"], "done");
+    assert_eq!((job["updated"].clone(), job["added"].clone()), (json!(1), json!(0)));
+    assert_eq!(t.rows().len(), 2);
+    assert_eq!(raw(), before);
+}
+
+#[test]
+fn import_repair_b_fresh_records_clean_ids_names_and_nonkeys_after_raw_limits() {
+    let t = ImportWorld::new();
+    let member = t.w.add_agent("Known");
+    let mut a = t.start_args(2);
+    a["newProperties"] =
+        json!([{"id":"person","name":"Person","type":"person"},{"id":"notes","name":"Notes","type":"text"}]);
+    a["columns"] = json!(["title", "person", "notes"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    // Limits apply to raw input, even though persistence will remove every NUL.
+    t.refuses(
+        "addChunk",
+        json!({"importId":id,"offset":1,"records":[["\u{0}".repeat(2_000_001)]]}),
+        "Rows arrived out of order",
+    );
+    t.refuses(
+        "addChunk",
+        json!({"importId":id,"offset":0,"records":[["\u{0}".repeat(2_000_001)]]}),
+        "These rows are too large to send together",
+    );
+    t.upload(
+        &id,
+        0,
+        json!([["By name\u{0}", "Kn\u{0}own", "a\u{0}b"], ["By ID", format!("{}\u{0}", member), "clean"]]),
+    );
+    assert_eq!(
+        t.call("addChunk", json!({"importId":id,"offset":0,"records":[["\u{0}".repeat(2_000_001)]]})),
+        json!({"received":2})
+    );
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    let rows = t.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["values"]["person"] == json!([member])));
+    assert!(rows.iter().any(|r| r["values"]["title"] == "By name" && r["values"]["notes"] == "ab"));
+}
+
+fn reopen_import_world(t: ImportWorld) -> ImportWorld {
+    let path = t.w.app.store.path().to_owned();
+    let World { app, owner, ws, general, me } = t.w;
+    drop(app);
+    let app = std::sync::Arc::new(App::new(krnl_store::Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None));
+    ImportWorld { w: World { app, owner, ws, general, me }, db: t.db }
+}
+fn drain_import_jobs(t: &ImportWorld) {
+    for _ in 0..10 {
+        for action in scheduler::run_due(&t.w.app, now_ms() + 1000.0).unwrap().actions {
+            action.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn import_repair_d_cancel_cleanup_continues_after_reopen() {
+    let t = ImportWorld::new();
+    let id = t.start(205);
+    for i in 0..205 {
+        t.upload(&id, i, json!([[format!("row {i}")]]));
+    }
+    t.call("cancel", json!({"importId":id}));
+    t.call("cancel", json!({"importId":id}));
+    assert_eq!(t.count(Table::DatabaseImportChunks), 104, "the first mutation stays bounded");
+    let t = reopen_import_world(t);
+    let active = t.start(1);
+    t.upload(&active, 0, json!([["Other active upload"]]));
+    drain_import_jobs(&t);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 1, "only the different active import remains");
+    assert_eq!(t.job(&id)["message"], "The import was cancelled.");
+    t.call("cancel", json!({"importId":active}));
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+}
+
+#[test]
+fn import_repair_d_failed_check_cleanup_is_durable_and_idempotent() {
+    let t = ImportWorld::new();
+    let mut a = t.start_args(205);
+    a["columns"] = json!(["title", "deal"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    for i in 0..205 {
+        t.upload(&id, i, json!([["bad", "abc"]]));
+    }
+    t.call("run", json!({"importId":id}));
+    for _ in 0..205 {
+        t.step(&id).unwrap();
+    }
+    assert_eq!(t.job(&id)["errorCount"], 205);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 104);
+    let t = reopen_import_world(t);
+    drain_import_jobs(&t);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+    t.call("cancel", json!({"importId":id}));
+    drain_import_jobs(&t);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+    assert_eq!(t.job(&id)["message"], "Nothing was imported. Fix the rows below and import the file again.");
+    assert!(t.rows().is_empty());
+}
+
+#[test]
+fn import_repair_e_carried_member_missing_name_never_matches_a_blank_token() {
+    let t = ImportWorld::new();
+    // NOTE 2E: identical materialised shape to the paired krnl-import carried-member test.
+    let (_, malformed) = t.w.join("nameless");
+    t.patch(Table::Members, &malformed, json!({"name":null}));
+    let known = t.w.add_agent("Known");
+    t.w.add_agent(&malformed); // A name must not take precedence over this member's actual ID.
+    let mut a = t.start_args(1);
+    a["newProperties"] = json!([{"id":"person","name":"Person","type":"person"}]);
+    a["columns"] = json!(["title", "person"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Reject blank", "Known,"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    eprintln!("missing-name CSV job={}, rows={:?}", t.job(&id), t.rows());
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert!(t.rows().is_empty());
+    // Matching by ID does not consume name. Normal case-insensitive names still work.
+    let mut a = t.start_args(2);
+    a["columns"] = json!(["title", "person"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["By ID", malformed], ["By name", "kNoWn"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    assert!(t.rows().iter().any(|r| r["values"]["title"] == "By ID" && r["values"]["person"] == json!([malformed])));
+    assert!(t.rows().iter().any(|r| r["values"]["person"] == json!([known])));
+}
+
+fn cleanup_step(t: &ImportWorld, id: &str) {
+    let Some(Job::Mutation(f)) = super::super::job("databaseImports:cleanup") else { panic!("registered cleanup") };
+    ActionCtx::new(&t.w.app, None).write(|w| f(&t.w.app, w, json!({"importId":id}))).unwrap();
+}
+
+#[test]
+fn import_repair_d_cleanup_guards_active_completed_missing_and_purged_jobs() {
+    let t = ImportWorld::new();
+    let small = t.start(101);
+    for i in 0..101 {
+        t.upload(&small, i, json!([["small"]]));
+    }
+    t.call("cancel", json!({"importId":small}));
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+    let id = t.start(205);
+    for i in 0..205 {
+        t.upload(&id, i, json!([["large"]]));
+    }
+    t.call("cancel", json!({"importId":id}));
+    for status in ["uploading", "checking", "writing", "done"] {
+        t.patch(Table::DatabaseImports, &id, json!({"status":status}));
+        cleanup_step(&t, &id);
+        assert_eq!(t.count(Table::DatabaseImportChunks), 104);
+    }
+    cleanup_step(&t, &krnl_core::new_id(Table::DatabaseImports));
+    assert_eq!(t.count(Table::DatabaseImportChunks), 104);
+    let purged = ActionCtx::new(&t.w.app, None)
+        .write(|w| {
+            super::super::purge::purge(
+                w,
+                &super::super::purge::Root { kind: super::super::purge::RootKind::Database, id: t.db.clone() },
+                Default::default(),
+            )
+        })
+        .unwrap();
+    assert!(purged.done);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+    drain_import_jobs(&t);
+    assert_eq!(t.count(Table::DatabaseImports), 0);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+}
+
+#[test]
+fn import_repair_d_scheduling_cleanup_and_the_terminal_state_roll_back_together() {
+    let t = ImportWorld::new();
+    let id = t.start(102);
+    for i in 0..102 {
+        t.upload(&id, i, json!([["large"]]));
+    }
+    t.w.app.store.write(|w|Ok(w.conn().execute_batch("create trigger cleanup_refusal before insert on _scheduled_functions when new.doc ->> '$.name' = 'databaseImports:cleanup' begin select raise(abort, 'cleanup refused'); end;")?)).unwrap();
+    assert!(t.w.refused(&t.w.owner, "databaseImports:cancel", json!({"importId":id})).contains("cleanup refused"));
+    assert_eq!(t.job(&id)["status"], "uploading");
+    assert_eq!(t.count(Table::DatabaseImportChunks), 102);
+    t.w.app.store.write(|w| Ok(w.conn().execute_batch("drop trigger cleanup_refusal")?)).unwrap();
+    t.call("cancel", json!({"importId":id}));
+    drain_import_jobs(&t);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+}
+
+#[test]
+fn import_repair_d_partial_writes_survive_the_cleanup_continuation() {
+    let t = ImportWorld::new();
+    let id = t.start(104);
+    for i in 0..104 {
+        t.upload(&id, i, json!([[format!("r{i}")]]));
+    }
+    t.call("run", json!({"importId":id}));
+    for _ in 0..105 {
+        t.step(&id).unwrap();
+    }
+    assert_eq!(t.job(&id)["added"], 1);
+    t.w.app.store.write(|w|Ok(w.conn().execute_batch("create trigger partial_cleanup_refusal before insert on databaseRows when new.doc ->> '$.values.title' = 'r1' begin select raise(abort, 'write refused'); end;")?)).unwrap();
+    let rows = t.rows();
+    let history = t.count(Table::DatabaseChanges);
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert_eq!(t.count(Table::DatabaseImportChunks), 2);
+    let t = reopen_import_world(t);
+    drain_import_jobs(&t);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+    assert_eq!(t.rows(), rows);
+    assert_eq!(t.count(Table::DatabaseChanges), history);
+    assert_eq!(t.job(&id)["added"], 1);
 }

@@ -243,6 +243,22 @@ fn member_of(s: &Sample, line: usize) -> String {
 }
 
 #[test]
+fn import_repair_e_carried_member_may_lack_name_without_being_rewritten() {
+    let t = Temp::new("nameless-member");
+    let s = sample();
+    let id = member_of(&s, BEA_MEMBER);
+    let store = t.store();
+    let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables.get("members"), Some(&count(2, 2, 0)));
+    let member = store.read(|r| r.get(Table::Members, &id)).unwrap().unwrap();
+    assert!(member.get("name").is_none());
+    assert_eq!(member.get("workspaceId"), Some(&json!(s.ws)));
+    assert_eq!(member.get("userId"), Some(&json!(s.bea)));
+    assert_eq!(member.get("role"), Some(&json!("member")));
+    assert_eq!(member.get("kind"), Some(&json!("human")));
+}
+
+#[test]
 fn a_workspace_moves_in_with_every_row_accounted_for() {
     let t = Temp::new("moves-in");
     let s = sample();

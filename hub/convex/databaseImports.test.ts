@@ -5,6 +5,8 @@ import { setup, signIn } from '../tests/setup';
 import { readCsv } from '../shared/databaseCsv';
 import { importMapping } from '../shared/databaseImport';
 import type { Property } from '../shared/databases';
+import postgres from 'postgres';
+import { recoverJobs, runDueJobs } from '../server/engine/runtime';
 
 const option = (id: string, name: string) => ({ id, name, color: 'blue' });
 const properties: Property[] = [
@@ -154,4 +156,128 @@ test('one import runs at a time, and only its owner can see it or feed it rows',
   expect(await w.owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'failed', message: 'The import was cancelled.' });
   // Cancelled, so the next one may start.
   await start(w.owner);
+});
+
+test('fresh NUL keys are stored before matching an existing clean key', async () => {
+  const w = await world();
+  w.databaseId = await w.owner.mutation(api.databases.create, {
+    workspaceId: w.workspaceId,
+    name: 'Text keys',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'key', name: 'Key', type: 'text' },
+    ],
+  });
+  await w.owner.mutation(api.databases.rowsAdd, { databaseId: w.databaseId, rows: [{ title: 'Existing', key: 'ab' }] });
+  const { job } = await importCsv(w, 'Name,Key\nUpdated,a\0b', { keyProperty: 'key' });
+  expect(job).toMatchObject({ status: 'done', updated: 1, added: 0 });
+  expect(await titles(w.owner, w.databaseId)).toEqual(['Updated']);
+});
+
+test.each(['cancel', 'checking'] as const)('more than 101 chunks eventually drain after %s', async (ending) => {
+  const w = await world();
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId: w.databaseId,
+    batchId: 'many-chunks',
+    total: 205,
+    columns: ['title', 'deal'],
+    newProperties: [],
+  });
+  for (let offset = 0; offset < 205; offset++)
+    await w.owner.mutation(api.databaseImports.addChunk, { importId, offset, records: [['Row', 'abc']] });
+  if (ending === 'cancel') {
+    await w.owner.mutation(api.databaseImports.cancel, { importId });
+    await w.owner.mutation(api.databaseImports.cancel, { importId });
+  } else await w.owner.mutation(api.databaseImports.run, { importId });
+  await w.t.finishAllScheduledFunctions(() => {});
+  const chunks = await w.t.run((ctx) =>
+    ctx.db
+      .query('databaseImportChunks')
+      .withIndex('by_importId_and_offset', (q: any) => q.eq('importId', importId))
+      .take(300),
+  );
+  expect(chunks).toHaveLength(0);
+  const job = await w.owner.query(api.databaseImports.get, { importId });
+  expect(job.status).toBe('failed');
+  expect(job.added).toBe(0);
+  expect(await titles(w.owner, w.databaseId)).toEqual([]);
+  expect(job.message).toBe(
+    ending === 'cancel'
+      ? 'The import was cancelled.'
+      : 'Nothing was imported. Fix the rows below and import the file again.',
+  );
+});
+
+test('cleanup persists, recovers an expired hosted mutation lease and leaves another upload alone', async () => {
+  const w = await world();
+  const sql = postgres('postgres://postgres:postgres@127.0.0.1:54329/postgres', {
+    max: 1,
+    prepare: false,
+    onnotice: () => {},
+  });
+  // Keep the scheduled continuation pending so this test can exercise the actual recovery path.
+  const schema = w.t.schema;
+  if (!/^t_[a-f0-9]+$/.test(schema)) throw new Error('Unexpected disposable schema');
+  try {
+    await sql.unsafe(`create function ${schema}.pause_cleanup() returns trigger language plpgsql as $$ begin
+      if new.doc->>'name' = 'databaseImports:cleanup' then
+        new.doc = jsonb_set(new.doc, '{scheduledTime}', to_jsonb(9999999999999::float8));
+      end if; return new; end $$;
+      create trigger pause_cleanup before insert on ${schema}.documents for each row execute function ${schema}.pause_cleanup()`);
+    const importId = await w.owner.mutation(api.databaseImports.start, {
+      databaseId: w.databaseId,
+      batchId: 'durable',
+      total: 205,
+      columns: ['title'],
+      newProperties: [],
+    });
+    for (let offset = 0; offset < 205; offset++)
+      await w.owner.mutation(api.databaseImports.addChunk, { importId, offset, records: [['Row']] });
+    await w.owner.mutation(api.databaseImports.cancel, { importId });
+    await w.t.finishAllScheduledFunctions(() => {});
+    const chunks = () =>
+      w.t.run((ctx) =>
+        ctx.db
+          .query('databaseImportChunks')
+          .withIndex('by_importId_and_offset', (q: any) => q.eq('importId', importId))
+          .take(300),
+      );
+    expect(await chunks()).toHaveLength(104);
+    const jobs = await w.t.run((ctx) => ctx.db.system.query('_scheduled_functions').take(50));
+    const cleanup = jobs.find((job: any) => job.name === 'databaseImports:cleanup');
+    expect(cleanup).toBeDefined();
+    if (!cleanup) throw new Error('Expected the persisted cleanup job');
+    await sql.unsafe(`drop trigger pause_cleanup on ${schema}.documents`);
+    // A new engine invocation finds the persisted, expired claim and retries this mutation.
+    await sql.unsafe(`update ${schema}.documents set doc = doc || $2::text::jsonb where id = $1`, [
+      cleanup._id,
+      JSON.stringify({ state: { kind: 'inProgress', leaseUntil: 0 }, scheduledTime: 0 }),
+    ]);
+    expect(await recoverJobs()).toBe(1);
+    const active = await w.owner.mutation(api.databaseImports.start, {
+      databaseId: w.databaseId,
+      batchId: 'active',
+      total: 1,
+      columns: ['title'],
+      newProperties: [],
+    });
+    await w.owner.mutation(api.databaseImports.addChunk, { importId: active, offset: 0, records: [['Keep']] });
+    await runDueJobs();
+    expect(await chunks()).toHaveLength(0);
+    expect(await recoverJobs()).toBe(0);
+    expect(await w.owner.query(api.databaseImports.get, { importId: active })).toMatchObject({
+      status: 'uploading',
+      received: 1,
+    });
+    expect(
+      await w.t.run((ctx) =>
+        ctx.db
+          .query('databaseImportChunks')
+          .withIndex('by_importId_and_offset', (q: any) => q.eq('importId', active))
+          .take(5),
+      ),
+    ).toHaveLength(1);
+  } finally {
+    await sql.end();
+  }
 });
