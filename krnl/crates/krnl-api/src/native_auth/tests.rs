@@ -1,5 +1,5 @@
 //! New native-only tests, not a claimed port of hosted OS prompts. Exercise the real guard without
-//! registering public deletion or schedule functions. The only fake provider is under cfg(test).
+//! bypassing the guard; lifecycle integration below calls the real registered schedule mutations. The only fake provider is under cfg(test).
 
 use super::*;
 use crate::Identity;
@@ -444,4 +444,187 @@ async fn observed_wall_rollback_invalidates_instead_of_reviving_or_extending_pro
             Ok(())
         })
         .unwrap();
+}
+// The actual registered mutation, with its real transaction Read/Write and caller Ctx.
+fn lifecycle_mutation(app: &App, who: &Identity, credential: bool, path: &str, a: Value) -> AppResult<Value> {
+    let Some(crate::functions::Run::Mutation(m)) = crate::functions::find(path, "mutation") else {
+        panic!("missing {path}")
+    };
+    let ctx = Ctx::new(app, who);
+    let ctx = if credential {
+        ctx.with_credential(crate::storage::StorageCredential {
+            token_hash: "agent".into(),
+            agent: "agent@fixture".into(),
+            mcp: false,
+            grant: None,
+        })
+    } else {
+        ctx
+    };
+    app.store
+        .write_tracked(|w| m(&ctx, w, a).map_err(anyhow::Error::from))
+        .map(|(value, _)| value)
+        .map_err(crate::rpc::app_error)
+}
+fn schedule_calls(workspace: &str) -> [(&'static str, Value); 2] {
+    [
+        ("accountDeletion:schedule", json!({ "confirm": "native@example.test" })),
+        ("workspaceDeletion:schedule", json!({ "workspaceId": workspace, "confirm": "Proof fixture" })),
+    ]
+}
+fn lifecycle_rows(app: &App) -> Value {
+    let value = app
+        .store
+        .read(|r| {
+            let mut all = serde_json::Map::new();
+            for table in Table::ALL {
+                let mut stmt = r.conn().prepare(&format!("select id, doc from {} order by id", table.name()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                all.insert(table.name().into(), json!(rows));
+            }
+            Ok(Value::Object(all))
+        })
+        .unwrap();
+    json!({ "rows": value, "ops": rows(app) })
+}
+fn proof_workspace(app: &Arc<App>) -> String {
+    let world = crate::functions::agent_api::tests::World { app: app.clone() };
+    world.ui("workspaces:create", json!({ "name": "Proof fixture" })).as_str().unwrap().to_owned()
+}
+
+// TS: hub/convex/accountDeletion.test.ts:65-84 and workspaceDeletion.test.ts:61-87, native guard controls.
+#[tokio::test]
+async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile_proofs_without_writes() {
+    let (app, user, _) = installed();
+    let workspace = proof_workspace(&app);
+    let other = Identity { token_identifier: "test|foreign".into(), ..app.identity.clone() };
+    // A different subject reaching the same user does not acquire the native subject's proof.
+    app.store.write(|w| bind(w, &other.token_identifier, &user, Via::Ensure)).unwrap();
+    for (path, args) in schedule_calls(&workspace) {
+        let before = lifecycle_rows(&app);
+        assert_eq!(
+            lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"]
+                ["code"],
+            "reauth"
+        );
+        assert_eq!(lifecycle_rows(&app), before);
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        for (who, credential) in [(&other, false), (&app.identity, true)] {
+            let before = lifecycle_rows(&app);
+            assert_eq!(
+                lifecycle_mutation(&app, who, credential, path, args.clone()).unwrap_err().to_result()["errorData"]
+                    ["code"],
+                "reauth"
+            );
+            assert_eq!(lifecycle_rows(&app), before);
+        }
+        {
+            let mut state = app.native_auth.state.lock().unwrap();
+            let proof = state.proof.as_mut().unwrap();
+            proof.at = Moment {
+                monotonic: Instant::now() - Duration::from_secs(601),
+                wall: SystemTime::now() - Duration::from_secs(601),
+            };
+            proof.observed_wall = proof.at.wall;
+        }
+        let before = lifecycle_rows(&app);
+        assert_eq!(
+            lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"]
+                ["code"],
+            "reauth"
+        );
+        assert_eq!(lifecycle_rows(&app), before);
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        app.store
+            .write(|w| {
+                w.patch(
+                    Table::Users,
+                    &user,
+                    json!({ "name": format!("Changed for {path}") }).as_object().unwrap().clone(),
+                )
+            })
+            .unwrap();
+        let before = lifecycle_rows(&app);
+        assert_eq!(
+            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"]["code"],
+            "reauth"
+        );
+        assert_eq!(lifecycle_rows(&app), before);
+    }
+}
+
+// TS: hub/convex/lib/signIns.ts:10-22, native timing equivalent. Exact 600 uses the private guard
+// in a real mutation transaction; actual registered schedules use 599/601 on the unchanged live clock.
+// No public clock or proof-seeding hook exists. Exact-time schedule injection remains a parent gate.
+#[tokio::test]
+async fn private_guard_accepts_exact600_and_actual_schedules_accept599_refuse601() {
+    let (app, _, _) = installed();
+    let workspace = proof_workspace(&app);
+    for (path, args) in schedule_calls(&workspace) {
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
+        app.store
+            .write(|w| {
+                let exact = Moment { monotonic: at.monotonic + FRESH, wall: at.wall + FRESH };
+                assert!(require_recent_at(&Ctx::new(&app, &app.identity), w, exact).is_ok());
+                Ok(())
+            })
+            .unwrap();
+        // A new real route success clears the synthetic observation before using the live clock.
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        {
+            let mut state = app.native_auth.state.lock().unwrap();
+            let proof = state.proof.as_mut().unwrap();
+            proof.at = Moment {
+                monotonic: Instant::now() - Duration::from_secs(599),
+                wall: SystemTime::now() - Duration::from_secs(599),
+            };
+            proof.observed_wall = proof.at.wall;
+        }
+        let out = lifecycle_mutation(&app, &app.identity, false, path, args).unwrap();
+        assert!(out["at"].is_number());
+        let cancel = path.replace(":schedule", ":cancel");
+        let args = if cancel.starts_with("workspace") { json!({ "workspaceId": workspace }) } else { json!({}) };
+        assert_eq!(lifecycle_mutation(&app, &app.identity, false, &cancel, args).unwrap(), Value::Null);
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        let (path, args) = schedule_calls(&workspace).into_iter().find(|(p, _)| *p == path).unwrap();
+        {
+            let mut state = app.native_auth.state.lock().unwrap();
+            let proof = state.proof.as_mut().unwrap();
+            proof.at = Moment {
+                monotonic: Instant::now() - Duration::from_secs(601),
+                wall: SystemTime::now() - Duration::from_secs(601),
+            };
+            proof.observed_wall = proof.at.wall;
+        }
+        let before = lifecycle_rows(&app);
+        assert_eq!(
+            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"]["code"],
+            "reauth"
+        );
+        assert_eq!(lifecycle_rows(&app), before);
+    }
+}
+
+#[tokio::test]
+async fn headless_actual_schedules_stay_unavailable_after_ensure_and_caller_proof_fields() {
+    let (app, _) = app();
+    let app = Arc::new(app);
+    crate::functions::agent_api::tests::World { app: app.clone() }.ui("users:ensure", json!({}));
+    let workspace = proof_workspace(&app);
+    let before = lifecycle_rows(&app);
+    assert_eq!(authenticate(app.clone()).await.0, 503);
+    for (path, args) in schedule_calls(&workspace) {
+        let mut forged = args.clone();
+        forged["authenticatedAt"] = json!(crate::functions::now_ms());
+        forged["proof"] = json!(true);
+        assert!(matches!(lifecycle_mutation(&app, &app.identity, false, path, forged), Err(AppError::BadArgs(_))));
+        assert_eq!(
+            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"]["code"],
+            "reauth"
+        );
+    }
+    assert_eq!(lifecycle_rows(&app), before);
 }

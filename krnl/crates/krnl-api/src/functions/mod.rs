@@ -229,11 +229,13 @@ const MODULES: &[Functions] = &[
     whats_true::FUNCTIONS,
     work_queue::FUNCTIONS,
     working_rules::FUNCTIONS,
+    workspace_deletion::FUNCTIONS,
     workspaces::FUNCTIONS,
     crate::scheduler::TEST_FUNCTIONS,
 ];
 
 const MODULE_JOBS: &[Jobs] = &[
+    account_deletion::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,
@@ -250,6 +252,7 @@ const MODULE_JOBS: &[Jobs] = &[
     prosemirror::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
+    workspace_deletion::JOBS,
     crate::scheduler::TEST_JOBS,
 ];
 
