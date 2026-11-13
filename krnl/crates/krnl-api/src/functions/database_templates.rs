@@ -113,11 +113,11 @@ pub(crate) fn valid_presets(properties: &[Value], values: &Value, expand: impl F
 /// TS: databaseTemplates.ts:59 prunePresets
 pub(crate) fn prune_presets(w: &Write, me: &Doc, database_id: &str, properties: &Value) -> AppResult<()> {
     for template in templates(w, database_id)? {
-        let values =
-            valid_presets(properties.as_array().map(Vec::as_slice).unwrap_or_default(), &template["values"], |v| {
-                resolve_template_values(v, me, now_ms())
-            });
-        if values != template["values"] {
+        let before = template.get("values").unwrap_or(&Value::Null);
+        let values = valid_presets(properties.as_array().map(Vec::as_slice).unwrap_or_default(), before, |v| {
+            resolve_template_values(v, me, now_ms())
+        });
+        if values != *before {
             w.patch(Table::DatabaseTemplates, str_of(&template, "_id"), fields(json!({ "values": values })))?;
         }
     }

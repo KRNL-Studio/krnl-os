@@ -673,3 +673,75 @@ fn import_copies_a_default_template_with_a_configured_linked_database() {
     assert_eq!(linked["status"], "ready");
     assert_eq!(linked["initial"]["rows"][0]["values"]["title"], "Imported with a linked page");
 }
+
+// TS: hub/convex/databaseTemplates.ts:39-70 and hub/convex/databases.ts:458-464. A carried optional preset field
+// is absent, as accepted by the importer; this is an API fixture, not an importer-to-API test.
+#[test]
+fn missing_template_values_prune_and_default_without_panicking() {
+    let t = ImportWorld::new();
+    let missing = t.w.put(
+        Table::DatabaseTemplates,
+        json!({"workspaceId":t.w.ws,"databaseId":t.db,"name":"Missing presets","order":0}),
+    );
+    let valid = t.w.put(
+        Table::DatabaseTemplates,
+        json!({"workspaceId":t.w.ws,"databaseId":t.db,"name":"Valid presets","order":1,"values":{"email":"preset@example.com"}}),
+    );
+    t.patch(Table::Databases, &t.db, json!({"defaultTemplateId":missing}));
+    let before = t.w.app.store.read(|r| r.get(Table::DatabaseTemplates, &missing)).unwrap();
+    let ops = || {
+        t.w.app.store.read(|r| Ok(r.conn().query_row("select count(*) from ops", [], |r| r.get::<_, i64>(0))?)).unwrap()
+    };
+    let before_ops = ops();
+    let mut a = t.start_args(1);
+    a["newProperties"] = json!([{"id":"notes","name":"Notes","type":"text"}]);
+    a["columns"] = json!(["missing"]);
+    t.refuses("start", a.clone(), "A column maps to a property that does not exist");
+    assert_eq!(t.w.app.store.read(|r| r.get(Table::DatabaseTemplates, &missing)).unwrap(), before);
+    assert_eq!(ops(), before_ops);
+    assert_eq!(t.count(Table::DatabaseImports), 0);
+    let db = t.w.app.store.read(|r| r.get(Table::Databases, &t.db)).unwrap().unwrap();
+    assert_eq!(db.get("properties"), Some(&properties()));
+    a["columns"] = json!(["title"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    let missing = t.w.app.store.read(|r| r.get(Table::DatabaseTemplates, &missing)).unwrap().unwrap();
+    let valid = t.w.app.store.read(|r| r.get(Table::DatabaseTemplates, &valid)).unwrap().unwrap();
+    assert_eq!(missing.get("values"), Some(&json!({})));
+    assert_eq!(valid.get("values"), Some(&json!({"email":"preset@example.com"})));
+    t.upload(&id, 0, json!([["No preset values"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    assert_eq!(t.rows()[0]["values"]["title"], "No preset values");
+}
+
+// TS: hub/convex/databaseTemplates.test.ts:103 (@me array assertion); date/time remains
+// in database_templates::tests. Also covers databaseTemplates.ts:18-31 scalar/interpolated @me.
+#[test]
+fn default_template_me_tokens_use_the_current_member() {
+    let t = ImportWorld::new();
+    let mut props = properties();
+    props.as_array_mut().unwrap().extend([
+        json!({"id":"notes","name":"Notes","type":"text"}),
+        json!({"id":"greeting","name":"Greeting","type":"text"}),
+        json!({"id":"person","name":"Person","type":"person"}),
+    ]);
+    t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":props}));
+    let template = t.w.ok(
+        &t.w.owner,
+        "databaseTemplates:save",
+        json!({"databaseId":t.db,"name":"Dynamic","values":{"notes":"@me","greeting":"Hi @me","person":["@me"]}}),
+    );
+    t.w.ok(&t.w.owner, "databaseTemplates:configure", json!({"databaseId":t.db,"defaultId":template}));
+    let me = t.w.app.store.read(|r| r.get(Table::Members, &t.w.me)).unwrap().unwrap();
+    let id = t.start(1);
+    t.upload(&id, 0, json!([["Named"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    let rows = t.rows();
+    let values = &rows[0]["values"];
+    assert_eq!(values["notes"], *me.get("name").unwrap());
+    assert_eq!(values["person"], json!([t.w.me]));
+    assert_eq!(values["greeting"], format!("Hi {}", str_of(&me, "name")));
+}
