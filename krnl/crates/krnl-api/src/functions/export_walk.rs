@@ -181,7 +181,7 @@ fn next_live(r: &Read, hop: &Hop, parent: &Doc, from: Option<&Pos>, inclusive: b
     if inclusive {
         if let Some(p) = from {
             if let Some(row) = r.get(table, &p.2)? {
-                if pos_of(hop, &row)? == *p && hop.eq.iter().all(|&(f, s)| row.get(f) == parent.get(s)) {
+                if compare(&pos_of(hop, &row)?, p).is_eq() && hop.eq.iter().all(|&(f, s)| row.get(f) == parent.get(s)) {
                     return Ok(Some(row));
                 }
             }
@@ -205,9 +205,9 @@ fn compare(a: &Pos, b: &Pos) -> std::cmp::Ordering {
         .total_cmp(&number(&kb))
         .then_with(|| match (&va, &vb) {
             (Sql::Text(a), Sql::Text(b)) => a.cmp(b),
-            _ => number(&va).total_cmp(&number(&vb)),
+            _ => number(&va).partial_cmp(&number(&vb)).unwrap_or(std::cmp::Ordering::Equal),
         })
-        .then_with(|| a.1.total_cmp(&b.1))
+        .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .then_with(|| a.2.cmp(&b.2))
 }
 fn scan(r: &Read, hop: &Hop, parent: &Doc, from: Option<&Pos>, inclusive: bool) -> AppResult<Option<Doc>> {
