@@ -209,7 +209,7 @@ fn sees(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult<boo
 
 /// Whether a job that was to carry on a batched deletion has stopped: it failed, was cancelled, or is
 /// gone. TS: lib/moves.ts:11 stalled
-fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
+pub(super) fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
     let job = match job.and_then(Value::as_str) {
         Some(id) => r.get(Table::ScheduledFunctions, id)?,
         None => None,
