@@ -72,6 +72,7 @@ mod export_walk;
 mod exports;
 pub(crate) mod files_access;
 mod folders;
+mod github_issue_links;
 mod github_management;
 mod github_read;
 mod history;
@@ -203,6 +204,7 @@ const MODULES: &[Functions] = &[
     exports::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
+    github_issue_links::FUNCTIONS,
     github_management::FUNCTIONS,
     github_read::FUNCTIONS,
     history::FUNCTIONS,
