@@ -7,7 +7,7 @@ import { agent, by, jobs, m, q, signIn } from './lib.mjs';
 
 const archive = (args, keep) => agent('knowledge_restore', (s) => ({
   key: s.restoreKeyResult.key, agent: 'recovery@rog', args: { project: s.restoreProject, folder: s.restoreFolder, ...args(s) },
-}), keep);
+}), keep, (value) => value.result);
 const read = (id, keep) => agent('doc_read', (s) => ({ key: s.restoreKeyResult.key, agent: 'recovery@rog', args: { id: id(s), format: 'blocks' } }), keep);
 const body = (id, words) => [{ id, type: 'paragraph', content: [{ type: 'text', text: words, styles: {} }] }];
 const source = { _id: 'archivePage', title: 'Archive page', blocks: body('archivebody', 'Archived text'), status: 'approved', sourceHash: 'old-hash' };
