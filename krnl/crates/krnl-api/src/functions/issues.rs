@@ -187,16 +187,20 @@ fn need_at(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, need: Level, noun: &str) 
 
 /// A project the caller may read issues in, with their membership, their perms there and their access
 /// (issues.ts readableProject).
-struct Readable<'a> {
-    viewer: Viewer,
+pub(super) struct Readable<'a> {
+    pub(super) viewer: Viewer,
     me: Visible<Doc>,
-    project: Visible<Doc>,
+    pub(super) project: Visible<Doc>,
     perms: Perms,
-    ac: Access<'a>,
+    pub(super) ac: Access<'a>,
 }
 
 // TS: hub/convex/issues.ts:53
-fn readable_project<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, project_id: &str) -> AppResult<Option<Readable<'a>>> {
+pub(super) fn readable_project<'a>(
+    ctx: &'a Ctx<'a>,
+    r: &'a Read<'a>,
+    project_id: &str,
+) -> AppResult<Option<Readable<'a>>> {
     let Some(project) = r.get(Table::Projects, project_id)? else { return Ok(None) };
     let Some((viewer, me)) = seen_member(ctx, r, str_of(&project, "workspaceId"))? else { return Ok(None) };
     let ac = access(ctx, r, me.get());

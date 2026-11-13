@@ -66,6 +66,7 @@ mod docs;
 mod docs_node;
 pub(crate) mod files_access;
 mod folders;
+mod github_read;
 mod history;
 mod history_web;
 mod knowledge;
@@ -189,6 +190,7 @@ const MODULES: &[Functions] = &[
     docs::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
+    github_read::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,
     inbox::FUNCTIONS,
