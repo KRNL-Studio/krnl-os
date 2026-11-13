@@ -74,6 +74,7 @@ impl Scope {
             | Table::DeviceSignIns
             | Table::ErrorDigests
             | Table::LiveSessions
+            | Table::McpClients
             | Table::McpGrants
             | Table::McpTokens
             // Each is for one person, and every member's device opens the workspace's scopes
@@ -113,6 +114,13 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_clients_follow_the_existing_oauth_device_scope_policy() {
+        for table in [Table::McpClients, Table::McpGrants, Table::McpTokens] {
+            assert_eq!(Scope::of(table), None);
+        }
+    }
 
     #[test]
     fn dev_mode_content_follows_issues_and_connections_stay_off_sync() {

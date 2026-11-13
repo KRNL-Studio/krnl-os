@@ -634,6 +634,11 @@ pub(crate) static CASCADE: &[Entry] = &[
     // The core's own: who this device signs in as. Today's sign-ins name no one; a binding here names
     // the person it signs in, so it goes with them.
     Entry { table: Table::DeviceSignIns, parents: &[under!(Users, "by_userId", "userId")], ..ENTRY },
+    Entry {
+        table: Table::McpClients,
+        unowned: Some("apps registered to connect over MCP; a registration names no workspace and no person"),
+        ..ENTRY
+    },
 ];
 
 /// Tables the walk does not read as rows of their own, and what becomes of each. TS: lib/purge.ts:521

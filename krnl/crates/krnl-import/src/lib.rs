@@ -858,7 +858,8 @@ fn table_of(table: &str) -> Result<Option<Table>> {
 /// members' people and stored files (TS: krnl/tools/export/export.mts:276 the header's `tables`). A
 /// scheduled job is never carried either, but one is kept aside rather than refused (`place`). A core
 /// table the export starts to carry goes here too: `carried_follows_the_cascade_maps_export_rules` fails
-/// until it does.
+/// until it does. MCP client registrations name no workspace or person and are left out, so they
+/// never enter a native table through an export (purge.ts:505-509).
 fn carried(t: Table) -> bool {
     matches!(
         t,
