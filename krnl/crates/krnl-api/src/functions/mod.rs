@@ -87,6 +87,8 @@ mod session_route;
 mod sessions;
 mod text_merge;
 mod users;
+mod what_changed;
+mod whats_true;
 mod work_queue;
 mod work_queue_state;
 mod working_rules;
@@ -214,6 +216,8 @@ const MODULES: &[Functions] = &[
     runs::FUNCTIONS,
     search::FUNCTIONS,
     users::FUNCTIONS,
+    what_changed::FUNCTIONS,
+    whats_true::FUNCTIONS,
     work_queue::FUNCTIONS,
     working_rules::FUNCTIONS,
     workspaces::FUNCTIONS,
