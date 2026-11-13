@@ -89,7 +89,7 @@ pub(crate) fn doc_file(
         ("tags", d.get("tags").cloned()),
         ("updated", Some(json!(iso(number(d, "updatedAt"))?))),
         ("updatedBy", Some(json!(updated_by))),
-        ("archived", truthy(d.get("archived")).then(|| json!(true))),
+        ("archived", truthy(d.get("archived")).then_some(Value::Bool(true))),
     ]);
     let body = js_trim(required_text(d, "markdown")?);
     let heading = if js_trim(body.split('\n').next().unwrap_or_default()) == format!("# {}", js_trim(title)) {
