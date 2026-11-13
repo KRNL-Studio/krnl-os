@@ -117,6 +117,7 @@ mod live_sessions;
 mod members;
 #[cfg(test)]
 mod messages_tests;
+mod move_knowledge;
 mod presence;
 mod prosemirror;
 mod reviews;
@@ -198,6 +199,7 @@ const MODULES: &[Functions] = &[
     link_preview::FUNCTIONS,
     live_sessions::FUNCTIONS,
     members::FUNCTIONS,
+    move_knowledge::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
@@ -225,6 +227,7 @@ const MODULE_JOBS: &[Jobs] = &[
     history::JOBS,
     inbox::JOBS,
     issue_bulk::JOBS,
+    move_knowledge::JOBS,
     prosemirror::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
