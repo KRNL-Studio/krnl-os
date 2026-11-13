@@ -32,9 +32,9 @@ pub(super) static SCHEMA: Schema = Schema {
         },
     ],
     indexes: &[
-        Index::new(Table::Grants, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
         Index::new(Table::Members, "by_workspaceId_and_kind", &["workspaceId", "kind"]),
         Index::new(Table::Members, "by_userId_and_workspaceId", &["userId", "workspaceId"]),
+        Index::new(Table::Grants, "by_workspaceId_and_projectId", &["workspaceId", "projectId"]),
     ],
 };
 

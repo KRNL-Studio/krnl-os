@@ -1060,7 +1060,8 @@ async fn authorised_export_links_download_as_app_and_credential_and_recheck_acce
     let hash = hex::encode(Sha256::digest(key.as_bytes()));
     let api = f.w.put(
         Table::ApiKeys,
-        json!({"workspaceId":f.w.ws,"createdBy":f.w.me,"tokenHash":hash,"label":"Export device","revoked":false}),
+        json!({"workspaceId":f.w.ws,"createdBy":f.w.me,"tokenHash":hash,"label":"Export device","revoked":false,
+            "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}}),
     );
     let agent=f.w.put(Table::Members,json!({"workspaceId":f.w.ws,"kind":"agent","name":"ExportAgent","role":"admin","agent":{"keyId":api,"createdBy":f.w.me,"runtime":"local"}}));
     let credential = StorageCredential { token_hash: hash, agent: "ExportAgent".into(), mcp: false, grant: None };
