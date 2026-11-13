@@ -133,7 +133,8 @@ fn public_rich_create_append_replace_and_restore_use_current_live_guards() {
     assert_eq!(row["updatedBy"], f.w.member(&f.s, AGENT));
 }
 
-// TS: hub/convex/knowledgeTransport.test.ts:163, unchanged read behaviour used as a control.
+// TS: hub/convex/knowledgeTransport.test.ts:163, first-use and heartbeat control.
+// The source live-notice assertion is not represented by this native fixture.
 #[test]
 fn first_read_initialises_once_and_repeated_reads_do_not_touch_the_key() {
     let f = Fx::new("read-heartbeat");
@@ -148,8 +149,8 @@ fn first_read_initialises_once_and_repeated_reads_do_not_touch_the_key() {
     assert_eq!(f.w.first(Table::ApiKeys, &[("tokenHash", json!(f.key))]).unwrap()["lastUsedAt"], 0);
 }
 
-// TS: hub/convex/knowledgeTransport.test.ts:177, partial: all rich read/write seal assertions.
-// knowledge_export and archive knowledge_restore assertions belong to other units.
+// TS: hub/convex/knowledgeTransport.test.ts:177, read/write/export seal assertions.
+// Archive restore assertions remain in knowledge_restore::tests and the dispatch control below.
 #[test]
 fn current_run_seals_narrow_reads_and_writes_and_only_writes_mark_acted() {
     let f = Fx::new("write-run-seals");
@@ -194,6 +195,28 @@ fn current_run_seals_narrow_reads_and_writes_and_only_writes_mark_acted() {
         Reply::Refused { status: 403, .. }
     ));
     assert!(f.w.first(Table::Runs, &[("tokenHash", json!(token))]).unwrap().get("actedAt").is_none_or(|v| v.is_null()));
+    let mut exported = Vec::new();
+    let mut args = json!({});
+    for n in 0..10 {
+        let page = result(f.w.dispatch(&token, "", "knowledge_export", args.clone()));
+        exported.extend(page["documents"].as_array().unwrap().iter().map(|d| d["_id"].clone()));
+        if page["nextCursor"].is_null() {
+            break;
+        }
+        assert!(n < 9, "run export must terminate");
+        args["cursor"] = page["nextCursor"].clone();
+    }
+    assert!(exported.contains(&public["id"]));
+    assert!(!exported.contains(&private["id"]));
+    assert!(f
+        .w
+        .app
+        .store
+        .read(|r| r.get(Table::Runs, &run))
+        .unwrap()
+        .unwrap()
+        .get("actedAt")
+        .is_none_or(|v| v.is_null()));
     let appended = result(f.w.dispatch(
         &token,
         "",
@@ -211,18 +234,21 @@ fn current_run_seals_narrow_reads_and_writes_and_only_writes_mark_acted() {
     assert_eq!(result(f.w.dispatch(&token, "", "doc_read", json!({ "id": public["id"] })))["markdown"], "Public\n");
 }
 
-// TS: hub/convex/knowledgeTransport.test.ts:259, partial: doc_read/doc_write/doc_restore only.
-// knowledge_import, knowledge_export and knowledge_restore additions are excluded.
+// TS: hub/convex/knowledgeTransport.test.ts:259, read/write/import/export assertions.
+// Archive restore workspace refusal is retained in the original dispatch control below.
 #[test]
 fn public_metadata_workspace_and_edit_refusals_preserve_the_page() {
     let f = Fx::new("write-metadata");
     let page = f.create("Scoped page", "Before");
-    for action in ["doc_read", "doc_write", "doc_restore"] {
-        let mut a = json!({ "workspaceId": "other", "id": page["id"] });
-        if action == "doc_write" {
+    for action in ["doc_read", "doc_write", "doc_restore", "knowledge_import", "knowledge_export"] {
+        let mut a = json!({ "workspaceId": "other" });
+        if action.starts_with("doc_") {
+            a["id"] = page["id"].clone();
+        }
+        if matches!(action, "doc_write" | "knowledge_import") {
             a["markdown"] = json!("Denied");
         }
-        if action != "doc_read" {
+        if matches!(action, "doc_write" | "doc_restore") {
             a["expectedRevision"] = page["revision"].clone();
         }
         refusal(f.call(action, a), 404, "not_found", "No such workspace");
@@ -252,6 +278,11 @@ fn public_metadata_workspace_and_edit_refusals_preserve_the_page() {
     assert!(
         matches!(f.call("doc_write", json!({ "id": page["id"], "markdown": "Denied", "expectedRevision": page["revision"] })), Reply::Refused { status: 403, code, .. } if code == "forbidden")
     );
+    assert_eq!(f.collect(json!({ "project": f.project }), 10).len(), 1);
+    assert!(
+        matches!(f.call("knowledge_import", json!({ "project": f.project, "sourceId": "denied", "sourceHash": "v1", "title": "Denied", "markdown": "Denied" })), Reply::Refused { status: 403, code, .. } if code == "forbidden")
+    );
+    assert!(f.w.first(Table::Docs, &[("sourceId", json!("denied"))]).is_none());
     assert_eq!(f.read(&page["id"])["revision"], page["revision"]);
 }
 
@@ -803,4 +834,907 @@ fn knowledge_restore_public_dispatch_uses_restore_context_and_keeps_doc_read() {
         grant_token_hash: Some("revoked"),
     };
     assert_eq!(call(&ctx, &req).unwrap_err().to_string(), REVOKED_CONNECTION);
+}
+
+impl Fx {
+    fn import(&self, source: &str, markdown: &str) -> Value {
+        result(self.call("knowledge_import", json!({ "project": self.project, "sourceId": source, "sourceHash": "v1", "title": "Imported page", "markdown": markdown })))
+    }
+    fn collect(&self, mut a: Value, max: usize) -> Vec<Value> {
+        let mut docs = Vec::new();
+        for _ in 0..max {
+            let page = result(self.call("knowledge_export", a.clone()));
+            assert_eq!(page["isDone"], page["nextCursor"].is_null());
+            assert!(
+                page["documents"].as_array().unwrap().len() <= export_limit(&object(&a).unwrap()).unwrap() as usize
+            );
+            docs.extend(page["documents"].as_array().unwrap().iter().cloned());
+            if page["nextCursor"].is_null() {
+                return docs;
+            }
+            a["cursor"] = page["nextCursor"].clone();
+        }
+        panic!("export did not terminate within {max} calls");
+    }
+}
+
+// TS: hub/convex/knowledgeTransport.test.ts:123, the complete source import case.
+#[test]
+fn source_import_is_idempotent_and_requires_current_guards_after_manual_edits() {
+    let f = Fx::new("transfer-source");
+    let mut a = json!({ "project": f.project, "sourceId": "wiki:entry", "sourceHash": "hash-v1", "title": "Imported page", "blocks": [paragraph("source", "First source")] });
+    let imported = result(f.call("knowledge_import", a.clone()));
+    assert_eq!(imported.as_object().unwrap().len(), 6);
+    assert_eq!(imported["docId"], imported["id"]);
+    assert_eq!(imported["documentId"], imported["id"]);
+    assert_eq!(imported["changed"], true);
+    let repeated = result(f.call("knowledge_import", a.clone()));
+    assert_eq!(
+        repeated,
+        json!({ "docId": imported["id"], "id": imported["id"], "documentId": imported["id"], "changed": false, "revision": imported["revision"], "baseVersion": imported["baseVersion"] })
+    );
+    let manual = write_document(&ActionCtx::new(&f.w.app, Some(&f.w.app.identity)), json!({ "docId": imported["id"], "markdown": "A person changed the source", "expectedRevision": imported["revision"] })).unwrap();
+    refusal(
+        f.call("knowledge_import", a.clone()),
+        409,
+        "conflict",
+        "The imported document was edited; read it before replacing the source",
+    );
+    a["sourceHash"] = json!("hash-v2");
+    a["blocks"] = json!([paragraph("source", "Second source")]);
+    refusal(
+        f.call("knowledge_import", a.clone()),
+        409,
+        "conflict",
+        "The source already exists; read its current revision before replacing it",
+    );
+    a["expectedRevision"] = manual["revision"].clone();
+    a["baseVersion"] = manual["baseVersion"].clone();
+    let accepted = result(f.call("knowledge_import", a));
+    assert_eq!(accepted["id"], imported["id"]);
+    assert_eq!(accepted["changed"], true);
+    assert_eq!(f.read(&imported["id"])["markdown"], "Second source\n");
+}
+
+// TS: hub/convex/knowledgeTransport.test.ts:400, including stale row caches and both scopes.
+#[test]
+fn paginated_exports_include_active_and_archived_live_pm_pages_and_folder_scope() {
+    let f = Fx::new("transfer-live-pages");
+    let folder = f.w.ui("folders:create", json!({ "projectId": f.project, "name": "Private" }));
+    let mut made = Vec::new();
+    for title in ["Active page", "Archived page"] {
+        made.push(result(f.call(
+            "doc_write",
+            json!({ "title": title, "project": f.project, "folder": folder, "markdown": "Initial content" }),
+        )));
+    }
+    let elsewhere = f.create("Elsewhere", "Elsewhere");
+    f.w.ui("docs:update", json!({ "docId": made[1]["id"], "archived": true }));
+    let live = result(f.call("doc_read", json!({ "id": made[0]["id"], "format": "blocks" })));
+    f.w.patch(
+        Table::Docs,
+        made[0]["id"].as_str().unwrap(),
+        json!({ "markdown": "Deliberately stale cache", "blocks": [paragraph("stale-cache", "Stale")] }),
+    );
+    let all = f.collect(json!({}), 20);
+    assert_eq!(all.len(), 3);
+    for id in [&made[0]["id"], &made[1]["id"], &elsewhere["id"]] {
+        assert_eq!(all.iter().filter(|d| &d["_id"] == id).count(), 1);
+    }
+    let active = all.iter().find(|d| d["_id"] == made[0]["id"]).unwrap();
+    for key in ["blocks", "revision", "baseVersion"] {
+        assert_eq!(active[key], live[key]);
+    }
+    assert_eq!(active["markdown"], "Initial content\n");
+    assert_eq!(all.iter().find(|d| d["_id"] == made[1]["id"]).unwrap()["archived"], true);
+    let scoped = f.collect(json!({ "project": f.project, "folder": folder }), 20);
+    assert_eq!(scoped.len(), 2);
+    assert!(scoped.iter().all(|d| d["_id"] != elsewhere["id"]));
+    let other_project = f.w.project(&f.s, "Other");
+    result(
+        f.call("doc_write", json!({ "project": other_project, "title": "Other project page", "markdown": "Other" })),
+    );
+    assert_eq!(f.collect(json!({ "project": f.project }), 20).len(), 3);
+    assert_eq!(f.collect(json!({ "project": other_project }), 20).len(), 1);
+}
+
+type ExportLiveHook = Box<dyn FnOnce(&ActionCtx) -> AppResult<()>>;
+type ImportMemberHook = Box<dyn FnOnce(&Ctx, &Write, &Doc) -> AppResult<()>>;
+thread_local! {
+    pub(super) static AFTER_EXPORT_LIVE: std::cell::RefCell<Option<ExportLiveHook>> = const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_IMPORT_MEMBER: std::cell::RefCell<Option<ImportMemberHook>> = const { std::cell::RefCell::new(None) };
+}
+
+// TS: hub/convex/knowledgeTransport.test.ts:440, every limit/default/clamp assertion.
+#[test]
+fn export_page_limits_default_to_one_and_clamp_large_integers_to_ten() {
+    let f = Fx::new("transfer-limits");
+    let made: Vec<Value> =
+        ["One", "Two", "Three", "Four", "Five"].iter().map(|title| f.create(title, "Body")).collect();
+    for doc in &made[3..] {
+        f.w.ui("docs:update", json!({ "docId": doc["id"], "archived": true }));
+    }
+    let collect = |args: Value| -> Vec<usize> {
+        let mut args = args;
+        let mut ids = Vec::new();
+        let mut sizes = Vec::new();
+        for _ in 0..20 {
+            let page = result(f.call("knowledge_export", args.clone()));
+            let docs = page["documents"].as_array().unwrap();
+            sizes.push(docs.len());
+            ids.extend(docs.iter().map(|d| d["_id"].clone()));
+            assert_eq!(page["isDone"], page["nextCursor"].is_null());
+            if page["nextCursor"].is_null() {
+                assert_eq!(ids.len(), 5);
+                for doc in &made {
+                    assert_eq!(ids.iter().filter(|id| **id == doc["id"]).count(), 1);
+                }
+                return sizes;
+            }
+            args["cursor"] = page["nextCursor"].clone();
+        }
+        panic!("pagination did not terminate");
+    };
+    let one = collect(json!({}));
+    assert_eq!(one.iter().max(), Some(&1));
+    let null = collect(json!({ "limit": null }));
+    assert_eq!(null, one);
+    let two = collect(json!({ "limit": 2 }));
+    assert_eq!(two.iter().max(), Some(&2));
+    assert!(two.len() < one.len());
+    collect(json!({ "limit": 10 }));
+    for limit in [json!(0), json!(1.5), json!(-1), json!("2"), json!(true)] {
+        refusal(
+            f.call("knowledge_export", json!({ "limit": limit })),
+            400,
+            "bad_request",
+            "limit must be a whole number, 1 or more",
+        );
+    }
+    for n in 0..9 {
+        f.create(&format!("More {n}"), "Body");
+    }
+    let many = result(f.call("knowledge_export", json!({ "limit": 50 })));
+    assert_eq!(many["documents"].as_array().unwrap().len(), 10);
+    assert_eq!(many["isDone"], false);
+    // Integer rather than safe-integer: TS accepts a finite integer above 2^53, then clamps it.
+    assert_eq!(export_limit(&object(&json!({ "limit": 1e30 })).unwrap()).unwrap(), 10.0);
+}
+
+fn stored_attachment(f: &Fx, page: &Value, bytes: &[u8], name: &str) -> String {
+    use crate::storage::{self, UploadRecord};
+    let path = format!("transport-{}", krnl_core::new_id(Table::Storage));
+    let id =
+        f.w.app
+            .store
+            .write(|w| {
+                storage::put_bytes(w, &path, bytes)?;
+                storage::record_upload(
+                    w,
+                    &UploadRecord {
+                        path: path.clone(),
+                        store: "postgres".into(),
+                        key: path.clone(),
+                        workspace_id: f.s.ws.clone(),
+                        owner: f.s.owner.clone(),
+                        size: bytes.len() as u64,
+                        sha256: "abc".into(),
+                        content_type: Some("image/png".into()),
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap();
+    f.w.put(Table::DocMedia, json!({ "docId": page["id"], "workspaceId": f.s.ws, "storageId": id, "createdBy": f.s.owner, "name": name, "size": bytes.len(), "contentType": "image/png" }));
+    id
+}
+
+// TS: hub/convex/knowledgeTransport.test.ts:484. Native storage bytes and DocMedia are seeded
+// through existing helpers; the broken public upload route is not exercised or claimed.
+#[test]
+fn exports_include_owned_metadata_and_only_canonicalize_media_and_link_destinations() {
+    let f = Fx::new("transfer-attachments");
+    let page = f.create("Attachment page", "Before");
+    let id = stored_attachment(&f, &page, b"png", "image.png");
+    let info = ActionCtx::new(&f.w.app, Some(&prosemirror::nobody()))
+        .query(|c, r| {
+            file_info(
+                c,
+                r,
+                &Request {
+                    token_hash: &f.key,
+                    agent: AGENT,
+                    action: "knowledge_export",
+                    args: &json!({}),
+                    grant_token_hash: None,
+                },
+                AGENT,
+                &id,
+            )
+        })
+        .unwrap();
+    let url = url::Url::parse(info["url"].as_str().unwrap()).unwrap();
+    let old = format!("{}{}?storageId={id}&token=expired-token", url.origin().ascii_serialization(), url.path());
+    let link = |href: &str| json!({ "type": "link", "href": href, "content": [{ "type": "text", "text": "Download", "styles": {} }] });
+    let blocks = json!([
+        { "id": "image", "type": "image", "props": { "url": old, "caption": format!("Literal {old}") } },
+        { "id": "download", "type": "paragraph", "content": [link(&old), { "type": "text", "text": format!("Literal {old}"), "styles": {} }] },
+        { "id": "external", "type": "video", "props": { "url": "https://example.com/video", "caption": "External media" } },
+        { "id": "table", "type": "table", "content": { "type": "tableContent", "rows": [{ "cells": [[link(&old)], [{ "type": "text", "text": old, "styles": {} }]] }] } },
+        { "id": "parent", "type": "paragraph", "content": [], "children": [{ "id": "child", "type": "file", "props": { "url": format!("{}?storageId={id}&token=old", url.path()), "caption": old } }] }
+    ]);
+    result(f.call("doc_write", json!({ "id": page["id"], "blocks": blocks, "expectedRevision": page["revision"] })));
+    f.w.ui("docs:update", json!({ "docId": page["id"], "archived": true }));
+    let live = result(f.call("doc_read", json!({ "id": page["id"], "format": "blocks" })));
+    let exported = f.collect(json!({}), 6);
+    assert_eq!(exported.len(), 1);
+    let doc = &exported[0];
+    assert_eq!(doc["_id"], page["id"]);
+    assert_eq!(doc["archived"], true);
+    assert_eq!(doc["revision"], live["revision"]);
+    assert_eq!(doc["baseVersion"], live["baseVersion"]);
+    let stable = format!("atlas://file/{id}");
+    assert_eq!(
+        doc["attachments"],
+        json!([{ "storageId": id, "name": "image.png", "contentType": "image/png", "size": 3, "url": stable }])
+    );
+    assert_eq!(doc["blocks"][0]["props"]["url"], stable);
+    assert_eq!(doc["blocks"][0]["props"]["caption"], format!("Literal {old}"));
+    assert_eq!(doc["blocks"][1]["content"][0]["href"], stable);
+    assert_eq!(doc["blocks"][1]["content"][1]["text"], format!("Literal {old}"));
+    assert_eq!(doc["blocks"][2]["props"]["url"], "https://example.com/video");
+    assert_eq!(doc["blocks"][2]["props"]["caption"], "External media");
+    assert_eq!(doc["blocks"][3]["content"]["rows"][0]["cells"][0]["content"][0]["href"], stable);
+    assert_eq!(doc["blocks"][3]["content"]["rows"][0]["cells"][1]["content"][0]["text"], old);
+    assert_eq!(doc["blocks"][4]["children"][0]["props"]["url"], stable);
+    assert_eq!(doc["blocks"][4]["children"][0]["props"]["caption"], old);
+    assert!(doc["markdown"].as_str().unwrap().contains(&stable));
+    assert_eq!(f.w.app.store.read(|r| r.get(Table::ApiKeys, &f.key_id)).unwrap().unwrap()["revoked"], false);
+    // Archive traversal preserves every unrecognised URL, property, literal and caption.
+    let others = [
+        format!("https://foreign.invalid{}?storageId={id}", url.path()),
+        format!("{}/other?storageId={id}", url.origin().ascii_serialization()),
+        format!("{}?storageId=unknown", url.path()),
+        "http://[invalid".into(),
+    ];
+    for other in others {
+        let raw = json!([{ "type": "audio", "props": { "url": other, "caption": old, "custom": 7 }, "content": [link(&other)], "other": old }]);
+        assert_eq!(archive_blocks(&raw, std::slice::from_ref(&info)).unwrap(), raw);
+    }
+    let raw = json!([{ "type": "paragraph", "props": { "url": old }, "other": old, "content": [{ "type": "text", "text": old, "href": old }] }]);
+    assert_eq!(archive_blocks(&raw, &[info]).unwrap(), raw);
+}
+
+#[test]
+fn final_public_import_rechecks_device_member_and_access_after_preparation() {
+    for cause in ["device", "member", "access"] {
+        let f = Fx::new(&format!("transfer-final-{cause}"));
+        let imported = f.import("guarded-source", "Before");
+        let app = f.w.app.clone();
+        let key = f.key_id.clone();
+        let member = f.w.member(&f.s, AGENT);
+        super::super::docs_node::AFTER_PREPARE.with(|h| *h.borrow_mut() = Some(Box::new(move || {
+            app.store.write(|w| match cause {
+                "device" => w.patch(Table::ApiKeys, &key, fields(json!({ "revoked": true }))),
+                "member" => w.patch(Table::Members, &member, fields(json!({ "removed": true }))),
+                _ => {
+                    let grant = w.first(Table::Grants, &[("memberId", json!(member)), ("projectId", Value::Null)])?.unwrap();
+                    w.patch(Table::Grants, str_of(&grant, "_id"), fields(json!({ "perms": { "chat": "edit", "issues": "edit", "docs": "view", "boards": "edit", "agents": "view" } })))
+                }
+            }).unwrap();
+        })));
+        let reply = f.call("knowledge_import", json!({ "sourceId": "guarded-source", "sourceHash": "v2", "title": "Pending", "markdown": "Denied", "expectedRevision": imported["revision"], "baseVersion": imported["baseVersion"] }));
+        match cause {
+            "device" => refusal(reply, 401, "unauthorized", "That key is not valid"),
+            "member" => refusal(reply, 403, "forbidden", "codex@rog was removed from this workspace"),
+            _ => assert!(matches!(reply, Reply::Refused { status: 403, code, .. } if code == "forbidden")),
+        }
+        let live =
+            read_document(&ActionCtx::new(&f.w.app, Some(&f.w.app.identity)), json!({ "docId": imported["id"] }))
+                .unwrap();
+        assert_eq!(live["markdown"], "Before\n");
+        assert_eq!(live["revision"], imported["revision"]);
+        assert_eq!(live["baseVersion"], imported["baseVersion"]);
+        assert_eq!(live["doc"]["sourceHash"], "v1");
+    }
+}
+
+#[test]
+fn public_final_import_stages_run_and_heartbeat_effects_then_rolls_them_back_on_conflict() {
+    let f = Fx::new("transfer-final-rollback");
+    let imported = f.import("source", "Before");
+    let (run, token) = f.held_run(&f.w.app.identity);
+    let run_id = run.clone();
+    AFTER_IMPORT_MEMBER.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_, w, me| {
+            assert_eq!(str_of(me, "name"), AGENT);
+            assert!(
+                truthy(w.get(Table::Runs, &run_id)?.unwrap().get("actedAt")),
+                "the final import Write staged actedAt"
+            );
+            Ok(())
+        }))
+    });
+    refusal(f.w.dispatch(&token, "", "knowledge_import", json!({ "sourceId": "source", "sourceHash": "changed", "title": "Pending", "markdown": "After", "expectedRevision": 0 })), 409, "conflict", "Document changed; read it again before editing");
+    assert!(f
+        .w
+        .app
+        .store
+        .read(|r| r.get(Table::Runs, &run))
+        .unwrap()
+        .unwrap()
+        .get("actedAt")
+        .is_none_or(|v| v.is_null()));
+    f.w.patch(Table::ApiKeys, &f.key_id, json!({ "lastUsedAt": 0 }));
+    let key_id = f.key_id.clone();
+    AFTER_IMPORT_MEMBER.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_, w, _| {
+            assert!(
+                w.get(Table::ApiKeys, &key_id)?.unwrap()["lastUsedAt"].as_f64().unwrap() > 0.0,
+                "heartbeat staged in final Write"
+            );
+            Ok(())
+        }))
+    });
+    refusal(f.call("knowledge_import", json!({ "sourceId": "source", "sourceHash": "changed", "title": "Pending", "markdown": "After", "expectedRevision": 0 })), 409, "conflict", "Document changed; read it again before editing");
+    assert_eq!(f.w.app.store.read(|r| r.get(Table::ApiKeys, &f.key_id)).unwrap().unwrap()["lastUsedAt"], 0);
+    let live = f.read(&imported["id"]);
+    assert_eq!(live["markdown"], "Before\n");
+    assert_eq!(live["revision"], imported["revision"]);
+    assert_eq!(live["baseVersion"], imported["baseVersion"]);
+    // Existing caller initialisation and earlier committed reads are outside this rollback claim.
+    let nobody = prosemirror::nobody();
+    let action = ActionCtx::new(&f.w.app, Some(&nobody));
+    let stale_me = f.w.first(Table::Members, &[("name", json!(AGENT))]).unwrap();
+    let fresh = "claude-code@rog";
+    let grants_before = f.w.app.store.read(|r| r.count(Table::Grants, &[])).unwrap();
+    AFTER_IMPORT_MEMBER.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_, w, me| {
+            assert_eq!(str_of(me, "name"), fresh);
+            assert!(w.first(Table::Members, &[("name", json!(fresh))])?.is_some());
+            assert!(w.first(Table::Grants, &[("memberId", me["_id"].clone())])?.is_some());
+            Ok(())
+        }))
+    });
+    let a: ImportArgs = super::super::args::args(json!({ "workspaceId": f.s.ws, "sourceId": "source", "sourceHash": "changed", "title": "Pending", "markdown": "After", "expectedRevision": 0 })).unwrap();
+    error(
+        import_document_for(
+            &action,
+            &stale_me,
+            a,
+            &KnowledgeCaller { token_hash: Some(f.key.clone()), agent: Some(fresh.into()), ..Default::default() },
+        ),
+        "conflict",
+        "Document changed; read it again before editing",
+    );
+    assert!(f.w.first(Table::Members, &[("name", json!(fresh))]).is_none());
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Grants, &[])).unwrap(), grants_before);
+    assert_eq!(f.w.app.store.read(|r| r.get(Table::ApiKeys, &f.key_id)).unwrap().unwrap()["lastUsedAt"], 0);
+    assert_eq!(f.read(&imported["id"])["markdown"], "Before\n");
+    let accepted = result(f.w.dispatch(&token, "", "knowledge_import", json!({ "sourceId": "source", "sourceHash": "changed", "title": "Accepted", "markdown": "After", "expectedRevision": imported["revision"], "baseVersion": imported["baseVersion"] })));
+    assert_eq!(accepted["changed"], true);
+    assert!(truthy(f.w.app.store.read(|r| r.get(Table::Runs, &run)).unwrap().unwrap().get("actedAt")));
+}
+
+#[test]
+fn import_validation_order_raw_sources_heading_and_review_reset_match_ts() {
+    let f = Fx::new("transfer-import-refusals");
+    let base = json!({ "project": f.project, "sourceId": " raw-source ", "sourceHash": " hash ", "title": " Heading ", "markdown": "# Heading\n\nBody", "sourceUrl": "https://source.test/entry" });
+    let made = result(f.call("knowledge_import", base.clone()));
+    assert_eq!(f.read(&made["id"])["markdown"], "Body\n");
+    let row = f.w.app.store.read(|r| r.get(Table::Docs, made["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(row["sourceId"], " raw-source ");
+    assert_eq!(row["sourceHash"], " hash ");
+    assert_eq!(row["title"], "Heading");
+    assert_eq!(row["sourceUrl"], "https://source.test/entry");
+    f.w.patch(
+        Table::Docs,
+        made["id"].as_str().unwrap(),
+        json!({ "status": "approved", "reviewedAt": now_ms(), "reviewedBy": f.s.owner, "supersededBy": made["id"] }),
+    );
+    let mut replace = base.clone();
+    replace["sourceHash"] = json!("new");
+    replace["expectedRevision"] = made["revision"].clone();
+    result(f.call("knowledge_import", replace));
+    let row = f.w.app.store.read(|r| r.get(Table::Docs, made["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(row["status"], "draft");
+    for field in ["reviewedAt", "reviewedBy", "supersededBy"] {
+        assert!(row.get(field).is_none());
+    }
+    for (patch, message) in [
+        (json!({ "sourceId": "" }), "sourceId, sourceHash and title are required"),
+        (json!({ "sourceHash": "" }), "sourceId, sourceHash and title are required"),
+        (json!({ "title": "" }), "sourceId, sourceHash and title are required"),
+        (json!({ "sourceId": false }), "Invalid sourceId"),
+        (json!({ "sourceHash": "x".repeat(501) }), "Invalid sourceHash"),
+        (json!({ "title": 3 }), "Invalid title"),
+        (json!({ "markdown": null }), "Invalid markdown"),
+        (json!({ "blocks": [] }), "Provide exactly one of markdown or blocks"),
+        (json!({ "sourceId": " " }), "Invalid import source"),
+        (json!({ "title": " " }), "Use a nonempty title of at most 200 characters"),
+        (json!({ "sourceUrl": false, "expectedRevision": -1 }), "Invalid sourceUrl"),
+        (json!({ "sourceUrl": "x".repeat(4001) }), "Invalid sourceUrl"),
+        (json!({ "expectedRevision": -1 }), "Invalid expectedRevision"),
+        (json!({ "baseVersion": 0.5 }), "Invalid baseVersion"),
+    ] {
+        let mut a = base.clone();
+        for (key, value) in patch.as_object().unwrap() {
+            a[key] = value.clone();
+        }
+        error(f.internal("knowledge_import", a), "bad_request", message);
+    }
+    let huge = json!({ "sourceId": "huge", "sourceHash": "v1", "title": "Huge", "blocks": [paragraph("huge", &"x".repeat(900_000))] });
+    error(f.internal("knowledge_import", huge), "bad_request", "Imported document exceeds 900,000 characters");
+    refusal(f.call("knowledge_import", json!({ "sourceId": "gone", "sourceHash": "hash", "title": "Missing", "markdown": "Body", "expectedRevision": 0 })), 409, "conflict", "The source no longer exists; import it as a new document");
+    // A colliding hidden source must not leak its id/title/revision.
+    let folder = f.w.ui("folders:create", json!({ "projectId": f.project, "name": "Hidden" }));
+    let hidden = result(f.call("knowledge_import", json!({ "project": f.project, "folder": folder, "sourceId": "hidden", "sourceHash": "v1", "title": "Hidden title", "markdown": "Private" })));
+    f.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [f.s.owner] }));
+    refusal(
+        f.call(
+            "knowledge_import",
+            json!({ "sourceId": "hidden", "sourceHash": "v2", "title": "Pending", "markdown": "Denied" }),
+        ),
+        404,
+        "not_found",
+        "No such document",
+    );
+    assert_eq!(
+        f.w.app.store.read(|r| r.get(Table::Docs, hidden["id"].as_str().unwrap())).unwrap().unwrap()["sourceHash"],
+        "v1"
+    );
+}
+
+#[test]
+fn export_cursor_validation_scope_stage_and_empty_pagination_are_bounded() {
+    let f = Fx::new("transfer-cursors");
+    let first = result(f.call("knowledge_export", json!({ "project": f.project, "limit": 10 })));
+    assert_eq!(first["documents"], json!([]));
+    assert_eq!(first["isDone"], false);
+    let boundary: Value = serde_json::from_str(first["nextCursor"].as_str().unwrap()).unwrap();
+    assert_eq!(boundary, json!({ "version": 1, "stage": 1, "cursor": null }));
+    let end = result(f.call("knowledge_export", json!({ "project": f.project, "cursor": first["nextCursor"] })));
+    assert_eq!(end, json!({ "documents": [], "isDone": true, "nextCursor": null }));
+    for cursor in [
+        "broken",
+        "null",
+        "[]",
+        "{}",
+        "{\"version\":2,\"stage\":0,\"cursor\":null}",
+        "{\"version\":1,\"stage\":2,\"cursor\":null}",
+        "{\"version\":1,\"stage\":0}",
+        "{\"version\":1,\"stage\":0,\"cursor\":false}",
+    ] {
+        error(
+            f.internal("knowledge_export", json!({ "cursor": cursor, "limit": 0 })),
+            "bad_request",
+            "Invalid export cursor",
+        );
+    }
+    error(f.internal("knowledge_export", json!({ "cursor": null })), "bad_request", "Invalid cursor");
+    error(f.internal("knowledge_export", json!({ "cursor": "x".repeat(36_001) })), "bad_request", "Invalid cursor");
+    let page = f.create("A", "A");
+    f.create("B", "B");
+    let start = result(f.call("knowledge_export", json!({ "project": f.project })));
+    let mut outer: Value = serde_json::from_str(start["nextCursor"].as_str().unwrap()).unwrap();
+    assert_eq!(outer["stage"], 0);
+    let other = f.w.project(&f.s, "Other");
+    error(
+        f.internal("knowledge_export", json!({ "project": other, "cursor": start["nextCursor"] })),
+        "bad_request",
+        "Invalid knowledge cursor",
+    );
+    let folder = f.w.ui("folders:create", json!({ "projectId": f.project, "name": "Scope" }));
+    error(
+        f.internal(
+            "knowledge_export",
+            json!({ "project": f.project, "folder": folder, "cursor": start["nextCursor"] }),
+        ),
+        "bad_request",
+        "Invalid knowledge cursor",
+    );
+    outer["stage"] = json!(1);
+    error(
+        f.internal("knowledge_export", json!({ "project": f.project, "cursor": outer.to_string() })),
+        "bad_request",
+        "Invalid knowledge cursor",
+    );
+    outer["stage"] = json!(0);
+    let mut inner: Value = serde_json::from_str(outer["cursor"].as_str().unwrap()).unwrap();
+    inner["version"] = json!(0);
+    outer["cursor"] = json!(inner.to_string());
+    error(
+        f.internal("knowledge_export", json!({ "project": f.project, "cursor": outer.to_string() })),
+        "bad_request",
+        "Invalid knowledge cursor",
+    );
+    // Another currently resolved member cannot replay the scoped inner cursor.
+    let (_, key) = f.w.key(&f.s, "Another agent");
+    refusal(
+        f.w.dispatch(
+            &key,
+            "cursor-other@rog",
+            "knowledge_export",
+            json!({ "project": f.project, "cursor": start["nextCursor"] }),
+        ),
+        400,
+        "bad_request",
+        "Invalid knowledge cursor",
+    );
+    f.w.ui("docs:update", json!({ "docId": page["id"], "archived": true }));
+    let all = f.collect(json!({ "project": f.project }), 10);
+    assert_eq!(all.len(), 2);
+}
+
+#[test]
+fn exports_filter_hidden_foreign_archived_links_and_refuse_attachment_and_link_overflow() {
+    let f = Fx::new("transfer-export-access");
+    let page = f.create("Page", "Body");
+    let target = f.create("Target", "Visible target");
+    let archived = f.create("Archived target", "Archived");
+    f.w.ui("docs:update", json!({ "docId": archived["id"], "archived": true }));
+    let folder = f.w.ui("folders:create", json!({ "projectId": f.project, "name": "Hidden" }));
+    let hidden = result(f.call(
+        "doc_write",
+        json!({ "project": f.project, "folder": folder, "title": "Secret title", "markdown": "Hidden" }),
+    ));
+    f.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [f.s.owner] }));
+    let foreign = f.w.studio("Foreign");
+    let foreign_doc = f.w.ui("docs:create", json!({ "workspaceId": foreign.ws, "title": "Foreign secret" }));
+    for id in [&target["id"], &hidden["id"], &foreign_doc, &archived["id"]] {
+        f.w.put(Table::DocLinks, json!({ "workspaceId": f.s.ws, "fromId": page["id"], "toId": id }));
+    }
+    let all = f.collect(json!({ "project": f.project, "limit": 10 }), 10);
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|d| d["_id"] != hidden["id"] && d["_id"] != foreign_doc));
+    let exported = all.iter().find(|d| d["_id"] == page["id"]).unwrap();
+    assert_eq!(exported["links"], json!([{ "id": target["id"] }]));
+    assert!(!serde_json::to_string(&all).unwrap().contains("Secret title"));
+    let me = f.w.first(Table::Members, &[("name", json!(AGENT))]).unwrap();
+    let nobody = prosemirror::nobody();
+    let action = ActionCtx::new(&f.w.app, Some(&nobody));
+    let exported = export_page_for(
+        &action,
+        &me,
+        page["id"].as_str().unwrap(),
+        &caller(
+            &Request {
+                token_hash: &f.key,
+                agent: AGENT,
+                action: "knowledge_export",
+                args: &json!({}),
+                grant_token_hash: None,
+            },
+            &me,
+        ),
+    )
+    .unwrap();
+    assert_eq!(exported["linksComplete"], true);
+    assert_eq!(exported["attachmentCoverage"], json!({ "binaryFilesIncluded": false, "referencesComplete": true }));
+    assert_eq!(exported["relationships"]["childrenComplete"], true);
+    assert_eq!(exported["relationships"]["backlinksComplete"], true);
+    f.w.app
+        .store
+        .write(|w| {
+            for _ in 0..497 {
+                w.insert(
+                    Table::DocLinks,
+                    fields(json!({ "workspaceId": f.s.ws, "fromId": page["id"], "toId": target["id"] })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    error(
+        f.internal("knowledge_export", json!({ "project": f.project, "limit": 10 })),
+        "bad_request",
+        "Too many document links to export safely",
+    );
+    // A separate page reaches the attachment cap before any per-file metadata lookup.
+    let other = f.w.project(&f.s, "Attachments");
+    let attached =
+        result(f.call("doc_write", json!({ "project": other, "title": "Many attachments", "markdown": "Body" })));
+    f.w.app.store.write(|w| {
+        for _ in 0..501 { w.insert(Table::DocMedia, fields(json!({ "workspaceId": f.s.ws, "docId": attached["id"], "storageId": krnl_core::new_id(Table::Storage), "createdBy": f.s.owner, "name": "f" })))?; }
+        Ok(())
+    }).unwrap();
+    error(
+        f.internal("knowledge_export", json!({ "project": other })),
+        "bad_request",
+        "Too many attachments to export safely",
+    );
+}
+
+async fn download_bytes(f: &Fx, url: &str) -> (axum::http::StatusCode, Vec<u8>) {
+    use axum::{body::Body, extract::State, http::Request as HttpRequest};
+    let at = url.find("/api/").map_or(url, |i| &url[i..]);
+    let response =
+        crate::storage::serve_file(State(f.w.app.clone()), HttpRequest::builder().uri(at).body(Body::empty()).unwrap())
+            .await;
+    let status = response.status();
+    (status, axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+#[tokio::test]
+async fn private_file_info_signs_actual_device_and_run_context_and_downloads_reauthorise() {
+    use axum::http::StatusCode;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let f = Fx::new("transfer-file-context");
+    let page = f.create("Attachment", "Body");
+    let id = stored_attachment(&f, &page, b"actual native attachment bytes", "image.png");
+    let nobody = prosemirror::nobody();
+    let action = ActionCtx::new(&f.w.app, Some(&nobody));
+    let info = |token: &str, agent: &str, grant: Option<&str>, id: &str| -> AppResult<Value> {
+        action.query(|c, r| {
+            file_info(
+                c,
+                r,
+                &Request {
+                    token_hash: token,
+                    agent,
+                    action: "knowledge_export",
+                    args: &json!({}),
+                    grant_token_hash: grant,
+                },
+                agent,
+                id,
+            )
+        })
+    };
+    let device = info(&f.key, AGENT, None, &id).unwrap();
+    assert_eq!(device["name"], "image.png");
+    assert_eq!(device["contentType"], "image/png");
+    assert_eq!(device["size"], b"actual native attachment bytes".len());
+    let signed = device["url"].as_str().unwrap();
+    let url = url::Url::parse(signed).unwrap();
+    let token = url.query_pairs().find(|(k, _)| k == "token").unwrap().1.into_owned();
+    let payload: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').next().unwrap()).unwrap()).unwrap();
+    assert_eq!(payload["credential"]["tokenHash"], f.key);
+    assert_eq!(payload["credential"]["agent"], AGENT);
+    assert!(payload.get("identity").is_none_or(Value::is_null), "rich calls do not sign as the owner");
+    assert_eq!(download_bytes(&f, signed).await, (StatusCode::OK, b"actual native attachment bytes".to_vec()));
+    let app_file = f.w.ui("filesAccess:read", json!({ "storageId": id }));
+    assert_eq!(download_bytes(&f, app_file["url"].as_str().unwrap()).await.0, StatusCode::OK);
+    let (run, run_token) = f.held_run(&f.w.app.identity);
+    let run_info = info(&run_token, "", None, &id).unwrap();
+    assert_eq!(download_bytes(&f, run_info["url"].as_str().unwrap()).await.0, StatusCode::OK);
+    assert!(f
+        .w
+        .app
+        .store
+        .read(|r| r.get(Table::Runs, &run))
+        .unwrap()
+        .unwrap()
+        .get("actedAt")
+        .is_none_or(|v| v.is_null()));
+    let member = f.w.member(&f.s, AGENT);
+    f.w.patch(Table::Members, &member, json!({ "removed": true }));
+    assert!(info(&f.key, AGENT, None, &id).is_err());
+    assert_eq!(download_bytes(&f, signed).await.0, StatusCode::FORBIDDEN);
+    f.w.patch(Table::Members, &member, json!({ "removed": false }));
+    f.w.patch(Table::ApiKeys, &f.key_id, json!({ "revoked": true }));
+    assert!(info(&f.key, AGENT, None, &id).is_err());
+    assert_eq!(download_bytes(&f, signed).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(download_bytes(&f, run_info["url"].as_str().unwrap()).await.0, StatusCode::FORBIDDEN);
+    // App links have their own signed identity, independently of the revoked device key.
+    assert_eq!(download_bytes(&f, app_file["url"].as_str().unwrap()).await.0, StatusCode::OK);
+    f.w.patch(Table::ApiKeys, &f.key_id, json!({ "revoked": false }));
+    let grant = f.w.put(
+        Table::McpGrants,
+        json!({ "revokedAt": now_ms(), "resource": "https://unconfigured.invalid/api/mcp", "agentKeyId": f.key_id }),
+    );
+    f.w.put(
+        Table::McpTokens,
+        json!({ "grantId": grant, "tokenHash": "revoked-grant", "kind": "access", "expiresAt": now_ms() + 60_000.0 }),
+    );
+    error(info(&f.key, AGENT, Some("revoked-grant"), &id), "forbidden", REVOKED_CONNECTION);
+    let path = url.path().strip_prefix("/api/storage/").unwrap();
+    let grant_url = crate::storage::public_url(
+        &f.w.app,
+        path,
+        Some(&id),
+        Some(&crate::storage::StorageContext {
+            credential: Some(StorageCredential {
+                token_hash: f.key.clone(),
+                agent: AGENT.into(),
+                mcp: false,
+                grant: Some("revoked-grant".into()),
+            }),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(download_bytes(&f, &grant_url).await.0, StatusCode::FORBIDDEN);
+    let foreign = f.w.studio("Foreign");
+    let foreign_doc = f.w.ui("docs:create", json!({ "workspaceId": foreign.ws, "title": "Foreign" }));
+    let foreign_file = stored_attachment(&f, &json!({ "id": foreign_doc }), b"foreign", "foreign.png");
+    let claim = f.w.first(Table::DocMedia, &[("storageId", json!(foreign_file))]).unwrap();
+    f.w.patch(Table::DocMedia, str_of(&claim, "_id"), json!({ "workspaceId": foreign.ws }));
+    f.w.patch(Table::Storage, &foreign_file, json!({ "workspaceId": foreign.ws, "owner": foreign.owner }));
+    error(info(&f.key, AGENT, None, &foreign_file), "forbidden", "No access to that file");
+    let exported = f.collect(json!({ "project": f.project, "limit": 10 }), 5);
+    assert_eq!(exported[0]["attachments"][0]["url"], format!("atlas://file/{id}"));
+    // The final atlas reference is a snapshot address, not a signed HTTP download capability.
+    assert!(!exported[0]["attachments"][0]["url"].as_str().unwrap().contains("token="));
+    let narrow = Fx::new("transfer-file-run-scope");
+    let folder = narrow.w.ui("folders:create", json!({ "projectId": narrow.project, "name": "Private" }));
+    let private = result(narrow.call(
+        "doc_write",
+        json!({ "project": narrow.project, "folder": folder, "title": "Private file", "markdown": "Private" }),
+    ));
+    let private_id = stored_attachment(&narrow, &private, b"private bytes", "private.png");
+    let agent_id = narrow.w.member(&narrow.s, AGENT);
+    narrow.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [agent_id] }));
+    let query = |token: &str, agent: &str| {
+        ActionCtx::new(&narrow.w.app, Some(&nobody)).query(|c, r| {
+            file_info(
+                c,
+                r,
+                &Request {
+                    token_hash: token,
+                    agent,
+                    action: "knowledge_export",
+                    args: &json!({}),
+                    grant_token_hash: None,
+                },
+                agent,
+                &private_id,
+            )
+        })
+    };
+    let before_run = query(&narrow.key, AGENT).unwrap();
+    assert_eq!(download_bytes(&narrow, before_run["url"].as_str().unwrap()).await.0, StatusCode::OK);
+    let sam = Identity { token_identifier: "local|file-sam".into(), name: "Sam".into(), email: String::new() };
+    let user = narrow.w.put(Table::Users, json!({ "tokenIdentifier": sam.token_identifier, "name": "Sam" }));
+    let sam_id = narrow.w.put(
+        Table::Members,
+        json!({ "workspaceId": narrow.s.ws, "userId": user, "kind": "human", "name": "Sam", "role": "member" }),
+    );
+    narrow.w.set_access(
+        &sam_id,
+        None,
+        json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "edit" }),
+    );
+    narrow.w.ui(
+        "runLimits:update",
+        json!({ "keyId": narrow.key_id, "settings": { "allowed": [sam_id], "dailyLimit": 20, "overrides": [] } }),
+    );
+    let (_, scoped_token) = narrow.held_run(&sam);
+    error(query(&scoped_token, ""), "forbidden", "No access to that file");
+    assert_eq!(download_bytes(&narrow, before_run["url"].as_str().unwrap()).await.0, StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn export_metadata_rechecks_actual_caller_after_live_read() {
+    for revoke in ["device", "member", "access"] {
+        let f = Fx::new(&format!("transfer-metadata-{revoke}"));
+        f.create("Page", "Body");
+        let key = f.key_id.clone();
+        let member = f.w.member(&f.s, AGENT);
+        AFTER_EXPORT_LIVE.with(|h| *h.borrow_mut() = Some(Box::new(move |action| {
+            action.mutation(|_, w| {
+                match revoke {
+                    "device" => { w.patch(Table::ApiKeys, &key, fields(json!({ "revoked": true })))?; },
+                    "member" => { w.patch(Table::Members, &member, fields(json!({ "removed": true })))?; },
+                    _ => {
+                        let grant = w.first(Table::Grants, &[("memberId", json!(member)), ("projectId", Value::Null)])?.unwrap();
+                        w.patch(Table::Grants, str_of(&grant, "_id"), fields(json!({ "perms": { "chat": "edit", "issues": "edit", "docs": "none", "boards": "edit", "agents": "view" } })))?;
+                    }
+                }
+                Ok(())
+            })
+        })));
+        match revoke {
+            "device" => refusal(
+                f.call("knowledge_export", json!({ "project": f.project })),
+                401,
+                "unauthorized",
+                "That key is not valid",
+            ),
+            "member" => refusal(
+                f.call("knowledge_export", json!({ "project": f.project })),
+                403,
+                "forbidden",
+                "codex@rog was removed from this workspace",
+            ),
+            _ => refusal(
+                f.call("knowledge_export", json!({ "project": f.project })),
+                404,
+                "not_found",
+                "No such document",
+            ),
+        }
+    }
+}
+
+#[test]
+fn transfer_caller_exclusivity_oauth_boundary_and_current_workspace_are_preserved() {
+    let f = Fx::new("transfer-caller-shapes");
+    let imported = f.import("source", "Before");
+    let me = f.w.first(Table::Members, &[("name", json!(AGENT))]).unwrap();
+    let nobody = prosemirror::nobody();
+    let action = ActionCtx::new(&f.w.app, Some(&nobody));
+    let make_args = || {
+        super::super::args::args::<ImportArgs>(json!({ "workspaceId": f.s.ws, "sourceId": "source", "sourceHash": "v2", "title": "Pending", "markdown": "After", "expectedRevision": imported["revision"] })).unwrap()
+    };
+    for caller in [
+        KnowledgeCaller { token_hash: Some(f.key.clone()), ..Default::default() },
+        KnowledgeCaller { agent: Some(AGENT.into()), ..Default::default() },
+        KnowledgeCaller { token_hash: Some("".into()), agent: Some(AGENT.into()), ..Default::default() },
+        KnowledgeCaller {
+            token_hash: Some(f.key.clone()),
+            agent: Some(AGENT.into()),
+            mcp_token_hash: Some("cloud".into()),
+        },
+    ] {
+        error(
+            import_document_for(&action, &me, make_args(), &caller),
+            "bad_request",
+            "Use exactly one complete knowledge caller",
+        );
+    }
+    error(
+        import_document_for(
+            &action,
+            &me,
+            make_args(),
+            &KnowledgeCaller { mcp_token_hash: Some("".into()), ..Default::default() },
+        ),
+        "unauthorized",
+        "Invalid OAuth token",
+    );
+    assert!(matches!(
+        import_document_for(
+            &action,
+            &me,
+            make_args(),
+            &KnowledgeCaller { mcp_token_hash: Some("cloud".into()), ..Default::default() }
+        ),
+        Err(AppError::Unported("knowledge memberFor with an OAuth token"))
+    ));
+    let foreign = f.w.studio("Other");
+    let (_, foreign_key) = f.w.key(&foreign, "Foreign key");
+    error(
+        import_document_for(
+            &action,
+            &me,
+            make_args(),
+            &KnowledgeCaller {
+                token_hash: Some(foreign_key),
+                agent: Some("foreign-transfer@rog".into()),
+                ..Default::default()
+            },
+        ),
+        "forbidden",
+        "You are not in this workspace",
+    );
+    assert!(
+        f.w.first(Table::Members, &[("name", json!("foreign-transfer@rog"))]).is_none(),
+        "foreign caller effects roll back with the final refusal"
+    );
+    assert_eq!(f.read(&imported["id"])["markdown"], "Before\n");
+}
+
+#[test]
+fn sparse_export_pages_keep_scanning_after_an_empty_bounded_active_page() {
+    let f = Fx::new("transfer-bounded-empty");
+    let visible = f.create("Visible older page", "Current live body");
+    let folder = f.w.ui("folders:create", json!({ "projectId": f.project, "name": "Hidden" }));
+    f.w.ui("folders:setAccess", json!({ "folderId": folder, "members": [f.s.owner] }));
+    f.w.app.store.write(|w| {
+        for n in 0..1001 {
+            w.insert(Table::Docs, fields(json!({ "workspaceId": f.s.ws, "projectId": f.project, "folderId": folder, "title": format!("Hidden {n}"), "createdBy": f.s.owner, "updatedBy": f.s.owner })))?;
+        }
+        Ok(())
+    }).unwrap();
+    let first = result(f.call("knowledge_export", json!({ "project": f.project, "limit": 10 })));
+    assert_eq!(first["documents"], json!([]));
+    assert_eq!(first["isDone"], false);
+    let outer: Value = serde_json::from_str(first["nextCursor"].as_str().unwrap()).unwrap();
+    assert_eq!(outer["stage"], 0);
+    assert!(outer["cursor"].is_string());
+    let remaining = f.collect(json!({ "project": f.project, "limit": 10, "cursor": first["nextCursor"] }), 5);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["_id"], visible["id"]);
+    assert_eq!(remaining[0]["markdown"], "Current live body\n");
 }

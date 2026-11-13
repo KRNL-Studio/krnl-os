@@ -1,8 +1,8 @@
 //! hub/convex/knowledge.ts: the library list (`page`), search and fetch (`search`, `fetchFor`), a
 //! page's details and revisions, its metadata and review status, moves, export and source imports,
 //! the agent API's knowledge actions (`agent`), and `refreshLinksFor`, which every recorded change
-//! of a page calls. Agent and OAuth callers of export and import (knowledgeTransport.ts) are not
-//! ported yet.
+//! of a page calls. Device exports and imports share the human wrappers' algorithms. OAuth
+//! principals remain unported.
 //!
 //! Function by function (TS: hub/convex/knowledge.ts):
 //! - `page` :276, pageFor :173 (`page.rs`)
@@ -18,8 +18,10 @@ mod details;
 mod edit;
 pub(crate) use edit::{move_for, update_metadata_for};
 mod page;
+pub(crate) use page::{page_for, PageArgs};
 pub(crate) mod search;
 mod transfer;
+pub(crate) use transfer::{export_page_for, import_document_for, ImportArgs};
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
@@ -52,6 +54,51 @@ fn human(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Doc> {
         return Err(AppError::app("forbidden", "Human membership required"));
     }
     Ok(me)
+}
+
+/// TS: hub/convex/knowledge.ts:56 callerArgs. Private callers never come from public arguments.
+#[derive(Default)]
+pub(crate) struct KnowledgeCaller {
+    pub token_hash: Option<String>,
+    pub agent: Option<String>,
+    pub mcp_token_hash: Option<String>,
+}
+
+/// TS: hub/convex/knowledge.ts:97 memberFor. `record` is the actual final Write, never a cast.
+fn member_for(
+    ctx: &Ctx,
+    r: &Read,
+    workspace_id: &str,
+    caller: &KnowledgeCaller,
+    record: Option<&Write>,
+) -> AppResult<Doc> {
+    if (caller.token_hash.is_some() || caller.agent.is_some())
+        && (caller.token_hash.as_deref().is_none_or(str::is_empty)
+            || caller.agent.as_deref().is_none_or(str::is_empty)
+            || caller.mcp_token_hash.is_some())
+    {
+        return Err(AppError::app("bad_request", "Use exactly one complete knowledge caller"));
+    }
+    if caller.mcp_token_hash.as_deref() == Some("") {
+        return Err(AppError::app("unauthorized", "Invalid OAuth token"));
+    }
+    if caller.mcp_token_hash.is_some() {
+        krnl_core::unported!("knowledge memberFor with an OAuth token");
+    }
+    if caller.token_hash.is_some() || caller.agent.is_some() {
+        let (Some(token), Some(agent)) = (&caller.token_hash, &caller.agent) else {
+            return Err(AppError::app("unauthorized", "Supply the agent and its key together"));
+        };
+        let me = match record {
+            Some(w) => super::agent_api::agent_for(ctx, w, token, agent, false)?.1,
+            None => super::agent_api::read_agent_member(ctx, r, token, agent)?,
+        };
+        if str_of(&me, "workspaceId") != workspace_id {
+            return Err(AppError::app("forbidden", "You are not in this workspace"));
+        }
+        return Ok(me);
+    }
+    human(ctx, r, workspace_id)
 }
 
 /// The page's workspace member, who must be a person. TS: knowledge.ts:139 docHuman

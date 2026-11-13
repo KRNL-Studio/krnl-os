@@ -1,11 +1,12 @@
 //! hub/convex/knowledgeTransport.ts: rich document operations for a device's agents, which the
 //! agent dispatcher sends here (its `RICH` actions). Device keys can read live pages with their
-//! guards, write or restore revisions, and restore archives. The other operations, and every call
-//! with an OAuth token, stop with `unported!` by today's name.
+//! guards, write or restore revisions, import sources, export live pages and restore archives.
+//! OAuth callers remain explicitly unported.
 
 use std::sync::OnceLock;
 
-use krnl_core::{unported, AppError, AppResult, Table};
+use krnl_core::{AppError, AppResult, Table};
+use krnl_docs::document::{blocks_node, document_markdown};
 use krnl_docs::revisions::{revision_content, RevisionKind};
 use krnl_store::{Doc, Index, Read, Write};
 use regex::Regex;
@@ -18,12 +19,15 @@ use super::docs::{create_doc, CreateDocArgs};
 use super::docs_node::{prepare_document, read_document, write_document};
 use super::js::{js_len, js_trim, truthy};
 use super::knowledge::agent::doc_for;
-use super::knowledge::safe_integer;
+use super::knowledge::{
+    export_page_for, import_document_for, page_for, safe_integer, ImportArgs, KnowledgeCaller, PageArgs,
+};
 use super::mcp_oauth::agent_grant_live;
 use super::prosemirror::{initialize_document, unique_row};
 use super::str_of;
 use crate::access::{access, assert_can_at, Feature, Level, REVOKED_CONNECTION};
 use crate::rpc::{ActionCtx, Ctx};
+use crate::storage::StorageCredential;
 
 /// TS: knowledgeTransport.ts:25
 pub(crate) const RICH_ACTIONS: [&str; 6] =
@@ -68,6 +72,18 @@ fn version(a: &Args, key: &str) -> AppResult<Option<f64>> {
             v.as_f64().filter(|n| safe_integer(*n) && *n >= 0.0).map(Some).ok_or_else(|| bad(format!("Invalid {key}")))
         }
     }
+}
+
+// TS: hub/convex/knowledgeTransport.ts:49-60 exportLimit. Null, like absence, defaults to one.
+fn export_limit(a: &Args) -> AppResult<f64> {
+    let value = match a.get("limit") {
+        None | Some(Value::Null) => 1.0,
+        Some(value) => value
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && *n >= 1.0)
+            .ok_or_else(|| bad("limit must be a whole number, 1 or more"))?,
+    };
+    Ok(value.min(10.0))
 }
 
 // TS: hub/convex/knowledgeTransport.ts:65 explicitCreation
@@ -122,6 +138,72 @@ fn input(a: &Args) -> AppResult<Value> {
     })
 }
 
+/// TS: hub/convex/knowledgeTransport.ts:92 archiveBlocks. Only recognised destinations change.
+fn archive_blocks(blocks: &Value, attachments: &[Value]) -> AppResult<Value> {
+    let files = attachments
+        .iter()
+        .map(|file| {
+            Ok((
+                file["storageId"].as_str().unwrap_or_default().to_owned(),
+                url::Url::parse(file["url"].as_str().unwrap_or_default()).map_err(|e| AppError::Internal(e.into()))?,
+            ))
+        })
+        .collect::<AppResult<std::collections::HashMap<_, _>>>()?;
+    let base = url::Url::parse("https://archive.invalid").expect("a constant URL");
+    let destination = |value: &str| -> String {
+        let Ok(parsed) = base.join(value) else { return value.to_owned() };
+        let Some((_, storage_id)) = parsed.query_pairs().find(|(key, _)| key == "storageId") else {
+            return value.to_owned();
+        };
+        let Some(file) = files.get(storage_id.as_ref()) else { return value.to_owned() };
+        if parsed.path() != file.path() || (!value.starts_with('/') && parsed.origin() != file.origin()) {
+            return value.to_owned();
+        }
+        format!("atlas://file/{storage_id}")
+    };
+    fn inline(value: &Value, url: &impl Fn(&str) -> String) -> Value {
+        match value {
+            Value::Array(values) => Value::Array(values.iter().map(|v| inline(v, url)).collect()),
+            Value::Object(node) => {
+                let mut copy = node.clone();
+                if node.get("type").and_then(Value::as_str) == Some("link") {
+                    if let Some(href) = node.get("href").and_then(Value::as_str) {
+                        copy.insert("href".into(), json!(url(href)));
+                    }
+                }
+                for key in ["content", "rows", "cells"] {
+                    if let Some(value) = node.get(key) {
+                        copy.insert(key.into(), inline(value, url));
+                    }
+                }
+                Value::Object(copy)
+            }
+            _ => value.clone(),
+        }
+    }
+    fn block(value: &Value, url: &impl Fn(&str) -> String) -> Value {
+        let Some(node) = value.as_object() else { return value.clone() };
+        let mut copy = node.clone();
+        if let Some(content) = node.get("content") {
+            copy.insert("content".into(), inline(content, url));
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            copy.insert("children".into(), Value::Array(children.iter().map(|v| block(v, url)).collect()));
+        }
+        if matches!(node.get("type").and_then(Value::as_str), Some("image" | "file" | "audio" | "video")) {
+            if let Some(props) = node.get("props").and_then(Value::as_object) {
+                let mut props = props.clone();
+                if let Some(value) = props.get("url").and_then(Value::as_str) {
+                    props.insert("url".into(), json!(url(value)));
+                }
+                copy.insert("props".into(), Value::Object(props));
+            }
+        }
+        Value::Object(copy)
+    }
+    Ok(Value::Array(blocks.as_array().into_iter().flatten().map(|v| block(v, &destination)).collect()))
+}
+
 /// The caller, read-only: None when the name has never called before. TS: knowledgeTransport.ts:125
 /// member, for a device key.
 fn member(ctx: &Ctx, r: &Read, req: &Request, record: Option<&Write>) -> AppResult<Option<Doc>> {
@@ -154,9 +236,12 @@ struct Context {
     me: Doc,
     doc: Option<Doc>,
     historic: Option<Doc>,
+    project_id: Option<String>,
+    folder_id: Option<String>,
+    page: Option<Value>,
 }
 
-/// TS: knowledgeTransport.ts:172 context, document branches only.
+/// TS: knowledgeTransport.ts:172 context, device document and transfer branches.
 fn context(ctx: &Ctx, r: &Read, req: &Request) -> AppResult<Option<Context>> {
     let Some(me) = member(ctx, r, req, None)? else { return Ok(None) };
     let a = object(req.args)?;
@@ -164,9 +249,16 @@ fn context(ctx: &Ctx, r: &Read, req: &Request) -> AppResult<Option<Context>> {
     let new_page = req.action == "doc_write" && explicit_creation(&a)?;
     // These resolvers perform no mutations unless project creation is requested.
     let project = project_for(ctx, r, &me, text(&a, "project", 500)?)?;
-    folder_for(&access(ctx, r, &me), project.as_ref(), text(&a, "folder", 500)?)?;
-    if new_page {
-        return Ok(Some(Context { me, doc: None, historic: None }));
+    let folder = folder_for(&access(ctx, r, &me), project.as_ref(), text(&a, "folder", 500)?)?;
+    let project_id = project.as_ref().map(|p| str_of(p, "_id").to_owned());
+    let folder_id = folder.as_ref().map(|f| str_of(f, "_id").to_owned());
+    if new_page || matches!(req.action, "knowledge_import" | "knowledge_export") {
+        let page = if req.action == "knowledge_export" {
+            Some(export_context(ctx, r, &me, &a, project_id.as_deref(), folder_id.as_deref())?)
+        } else {
+            None
+        };
+        return Ok(Some(Context { me, doc: None, historic: None, project_id, folder_id, page }));
     }
     let reference = match text(&a, "id", 500)? {
         Some(id) => Some(id),
@@ -202,7 +294,7 @@ fn context(ctx: &Ctx, r: &Read, req: &Request) -> AppResult<Option<Context>> {
     } else {
         None
     };
-    Ok(Some(Context { me, doc, historic }))
+    Ok(Some(Context { me, doc, historic, project_id, folder_id, page: None }))
 }
 
 /// TS: knowledgeTransport.ts:272 call
@@ -210,10 +302,6 @@ pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
     let a = object(req.args)?;
     if req.action == "knowledge_restore" {
         return restore_call(ctx, req, a);
-    }
-    if !["doc_read", "doc_write", "doc_restore"].contains(&req.action) {
-        // Import and export are separate units.
-        unported!("knowledgeTransport:call");
     }
     let mut c = ctx.query(|c, r| context(c, r, req))?;
     if c.is_none() {
@@ -227,6 +315,12 @@ pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
         c = ctx.query(|c, r| context(c, r, req))?;
     }
     let Some(c) = c else { return Err(AppError::app("unauthorized", "The device caller is unavailable")) };
+    if req.action == "knowledge_import" {
+        return import_call(ctx, req, &a, &c);
+    }
+    if req.action == "knowledge_export" {
+        return export_call(ctx, req, &c);
+    }
     if req.action != "doc_read" {
         return write_call(ctx, req, &a, &c);
     }
@@ -247,6 +341,193 @@ pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
     let content = if format == "blocks" { "blocks" } else { "markdown" };
     out[content] = live[content].clone();
     Ok(out)
+}
+
+/// TS: hub/convex/knowledgeTransport.ts:209-244, active pages then archived pages.
+fn export_context(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    a: &Args,
+    project: Option<&str>,
+    folder: Option<&str>,
+) -> AppResult<Value> {
+    let mut stage = 0;
+    let mut cursor = Value::Null;
+    if let Some(raw) = text(a, "cursor", 36_000)?.filter(|c| !c.is_empty()) {
+        let parsed: Value = serde_json::from_str(raw).map_err(|_| bad("Invalid export cursor"))?;
+        if parsed.get("version").and_then(Value::as_f64) != Some(1.0)
+            || !matches!(parsed.get("stage").and_then(Value::as_f64), Some(0.0 | 1.0))
+            || !parsed.get("cursor").is_some_and(|c| c.is_null() || c.is_string())
+        {
+            return Err(bad("Invalid export cursor"));
+        }
+        stage = if parsed["stage"].as_f64() == Some(1.0) { 1 } else { 0 };
+        cursor = parsed["cursor"].clone();
+    }
+    let limit = export_limit(a)?;
+    let mut args = json!({ "workspaceId": str_of(me, "workspaceId"), "archived": stage == 1,
+        "paginationOpts": { "numItems": limit, "cursor": cursor } });
+    if let Some(project) = project {
+        args["projectId"] = json!(project);
+    }
+    if let Some(folder) = folder {
+        args["folderId"] = json!(folder);
+    }
+    let args: PageArgs = super::args::args(args)?;
+    let mut scanned = page_for(ctx, r, me, &args)?.into_inner();
+    let scanned_done = scanned["isDone"] == true;
+    let done = scanned_done && stage == 1;
+    scanned["isDone"] = json!(done);
+    scanned["continueCursor"] = json!(if done {
+        String::new()
+    } else {
+        format!(
+            "{{\"version\":1,\"stage\":{},\"cursor\":{}}}",
+            if scanned_done { 1 } else { stage },
+            if scanned_done { Value::Null } else { scanned["continueCursor"].clone() }
+        )
+    });
+    Ok(scanned)
+}
+
+// TS: hub/convex/knowledgeTransport.ts:149 caller. Source auth omits grantTokenHash.
+fn caller(req: &Request, me: &Doc) -> KnowledgeCaller {
+    KnowledgeCaller {
+        token_hash: Some(req.token_hash.into()),
+        agent: Some(str_of(me, "name").into()),
+        ..Default::default()
+    }
+}
+
+// TS: hub/convex/knowledgeTransport.ts:343-368 knowledge_import.
+fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResult<Value> {
+    let source_id = text(a, "sourceId", 500)?;
+    let source_hash = text(a, "sourceHash", 500)?;
+    let title = text(a, "title", 200)?;
+    let (Some(source_id), Some(source_hash), Some(title)) =
+        (source_id.filter(|s| !s.is_empty()), source_hash.filter(|s| !s.is_empty()), title.filter(|s| !s.is_empty()))
+    else {
+        return Err(bad("sourceId, sourceHash and title are required"));
+    };
+    let mut content = input(a)?;
+    if let Some(markdown) = a.get("markdown").and_then(Value::as_str) {
+        content["markdown"] = json!(without_title_heading(markdown, Some(title)));
+    }
+    // Preserve validation order: input, sourceUrl, expectedRevision, baseVersion, importValid.
+    let source_url = text(a, "sourceUrl", 4000)?.map(str::to_owned);
+    let expected_revision = version(a, "expectedRevision")?;
+    let base_version = version(a, "baseVersion")?;
+    let args: ImportArgs = super::args::args({
+        let mut value = content;
+        value["workspaceId"] = json!(str_of(&c.me, "workspaceId"));
+        if let Some(project) = &c.project_id {
+            value["projectId"] = json!(project);
+        }
+        if let Some(folder) = &c.folder_id {
+            value["folderId"] = json!(folder);
+        }
+        value["title"] = json!(title);
+        value["sourceId"] = json!(source_id);
+        value["sourceHash"] = json!(source_hash);
+        if let Some(url) = source_url {
+            value["sourceUrl"] = json!(url);
+        }
+        if let Some(n) = expected_revision {
+            value["expectedRevision"] = json!(n);
+        }
+        if let Some(n) = base_version {
+            value["baseVersion"] = json!(n);
+        }
+        value
+    })?;
+    let mut result = import_document_for(ctx, &c.me, args, &caller(req, &c.me))?;
+    result["id"] = result["docId"].clone();
+    result["documentId"] = result["docId"].clone();
+    Ok(result)
+}
+
+// TS: hub/convex/knowledgeTransport.ts:369-399 knowledge_export.
+fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> {
+    let auth = caller(req, &c.me);
+    let page = c.page.as_ref().expect("an export context has a page");
+    let mut documents = Vec::new();
+    for d in page["page"].as_array().into_iter().flatten() {
+        let e = export_page_for(ctx, &c.me, d["_id"].as_str().unwrap_or_default(), &auth)?;
+        if e["linksComplete"] != true {
+            return Err(bad("Document has too many links for complete recovery"));
+        }
+        let attachments = e["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|file| {
+                ctx.query(|ctx, r| {
+                    file_info(ctx, r, req, str_of(&c.me, "name"), file["storageId"].as_str().unwrap_or_default())
+                })
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        let blocks = archive_blocks(&e["blocks"], &attachments)?;
+        let mut doc = e["doc"].clone();
+        doc["id"] = e["doc"]["_id"].clone();
+        doc["documentId"] = e["doc"]["_id"].clone();
+        doc["markdown"] = json!(document_markdown(&blocks_node(&blocks)?)?);
+        doc["blocks"] = blocks;
+        doc["revision"] = e["revision"].clone();
+        doc["baseVersion"] = e["baseVersion"].clone();
+        doc["links"] =
+            json!(e["links"].as_array().into_iter().flatten().map(|d| json!({ "id": d["_id"] })).collect::<Vec<_>>());
+        doc["attachments"] = json!(attachments
+            .into_iter()
+            .map(|mut file| {
+                file["url"] = json!(format!("atlas://file/{}", file["storageId"].as_str().unwrap_or_default()));
+                file
+            })
+            .collect::<Vec<_>>());
+        documents.push(doc);
+    }
+    Ok(
+        json!({ "documents": documents, "nextCursor": if page["isDone"] == true { Value::Null } else { page["continueCursor"].clone() }, "isDone": page["isDone"] }),
+    )
+}
+
+/// TS: hub/convex/knowledgeTransport.ts:405 fileInfo. This query is never a public function.
+fn file_info(ctx: &Ctx, r: &Read, req: &Request, agent: &str, storage_id: &str) -> AppResult<Value> {
+    super::args::id_arg(storage_id, Table::Storage, "storageId")?;
+    let file_ctx = Ctx::new(ctx.app, ctx.identity);
+    let args = json!({});
+    let req = Request {
+        token_hash: req.token_hash,
+        agent,
+        action: "knowledge_export",
+        args: &args,
+        grant_token_hash: req.grant_token_hash,
+    };
+    let me = member(&file_ctx, r, &req, None)?
+        .ok_or_else(|| AppError::app("unauthorized", "Check in before reading files"))?;
+    let file_ctx = file_ctx.with_credential(StorageCredential {
+        token_hash: req.token_hash.to_owned(),
+        agent: str_of(&me, "name").to_owned(),
+        mcp: false,
+        grant: req.grant_token_hash.map(str::to_owned),
+    });
+    Ok(super::files_access::read_file_for(&file_ctx, r, &me, storage_id)?.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn after_import_member(ctx: &Ctx, w: &Write, me: &Doc) -> AppResult<()> {
+    if let Some(hook) = tests::AFTER_IMPORT_MEMBER.with(|h| h.borrow_mut().take()) {
+        hook(ctx, w, me)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn after_export_live(ctx: &ActionCtx) -> AppResult<()> {
+    if let Some(hook) = tests::AFTER_EXPORT_LIVE.with(|h| h.borrow_mut().take()) {
+        hook(ctx)?;
+    }
+    Ok(())
 }
 
 // TS: hub/convex/knowledgeTransport.ts:250 createWrite. Caller and absence are resolved here again.
