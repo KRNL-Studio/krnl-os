@@ -578,6 +578,9 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     if columns.iter().zip(&mapping).any(|(id, p)| id.as_ref().is_some_and(|id| !id.is_empty()) && p.is_none()) {
         return Err(fail("conflict", "A mapped property was removed. Start the import again."));
     }
+    if mapping.iter().flatten().any(|p| automatic(field(p, "type"))) {
+        return Err(fail("conflict", "A mapped property can no longer be imported. Start the import again."));
+    }
     let group = import_group(&job);
     if job.contains_key("importGroup") && group.is_none() {
         return Err(fail("conflict", "Import provenance is invalid. Start the import again."));

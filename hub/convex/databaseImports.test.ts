@@ -577,3 +577,105 @@ test('bad tagged history refuses atomically after an eligible source change; pub
   ).rejects.toThrow(/history provenance is invalid/);
   expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
 });
+
+async function automaticImportFixture(w: World, partial: boolean) {
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId: w.databaseId,
+    batchId: 'automatic-import',
+    total: 2,
+    columns: ['title', 'deal'],
+    newProperties: [],
+  });
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['First', '10']] });
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Second', '20']] });
+  if (partial) {
+    // Commit one writing chunk without racing the hosted background worker.
+    await w.t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+    for (let i = 0; i < 3; i++) await w.t.mutation(internal.databaseImports.process, { importId });
+  }
+  const converted = await w.owner.mutation(api.databases.convertProperty, {
+    databaseId: w.databaseId,
+    property: { id: 'deal', name: 'Deal value', type: 'created_time' },
+    batchId: 'make-automatic',
+  });
+  expect(converted.cursor).toBeNull();
+  expect((await propertiesOf(w.t, w.databaseId)).find((p) => p.id === 'deal')?.type).toBe('created_time');
+  return importId;
+}
+test.each([false, true])(
+  'mapped property converted to automatic refuses without omitting values, partial=%s',
+  async (partial) => {
+    const w = await world();
+    const importId = await automaticImportFixture(w, partial);
+    const before = await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} });
+    if (partial) await w.t.action(internal.databaseImports.work, { importId });
+    else {
+      await w.owner.mutation(api.databaseImports.run, { importId });
+      await w.t.finishAllScheduledFunctions(() => {});
+    }
+    const job = await w.owner.query(api.databaseImports.get, { importId });
+    console.log(
+      'automatic mapped property',
+      JSON.stringify({ partial, job, rows: await titles(w.owner, w.databaseId) }),
+    );
+    expect(job).toMatchObject({ status: 'failed', added: partial ? 1 : 0, done: partial ? 1 : 0 });
+    expect(job.message).toBe(
+      `A mapped property can no longer be imported. Start the import again.${partial ? ' 1 rows were already added; Undo removes them.' : ''}`,
+    );
+    expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
+    const undo = await w.owner.mutation(api.databases.undo, {
+      databaseId: w.databaseId,
+      batchId: 'automatic-import',
+      undoId: 'undo-converted-import',
+      importId,
+    });
+    // The user's conversion is later work, so it keeps the earlier committed row.
+    expect(undo).toEqual({ restored: 0, conflicts: partial ? 1 : 0, cursor: null });
+    expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
+  },
+);
+test('a removed then recreated manual property with the same ID still consumes the imported column', async () => {
+  const w = await world();
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId: w.databaseId,
+    batchId: 'manual-recreated',
+    total: 1,
+    columns: ['title', 'deal'],
+    newProperties: [],
+  });
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Manual', '10']] });
+  await w.owner.mutation(api.databases.properties, {
+    databaseId: w.databaseId,
+    properties: properties.filter((p) => p.id !== 'deal'),
+  });
+  await w.owner.mutation(api.databases.properties, { databaseId: w.databaseId, properties });
+  await w.owner.mutation(api.databaseImports.run, { importId });
+  await w.t.finishAllScheduledFunctions(() => {});
+  expect(await w.owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'done', added: 1 });
+  expect((await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).rows[0].values.deal).toBe(
+    10,
+  );
+});
+test('member and missing-chunk refusals precede the automatic-mapping guard', async () => {
+  const w = await world();
+  const importId = await automaticImportFixture(w, false);
+  const job = await w.owner.query(api.databaseImports.get, { importId });
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('databaseImports', importId, { status: 'checking' });
+    const chunk = await ctx.db
+      .query('databaseImportChunks')
+      .withIndex('by_importId_and_offset', (q: any) => q.eq('importId', importId).eq('offset', 0))
+      .first();
+    if (!chunk) throw Error('Missing fixture chunk');
+    await ctx.db.delete('databaseImportChunks', chunk._id);
+    await ctx.db.patch('members', job.createdBy, { removed: true });
+  });
+  await expect(w.t.mutation(internal.databaseImports.process, { importId })).rejects.toThrow(
+    'The member who started this import has left the workspace',
+  );
+  await w.t.run((ctx) => ctx.db.patch('members', job.createdBy, { removed: false }));
+  await expect(w.t.mutation(internal.databaseImports.process, { importId })).rejects.toThrow(
+    'Some of the rows were lost. Start the import again.',
+  );
+  expect(await titles(w.owner, w.databaseId)).toEqual([]);
+});

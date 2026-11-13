@@ -313,6 +313,8 @@ export const process = internalMutation({
     const mapping = mappingOf(properties, job.columns);
     if (job.columns.some((id, i) => id && !mapping[i]))
       fail('conflict', 'A mapped property was removed. Start the import again.');
+    if (mapping.some((p) => p && automatic(p.type)))
+      fail('conflict', 'A mapped property can no longer be imported. Start the import again.');
     if (
       job.importGroup !== undefined &&
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(job.importGroup)

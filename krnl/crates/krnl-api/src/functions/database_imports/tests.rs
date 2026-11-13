@@ -1586,3 +1586,94 @@ fn import_alias_person_tokens_cannot_hide_an_added_wrong_member_behind_an_explic
     assert_eq!(t.rows().len(), 2);
     assert_eq!(raw_table_rows(&t, Table::Members), bytes);
 }
+
+fn automatic_import_fixture(t: &ImportWorld, partial: bool) -> String {
+    let mut a = t.start_args(2);
+    a["columns"] = json!(["title", "deal"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["First", "10"]]));
+    t.upload(&id, 1, json!([["Second", "20"]]));
+    if partial {
+        t.call("run", json!({"importId":id}));
+        for _ in 0..3 {
+            t.step(&id).unwrap();
+        }
+    }
+    let converted = t.w.ok(&t.w.owner, "databases:convertProperty", json!({"databaseId":t.db,"property":{"id":"deal","name":"Deal value","type":"created_time"},"batchId":"make-automatic"}));
+    assert_eq!(converted["cursor"], Value::Null);
+    let database = t.w.app.store.read(|r| r.get(Table::Databases, &t.db)).unwrap().unwrap();
+    assert!(database["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "deal" && p["type"] == "created_time"));
+    id
+}
+fn automatic_import_refuses(partial: bool) {
+    let t = ImportWorld::new();
+    let id = automatic_import_fixture(&t, partial);
+    let before = t.rows();
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    let job = t.job(&id);
+    eprintln!("automatic mapped property partial={partial}, job={job}, rows={:?}", t.rows());
+    assert_eq!(job["status"], "failed");
+    assert_eq!(job["added"], usize::from(partial));
+    assert_eq!(job["done"], usize::from(partial));
+    assert_eq!(
+        job["message"],
+        if partial {
+            "A mapped property can no longer be imported. Start the import again. 1 rows were already added; Undo removes them."
+        } else {
+            "A mapped property can no longer be imported. Start the import again."
+        }
+    );
+    assert_eq!(t.rows(), before);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+    let undo = scoped_undo(&t, &id, "batch", "undo-converted-import", None);
+    // Conversion is a later user edit; import Undo must retain that committed row.
+    assert_eq!(undo, json!({"restored":0,"conflicts":usize::from(partial),"cursor":null}));
+    assert_eq!(t.rows(), before);
+}
+#[test]
+fn import_mapped_property_converted_to_automatic_before_checking_refuses() {
+    automatic_import_refuses(false);
+}
+#[test]
+fn import_mapped_property_converted_to_automatic_between_writes_refuses() {
+    automatic_import_refuses(true);
+}
+#[test]
+fn import_recreated_same_id_manual_property_still_consumes_its_column() {
+    let t = ImportWorld::new();
+    let mut a = t.start_args(1);
+    a["columns"] = json!(["title", "deal"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Manual", "10"]]));
+    let without: Vec<_> = properties().as_array().unwrap().iter().filter(|p| p["id"] != "deal").cloned().collect();
+    t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":without}));
+    t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":properties()}));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    assert_eq!(t.rows()[0]["values"]["deal"], 10);
+}
+#[test]
+fn import_automatic_mapping_keeps_member_and_missing_chunk_refusal_order() {
+    let t = ImportWorld::new();
+    let id = automatic_import_fixture(&t, false);
+    t.call("run", json!({"importId":id}));
+    t.w.app
+        .store
+        .write(|w| {
+            let chunk = w.first(Table::DatabaseImportChunks, &[("importId", json!(id))])?.unwrap();
+            w.delete(Table::DatabaseImportChunks, str_of(&chunk, "_id"))?;
+            Ok(())
+        })
+        .unwrap();
+    t.patch(Table::Members, &t.w.me, json!({"removed":true}));
+    assert_eq!(message_of(&t.step(&id).unwrap_err()), "The member who started this import has left the workspace");
+    t.patch(Table::Members, &t.w.me, json!({"removed":false}));
+    assert_eq!(message_of(&t.step(&id).unwrap_err()), "Some of the rows were lost. Start the import again.");
+    assert!(t.rows().is_empty());
+}
