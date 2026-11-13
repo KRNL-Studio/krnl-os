@@ -15,6 +15,7 @@ pub mod js;
 pub mod paging;
 pub mod people;
 
+mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
 mod agent_dispatch;
@@ -167,6 +168,7 @@ pub type Functions = &'static [(&'static str, Run)];
 pub type Jobs = &'static [(&'static str, Job)];
 
 const MODULES: &[Functions] = &[
+    account_deletion::FUNCTIONS,
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     archive::FUNCTIONS,
