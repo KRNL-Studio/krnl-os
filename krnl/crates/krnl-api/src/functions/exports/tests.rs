@@ -926,6 +926,24 @@ fn history_checks_leaf_ownership_and_cross_user_cursor() {
 // remain in purge::tests; no deletion logic or engine schema is ported by this unit.
 #[test]
 fn export_map_covers_every_table_and_exact_scope_and_reachability() {
+    // Diagnose the complete native walk contract before a fixture can stop at its first missing
+    // declaration. Hosted parent descriptors must resolve to real, registered native indexes.
+    let mut missing = Vec::new();
+    for e in export_map::MAP.iter().filter(|e| export_map::exportable(e.table)) {
+        let Some(table) = export_map::native(e.table) else { continue };
+        let Some(entry) = super::super::purge::entry(table) else { continue };
+        for link in entry.parents {
+            match link {
+                super::super::purge::Link::Under { index, keep: None, .. }
+                    if krnl_store::Index::get(table, index).is_err() =>
+                {
+                    missing.push(format!("{}.{index}", e.table));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(missing.is_empty(), "native export indexes missing: {missing:?}");
     assert_eq!(export_map::MAP.iter().map(|e| e.table).collect::<Vec<_>>(), super::super::purge::ORDER);
     let source = include_str!("../../../../../../hub/convex/lib/purge.ts");
     let next_entry = regex::Regex::new(r"(?m)^  \w+: \{").unwrap();
