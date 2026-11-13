@@ -20,6 +20,9 @@ mod devmode;
 mod devmode_tests;
 mod files;
 mod filing;
+mod github_management;
+#[cfg(test)]
+mod github_management_tests;
 mod history;
 mod messages;
 pub(crate) mod names;
@@ -208,6 +211,7 @@ fn action_of(name: &str) -> Option<Action> {
         "devmode_sites" => Action::Read(devmode::devmode_sites),
         "devmode_site_save" => Action::Write(devmode::devmode_site_save),
         "devmode_site_remove" => Action::Write(devmode::devmode_site_remove),
+        "github_no_repository" => Action::Write(github_management::github_no_repository),
         "folders" => Action::Read(reads::folders),
         "folder_add" => Action::Write(organise::folder_add),
         "folder_update" => Action::Write(organise::folder_update),
