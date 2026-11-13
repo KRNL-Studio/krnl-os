@@ -2,7 +2,7 @@
 //! boards into another project, under copies of their folders. Other project contents stay put.
 
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{kept_field, Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -239,6 +239,23 @@ impl Placer<'_> {
 fn move_some(w: &Write, project_id: &str) -> AppResult<bool> {
     let Some(from) = w.get(Table::Projects, project_id)?.filter(|f| truthy(f.get("moving"))) else { return Ok(true) };
     let mut placer = Placer { moving: moving(&from)?, from: &from };
+    // Native-only kept records have no hosted counterpart. Do not finish a rescue while source
+    // knowledge is still kept aside: deleting the source afterwards would also purge those records.
+    let kept = w
+        .conn()
+        .query_row(
+            &format!(
+                "select exists(select 1 from importedRows where tbl in ('docs','databases','boards')
+                 and workspaceId = ?1 and {} = ?2)",
+                kept_field("projectId")
+            ),
+            [text(&from, "workspaceId")?, project_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(anyhow::Error::from)?;
+    if kept {
+        return Err(fail("This project has imported docs, databases or boards that are not ready to move."));
+    }
     let mut moved = 0;
     for table in [Table::Docs, Table::Databases, Table::Boards] {
         if moved == MOVED_PER_CALL {
