@@ -124,11 +124,13 @@ function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { se
 }
 function FailedImportUndo({
   batchId,
+  importId,
   undoImport,
   disabled,
 }: {
   batchId: string;
-  undoImport: (batchId: string) => Promise<void>;
+  importId: Id<'databaseImports'>;
+  undoImport: (batchId: string, importId: Id<'databaseImports'>) => Promise<void>;
   disabled: boolean;
 }) {
   const [status, setStatus] = useState<'ready' | 'undoing' | 'done'>('ready');
@@ -140,7 +142,7 @@ function FailedImportUndo({
     setStatus('undoing');
     setError('');
     try {
-      await undoImport(batchId);
+      await undoImport(batchId, importId);
       phase.current = 'done';
       setStatus('done');
     } catch (error) {
@@ -174,7 +176,7 @@ function ImportStatus(props: {
   sending?: { sent: number; total: number };
   earlier?: boolean;
   editable: boolean;
-  undoImport: (batchId: string) => Promise<void>;
+  undoImport: (batchId: string, importId: Id<'databaseImports'>) => Promise<void>;
   busy: boolean;
 }) {
   const end = useRef<HTMLDivElement>(null);
@@ -194,6 +196,7 @@ function ImportStatus(props: {
           <FailedImportUndo
             key={props.job._id}
             batchId={props.job.batchId}
+            importId={props.job._id}
             undoImport={props.undoImport}
             disabled={props.busy}
           />
@@ -221,7 +224,7 @@ export function ImportExport({
   visible: Property[];
   editable: boolean;
   imported: (batchId: string) => void;
-  undoImport: (batchId: string) => Promise<void>;
+  undoImport: (batchId: string, importId: Id<'databaseImports'>) => Promise<void>;
   members: { id: string; name: string }[];
 }) {
   const relatedDatabases = useQuery(api.databaseRelations.targets, { databaseId: database._id });

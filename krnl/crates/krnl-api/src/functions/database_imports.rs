@@ -8,8 +8,9 @@ use serde_json::{json, Map, Value};
 
 use super::args::{args, id_arg, optional};
 use super::database_csv::csv_values;
-use super::database_relations::resolve_relations;
-use super::database_shared::{automatic, field, string};
+use super::database_relations::{random_uuid, resolve_relations};
+use super::database_runtime::{database_rows_for, RowSelector};
+use super::database_shared::{automatic, field, parse_cell, string};
 use super::database_values::{validate_cell, validate_values};
 use super::databases::{add_for, database_for, properties_arg, properties_for, AddRows};
 use super::js::{js_len, js_number, js_slice, truthy};
@@ -74,6 +75,125 @@ fn mapping_of<'a>(properties: &'a [Value], columns: &[Option<String>]) -> Vec<Op
             id.as_deref().filter(|id| !id.is_empty()).and_then(|id| properties.iter().find(|p| field(p, "id") == id))
         })
         .collect()
+}
+
+/// Opaque provenance, not an ID or a security credential. Old untagged jobs remain unprovable.
+pub(super) fn import_group(job: &Doc) -> Option<&str> {
+    let group = job.get("importGroup")?.as_str()?;
+    let bytes = group.as_bytes();
+    (bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            14 => *b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(b),
+        }))
+    .then_some(group)
+}
+
+/// Only native staging needs raw selector evidence: hosted JSONB cannot hold legacy raw NUL values.
+/// The JSON string contains escaped NULs, so fresh string cleanup cannot erase this evidence.
+fn source_records(chunk: &Doc, records: &[Vec<String>], columns: usize) -> AppResult<Option<Vec<Vec<String>>>> {
+    let Some(source) = chunk.get("sourceRecords") else { return Ok(None) };
+    let invalid = || fail("conflict", "Import source provenance is invalid. Start the import again.");
+    let encoded = source
+        .as_str()
+        .filter(|s| s.len() <= CHUNK_CHARS * 6 + IMPORT_CHUNK_ROWS * 100 * 3 + 2000 && !s.contains('\0'))
+        .ok_or_else(invalid)?;
+    let raw: Vec<Vec<String>> = serde_json::from_str(encoded).map_err(|_| invalid())?;
+    if raw.is_empty()
+        || raw.len() > IMPORT_CHUNK_ROWS
+        || raw.len() != records.len()
+        || raw.iter().any(|r| r.len() > columns)
+        || raw.iter().flatten().map(|s| js_len(s)).sum::<usize>() > CHUNK_CHARS
+        || raw
+            .iter()
+            .zip(records)
+            .any(|(a, b)| a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.replace('\0', "") != *b))
+    {
+        return Err(invalid());
+    }
+    Ok(Some(raw))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "native staging evidence is checked against the current authorised selectors"
+)]
+fn refuse_legacy_aliases(
+    w: &Write,
+    database_id: &str,
+    properties: &Value,
+    mapping: &[Option<&Value>],
+    members: &[Value],
+    records: &[Vec<String>],
+    raw: Option<&[Vec<String>]>,
+    key: Option<&Value>,
+) -> AppResult<()> {
+    let person_mapped = mapping.iter().any(|p| p.is_some_and(|p| field(p, "type") == "person"));
+    let Some(raw) = raw else {
+        // Old empty person cells can hide a cleaned NUL-only name too. Only non-selector old jobs may proceed.
+        if key.is_some() || person_mapped {
+            return Err(fail("conflict", "Import source provenance is unavailable. Start the import again."));
+        }
+        return Ok(());
+    };
+    let mut raw_keys = Vec::new();
+    for (original, cleaned) in raw.iter().zip(records) {
+        for (i, p) in mapping.iter().enumerate() {
+            let Some(p) = p else { continue };
+            let before = original.get(i).map(String::as_str).unwrap_or("");
+            let after = cleaned.get(i).map(String::as_str).unwrap_or("");
+            if before == after {
+                continue;
+            }
+            if key.is_some_and(|key| field(key, "id") == field(p, "id")) {
+                if let (Ok(a), Ok(b)) = (parse_cell(before, p, &json!({})), parse_cell(after, p, &json!({}))) {
+                    if a != b && !raw_keys.contains(&a) {
+                        raw_keys.push(a);
+                    }
+                }
+            }
+            if field(p, "type") == "person" {
+                let one = [Some(*p)];
+                // parse_cell uses comma-delimited person selectors. Check each changed selector:
+                // an explicit ID elsewhere in the cell must not hide an extra wrong assignment.
+                for token in before.split(',').filter(|token| token.contains('\0')) {
+                    let clean = token.replace('\0', "");
+                    if let (Ok(a), Ok(b)) =
+                        (csv_values(&[token.to_owned()], &one, members), csv_values(&[clean], &one, members))
+                    {
+                        let id = string(field(p, "id"));
+                        let selected = a.get(id).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                        let next = b.get(id).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                        if selected != next
+                            && members.iter().any(|m| {
+                                field(m, "name").as_str().is_some_and(|name| name.contains('\0'))
+                                    && selected.contains(field(m, "id"))
+                            })
+                        {
+                            return Err(fail("conflict", "Import cleanup would change a legacy person match. Use a member ID or a clean name explicitly."));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(key) = key.filter(|_| !raw_keys.is_empty()) {
+        let selector = RowSelector {
+            row_ids: None,
+            key_property: Some(string(field(key, "id"))),
+            key_values: Some(&raw_keys),
+            with_archived: false,
+        };
+        if !database_rows_for(w, database_id, properties, &selector)?.is_empty() {
+            return Err(fail(
+                "conflict",
+                "Import cleanup would change a legacy key match. Use a clean key explicitly.",
+            ));
+        }
+    }
+    Ok(())
 }
 // TS: hub/convex/databaseImports.ts:62 (rowFor)
 #[allow(clippy::too_many_arguments, reason = "literal rowFor arguments shared by both passes")]
@@ -282,7 +402,7 @@ fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(fail("bad_request", "Choose a key column that is imported"));
     }
     let mut job = fields(
-        json!({"workspaceId": me.get("workspaceId"), "databaseId":a.database_id, "createdBy":me.get("_id"), "batchId":a.batch_id, "status":"uploading", "total":js_number(a.total), "received":0, "done":0, "columns":a.columns, "added":0, "updated":0, "errors":[], "errorCount":0, "startedAt":js_number(now)}),
+        json!({"workspaceId": me.get("workspaceId"), "databaseId":a.database_id, "createdBy":me.get("_id"), "batchId":a.batch_id, "importGroup":random_uuid(), "status":"uploading", "total":js_number(a.total), "received":0, "done":0, "columns":a.columns, "added":0, "updated":0, "errors":[], "errorCount":0, "startedAt":js_number(now)}),
     );
     if let Some(key) = a.key_property.filter(|s| !s.is_empty()) {
         job.insert("keyProperty".into(), json!(key));
@@ -341,13 +461,14 @@ fn add_chunk(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(fail("bad_request", "These rows are too large to send together"));
     }
     let received = received + a.records.len() as f64;
+    let source_records = serde_json::to_string(&a.records)?;
     // TS storedJson cleans fresh record strings at persistence, after all raw chunk checks.
     // Do not apply this boundary to old chunks, existing database rows or other job fields.
     let records: Vec<Vec<String>> =
         a.records.into_iter().map(|row| row.into_iter().map(|s| s.replace('\0', "")).collect()).collect();
     w.insert(
         Table::DatabaseImportChunks,
-        fields(json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records})),
+        fields(json!({"importId":a.import_id, "offset":js_number(a.offset), "records":records, "sourceRecords":source_records})),
     )?;
     w.patch(Table::DatabaseImports, &a.import_id, fields(json!({"received":js_number(received)})))?;
     Ok(json!({"received":js_number(received)}))
@@ -369,7 +490,8 @@ fn run(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 // TS: hub/convex/databaseImports.ts:222 (get)
 fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let id = import_args(a)?;
-    let (job, me) = mine_for(ctx, r, &id)?;
+    let (mut job, me) = mine_for(ctx, r, &id)?;
+    job.remove("importGroup");
     check(&viewer_for(&me), job, &in_workspace)
         .map(|d| d.map(Value::Object))
         .ok_or_else(|| fail("not_found", "No such import"))
@@ -396,7 +518,15 @@ fn latest(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         Some(50),
     )
     .0;
-    Ok(rows.into_iter().next().map_or_else(|| Visible::empty().map(|()| Value::Null), |d| d.map(Value::Object)))
+    Ok(rows.into_iter().next().map_or_else(
+        || Visible::empty().map(|()| Value::Null),
+        |d| {
+            d.map(|mut job| {
+                job.remove("importGroup");
+                Value::Object(job)
+            })
+        },
+    ))
 }
 // TS: hub/convex/databaseImports.ts:250 (work)
 fn work(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
@@ -445,6 +575,13 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let props = properties.as_array().map(Vec::as_slice).unwrap_or_default();
     let columns: Vec<Option<String>> = serde_json::from_value(job.get("columns").cloned().unwrap_or(Value::Null))?;
     let mapping = mapping_of(props, &columns);
+    if columns.iter().zip(&mapping).any(|(id, p)| id.as_ref().is_some_and(|id| !id.is_empty()) && p.is_none()) {
+        return Err(fail("conflict", "A mapped property was removed. Start the import again."));
+    }
+    let group = import_group(&job);
+    if job.contains_key("importGroup") && group.is_none() {
+        return Err(fail("conflict", "Import provenance is invalid. Start the import again."));
+    }
     let key = job
         .get("keyProperty")
         .and_then(Value::as_str)
@@ -452,6 +589,7 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         .and_then(|key| props.iter().find(|p| field(p, "id") == key));
     let members = members_of(w, &me)?;
     let records: Vec<Vec<String>> = serde_json::from_value(chunk.get("records").cloned().unwrap_or(Value::Null))?;
+    let raw = source_records(&chunk, &records, columns.len())?;
     let done = number(&job, "done") + records.len() as f64;
     let rows: Vec<_> = records
         .iter()
@@ -460,6 +598,21 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
             (number(&job, "done") + i as f64 + 2.0, row_for(&ctx, w, &me, &properties, &mapping, &members, record, key))
         })
         .collect();
+    // Invalid rows never consume a selector. Keep their ordinary error list and first refusal.
+    if rows.iter().all(|(_, row)| row.is_ok())
+        && (str_of(&job, "status") == "writing" || number(&job, "errorCount") == 0.0)
+    {
+        refuse_legacy_aliases(
+            w,
+            str_of(&job, "databaseId"),
+            &properties,
+            &mapping,
+            &members,
+            &records,
+            raw.as_deref(),
+            key,
+        )?;
+    }
     if str_of(&job, "status") == "checking" {
         let bad: Vec<_> = rows
             .iter()
@@ -497,6 +650,7 @@ fn process(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         str_of(&job, "databaseId"),
         &json!(values),
         AddRows {
+            import_group: group,
             key_property: job.get("keyProperty").and_then(Value::as_str),
             batch_id: job.get("batchId").and_then(Value::as_str).map(str::to_owned),
             ..Default::default()

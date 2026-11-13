@@ -185,6 +185,7 @@ export const start = mutation({
       databaseId: a.databaseId,
       createdBy: me._id,
       batchId: a.batchId,
+      importGroup: crypto.randomUUID(),
       status: 'uploading',
       total: a.total,
       received: 0,
@@ -240,7 +241,11 @@ export const run = mutation({
 export const get = query({
   args: { importId: v.id('databaseImports') },
   returns: v.any(),
-  handler: async (ctx, a) => (await mineFor(ctx, a.importId)).job,
+  handler: async (ctx, a) => {
+    const job = { ...(await mineFor(ctx, a.importId)).job };
+    delete job.importGroup;
+    return job;
+  },
 });
 
 /** The member's latest import into a database, so the dialog can show how it ended after a reload. */
@@ -257,7 +262,10 @@ export const latest = query({
       (job) => job.createdBy === me._id,
       50,
     );
-    return found.rows[0] ?? null;
+    if (!found.rows[0]) return null;
+    const job = { ...found.rows[0] };
+    delete job.importGroup;
+    return job;
   },
 });
 
@@ -303,6 +311,13 @@ export const process = internalMutation({
     if (!chunk) fail('conflict', 'Some of the rows were lost. Start the import again.');
     const properties = database.properties;
     const mapping = mappingOf(properties, job.columns);
+    if (job.columns.some((id, i) => id && !mapping[i]))
+      fail('conflict', 'A mapped property was removed. Start the import again.');
+    if (
+      job.importGroup !== undefined &&
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(job.importGroup)
+    )
+      fail('conflict', 'Import provenance is invalid. Start the import again.');
     const key = job.keyProperty ? properties.find((p) => p.id === job.keyProperty) : undefined;
     const members = await membersOf(ctx, me.workspaceId);
     const done = job.done + chunk.records.length;
@@ -339,7 +354,17 @@ export const process = internalMutation({
       if ('error' in r) fail('conflict', `Row ${r.number}: ${r.error}`);
       values.push(r.values);
     }
-    const added = await addFor(ctx, me, job.databaseId, values, job.keyProperty, job.batchId);
+    const added = await addFor(
+      ctx,
+      me,
+      job.databaseId,
+      values,
+      job.keyProperty,
+      job.batchId,
+      undefined,
+      undefined,
+      job.importGroup,
+    );
     await ctx.db.delete('databaseImportChunks', chunk._id);
     const finished = done >= job.total;
     await ctx.db.patch('databaseImports', job._id, {

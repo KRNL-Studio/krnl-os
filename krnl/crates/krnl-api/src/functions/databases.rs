@@ -661,7 +661,7 @@ fn change(
     batch_id: &str,
     undo_database_id: &str,
     undo: bool,
-) -> AppResult<()> {
+) -> AppResult<String> {
     let mut doc = json!({
         "workspaceId": me["workspaceId"],
         "databaseId": database_id,
@@ -677,8 +677,7 @@ fn change(
     if undo {
         doc["undo"] = json!(true);
     }
-    w.insert(Table::DatabaseChanges, fields(doc))?;
-    Ok(())
+    Ok(w.insert(Table::DatabaseChanges, fields(doc))?)
 }
 
 /// What a row edit may change besides its cells.
@@ -874,6 +873,8 @@ fn ensure_page(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 /// What `addFor` is asked to add.
 #[derive(Default)]
 pub(crate) struct AddRows<'a> {
+    /// Only server import processing supplies this provenance.
+    pub import_group: Option<&'a str>,
     pub key_property: Option<&'a str>,
     pub batch_id: Option<String>,
     pub template: Option<&'a str>,
@@ -1083,6 +1084,9 @@ pub(crate) fn add_for(ctx: &Ctx, w: &Write, me: &Doc, database_id: &str, rows: &
         }
     }
     for mut c in changes {
+        if let Some(group) = a.import_group {
+            c["importGroup"] = json!(group);
+        }
         c["rowId"] = json!(real_id(&js_string(Some(&c["rowId"]))));
         w.insert(Table::DatabaseChanges, fields(c))?;
     }
@@ -1129,7 +1133,13 @@ fn rows_add(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let RowsAddArgs { database_id, rows, key_property, template, batch_id } = args(a)?;
     id_arg(&database_id, Table::Databases, "databaseId")?;
     let (me, _) = signed(ctx, w, &database_id, Level::Edit)?;
-    let a = AddRows { key_property: key_property.as_deref(), batch_id, template: template.as_deref(), actor_id: None };
+    let a = AddRows {
+        key_property: key_property.as_deref(),
+        batch_id,
+        template: template.as_deref(),
+        actor_id: None,
+        import_group: None,
+    };
     add_for(ctx, w, &me, &database_id, &Value::Array(rows), a)
 }
 
@@ -1969,6 +1979,8 @@ fn history(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UndoArgs {
+    #[serde(default, deserialize_with = "optional")]
+    import_id: Option<String>,
     database_id: String,
     batch_id: String,
     #[serde(default, deserialize_with = "optional")]
@@ -1979,16 +1991,57 @@ struct UndoArgs {
 /// Puts back what a batch changed, a page at a time, where nothing later has changed it since.
 /// TS: databases.ts:1141 undo
 fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let UndoArgs { database_id, batch_id, cursor, undo_id } = args(a)?;
+    let UndoArgs { database_id, batch_id, cursor, undo_id, import_id } = args(a)?;
+    if let Some(id) = &import_id {
+        id_arg(id, Table::DatabaseImports, "importId")?;
+    }
     id_arg(&database_id, Table::Databases, "databaseId")?;
     let (me, database) = signed(ctx, w, &database_id, Level::Edit)?;
     // A conversion writes the values it staged when it finishes, so a value put back now would be lost again.
     if truthy(database.get("conversion")) {
         return Err(fail("conflict", CONVERTING));
     }
+    let mut scope = None;
+    if let Some(id) = import_id {
+        let job = w
+            .get(Table::DatabaseImports, &id)?
+            .filter(|job| {
+                job.get("workspaceId") == me.get("workspaceId")
+                    && job.get("createdBy") == me.get("_id")
+                    && job.get("databaseId").and_then(Value::as_str) == Some(database_id.as_str())
+            })
+            .ok_or_else(|| fail("not_found", "No such import"))?;
+        if job.get("batchId").and_then(Value::as_str) != Some(batch_id.as_str()) {
+            return Err(fail("conflict", "The import batch does not match"));
+        }
+        if !matches!(str_of(&job, "status"), "failed" | "done") {
+            return Err(fail("conflict", "Only a finished import can be undone"));
+        }
+        scope = Some(
+            super::database_imports::import_group(&job)
+                .ok_or_else(|| {
+                    fail("conflict", "This import has no reliable Undo provenance. Use row history instead.")
+                })?
+                .to_owned(),
+        );
+    }
+    if scope.is_some() {
+        let used = Index::get(Table::DatabaseChanges, "by_databaseId_and_batchId")?
+            .eq("databaseId", database_id.as_str())
+            .eq("batchId", undo_id.as_str());
+        if undo_id.is_empty()
+            || undo_id == batch_id
+            || first(w, &used, Order::Asc, |d| {
+                d.get("undo") != Some(&Value::Bool(true)) && d.get("derived") != Some(&Value::Bool(true))
+            })?
+            .is_some()
+        {
+            return Err(fail("conflict", "Choose a new Undo ID for this import"));
+        }
+    }
     let props = properties(&database);
     let mut restored = 0usize;
-    if cursor.is_none() && !props.iter().any(|p| field(p, "type") == "relation") {
+    if scope.is_none() && cursor.is_none() && !props.iter().any(|p| field(p, "type") == "relation") {
         let (count, complete) = archive_created_rows(w, &database_id, &batch_id, &undo_id, str_of(&me, "_id"), props)?;
         restored = count;
         if restored > 0 {
@@ -2015,8 +2068,31 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let by_row = |row_id: &str| Index::get(Table::DatabaseChanges, "by_rowId").map(|i| i.eq("rowId", json!(row_id)));
     let created_after = |d: &Doc, at: f64| d.get("_creationTime").and_then(Value::as_f64).is_some_and(|c| c > at);
     let batch_is = |d: &Doc, b: &str| d.get("batchId").and_then(Value::as_str) == Some(b);
+    let same_scope = |d: &Doc| {
+        batch_is(d, &batch_id)
+            && scope.as_ref().is_none_or(|group| d.get("importGroup").and_then(Value::as_str) == Some(group.as_str()))
+    };
+    let undo_record = |d: &Doc| {
+        batch_is(d, &undo_id)
+            && (scope.is_none()
+                || (d.get("undoDatabaseId").and_then(Value::as_str) == Some(database_id.as_str())
+                    && d.get("by") == me.get("_id")
+                    && d.get("undo") == Some(&Value::Bool(true))))
+    };
     let me_id = me["_id"].clone();
     for c in page {
+        if let Some(group) = &scope {
+            if c.get("importGroup").and_then(Value::as_str) != Some(group.as_str()) {
+                continue;
+            }
+            if c.get("databaseId").and_then(Value::as_str) != Some(database_id.as_str())
+                || c.get("undoDatabaseId").and_then(Value::as_str) != Some(database_id.as_str())
+                || c.get("workspaceId") != me.get("workspaceId")
+                || c.get("by") != me.get("_id")
+            {
+                return Err(fail("conflict", "Import history provenance is invalid"));
+            }
+        }
         if truthy(c.get("undoneBy")) || truthy(c.get("pending")) || truthy(c.get("derived")) {
             continue;
         }
@@ -2046,8 +2122,8 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             let later_edit = first(w, &by_row(&row_id)?, Order::Asc, |d| {
                 created_after(d, c_at)
                     && d.get("propertyId").and_then(Value::as_str) == Some(property_id.as_str())
-                    && !batch_is(d, &batch_id)
-                    && !batch_is(d, &undo_id)
+                    && !same_scope(d)
+                    && !undo_record(d)
                     && d.get("undo") != Some(&Value::Bool(true))
                     && d.get("pending") != Some(&Value::Bool(true))
                     && d.get("derived") != Some(&Value::Bool(true))
@@ -2059,13 +2135,12 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             }
         }
         let creation = first(w, &by_row(&row_id)?, Order::Asc, |d| {
-            batch_is(d, &batch_id) && d.get("propertyId").and_then(Value::as_str) == Some("__created")
+            same_scope(d) && d.get("propertyId").and_then(Value::as_str) == Some("__created")
         })?;
         if let Some(creation) = creation {
             let at = creation.get("_creationTime").and_then(Value::as_f64).unwrap_or(0.0);
-            let later = first(w, &by_row(&row_id)?, Order::Asc, |d| {
-                created_after(d, at) && !batch_is(d, &batch_id) && !batch_is(d, &undo_id)
-            })?;
+            let later =
+                first(w, &by_row(&row_id)?, Order::Asc, |d| created_after(d, at) && !same_scope(d) && !undo_record(d))?;
             if later.is_some() {
                 conflicts += 1;
                 continue;
@@ -2076,6 +2151,12 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             None => None,
         };
         let Some(row) = found else { continue };
+        if scope.is_some()
+            && (row.get("databaseId").and_then(Value::as_str) != Some(database_id.as_str())
+                || row.get("workspaceId") != me.get("workspaceId"))
+        {
+            return Err(fail("conflict", "Import history provenance is invalid"));
+        }
         let archived = truthy(row.get("archived"));
         if property_id == "__created" && !archived && has_later_row_work(w, &row)? {
             conflicts += 1;
@@ -2092,6 +2173,46 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             conflicts += 1;
             continue;
         }
+        // A local history fence identifies only this undo's helper writes. Existing future-dated
+        // history is kept aside too; no timestamp is assumed to prove ownership by itself.
+        let helper_range = Index::get(Table::DatabaseChanges, "by_undoDatabaseId_and_batchId")?
+            .eq("undoDatabaseId", database_id.as_str())
+            .eq("batchId", undo_id.as_str());
+        let helper_fence = if scope.is_some() {
+            let id = change(
+                w,
+                &me,
+                &c_database_id,
+                &row_id,
+                &property_id,
+                c.get("after"),
+                Some(&c_before),
+                &undo_id,
+                &database_id,
+                true,
+            )?;
+            let fence =
+                w.get(Table::DatabaseChanges, &id)?.ok_or_else(|| fail("conflict", "Undo history unavailable"))?;
+            let cursor = helper_range.index().cursor(&fence);
+            let existing = w
+                .walk(&helper_range, Order::Asc, Some(&cursor))?
+                .visible_take(&anyone(), &|_: &Viewer, _: &Doc| true, 501)
+                .into_iter()
+                .map(Visible::into_inner)
+                .collect::<Vec<_>>();
+            if existing.len() > 500 {
+                return Err(fail("conflict", "Choose a new Undo ID for this import"));
+            }
+            Some((
+                cursor,
+                existing
+                    .into_iter()
+                    .filter_map(|d| d.get("_id").and_then(Value::as_str).map(str::to_owned))
+                    .collect::<HashSet<_>>(),
+            ))
+        } else {
+            None
+        };
         match property_id.as_str() {
             "__created" => {
                 if !archived {
@@ -2160,21 +2281,43 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
                         "archived": restored_row.get("archived").cloned().unwrap_or(Value::Null) }),
             )?;
         }
-        let after = c.get("after").cloned();
-        change(
-            w,
-            &me,
-            &c_database_id,
-            &row_id,
-            &property_id,
-            after.as_ref(),
-            Some(&c_before),
-            &undo_id,
-            &database_id,
-            true,
-        )?;
+        if scope.is_none() {
+            change(
+                w,
+                &me,
+                &c_database_id,
+                &row_id,
+                &property_id,
+                c.get("after"),
+                Some(&c_before),
+                &undo_id,
+                &database_id,
+                true,
+            )?;
+        }
         patch(w, Table::DatabaseChanges, str_of(&c, "_id"), json!({ "undoneBy": undo_id }))?;
         refresh_computed(w, std::slice::from_ref(&row_id))?;
+        if let Some((mut cursor, existing)) = helper_fence {
+            loop {
+                let records = w
+                    .walk(&helper_range, Order::Asc, Some(&cursor))?
+                    .visible_take(&anyone(), &|_: &Viewer, _: &Doc| true, 100)
+                    .into_iter()
+                    .map(Visible::into_inner)
+                    .collect::<Vec<_>>();
+                let count = records.len();
+                for record in records {
+                    cursor = helper_range.index().cursor(&record);
+                    let id = str_of(&record, "_id");
+                    if !existing.contains(id) && record.get("undo") != Some(&Value::Bool(true)) {
+                        patch(w, Table::DatabaseChanges, id, json!({"undo":true}))?;
+                    }
+                }
+                if count < 100 {
+                    break;
+                }
+            }
+        }
         restored += 1;
     }
     Ok(json!({

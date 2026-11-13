@@ -295,6 +295,8 @@ export default defineSchema({
     createdBy: v.optional(v.id('members')),
   }).index('by_databaseId', ['databaseId']),
   databaseChanges: defineTable({
+    // Opaque provenance, not a reference to a device-local import job.
+    importGroup: v.optional(v.string()),
     workspaceId: v.id('workspaces'),
     databaseId: v.id('databases'),
     rowId: v.id('databaseRows'),
@@ -354,6 +356,7 @@ export default defineSchema({
   // A CSV or Sheets import that runs on the server (convex/databaseImports.ts). The chunks hold the
   // uploaded rows until the import ends.
   databaseImports: defineTable({
+    importGroup: v.optional(v.string()),
     workspaceId: v.id('workspaces'),
     databaseId: v.id('databases'),
     createdBy: v.id('members'),

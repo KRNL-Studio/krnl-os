@@ -1057,7 +1057,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
             me,
             id,
             &rows,
-            AddRows { key_property, batch_id, template: template.as_deref(), actor_id: None },
+            AddRows { import_group: None, key_property, batch_id, template: template.as_deref(), actor_id: None },
         )?;
         if let Some(parent) = parent {
             for row in added["ids"].as_array().into_iter().flatten() {

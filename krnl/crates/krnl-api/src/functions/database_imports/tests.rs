@@ -995,3 +995,594 @@ fn import_start_prunes_a_carried_template_without_values_and_rolls_back_a_later_
     assert!(t.rows().is_empty());
     assert_eq!(t.count(Table::DatabaseChanges), 0);
 }
+
+#[test]
+fn import_integrity1_shared_batch_preserves_earlier_import_and_ordinary_rows() {
+    let t = ImportWorld::new();
+    let ordinary = t.w.ok(
+        &t.w.owner,
+        "databases:rowsAdd",
+        json!({"databaseId":t.db,"batchId":"batch","rows":[{"title":"Ordinary"}]}),
+    );
+    let first = t.start(1);
+    t.upload(&first, 0, json!([["Earlier import"]]));
+    t.call("run", json!({"importId":first}));
+    t.work(&first);
+    let earlier = t.rows().into_iter().find(|r| r["values"]["title"] == "Earlier import").unwrap();
+    let id = t.start(2);
+    t.upload(&id, 0, json!([["Partial"]]));
+    t.upload(&id, 1, json!([["Unwritten"]]));
+    t.call("run", json!({"importId":id}));
+    for _ in 0..3 {
+        t.step(&id).unwrap();
+    }
+    t.call("cancel", json!({"importId":id}));
+    let undo = t.w.ok(
+        &t.w.owner,
+        "databases:undo",
+        json!({"databaseId":t.db,"batchId":"batch","undoId":"scoped","importId":id}),
+    );
+    eprintln!("integrity1 undo={undo}, rows={:?}, earlier={earlier}", t.rows());
+    assert_eq!(undo["restored"], 1);
+    assert!(t.rows().iter().any(|r| r["_id"] == ordinary["ids"][0]));
+    assert!(t.rows().iter().any(|r| r["_id"] == earlier["_id"]));
+}
+
+#[test]
+fn import_integrity2_legacy_key_alias_refuses_without_changing_either_row() {
+    let mut t = ImportWorld::new();
+    t.db = t.w.ok(&t.w.owner,"databases:create",json!({"workspaceId":t.w.ws,"name":"Alias keys","properties":[{"id":"title","name":"Name","type":"title"},{"id":"key","name":"Key","type":"text"}]})).as_str().unwrap().to_owned();
+    let seeded = t.w.ok(
+        &t.w.owner,
+        "databases:rowsAdd",
+        json!({"databaseId":t.db,"rows":[{"title":"Legacy"},{"title":"Clean"}]}),
+    );
+    t.patch(
+        Table::DatabaseRows,
+        seeded["ids"][0].as_str().unwrap(),
+        json!({"values":{"title":"Legacy","key":"a\u{0}b"}}),
+    );
+    t.patch(Table::DatabaseRows, seeded["ids"][1].as_str().unwrap(), json!({"values":{"title":"Clean","key":"ab"}}));
+    let before = t.rows();
+    let bytes = raw_table_rows(&t, Table::DatabaseRows);
+    let mut a = t.start_args(1);
+    a["keyProperty"] = json!("key");
+    a["columns"] = json!(["title", "key"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Wrong target", "a\u{0}b"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    eprintln!("integrity2 key job={}, exact rows={:?}", t.job(&id), t.rows());
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert_eq!(t.rows(), before);
+    assert_eq!(raw_table_rows(&t, Table::DatabaseRows), bytes);
+}
+
+#[test]
+fn import_integrity2_legacy_person_alias_refuses_wrong_member() {
+    let t = ImportWorld::new();
+    let raw = t.w.add_agent("a\u{0}b");
+    let clean = t.w.add_agent("ab");
+    let bytes = raw_table_rows(&t, Table::Members);
+    let mut a = t.start_args(1);
+    a["columns"] = json!(["title", "person"]);
+    a["newProperties"] = json!([{"id":"person","name":"Person","type":"person"}]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Imported", "a\u{0}b"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    let listed = t.w.ok(&t.w.owner, "members:list", json!({"workspaceId":t.w.ws}));
+    eprintln!("integrity2 public members={listed}");
+    let members = t.w.app.store.read(|r| Ok((r.get(Table::Members, &raw)?, r.get(Table::Members, &clean)?))).unwrap();
+    eprintln!("integrity2 person job={}, rows={:?}, members={members:?}", t.job(&id), t.rows());
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert!(t.rows().is_empty());
+    assert_eq!(raw_table_rows(&t, Table::Members), bytes);
+    assert_eq!(members.0.unwrap().get("name"), Some(&json!("a\u{0}b")));
+    assert_eq!(members.1.unwrap().get("name"), Some(&json!("ab")));
+}
+
+fn removed_mapping_refuses(partial: bool) {
+    let t = ImportWorld::new();
+    let mut a = t.start_args(2);
+    a["columns"] = json!(["title", "deal"]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["First", "10"]]));
+    t.upload(&id, 1, json!([["Second", "20"]]));
+    t.call("run", json!({"importId":id}));
+    if partial {
+        for _ in 0..3 {
+            t.step(&id).unwrap();
+        }
+    }
+    let props: Vec<_> = properties().as_array().unwrap().iter().filter(|p| p["id"] != "deal").cloned().collect();
+    t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":props}));
+    t.work(&id);
+    eprintln!("integrity3 partial={partial} job={}, rows={:?}", t.job(&id), t.rows());
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert_eq!(t.job(&id)["added"], if partial { 1 } else { 0 });
+    assert_eq!(t.rows().len(), usize::from(partial));
+}
+#[test]
+fn import_integrity3_removed_before_check_refuses() {
+    removed_mapping_refuses(false);
+}
+#[test]
+fn import_integrity3_removed_between_writes_refuses() {
+    removed_mapping_refuses(true);
+}
+
+fn finish_records(t: &ImportWorld, batch: &str, columns: Value, records: Value, key: Option<&str>) -> String {
+    let mut a = t.start_args(records.as_array().unwrap().len());
+    a["batchId"] = json!(batch);
+    a["columns"] = columns;
+    if let Some(key) = key {
+        a["keyProperty"] = json!(key);
+    }
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    for (i, chunk) in records.as_array().unwrap().chunks(500).enumerate() {
+        t.upload(&id, i * 500, json!(chunk));
+    }
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    id
+}
+fn scoped_undo(t: &ImportWorld, id: &str, batch: &str, undo: &str, cursor: Option<&str>) -> Value {
+    let mut a = json!({"databaseId":t.db,"batchId":batch,"undoId":undo,"importId":id});
+    if let Some(c) = cursor {
+        a["cursor"] = json!(c);
+    }
+    t.w.ok(&t.w.owner, "databases:undo", a)
+}
+#[test]
+fn import_scope_upsert_never_archives_an_earlier_imports_row() {
+    let t = ImportWorld::new();
+    finish_records(&t, "batch", json!(["title", "deal"]), json!([["Stable", "0"]]), None);
+    let row = t.rows()[0]["_id"].clone();
+    let id = finish_records(&t, "batch", json!(["title", "deal"]), json!([["Stable", "1"]]), Some("title"));
+    assert_eq!(scoped_undo(&t, &id, "batch", "undo", None)["restored"], 1);
+    assert_eq!(t.rows().len(), 1);
+    assert_eq!(t.rows()[0]["_id"], row);
+    assert_eq!(t.rows()[0]["values"]["deal"], 0);
+}
+#[test]
+fn import_scope_same_batch_later_import_and_ordinary_aba_edits_stay_protected() {
+    for later_import in [false, true] {
+        let t = ImportWorld::new();
+        finish_records(&t, "batch", json!(["title", "deal"]), json!([["Stable", "0"]]), None);
+        let row = t.rows()[0]["_id"].clone();
+        let id = finish_records(&t, "batch", json!(["title", "deal"]), json!([["Stable", "1"]]), Some("title"));
+        if later_import {
+            finish_records(&t, "batch", json!(["title", "deal"]), json!([["Stable", "2"]]), Some("title"));
+        } else {
+            t.w.ok(
+                &t.w.owner,
+                "databases:rowsUpdate",
+                json!({"databaseId":t.db,"batchId":"batch","edits":[{"rowId":row,"values":{"deal":2}}]}),
+            );
+        }
+        t.w.ok(
+            &t.w.owner,
+            "databases:rowsUpdate",
+            json!({"databaseId":t.db,"batchId":"batch","edits":[{"rowId":row,"values":{"deal":1}}]}),
+        );
+        let result = scoped_undo(&t, &id, "batch", "undo", None);
+        assert_eq!(result, json!({"restored":0,"conflicts":1,"cursor":null}));
+        assert_eq!(t.rows()[0]["values"]["deal"], 1);
+    }
+}
+#[test]
+fn import_scope_ordinary_writes_during_and_after_import_are_not_owned() {
+    let t = ImportWorld::new();
+    let id = t.start(2);
+    t.upload(&id, 0, json!([["Edited"]]));
+    t.upload(&id, 1, json!([["Plain"]]));
+    t.call("run", json!({"importId":id}));
+    for _ in 0..3 {
+        t.step(&id).unwrap();
+    }
+    let edited = t.rows()[0]["_id"].clone();
+    t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":t.db,"batchId":"batch","rows":[{"title":"During"}]}));
+    t.w.ok(
+        &t.w.owner,
+        "databases:rowsUpdate",
+        json!({"databaseId":t.db,"batchId":"batch","edits":[{"rowId":edited,"values":{"title":"Keep"}}]}),
+    );
+    t.work(&id);
+    t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":t.db,"batchId":"batch","rows":[{"title":"After"}]}));
+    let result = scoped_undo(&t, &id, "batch", "undo", None);
+    assert_eq!(result["restored"], 1);
+    assert_eq!(result["conflicts"], 1);
+    let mut titles: Vec<_> = t.rows().iter().map(|r| r["values"]["title"].as_str().unwrap().to_owned()).collect();
+    titles.sort();
+    assert_eq!(titles, vec!["After", "During", "Keep"]);
+}
+#[test]
+fn import_scope_old_shared_jobs_and_invalid_scope_refuse_without_generic_fallback() {
+    let t = ImportWorld::new();
+    let id = finish_records(&t, "batch", json!(["title"]), json!([["Imported"]]), None);
+    let args = json!({"databaseId":t.db,"batchId":"batch","undoId":"undo","importId":id});
+    t.patch(Table::DatabaseImports, &id, json!({"status":"failed"}));
+    for patch in [json!({"importGroup":null}), json!({"importGroup":"invalid"})] {
+        t.patch(Table::DatabaseImports, &id, patch);
+        assert_eq!(
+            t.w.refused(&t.w.owner, "databases:undo", args.clone()),
+            "This import has no reliable Undo provenance. Use row history instead."
+        );
+        assert_eq!(t.rows().len(), 1);
+    }
+    t.patch(Table::DatabaseImports, &id, json!({"status":"writing"}));
+    assert_eq!(t.w.refused(&t.w.owner, "databases:undo", args.clone()), "Only a finished import can be undone");
+    let mut bad = args.clone();
+    bad["batchId"] = json!("other");
+    assert_eq!(t.w.refused(&t.w.owner, "databases:undo", bad), "The import batch does not match");
+    let other = t.w.ok(&t.w.owner, "databases:create", json!({"workspaceId":t.w.ws,"name":"Other"}));
+    let mut bad = args.clone();
+    bad["databaseId"] = other;
+    assert_eq!(t.w.refused(&t.w.owner, "databases:undo", bad), "No such import");
+    let (peer, _) = t.w.join("Peer");
+    assert_eq!(t.w.refused(&peer, "databases:undo", args.clone()), "No such import");
+    let foreign = person("foreign");
+    t.w.ok(&foreign, "users:ensure", json!({}));
+    assert!(t.w.call(&foreign, "databases:undo", args.clone()).is_err());
+    let mut bad = args;
+    bad["importId"] = json!("malformed");
+    assert!(t.w.call(&t.w.owner, "databases:undo", bad).is_err());
+    // Omitting importId keeps the original batch API, even for old jobs.
+    assert_eq!(
+        t.w.ok(&t.w.owner, "databases:undo", json!({"databaseId":t.db,"batchId":"batch","undoId":"generic"}))
+            ["restored"],
+        1
+    );
+}
+#[test]
+fn import_scope_database_refusals_precede_job_provenance_and_readonly_cannot_undo() {
+    let t = ImportWorld::new();
+    let id = t.start(1);
+    t.patch(Table::DatabaseImports, &id, json!({"importGroup":null}));
+    let args = json!({"databaseId":t.db,"batchId":"batch","undoId":"undo","importId":id});
+    t.patch(Table::Databases, &t.db, json!({"conversion":{"batchId":"convert"}}));
+    assert_eq!(
+        t.w.refused(&t.w.owner, "databases:undo", args.clone()),
+        "A property is being converted. Try again when it finishes."
+    );
+    t.patch(Table::Databases, &t.db, json!({"conversion":null}));
+    let (peer, member) = t.w.join("Readonly");
+    t.patch(Table::DatabaseImports, &id, json!({"createdBy":member}));
+    t.w.app
+        .store
+        .write(|w| {
+            let grant = crate::access::unique(w, Table::Grants, &[("memberId", json!(member))])?.unwrap();
+            w.patch(
+                Table::Grants,
+                str_of(&grant, "_id"),
+                fields(json!({"perms":{"chat":"none","issues":"none","docs":"view","boards":"none","agents":"none"}})),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(t.w.refused(&peer, "databases:undo", args).contains("edit"));
+}
+#[test]
+fn import_scope_pages_retry_and_transaction_rollback_count_only_its_changes() {
+    let t = ImportWorld::new();
+    t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":t.db,"batchId":"batch","rows":[{"title":"Ordinary"}]}));
+    let records: Vec<_> = (0..501).map(|i| json!([format!("Imported {i}")])).collect();
+    let id = finish_records(&t, "batch", json!(["title"]), json!(records), None);
+    let before = t.rows();
+    let count = t.count(Table::DatabaseChanges);
+    t.w.app.store.write(|w|Ok(w.conn().execute_batch("create trigger scoped_undo_fail before update on databaseRows when new.doc ->> '$.archived' = 1 begin select raise(abort,'undo refused');end;")?)).unwrap();
+    assert!(t
+        .w
+        .call(&t.w.owner, "databases:undo", json!({"databaseId":t.db,"batchId":"batch","undoId":"undo","importId":id}))
+        .is_err());
+    assert_eq!(t.rows(), before);
+    assert_eq!(t.count(Table::DatabaseChanges), count);
+    t.w.app.store.write(|w| Ok(w.conn().execute_batch("drop trigger scoped_undo_fail;")?)).unwrap();
+    let first = scoped_undo(&t, &id, "batch", "undo", None);
+    assert_eq!(first["restored"], 500);
+    assert_eq!(first["conflicts"], 0);
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = scoped_undo(&t, &id, "batch", "undo", Some(cursor));
+    assert_eq!(next["restored"], 1);
+    assert_eq!(next["conflicts"], 0);
+    assert_eq!(scoped_undo(&t, &id, "batch", "undo", Some(cursor))["restored"], 0);
+    assert_eq!(t.rows().len(), 1);
+    assert_eq!(t.rows()[0]["values"]["title"], "Ordinary");
+}
+#[test]
+fn import_scope_unrelated_invalid_history_is_skipped_before_validation() {
+    let t = ImportWorld::new();
+    let id = finish_records(&t, "batch", json!(["title"]), json!([["Imported"]]), None);
+    let ordinary = t.w.ok(
+        &t.w.owner,
+        "databases:rowsAdd",
+        json!({"databaseId":t.db,"batchId":"ordinary","rows":[{"title":"Ordinary"}]}),
+    );
+    let row = ordinary["ids"][0].clone();
+    t.w.put(Table::DatabaseChanges,json!({"workspaceId":t.w.ws,"databaseId":t.db,"rowId":row,"propertyId":"missing","before":"invalid","after":"invalid","by":t.w.me,"at":now_ms(),"batchId":"batch","undoDatabaseId":t.db}));
+    assert_eq!(scoped_undo(&t, &id, "batch", "undo", None), json!({"restored":1,"conflicts":0,"cursor":null}));
+}
+#[test]
+fn import_alias_clean_intent_unmapped_text_and_exact_ids_preserve_legacy_data() {
+    let mut t = ImportWorld::new();
+    t.db=t.w.ok(&t.w.owner,"databases:create",json!({"workspaceId":t.w.ws,"name":"Selectors","properties":[{"id":"title","name":"Name","type":"title"},{"id":"key","name":"Key","type":"text"},{"id":"person","name":"Person","type":"person"},{"id":"text","name":"Text","type":"text"}]})).as_str().unwrap().to_owned();
+    let old = t.w.ok(
+        &t.w.owner,
+        "databases:rowsAdd",
+        json!({"databaseId":t.db,"rows":[{"title":"Legacy","key":"a\u{0}b"},{"title":"Clean","key":"ab"}]}),
+    )["ids"][0]
+        .clone();
+    let legacy = t.w.add_agent("a\u{0}b");
+    let clean = t.w.add_agent("ab");
+    let original = t.w.ok(&t.w.owner, "databases:row", json!({"databaseId":t.db,"rowId":old}));
+    let id = finish_records(
+        &t,
+        "clean",
+        json!(["title", "key", "person", "text"]),
+        json!([["Updated", "ab", "AB", "fresh\u{0}text"]]),
+        Some("key"),
+    );
+    assert_eq!(t.job(&id)["updated"], 1);
+    let changed = t.rows().into_iter().find(|r| r["values"]["key"] == "ab").unwrap();
+    assert_eq!(changed["values"]["person"], json!([clean]));
+    assert_eq!(changed["values"]["text"], "freshtext");
+    finish_records(&t, "ids", json!(["title", "person"]), json!([["By ID", legacy]]), None);
+    assert_eq!(t.w.ok(&t.w.owner, "databases:row", json!({"databaseId":t.db,"rowId":old})), original);
+}
+#[test]
+fn import_alias_old_and_malformed_staging_have_explicit_safe_policies() {
+    for source in [None, Some(json!("not JSON")), Some(json!("[[\"Other\"]]"))] {
+        let t = ImportWorld::new();
+        let mut a = t.start_args(1);
+        a["columns"] = json!(["title", "deal"]);
+        a["keyProperty"] = json!("title");
+        let id = t.call("start", a).as_str().unwrap().to_owned();
+        t.upload(&id, 0, json!([["Row", "1"]]));
+        let chunk = t
+            .w
+            .app
+            .store
+            .read(|r| {
+                Ok(take_rows(
+                    r.walk(
+                        &Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", id.as_str()),
+                        Order::Asc,
+                        None,
+                    )?,
+                    1,
+                )[0]
+                .clone())
+            })
+            .unwrap();
+        t.patch(Table::DatabaseImportChunks, str_of(&chunk, "_id"), json!({"sourceRecords":source}));
+        t.call("run", json!({"importId":id}));
+        t.work(&id);
+        assert_eq!(t.job(&id)["status"], "failed");
+        assert!(t.rows().is_empty());
+    }
+    let t = ImportWorld::new();
+    let id = t.start(1);
+    t.upload(&id, 0, json!([["Old text only"]]));
+    let chunk =
+        t.w.app
+            .store
+            .read(|r| {
+                Ok(take_rows(
+                    r.walk(
+                        &Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", id.as_str()),
+                        Order::Asc,
+                        None,
+                    )?,
+                    1,
+                )[0]
+                .clone())
+            })
+            .unwrap();
+    t.patch(Table::DatabaseImportChunks, str_of(&chunk, "_id"), json!({"sourceRecords":null}));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+}
+#[test]
+fn import_mapping_deliberate_skips_and_unrelated_schema_changes_work() {
+    let t = ImportWorld::new();
+    let mut a = t.start_args(1);
+    a["columns"] = json!(["title", null, ""]);
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Keep", "Skipped", "Skipped"]]));
+    let mut props = properties().as_array().unwrap().clone();
+    props.push(json!({"id":"extra","name":"Extra","type":"text"}));
+    t.w.ok(&t.w.owner, "databases:properties", json!({"databaseId":t.db,"properties":props}));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "done");
+    assert_eq!(t.rows()[0]["values"]["title"], "Keep");
+}
+
+#[test]
+fn import_scope_bad_tagged_history_rolls_back_prior_selected_restorations() {
+    let t = ImportWorld::new();
+    let ordinary = t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":t.db,"rows":[{"title":"Ordinary"}]}));
+    let id = t.start(1);
+    t.upload(&id, 0, json!([["Imported"]]));
+    let group =
+        t.w.app
+            .store
+            .read(|r| Ok(r.get(Table::DatabaseImports, &id)?.unwrap().get("importGroup").cloned()))
+            .unwrap()
+            .unwrap();
+    let other = t.w.add_agent("Other");
+    t.w.put(Table::DatabaseChanges,json!({"workspaceId":t.w.ws,"databaseId":t.db,"rowId":ordinary["ids"][0],"propertyId":"missing","before":"bad","after":"bad","by":other,"at":now_ms(),"batchId":"batch","undoDatabaseId":t.db,"importGroup":group}));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    let before = t.rows();
+    let changes = t.count(Table::DatabaseChanges);
+    assert_eq!(
+        t.w.refused(
+            &t.w.owner,
+            "databases:undo",
+            json!({"databaseId":t.db,"batchId":"batch","undoId":"undo","importId":id})
+        ),
+        "Import history provenance is invalid"
+    );
+    assert_eq!(t.rows(), before);
+    assert_eq!(t.count(Table::DatabaseChanges), changes);
+}
+#[test]
+fn import_alias_malformed_writing_evidence_preserves_committed_rows_and_can_be_undone() {
+    let t = ImportWorld::new();
+    let id = t.start(2);
+    t.upload(&id, 0, json!([["First"]]));
+    t.upload(&id, 1, json!([["Second"]]));
+    t.call("run", json!({"importId":id}));
+    for _ in 0..3 {
+        t.step(&id).unwrap();
+    }
+    let before = t.rows();
+    let chunk =
+        t.w.app
+            .store
+            .read(|r| {
+                Ok(take_rows(
+                    r.walk(
+                        &Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?
+                            .eq("importId", id.as_str())
+                            .eq("offset", 1),
+                        Order::Asc,
+                        None,
+                    )?,
+                    1,
+                )[0]
+                .clone())
+            })
+            .unwrap();
+    t.patch(Table::DatabaseImportChunks, str_of(&chunk, "_id"), json!({"sourceRecords":"malformed"}));
+    t.work(&id);
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert_eq!(t.job(&id)["added"], 1);
+    assert_eq!(t.job(&id)["done"], 1);
+    assert_eq!(t.rows(), before);
+    assert_eq!(t.count(Table::DatabaseImportChunks), 0);
+    assert_eq!(scoped_undo(&t, &id, "batch", "undo", None)["restored"], 1);
+    assert!(t.rows().is_empty());
+}
+#[test]
+fn import_alias_evidence_is_private_escaped_bounded_and_access_checks_still_win() {
+    let t = ImportWorld::new();
+    let id = t.start(1);
+    t.upload(&id, 0, json!([["Fresh\u{0}text"]]));
+    assert!(t.job(&id).get("importGroup").is_none());
+    assert!(t.call("latest", json!({"databaseId":t.db})).get("sourceRecords").is_none());
+    let chunk =
+        t.w.app
+            .store
+            .read(|r| {
+                Ok(take_rows(
+                    r.walk(
+                        &Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", id.as_str()),
+                        Order::Asc,
+                        None,
+                    )?,
+                    1,
+                )[0]
+                .clone())
+            })
+            .unwrap();
+    let encoded = chunk.get("sourceRecords").and_then(Value::as_str).unwrap();
+    assert!(!encoded.contains('\0'));
+    assert_eq!(serde_json::from_str::<Value>(encoded).unwrap(), json!([["Fresh\u{0}text"]]));
+    t.patch(Table::DatabaseImportChunks, str_of(&chunk, "_id"), json!({"sourceRecords":"malformed"}));
+    t.call("run", json!({"importId":id}));
+    t.patch(Table::Members, &t.w.me, json!({"removed":true}));
+    assert_eq!(message_of(&t.step(&id).unwrap_err()), "The member who started this import has left the workspace");
+}
+
+fn raw_table_rows(t: &ImportWorld, table: Table) -> Vec<String> {
+    t.w.app
+        .store
+        .read(|r| {
+            let mut q = r.conn().prepare(&format!("select doc from {} order by id", table.name()))?;
+            let rows =
+                q.query_map([], |row| row.get::<_, String>(0))?.collect::<krnl_store::rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+#[test]
+fn import_alias_invalid_rows_keep_the_ordinary_error_report_without_consuming_a_selector() {
+    let t = ImportWorld::new();
+    t.w.ok(&t.w.owner, "databases:rowsAdd", json!({"databaseId":t.db,"rows":[{"title":"a\u{0}b"},{"title":"ab"}]}));
+    let before = raw_table_rows(&t, Table::DatabaseRows);
+    let mut a = t.start_args(1);
+    a["columns"] = json!(["title", "deal"]);
+    a["keyProperty"] = json!("title");
+    let id = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["a\u{0}b", "abc"]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    let job = t.job(&id);
+    assert_eq!(job["status"], "failed");
+    assert_eq!(job["errorCount"], 1);
+    assert_eq!(job["errors"], json!([{"row":2,"message":"Deal value needs a number"}]));
+    assert_eq!(job["added"], 0);
+    assert_eq!(raw_table_rows(&t, Table::DatabaseRows), before);
+}
+
+#[test]
+fn import_alias_person_tokens_cannot_hide_an_added_wrong_member_behind_an_explicit_id() {
+    let mut t = ImportWorld::new();
+    t.db=t.w.ok(&t.w.owner,"databases:create",json!({"workspaceId":t.w.ws,"name":"Person tokens","properties":[{"id":"title","name":"Name","type":"title"},{"id":"person","name":"Person","type":"person"}]})).as_str().unwrap().to_owned();
+    let legacy = t.w.add_agent("a\u{0}b");
+    let clean = t.w.add_agent("ab");
+    let other = t.w.add_agent("cd");
+    t.w.add_agent("\u{0}");
+    let bytes = raw_table_rows(&t, Table::Members);
+    let mut a = t.start_args(1);
+    a["columns"] = json!(["title", "person"]);
+    let id = t.call("start", a.clone()).as_str().unwrap().to_owned();
+    t.upload(&id, 0, json!([["Must refuse", format!("a\u{0}b,{legacy}")]]));
+    t.call("run", json!({"importId":id}));
+    t.work(&id);
+    eprintln!("person token alias: legacy={legacy}, clean={clean}, job={}, rows={:?}", t.job(&id), t.rows());
+    assert_eq!(t.job(&id)["status"], "failed");
+    assert!(t.rows().is_empty());
+    // A legacy member selected by its ID must not block an unrelated fresh NUL name.
+    let fresh = t.call("start", a.clone()).as_str().unwrap().to_owned();
+    t.upload(&fresh, 0, json!([["Allowed", format!("{legacy},c\u{0}d")]]));
+    t.call("run", json!({"importId":fresh}));
+    t.work(&fresh);
+    assert_eq!(t.job(&fresh)["status"], "done");
+    assert_eq!(t.rows()[0]["values"]["person"], json!([legacy, other]));
+    let blank = t.call("start", a.clone()).as_str().unwrap().to_owned();
+    t.upload(&blank, 0, json!([["Fresh blank", ""]]));
+    t.call("run", json!({"importId":blank}));
+    t.work(&blank);
+    assert_eq!(t.job(&blank)["status"], "done");
+    let old = t.call("start", a).as_str().unwrap().to_owned();
+    t.upload(&old, 0, json!([["Lost source", "\u{0}"]]));
+    let chunk = t
+        .w
+        .app
+        .store
+        .read(|r| {
+            Ok(take_rows(
+                r.walk(
+                    &Index::get(Table::DatabaseImportChunks, "by_importId_and_offset")?.eq("importId", old.as_str()),
+                    Order::Asc,
+                    None,
+                )?,
+                1,
+            )[0]
+            .clone())
+        })
+        .unwrap();
+    t.patch(Table::DatabaseImportChunks, str_of(&chunk, "_id"), json!({"sourceRecords":null}));
+    t.call("run", json!({"importId":old}));
+    t.work(&old);
+    assert_eq!(t.job(&old)["status"], "failed");
+    assert!(t.job(&old)["message"].as_str().unwrap().contains("provenance is unavailable"));
+    assert_eq!(t.rows().len(), 2);
+    assert_eq!(raw_table_rows(&t, Table::Members), bytes);
+}

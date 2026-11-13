@@ -739,12 +739,12 @@ export function DatabaseView({
       toast.error(errorText(e));
     }
   };
-  const undoBatch = async (batchId: string) => {
+  const undoBatch = async (batchId: string, importId?: Id<'databaseImports'>) => {
     let cursor: string | undefined;
     const undoId = crypto.randomUUID();
     let conflicts = 0;
     do {
-      const result = await undo({ databaseId, batchId, undoId, cursor });
+      const result = await undo({ databaseId, batchId, undoId, cursor, ...(importId ? { importId } : {}) });
       cursor = result.cursor ?? undefined;
       conflicts += result.conflicts;
     } while (cursor);

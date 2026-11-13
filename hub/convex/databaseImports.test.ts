@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { readCsv } from '../shared/databaseCsv';
@@ -280,4 +280,300 @@ test('cleanup persists, recovers an expired hosted mutation lease and leaves ano
   } finally {
     await sql.end();
   }
+});
+
+
+test.each([false, true])('integrity3 removed mapped property refuses, partial=%s', async (partial) => {
+  const w = await world();
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId: w.databaseId,
+    batchId: 'lost-map',
+    total: 2,
+    columns: ['title', 'deal'],
+    newProperties: [],
+  });
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['First', '10']] });
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Second', '20']] });
+  // Manual committed process transactions avoid racing the automatically scheduled worker.
+  await w.t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  if (partial) for (let i = 0; i < 3; i++) await w.t.mutation(internal.databaseImports.process, { importId });
+  await w.owner.mutation(api.databases.properties, {
+    databaseId: w.databaseId,
+    properties: properties.filter((p) => p.id !== 'deal'),
+  });
+  await w.t.action(internal.databaseImports.work, { importId });
+  const job = await w.owner.query(api.databaseImports.get, { importId });
+  const rows = (await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: { limit: 500 } })).rows;
+  console.log('integrity3', JSON.stringify({ partial, job, rows }));
+  expect(job).toMatchObject({ status: 'failed', added: partial ? 1 : 0, done: partial ? 1 : 0 });
+  expect(rows.map((r: any) => r.values.title)).toEqual(partial ? ['First'] : []);
+});
+
+async function finishedRecords(
+  w: World,
+  batchId: string,
+  records: string[][],
+  columns = ['title', 'deal'],
+  keyProperty?: string,
+) {
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId: w.databaseId,
+    batchId,
+    total: records.length,
+    columns,
+    newProperties: [],
+    ...(keyProperty ? { keyProperty } : {}),
+  });
+  for (let offset = 0; offset < records.length; offset += 500)
+    await w.owner.mutation(api.databaseImports.addChunk, {
+      importId,
+      offset,
+      records: records.slice(offset, offset + 500),
+    });
+  await w.owner.mutation(api.databaseImports.run, { importId });
+  await w.t.finishAllScheduledFunctions(() => {});
+  expect(await w.owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'done' });
+  return importId;
+}
+test('scoped Undo restores only the later upsert and never archives the earlier import row', async () => {
+  const w = await world();
+  await finishedRecords(w, 'shared', [['Stable', '0']]);
+  const id = await finishedRecords(w, 'shared', [['Stable', '1']], ['title', 'deal'], 'title');
+  const undone = await w.owner.mutation(api.databases.undo, {
+    databaseId: w.databaseId,
+    batchId: 'shared',
+    undoId: 'undo',
+    importId: id,
+  });
+  expect(undone).toMatchObject({ restored: 1, conflicts: 0 });
+  const rows = (await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).rows;
+  expect(rows).toHaveLength(1);
+  expect(rows[0].values.deal).toBe(0);
+});
+test.each([false, true])(
+  'scoped Undo protects same-batch later ordinary/import ABA work, import=%s',
+  async (laterImport) => {
+    const w = await world();
+    await finishedRecords(w, 'shared', [['Stable', '0']]);
+    const id = await finishedRecords(w, 'shared', [['Stable', '1']], ['title', 'deal'], 'title');
+    const row = (await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).rows[0];
+    if (laterImport) await finishedRecords(w, 'shared', [['Stable', '2']], ['title', 'deal'], 'title');
+    else
+      await w.owner.mutation(api.databases.rowsUpdate, {
+        databaseId: w.databaseId,
+        batchId: 'shared',
+        edits: [{ rowId: row._id as Id<'databaseRows'>, values: { deal: 2 } }],
+      });
+    await w.owner.mutation(api.databases.rowsUpdate, {
+      databaseId: w.databaseId,
+      batchId: 'shared',
+      edits: [{ rowId: row._id as Id<'databaseRows'>, values: { deal: 1 } }],
+    });
+    expect(
+      await w.owner.mutation(api.databases.undo, {
+        databaseId: w.databaseId,
+        batchId: 'shared',
+        undoId: 'undo',
+        importId: id,
+      }),
+    ).toMatchObject({ restored: 0, conflicts: 1 });
+    expect(
+      (await w.owner.query(api.databases.row, { databaseId: w.databaseId, rowId: row._id as Id<'databaseRows'> }))!
+        .values.deal,
+    ).toBe(1);
+  },
+);
+test('scoped Undo refuses old persisted shared jobs and malformed provenance without broad fallback', async () => {
+  const w = await world();
+  const importId = await finishedRecords(w, 'shared', [['Imported']]);
+  await w.owner.mutation(api.databases.rowsAdd, {
+    databaseId: w.databaseId,
+    batchId: 'shared',
+    rows: [{ title: 'Ordinary' }],
+  });
+  const args = { databaseId: w.databaseId, batchId: 'shared', undoId: 'undo', importId };
+  for (const importGroup of [undefined, 'invalid']) {
+    await w.t.run((ctx) => ctx.db.patch('databaseImports', importId, { importGroup }));
+    await expect(w.owner.mutation(api.databases.undo, args)).rejects.toThrow(/no reliable Undo provenance/);
+    expect(await titles(w.owner, w.databaseId)).toEqual(['Imported', 'Ordinary']);
+  }
+  await w.t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'writing' }));
+  await expect(w.owner.mutation(api.databases.undo, args)).rejects.toThrow(/Only a finished import/);
+  await expect(w.owner.mutation(api.databases.undo, { ...args, batchId: 'other' })).rejects.toThrow(
+    /batch does not match/,
+  );
+  const other = await w.owner.mutation(api.databases.create, { workspaceId: w.workspaceId, name: 'Other' });
+  await expect(w.owner.mutation(api.databases.undo, { ...args, databaseId: other })).rejects.toThrow(/No such import/);
+  const peer = await signIn(w.t, 'Peer');
+  const code = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.workspaceId });
+  await peer.mutation(api.rooms.enter, { code: code.display });
+  await expect(peer.mutation(api.databases.undo, args)).rejects.toThrow(/No such import/);
+  const stranger = await signIn(w.t, 'Stranger');
+  await expect(stranger.mutation(api.databases.undo, args)).rejects.toThrow();
+  await expect(
+    w.owner.mutation(api.databases.undo, { ...args, importId: 'invalid' as Id<'databaseImports'> }),
+  ).rejects.toThrow();
+  await w.owner.mutation(api.databases.undo, { databaseId: w.databaseId, batchId: 'shared', undoId: 'generic' });
+  expect(await titles(w.owner, w.databaseId)).toEqual([]);
+});
+test('database access and conversion refuse before import provenance; readonly cannot undo', async () => {
+  const w = await world();
+  const importId = await finishedRecords(w, 'batch', [['Row']]);
+  const args = { databaseId: w.databaseId, batchId: 'batch', undoId: 'undo', importId };
+  await w.t.run((ctx) => ctx.db.patch('databaseImports', importId, { importGroup: undefined }));
+  await w.t.run((ctx) =>
+    ctx.db.patch('databases', w.databaseId, {
+      conversion: {
+        batchId: 'convert',
+        propertyId: 'deal',
+        cursor: null,
+        target: { id: 'deal', name: 'Deal', type: 'number' },
+      },
+    }),
+  );
+  await expect(w.owner.mutation(api.databases.undo, args)).rejects.toThrow(/being converted/);
+  await w.t.run((ctx) => ctx.db.patch('databases', w.databaseId, { conversion: undefined }));
+  const peer = await signIn(w.t, 'Reader');
+  const code = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.workspaceId });
+  await peer.mutation(api.rooms.enter, { code: code.display });
+  await w.t.run(async (ctx) => {
+    const members = await ctx.db.query('members').collect();
+    const member = members.find((m: any) => m.name === 'Reader');
+    if (!member) throw new Error('Expected the reader membership');
+    await ctx.db.patch('databaseImports', importId, { createdBy: member._id });
+    const grant = await ctx.db
+      .query('grants')
+      .filter((q: any) => q.eq(q.field('memberId'), member._id))
+      .first();
+    if (!grant) throw new Error('Expected the reader grant');
+    await ctx.db.patch('grants', grant._id, { perms: { ...grant.perms, docs: 'view' } });
+  });
+  await expect(peer.mutation(api.databases.undo, args)).rejects.toThrow(/edit/);
+});
+test('scoped Undo cursor pages and retries count only tagged changes in a shared batch', async () => {
+  const w = await world();
+  await w.owner.mutation(api.databases.rowsAdd, {
+    databaseId: w.databaseId,
+    batchId: 'shared',
+    rows: [{ title: 'Ordinary' }],
+  });
+  const importId = await finishedRecords(
+    w,
+    'shared',
+    Array.from({ length: 501 }, (_, i) => [`Imported ${i}`]),
+    ['title'],
+  );
+  const args = { databaseId: w.databaseId, batchId: 'shared', undoId: 'undo', importId };
+  const first = await w.owner.mutation(api.databases.undo, args);
+  expect(first).toMatchObject({ restored: 500, conflicts: 0 });
+  expect(first.cursor).toBeTruthy();
+  if (!first.cursor) throw new Error('Expected the next scoped Undo page');
+  expect(await w.owner.mutation(api.databases.undo, { ...args, cursor: first.cursor })).toMatchObject({
+    restored: 1,
+    conflicts: 0,
+  });
+  expect(await w.owner.mutation(api.databases.undo, { ...args, cursor: first.cursor })).toMatchObject({
+    restored: 0,
+    conflicts: 0,
+  });
+  expect(await titles(w.owner, w.databaseId)).toEqual(['Ordinary']);
+}, 120_000);
+test('scoped Undo ignores unrelated invalid history before validating or counting it', async () => {
+  const w = await world();
+  const importId = await finishedRecords(w, 'shared', [['Imported']]);
+  const ordinary = await w.owner.mutation(api.databases.rowsAdd, {
+    databaseId: w.databaseId,
+    batchId: 'ordinary',
+    rows: [{ title: 'Ordinary' }],
+  });
+  const job = await w.owner.query(api.databaseImports.get, { importId });
+  await w.t.run((ctx) =>
+    ctx.db.insert('databaseChanges', {
+      workspaceId: w.workspaceId,
+      databaseId: w.databaseId,
+      rowId: ordinary.ids[0],
+      propertyId: 'missing',
+      before: 'invalid',
+      after: 'invalid',
+      by: job.createdBy,
+      at: Date.now(),
+      batchId: 'shared',
+      undoDatabaseId: w.databaseId,
+    }),
+  );
+  expect(
+    await w.owner.mutation(api.databases.undo, {
+      databaseId: w.databaseId,
+      batchId: 'shared',
+      undoId: 'undo',
+      importId,
+    }),
+  ).toMatchObject({ restored: 1, conflicts: 0 });
+  expect(await titles(w.owner, w.databaseId)).toEqual(['Ordinary']);
+});
+test('explicit null and empty skips survive an unrelated schema change', async () => {
+  const w = await world();
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId: w.databaseId,
+    batchId: 'skip',
+    total: 1,
+    columns: ['title', null, ''],
+    newProperties: [],
+  });
+  await w.owner.mutation(api.databaseImports.addChunk, {
+    importId,
+    offset: 0,
+    records: [['Keep', 'Ignored', 'Ignored']],
+  });
+  await w.owner.mutation(api.databases.properties, {
+    databaseId: w.databaseId,
+    properties: [...properties, { id: 'extra', name: 'Extra', type: 'text' }],
+  });
+  await w.owner.mutation(api.databaseImports.run, { importId });
+  await w.t.finishAllScheduledFunctions(() => {});
+  expect(await w.owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'done', added: 1 });
+});
+
+test('bad tagged history refuses atomically after an eligible source change; public jobs hide internal provenance', async () => {
+  const w = await world();
+  const ordinary = await w.owner.mutation(api.databases.rowsAdd, {
+    databaseId: w.databaseId,
+    rows: [{ title: 'Ordinary' }],
+  });
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId: w.databaseId,
+    batchId: 'batch',
+    total: 1,
+    columns: ['title'],
+    newProperties: [],
+  });
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Imported']] });
+  const job = await w.owner.query(api.databaseImports.get, { importId });
+  expect(job.importGroup).toBeUndefined();
+  expect((await w.owner.query(api.databaseImports.latest, { databaseId: w.databaseId }))?.importGroup).toBeUndefined();
+  const foreignWorkspace = await w.owner.mutation(api.workspaces.create, { name: 'Other history owner' });
+  await w.t.run(async (ctx) => {
+    const stored = await ctx.db.get('databaseImports', importId);
+    if (!stored) throw new Error('Expected the staged import');
+    await ctx.db.insert('databaseChanges', {
+      workspaceId: foreignWorkspace,
+      databaseId: w.databaseId,
+      rowId: ordinary.ids[0],
+      propertyId: 'missing',
+      before: 'bad',
+      after: 'bad',
+      by: job.createdBy,
+      at: Date.now(),
+      batchId: 'batch',
+      undoDatabaseId: w.databaseId,
+      importGroup: stored.importGroup,
+    });
+  });
+  await w.owner.mutation(api.databaseImports.run, { importId });
+  await w.t.finishAllScheduledFunctions(() => {});
+  const before = await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} });
+  await expect(
+    w.owner.mutation(api.databases.undo, { databaseId: w.databaseId, batchId: 'batch', undoId: 'undo', importId }),
+  ).rejects.toThrow(/history provenance is invalid/);
+  expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
 });

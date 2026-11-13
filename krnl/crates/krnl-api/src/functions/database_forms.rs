@@ -549,7 +549,13 @@ pub(crate) fn submit(ctx: &Ctx, w: &Write, token: &str, answers: &Value, now: f6
         &publisher,
         database_id,
         &json!([row]),
-        AddRows { key_property: None, batch_id: None, template: None, actor_id: Some(actor_id.clone()) },
+        AddRows {
+            import_group: None,
+            key_property: None,
+            batch_id: None,
+            template: None,
+            actor_id: Some(actor_id.clone()),
+        },
     )?;
     let row_id = result["ids"][0].as_str().unwrap_or_default();
     let page_id = ensure_page_for(ctx, w, &publisher, database_id, row_id)?;

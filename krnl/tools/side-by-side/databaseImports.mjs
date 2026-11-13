@@ -9,7 +9,9 @@
    cleanup past 101 chunks need controlled storage/time and are covered in local regression tests.
    Native interrupted-worker recovery differs from hosted restart recovery and is tested by reopening
    the native store, not by this harness. Failed-import Undo needs separate visible UI verification.
-   Fresh NUL record/key storage is exercised below through the public upload and worker paths.
+   Fresh NUL record/key storage, shared-batch scoped Undo and mapped-property removal before checking
+   are exercised below through public calls. Between-commit removal and native legacy collisions need
+   the controlled regression fixtures; hosted JSONB cannot carry raw legacy NUL names/keys.
    Non-BMP character limits use direct Rust calls
    so HTTP byte limits do not intercept them. No sleeps or direct internal calls here. */
 import { by, jobs, m, mayFail, missing, q, signIn } from './lib.mjs';
@@ -107,4 +109,36 @@ export default [
   own(q('databaseImports:get', (s) => ({ importId: s.importDb }))),
   own(q('databaseImports:latest', (s) => ({ databaseId: s.importDb, extra: 1 }))),
   own(m('databaseImports:cancel', (s) => ({ importId: s.importJob, extra: 1 }))),
+
+  // A completed import and ordinary writes may reuse the same caller-supplied batch.
+  mayFail(start({ total: 1, columns: ['title'], batchId: 'shared-scope' }, 'sharedComplete')),
+  own(m('databaseImports:addChunk', (s) => ({ importId: s.sharedComplete, offset: 0, records: [['Earlier shared import']] }))),
+  own(m('databaseImports:run', (s) => ({ importId: s.sharedComplete }))), jobs(),
+  own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', rows: [
+    { title: 'Ordinary shared row' }, { title: 'Scope duplicate' }, { title: 'Scope duplicate' },
+  ] }))),
+  mayFail(start({ total: 2, columns: ['title', 'number'], keyProperty: 'title', batchId: 'shared-scope' }, 'sharedFailed')),
+  own(m('databaseImports:addChunk', (s) => ({ importId: s.sharedFailed, offset: 0, records: [['Partial shared import', '1']] }))),
+  own(m('databaseImports:addChunk', (s) => ({ importId: s.sharedFailed, offset: 1, records: [['Scope duplicate', '2']] }))),
+  own(m('databaseImports:run', (s) => ({ importId: s.sharedFailed }))), jobs(),
+  own(q('databaseImports:get', (s) => ({ importId: s.sharedFailed }))),
+  other(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'foreign-scope', importId: s.sharedFailed }))),
+  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'wrong-scope', undoId: 'wrong-scope', importId: s.sharedFailed }))),
+  // Scoped Undo refuses identities already used by ordinary work or by the source batch.
+  ...['', 'shared-scope', 'clean-key'].map((undoId) => own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId, importId: s.sharedFailed })))),
+  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'undo-shared-import', importId: s.sharedFailed }))),
+  own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
+  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'retry-shared-import', importId: s.sharedFailed }))),
+  // The ordinary API retains its established batch grouping after the scoped action.
+  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'generic-shared' }))),
+  own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
+  own(m('databases:create', (s) => ({ workspaceId: s.importWs, name: 'Removed mapping', properties: [
+    { id: 'title', name: 'Name', type: 'title' }, { id: 'note', name: 'Note', type: 'text' },
+  ] }), 'mappingDb')),
+  own(m('databaseImports:start', (s) => ({ databaseId: s.mappingDb, batchId: 'lost-mapping', total: 1, columns: ['title', 'note'], newProperties: [] }), 'mappingJob')),
+  own(m('databaseImports:addChunk', (s) => ({ importId: s.mappingJob, offset: 0, records: [['Lost column', 'Do not omit']] }))),
+  own(m('databases:properties', (s) => ({ databaseId: s.mappingDb, properties: [{ id: 'title', name: 'Name', type: 'title' }] }))),
+  own(m('databaseImports:run', (s) => ({ importId: s.mappingJob }))), jobs(),
+  own(q('databaseImports:get', (s) => ({ importId: s.mappingJob }))),
+  own(q('databases:view', (s) => ({ databaseId: s.mappingDb, request: {} }))),
 ];

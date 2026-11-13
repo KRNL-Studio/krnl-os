@@ -879,3 +879,338 @@ test('concurrent file uploads to one row both survive, and a file from another r
     await sql.end();
   }
 });
+
+
+async function scopedImport(
+  w: Awaited<ReturnType<typeof fixture>>,
+  databaseId: Id<'databases'>,
+  records: string[][],
+  columns: string[],
+  keyProperty?: string,
+) {
+  const importId = await w.owner.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId: 'shared-import',
+    total: records.length,
+    columns,
+    newProperties: [],
+    ...(keyProperty ? { keyProperty } : {}),
+  });
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records });
+  await w.owner.mutation(api.databaseImports.run, { importId });
+  await w.t.finishAllScheduledFunctions(() => {});
+  expect(await w.owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'done' });
+  return importId;
+}
+test('scoped import Undo restores reciprocal relations and row pages without tagging derived history', async () => {
+  const w = await fixture();
+  const { owner, databaseId, workspaceId } = w;
+  const target = await owner.mutation(api.databases.create, { workspaceId, name: 'Targets' });
+  const targets = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: target,
+    rows: [{ title: 'Acme' }, { title: 'Bee' }],
+  });
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'company', name: 'Company', type: 'relation', settings: { relation: { databaseId: target } } },
+    ],
+  });
+  const paired = (await owner.query(api.databases.get, { databaseId })).database.properties.find(
+    (p) => p.id === 'company',
+  )!.settings!.relation!.pairedPropertyId!;
+  await scopedImport(w, databaseId, [['Earlier', 'Bee']], ['title', 'company']);
+  const importId = await scopedImport(w, databaseId, [['Later', 'Acme']], ['title', 'company']);
+  const rows = (await owner.query(api.databases.view, { databaseId, request: {} })).rows;
+  const earlier = rows.find((r) => r.values.title === 'Earlier')!;
+  const later = rows.find((r) => r.values.title === 'Later')!;
+  const pageId = await owner.mutation(api.databases.ensurePage, { databaseId, rowId: later._id as Id<'databaseRows'> });
+  const group = await w.t.run(async (ctx) => (await ctx.db.get('databaseImports', importId))!.importGroup);
+  const history = await owner.query(api.databases.history, { databaseId, rowId: later._id as Id<'databaseRows'> });
+  expect(history.page.filter((c: any) => c.importGroup === group)).toHaveLength(1);
+  const derived = await owner.query(api.databases.history, { databaseId: target, rowId: targets.ids[0] });
+  expect(derived.page.some((c: any) => c.derived)).toBe(true);
+  expect(derived.page.every((c: any) => c.importGroup === undefined)).toBe(true);
+  expect(
+    await owner.mutation(api.databases.undo, { databaseId, batchId: 'shared-import', undoId: 'undo', importId }),
+  ).toMatchObject({ restored: 1, conflicts: 0 });
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).rows.map((r) => r._id)).toEqual([
+    earlier._id,
+  ]);
+  expect(await w.t.run((ctx) => ctx.db.get('docs', pageId))).toMatchObject({ archived: true });
+  expect((await owner.query(api.databases.row, { databaseId: target, rowId: targets.ids[0] }))!.values[paired]).toEqual(
+    [],
+  );
+  expect((await owner.query(api.databases.row, { databaseId: target, rowId: targets.ids[1] }))!.values[paired]).toEqual(
+    [earlier._id],
+  );
+});
+test('scoped import upsert Undo refreshes stored related rollups and preserves the existing row', async () => {
+  const w = await fixture();
+  const { owner, databaseId, workspaceId } = w;
+  const invoices = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      { title: 'One', amount: 2 },
+      { title: 'Two', amount: 4 },
+    ],
+  });
+  const company = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Companies',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'invoices', name: 'Invoices', type: 'relation', settings: { relation: { databaseId } } },
+      {
+        id: 'total',
+        name: 'Total',
+        type: 'rollup',
+        settings: { rollup: { relationId: 'invoices', propertyId: 'amount', operation: 'sum' } },
+      },
+    ],
+  });
+  const row = (
+    await owner.mutation(api.databases.rowsAdd, {
+      databaseId: company,
+      rows: [{ title: 'Acme', invoices: invoices.ids }],
+    })
+  ).ids[0];
+  await owner.mutation(api.databases.saveView, {
+    databaseId: company,
+    name: 'Totals',
+    type: 'table',
+    config: { sorts: [{ propertyId: 'total', direction: 'desc' }] },
+  });
+  const total = () => w.t.run(async (ctx) => (await ctx.db.get('databaseRows', row))!.values.total);
+  expect(await total()).toBe(6);
+  const importId = await scopedImport(w, databaseId, [['One', '10']], ['title', 'amount'], 'title');
+  expect(await total()).toBe(14);
+  expect(
+    await owner.mutation(api.databases.undo, { databaseId, batchId: 'shared-import', undoId: 'undo', importId }),
+  ).toMatchObject({ restored: 1, conflicts: 0 });
+  expect(await total()).toBe(6);
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).rows).toHaveLength(2);
+});
+
+async function derivedImportFixture(self: boolean) {
+  const w = await fixture();
+  const target = self
+    ? w.databaseId
+    : await w.owner.mutation(api.databases.create, { workspaceId: w.workspaceId, name: 'Targets' });
+  await w.owner.mutation(api.databases.properties, {
+    databaseId: w.databaseId,
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'company', name: 'Company', type: 'relation', settings: { relation: { databaseId: target } } },
+    ],
+  });
+  const ordinary = (
+    await w.owner.mutation(api.databases.rowsAdd, { databaseId: w.databaseId, rows: [{ title: 'Ordinary' }] })
+  ).ids[0];
+  const importId = await scopedImport(w, target, [['Candidate']], ['title']);
+  const candidate = (await w.owner.query(api.databases.view, { databaseId: target, request: {} })).rows.find(
+    (r) => r.values.title === 'Candidate',
+  )!._id as Id<'databaseRows'>;
+  return { ...w, target, ordinary, importId, candidate };
+}
+test.each([false, true])(
+  'scoped Undo refuses identities that would hide later self-relation work, import=%s',
+  async (laterImport) => {
+    const w = await derivedImportFixture(true);
+    let undoId = 'used-undo';
+    if (laterImport) {
+      await scopedImport(w, w.databaseId, [['Later import', 'Candidate']], ['title', 'company']);
+      undoId = 'shared-import';
+    } else
+      await w.owner.mutation(api.databases.rowsUpdate, {
+        databaseId: w.databaseId,
+        batchId: undoId,
+        edits: [{ rowId: w.ordinary, values: { company: [w.candidate] } }],
+      });
+    const args = { databaseId: w.databaseId, batchId: 'shared-import', importId: w.importId, undoId };
+    const before = await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} });
+    await expect(w.owner.mutation(api.databases.undo, args)).rejects.toThrow(/Choose a new Undo ID/);
+    expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
+    expect(await w.owner.mutation(api.databases.undo, { ...args, undoId: 'fresh-undo' })).toMatchObject({
+      restored: 0,
+      conflicts: 1,
+    });
+    expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
+  },
+);
+test('scoped Undo counts foreign derived work even when it uses the Undo ID', async () => {
+  const w = await derivedImportFixture(false);
+  await w.owner.mutation(api.databases.rowsUpdate, {
+    databaseId: w.databaseId,
+    batchId: 'used-undo',
+    edits: [{ rowId: w.ordinary, values: { company: [w.candidate] } }],
+  });
+  const before = await w.owner.query(api.databases.view, { databaseId: w.target, request: {} });
+  expect(
+    await w.owner.mutation(api.databases.undo, {
+      databaseId: w.target,
+      batchId: 'shared-import',
+      importId: w.importId,
+      undoId: 'used-undo',
+    }),
+  ).toMatchObject({ restored: 0, conflicts: 1 });
+  expect(await w.owner.query(api.databases.view, { databaseId: w.target, request: {} })).toEqual(before);
+});
+
+test('scoped relation Undo continues across history pages and preserves existing future history', async () => {
+  const w = await fixture();
+  const { owner, databaseId } = w;
+  const targets = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Acme' }, { title: 'Bee' }],
+  });
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'company', name: 'Company', type: 'relation', settings: { relation: { databaseId } } },
+    ],
+  });
+  const paired = (await owner.query(api.databases.get, { databaseId })).database.properties.find(
+    (p) => p.id === 'company',
+  )!.settings!.relation!.pairedPropertyId!;
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    batchId: 'shared-import',
+    rows: Array.from({ length: 500 }, (_, i) => ({ title: `Ordinary ${i}` })),
+  });
+  const importId = await scopedImport(w, databaseId, [['Imported', 'Acme']], ['title', 'company']);
+  const preserved = await w.t.run(async (ctx) => {
+    const db = (await ctx.db.get('databases', databaseId))!;
+    return await ctx.db.insert('databaseChanges', {
+      workspaceId: w.workspaceId,
+      databaseId,
+      undoDatabaseId: databaseId,
+      rowId: targets.ids[1],
+      propertyId: paired,
+      before: [],
+      after: [],
+      by: db.createdBy,
+      at: Date.now(),
+      batchId: 'helper-undo',
+      derived: true,
+    });
+  });
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL!, { onnotice: () => {} });
+  try {
+    await sql`update ${sql(w.t.schema)}.documents set creation_time=${Date.now() + 1_000_000} where id=${preserved}`;
+  } finally {
+    await sql.end();
+  }
+  const original = await w.t.run((ctx) => ctx.db.get('databaseChanges', preserved));
+  const first = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: 'shared-import',
+    undoId: 'helper-undo',
+    importId,
+  });
+  expect(first).toMatchObject({ restored: 1, conflicts: 0 });
+  expect(first.cursor).toEqual(expect.any(String));
+  expect(
+    await owner.mutation(api.databases.undo, {
+      databaseId,
+      batchId: 'shared-import',
+      undoId: 'helper-undo',
+      importId,
+      cursor: first.cursor!,
+    }),
+  ).toEqual({ restored: 0, conflicts: 0, cursor: null });
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).total).toBe(502);
+  expect(await w.t.run((ctx) => ctx.db.get('databaseChanges', preserved))).toEqual(original);
+  const history = await owner.query(api.databases.history, { databaseId, rowId: targets.ids[0] });
+  expect(
+    history.page
+      .filter((c: any) => c.batchId === 'helper-undo')
+      .every((c: any) => c.undo && c.importGroup === undefined),
+  ).toBe(true);
+  expect((await owner.query(api.databases.row, { databaseId, rowId: targets.ids[0] }))!.values[paired]).toEqual([]);
+}, 120_000);
+
+test('scoped Undo protects persisted derived ABA even without its original source history', async () => {
+  const w = await derivedImportFixture(true);
+  for (const company of [[w.candidate], []])
+    await w.owner.mutation(api.databases.rowsUpdate, {
+      databaseId: w.databaseId,
+      batchId: 'orphan-derived',
+      edits: [{ rowId: w.ordinary, values: { company } }],
+    });
+  const history = await w.owner.query(api.databases.history, { databaseId: w.databaseId, rowId: w.ordinary });
+  const sources = history.page.filter((c: any) => c.batchId === 'orphan-derived' && !c.derived);
+  expect(sources).toHaveLength(2);
+  // Persisted derived history must stand on its own; it cannot rely on a primary still being present.
+  await w.t.run(async (ctx) => {
+    for (const c of sources) await ctx.db.delete('databaseChanges', c._id);
+  });
+  const before = await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} });
+  const result = await w.owner.mutation(api.databases.undo, {
+    databaseId: w.databaseId,
+    batchId: 'shared-import',
+    importId: w.importId,
+    undoId: 'orphan-derived',
+  });
+  console.log(
+    'persisted derived ABA',
+    JSON.stringify({
+      result,
+      remaining: (await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).rows.map(
+        (r) => r.values.title,
+      ),
+    }),
+  );
+  expect(result).toEqual({ restored: 0, conflicts: 1, cursor: null });
+  expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
+});
+
+test('scoped Undo refuses a tagged history reference to another workspace row', async () => {
+  const w = await fixture();
+  const importId = await scopedImport(w, w.databaseId, [['Scoped']], ['title']);
+  const foreign = await signIn(w.t, 'Foreignowner');
+  const workspaceId = await foreign.mutation(api.workspaces.create, { name: 'Foreign workspace' });
+  const databaseId = await foreign.mutation(api.databases.create, { workspaceId, name: 'Foreign rows' });
+  const rowId = (await foreign.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Foreign' }] })).ids[0];
+  const beforeForeign = await foreign.query(api.databases.row, { databaseId, rowId });
+  const before = await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} });
+  await w.t.run(async (ctx) => {
+    const job = await ctx.db.get('databaseImports', importId);
+    if (!job?.importGroup) throw Error('Missing fixture job provenance');
+    await ctx.db.insert('databaseChanges', {
+      workspaceId: w.workspaceId,
+      databaseId: w.databaseId,
+      rowId,
+      propertyId: 'title',
+      before: 'Changed',
+      after: 'Foreign',
+      by: job.createdBy,
+      at: Date.now(),
+      batchId: 'shared-import',
+      undoDatabaseId: w.databaseId,
+      importGroup: job.importGroup,
+    });
+  });
+  let error: unknown;
+  let result: unknown;
+  try {
+    result = await w.owner.mutation(api.databases.undo, {
+      databaseId: w.databaseId,
+      batchId: 'shared-import',
+      undoId: 'foreign-ref-undo',
+      importId,
+    });
+  } catch (e) {
+    error = e;
+  }
+  const afterForeign = await foreign.query(api.databases.row, { databaseId, rowId });
+  console.log(
+    'tagged foreign row reference',
+    JSON.stringify({ result, error: String(error), beforeForeign, afterForeign }),
+  );
+  expect(String(error)).toContain('Import history provenance is invalid');
+  expect(afterForeign).toEqual(beforeForeign);
+  expect(await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: {} })).toEqual(before);
+});

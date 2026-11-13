@@ -2,7 +2,7 @@ import { createElement, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { getFunctionName, type FunctionReference } from 'convex/server';
-import type { Doc } from '../../convex/_generated/dataModel';
+import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { api, internal } from '../../convex/_generated/api';
 import { setup, signIn } from '../../tests/setup';
 import { toast } from 'sonner';
@@ -142,7 +142,7 @@ function renderView(data: DatabaseData) {
 function render(
   job: Doc<'databaseImports'>,
   editable: boolean,
-  undoImport: (batch: string) => Promise<void> = vi.fn(),
+  undoImport: (batch: string, importId: Id<'databaseImports'>) => Promise<void> = vi.fn(),
   imported = vi.fn(),
 ) {
   ui.buttons = [];
@@ -202,8 +202,8 @@ test('the reopened failed-import action undoes its own rows and preserves an unr
   if (!job) throw new Error('Expected the persisted import');
   expect(job).toMatchObject({ status: 'failed', added: 1, batchId: 'partial' });
   // This is the same API consumer as DatabasePage's generic previous-batch Undo.
-  const undo = async (batchId: string) => {
-    await owner.mutation(api.databases.undo, { databaseId, batchId, undoId: `undo-${batchId}` });
+  const undo = async (batchId: string, importId: Id<'databaseImports'>) => {
+    await owner.mutation(api.databases.undo, { databaseId, batchId, importId, undoId: `undo-${batchId}` });
   };
   const shown = render(job, true, undo);
   expect(shown.markup).toContain('Undo imported rows');
@@ -298,7 +298,7 @@ test('failed Undo guards duplicate presses, reports an error, permits retry and 
   const job = failedJob();
   let reject!: (error: Error) => void;
   const undo = vi
-    .fn<(batch: string) => Promise<void>>()
+    .fn<(batch: string, importId: Id<'databaseImports'>) => Promise<void>>()
     .mockImplementationOnce(
       () =>
         new Promise((_resolve, no) => {
@@ -320,7 +320,10 @@ test('failed Undo guards duplicate presses, reports an error, permits retry and 
   expect(retry.markup).toContain('Please try again');
   expect(retry.button?.disabled).toBeFalsy();
   await retry.button!.onClick!();
-  expect(undo.mock.calls).toEqual([['partial'], ['partial']]);
+  expect(undo.mock.calls).toEqual([
+    ['partial', 'failed-job'],
+    ['partial', 'failed-job'],
+  ]);
   const done = render(job, true, undo);
   expect(done.button).toBeUndefined();
   expect(done.markup).toContain('Undo finished.');
@@ -356,6 +359,7 @@ test('the explicit action uses the parent cursor loop and keeps the generic prev
     ['partial', 'next'],
   ]);
   expect(calls[0].undoId).toBe(calls[1].undoId);
+  expect(calls.slice(0, 2).every((c) => c.importId === 'failed-job')).toBe(true);
   expect(toast.success).toHaveBeenLastCalledWith('Undone. 3 later changes kept.');
   renderView(data);
   await ui.menus.find((menu) => menu.children === 'Undo last change')!.onClick!();
@@ -397,3 +401,155 @@ test('a clean public import still registers its successful batch through the rea
     ),
   ).toEqual(['Imported']);
 });
+
+test('integrity1 actual failed-job callback preserves earlier import and ordinary rows sharing the batch', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Shared batch' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Rows' });
+  const prior = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    batchId: 'shared',
+    rows: [{ title: 'Ordinary' }],
+  });
+  const start = () =>
+    owner.mutation(api.databaseImports.start, {
+      databaseId,
+      batchId: 'shared',
+      total: 1,
+      columns: ['title'],
+      newProperties: [],
+    });
+  const first = await start();
+  await owner.mutation(api.databaseImports.addChunk, { importId: first, offset: 0, records: [['Earlier import']] });
+  await owner.mutation(api.databaseImports.run, { importId: first });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await owner.query(api.databaseImports.get, { importId: first })).toMatchObject({ status: 'done', added: 1 });
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId: 'shared',
+    total: 2,
+    columns: ['title'],
+    newProperties: [],
+  });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Partial']] });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Unwritten']] });
+  await t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  for (let i = 0; i < 3; i++) await t.mutation(internal.databaseImports.process, { importId });
+  await t.mutation(internal.databaseImports.stop, { importId, message: 'Stopped' });
+  ui.job = await owner.query(api.databaseImports.latest, { databaseId });
+  const data = {
+    ...(await owner.query(api.databases.get, { databaseId })),
+    request: {},
+    canEdit: true,
+  } as DatabaseData;
+  const calls: any[] = [];
+  ui.mutate = async (ref, args) => {
+    calls.push(args);
+    return owner.mutation(ref as FunctionReference<'mutation'>, args);
+  };
+  renderView(data);
+  await ui.buttons.find((b) => b.children === 'Undo imported rows')!.onClick!();
+  const rows = (await owner.query(api.databases.view, { databaseId, request: { limit: 500 } })).rows;
+  console.log('integrity1 actual callback', { calls, rows });
+  expect(rows.some((r: any) => r._id === prior.ids[0])).toBe(true);
+  expect(rows.map((r: any) => r.values.title).sort()).toEqual(['Earlier import', 'Ordinary']);
+});
+
+test('the actual failed-job action refuses old shared scope and leaves every row intact', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Old job scope' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Rows' });
+  await owner.mutation(api.databases.rowsAdd, { databaseId, batchId: 'shared', rows: [{ title: 'Ordinary' }] });
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId: 'shared',
+    total: 2,
+    columns: ['title'],
+    newProperties: [],
+  });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Partial']] });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Unwritten']] });
+  await t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  for (let i = 0; i < 3; i++) await t.mutation(internal.databaseImports.process, { importId });
+  await t.mutation(internal.databaseImports.stop, { importId, message: 'Stopped' });
+  await t.run((ctx) => ctx.db.patch('databaseImports', importId, { importGroup: undefined }));
+  ui.job = await owner.query(api.databaseImports.latest, { databaseId });
+  const data = {
+    ...(await owner.query(api.databases.get, { databaseId })),
+    request: {},
+    canEdit: true,
+  } as DatabaseData;
+  const calls: any[] = [];
+  const refusals: string[] = [];
+  ui.mutate = async (ref, args) => {
+    calls.push(args);
+    try {
+      return await owner.mutation(ref as FunctionReference<'mutation'>, args);
+    } catch (error) {
+      refusals.push(String(error));
+      throw error;
+    }
+  };
+  renderView(data);
+  await ui.buttons.find((b) => b.children === 'Undo imported rows')!.onClick!();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].importId).toBe(importId);
+  expect(refusals).toHaveLength(1);
+  expect(refusals[0]).toContain('no reliable Undo provenance');
+  expect(
+    (await owner.query(api.databases.view, { databaseId, request: {} })).rows.map((r: any) => r.values.title).sort(),
+  ).toEqual(['Ordinary', 'Partial']);
+});
+
+test('the actual scoped action follows real cursor pages with one undo identity and leaves shared ordinary rows', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Real scoped cursor' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Rows' });
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    batchId: 'shared',
+    rows: Array.from({ length: 500 }, (_, i) => ({ title: `Ordinary ${i}` })),
+  });
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId: 'shared',
+    total: 2,
+    columns: ['title'],
+    newProperties: [],
+  });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Partial']] });
+  await owner.mutation(api.databaseImports.addChunk, { importId, offset: 1, records: [['Unwritten']] });
+  await t.run((ctx) => ctx.db.patch('databaseImports', importId, { status: 'checking' }));
+  for (let i = 0; i < 3; i++) await t.mutation(internal.databaseImports.process, { importId });
+  await t.mutation(internal.databaseImports.stop, { importId, message: 'Stopped' });
+  ui.job = await owner.query(api.databaseImports.latest, { databaseId });
+  const data = {
+    ...(await owner.query(api.databases.get, { databaseId })),
+    request: {},
+    canEdit: true,
+  } as DatabaseData;
+  const calls: any[] = [];
+  const answers: any[] = [];
+  ui.mutate = async (ref, args) => {
+    calls.push(args);
+    const result = await owner.mutation(ref as FunctionReference<'mutation'>, args);
+    answers.push(result);
+    return result;
+  };
+  renderView(data);
+  await ui.buttons.find((b) => b.children === 'Undo imported rows')!.onClick!();
+  expect(calls).toHaveLength(2);
+  expect(new Set(calls.map((c) => c.undoId)).size).toBe(1);
+  expect(calls.every((c) => c.importId === importId && c.batchId === 'shared')).toBe(true);
+  expect(calls[1].cursor).toBeTruthy();
+  expect(answers.map((a) => [a.restored, a.conflicts])).toEqual([
+    [1, 0],
+    [0, 0],
+  ]);
+  const rows = (await owner.query(api.databases.view, { databaseId, request: { limit: 500 } })).rows;
+  expect(rows).toHaveLength(500);
+  expect(rows.every((r: any) => r.values.title.startsWith('Ordinary '))).toBe(true);
+}, 120_000);
