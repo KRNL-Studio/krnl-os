@@ -115,7 +115,7 @@ fn next_kept(r: &Read, hop: &Hop, parent: &Doc, from: Option<&Pos>, inclusive: b
     let mut values = vec![Sql::Text(hop.table.to_owned()), Sql::Text(workspace.to_owned())];
     for &(field, source) in &hop.eq {
         let v = parent.get(source).unwrap_or(&Value::Null);
-        sql.push_str(&format!(" and {} is ?", kept_field(field)));
+        sql.push_str(&format!(" and {} = ?", kept_field(field)));
         values.push(sql_value(v));
     }
     let sort = if let Some(extra) = hop.extra {
