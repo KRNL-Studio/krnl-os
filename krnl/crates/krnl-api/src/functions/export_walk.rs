@@ -204,7 +204,7 @@ fn compare(a: &Pos, b: &Pos) -> std::cmp::Ordering {
     number(&ka)
         .total_cmp(&number(&kb))
         .then_with(|| match (&va, &vb) {
-            (Sql::Text(a), Sql::Text(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+            (Sql::Text(a), Sql::Text(b)) => a.cmp(b),
             _ => number(&va).total_cmp(&number(&vb)),
         })
         .then_with(|| a.1.total_cmp(&b.1))
