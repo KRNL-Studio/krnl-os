@@ -185,7 +185,7 @@ pub fn upload_payload(exp: &str, nonce: &str, grant: &UploadGrant) -> String {
     [exp, nonce, &grant.target, &grant.owner, &grant.workspace].join("|")
 }
 
-fn encode_component(value: &str, form: bool) -> String {
+pub(crate) fn encode_component(value: &str, form: bool) -> String {
     let mut out = String::new();
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() || b"*-._".contains(&b) || (!form && b"!~'()".contains(&b)) {

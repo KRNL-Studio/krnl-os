@@ -76,6 +76,7 @@ mod github_read;
 mod history;
 mod history_web;
 mod knowledge;
+mod knowledge_restore;
 mod knowledge_transport;
 mod many;
 mod mcp_oauth;
@@ -244,6 +245,7 @@ const MODULE_JOBS: &[Jobs] = &[
     history::JOBS,
     inbox::JOBS,
     issue_bulk::JOBS,
+    knowledge_restore::JOBS,
     prosemirror::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
