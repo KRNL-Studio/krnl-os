@@ -65,7 +65,7 @@ mod tests {
                 .read(|r| {
                     let mut stmt =
                         r.conn().prepare("select id, tbl, created, doc, workspaceId from importedRows order by id")?;
-                    Ok(stmt
+                    let rows = stmt
                         .query_map([], |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
@@ -75,7 +75,8 @@ mod tests {
                                 row.get::<_, String>(4)?,
                             ))
                         })?
-                        .collect::<Result<Vec<_>, _>>()?)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
                 })
                 .unwrap()
         };

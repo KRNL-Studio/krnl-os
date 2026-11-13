@@ -134,7 +134,8 @@ fn retained_release_projection_excludes_foreign_owners_and_secret_fields() {
             .store
             .read(|r| {
                 let mut stmt = r.conn().prepare("select doc from importedRows order by id")?;
-                Ok(stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             })
             .unwrap()
     };
@@ -287,10 +288,10 @@ fn kept_query_uses_the_ordered_index_for_both_cursor_bounds() {
             .store
             .read(|r| {
                 let mut stmt = r.conn().prepare(&format!("explain query plan {sql}"))?;
-                Ok(stmt
+                let rows = stmt
                     .query_map(params_from_iter(values), |row| row.get::<_, String>(3))?
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join("; "))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows.join("; "))
             })
             .unwrap();
         assert!(plan.contains("USING INDEX github_changelog_kept_order"), "{plan}");
