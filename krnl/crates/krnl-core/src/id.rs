@@ -81,6 +81,7 @@ tables! {
     IssueViews = 10194 => "issueViews",
     Issues = 10008 => "issues",
     LiveSessions = 10280 => "liveSessions",
+    McpClients = 10105 => "mcpClients",
     McpGrants = 10106 => "mcpGrants",
     McpTokens = 10108 => "mcpTokens",
     Members = 10009 => "members",
@@ -122,6 +123,7 @@ impl Table {
                 | Table::IssueActivity
                 | Table::IssueBulkPieces
                 | Table::IssueDescriptions
+                | Table::McpClients
                 | Table::McpTokens
                 | Table::Users
                 | Table::Workspaces
@@ -234,6 +236,19 @@ pub fn is_id_of(id: &str, table: Table) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_clients_use_the_hosted_id_without_a_workspace_or_a_new_local_policy() {
+        assert_eq!(Table::McpClients.number(), 10105);
+        assert_eq!(Table::from_number(10105), Some(Table::McpClients));
+        assert_eq!(Table::McpClients.name(), "mcpClients");
+        let id = new_id(Table::McpClients);
+        assert_eq!(table_number_of(&id), Some(10105));
+        assert!(is_id_of(&id, Table::McpClients));
+        assert!(!is_id_of(&id, Table::McpGrants));
+        assert!(!Table::McpClients.in_workspace());
+        assert!(!Table::McpClients.is_local());
+    }
 
     #[test]
     fn tables_are_listed_once_in_alphabetical_order() {

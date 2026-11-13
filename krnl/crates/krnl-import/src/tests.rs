@@ -1811,3 +1811,58 @@ fn a_form_moves_in_only_with_an_actor_of_its_own() {
     let stored = store.read(|r| r.get(Table::DatabaseForms, &contact)).unwrap().unwrap();
     assert_eq!(stored["actorId"], json!(own));
 }
+
+// TS: purge.ts:505-509 leftOut: registrations have no workspace/person parent. Recognising the
+// native table must reject new exported registrations without promoting or deleting old opaque rows.
+#[test]
+fn mcp_clients_are_excluded_and_existing_opaque_registrations_stay_inert() {
+    assert!(!carried(Table::McpClients));
+    assert!(table_of("mcpClients").unwrap_err().to_string().contains("a workspace export never carries"));
+    assert!(place("mcpClients", json!({ "clientId": "exported" }).as_object().unwrap()).is_err());
+    let t = Temp::new("mcp-clients-excluded");
+    let s = sample();
+    let container = new_id(Table::Workspaces);
+    let client = new_id(Table::McpClients);
+    let opaque = json!({ "clientId": "opaque", "name": "Stored only", "redirectUris": [], "createdAt": 7 }).to_string();
+    let store = t.store();
+    store
+        .write(|w| {
+            w.conn().execute(
+                "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,'mcpClients',8,?2,?3)",
+                (&client, &opaque, &container),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for with_row in [false, true] {
+        let lines = s.edited(|l| {
+            l[0]["tables"].as_array_mut().unwrap().push(json!("mcpClients"));
+            if with_row {
+                l.push(row(
+                    "mcpClients",
+                    &new_id(Table::McpClients),
+                    9.0,
+                    json!({ "clientId": "exported", "name": "Never activate", "redirectUris": [], "createdAt": 9 }),
+                ));
+            }
+        });
+        let err = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{err:#}").contains("a table a workspace export never carries"), "{err:#}");
+        assert_eq!(ops(&store), 0);
+        assert_eq!(store.read(|r| r.count(Table::McpClients, &[])).unwrap(), 0);
+    }
+    import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+    drop(store);
+    let reopened = t.store();
+    assert_eq!(reopened.read(|r| r.count(Table::McpClients, &[])).unwrap(), 0);
+    let kept: (String, f64, String) = reopened
+        .read(|r| {
+            Ok(r.conn().query_row(
+                "select doc,created,workspaceId from importedRows where id=?1 and tbl='mcpClients'",
+                [&client],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(kept, (opaque, 8.0, container));
+}

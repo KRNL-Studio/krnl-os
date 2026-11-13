@@ -206,6 +206,7 @@ const MODULES: &[Functions] = &[
     knowledge::FUNCTIONS,
     link_preview::FUNCTIONS,
     live_sessions::FUNCTIONS,
+    mcp_oauth::FUNCTIONS,
     members::FUNCTIONS,
     presence::FUNCTIONS,
     projects::FUNCTIONS,
