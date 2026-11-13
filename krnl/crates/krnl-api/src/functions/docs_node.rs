@@ -56,7 +56,7 @@ struct ReadArgs {
 
 // TS: hub/convex/databaseLinked.ts:130 describe
 fn describe(ctx: &Ctx, w: &Write, doc_id: &str, caller: &DocumentCaller, blocks: Vec<Value>) -> AppResult<Value> {
-    let allowed = prosemirror::document_access(ctx, w, doc_id, false, caller, false)?;
+    let allowed = prosemirror::document_access(ctx, w, doc_id, false, caller, None)?;
     // TS: hub/convex/databaseLinked.ts:135 map
     fn map(ctx: &Ctx, w: &Write, me: &Doc, items: Vec<Value>) -> AppResult<Vec<Value>> {
         let mut results = Vec::new();
@@ -182,8 +182,11 @@ struct WriteArgs {
 #[cfg(test)]
 type CommitHook = Box<dyn FnMut(usize)>;
 #[cfg(test)]
+type PrepareHook = Box<dyn FnOnce()>;
+#[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_COMMIT: std::cell::RefCell<Option<CommitHook>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_PREPARE: std::cell::RefCell<Option<PrepareHook>> = const { std::cell::RefCell::new(None) };
 }
 
 // TS: hub/convex/docsNode.ts:44 writeDocument
@@ -204,6 +207,10 @@ pub(crate) fn write_document(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         input["blocks"] = json!(blocks);
     }
     let prepared = prepare_document(input)?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_PREPARE.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
     let incoming = parse_document(prepared["content"].as_str().unwrap())?;
     let can_retry = a.mode == Some(Mode::Append) && a.expected_revision.is_none() && a.base_version.is_none();
     for attempt in 0.. {

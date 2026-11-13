@@ -15,7 +15,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-use super::agent_api::read_agent_member;
+use super::agent_api::{agent_for, read_agent_member};
 use super::args::{args, id_arg, optional};
 use super::database_computed::prepare_local_computed;
 use super::database_shared::js_string;
@@ -82,7 +82,7 @@ pub(crate) fn document_access(
     id: &str,
     edit: bool,
     caller: &DocumentCaller,
-    record_action: bool,
+    record: Option<&Write>,
 ) -> AppResult<DocumentAccess> {
     let token = caller.token_hash.as_deref().filter(|s| !s.is_empty());
     let agent = caller.agent.as_deref().filter(|s| !s.is_empty());
@@ -94,11 +94,14 @@ pub(crate) fn document_access(
     if caller.mcp_token_hash.as_deref() == Some("") {
         return Err(AppError::app("unauthenticated", "Invalid OAuth token"));
     }
-    if caller.grant_token_hash.is_some() {
-        if token.is_none() {
+    if let Some(grant) = &caller.grant_token_hash {
+        let live = match token {
+            Some(token) => super::mcp_oauth::agent_grant_live(r, grant, token)?,
+            None => false,
+        };
+        if !live {
             return Err(AppError::app("forbidden", REVOKED_CONNECTION));
         }
-        krnl_core::unported!("agentGrantLive");
     }
     let doc = if krnl_core::id::is_id_of(id, Table::Docs) { r.get(Table::Docs, id)? } else { None };
     let doc =
@@ -108,10 +111,10 @@ pub(crate) fn document_access(
         krnl_core::unported!("documentAccess with an OAuth token");
     }
     let me = match (token, agent) {
-        (Some(_), Some(_)) if record_action => {
-            krnl_core::unported!("documentAccess for an agent key that records its action")
-        }
-        (Some(token), Some(agent)) => Some(read_agent_member(ctx, r, token, agent)?),
+        (Some(token), Some(agent)) => Some(match record {
+            Some(w) => agent_for(ctx, w, token, agent, false)?.1,
+            None => read_agent_member(ctx, r, token, agent)?,
+        }),
         _ => member_of(ctx, r, str_of(&doc, "workspaceId"))?,
     };
     let me = me
@@ -633,7 +636,7 @@ struct AuthorizeArgs {
 pub(crate) fn authorize_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: AuthorizeArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let allowed = document_access(ctx, w, &a.doc_id, a.edit.unwrap_or(false), &a.caller, false)?;
+    let allowed = document_access(ctx, w, &a.doc_id, a.edit.unwrap_or(false), &a.caller, None)?;
     let doc = if settle_edits(ctx, w, &a.doc_id)?.is_some() {
         w.get(Table::Docs, &a.doc_id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?
     } else {
@@ -669,7 +672,7 @@ struct CommitArgs {
 pub(crate) fn commit_document(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: CommitArgs = args(a)?;
     id_arg(&a.doc_id, Table::Docs, "docId")?;
-    let allowed = document_access(ctx, w, &a.doc_id, true, &a.caller, true)?;
+    let allowed = document_access(ctx, w, &a.doc_id, true, &a.caller, Some(w))?;
     settle_edits(ctx, w, &a.doc_id)?;
     let doc = w.get(Table::Docs, &a.doc_id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?;
     let live = live_document(w, &a.doc_id)?;
@@ -772,7 +775,7 @@ fn accept_typing(
 /// TS: hub/convex/prosemirror.ts:456 checkRead, which the component's sync queries run before they
 /// answer: documentAccess for the signed-in member.
 fn check_read(ctx: &Ctx, r: &Read, id: &str) -> AppResult<Visible<()>> {
-    let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), false)?;
+    let allowed = document_access(ctx, r, id, false, &DocumentCaller::default(), None)?;
     check(&viewer_for(&allowed.me), allowed.doc, &in_workspace)
         .map(|seen| seen.map(|_| ()))
         .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))
@@ -877,7 +880,7 @@ struct SubmitSnapshotArgs {
 // client's snapshot would only write the whole page again. It is checked and not stored.
 fn submit_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitSnapshotArgs = args(a)?;
-    document_access(ctx, w, &a.id, true, &DocumentCaller::default(), false)?;
+    document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
     let live = live_document(w, &a.id)?;
     if a.version != live.version as f64 || parse_document(&a.content)?.to_json_string() != live.doc.to_json_string() {
         return Err(AppError::app("conflict", "Snapshot does not match the live document"));
@@ -907,7 +910,7 @@ struct SubmitStepsArgs {
 // TS: hub/convex/prosemirror.ts:481 submitSteps
 fn submit_steps(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let a: SubmitStepsArgs = args(a)?;
-    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), false)?;
+    let allowed = document_access(ctx, w, &a.id, true, &DocumentCaller::default(), None)?;
     valid_version(Some(a.version))?;
     let live = live_document(w, &a.id)?;
     if a.version < 1.0 || a.version > live.version as f64 {

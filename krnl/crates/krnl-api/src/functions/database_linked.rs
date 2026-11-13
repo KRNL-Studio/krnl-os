@@ -86,7 +86,7 @@ fn open(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&a.doc_id, Table::Docs, "docId")?;
     id_arg(&a.database_id, Table::Databases, "databaseId")?;
     id_arg(&a.view_id, Table::DatabaseViews, "viewId")?;
-    let allowed = document_access(ctx, r, &a.doc_id, false, &DocumentCaller::default(), false)?;
+    let allowed = document_access(ctx, r, &a.doc_id, false, &DocumentCaller::default(), None)?;
     let (me, doc) = (allowed.me, allowed.doc);
     let shown = |value| {
         check(&viewer_for(&me), doc.clone(), &in_workspace)

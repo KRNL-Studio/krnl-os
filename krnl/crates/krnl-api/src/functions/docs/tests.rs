@@ -602,7 +602,7 @@ fn document_caller_checks_keep_their_order_before_lookup_and_unported_paths() {
         w.app
             .store
             .read(|r| {
-                Ok(prosemirror::document_access(&Ctx::new(&w.app, &w.owner), r, id, false, &caller, false)
+                Ok(prosemirror::document_access(&Ctx::new(&w.app, &w.owner), r, id, false, &caller, None)
                     .map(|_| Value::Null))
             })
             .unwrap()
@@ -637,7 +637,7 @@ fn document_caller_checks_keep_their_order_before_lookup_and_unported_paths() {
         ask(&id, DocumentCaller { mcp_token_hash: Some("m".into()), ..Default::default() }),
         Err(AppError::Unported("documentAccess with an OAuth token"))
     ));
-    assert!(matches!(
+    assert_error(
         ask(
             "invalid",
             DocumentCaller {
@@ -645,10 +645,11 @@ fn document_caller_checks_keep_their_order_before_lookup_and_unported_paths() {
                 agent: Some("a".into()),
                 grant_token_hash: Some("g".into()),
                 ..Default::default()
-            }
+            },
         ),
-        Err(AppError::Unported("agentGrantLive"))
-    ));
+        "forbidden",
+        crate::access::REVOKED_CONNECTION,
+    );
 }
 
 #[test]
