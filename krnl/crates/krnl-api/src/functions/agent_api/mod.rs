@@ -25,6 +25,9 @@ mod messages;
 pub(crate) mod names;
 mod organise;
 mod reads;
+#[cfg(test)]
+mod release_tests;
+mod releases;
 mod removal;
 mod reviews;
 #[cfg(test)]
@@ -208,6 +211,7 @@ fn action_of(name: &str) -> Option<Action> {
         "devmode_sites" => Action::Read(devmode::devmode_sites),
         "devmode_site_save" => Action::Write(devmode::devmode_site_save),
         "devmode_site_remove" => Action::Write(devmode::devmode_site_remove),
+        "release_status" => Action::Read(releases::release_status),
         "folders" => Action::Read(reads::folders),
         "folder_add" => Action::Write(organise::folder_add),
         "folder_update" => Action::Write(organise::folder_update),

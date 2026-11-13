@@ -4,10 +4,14 @@
 //! stored links: project.whatChanged is projected in its saved order, without opening a token.
 use super::args::{args, id_arg};
 use super::{str_of, Functions, Run};
-use crate::access::{access, is_admin, live_project, seen_member, Level};
+use crate::access::{
+    access, decider_for, in_workspace, is_admin, live_project, seen_member, viewer_for, visible_project_ids, Decision,
+    Level,
+};
 use crate::rpc::{Ctx, Reply};
+use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::Read;
+use krnl_store::{Doc, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -22,7 +26,14 @@ struct StatusArgs {
 // TS: whatChanged.ts:80-83 (linksOf), 114-117 (public projection). Missing optional labels become
 // null, including malformed old labels. Invalid required fields refuse the read rather than
 // fabricate a valid link, silently drop a retained product or claim it is unlinked.
-fn products(saved: Option<&Value>) -> AppResult<Vec<Value>> {
+pub(crate) struct Link<'a> {
+    pub product_id: &'a str,
+    pub origin: &'a str,
+    pub name: Option<&'a str>,
+    pub slug: Option<&'a str>,
+}
+
+pub(crate) fn links(saved: Option<&Value>) -> AppResult<Vec<Link<'_>>> {
     let links = match saved {
         None => &[][..],
         Some(Value::Array(links)) => links.as_slice(),
@@ -36,40 +47,84 @@ fn products(saved: Option<&Value>) -> AppResult<Vec<Value>> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Invalid stored releases link")))
             };
-            Ok(json!({ "productId": text("productId")?, "origin": text("origin")?,
-                "name": link.get("name").and_then(Value::as_str),
-                "slug": link.get("slug").and_then(Value::as_str) }))
+            Ok(Link {
+                product_id: text("productId")?,
+                origin: text("origin")?,
+                name: link.get("name").and_then(Value::as_str),
+                slug: link.get("slug").and_then(Value::as_str),
+            })
         })
         .collect()
 }
 
-// TS: whatChanged.ts:40-57 (rights), 95-122 (status); lib/whatChanged.ts:32-36 (delegatedRole).
-// Only the public human read is ported. Agents' `as` authority is a different, internal path.
-fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let a: StatusArgs = args(a)?;
-    id_arg(&a.project_id, Table::Projects, "projectId")?;
-    let project = live_project(r, &a.project_id)?.ok_or_else(|| AppError::app("not_found", "No such project"))?;
-    let (_, me) = seen_member(ctx, r, str_of(&project, "workspaceId"))?
-        .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))?;
-    if str_of(me.get(), "kind") != "human" {
+fn products(saved: Option<&Value>) -> AppResult<Vec<Value>> {
+    Ok(links(saved)?
+        .into_iter()
+        .map(|l| {
+            json!({ "productId": l.product_id, "origin": l.origin,
+        "name": l.name, "slug": l.slug })
+        })
+        .collect())
+}
+
+pub(crate) struct Rights {
+    pub project: Doc,
+    pub member: Visible<Doc>,
+    pub role: &'static str,
+    pub can_manage: bool,
+}
+
+// TS: whatChanged.ts:40-57 (rights); lib/whatChanged.ts:32-36 (delegatedRole).
+pub(crate) fn rights(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<Rights> {
+    let project = live_project(r, project_id)?
+        .filter(|p| as_member.is_none_or(|m| str_of(p, "workspaceId") == str_of(m, "workspaceId")))
+        .ok_or_else(|| AppError::app("not_found", "No such project"))?;
+    let me = match as_member {
+        Some(m) => {
+            if !visible_project_ids(ctx, r, m)?.has(project_id) {
+                return Err(AppError::app("not_found", "No such project"));
+            }
+            krnl_core::access::check(&viewer_for(m), m.clone(), &in_workspace)
+                .ok_or_else(|| AppError::Internal(anyhow::anyhow!("an agent outside its own workspace")))?
+        }
+        None => {
+            seen_member(ctx, r, str_of(&project, "workspaceId"))?
+                .ok_or_else(|| AppError::app("forbidden", "You are not in this workspace"))?
+                .1
+        }
+    };
+    let human = str_of(me.get(), "kind") == "human";
+    if as_member.is_none() && !human {
         return Err(AppError::app("forbidden", "Use a human session"));
     }
-    let perms = access(ctx, r, me.get()).perms(Some(&a.project_id))?;
+    let perms = access(ctx, r, me.get()).perms(Some(project_id))?;
     if perms.issues == Level::None || perms.docs == Level::None {
         return Err(AppError::app("forbidden", "You need access to issues and knowledge in this project"));
     }
-    let can_manage = is_admin(me.get());
-    let role = if can_manage {
+    let role = if human && is_admin(me.get()) {
         "publisher"
     } else if perms.issues == Level::Edit && perms.docs == Level::Edit {
         "editor"
     } else {
         "viewer"
     };
-    let products = products(project.get("whatChanged"))?;
-    let out = json!({ "linked": !products.is_empty(), "products": products, "canManage": can_manage,
-        "role": role, "provisioning": null });
-    Ok(me.map(|_| out))
+    let can_manage = if human {
+        is_admin(me.get())
+    } else {
+        decider_for(ctx, r, me.get(), Decision::Decide).ok().as_ref().is_some_and(is_admin)
+    };
+    Ok(Rights { project, member: me, role, can_manage })
+}
+
+// TS: whatChanged.ts:95-122 (status). Native has no provisioning service.
+fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: StatusArgs = args(a)?;
+    id_arg(&a.project_id, Table::Projects, "projectId")?;
+    let rights = rights(ctx, r, &a.project_id, None)?;
+    let products = products(rights.project.get("whatChanged"))?;
+    let out = json!({ "linked": !products.is_empty(), "products": products, "canManage": rights.can_manage,
+        "role": rights.role, "provisioning": null });
+    Ok(rights.member.map(|_| out))
 }
 
 #[cfg(test)]
