@@ -141,7 +141,7 @@ fn retained_release_projection_excludes_foreign_owners_and_secret_fields() {
     };
     let before = raw();
     let result = first(&w, &w.owner, &project, 1.0);
-    assert_eq!(ids(&result), [own.clone()]);
+    assert_eq!(ids(&result), std::slice::from_ref(&own));
     assert_eq!(
         result["page"][0],
         json!({ "_id": own, "repo": "krnl/atlas", "tag": "v1", "name": "Release", "notes": "Notes", "url": "https://example.test/release", "author": "rohit", "prerelease": false, "publishedAt": 100, "issues": [] })
@@ -208,7 +208,7 @@ fn publication_order_is_numeric_then_creation_then_id_with_retry_and_deletion() 
     let expected = vec![newer.clone(), tied[1].clone(), tied[0].clone(), published.clone(), oldest.clone()];
     assert_eq!(ids(&first(&w, &w.owner, &project, 10.0)), expected);
     let a = first(&w, &w.owner, &project, 1.0);
-    assert_eq!(ids(&a), [newer.clone()]);
+    assert_eq!(ids(&a), std::slice::from_ref(&newer));
     assert_eq!(first(&w, &w.owner, &project, 1.0), a, "an unchanged query retries identically");
     let opts = json!({ "numItems": 1.5, "cursor": a["continueCursor"] });
     let b = read(&w, &w.owner, &project, opts.clone());
@@ -315,9 +315,9 @@ fn cursor_round_trips_adjacent_creation_times_after_its_row_is_deleted() {
     let middle = seed(&w, &project, &w.ws, clock, 100.125, json!({}));
     let top = seed(&w, &project, &w.ws, newer, 100.125, json!({}));
     let a = first(&w, &w.owner, &project, 1.0);
-    assert_eq!(ids(&a), [top.clone()]);
+    assert_eq!(ids(&a), std::slice::from_ref(&top));
     let b = read(&w, &w.owner, &project, json!({ "numItems": 1, "cursor": a["continueCursor"] }));
-    assert_eq!(ids(&b), [middle.clone()]);
+    assert_eq!(ids(&b), std::slice::from_ref(&middle));
     remove(&w, &middle);
     remove(&w, &top);
     let c = read(&w, &w.owner, &project, json!({ "numItems": 1, "cursor": b["continueCursor"] }));
