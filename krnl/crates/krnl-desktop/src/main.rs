@@ -30,6 +30,7 @@ use krnl_store::{DbLock, Store};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod native_auth;
 mod update;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
@@ -211,6 +212,7 @@ fn main() -> Result<()> {
             let name = identity.name.clone();
             let mut app = App::new(store, identity, Some(ui));
             app.started = started;
+            native_auth::install(&mut app);
             let app = Arc::new(app);
             let port = tauri::async_runtime::block_on(listen(&app, &db))?;
             let origin = format!("http://127.0.0.1:{port}");

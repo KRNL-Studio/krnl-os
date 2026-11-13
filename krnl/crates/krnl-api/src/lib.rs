@@ -8,6 +8,7 @@ pub mod access;
 mod agent_keys_tests;
 pub mod functions;
 pub mod live;
+pub mod native_auth;
 mod pair;
 pub mod presence;
 pub mod realtime;
@@ -116,6 +117,8 @@ pub struct App {
     pub(crate) scheduler: scheduler::Scheduler,
     /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
     pub(crate) stored_total: storage::StoredTotal,
+    /// Fresh OS authentication belongs only to this running native profile.
+    native_auth: native_auth::NativeAuth,
 }
 
 impl App {
@@ -137,7 +140,14 @@ impl App {
             errors: Default::default(),
             scheduler: Default::default(),
             stored_total: Default::default(),
+            native_auth: Default::default(),
         }
+    }
+
+    /// Install a trusted OS verifier before sharing or serving this App. Headless Apps have none.
+    /// This Rust-only boundary clears proof; no request or runtime setting can install a verifier.
+    pub fn install_native_verifier(&mut self, verifier: impl native_auth::Verifier + 'static) {
+        self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
     }
 }
 
@@ -381,6 +391,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
+        .route("/api/native/reauthenticate", post(native_auth::reauthenticate))
         .route("/api/config", any(config))
         .route("/api/client-error", post(functions::client_errors::handle))
         // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
@@ -394,6 +405,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(side_by_side::router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
+        .layer(middleware::from_fn(native_auth::no_store))
         .with_state(app)
 }
 

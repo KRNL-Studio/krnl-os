@@ -1,0 +1,447 @@
+//! New native-only tests, not a claimed port of hosted OS prompts. Exercise the real guard without
+//! registering public deletion or schedule functions. The only fake provider is under cfg(test).
+
+use super::*;
+use crate::Identity;
+use axum::body::Body;
+use axum::http::{Method, Request};
+use krnl_store::sign_in::{bind, Via};
+use krnl_store::Store;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+use tokio::sync::oneshot;
+use tower::ServiceExt;
+
+enum Step {
+    Success,
+    Error(VerificationError),
+    Panic,
+    Deferred(oneshot::Sender<Challenge>, oneshot::Receiver<Result<Authenticated, VerificationError>>),
+}
+#[derive(Clone, Default)]
+struct Fake {
+    calls: Arc<AtomicUsize>,
+    steps: Arc<Mutex<VecDeque<Step>>>,
+}
+impl Fake {
+    fn push(&self, step: Step) {
+        self.steps.lock().unwrap().push_back(step);
+    }
+    fn defer(&self) -> (oneshot::Receiver<Challenge>, oneshot::Sender<Result<Authenticated, VerificationError>>) {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.push(Step::Deferred(started_tx, reply_rx));
+        (started_rx, reply_tx)
+    }
+}
+impl Verifier for Fake {
+    fn verify(
+        &self,
+        challenge: Challenge,
+    ) -> Pin<Box<dyn Future<Output = Result<Authenticated, VerificationError>> + Send>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let step = self.steps.lock().unwrap().pop_front().unwrap_or(Step::Success);
+        // Catch a panic even during future construction, before there is a future to poll.
+        if matches!(step, Step::Panic) {
+            panic!("test native verifier panic");
+        }
+        Box::pin(async move {
+            match step {
+                Step::Success => Ok(Authenticated::now()),
+                Step::Error(error) => Err(error),
+                Step::Deferred(started, reply) => {
+                    let _ = started.send(challenge);
+                    reply.await.unwrap_or(Err(VerificationError::Cancelled))
+                }
+                Step::Panic => unreachable!(),
+            }
+        })
+    }
+}
+fn app() -> (App, String) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "krnl-native-auth-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("krnl.db"), &[42; 32]).unwrap();
+    let identity =
+        Identity { token_identifier: format!("local|{}", store.device()), name: "Native".into(), email: String::new() };
+    let user = store
+        .write(|w| {
+            let user = w.insert(
+                Table::Users,
+                json!({ "name": "Native", "email": "native@example.test" }).as_object().unwrap().clone(),
+            )?;
+            bind(w, &identity.token_identifier, &user, Via::Ensure)?;
+            Ok(user)
+        })
+        .unwrap();
+    let app = App::new(store, identity, None);
+    app.port.set(12345).unwrap();
+    (app, user)
+}
+fn installed() -> (Arc<App>, String, Fake) {
+    let (mut app, user) = app();
+    let fake = Fake::default();
+    app.install_native_verifier(fake.clone());
+    (Arc::new(app), user, fake)
+}
+async fn request(app: Arc<App>, method: Method, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
+    let mut req = Request::builder().method(method).uri(PATH);
+    if !headers.iter().any(|(k, _)| *k == "host") {
+        req = req.header("host", "127.0.0.1:12345");
+    }
+    for (key, value) in headers {
+        req = req.header(*key, *value);
+    }
+    let res = crate::router(app).oneshot(req.body(Body::from(body.to_owned())).unwrap()).await.unwrap();
+    assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+async fn authenticate(app: Arc<App>) -> (u16, Value) {
+    let bearer = format!("Bearer {}", app.token);
+    request(app, Method::POST, &[("authorization", &bearer)], "{}").await
+}
+fn guard(app: &App) -> AppResult<()> {
+    app.store.read(|r| Ok(require_recent(&Ctx::new(app, &app.identity), r))).unwrap()
+}
+fn assert_reauth(result: AppResult<()>) {
+    let error = result.unwrap_err();
+    assert_eq!(error.to_result()["errorData"]["code"], "reauth");
+    assert!(error.to_string().contains("OS authentication"));
+}
+// Complete users/bindings/ops of these small fixtures only. No file-byte or HLC claim.
+fn rows(app: &App) -> Value {
+    let mut value = app.store.read(|r| {
+        let read = |name: &str, table| -> anyhow::Result<Vec<Doc>> {
+            let mut query = r.conn().prepare(&format!("select id from {name} order by id"))?;
+            let ids = query.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            ids.into_iter().map(|id| Ok(r.get(table, &id)?.unwrap())).collect()
+        };
+        Ok(json!({ "users": read("users", Table::Users)?, "bindings": read("deviceSignIns", Table::DeviceSignIns)? }))
+    }).unwrap();
+    value["ops"] = serde_json::to_value(app.store.ops_since(0, 10000).unwrap().0).unwrap();
+    value
+}
+#[tokio::test]
+async fn default_headless_is_unavailable_and_restart_has_no_proof() {
+    let (app, _) = app();
+    let app = Arc::new(app);
+    let before = rows(&app);
+    assert_reauth(guard(&app));
+    assert_eq!(authenticate(app.clone()).await.0, 503);
+    assert_reauth(guard(&app));
+    assert_eq!(rows(&app), before);
+    let (native, _, _) = installed();
+    assert_eq!(authenticate(native.clone()).await, (200, json!({ "ok": true })));
+    assert!(guard(&native).is_ok());
+    let path = native.store.path().to_owned();
+    let identity = native.identity.clone();
+    drop(native);
+    let restart = App::new(Store::open(&path, &[42; 32]).unwrap(), identity, None);
+    assert_reauth(guard(&restart));
+}
+#[tokio::test]
+async fn route_rejects_untrusted_credentials_origins_methods_and_bodies_before_prompting() {
+    let (app, _, fake) = installed();
+    let before = rows(&app);
+    for headers in [
+        vec![],
+        vec![("authorization", "Bearer wrong")],
+        vec![("authorization", "Bearer atlas-device-key")],
+        vec![("cookie", "krnl_signed_in=1")],
+    ] {
+        assert_eq!(request(app.clone(), Method::POST, &headers, "{}").await.0, 401);
+    }
+    let bearer = format!("Bearer {}", app.token);
+    for extra in [
+        vec![("x-krnl-person", "bea")],
+        vec![("origin", "null")],
+        vec![("origin", "https://example.test")],
+        vec![("origin", "http://127.0.0.1:12346")],
+        vec![("host", "example.test:12345")],
+    ] {
+        let mut headers = vec![("authorization", bearer.as_str())];
+        headers.extend(extra);
+        assert!([400, 403].contains(&request(app.clone(), Method::POST, &headers, "{}").await.0));
+    }
+    for body in
+        ["", "null", "[]", "{", "{\"proof\":true}", "{\"timestamp\":0}", "{\"userId\":\"someone\"}", "{\"unknown\":1}"]
+    {
+        assert_eq!(request(app.clone(), Method::POST, &[("authorization", &bearer)], body).await.0, 400);
+    }
+    assert_eq!(request(app.clone(), Method::POST, &[("authorization", &bearer)], &" ".repeat(2048)).await.0, 413);
+    for method in [Method::GET, Method::HEAD] {
+        assert_eq!(request(app.clone(), method, &[("authorization", &bearer)], "{}").await.0, 405);
+    }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    assert_reauth(guard(&app));
+    assert_eq!(rows(&app), before);
+    assert_eq!(
+        request(app.clone(), Method::POST, &[("authorization", &bearer), ("origin", "http://127.0.0.1:12345")], "{}")
+            .await
+            .0,
+        200
+    );
+    assert!(guard(&app).is_ok());
+    assert_eq!(rows(&app), before);
+}
+#[tokio::test]
+async fn missing_binding_live_user_or_matching_native_subject_never_prompts() {
+    for missing in ["binding", "user", "subject"] {
+        let (mut app, user) = app();
+        let fake = Fake::default();
+        app.install_native_verifier(fake.clone());
+        if missing == "subject" {
+            app.identity.token_identifier = "test|bea".into();
+        }
+        app.store
+            .write(|w| {
+                if missing == "binding" {
+                    let binding = w.first(Table::DeviceSignIns, &[])?.unwrap();
+                    w.delete(Table::DeviceSignIns, binding["_id"].as_str().unwrap())?;
+                } else if missing == "user" {
+                    w.delete(Table::Users, &user)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let app = Arc::new(app);
+        let before = rows(&app);
+        assert_eq!(authenticate(app.clone()).await.0, 403);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+        assert_reauth(guard(&app));
+        assert_eq!(rows(&app), before);
+    }
+}
+#[tokio::test]
+async fn proof_is_profile_bound_and_actual_guard_refuses_agent_credentials_and_other_identities() {
+    let (app, _, _) = installed();
+    let before = rows(&app);
+    assert_eq!(authenticate(app.clone()).await.0, 200);
+    app.store
+        .read(|r| {
+            let other = Identity { token_identifier: "test|bea".into(), ..app.identity.clone() };
+            assert_reauth(require_recent(&Ctx::new(&app, &other), r));
+            for mcp in [false, true] {
+                let ctx = Ctx::new(&app, &app.identity).with_credential(crate::storage::StorageCredential {
+                    token_hash: "device-or-api-key".into(),
+                    agent: "Agent".into(),
+                    mcp,
+                    grant: mcp.then(|| "grant".into()),
+                });
+                assert_reauth(require_recent(&ctx, r));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(guard(&app).is_ok());
+    let (other_app, _, _) = installed();
+    assert_reauth(guard(&other_app));
+    assert_eq!(rows(&app), before);
+}
+#[tokio::test]
+async fn failure_cancel_unavailable_and_panic_clear_previous_proof() {
+    let (app, _, fake) = installed();
+    let before = rows(&app);
+    for step in [
+        Step::Error(VerificationError::Failed),
+        Step::Error(VerificationError::Cancelled),
+        Step::Error(VerificationError::Unavailable),
+        Step::Error(VerificationError::TimedOut),
+        Step::Panic,
+    ] {
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        assert!(guard(&app).is_ok());
+        fake.push(step);
+        assert_ne!(authenticate(app.clone()).await.0, 200);
+        assert_reauth(guard(&app));
+        assert!(!app.native_auth.state.lock().unwrap().pending);
+        assert_eq!(rows(&app), before);
+    }
+}
+#[tokio::test]
+async fn one_challenge_per_app_busy_response_cannot_publish_proof_or_cancel_the_owner() {
+    let (app, _, fake) = installed();
+    let before = rows(&app);
+    let (started, reply) = fake.defer();
+    let request = tokio::spawn(authenticate(app.clone()));
+    let challenge = started.await.unwrap();
+    assert_eq!(authenticate(app.clone()).await.0, 409);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_reauth(guard(&app));
+    assert!(!challenge.is_cancelled());
+    reply.send(Ok(Authenticated::now())).unwrap();
+    assert_eq!(request.await.unwrap().0, 200);
+    assert!(guard(&app).is_ok());
+    assert!(challenge.is_cancelled());
+    assert_eq!(rows(&app), before);
+}
+#[tokio::test]
+async fn dropped_http_task_cancels_and_late_completion_never_grants() {
+    let (app, _, fake) = installed();
+    let before = rows(&app);
+    let (started, reply) = fake.defer();
+    let request = tokio::spawn(authenticate(app.clone()));
+    let challenge = started.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(challenge.is_cancelled());
+    assert!(reply.send(Ok(Authenticated::now())).is_err());
+    assert_reauth(guard(&app));
+    assert!(!app.native_auth.state.lock().unwrap().pending);
+    assert_eq!(authenticate(app.clone()).await.0, 200);
+    assert!(guard(&app).is_ok());
+    assert_eq!(rows(&app), before);
+}
+#[tokio::test]
+async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
+    let (mut app, _) = app();
+    let fake = Fake::default();
+    app.install_native_verifier(fake.clone());
+    app.native_auth.limit = Duration::from_millis(200);
+    let app = Arc::new(app);
+    let before = rows(&app);
+    let (started, reply) = fake.defer();
+    let request = tokio::spawn(authenticate(app.clone()));
+    let challenge = started.await.unwrap();
+    assert_eq!(request.await.unwrap().0, 408);
+    assert!(challenge.is_cancelled());
+    assert!(reply.send(Ok(Authenticated::now())).is_err());
+    assert_reauth(guard(&app));
+    let old = Authenticated(Moment {
+        monotonic: Instant::now() - Duration::from_secs(1),
+        wall: SystemTime::now() - Duration::from_secs(1),
+    });
+    let (started, reply) = fake.defer();
+    let request = tokio::spawn(authenticate(app.clone()));
+    started.await.unwrap();
+    reply.send(Ok(old)).unwrap();
+    assert_eq!(request.await.unwrap().0, 403);
+    assert_reauth(guard(&app));
+    assert!(!app.native_auth.state.lock().unwrap().pending);
+    assert_eq!(rows(&app), before);
+}
+#[tokio::test]
+async fn profile_change_during_prompt_refuses_without_holding_the_store() {
+    for change in ["binding", "user", "metadata"] {
+        let (app, user, fake) = installed();
+        let (started, reply) = fake.defer();
+        let request = tokio::spawn(authenticate(app.clone()));
+        started.await.unwrap();
+        // The write completes during a prompt, proving that the prompt owns no database read/lock.
+        app.store
+            .write(|w| {
+                if change == "binding" {
+                    let other = w.insert(Table::Users, json!({ "name": "Other" }).as_object().unwrap().clone())?;
+                    bind(w, &app.identity.token_identifier, &other, Via::Import)?;
+                } else if change == "user" {
+                    w.delete(Table::Users, &user)?;
+                } else {
+                    w.patch(Table::Users, &user, json!({ "name": "Changed" }).as_object().unwrap().clone())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let after_write = rows(&app);
+        reply.send(Ok(Authenticated::now())).unwrap();
+        assert_eq!(request.await.unwrap().0, 403);
+        assert_reauth(guard(&app));
+        assert_eq!(rows(&app), after_write);
+    }
+}
+#[tokio::test]
+async fn freshness_is_non_sliding_inclusive_at_ten_minutes_and_expires_on_either_clock() {
+    let (app, _, _) = installed();
+    let before = rows(&app);
+    for (mono, wall, allowed) in [
+        (0, 0, true),
+        (599, 599, true),
+        (600, 600, true),
+        (601, 601, false),
+        (10, 601, false),
+        (601, 10, false),
+        (0, -1, false),
+    ] {
+        assert_eq!(authenticate(app.clone()).await.0, 200);
+        let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
+        let now = Moment {
+            monotonic: at.monotonic + Duration::from_secs(mono),
+            wall: if wall < 0 { at.wall - Duration::from_secs(1) } else { at.wall + Duration::from_secs(wall as u64) },
+        };
+        app.store
+            .read(|r| {
+                let ctx = Ctx::new(&app, &app.identity);
+                for _ in 0..3 {
+                    assert_eq!(require_recent_at(&ctx, r, now).is_ok(), allowed);
+                }
+                if allowed {
+                    assert_eq!(
+                        app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at.monotonic,
+                        at.monotonic
+                    );
+                } else {
+                    assert_reauth(require_recent_at(&ctx, r, at));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(rows(&app), before);
+}
+#[tokio::test]
+async fn guard_rereads_binding_after_success_instead_of_trusting_ctx_memo() {
+    let (app, user, _) = installed();
+    assert_eq!(authenticate(app.clone()).await.0, 200);
+    app.store
+        .write(|w| {
+            w.delete(Table::Users, &user)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_reauth(guard(&app));
+}
+
+#[tokio::test]
+async fn a_live_device_key_for_this_profile_cannot_replace_the_launch_bearer() {
+    let (app, _, fake) = installed();
+    let world = crate::functions::agent_api::tests::World { app: app.clone() };
+    let studio = world.studio("Native authentication");
+    world.key(&studio, "Native device");
+    let key = world.raw_key("Native device");
+    assert!(app.store.read(|r| Ok(crate::rpc::agent_topic_access(r, &key)?.is_some())).unwrap());
+    let before = rows(&app);
+    let bearer = format!("Bearer {key}");
+    assert_eq!(request(app.clone(), Method::POST, &[("authorization", &bearer)], "{}").await.0, 401);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    assert_reauth(guard(&app));
+    assert_eq!(rows(&app), before);
+}
+
+#[tokio::test]
+async fn observed_wall_rollback_invalidates_instead_of_reviving_or_extending_proof() {
+    let (app, _, _) = installed();
+    assert_eq!(authenticate(app.clone()).await.0, 200);
+    let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
+    app.store
+        .read(|r| {
+            let ctx = Ctx::new(&app, &app.identity);
+            let later =
+                Moment { monotonic: at.monotonic + Duration::from_secs(300), wall: at.wall + Duration::from_secs(300) };
+            assert!(require_recent_at(&ctx, r, later).is_ok());
+            let rollback = Moment {
+                monotonic: later.monotonic + Duration::from_secs(1),
+                wall: later.wall - Duration::from_secs(1),
+            };
+            assert_reauth(require_recent_at(&ctx, r, rollback));
+            assert_reauth(require_recent_at(&ctx, r, later));
+            Ok(())
+        })
+        .unwrap();
+}
