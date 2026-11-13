@@ -16,6 +16,7 @@
 pub(crate) mod agent;
 mod details;
 mod edit;
+pub(crate) use edit::{move_for, update_metadata_for};
 mod page;
 pub(crate) mod search;
 mod transfer;

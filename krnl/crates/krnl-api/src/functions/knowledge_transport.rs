@@ -1,6 +1,6 @@
 //! hub/convex/knowledgeTransport.ts: rich document operations for a device's agents, which the
-//! agent dispatcher sends here (its `RICH` actions). Only `doc_read` by a device key is ported: a
-//! page's live content with the guards a later write needs. The other operations, and every call
+//! agent dispatcher sends here (its `RICH` actions). Device keys can read live pages with their
+//! guards and restore archives. The other operations, and every call
 //! with an OAuth token, stop with `unported!` by today's name.
 
 use krnl_core::{unported, AppError, AppResult};
@@ -100,6 +100,9 @@ fn context(ctx: &Ctx, r: &Read, req: &Request) -> AppResult<Option<(Doc, Doc)>> 
 /// TS: knowledgeTransport.ts:272 call
 pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
     let a = object(req.args)?;
+    if req.action == "knowledge_restore" {
+        return restore_call(ctx, req, a);
+    }
     if req.action != "doc_read" {
         // The writes, imports, exports and restores are ported with the rest of this module.
         unported!("knowledgeTransport:call");
@@ -132,3 +135,35 @@ pub(crate) fn call(ctx: &ActionCtx, req: &Request) -> AppResult<Value> {
     out[content] = live[content].clone();
     Ok(out)
 }
+
+/// TS: hub/convex/knowledgeTransport.ts:169-249 context, restore branch (no current page required).
+fn restore_context(ctx: &Ctx, r: &Read, req: &Request) -> AppResult<Option<Doc>> {
+    let Some(me) = member(ctx, r, req)? else { return Ok(None) };
+    let a = object(req.args)?;
+    workspace(&a, &me)?;
+    let project = project_for(ctx, r, &me, text(&a, "project", 500)?)?;
+    folder_for(&access(ctx, r, &me), project.as_ref(), text(&a, "folder", 500)?)?;
+    Ok(Some(me))
+}
+
+/// TS: hub/convex/knowledgeTransport.ts:293-297 knowledge_restore.
+fn restore_call(ctx: &ActionCtx, req: &Request, mut a: Args) -> AppResult<Value> {
+    let mut me = ctx.query(|c, r| restore_context(c, r, req))?;
+    if me.is_none() {
+        ctx.mutation(|c, w| {
+            if member(c, w, req)?.is_none() {
+                agent_for(c, w, req.token_hash, req.agent, false)?;
+            }
+            Ok(())
+        })?;
+        me = ctx.query(|c, r| restore_context(c, r, req))?;
+    }
+    let me = me.ok_or_else(|| AppError::app("unauthorized", "The device caller is unavailable"))?;
+    a.remove("workspaceId");
+    a.insert("tokenHash".into(), json!(req.token_hash));
+    a.insert("agent".into(), json!(str_of(&me, "name")));
+    super::knowledge_restore::call(ctx, Value::Object(a))
+}
+
+#[cfg(test)]
+mod tests;
