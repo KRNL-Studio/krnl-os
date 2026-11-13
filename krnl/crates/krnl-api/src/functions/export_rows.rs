@@ -1,0 +1,255 @@
+//! Export access checks and row shaping. TS: hub/convex/lib/exportRows.ts.
+use super::{export_format as format, js::truthy, str_of};
+use crate::{
+    access::{access, folder_path, take, visible_project_ids, Access, Feature, Level, Place, Projects},
+    rpc::Ctx,
+};
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::{Doc, Index, Order, Read};
+use serde_json::{json, Value};
+use std::{cell::RefCell, collections::HashMap};
+
+pub(crate) struct Exporter<'a> {
+    pub me: Doc,
+    pub ac: Access<'a>,
+    r: &'a Read<'a>,
+    projects: Projects,
+    cache: RefCell<HashMap<(Table, String), Option<Doc>>>,
+}
+impl<'a> Exporter<'a> {
+    // TS: hub/convex/lib/exportRows.ts:22 exporter.
+    pub fn new(ctx: &'a Ctx<'a>, r: &'a Read<'a>, me: Doc) -> AppResult<Self> {
+        let projects = visible_project_ids(ctx, r, &me)?;
+        Ok(Self { ac: access(ctx, r, &me), me, r, projects, cache: RefCell::default() })
+    }
+    fn get(&self, table: Table, id: &str) -> AppResult<Option<Doc>> {
+        let key = (table, id.to_owned());
+        if let Some(v) = self.cache.borrow().get(&key) {
+            return Ok(v.clone());
+        }
+        let row = self.r.get(table, id)?;
+        self.cache.borrow_mut().insert(key, row.clone());
+        Ok(row)
+    }
+    fn project_ok(&self, id: Option<&str>) -> bool {
+        id.is_none_or(|id| self.projects.has(id))
+    }
+    fn name(&self, id: Option<&str>) -> AppResult<String> {
+        Ok(match id.filter(|s| !s.is_empty()) {
+            Some(id) => self
+                .get(Table::Members, id)?
+                .and_then(|d| d.get("name").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "Someone".into()),
+            None => "Someone".into(),
+        })
+    }
+    fn scope_key(&self, id: Option<&str>) -> AppResult<String> {
+        Ok(match id.filter(|s| !s.is_empty()) {
+            Some(id) => self
+                .get(Table::Projects, id)?
+                .and_then(|d| d.get("key").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "project".into()),
+            None => "workspace".into(),
+        })
+    }
+    fn same_workspace(&self, row: &Doc) -> bool {
+        row.get("workspaceId").is_some() && row.get("workspaceId") == self.me.get("workspaceId")
+    }
+    fn channel_ok(&self, id: &str) -> AppResult<bool> {
+        let Some(c) = self.get(Table::Channels, id)? else { return Ok(false) };
+        Ok(self.same_workspace(&c)
+            && self.project_ok(text(&c, "projectId"))
+            && self.ac.can(&Place::of(&c), Feature::Chat, Level::View)?)
+    }
+    fn issue_ok(&self, id: &str) -> AppResult<bool> {
+        let Some(i) = self.get(Table::Issues, id)? else { return Ok(false) };
+        Ok(self.same_workspace(&i)
+            && self.project_ok(text(&i, "projectId"))
+            && self.ac.can(&Place::of(&i), Feature::Issues, Level::View)?)
+    }
+    fn doc_ok(&self, id: &str) -> AppResult<bool> {
+        let Some(d) = self.get(Table::Docs, id)? else { return Ok(false) };
+        Ok(self.same_workspace(&d)
+            && self.project_ok(text(&d, "projectId"))
+            && self.ac.at(&self.ac.list_place(&d, None)?)?.docs >= Level::View)
+    }
+    fn database_ok(&self, id: &str) -> AppResult<bool> {
+        let Some(d) = self.get(Table::Databases, id)? else { return Ok(false) };
+        Ok(self.same_workspace(&d)
+            && !truthy(d.get("archived"))
+            && self.project_ok(text(&d, "projectId"))
+            && self.ac.can(&Place::of(&d), Feature::Docs, Level::View)?)
+    }
+    fn row_ok(&self, id: &str) -> AppResult<bool> {
+        let Some(d) = self.get(Table::DatabaseRows, id)? else { return Ok(false) };
+        Ok(!truthy(d.get("archived")) && self.database_ok(str_of(&d, "databaseId"))?)
+    }
+    // TS: hub/convex/lib/exportRows.ts:107 readers, each `sees` in its original short-circuit order.
+    pub fn sees(&self, table: &str, d: &Doc) -> AppResult<bool> {
+        Ok(match table {
+            "projects" => self.project_ok(text(d, "_id")),
+            "folders" => self.ac.open(text(d, "_id"))?,
+            "channels" => self.channel_ok(str_of(d, "_id"))?,
+            "messages" => self.channel_ok(str_of(d, "channelId"))?,
+            "issues" => self.issue_ok(str_of(d, "_id"))?,
+            "issueMoves" => self.issue_ok(str_of(d, "issueId"))?,
+            "sites" => !truthy(d.get("archived")) && self.ac.perms(text(d, "projectId"))?.issues >= Level::View,
+            "githubRepos" | "changelogEntries" => self.ac.perms(text(d, "projectId"))?.issues >= Level::View,
+            "docs" => self.doc_ok(str_of(d, "_id"))?,
+            "docLinks" => self.doc_ok(str_of(d, "fromId"))? && self.doc_ok(str_of(d, "toId"))?,
+            "docMedia" => self.doc_ok(str_of(d, "docId"))?,
+            "databases" => self.database_ok(str_of(d, "_id"))?,
+            "databaseRows" => !truthy(d.get("archived")),
+            "databaseRelationEdges" => self.row_ok(str_of(d, "targetId"))?,
+            "databaseViews" => str_of(d, "visibility") != "personal" || d.get("createdBy") == self.me.get("_id"),
+            "databaseChanges" => self.row_ok(str_of(d, "rowId"))?,
+            "boards" => {
+                !truthy(d.get("archived"))
+                    && self.project_ok(text(d, "projectId"))
+                    && self.ac.can(&Place::of(d), Feature::Boards, Level::View)?
+            }
+            "runs" => self.ac.run_visible(d)?,
+            _ => true,
+        })
+    }
+    pub fn mine(&self, table: &str, d: &Doc) -> AppResult<bool> {
+        Ok(match table {
+            "messages" => {
+                d.get("authorId") == self.me.get("_id")
+                    && !truthy(d.get("deletedAt"))
+                    && self.channel_ok(str_of(d, "channelId"))?
+            }
+            "issueActivity" => str_of(d, "kind") == "comment" && d.get("authorId") == self.me.get("_id"),
+            "databaseComments" | "boardComments" => d.get("by") == self.me.get("_id"),
+            _ => false,
+        })
+    }
+    pub fn shape(&self, table: &str, d: &Doc) -> AppResult<Doc> {
+        let mut out = d.clone();
+        if table == "members" && truthy(d.get("removed")) {
+            out.retain(|k, _| {
+                ["_id", "_creationTime", "workspaceId", "kind", "name", "role", "removed"].contains(&k.as_str())
+            });
+        }
+        if table == "changelogEntries" {
+            let ids = d
+                .get("issueIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::Internal(anyhow::anyhow!("changelogEntries.issueIds is not an array")))?;
+            let mut visible = Vec::new();
+            for id in ids {
+                if self.issue_ok(id.as_str().unwrap_or_default())? {
+                    visible.push(id.clone());
+                }
+            }
+            out.insert("issueIds".into(), Value::Array(visible));
+        }
+        Ok(out)
+    }
+    // TS: hub/convex/lib/exportRows.ts:120 messages.text, 136 issues.text, 173 docs.text.
+    pub fn files(&self, table: &str, d: &Doc) -> AppResult<Vec<Value>> {
+        Ok(match table {
+            "messages" => {
+                let c = self.get(Table::Channels, str_of(d, "channelId"))?;
+                let dir = format!(
+                    "{}/{}",
+                    self.scope_key(c.as_ref().and_then(|c| text(c, "projectId")))?,
+                    c.as_ref()
+                        .map(|c| format::required_text(c, "name").map(format::slug))
+                        .transpose()?
+                        .unwrap_or_else(|| format!("channel-{}", format::short_id(str_of(d, "channelId"))))
+                );
+                let root = match text(d, "parentId").filter(|s| !s.is_empty()) {
+                    Some(id) => self.get(Table::Messages, id)?,
+                    None => None,
+                };
+                let reply = root
+                    .map(|root| {
+                        Ok::<_, AppError>((
+                            self.name(text(&root, "authorId"))?,
+                            root.get("createdAt")
+                                .or_else(|| root.get("_creationTime"))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(f64::NAN),
+                        ))
+                    })
+                    .transpose()?;
+                vec![format::message_block(d, self.name(text(d, "authorId"))?, dir, reply)?]
+            }
+            "issues" => {
+                let p = self.get(Table::Projects, str_of(d, "projectId"))?;
+                let range = Index::get(Table::IssueActivity, "by_issueId")?.eq("issueId", str_of(d, "_id"));
+                let rows = take(self.r.walk(&range, Order::Asc, None)?, 501, |_| true);
+                let mut comments = Vec::new();
+                for a in rows.iter().take(500) {
+                    let author = if truthy(a.get("authorId")) {
+                        self.name(text(a, "authorId"))?
+                    } else {
+                        a.get("github")
+                            .and_then(|g| g.get("login"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("GitHub")
+                            .to_owned()
+                    };
+                    comments.push((
+                        author,
+                        a.get("_creationTime").and_then(Value::as_f64).unwrap_or(f64::NAN),
+                        str_of(a, "kind").to_owned(),
+                        format::required_text(a, "body")?.to_owned(),
+                    ));
+                }
+                let key = format!(
+                    "{}-{}",
+                    p.as_ref().and_then(|p| text(p, "key")).unwrap_or("ISSUE"),
+                    super::database_shared::js_string(d.get("number"))
+                );
+                vec![format::issue_file(
+                    d,
+                    format::IssueMeta {
+                        key,
+                        project: p.and_then(|p| p.get("key").cloned()),
+                        assignee: if truthy(d.get("assigneeId")) {
+                            Some(json!(self.name(text(d, "assigneeId"))?))
+                        } else {
+                            None
+                        },
+                        creator: self.name(text(d, "creatorId"))?,
+                        comments,
+                        more: rows.len() > 500,
+                    },
+                )?]
+            }
+            "docs" => {
+                let folders = self.ac.folders()?;
+                let place = self.ac.list_place(d, None)?;
+                vec![format::doc_file(
+                    d,
+                    if truthy(d.get("projectId")) { Some(self.scope_key(text(d, "projectId"))?) } else { None },
+                    folder_path(&folders, place.folder_id.as_deref()),
+                    self.name(text(d, "updatedBy"))?,
+                )?]
+            }
+            _ => vec![],
+        })
+    }
+}
+fn text<'a>(d: &'a Doc, k: &str) -> Option<&'a str> {
+    d.get(k).and_then(Value::as_str)
+}
+pub(crate) fn without(mut row: Doc, never: &[&str]) -> Doc {
+    for field in never {
+        row.remove(*field);
+    }
+    row
+}
+pub(crate) fn attachment(table: &str, d: &Doc) -> Option<Value> {
+    ["issueMedia", "docMedia", "boardMedia"].contains(&table).then(|| {
+        let mut out = Doc::new();
+        for f in ["storageId", "name"] {
+            if let Some(v) = d.get(f) {
+                out.insert(f.into(), v.clone());
+            }
+        }
+        Value::Object(out)
+    })
+}

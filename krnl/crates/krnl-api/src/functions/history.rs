@@ -383,15 +383,32 @@ fn clear_batch(_app: &App, w: &Write, a: Value) -> AppResult<Value> {
 // ------------------------------------------------------------ export my data
 
 /// The History tables a person's own export carries (convex/exports.ts). TS: history.ts:776
-#[allow(dead_code)] // Read by exports.ts's port, which is not in yet.
 pub(crate) const HISTORY_EXPORT: [Table; 3] = [Table::HistorySessions, Table::HistoryMessages, Table::HistoryItems];
 
-/// One page of the signed-in person's own History, for their export. It walks down from their user row
-/// by lib/purge.ts's cascade map with lib/exportWalk.ts, neither of which is ported yet.
-/// TS: history.ts:785 exportHistoryPage
-#[allow(dead_code)] // Called by exports.ts's port, which is not in yet.
-pub(crate) fn export_history_page(_r: &Read, _user: &Doc, _table: Table, _cursor: Option<&str>) -> AppResult<Value> {
-    krnl_core::unported!("history:exportHistoryPage");
+/// One page of the signed-in person's own History. TS: history.ts:785 exportHistoryPage.
+pub(crate) fn export_history_page(r: &Read, user: &Doc, table: Table, cursor: Option<&str>) -> AppResult<Value> {
+    use super::{export_map, export_rows::without, export_walk};
+    let hops = export_map::hops_from("users", table.name())?
+        .filter(|_| export_map::exportable(table.name()))
+        .ok_or_else(|| bad_request("That table is not exported"))?;
+    let scope = format!("personal:{}:{}", str_of(user, "_id"), table.name());
+    let page = export_walk::page_of(
+        r,
+        hops,
+        user.clone(),
+        export_walk::decode(cursor, &scope)?,
+        |_, _| Ok(true),
+        |step| {
+            if step.row.get("userId") != user.get("_id") {
+                return Ok(None);
+            }
+            let row = without(step.row.clone(), export_map::never(table.name()));
+            let chars = export_walk::chars(&row)?;
+            Ok(Some((row, chars)))
+        },
+    )?;
+    Ok(json!({ "rows": page.rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+        "cursor": page.cursor.as_ref().map(|pos| export_walk::encode(&scope, pos)) }))
 }
 
 #[cfg(test)]
