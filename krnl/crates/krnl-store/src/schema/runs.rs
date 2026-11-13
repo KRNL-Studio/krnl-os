@@ -41,6 +41,16 @@ pub(super) static SCHEMA: Schema = Schema {
                 " ix_order_t, ix_order_v, created, id)",
             ),
         },
+        Migration {
+            // TS: hub/convex/schema.ts:1413-1414.
+            name: "runs/003-export-parent-indexes",
+            sql: concat!(
+                key!("runs", "channelId"),
+                key!("runs", "projectId"),
+                "create index runs_by_channelId on runs (ix_channelId_t, ix_channelId_v, created, id);\n",
+                "create index runs_by_projectId on runs (ix_projectId_t, ix_projectId_v, created, id);\n",
+            ),
+        },
     ],
     indexes: &[
         Index::new(Table::Runs, "by_workspaceId_and_status", &["workspaceId", "status"]),
@@ -49,6 +59,8 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::Runs, "by_issueId", &["issueId"]),
         Index::new(Table::Runs, "by_threadId", &["threadId"]),
         Index::new(Table::Runs, "by_chainRootId", &["chainRootId"]),
+        Index::new(Table::Runs, "by_channelId", &["channelId"]),
+        Index::new(Table::Runs, "by_projectId", &["projectId"]),
         Index::new(Table::Runs, "by_agentId_and_status", &["agentId", "status"]),
         Index::new(
             Table::Runs,
