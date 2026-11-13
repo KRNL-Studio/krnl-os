@@ -889,7 +889,7 @@ fn history_checks_leaf_ownership_and_cross_user_cursor() {
     let u = w.app.store.read(|r| require_user(&Ctx::new(&w.app, &w.owner), r).map_err(anyhow::Error::from)).unwrap();
     let other_u =
         w.app.store.read(|r| require_user(&Ctx::new(&w.app, &other), r).map_err(anyhow::Error::from)).unwrap();
-    let session = w.put(Table::HistorySessions, json!({"userId":u["_id"],"endedAt":1}));
+    let session = w.put(Table::HistorySessions, json!({"userId":u["_id"],"endedAt":1.0}));
     let mut expected = BTreeSet::new();
     w.app
         .store
@@ -1196,4 +1196,22 @@ fn mixed_live_and_kept_unicode_file_names_preserve_index_order_at_page_boundary(
     let all = drain(|c| page(&w, &w.owner, "boardMedia", c));
     assert_eq!(all["rows"].as_array().unwrap().len(), 201);
     assert_eq!(ids(&all).len(), 201);
+}
+
+// Direct native integration gap: JSON cursors round-trip integral floating-point index keys as
+// integers. JavaScript compares them as the same number, so their parent must still be resumed.
+#[test]
+fn numeric_parent_keys_resume_after_json_cursor_round_trip() {
+    let w = World::new("exports-numeric-parent");
+    let project = w.put(Table::Projects, json!({"workspaceId":w.ws,"name":"Project","key":"P","order":0.0}));
+    let expected:BTreeSet<String>=w.app.store.write(|t|(0..250).map(|i|t.insert(Table::Folders,fields(json!({"workspaceId":w.ws,"projectId":project,"name":format!("Folder {i}"),"order":i as f64})))).collect()).unwrap();
+    let first = page(&w, &w.owner, "folders", None);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 200);
+    assert!(first["cursor"].is_string());
+    let second = page(&w, &w.owner, "folders", first["cursor"].as_str());
+    assert_eq!(second["rows"].as_array().unwrap().len(), 50);
+    assert_eq!(second["cursor"], Value::Null);
+    let all = drain(|c| page(&w, &w.owner, "folders", c));
+    assert_eq!(ids(&all), expected);
+    assert_eq!(all["rows"].as_array().unwrap().len(), 250);
 }
