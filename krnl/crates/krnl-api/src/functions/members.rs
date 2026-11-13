@@ -758,8 +758,20 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
             w.patch(Table::RoomCodes, id(c), fields(json!({ "revoked": true })))?;
         }
     }
-    // TS: hub/convex/members.ts:411 revokes their MCP connections (`mcpGrants` by_userId). The store has the table
-    // but not that index yet; the revocation comes with the rest of the MCP sign-in port.
+    // TS: hub/convex/members.ts:411-420. Explicit null is defined, so only an absent revokedAt is live here.
+    if let Some(user_id) = set(m, "userId") {
+        let grants = Index::get(Table::McpGrants, "by_userId")?.eq("userId", user_id);
+        loop {
+            let theirs = |g: &Doc| set(g, "memberId") == Some(member_id) && !g.contains_key("revokedAt");
+            let live = for_change(w.walk(&grants, Order::Asc, None)?, 200, theirs);
+            if live.is_empty() {
+                break;
+            }
+            for g in &live {
+                w.patch(Table::McpGrants, id(g), fields(json!({ "revokedAt": now })))?;
+            }
+        }
+    }
     // TS: hub/convex/members.ts:421 their dev mode sign-ins.
     let connections = Index::get(Table::SiteConnections, "by_memberId")?.eq("memberId", member_id);
     loop {
@@ -790,6 +802,19 @@ fn end_membership(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
             w.patch(Table::Runs, id(run), fields(json!({ "status": "failed", "endedAt": now, "tail": ASKER_LEFT })))?;
         }
     }
+    Ok(())
+}
+
+/// Shown on retained authored content after its author's account is deleted.
+// TS: hub/convex/members.ts:443
+pub(crate) const DELETED_USER: &str = "Deleted user";
+
+/// End the membership before removing its account link. Authored content keeps this member ID.
+// TS: hub/convex/members.ts:447-450
+#[allow(dead_code, reason = "the future account deletion settlement will consume this private helper")]
+pub(crate) fn end_for_deleted_account(ctx: &Ctx, w: &Write, m: &Doc) -> AppResult<()> {
+    end_membership(ctx, w, m)?;
+    w.patch(Table::Members, id(m), fields(json!({ "name": DELETED_USER, "userId": null })))?;
     Ok(())
 }
 
@@ -1045,3 +1070,6 @@ mod tests {
         assert_eq!(refused("codex@mac", "Rohit"), ("bad_request", "Only agents are merged".to_owned()));
     }
 }
+
+#[cfg(test)]
+mod deletion_tests;

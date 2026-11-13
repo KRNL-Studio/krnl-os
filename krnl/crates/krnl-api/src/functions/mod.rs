@@ -100,6 +100,7 @@ mod work_queue_state;
 mod working_rules;
 #[cfg(test)]
 mod working_rules_tests;
+mod workspace_deletion;
 mod workspaces;
 
 /// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
