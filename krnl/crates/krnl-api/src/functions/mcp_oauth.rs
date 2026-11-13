@@ -2,24 +2,60 @@
 //! modules ask of a connection's token and the management of stored connections. Consent, exchange
 //! and refresh are not ported yet.
 
-use krnl_core::access::{Viewer, Visible};
+use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{unported, AppError, AppResult, Table};
 use krnl_store::{Cursor, Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional, required};
-use super::js::truthy;
+use super::js::{js_slice, js_trim, truthy};
 use super::many::each_once;
 use super::{fields, now_ms, str_of, Functions, Run};
-use crate::access::require_user;
+use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
+    ("mcpOAuth:existingAgent", Run::Query(existing_agent)),
     ("mcpOAuth:list", Run::Query(list)),
     ("mcpOAuth:revoke", Run::Mutation(revoke)),
     ("mcpOAuth:revokeMany", Run::Mutation(revoke_many)),
 ];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExistingAgentArgs {
+    workspace_id: String,
+    name: String,
+}
+
+/// TS: hub/convex/mcpOAuth.ts:129-145 existingAgent. Only the invited key's permissions leave here.
+fn existing_agent(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let ExistingAgentArgs { workspace_id, name } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let me = require_member(ctx, r, &workspace_id)?;
+    if !is_admin(&me) {
+        return Ok(Visible::empty());
+    }
+    let name = js_slice(js_trim(&name), 60);
+    // Both equality fields are fixed, so Read::first has the source index's creation/id order.
+    let Some(member) = r.first(Table::Members, &[("workspaceId", json!(workspace_id)), ("name", json!(name))])? else {
+        return Ok(Visible::empty());
+    };
+    let key_id = member.get("agent").and_then(|a| a.get("keyId")).and_then(Value::as_str).filter(|id| !id.is_empty());
+    let key = match key_id {
+        Some(id) => r.get(Table::ApiKeys, id)?,
+        None => None,
+    };
+    let Some(key) =
+        key.filter(|k| !truthy(member.get("removed")) && truthy(k.get("invited")) && !truthy(k.get("revoked")))
+    else {
+        return Ok(Visible::empty());
+    };
+    Ok(check(&viewer_for(&me), (member, key), &|v: &Viewer, (member, _): &(Doc, Doc)| in_workspace(v, member))
+        .map(|row| row.map(|(_, key)| json!({ "perms": key.get("perms") })))
+        .unwrap_or_else(Visible::empty))
+}
 
 /// TS: mcpOAuth.ts:56-61. Duplicate registrations fail `.unique()` rather than choosing a name.
 fn client_for(r: &Read, client_id: &str) -> AppResult<Option<Doc>> {
