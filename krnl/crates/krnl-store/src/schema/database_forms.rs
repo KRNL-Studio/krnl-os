@@ -16,6 +16,16 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index databaseForms_by_databaseId on databaseForms (ix_databaseId_t, ix_databaseId_v, created, id);\n",
             "create index databaseForms_by_tokenHash on databaseForms (ix_tokenHash_t, ix_tokenHash_v, created, id)",
         ),
+    }, Migration {
+        name: "database_forms/002-durable-form-limits",
+        // Private per-profile state, outside domain rows and their change log.
+        sql: "create table databaseFormLimits (
+            name text not null,
+            key text not null,
+            value real not null,
+            ts real not null,
+            primary key (name, key)
+        ) without rowid",
     }],
     indexes: &[
         Index::new(Table::DatabaseForms, "by_databaseId", &["databaseId"]),

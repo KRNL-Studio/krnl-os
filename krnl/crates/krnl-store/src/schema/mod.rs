@@ -504,3 +504,189 @@ mod attachment_upload_tests {
             .any(|t| ["fileUploads", "fileUploadChunks", "fileUploadUsers"].contains(&t.name())));
     }
 }
+
+#[cfg(test)]
+mod form_limit_tests {
+    use super::*;
+    use crate::{connect, rusqlite, temp_db, Store};
+    use krnl_core::Table;
+
+    const ADDED: &str = "database_forms/002-durable-form-limits";
+    const FORM: &str = " {\"name\":\"Existing form\",\"databaseId\":\"database\",\"enabled\":false}\n";
+
+    fn ran(c: &rusqlite::Connection) -> Vec<(String, f64)> {
+        c.prepare("select name,at from migrations order by name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn seed_op(c: &rusqlite::Connection) {
+        c.execute("insert into ops(seq,hlc,tbl,id,field,value) values(7,'fixture-hlc',?1,'old-form','name','\"Existing form\"')", [Table::DatabaseForms.number()]).unwrap();
+    }
+
+    fn assert_op(c: &rusqlite::Connection) {
+        let op: (i64, String, u32, String, String, String) = c
+            .query_row("select seq,hlc,tbl,id,field,value from ops", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap();
+        assert_eq!(
+            op,
+            (
+                7,
+                "fixture-hlc".into(),
+                Table::DatabaseForms.number(),
+                "old-form".into(),
+                "name".into(),
+                "\"Existing form\"".into()
+            )
+        );
+    }
+
+    fn assert_private(c: &rusqlite::Connection) {
+        assert!(!Table::ALL.iter().any(|t| t.name() == "databaseFormLimits"));
+        assert!(!indexes().any(|i| i.table().name() == "databaseFormLimits"));
+        let sql: String =
+            c.query_row("select sql from sqlite_master where name='databaseFormLimits'", [], |r| r.get(0)).unwrap();
+        assert!(sql.contains("primary key (name, key)"));
+        assert!(sql.ends_with("without rowid"));
+        let plan: String = c
+            .query_row(
+                "explain query plan select value,ts from databaseFormLimits where name=?1 and key=?2",
+                ["formIP", "hash"],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("SEARCH databaseFormLimits USING PRIMARY KEY (name=? AND key=?)"), "{plan}");
+    }
+
+    #[test]
+    fn form_limits_named_upgrade_preserves_forms_ops_and_migration_records_and_reopens() {
+        let path = temp_db("form-limits-named-upgrade");
+        let key = [62; 32];
+        let old;
+        {
+            let c = connect(&path, &key).unwrap();
+            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            for m in migrations().filter(|m| m.name != ADDED) {
+                c.execute_batch(m.sql).unwrap();
+                c.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
+            }
+            c.execute("insert into databaseForms(id,created,doc) values('old-form',12.5,?1)", [FORM]).unwrap();
+            seed_op(&c);
+            old = ran(&c);
+        }
+        let mut first = None;
+        for reopen in 0..2 {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .read(|r| {
+                    let c = r.conn();
+                    assert_eq!(
+                        c.query_row("select created,doc from databaseForms where id='old-form'", [], |r| Ok((
+                            r.get::<_, f64>(0)?,
+                            r.get::<_, String>(1)?
+                        )))?,
+                        (12.5, FORM.into())
+                    );
+                    assert_op(c);
+                    assert_private(c);
+                    let now = ran(c);
+                    assert_eq!(now.len(), old.len() + 1);
+                    assert!(old.iter().all(|m| now.contains(m)), "old migration name or timestamp changed");
+                    assert_eq!(now.iter().filter(|(name, _)| name == ADDED).count(), 1);
+                    if let Some(first) = &first {
+                        assert_eq!(&now, first, "reopen reran a migration");
+                    }
+                    first = Some(now);
+                    let expected = if reopen == 0 { None } else { Some((0.25, 1234.5)) };
+                    use rusqlite::OptionalExtension;
+                    assert_eq!(
+                        c.query_row(
+                            "select value,ts from databaseFormLimits where name='formIP' and key='hash'",
+                            [],
+                            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+                        )
+                        .optional()?,
+                        expected
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            if reopen == 0 {
+                store
+                    .write(|w| {
+                        w.conn().execute(
+                            "insert into databaseFormLimits(name,key,value,ts) values('formIP','hash',0.25,1234.5)",
+                            [],
+                        )?;
+                        assert!(w
+                            .conn()
+                            .execute(
+                                "insert into databaseFormLimits(name,key,value,ts) values('formIP','hash',8,9)",
+                                []
+                            )
+                            .is_err());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn form_limits_fresh_and_counted_upgrades_are_private_empty_and_idempotent() {
+        for counted_version in [0, 3] {
+            let path = temp_db("form-limits-fresh-counted");
+            let key = [63; 32];
+            if counted_version != 0 {
+                let c = connect(&path, &key).unwrap();
+                for m in counted().iter().take(counted_version) {
+                    c.execute_batch(m.sql).unwrap();
+                }
+                c.pragma_update(None, "user_version", counted_version).unwrap();
+                c.execute("insert into issues(id,created,doc) values('old-issue',5.5,' {\"title\":\"Kept\"}\n')", [])
+                    .unwrap();
+                seed_op(&c);
+            }
+            let mut first = None;
+            for _ in 0..2 {
+                let store = Store::open(&path, &key).unwrap();
+                store
+                    .read(|r| {
+                        let c = r.conn();
+                        assert_private(c);
+                        assert_eq!(
+                            c.query_row("select count(*) from databaseFormLimits", [], |r| r.get::<_, i64>(0))?,
+                            0
+                        );
+                        assert_eq!(c.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))?, crate::NAMED);
+                        let now = ran(c);
+                        assert_eq!(now.len(), migrations().count());
+                        if let Some(first) = &first {
+                            assert_eq!(&now, first);
+                        }
+                        first = Some(now);
+                        if counted_version != 0 {
+                            assert_op(c);
+                            assert_eq!(
+                                c.query_row("select created,doc from issues where id='old-issue'", [], |r| Ok((
+                                    r.get::<_, f64>(0)?,
+                                    r.get::<_, String>(1)?
+                                )))?,
+                                (5.5, " {\"title\":\"Kept\"}\n".into())
+                            );
+                        } else {
+                            assert_eq!(c.query_row("select count(*) from ops", [], |r| r.get::<_, i64>(0))?, 0);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+}

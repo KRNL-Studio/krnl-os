@@ -441,7 +441,7 @@ pub(crate) fn public_form(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Value> 
 #[allow(dead_code, reason = "the form route (/api/forms/) is its caller, not mounted yet")]
 pub(crate) fn trap(ctx: &Ctx, w: &Write, token: &str, now: f64) -> AppResult<Value> {
     if let Some(current) = active(ctx, w, token)? {
-        limit(w, ctx.app.store.path(), &FORM_TRAPPED, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
+        limit(w, &FORM_TRAPPED, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
     }
     Ok(Value::Null)
 }
@@ -451,11 +451,10 @@ pub(crate) fn trap(ctx: &Ctx, w: &Write, token: &str, now: f64) -> AppResult<Val
 #[allow(dead_code, reason = "the form route (/api/forms/) is its caller, not mounted yet")]
 pub(crate) fn attempt(ctx: &Ctx, w: &Write, client_ip: Option<&str>, token: &str, now: f64) -> AppResult<Value> {
     let Some(current) = active(ctx, w, token)? else { return Ok(json!("unavailable")) };
-    let db = ctx.app.store.path();
     // Keyed by the address the transport reports. A forwarded header the caller typed would let one sender
     // rotate through as many buckets as it likes.
-    let ip = limit(w, db, &FORM_IP, &caller_key(client_ip), 1.0, now)?;
-    let form = limit(w, db, &FORM_TOTAL, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
+    let ip = limit(w, &FORM_IP, &caller_key(client_ip), 1.0, now)?;
+    let form = limit(w, &FORM_TOTAL, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
     Ok(json!(if ip && form { "ok" } else { "limited" }))
 }
 
@@ -533,14 +532,13 @@ pub(crate) fn submit(ctx: &Ctx, w: &Write, token: &str, answers: &Value, now: f6
     let row = Value::Object(row);
     validate_values(database.get("properties").unwrap_or(&Value::Null), &row)?;
     let form_id = form["_id"].as_str().unwrap_or_default();
-    let db = ctx.app.store.path();
     // The day's allowance is used up only by a response that is saved: anything that fails below rolls this
     // back with the rest.
     let daily = form["dailyLimit"].as_f64().unwrap_or(FORM_DAILY_DEFAULT);
-    if !room_today(db, form_id, daily, now)? {
+    if !room_today(w, form_id, daily, now)? {
         return Ok(json!({ "full": true }));
     }
-    limit(w, db, &FORM_DAILY, form_id, 1.0, now)?;
+    limit(w, &FORM_DAILY, form_id, 1.0, now)?;
     let actor_id = form["actorId"].as_str().unwrap_or_default().to_owned();
     let database_id = str_of(&database, "_id");
     let result = add_for(

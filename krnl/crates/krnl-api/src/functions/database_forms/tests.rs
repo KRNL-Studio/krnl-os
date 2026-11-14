@@ -520,10 +520,15 @@ fn a_bot_trap_hit_is_counted_on_its_own_and_never_spends_the_budgets_people_shar
         assert_eq!(f.post_at(&token, body, "192.0.2.1", now).status, 200);
     }
     assert_eq!(f.count(), 10);
-    let db = f.w.app.store.path();
-    let trapped = held(db, &FORM_TRAPPED, &f.form).unwrap();
-    assert_eq!(rate_of(&FORM_TRAPPED) - trapped.value, 120.0);
-    assert!(held(db, &FORM_TOTAL, &f.form).unwrap().value > 85.0);
+    f.w.app
+        .store
+        .read(|r| {
+            let trapped = held(r, &FORM_TRAPPED, &f.form)?.unwrap();
+            assert_eq!(rate_of(&FORM_TRAPPED) - trapped.value, 120.0);
+            assert!(held(r, &FORM_TOTAL, &f.form)?.unwrap().value > 85.0);
+            Ok(())
+        })
+        .unwrap();
 }
 
 // TS: hub/convex/databaseForms.test.ts:523. The page text is left out.
@@ -609,8 +614,7 @@ fn a_form_with_no_number_set_takes_500_responses_a_day() {
     assert!(f.form().get("dailyLimit").is_none());
     let now = now_ms();
     // 499 already taken today: one more fits, then the form is full.
-    let db = f.w.app.store.path().to_owned();
-    f.internal(|_, w| limit(w, &db, &FORM_DAILY, &f.form, 499.0, now).map(Value::Bool)).unwrap();
+    f.internal(|_, w| limit(w, &FORM_DAILY, &f.form, 499.0, now).map(Value::Bool)).unwrap();
     assert_eq!(f.post_at(&token, json!({"title":"Last","email":"ok@example.com"}), "192.0.2.1", now).status, 200);
     assert_eq!(f.post_at(&token, json!({"title":"Over","email":"ok@example.com"}), "192.0.2.1", now).status, 429);
 }
@@ -976,4 +980,83 @@ fn save_refuses_an_unknown_argument_and_a_missing_defaults() {
     assert!(matches!(f.w.call(&f.w.owner, "databaseForms:save", missing), Err(AppError::BadArgs(_))));
     assert_eq!(f.forms().len(), 1);
     assert!(f.w.call(&f.w.owner, "databaseForms:save", base).is_ok());
+}
+
+// Durability regression for databaseForms.ts:329-350: an error after the answer and daily debit were staged
+// rolls back both. Unlike the database-ceiling control above, this proves the debit happened first.
+#[test]
+fn an_error_after_staging_an_answer_rolls_back_the_persisted_daily_debit_and_domain_writes() {
+    let f = fixture("forms-staged-rollback");
+    f.another_form(Some(1.0), false, &["title", "email"]).unwrap();
+    let token = f.publish();
+    let now = now_ms();
+    let ops = || {
+        f.w.app.store.read(|r| Ok(r.conn().query_row("select count(*) from ops", [], |r| r.get::<_, i64>(0))?)).unwrap()
+    };
+    let before_ops = ops();
+    let error = f
+        .internal(|ctx, w| {
+            assert_eq!(submit(ctx, w, &token, &json!({"title":"Staged","email":"ok@example.com"}), now)?, Value::Null);
+            let daily = held(w, &FORM_DAILY, &f.form)?.unwrap();
+            assert_eq!(daily.value, FORM_DAILY_MAX - 1.0, "no daily debit was staged");
+            let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", f.db.as_str());
+            let staged = decide(w.walk(&range, Order::Asc, None)?, 2);
+            assert_eq!(staged.len(), 1, "no answer was staged");
+            assert_eq!(staged[0]["values"]["title"], "Staged");
+            assert!(w.conn().query_row("select count(*) from ops", [], |r| r.get::<_, i64>(0)).unwrap() > before_ops);
+            Err(fail("fixture_rollback", "Roll back the staged answer"))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Roll back the staged answer");
+    f.w.app
+        .store
+        .read(|r| {
+            assert!(held(r, &FORM_DAILY, &f.form)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ops(), before_ops);
+    assert_eq!(f.count(), 0);
+    assert!(f.rows().is_empty());
+    assert_eq!(f.post_at(&token, json!({"title":"Saved","email":"ok@example.com"}), "192.0.2.1", now).status, 200);
+    assert_eq!(f.count(), 1);
+}
+
+// TS: databaseForms.ts:271-273: both minute buckets are taken, including the form bucket when the IP refuses.
+#[test]
+fn concurrent_attempts_serialize_both_persisted_minute_debits_without_saving_answers() {
+    let f = fixture("forms-concurrent-attempts");
+    let token = f.publish();
+    let now = now_ms();
+    let ip = "192.0.2.40";
+    let barrier = std::sync::Barrier::new(12);
+    let allowed = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..12)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    f.attempt(&token, ip, now)
+                })
+            })
+            .collect();
+        tasks.into_iter().map(|t| t.join().unwrap()).filter(|v| v == "ok").count()
+    });
+    assert_eq!(allowed, 10);
+    f.w.app
+        .store
+        .read(|r| {
+            assert_eq!(held(r, &FORM_IP, &caller_key(Some(ip)))?.unwrap().value, 0.0);
+            assert_eq!(held(r, &FORM_TOTAL, &f.form)?.unwrap().value, 88.0);
+            assert!(held(r, &FORM_DAILY, &f.form)?.is_none());
+            let stored_key: String = r.conn().query_row(
+                "select key from databaseFormLimits where name='formIP' and key=?1",
+                [caller_key(Some(ip))],
+                |r| r.get(0),
+            )?;
+            assert_eq!(stored_key, caller_key(Some(ip)));
+            assert_ne!(stored_key, ip);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.count(), 0);
 }
