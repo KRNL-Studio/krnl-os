@@ -8,6 +8,7 @@ pub mod access;
 mod agent_keys_tests;
 mod attachments;
 pub mod functions;
+mod history_http;
 pub mod live;
 pub mod native_auth;
 mod pair;
@@ -403,6 +404,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
+        .merge(history_http::router())
         .merge(pair::router())
         .merge(side_by_side::router())
         .fallback(static_ui)
