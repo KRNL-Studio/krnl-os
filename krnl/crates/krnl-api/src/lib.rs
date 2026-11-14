@@ -123,6 +123,9 @@ pub struct App {
     native_auth: native_auth::NativeAuth,
     /// Trusted per-App form keys. Neither is configured by default; native setup is deferred.
     form_turnstile: functions::FormTurnstileSettings,
+    /// Tests isolate key, issuer and frame-clock fixtures from process-wide configuration.
+    #[cfg(test)]
+    devmode_config: functions::DevmodeTestConfig,
 }
 
 impl App {
@@ -146,6 +149,8 @@ impl App {
             stored_total: Default::default(),
             native_auth: Default::default(),
             form_turnstile: Default::default(),
+            #[cfg(test)]
+            devmode_config: Default::default(),
         }
     }
 
@@ -408,6 +413,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
         .merge(functions::form_router())
+        .merge(functions::devmode_router())
         .merge(history_http::router())
         .merge(pair::router())
         .merge(side_by_side::router())

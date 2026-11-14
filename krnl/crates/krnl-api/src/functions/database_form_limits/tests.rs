@@ -218,3 +218,25 @@ fn rollback_restores_existing_bucket_time_and_discards_new_buckets() {
     assert_eq!(result.unwrap_err().to_string(), "owned fixture rollback");
     assert_eq!(store.read(|r| Ok(snapshot(r))).unwrap(), before);
 }
+
+// TS: hub/convex/publicLimits.test.ts:8,41. The two page families and submission budgets stay separate.
+#[test]
+fn devmode_frame_and_form_pages_have_independent_address_buckets() {
+    let scratch = Scratch::new();
+    let store = Store::open(&scratch.db(), &KEY).unwrap();
+    let (_, writes) = store
+        .write_tracked(|w| {
+            for _ in 0..60 {
+                assert_eq!(devmode_frame(w, BUCKET_KEY, NOW)?, (true, 0.0));
+            }
+            assert_eq!(devmode_frame(w, BUCKET_KEY, NOW)?, (false, 1000.0));
+            assert_eq!(form_page(w, BUCKET_KEY, NOW)?, (true, 0.0));
+            assert!(check(w, &FORM_IP, BUCKET_KEY, 10.0, NOW)?);
+            assert_eq!(devmode_frame(w, "other-address", NOW)?, (true, 0.0));
+            assert_eq!(held(w, &DEVMODE_FRAME, BUCKET_KEY)?, Some(Held { value: 0.0, ts: NOW }));
+            assert_eq!(held(w, &FORM_PAGE, BUCKET_KEY)?, Some(Held { value: 59.0, ts: NOW }));
+            Ok(())
+        })
+        .unwrap();
+    assert!(writes.is_empty());
+}

@@ -40,6 +40,9 @@ pub(crate) struct Limit {
 /// TS: publicLimits.ts:14 formPage. Only the loopback form controller takes these turns.
 const FORM_PAGE: Limit =
     Limit { name: "formPage", kind: Kind::TokenBucket, rate: 60.0, period: MINUTE, capacity: 60.0 };
+/// TS: publicLimits.ts:15 devmodeFrame. Its address bucket is independent of formPage.
+const DEVMODE_FRAME: Limit =
+    Limit { name: "devmodeFrame", kind: Kind::TokenBucket, rate: 60.0, period: MINUTE, capacity: 60.0 };
 
 /// TS: databaseFormLimits.ts:7 formLimiter
 pub(crate) const FORM_IP: Limit =
@@ -114,11 +117,19 @@ pub(crate) fn limit(w: &Write, l: &Limit, key: &str, count: f64, now: f64) -> Ap
 /// TS: publicLimits.ts:23 take. `retryAfter` is milliseconds until one page turn fits.
 /// Reuse the same private SQL debit and calculation, without changing any form submission limit.
 pub(crate) fn form_page(w: &Write, key: &str, now: f64) -> AppResult<(bool, f64)> {
-    if limit(w, &FORM_PAGE, key, 1.0, now)? {
+    page(w, &FORM_PAGE, key, now)
+}
+
+pub(crate) fn devmode_frame(w: &Write, key: &str, now: f64) -> AppResult<(bool, f64)> {
+    page(w, &DEVMODE_FRAME, key, now)
+}
+
+fn page(w: &Write, budget: &Limit, key: &str, now: f64) -> AppResult<(bool, f64)> {
+    if limit(w, budget, key, 1.0, now)? {
         return Ok((true, 0.0));
     }
-    let next = calculate(held(w, &FORM_PAGE, key)?, &FORM_PAGE, now, 1.0);
-    Ok((false, -next.value * FORM_PAGE.period / FORM_PAGE.rate))
+    let next = calculate(held(w, budget, key)?, budget, now, 1.0);
+    Ok((false, -next.value * budget.period / budget.rate))
 }
 
 /// `formLimiter.check(ctx, name, { key, count })`: whether `count` tokens could be taken, taking none.
