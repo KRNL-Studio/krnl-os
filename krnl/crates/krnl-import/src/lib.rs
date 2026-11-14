@@ -57,6 +57,8 @@ use krnl_store::{Op, Store, Write};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+mod row_schema;
+
 const FORMAT: &str = "krnl-os-workspace";
 const VERSION: u64 = 1;
 /// The clock readings one millisecond holds: the counter's six digits.
@@ -197,6 +199,7 @@ struct Run<'a, 'c> {
     seq: u64,
     /// Each row of the file so far, and its table.
     ids: HashMap<String, String>,
+    identities: row_schema::Identities,
     placed: Vec<(Place, String, String)>,
     counts: BTreeMap<String, Count>,
     /// Each member's person, and whether they are still a member.
@@ -233,6 +236,7 @@ impl<'a, 'c> Run<'a, 'c> {
             footer: None,
             seq: 0,
             ids: HashMap::new(),
+            identities: row_schema::Identities::default(),
             placed: Vec::new(),
             counts: BTreeMap::new(),
             members: HashMap::new(),
@@ -380,6 +384,8 @@ impl<'a, 'c> Run<'a, 'c> {
             }
         }
         self.ensure_points_inside(&table, &id, &doc)?;
+        row_schema::validate(&table, &id, &doc)?;
+        self.identities.check(self.w, &table, &id, &doc)?;
         let person_here = table == "users" && self.person_here(&id, &doc)?;
         if !person_here {
             ensure!(!self.here(&id)?, "{table} {id} is in this database already: an import only adds rows");

@@ -79,8 +79,29 @@ const FILE_LINE: usize = 13;
 
 /// An id of a table the core has not ported, as the hosted app makes them: unique, and not one the
 /// core can read the table of.
-fn other_id(prefix: &str) -> String {
-    format!("{prefix}{}", &new_id(Table::Users)[prefix.len()..])
+fn other_id(table: &str) -> String {
+    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    krnl_core::id::new_id_numbered(snapshot["numbers"][table].as_u64().unwrap() as u32)
+}
+
+fn permissions() -> Value {
+    json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "edit" })
+}
+
+fn database_doc(s: &Sample, name: &str) -> Value {
+    json!({ "workspaceId": s.ws, "name": name, "description": "", "properties": [],
+        "rowCount": 0, "nextSequence": 1, "createdBy": member_of(s, ME_MEMBER), "archived": false })
+}
+
+fn database_row_doc(s: &Sample, database: &str, values: Value) -> Value {
+    json!({ "workspaceId": s.ws, "databaseId": database, "values": values, "order": 0,
+        "createdBy": member_of(s, ME_MEMBER), "editedBy": member_of(s, ME_MEMBER), "editedAt": 0,
+        "archived": false, "sequence": 1, "searchText": "" })
+}
+
+fn feed_doc(s: &Sample, repo: &str) -> Value {
+    json!({ "workspaceId": s.ws, "projectId": s.project, "githubRepoId": repo,
+        "productId": "product", "repoId": 1, "mode": "pulls", "addedBy": member_of(s, ME_MEMBER) })
 }
 
 fn row(table: &str, id: &str, created: f64, doc: Value) -> Value {
@@ -96,46 +117,62 @@ fn sample_of(me: String, bea: String) -> Sample {
     let ws = new_id(Table::Workspaces);
     let (project, issue) = (new_id(Table::Projects), new_id(Table::Issues));
     let (ended_run, open_run, key) = (new_id(Table::Runs), new_id(Table::Runs), new_id(Table::ApiKeys));
-    let (repo, file) = (other_id("jd7"), other_id("kg2"));
+    let (repo, file) = (other_id("githubRepos"), other_id("_storage"));
+    let (owner, member) = (new_id(Table::Members), new_id(Table::Members));
     let bytes = b"hello";
     let digest = b64(&Sha256::digest(bytes));
     let tables = ["workspaces", "apiKeys", "members", "projects", "issues", "runs", "githubRepos", "users", "_storage"];
     let lines = vec![
         json!({ "kind": "header", "format": FORMAT, "version": 1, "exportedAt": EXPORTED, "workspace": { "id": ws, "name": "Verify" }, "tables": tables }),
-        row("workspaces", &ws, 1793927223251.0, json!({ "name": "Verify", "slug": "verify" })),
-        row("apiKeys", &key, 1793927223300.0, json!({ "workspaceId": ws, "label": "mac" })),
+        row("workspaces", &ws, 1793927223251.0, json!({ "name": "Verify", "color": "blue", "createdBy": me })),
         row(
-            "members",
-            &new_id(Table::Members),
-            1793927223346.0,
-            json!({ "workspaceId": ws, "userId": me, "role": "owner", "kind": "human" }),
+            "apiKeys",
+            &key,
+            1793927223300.0,
+            json!({ "workspaceId": ws, "label": "mac", "perms": permissions(), "createdBy": owner, "revoked": false }),
         ),
         row(
             "members",
-            &new_id(Table::Members),
+            &owner,
+            1793927223346.0,
+            json!({ "workspaceId": ws, "userId": me, "role": "owner", "kind": "human", "name": "Verify Owner" }),
+        ),
+        row(
+            "members",
+            &member,
             1793927223347.5,
-            json!({ "workspaceId": ws, "userId": bea, "role": "member", "kind": "human" }),
+            json!({ "workspaceId": ws, "userId": bea, "role": "member", "kind": "human", "name": "Bea" }),
         ),
         row(
             "projects",
             &project,
             1793927223400.0,
-            json!({ "workspaceId": ws, "name": "Launch", "key": "LAU", "nextIssueNumber": 4 }),
+            json!({ "workspaceId": ws, "name": "Launch", "key": "LAU", "nextIssueNumber": 4, "color": "blue", "status": "active", "order": 0 }),
         ),
         row(
             "issues",
             &issue,
             1793927223797.0,
-            json!({ "workspaceId": ws, "projectId": project, "number": 3, "title": "Venue", "labels": [] }),
+            json!({ "workspaceId": ws, "projectId": project, "number": 3, "title": "Venue", "labels": [], "status": "todo", "priority": 0, "creatorId": owner, "rank": 0 }),
         ),
         row(
             "runs",
             &ended_run,
             1793927224000.0,
-            json!({ "workspaceId": ws, "status": "done", "endedAt": 1793927225000.0_f64 }),
+            json!({ "workspaceId": ws, "status": "done", "endedAt": 1793927225000.0_f64, "agentId": owner, "requestedBy": owner, "prompt": "Book", "expiresAt": 1793927300000.0_f64 }),
         ),
-        row("runs", &open_run, 1793927224100.0, json!({ "workspaceId": ws, "status": "queued" })),
-        row("githubRepos", &repo, 1793927224200.0, json!({ "workspaceId": ws, "name": "krnl-os" })),
+        row(
+            "runs",
+            &open_run,
+            1793927224100.0,
+            json!({ "workspaceId": ws, "status": "queued", "agentId": owner, "requestedBy": owner, "prompt": "Book", "expiresAt": 1793927300000.0_f64 }),
+        ),
+        row(
+            "githubRepos",
+            &repo,
+            1793927224200.0,
+            json!({ "workspaceId": ws, "projectId": project, "installationId": 1, "repoId": 1, "fullName": "krnl/krnl-os", "defaultBranch": "main", "private": true, "automation": true, "addedBy": owner }),
+        ),
         row("users", &me, 1793927223250.0, json!({ "name": "Verify Owner", "email": "Verify@Atlas.test" })),
         row("users", &bea, 1793927223260.0, json!({ "name": "Bea", "email": "bea@atlas.test" })),
         row(
@@ -243,19 +280,19 @@ fn member_of(s: &Sample, line: usize) -> String {
 }
 
 #[test]
-fn import_repair_e_carried_member_may_lack_name_without_being_rewritten() {
+fn a_carried_member_without_name_is_refused_without_being_rewritten() {
     let t = Temp::new("nameless-member");
     let s = sample();
-    let id = member_of(&s, BEA_MEMBER);
     let store = t.store();
-    let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
-    assert_eq!(report.tables.get("members"), Some(&count(2, 2, 0)));
-    let member = store.read(|r| r.get(Table::Members, &id)).unwrap().unwrap();
-    assert!(member.get("name").is_none());
-    assert_eq!(member.get("workspaceId"), Some(&json!(s.ws)));
-    assert_eq!(member.get("userId"), Some(&json!(s.bea)));
-    assert_eq!(member.get("role"), Some(&json!("member")));
-    assert_eq!(member.get("kind"), Some(&json!("human")));
+    let lines = s.edited(|l| {
+        l[BEA_MEMBER]["doc"].as_object_mut().unwrap().remove("name");
+    });
+    let error = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+    assert!(error.contains("doc.name: expected required field"), "{error}");
+    assert!(store.read(|r| r.get(Table::Members, &member_of(&s, BEA_MEMBER))).unwrap().is_none());
+    for table in ["workspaces", "users", "members", "importedRows", "importedFiles", "ops", "deviceSignIns"] {
+        assert_eq!(sql_count(&store, &format!("select count(*) from {table}")), 0);
+    }
 }
 
 #[test]
@@ -317,7 +354,7 @@ fn a_workspace_moves_in_with_every_row_accounted_for() {
             assert_eq!(kept, want.join(", "));
             let repo: String =
                 r.conn().query_row("select doc from importedRows where id = ?1", [&s.repo], |row| row.get(0))?;
-            assert_eq!(serde_json::from_str::<Value>(&repo)?, json!({ "workspaceId": s.ws, "name": "krnl-os" }));
+            assert_eq!(serde_json::from_str::<Value>(&repo)?, s.lines[REPO_ROW]["doc"]);
             let (content, sha): (Vec<u8>, String) =
                 r.conn().query_row("select content, sha256 from importedFiles where id = ?1", [&s.file], |row| {
                     Ok((row.get(0)?, row.get(1)?))
@@ -521,7 +558,7 @@ fn a_file_that_does_not_add_up_changes_nothing() {
                 l[0]["tables"].as_array_mut().unwrap().push(json!("roomCodes"));
                 l.push(row(
                     "roomCodes",
-                    &other_id("rc1"),
+                    &other_id("roomCodes"),
                     1793927224400.0,
                     json!({ "workspaceId": s.ws, "code": "4821" }),
                 ));
@@ -595,7 +632,7 @@ fn work_that_had_not_ended_is_kept_aside() {
     let s = sample();
     let store = t.store();
     // A run with an end time that says it is still running, and an issue whose queued job controls it.
-    let job = json!({ "dependsOn": [], "reviewerId": "r", "budgetMinutes": 30, "maxAttempts": 1, "attempts": 0, "revision": 1, "state": "queued" });
+    let job = json!({ "dependsOn": [], "reviewerId": member_of(&s, BEA_MEMBER), "budgetMinutes": 30, "maxAttempts": 1, "attempts": 0, "revision": 1, "state": "queued" });
     // And a scheduled job, which an export never carries: here it would run again.
     let scheduled = new_id(Table::ScheduledFunctions);
     let lines = s.edited(|l| {
@@ -630,7 +667,7 @@ fn work_that_had_not_ended_is_kept_aside() {
     // A job that has ended stays on its issue.
     let t = Temp::new("ended-job");
     let store = t.store();
-    let accepted = json!({ "dependsOn": [], "reviewerId": "r", "budgetMinutes": 30, "maxAttempts": 1, "attempts": 1, "revision": 1, "state": "accepted" });
+    let accepted = json!({ "dependsOn": [], "reviewerId": member_of(&s, BEA_MEMBER), "budgetMinutes": 30, "maxAttempts": 1, "attempts": 1, "revision": 1, "state": "accepted" });
     let lines = s.edited(|l| l[ISSUE]["doc"]["workQueue"] = accepted.clone());
     assert_eq!(import(&store, &t.file(&lines), "verify@atlas.test").unwrap().queue_jobs, 0);
     let issue = store.read(|r| Ok(r.get(Table::Issues, &s.issue)?.unwrap())).unwrap();
@@ -888,7 +925,15 @@ fn a_row_kept_aside_that_names_the_earlier_account_stops_the_import() {
     let store = t.store();
     let token = format!("local|{}", store.device());
     let earlier = earlier_account(&store, &token);
-    let lines = s.edited(|l| l[REPO_ROW]["doc"]["ownerId"] = json!(earlier));
+    let lines = s.edited(|l| {
+        l[0]["tables"].as_array_mut().unwrap().push(json!("legacyOwner"));
+        l.push(row(
+            "legacyOwner",
+            &other_id("githubLinks"),
+            1793927224500.0,
+            json!({ "workspaceId": s.ws, "ownerId": earlier }),
+        ));
+    });
     let e = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
     assert!(format!("{e:#}").contains("1 importedRows name it"), "{e:#}");
     assert_eq!(sql_count(&store, "select count(*) from importedRows"), 0);
@@ -959,7 +1004,7 @@ fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
         })
     };
     let grant = |member: &str| {
-        let fields = json!({ "workspaceId": s.ws, "memberId": member, "projectId": s.project, "role": "write" });
+        let fields = json!({ "workspaceId": s.ws, "memberId": member, "projectId": s.project, "perms": permissions() });
         row("grants", &new_id(Table::Grants), 1793927224300.0, fields)
     };
     // Rows the hosted app had deleted, or that another device has: here they could let someone into
@@ -989,8 +1034,8 @@ fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
     let lines = s.edited(|l| {
         l[0]["tables"].as_array_mut().unwrap().push(json!("grants"));
         l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{bea}> about the venue"));
-        l[ISSUE]["doc"]["assigneeId"] = json!(new_id(Table::Users));
-        l[ISSUE]["doc"]["lastRunId"] = json!(new_id(Table::Runs));
+        l[ISSUE]["doc"]["assigneeId"] = json!(bea);
+        l[ISSUE]["doc"]["ticks"] = json!([{ "text": new_id(Table::Runs), "by": bea, "at": 0 }]);
         l.insert(WORKSPACE + 1, grant(&bea));
     });
     let t = Temp::new("links-ok");
@@ -1016,12 +1061,11 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
         row("issueDescriptions", &new_id(Table::IssueDescriptions), 1793927224400.0, fields)
     };
     let activity = |fields: Value| row("issueActivity", &new_id(Table::IssueActivity), 1793927224450.0, fields);
-    let feed = |fields: Value| row("releaseFeeds", &other_id("kh3"), 1793927224460.0, fields);
+    let feed = |fields: Value| row("releaseFeeds", &other_id("releaseFeeds"), 1793927224460.0, fields);
     let channel = new_id(Table::Channels);
     let in_channel = row("channels", &channel, 1793927224470.0, json!({ "workspaceId": s.ws, "name": "general" }));
     let reply = |root: &str| {
-        let fields =
-            json!({ "workspaceId": s.ws, "channelId": channel, "parentId": root, "body": "Booked", "authorId": bea });
+        let fields = json!({ "workspaceId": s.ws, "channelId": channel, "parentId": root, "body": "Booked", "authorId": bea, "kind": "note", "mentions": [] });
         row("messages", &new_id(Table::Messages), 1793927224480.0, fields)
     };
     // Another workspace's issue, which this device does not have yet: by sync, these rows would
@@ -1045,7 +1089,7 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
         ),
         (
             "a feed of a repository it does not hold, kept aside",
-            with(vec![feed(json!({ "githubRepoId": other_id("jd7"), "seq": 1 }))]),
+            with(vec![feed(feed_doc(&s, &other_id("githubRepos")))]),
             "which is not in the export of Verify",
         ),
         (
@@ -1071,7 +1115,7 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
         (
             "a comment whose issue is a project",
             with(vec![activity(json!({ "issueId": s.project, "kind": "change", "body": "Moved" }))]),
-            "which is a row of projects, not of issues",
+            "doc.issueId: expected an ID for issues",
         ),
         (
             "a description whose issue is not an id",
@@ -1103,10 +1147,15 @@ fn a_row_whose_parent_is_not_in_the_file_stops_the_import() {
     let lines = with(vec![
         description(&s.issue),
         activity(json!({ "issueId": s.issue, "authorId": bea, "kind": "comment", "body": "Booked" })),
-        feed(json!({ "githubRepoId": s.repo, "seq": 1 })),
+        feed(feed_doc(&s, &s.repo)),
         reply(&root),
         in_channel.clone(),
-        row("messages", &root, 1793927224475.0, json!({ "workspaceId": s.ws, "channelId": channel, "body": "Venue?" })),
+        row(
+            "messages",
+            &root,
+            1793927224475.0,
+            json!({ "workspaceId": s.ws, "channelId": channel, "body": "Venue?", "authorId": bea, "kind": "note", "mentions": [] }),
+        ),
     ]);
     let t = Temp::new("parents-ok");
     let report = import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
@@ -1205,7 +1254,7 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
                 &db,
                 1793927225000.0,
                 json!({ "workspaceId": s.ws, "projectId": s.project, "name": "Leads",
-                "properties": properties, "rowCount": 2, "nextSequence": 3, "timeRefreshAt": 1793927300000.0_f64,
+                "description": "", "archived": false, "properties": properties, "rowCount": 2, "nextSequence": 3, "timeRefreshAt": 1793927300000.0_f64,
                 "createdBy": me }),
             ),
             row(
@@ -1220,7 +1269,7 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
                 &acme,
                 1793927225002.0,
                 json!({ "workspaceId": s.ws, "databaseId": db, "sequence": 1,
-                "order": 1024, "archived": false, "values": { "title": "Acme" }, "search": "acme",
+                "order": 1024, "archived": false, "values": { "title": "Acme" }, "searchText": "acme",
                 "createdBy": me, "editedBy": me, "editedAt": 1793927225002.0_f64 }),
             ),
             row(
@@ -1228,7 +1277,7 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
                 &lead,
                 1793927225003.0,
                 json!({ "workspaceId": s.ws, "databaseId": db, "sequence": 2,
-                "order": 2048, "archived": false, "values": { "title": "Lead", "company": [acme] }, "search": "lead",
+                "order": 2048, "archived": false, "values": { "title": "Lead", "company": [acme] }, "searchText": "lead",
                 "createdBy": me, "editedBy": me, "editedAt": 1793927225003.0_f64 }),
             ),
             row(
@@ -1244,7 +1293,7 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
                 &comment,
                 1793927225005.0,
                 json!({ "workspaceId": s.ws, "databaseId": db,
-                "rowId": lead, "body": "Call them", "authorId": me }),
+                "rowId": lead, "body": "Call them", "by": me }),
             ),
             row(
                 "databaseRelationEdges",
@@ -1297,13 +1346,12 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
     let no_page = s.edited(|l| {
         l[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseRows")]);
         l.extend([
-            row("databases", &db, 1793927225000.0, json!({ "workspaceId": s.ws, "name": "Leads" })),
-            row(
-                "databaseRows",
-                &acme,
-                1793927225002.0,
-                json!({ "workspaceId": s.ws, "databaseId": db, "pageId": page, "values": {} }),
-            ),
+            row("databases", &db, 1793927225000.0, database_doc(&s, "Leads")),
+            row("databaseRows", &acme, 1793927225002.0, {
+                let mut doc = database_row_doc(&s, &db, json!({}));
+                doc["pageId"] = json!(page);
+                doc
+            }),
         ]);
     });
     let error = format!("{:#}", import(&store, &t.file(&no_page), "verify@atlas.test").unwrap_err());
@@ -1317,8 +1365,7 @@ fn a_database_moves_in_with_its_rows_views_history_comments_and_relation_edges()
             "databaseRows",
             &new_id(Table::DatabaseRows),
             1793927225002.0,
-            json!({ "workspaceId": s.ws,
-            "databaseId": new_id(Table::Databases), "values": { "title": "Lost" } }),
+            database_row_doc(&s, &new_id(Table::Databases), json!({ "title": "Lost" })),
         ));
     });
     let error = format!("{:#}", import(&store, &t.file(&orphan), "verify@atlas.test").unwrap_err());
@@ -1386,7 +1433,7 @@ fn database_templates_import_into_their_table_not_imported_rows() {
 }
 
 #[test]
-fn carried_database_template_may_lack_values_without_being_rewritten() {
+fn a_carried_database_template_without_values_is_refused_without_being_rewritten() {
     let t = Temp::new("template-without-values");
     let s = sample();
     let store = t.store();
@@ -1395,15 +1442,18 @@ fn carried_database_template_may_lack_values_without_being_rewritten() {
     let lines = s.edited(|lines| {
         lines[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseTemplates")]);
         lines.extend([
-            row("databases", &database, 1793927225000.0, json!({"workspaceId":s.ws,"projectId":s.project,"name":"Leads","properties":[{"id":"title","name":"Name","type":"title"}],"rowCount":0,"nextSequence":1,"createdBy":member_of(&s, ME_MEMBER),"archived":false})),
-            row("databaseTemplates", &template, 1793927225001.0, json!({"workspaceId":s.ws,"databaseId":database,"name":"Carried","order":0})),
+            row("databases", &database, 1793927225000.0, json!({"workspaceId":s.ws,"projectId":s.project,"name":"Leads","description":"","properties":[{"id":"title","name":"Name","type":"title"}],"rowCount":0,"nextSequence":1,"createdBy":member_of(&s, ME_MEMBER),"archived":false})),
+            row("databaseTemplates", &template, 1793927225001.0, json!({"workspaceId":s.ws,"databaseId":database,"name":"Carried","values":{},"order":0})),
         ]);
     });
-    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
-    assert_eq!(report.tables["databaseTemplates"], count(1, 1, 0));
-    let imported = store.read(|r| r.get(Table::DatabaseTemplates, &template)).unwrap().unwrap();
-    assert!(imported.get("values").is_none());
-    assert_eq!(imported.get("databaseId"), Some(&json!(database)));
+    let mut lines = lines;
+    lines.iter_mut().find(|l| l["id"] == template).unwrap()["doc"].as_object_mut().unwrap().remove("values");
+    let error = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+    assert!(error.contains("doc.values: expected required field"), "{error}");
+    assert!(store.read(|r| r.get(Table::DatabaseTemplates, &template)).unwrap().is_none());
+    for table in ["databaseTemplates", "databases", "importedRows", "importedFiles", "ops", "deviceSignIns"] {
+        assert_eq!(sql_count(&store, &format!("select count(*) from {table}")), 0);
+    }
 }
 
 /// A board and its operations land in their tables. Its media waits beside the file it claims, as a page's
@@ -1535,7 +1585,7 @@ fn a_boards_comments_move_in_with_it_and_a_reply_answers_a_thread_on_its_own_boa
         (
             "a reply naming a board as its thread",
             with(vec![comment(&reply, &board, Some(&other), 1793927225002.0)]),
-            "as its parent, which is a row of boards, not of boardComments",
+            "doc.threadId: expected an ID for boardComments",
         ),
     ];
     for (what, lines, says) in cases {
@@ -1865,4 +1915,849 @@ fn mcp_clients_are_excluded_and_existing_opaque_registrations_stay_inert() {
         })
         .unwrap();
     assert_eq!(kept, (opaque, 8.0, container));
+}
+
+/// Complete synthetic moving-in rows, explicitly shaped from the official descriptors. Negative
+/// tests edit these completed controls; the importer never supplies missing fields.
+fn complete_sample() -> Sample {
+    let mut s = sample();
+    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let tables = snapshot["tables"].as_object().unwrap();
+    let mut ids: BTreeMap<String, String> = tables.keys().map(|t| (t.clone(), other_id(t))).collect();
+    for l in &s.lines {
+        if let (Some(table), Some(id)) = (l["table"].as_str(), l["id"].as_str()) {
+            ids.insert(table.to_owned(), id.to_owned());
+        }
+    }
+    let id = |t: &str| ids[t].clone();
+    let me = member_of(&s, ME_MEMBER);
+    let actor = new_id(Table::Members);
+    let mut extra = Vec::new();
+    for table in tables.keys().filter(|t| !s.lines.iter().any(|l| l["table"] == t.as_str())) {
+        let doc = match table.as_str() {
+            "boards" => {
+                json!({ "workspaceId": s.ws, "name": "Map", "theme": "unparsed", "board": "opaque board\0", "snapshotAt": 0, "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false })
+            }
+            "boardOps" => {
+                json!({ "boardId": id("boards"), "hid": "h", "by": me, "label": "Op", "op": "unparsed", "inv": "also unparsed" })
+            }
+            "boardComments" => {
+                json!({ "workspaceId": s.ws, "boardId": id("boards"), "cardId": "c", "body": "Comment", "by": me })
+            }
+            "boardMedia" => json!({ "boardId": id("boards"), "name": "image.png", "storageId": s.file }),
+            "channels" => json!({ "workspaceId": s.ws, "name": "general" }),
+            "changelogEntries" => {
+                json!({ "workspaceId": s.ws, "projectId": s.project, "repoId": 1, "repo": "krnl/krnl-os", "releaseId": 2, "tag": "v1", "name": "Release", "notes": "", "url": "https://example.test", "prerelease": false, "publishedAt": 0, "issueIds": [s.issue] })
+            }
+            "databaseChanges" => {
+                json!({ "workspaceId": s.ws, "databaseId": id("databases"), "rowId": id("databaseRows"), "propertyId": "title", "before": null, "after": {"encoded": [{"$integer":"/////////38="}, {"$bytes":"AP8R"}, {"$float":"AAAAAAAAAIA="}]}, "by": me, "at": {"$float":"AAAAAAAA8H8="}, "batchId": "b" })
+            }
+            "databaseComments" => {
+                json!({ "workspaceId": s.ws, "databaseId": id("databases"), "rowId": id("databaseRows"), "body": "Comment", "by": me })
+            }
+            "databaseForms" => {
+                json!({ "workspaceId": s.ws, "databaseId": id("databases"), "name": "Contact", "fields": [{"propertyId":"title","label":"Name","help":"","required":true}], "defaults": {"$bytes":"AP8R"}, "thankYou": "Thanks", "enabled": true, "actorId": actor })
+            }
+            "databaseRelationEdges" => {
+                json!({ "sourceId": id("databaseRows"), "propertyId": "relation", "targetId": id("databaseRows"), "databaseId": id("databases") })
+            }
+            "databaseRows" => database_row_doc(&s, &id("databases"), json!({"title":"Row"})),
+            "databaseTemplates" => {
+                json!({ "workspaceId": s.ws, "databaseId": id("databases"), "name": "Template", "values": null, "order": 0 })
+            }
+            "databaseViews" => {
+                json!({ "workspaceId": s.ws, "databaseId": id("databases"), "name": "Table", "type": "table", "config": {}, "order": 0 })
+            }
+            "databases" => {
+                let mut doc = database_doc(&s, "Records");
+                doc["properties"] = json!([{ "id": "title", "name": "Name", "type": "title" }]);
+                doc["timeRefreshAt"] = json!(123);
+                doc
+            }
+            "docs" => {
+                json!({ "workspaceId": s.ws, "title": "Page\0", "markdown": "Text", "createdBy": me, "updatedBy": me, "updatedAt": 0, "archived": false, "sourceId": "source", "blocks": {"nested":[{"$float":"AAAAAAAA+H8="}]} })
+            }
+            "docRevisions" => {
+                json!({ "workspaceId": s.ws, "docId": id("docs"), "revision": 1, "createdBy": me, "createdAt": 0 })
+            }
+            "docLinks" => json!({ "workspaceId": s.ws, "fromId": id("docs"), "toId": id("docs") }),
+            "docMedia" => {
+                json!({ "workspaceId": s.ws, "docId": id("docs"), "storageId": s.file, "createdBy": me, "name": "file", "contentType": "text/plain", "size": 5 })
+            }
+            "folders" => json!({ "workspaceId": s.ws, "projectId": s.project, "name": "Folder", "order": 0 }),
+            "githubInstallations" => {
+                json!({ "workspaceId": s.ws, "installationId": 1, "account": "krnl", "accountType": "Organisation", "addedBy": me })
+            }
+            "githubLinks" => {
+                json!({ "workspaceId": s.ws, "projectId": s.project, "issueId": s.issue, "repoId": 1, "repo": "krnl/krnl-os", "kind": "pull", "title": "PR", "url": "https://example.test", "at": 0 })
+            }
+            "grants" => json!({ "workspaceId": s.ws, "memberId": me, "perms": permissions() }),
+            "issueActivity" => json!({ "issueId": s.issue, "kind": "comment", "body": "Comment" }),
+            "issueDescriptions" => {
+                json!({ "issueId": s.issue, "revision": 1, "description": "Description", "authorId": me })
+            }
+            "issueMedia" => {
+                json!({ "workspaceId": s.ws, "issueId": s.issue, "storageId": s.file, "createdBy": me, "name": "page.png", "contentType": "image/png", "size": 5, "role": "page" })
+            }
+            "issueMoves" => json!({ "workspaceId": s.ws, "projectId": s.project, "number": 2, "issueId": s.issue }),
+            "messages" => {
+                json!({ "workspaceId": s.ws, "channelId": id("channels"), "authorId": me, "body": "Note", "kind": "note", "mentions": [me] })
+            }
+            "pins" => {
+                json!({ "workspaceId": s.ws, "projectId": s.project, "siteId": id("sites"), "issueId": s.issue, "createdBy": me, "origin": "https://example.test", "route": "/", "url": "https://example.test/", "target": { "tag": "button", "css": [], "rect": {"x":0,"y":0,"w":1,"h":1}, "point": {"x":0,"y":0}}, "page": { "title": "Page", "viewport": {"w":1,"h":1,"dpr":1}, "scrollY":0,"userAgent":"test"}, "evidence": {"console":[],"network":[],"steps":[]} })
+            }
+            "prosemirrorSync/snapshots" => json!({ "id": id("docs"), "version": 1, "content": "unparsed" }),
+            "prosemirrorSync/deltas" => {
+                json!({ "id": id("docs"), "version": 2, "clientId": {"$float":"AAAAAAAAAIA="}, "steps": ["unparsed"] })
+            }
+            "releaseFeeds" => feed_doc(&s, &s.repo),
+            "retiredKeys" => json!({ "workspaceId": s.ws, "projectId": s.project, "key": "OLD" }),
+            "reviews" => {
+                json!({ "workspaceId": s.ws, "issueId": s.issue, "round": 1, "reviewer": "Terra", "verdict": "approve", "findings": [], "by": me, "at": 0 })
+            }
+            "roomCodes" => {
+                json!({ "workspaceId": s.ws, "role": "member", "perms": permissions(), "createdBy": me, "uses": 0, "revoked": false })
+            }
+            "sites" => {
+                json!({ "workspaceId": s.ws, "projectId": s.project, "name": "App", "origins": ["https://example.test"], "createdBy": me })
+            }
+            "whatsTrueLinks" => {
+                json!({ "workspaceId": s.ws, "projectId": s.project, "origin": "https://example.test", "productId": "product", "name": "Facts", "slug": "facts", "enabledBy": me })
+            }
+            "workingRules" => {
+                json!({ "workspaceId": s.ws, "text": "Rules", "revision": 1, "updatedBy": me, "updatedAt": 0 })
+            }
+            "_scheduled_functions" => json!({ "name": "inert", "args": [], "scheduledTime": 0 }),
+            _ => panic!("missing explicit fixture for {table}"),
+        };
+        extra.push(row(table, &id(table), 1793927225000.5, doc));
+    }
+    extra.push(row(
+        "members",
+        &actor,
+        1793927225000.5,
+        json!({"workspaceId":s.ws,"kind":"agent","name":"Form: Contact","role":"member"}),
+    ));
+    s.lines = s.edited(|l| {
+        l[0]["tables"] = json!(tables.keys().collect::<Vec<_>>());
+        l.extend(extra);
+    });
+    s
+}
+
+#[test]
+fn schema_complete_positive_export_preserves_all_destinations_and_values() {
+    let t = Temp::new("schema-complete");
+    let s = complete_sample();
+    if let Ok(out) = std::env::var("KRNL_IMPORT_SCHEMA_CONTROL_OUT") {
+        std::fs::write(out, serde_json::to_vec_pretty(&s.lines).unwrap()).unwrap();
+    }
+    let store = t.store();
+    let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables.len(), 47);
+    assert_eq!((report.rows(), report.files, report.bytes), (51, 1, 5));
+    store
+        .read(|r| {
+            for line in s.lines.iter().filter(|l| l["kind"] == "row") {
+                let (table, id) = (line["table"].as_str().unwrap(), line["id"].as_str().unwrap());
+                let mut expected = line["doc"].clone();
+                if table == "databases" {
+                    expected.as_object_mut().unwrap().remove("timeRefreshAt");
+                }
+                match place(table, expected.as_object().unwrap())? {
+                    Place::Store(t) => {
+                        let mut doc = r.get(t, id)?.unwrap();
+                        assert_eq!(doc.remove("_creationTime").unwrap().as_f64(), line["creationTime"].as_f64());
+                        doc.remove("_id");
+                        assert_eq!(Value::Object(doc), expected, "{table}");
+                    }
+                    Place::Kept => {
+                        let (doc, created): (String, f64) = r.conn().query_row(
+                            "select doc,created from importedRows where tbl=?1 and id=?2",
+                            [table, id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        assert_eq!(serde_json::from_str::<Value>(&doc)?, expected, "{table}");
+                        assert_eq!(Some(created), line["creationTime"].as_f64());
+                    }
+                }
+            }
+            let bytes: Vec<u8> =
+                r.conn().query_row("select content from importedFiles where id=?1", [&s.file], |r| r.get(0))?;
+            assert_eq!(bytes, b"hello");
+            assert_eq!(
+                sign_in::bound_user(r, &format!("local|{}", store.device()))?,
+                Binding::Bound { user_id: s.me.clone(), via: Via::Import }
+            );
+            Ok(())
+        })
+        .unwrap();
+    let logged = store.ops_since(0, 10000).unwrap().0;
+    let change = s.lines.iter().find(|l| l["table"] == "databaseChanges").unwrap();
+    for field in ["before", "after", "at"] {
+        assert!(logged.iter().any(|o| o.id == change["id"].as_str().unwrap()
+            && o.field == field
+            && o.value.as_ref() == Some(&change["doc"][field])));
+    }
+}
+
+#[test]
+fn schema_refuses_required_type_and_identity_regressions() {
+    let s = complete_sample();
+    let cases = [
+        (
+            "missing docs.title",
+            s.edited(|l| {
+                l.iter_mut().find(|l| l["table"] == "docs").unwrap()["doc"].as_object_mut().unwrap().remove("title");
+            }),
+        ),
+        (
+            "wrong kept githubRepos.fullName type",
+            s.edited(|l| {
+                l[REPO_ROW]["doc"]["fullName"] = json!(7);
+            }),
+        ),
+        (
+            "duplicate removed membership",
+            s.edited(|l| {
+                let mut duplicate = l[BEA_MEMBER].clone();
+                duplicate["id"] = json!(new_id(Table::Members));
+                duplicate["doc"]["removed"] = json!(true);
+                l.push(duplicate);
+            }),
+        ),
+    ];
+    let mut accepted = Vec::new();
+    for (name, lines) in cases {
+        let t = Temp::new("schema-regression");
+        let store = t.store();
+        if import(&store, &t.file(&lines), "verify@atlas.test").is_ok() {
+            accepted.push(name);
+        } else {
+            assert_eq!(ops(&store), 0, "{name}");
+        }
+    }
+    assert!(accepted.is_empty(), "malformed imports accepted: {accepted:?}");
+}
+
+#[test]
+fn schema_required_fields_and_representative_types_refuse_completed_controls() {
+    let s = complete_sample();
+    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let t = Temp::new("schema-required");
+    let store = t.store();
+    let mut deletions = 0;
+    let mut types = 0;
+    for (table, info) in snapshot["tables"].as_object().unwrap() {
+        let Some(fields) = info["documentType"]["value"].as_object() else { continue };
+        let at = s.lines.iter().position(|l| l["table"] == table.as_str()).unwrap();
+        let mut typed = false;
+        for (field, definition) in fields {
+            if definition["optional"] == true || never_carried(table, field) {
+                continue;
+            }
+            let lines = s.edited(|l| {
+                l[at]["doc"].as_object_mut().unwrap().remove(field);
+            });
+            let e = import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains(table), "{table}.{field}: {text}");
+            // Ownership and simple parent errors deliberately keep their earlier precedence.
+            assert!(
+                text.contains(&format!("doc.{field}"))
+                    || text.contains("is not of workspace")
+                    || text.contains("names no workspace and no parent"),
+                "{table}.{field}: {text}"
+            );
+            assert_eq!(ops(&store), 0);
+            deletions += 1;
+            if !typed && definition["fieldType"]["type"] != "any" && field != "workspaceId" {
+                let wrong = if definition["fieldType"]["type"] == "id" {
+                    json!(other_id(if definition["fieldType"]["tableName"] == "users" { "members" } else { "users" }))
+                } else {
+                    json!({"wrong":true})
+                };
+                let lines = s.edited(|l| {
+                    l[at]["doc"][field] = wrong;
+                });
+                let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+                assert!(e.contains(&format!("doc.{field}")), "{table}.{field}: {e}");
+                types += 1;
+                typed = true;
+            }
+        }
+    }
+    assert!(deletions > 250, "{deletions}");
+    assert_eq!(types, 45);
+    println!("required deletions={deletions}, representative typed tables={types}");
+}
+
+#[test]
+fn schema_fixed_omissions_and_header_cannot_change_requirements() {
+    let s = complete_sample();
+    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let t = Temp::new("schema-omissions");
+    let store = t.store();
+    for (table, info) in snapshot["tables"].as_object().unwrap() {
+        for field in info["omitted"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()) {
+            let lines = s.edited(|l| {
+                l[0].as_object_mut().unwrap().remove("removed");
+                l.iter_mut().find(|l| l["table"] == table.as_str()).unwrap()["doc"][field] =
+                    json!("forbidden synthetic field");
+            });
+            let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+            assert!(e.contains(&format!("has {field}, which an export never carries")), "{table}: {e}");
+        }
+    }
+    for (table, field) in [("docs", "title"), ("grants", "perms")] {
+        let lines = s.edited(|l| {
+            l[0]["removed"] = json!([{ "table": table, "fields": [field] }]);
+            l.iter_mut().find(|l| l["table"] == table).unwrap()["doc"].as_object_mut().unwrap().remove(field);
+        });
+        let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+        assert!(e.contains(&format!("doc.{field}")), "{e}");
+    }
+    assert_eq!(ops(&store), 0);
+}
+
+#[test]
+fn schema_nested_optional_any_and_encoded_controls() {
+    let s = complete_sample();
+    let t = Temp::new("schema-nested");
+    let store = t.store();
+    for level in ["chat", "issues", "docs", "boards", "agents"] {
+        let lines = s.edited(|l| {
+            l.iter_mut().find(|l| l["table"] == "grants").unwrap()["doc"]["perms"]
+                .as_object_mut()
+                .unwrap()
+                .remove(level);
+        });
+        let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+        assert!(e.contains(&format!("doc.perms.{level}")), "{e}");
+    }
+    let cases = [
+        ("grants", "perms", json!({"chat":"edit","issues":"edit","docs":"edit","boards":"edit"}), "doc.perms.agents"),
+        (
+            "grants",
+            "perms",
+            json!({"chat":"admin","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}),
+            "doc.perms.chat",
+        ),
+        ("databases", "properties", json!([{"id":"x","name":"X","type":"invented"}]), "doc.properties[0].type"),
+        (
+            "databaseForms",
+            "fields",
+            json!([{"propertyId":"title","label":"Name","help":"","required":"yes"}]),
+            "doc.fields[0].required",
+        ),
+        ("messages", "mentions", json!([s.me]), "doc.mentions[0]"),
+        ("docs", "tags", json!([7]), "doc.tags[0]"),
+        ("docs", "sourceId", Value::Null, "doc.sourceId"),
+        ("docs", "title", json!({"$integer":"AQAAAAAAAAA="}), "doc.title"),
+        ("docs", "blocks", json!({"nested":[{"$float":"AA=="}]}), "doc.blocks.nested[0]"),
+        (
+            "pins",
+            "target",
+            json!({"tag":"button","css":[],"rect":{"x":0,"y":0,"w":1,"h":1,"extra":0},"point":{"x":0,"y":0}}),
+            "doc.target.rect.extra",
+        ),
+        ("runs", "endedAt", json!("yesterday"), "doc.endedAt"),
+        (
+            "issues",
+            "workQueue",
+            json!({"dependsOn":[],"reviewerId":member_of(&s,ME_MEMBER),"budgetMinutes":30,"maxAttempts":1,"attempts":0,"revision":1,"state":"queued","extra":true}),
+            "doc.workQueue.extra",
+        ),
+    ];
+    for (table, field, value, path) in cases {
+        let lines = s.edited(|l| {
+            l.iter_mut().find(|l| l["table"] == table).unwrap()["doc"][field] = value;
+        });
+        let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+        assert!(e.contains(path), "{table}.{field}: {e}");
+        assert_eq!(ops(&store), 0);
+    }
+    let conversion =
+        json!({"propertyId":"title","batchId":"b","cursor":null,"target":{"id":"title","name":"Title","type":"text"}});
+    let invalid = s.edited(|l| {
+        let db = &mut l.iter_mut().find(|l| l["table"] == "databases").unwrap()["doc"];
+        db["conversion"] = conversion.clone();
+        db["conversion"]["cursor"] = json!(false);
+    });
+    let e = format!("{:#}", import(&store, &t.file(&invalid), "verify@atlas.test").unwrap_err());
+    assert!(e.contains("doc.conversion.cursor"), "{e}");
+    for cursor in [json!(null), json!("next")] {
+        let t = Temp::new("schema-nullable");
+        let lines = s.edited(|l| {
+            let db = &mut l.iter_mut().find(|l| l["table"] == "databases").unwrap()["doc"];
+            db["conversion"] = conversion.clone();
+            db["conversion"]["cursor"] = cursor;
+        });
+        import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+    }
+    for value in [json!(null), json!({}), json!(4), json!([false,"text",{"$bytes":"AP8R"}])] {
+        let t = Temp::new("schema-any");
+        let lines = s.edited(|l| {
+            l.iter_mut().find(|l| l["table"] == "databaseTemplates").unwrap()["doc"]["values"] = value.clone();
+        });
+        let store = t.store();
+        import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+        let id = lines.iter().find(|l| l["table"] == "databaseTemplates").unwrap()["id"].as_str().unwrap();
+        assert_eq!(store.read(|r| Ok(r.get(Table::DatabaseTemplates, id)?.unwrap()["values"].clone())).unwrap(), value);
+    }
+}
+
+#[test]
+fn schema_envelope_numbers_and_typed_references_are_checked_before_placement() {
+    let s = complete_sample();
+    let t = Temp::new("schema-ids");
+    let store = t.store();
+    for table in [
+        "issues",
+        "apiKeys",
+        "githubRepos",
+        "_storage",
+        "_scheduled_functions",
+        "prosemirrorSync/snapshots",
+        "prosemirrorSync/deltas",
+    ] {
+        for bad in [new_id(Table::Users), "not-an-id".to_owned()] {
+            let lines = s.edited(|l| {
+                l.iter_mut().find(|l| l["table"] == table).unwrap()["id"] = json!(bad);
+            });
+            let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+            assert!(e.contains("envelope.id: expected an ID for"), "{table}: {e}");
+        }
+    }
+    // A typed historical non-parent reference only needs its table number, not a current target.
+    let dangling = new_id(Table::Runs);
+    let lines = s.edited(|l| {
+        l[ENDED_RUN]["doc"]["afterRunId"] = json!(dangling);
+    });
+    import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+}
+
+#[test]
+fn schema_all_sixteen_cited_identities_refuse_duplicates_and_admit_different_scopes() {
+    let s = complete_sample();
+    let tables = [
+        "members",
+        "grants",
+        "workingRules",
+        "docs",
+        "docRevisions",
+        "docMedia",
+        "boardMedia",
+        "githubInstallations",
+        "releaseFeeds",
+        "boardOps",
+        "githubRepos",
+        "whatsTrueLinks",
+        "databaseRelationEdges",
+        "changelogEntries",
+        "issues",
+        "issueMoves",
+    ];
+    let refused = Temp::new("schema-identities");
+    let store = refused.store();
+    for table in tables {
+        let original = if table == "members" {
+            s.lines[BEA_MEMBER].clone()
+        } else {
+            s.lines.iter().find(|l| l["table"] == table).unwrap().clone()
+        };
+        let mut duplicate = original.clone();
+        duplicate["id"] = json!(other_id(table));
+        if table == "members" {
+            duplicate["doc"]["removed"] = json!(true);
+        }
+        let lines = s.edited(|l| l.push(duplicate.clone()));
+        let e = format!("{:#}", import(&store, &refused.file(&lines), "verify@atlas.test").unwrap_err());
+        assert!(e.contains(&format!("{table} ")) && e.contains("repeats identity"), "{table}: {e}");
+        assert_eq!(ops(&store), 0);
+        let second_project = other_id("projects");
+        let second_board = other_id("boards");
+        let second_repo = other_id("githubRepos");
+        let second_row = other_id("databaseRows");
+        let mut support = Vec::new();
+        match table {
+            "members" => {
+                duplicate["doc"].as_object_mut().unwrap().remove("userId");
+                duplicate["doc"]["kind"] = json!("agent");
+            }
+            "grants" | "workingRules" => duplicate["doc"]["projectId"] = json!(s.project),
+            "docs" => duplicate["doc"]["sourceId"] = json!("different source"),
+            "docRevisions" => duplicate["doc"]["revision"] = json!(2),
+            "docMedia" => duplicate["doc"]["storageId"] = json!(other_id("_storage")),
+            "boardMedia" | "boardOps" => {
+                let mut board = s.lines.iter().find(|l| l["table"] == "boards").unwrap().clone();
+                board["id"] = json!(second_board);
+                support.push(board);
+                duplicate["doc"]["boardId"] = json!(second_board);
+            }
+            "githubInstallations" => duplicate["doc"]["installationId"] = json!(2),
+            "releaseFeeds" => {
+                let mut repo = s.lines[REPO_ROW].clone();
+                repo["id"] = json!(second_repo);
+                repo["doc"]["repoId"] = json!(2);
+                support.push(repo);
+                duplicate["doc"]["githubRepoId"] = json!(second_repo);
+            }
+            "githubRepos" | "whatsTrueLinks" | "changelogEntries" | "issues" | "issueMoves" => {
+                let mut project = s.lines[PROJECT].clone();
+                project["id"] = json!(second_project);
+                support.push(project);
+                duplicate["doc"]["projectId"] = json!(second_project);
+            }
+            "databaseRelationEdges" => {
+                let mut r = s.lines.iter().find(|l| l["table"] == "databaseRows").unwrap().clone();
+                r["id"] = json!(second_row);
+                support.push(r);
+                duplicate["doc"]["targetId"] = json!(second_row);
+            }
+            _ => unreachable!(),
+        }
+        let positive = Temp::new("schema-identity-scope");
+        let lines = s.edited(|l| {
+            l.extend(support);
+            l.push(duplicate);
+        });
+        import(&positive.store(), &positive.file(&lines), "verify@atlas.test")
+            .unwrap_or_else(|e| panic!("{table}: {e:#}"));
+    }
+}
+
+#[test]
+fn schema_identity_exceptions_and_numeric_jsonb_equivalence() {
+    let s = complete_sample();
+    let lines = s.edited(|l| {
+        for table in [
+            "members",
+            "docs",
+            "docLinks",
+            "projects",
+            "reviews",
+            "roomCodes",
+            "apiKeys",
+            "databaseRows",
+            "boardOps",
+            "grants",
+            "users",
+            "issueMoves",
+        ] {
+            let mut duplicate = l.iter().find(|l| l["table"] == table).unwrap().clone();
+            duplicate["id"] = json!(other_id(table));
+            match table {
+                "members" => {
+                    duplicate["doc"].as_object_mut().unwrap().remove("userId");
+                    duplicate["doc"]["kind"] = json!("agent");
+                }
+                "docs" => {
+                    duplicate["doc"].as_object_mut().unwrap().remove("sourceId");
+                    l.iter_mut().find(|l| l["table"] == "docs").unwrap()["doc"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("sourceId");
+                }
+                "boardOps" => {
+                    duplicate["doc"]["hid"] = json!(format!("{}b", "x".repeat(80)));
+                    l.iter_mut().find(|l| l["table"] == table).unwrap()["doc"]["hid"] =
+                        json!(format!("{}a", "x".repeat(80)));
+                }
+                "grants" => {
+                    duplicate["doc"]["memberId"] = json!(member_of(&s, BEA_MEMBER));
+                    duplicate["doc"]["projectId"] = json!(s.project);
+                    l.iter_mut().find(|l| l["table"] == "grants").unwrap()["doc"]["projectId"] = json!(s.project);
+                }
+                "users" => {
+                    duplicate["doc"] = l[BEA_USER]["doc"].clone();
+                }
+                "issueMoves" => duplicate["doc"]["number"] = l[ISSUE]["doc"]["number"].clone(),
+                _ => {}
+            }
+            l.push(duplicate);
+        }
+    });
+    let t = Temp::new("schema-exceptions");
+    import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+    let refused = Temp::new("schema-numeric-equal");
+    let store = refused.store();
+    for (one, two) in
+        [(json!(1), json!(1.0)), (json!(1000), serde_json::from_str("1e3").unwrap()), (json!(0), json!(-0.0))]
+    {
+        let lines = s.edited(|l| {
+            let original = l.iter_mut().find(|l| l["table"] == "githubInstallations").unwrap();
+            original["doc"]["installationId"] = one;
+            let mut duplicate = original.clone();
+            duplicate["id"] = json!(other_id("githubInstallations"));
+            duplicate["doc"]["installationId"] = two;
+            l.push(duplicate);
+        });
+        let e = format!("{:#}", import(&store, &refused.file(&lines), "verify@atlas.test").unwrap_err());
+        assert!(e.contains("repeats identity"), "{e}");
+    }
+    let lines = s.edited(|l| {
+        let original = l.iter_mut().find(|l| l["table"] == "githubInstallations").unwrap();
+        original["doc"]["installationId"] = json!(9007199254740992_u64);
+        let mut duplicate = original.clone();
+        duplicate["id"] = json!(other_id("githubInstallations"));
+        duplicate["doc"]["installationId"] = json!(9007199254740993_u64);
+        l.push(duplicate);
+    });
+    let t = Temp::new("schema-large-distinct");
+    import(&t.store(), &t.file(&lines), "verify@atlas.test").unwrap();
+}
+
+#[test]
+fn schema_unknown_rows_remain_opaque_and_inert() {
+    let s = sample();
+    let unknown = other_id("githubStrays");
+    let raw = json!({"workspaceId":s.ws,"opaque":{"$notAnEncodedValue":true},"anything":null});
+    let lines = s.edited(|l| {
+        // An uncarried, non-native registry name also keeps the old opaque policy.
+        l[0]["tables"].as_array_mut().unwrap().extend([json!("futureTable"), json!("githubStrays")]);
+        l.push(row("futureTable", "opaque-row-id", 123.5, raw.clone()));
+        l.push(row("githubStrays", &unknown, 124.5, raw.clone()));
+    });
+    let t = Temp::new("schema-opaque");
+    let store = t.store();
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    for (table, id) in [("futureTable", "opaque-row-id"), ("githubStrays", unknown.as_str())] {
+        assert_eq!(report.tables[table], count(1, 0, 1));
+        let text: String = store
+            .read(|r| Ok(r.conn().query_row("select doc from importedRows where id=?1", [id], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), raw);
+    }
+}
+
+fn raw_state(store: &Store, tables: &[String]) -> Vec<(String, Vec<Vec<Value>>)> {
+    use krnl_store::rusqlite::types::ValueRef;
+    store
+        .read(|r| {
+            tables
+                .iter()
+                .map(|table| {
+                    let mut query = r.conn().prepare(&format!("select * from {table} order by 1"))?;
+                    let columns = query.column_count();
+                    let rows = query
+                        .query_map([], |row| {
+                            (0..columns)
+                                .map(|column| {
+                                    Ok(match row.get_ref(column)? {
+                                        ValueRef::Null => Value::Null,
+                                        ValueRef::Integer(i) => json!(i),
+                                        ValueRef::Real(f) => json!(f),
+                                        ValueRef::Text(t) => json!(std::str::from_utf8(t).unwrap()),
+                                        ValueRef::Blob(b) => json!({"bytes":b64(b)}),
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, krnl_store::rusqlite::Error>>()
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((table.clone(), rows))
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+#[test]
+fn schema_late_refusal_rolls_back_staged_rows_bytes_ops_and_existing_binding() {
+    let s = complete_sample();
+    let mut touched: Vec<String> = s
+        .lines
+        .iter()
+        .filter_map(|l| {
+            let table = l["table"].as_str()?;
+            let doc = l["doc"].as_object()?;
+            match place(table, doc).unwrap() {
+                Place::Store(t) => Some(t.name().to_owned()),
+                Place::Kept => None,
+            }
+        })
+        .collect();
+    touched.extend(["importedRows", "importedFiles", "ops", "deviceSignIns"].map(str::to_owned));
+    touched.sort();
+    touched.dedup();
+    for (populated, duplicate) in [(false, false), (false, true), (true, false), (true, true)] {
+        let t = Temp::new("schema-late-rollback");
+        let store = t.store();
+        let token = format!("local|{}", store.device());
+        let earlier = populated.then(|| earlier_account(&store, &token));
+        let old_workspace = new_id(Table::Workspaces);
+        let sentinel = other_id("_storage");
+        if populated {
+            store.write(|w| {
+            w.conn().execute("insert into workspaces (id,created,doc) values (?1,1,?2)",params![old_workspace,json!({"name":"Untouched old row","ownerId":"legacy"}).to_string()])?;
+            w.conn().execute("insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,'legacy',1,?2,?3)",params![other_id("apiKeys"),"not even JSON",old_workspace])?;
+            w.conn().execute("insert into importedFiles (id,workspaceId,contentType,size,sha256,content) values (?1,?2,'text/plain',8,?3,?4)",params![sentinel,old_workspace,b64(&Sha256::digest(b"sentinel")),b"sentinel".as_slice()])?;
+            Ok(())
+        }).unwrap();
+        }
+        let before = raw_state(&store, &touched);
+        let cursor = store.ops_since(0, 10000).unwrap();
+        let binding = store.read(|r| sign_in::bound_user(r, &token)).unwrap();
+        let mut bad = if duplicate {
+            s.lines[BEA_MEMBER].clone()
+        } else {
+            s.lines.iter().find(|l| l["table"] == "docs").unwrap().clone()
+        };
+        bad["id"] = json!(other_id(if duplicate { "members" } else { "docs" }));
+        if duplicate {
+            bad["doc"]["removed"] = json!(true);
+        } else {
+            bad["doc"].as_object_mut().unwrap().remove("title");
+        }
+        // Exercise the same Run in its transaction and inspect real staging before refusal.
+        let error = store
+            .write(|w| -> Result<()> {
+                let mut run = Run::new(w, token.clone(), "verify@atlas.test", 42, millis_now());
+                for line in s.lines.iter().take(s.lines.len() - 1) {
+                    run.take(line.clone())?;
+                }
+                run.end_file()?;
+                let workspace: String =
+                    w.conn().query_row("select doc from workspaces where id=?1", [&s.ws], |r| r.get(0))?;
+                assert_eq!(serde_json::from_str::<Value>(&workspace)?, s.lines[WORKSPACE]["doc"]);
+                let kept: String = w.conn().query_row(
+                    "select doc from importedRows where id=?1 and tbl='apiKeys'",
+                    [&s.key],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(serde_json::from_str::<Value>(&kept)?, s.lines[2]["doc"]);
+                let (bytes, hash): (Vec<u8>, String) =
+                    w.conn().query_row("select content,sha256 from importedFiles where id=?1", [&s.file], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                assert_eq!(bytes, b"hello");
+                assert_eq!(hash, b64(&Sha256::digest(b"hello")));
+                let staged: i64 =
+                    w.conn().query_row("select count(*) from ops where id=?1", [&s.issue], |r| r.get(0))?;
+                assert!(staged > 5, "actual staged issue ops: {staged}");
+                run.take(bad.clone())?;
+                bail!("late malformed row was accepted")
+            })
+            .unwrap_err();
+        let expected = if duplicate { "repeats identity" } else { "doc.title" };
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(raw_state(&store, &touched), before);
+        assert_eq!(store.ops_since(0, 10000).unwrap(), cursor);
+        // The public file path has a recomputed footer and fails for the same reason.
+        let lines = s.edited(|l| l.push(bad));
+        let e = format!("{:#}", import(&store, &t.file(&lines), "verify@atlas.test").unwrap_err());
+        assert!(e.contains(expected), "{e}");
+        assert_eq!(raw_state(&store, &touched), before);
+        assert_eq!(store.read(|r| sign_in::bound_user(r, &token)).unwrap(), binding);
+        drop(store);
+        let store = t.store();
+        assert_eq!(raw_state(&store, &touched), before);
+        assert_eq!(store.ops_since(0, 10000).unwrap(), cursor);
+        let report = import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+        assert_eq!(report.replaced.as_deref(), earlier.as_deref());
+        assert_eq!(report.rows(), 51);
+        if populated {
+            let bytes: Vec<u8> = store
+                .read(|r| {
+                    Ok(r.conn()
+                        .query_row("select content from importedFiles where id=?1", [&sentinel], |r| r.get(0))?)
+                })
+                .unwrap();
+            assert_eq!(bytes, b"sentinel");
+        }
+    }
+}
+
+#[test]
+fn schema_unscoped_identities_read_existing_live_and_kept_without_auditing_them() {
+    let s = complete_sample();
+    for (table, field) in [("docMedia", "storageId"), ("githubInstallations", "installationId")] {
+        for live in [false, true] {
+            if live && table == "githubInstallations" {
+                continue;
+            } // No native table exists yet.
+            let t = Temp::new("schema-existing-identity");
+            let store = t.store();
+            let incoming = s.lines.iter().find(|l| l["table"] == table).unwrap();
+            let id = other_id(table);
+            let old_workspace = other_id("workspaces");
+            // Deliberately old, incomplete data: only read the cited key; do not revalidate it.
+            let old = json!({field:incoming["doc"][field].clone(),"legacy":true}).to_string();
+            store
+                .write(|w| {
+                    if live {
+                        w.conn().execute("insert into docMedia (id,created,doc) values (?1,1,?2)", params![id, old])?;
+                    } else {
+                        w.conn().execute(
+                            "insert into importedRows (id,tbl,created,doc,workspaceId) values (?1,?2,1,?3,?4)",
+                            params![id, table, old, old_workspace],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let tables = vec!["docMedia".to_owned(), "importedRows".to_owned(), "ops".to_owned()];
+            let before = raw_state(&store, &tables);
+            let e = format!("{:#}", import(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err());
+            assert!(e.contains("repeats identity"), "{table}/{live}: {e}");
+            assert_eq!(raw_state(&store, &tables), before);
+            let lines = s.edited(|l| {
+                let doc = &mut l.iter_mut().find(|l| l["table"] == table).unwrap()["doc"];
+                doc[field] = if table == "docMedia" { json!(other_id("_storage")) } else { json!(2) };
+            });
+            import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+            let retained: String = store
+                .read(|r| {
+                    Ok(if live {
+                        r.conn().query_row("select doc from docMedia where id=?1", [&id], |r| r.get(0))?
+                    } else {
+                        r.conn().query_row("select doc from importedRows where id=?1", [&id], |r| r.get(0))?
+                    })
+                })
+                .unwrap();
+            assert_eq!(retained, old);
+        }
+    }
+}
+
+#[test]
+fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift() {
+    let snapshot: Value = serde_json::from_str(include_str!("row_schema.json")).unwrap();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for (path, digest) in snapshot["sources"].as_object().unwrap() {
+        let actual = format!("{:x}", Sha256::digest(std::fs::read(root.join(path)).unwrap()));
+        assert_eq!(
+            digest.as_str(),
+            Some(actual.as_str()),
+            "{path}: rerun the development extractor with locked dependencies"
+        );
+    }
+    for t in Table::ALL {
+        if let Some(number) = snapshot["numbers"][t.name()].as_u64() {
+            assert_eq!(u64::from(t.number()), number, "{}", t.name());
+        }
+    }
+    assert_eq!(snapshot["numbers"].as_object().unwrap().len(), 85);
+    assert_eq!(snapshot["tables"].as_object().unwrap().len(), 47);
+    for (table, info) in snapshot["tables"].as_object().unwrap() {
+        if let Some(fields) = info["documentType"]["value"].as_object() {
+            for field in fields.keys() {
+                assert_eq!(
+                    never_carried(table, field),
+                    info["omitted"].as_array().unwrap().contains(&json!(field)),
+                    "{table}.{field}"
+                );
+            }
+        } else {
+            assert!(matches!(table.as_str(), "_storage" | "_scheduled_functions"));
+        }
+    }
+    let cases: Value = serde_json::from_str(include_str!("row_schema_cases.json")).unwrap();
+    for c in cases.as_array().unwrap() {
+        let decoded = row_schema::encoded(&c["encoded"], "value").is_ok();
+        assert_eq!(decoded, c["decoded"].as_bool().unwrap(), "SDK {}", c["name"]);
+        let accepted = row_schema::check_value(&c["validator"], &c["encoded"], "value").is_ok();
+        assert_eq!(accepted, c["accepted"].as_bool().unwrap(), "engine {}", c["name"]);
+    }
+    assert!(row_schema::check_value(&json!({"type":"unknown"}), &json!(null), "value").is_err());
 }
