@@ -6,7 +6,7 @@
 //!
 //! Checks and refused takes write nothing. Expired buckets refill on use and orphan buckets stay, as in
 //! the source's form calls: they never call the limiter's explicit reset or clear operations. These rows
-//! have no domain table id, change log or sync scope. The public form route is still not mounted.
+//! have no domain table id, change log or sync scope.
 
 use krnl_core::{AppError, AppResult};
 use krnl_store::rusqlite::{params, OptionalExtension};
@@ -36,6 +36,10 @@ pub(crate) struct Limit {
     period: f64,
     capacity: f64,
 }
+
+/// TS: publicLimits.ts:14 formPage. Only the loopback form controller takes these turns.
+const FORM_PAGE: Limit =
+    Limit { name: "formPage", kind: Kind::TokenBucket, rate: 60.0, period: MINUTE, capacity: 60.0 };
 
 /// TS: databaseFormLimits.ts:7 formLimiter
 pub(crate) const FORM_IP: Limit =
@@ -105,6 +109,16 @@ pub(crate) fn limit(w: &Write, l: &Limit, key: &str, count: f64, now: f64) -> Ap
         )
         .map_err(anyhow::Error::from)?;
     Ok(true)
+}
+
+/// TS: publicLimits.ts:23 take. `retryAfter` is milliseconds until one page turn fits.
+/// Reuse the same private SQL debit and calculation, without changing any form submission limit.
+pub(crate) fn form_page(w: &Write, key: &str, now: f64) -> AppResult<(bool, f64)> {
+    if limit(w, &FORM_PAGE, key, 1.0, now)? {
+        return Ok((true, 0.0));
+    }
+    let next = calculate(held(w, &FORM_PAGE, key)?, &FORM_PAGE, now, 1.0);
+    Ok((false, -next.value * FORM_PAGE.period / FORM_PAGE.rate))
 }
 
 /// `formLimiter.check(ctx, name, { key, count })`: whether `count` tokens could be taken, taking none.

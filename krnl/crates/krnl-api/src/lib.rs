@@ -121,6 +121,8 @@ pub struct App {
     pub(crate) stored_total: storage::StoredTotal,
     /// Fresh OS authentication belongs only to this running native profile.
     native_auth: native_auth::NativeAuth,
+    /// Trusted per-App form keys. Neither is configured by default; native setup is deferred.
+    form_turnstile: functions::FormTurnstileSettings,
 }
 
 impl App {
@@ -143,6 +145,7 @@ impl App {
             scheduler: Default::default(),
             stored_total: Default::default(),
             native_auth: Default::default(),
+            form_turnstile: Default::default(),
         }
     }
 
@@ -404,6 +407,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
+        .merge(functions::form_router())
         .merge(history_http::router())
         .merge(pair::router())
         .merge(side_by_side::router())

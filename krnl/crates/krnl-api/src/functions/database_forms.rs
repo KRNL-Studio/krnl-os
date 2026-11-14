@@ -2,8 +2,8 @@
 //!
 //! A form is made and changed by a member with edit access, and published by a person, which gives it a
 //! link's token. The public page that answers that link (hub/convex/databaseFormHttp.ts, `/api/forms/`) is
-//! not mounted in the core yet: public links stay off in the desktop app until a member's device can be
-//! reached from outside. `public_form`, `trap`, `attempt` and `submit` are what it will call.
+//! mounted on the existing loopback router only. Outside links still need the later member-device
+//! tunnel. `public_form`, `trap`, `attempt` and `submit` are its internal helpers.
 //!
 //! A form's token leaves the core only in `databaseForms:list`, which answers each form's row as today's
 //! does. Its hash is the link's lookup key: no caller is ever given it.
@@ -405,7 +405,6 @@ fn property_of<'p>(database: &'p Doc, f: &Value) -> Option<&'p Value> {
 }
 
 /// The form a public link shows, or null for a link that shows none. TS: databaseForms.ts:229 publicForm
-#[allow(dead_code, reason = "the form route (/api/forms/) is its caller, not mounted yet")]
 pub(crate) fn public_form(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Value> {
     let Some(current) = active(ctx, r, token)? else { return Ok(Value::Null) };
     let questions: Vec<Value> = current
@@ -438,7 +437,6 @@ pub(crate) fn public_form(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Value> 
 
 /// A hit on the bot trap. It is counted for the form on its own and never touches the budgets people share.
 /// TS: databaseForms.ts:254 trap
-#[allow(dead_code, reason = "the form route (/api/forms/) is its caller, not mounted yet")]
 pub(crate) fn trap(ctx: &Ctx, w: &Write, token: &str, now: f64) -> AppResult<Value> {
     if let Some(current) = active(ctx, w, token)? {
         limit(w, &FORM_TRAPPED, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
@@ -448,7 +446,6 @@ pub(crate) fn trap(ctx: &Ctx, w: &Write, token: &str, now: f64) -> AppResult<Val
 
 /// Whether a response may be sent now: `ok`, `limited` or `unavailable`. `client_ip` is the address the
 /// transport reports. TS: databaseForms.ts:263 attempt
-#[allow(dead_code, reason = "the form route (/api/forms/) is its caller, not mounted yet")]
 pub(crate) fn attempt(ctx: &Ctx, w: &Write, client_ip: Option<&str>, token: &str, now: f64) -> AppResult<Value> {
     let Some(current) = active(ctx, w, token)? else { return Ok(json!("unavailable")) };
     // Keyed by the address the transport reports. A forwarded header the caller typed would let one sender
@@ -475,7 +472,6 @@ fn answer_error(kind: &str) -> &'static str {
 /// Saves a response as a row of the form's database, made by the form's actor, and tells the database's
 /// watchers. Answers `{ invalid: true }`, `{ errors }`, `{ full: true }` or null when saved.
 /// TS: databaseForms.ts:276 submit
-#[allow(dead_code, reason = "the form route (/api/forms/) is its caller, not mounted yet")]
 pub(crate) fn submit(ctx: &Ctx, w: &Write, token: &str, answers: &Value, now: f64) -> AppResult<Value> {
     // A form disabled or unpublished since the page loaded must not report a saved response.
     let Some(Active { form, fields: questions, defaults, database, publisher }) = active(ctx, w, token)? else {
