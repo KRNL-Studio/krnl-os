@@ -7,7 +7,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -28,31 +28,63 @@ const REAUTH: &str = "Authenticate with your operating system again to confirm. 
 
 #[derive(Clone, Copy, Debug)]
 struct Moment {
-    monotonic: Instant,
+    monotonic: Duration,
     wall: SystemTime,
 }
 
 impl Moment {
-    fn now() -> Self {
-        Self { monotonic: Instant::now(), wall: SystemTime::now() }
+    fn now() -> Result<Self, VerificationError> {
+        #[cfg(test)]
+        if let Some(now) = tests::sample() {
+            return now;
+        }
+        let wall = SystemTime::now();
+        Ok(Self { monotonic: continuous_time()?, wall })
     }
 
-    // Instant alone excludes sleep on some platforms. Wall time alone can move backwards.
+    // Both clocks must agree that proof is fresh. The continuous clock includes system sleep;
+    // wall time also refuses observed rollback and large forward corrections.
     fn within(self, start: Self, limit: Duration) -> bool {
-        self.monotonic.checked_duration_since(start.monotonic).is_some_and(|d| d <= limit)
+        self.monotonic.checked_sub(start.monotonic).is_some_and(|d| d <= limit)
             && self.wall.duration_since(start.wall).is_ok_and(|d| d <= limit)
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn continuous_time() -> Result<Duration, VerificationError> {
+    // Apple CLOCK_MONOTONIC_RAW uses mach_continuous_time (including sleep). On Linux,
+    // MONOTONIC_RAW excludes suspend; BOOTTIME is the suspend-inclusive clock instead.
+    #[cfg(target_os = "macos")]
+    let clock = nix::time::ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW);
+    #[cfg(target_os = "linux")]
+    let clock = nix::time::ClockId::CLOCK_BOOTTIME;
+    let time = nix::time::clock_gettime(clock).map_err(|_| VerificationError::Unavailable)?;
+    clock_duration(time.tv_sec(), time.tv_nsec())
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn clock_duration(seconds: i64, nanos: i64) -> Result<Duration, VerificationError> {
+    let seconds = u64::try_from(seconds).map_err(|_| VerificationError::Unavailable)?;
+    let nanos = u32::try_from(nanos).ok().filter(|n| *n < 1_000_000_000).ok_or(VerificationError::Unavailable)?;
+    Ok(Duration::new(seconds, nanos))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn continuous_time() -> Result<Duration, VerificationError> {
+    Err(VerificationError::Unavailable)
 }
 
 /// An OS success captured at completion, not when an HTTP task eventually resumes. Only trusted
 /// native Rust code may produce this value; the route accepts no proof or timestamp from a caller.
 #[derive(Debug)]
-pub struct Authenticated(Moment);
+pub struct Authenticated(Option<Moment>);
 
 impl Authenticated {
     /// Call only after a fresh, interactive OS policy evaluation succeeds.
     pub fn now() -> Self {
-        Self(Moment::now())
+        // A failed clock read produces an unusable receipt, never a fallback timestamp. Keeping
+        // this opaque constructor infallible also preserves the native verifier's public API.
+        Self(Moment::now().ok())
     }
 }
 
@@ -76,20 +108,32 @@ pub struct Challenge {
 
 impl Challenge {
     fn remaining(&self) -> Duration {
-        let now = Moment::now();
-        if self.is_cancelled() {
+        let Ok(now) = Moment::now() else {
+            self.cancelled.store(true, Ordering::Release);
+            return Duration::ZERO;
+        };
+        if self.cancelled.load(Ordering::Acquire) || !now.within(self.started, self.limit) {
+            self.cancelled.store(true, Ordering::Release);
             return Duration::ZERO;
         }
         let elapsed = now
             .monotonic
-            .saturating_duration_since(self.started.monotonic)
+            .checked_sub(self.started.monotonic)
+            .unwrap_or(self.limit)
             .max(now.wall.duration_since(self.started.wall).unwrap_or(self.limit));
         self.limit.saturating_sub(elapsed)
     }
 
     /// Check before prompting and while waiting. Late callbacks can never resurrect a challenge.
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || !Moment::now().within(self.started, self.limit)
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        if !Moment::now().is_ok_and(|now| now.within(self.started, self.limit)) {
+            self.cancelled.store(true, Ordering::Release);
+            return true;
+        }
+        false
     }
 }
 
@@ -130,6 +174,8 @@ fn profile(app: &App, r: &Read) -> AppResult<Option<Profile>> {
         return Ok(None);
     };
     let Some(user) = r.get(Table::Users, &user_id)? else { return Ok(None) };
+    #[cfg(test)]
+    tests::after_profile_read();
     Ok(Some(Profile { subject: subject.clone(), binding, user }))
 }
 
@@ -162,17 +208,15 @@ impl NativeAuth {
         Self { verifier: Arc::new(verifier), state: Mutex::default(), limit: CHALLENGE_LIMIT }
     }
 
-    fn begin(&self) -> Option<Pending<'_>> {
+    fn begin(&self) -> Result<Option<Pending<'_>>, VerificationError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pending {
-            return None;
+            return Ok(None);
         }
         state.proof = None;
+        let started = Moment::now()?;
         state.pending = true;
-        Some(Pending {
-            auth: self,
-            challenge: Challenge { cancelled: Arc::default(), started: Moment::now(), limit: self.limit },
-        })
+        Ok(Some(Pending { auth: self, challenge: Challenge { cancelled: Arc::default(), started, limit: self.limit } }))
     }
 }
 
@@ -194,24 +238,38 @@ fn reauth() -> AppError {
     AppError::app("reauth", REAUTH)
 }
 
-/// Later account_deletion::schedule and workspace_deletion::schedule must call this with their
-/// real mutation Ctx and Read. No caller identity/time or memoised viewer can grant OS freshness.
-#[allow(dead_code)] // Consumers are the future native account/workspace deletion schedule mutations.
+/// Both deletion schedules call this with their real mutation Ctx and Read. No caller identity/time
+/// or memoised viewer can grant OS freshness. Sample only after profile reads and lock acquisition.
 pub(crate) fn require_recent(ctx: &Ctx<'_>, r: &Read) -> AppResult<()> {
-    require_recent_at(ctx, r, Moment::now())
+    require_recent_with(ctx, r, Moment::now)
 }
 
+#[cfg(test)]
 fn require_recent_at(ctx: &Ctx<'_>, r: &Read, now: Moment) -> AppResult<()> {
+    require_recent_with(ctx, r, || Ok(now))
+}
+
+fn require_recent_with(
+    ctx: &Ctx<'_>,
+    r: &Read,
+    sample: impl FnOnce() -> Result<Moment, VerificationError>,
+) -> AppResult<()> {
     if ctx.credential.is_some() || ctx.identity.token_identifier != ctx.app.identity.token_identifier {
         return Err(reauth());
     }
     let current = profile(ctx.app, r)?;
     let mut state = ctx.app.native_auth.state.lock().unwrap_or_else(|e| e.into_inner());
+    let now = sample();
     if let Some(proof) = state.proof.as_mut() {
-        if Some(&proof.profile) == current.as_ref() && now.within(proof.at, FRESH) && now.wall >= proof.observed_wall {
-            // Detect observed rollback too, without moving the successful authentication time.
-            proof.observed_wall = now.wall;
-            return Ok(());
+        if let Ok(now) = now {
+            if Some(&proof.profile) == current.as_ref()
+                && now.within(proof.at, FRESH)
+                && now.wall >= proof.observed_wall
+            {
+                // Detect observed rollback too, without moving the successful authentication time.
+                proof.observed_wall = now.wall;
+                return Ok(());
+            }
         }
     }
     // An observed expiry or profile change is final, even if the wall clock later moves back.
@@ -269,19 +327,27 @@ pub(crate) async fn reauthenticate(State(app): State<Arc<App>>, req: Request) ->
         return refusal(StatusCode::FORBIDDEN, "reauth", "Open a valid local native profile before OS authentication.");
     };
     // No store read/lock survives into the OS prompt.
-    let Some(pending) = app.native_auth.begin() else {
-        return refusal(StatusCode::CONFLICT, "busy", "OS authentication is already in progress.");
+    let pending = match app.native_auth.begin() {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return refusal(StatusCode::CONFLICT, "busy", "OS authentication is already in progress."),
+        Err(_) => {
+            return refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "OS authentication is unavailable on this platform.",
+            )
+        }
     };
     let verify =
         AssertUnwindSafe(async { app.native_auth.verifier.verify(pending.challenge.clone()).await }).catch_unwind();
     let result = tokio::time::timeout(pending.challenge.remaining(), verify).await;
     let verified = match result {
-        Ok(Ok(Ok(verified)))
+        Ok(Ok(Ok(Authenticated(Some(at)))))
             if !pending.challenge.is_cancelled()
-                && verified.0.within(pending.challenge.started, app.native_auth.limit)
-                && Moment::now().within(verified.0, FRESH) =>
+                && at.within(pending.challenge.started, app.native_auth.limit)
+                && Moment::now().is_ok_and(|now| now.within(at, FRESH)) =>
         {
-            verified
+            at
         }
         Ok(Ok(Err(VerificationError::Unavailable))) => {
             return refusal(
@@ -298,12 +364,23 @@ pub(crate) async fn reauthenticate(State(app): State<Arc<App>>, req: Request) ->
     let Ok(after) = tokio::time::timeout(pending.challenge.remaining(), read_profile(app.clone())).await else {
         return refusal(StatusCode::REQUEST_TIMEOUT, "reauth", "OS authentication timed out. Try again.");
     };
-    if after.as_ref() != Some(&before) || pending.challenge.is_cancelled() {
+    #[cfg(test)]
+    tests::after_profile_read();
+    if after.as_ref() != Some(&before) {
         return refusal(StatusCode::FORBIDDEN, "reauth", "The native profile changed. Authenticate again.");
     }
-    // Only this live HTTP task can publish proof. Cancellation during either await leaves none.
-    app.native_auth.state.lock().unwrap_or_else(|e| e.into_inner()).proof =
-        Some(Proof { profile: before, at: verified.0, observed_wall: verified.0.wall });
+    // Only this live HTTP task can publish proof. Re-sample after the final profile read AND
+    // mutex acquisition; a delayed read/lock must not publish an expired callback or challenge.
+    let mut state = app.native_auth.state.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.challenge.cancelled.load(Ordering::Acquire)
+        || !Moment::now().is_ok_and(|now| {
+            now.within(pending.challenge.started, app.native_auth.limit) && now.within(verified, FRESH)
+        })
+    {
+        return refusal(StatusCode::REQUEST_TIMEOUT, "reauth", "OS authentication timed out. Try again.");
+    }
+    state.proof = Some(Proof { profile: before, at: verified, observed_wall: verified.wall });
+    drop(state);
     crate::json_answer(StatusCode::OK, json!({ "ok": true }))
 }
 

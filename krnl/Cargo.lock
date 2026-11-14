@@ -3464,6 +3464,7 @@ dependencies = [
  "krnl-keys",
  "krnl-mcp",
  "krnl-store",
+ "nix 0.31.3",
  "p256 0.13.2",
  "rand 0.8.8",
  "regex",

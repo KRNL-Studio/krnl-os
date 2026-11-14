@@ -13,8 +13,51 @@ use std::sync::atomic::AtomicUsize;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 
+// Private, scoped clock injection; absent from normal builds and test-identities builds. It
+// changes the clock sample, never supplies proof. Every lifecycle case authenticates via the route.
+type Reading = Result<Moment, VerificationError>;
+thread_local! {
+    static CLOCK: std::cell::RefCell<Option<Arc<Mutex<Reading>>>> = const { std::cell::RefCell::new(None) };
+    static AFTER_PROFILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) fn sample() -> Option<Reading> {
+    CLOCK.with_borrow(|clock| clock.as_ref().map(|clock| *clock.lock().unwrap()))
+}
+pub(super) fn after_profile_read() {
+    let hook = AFTER_PROFILE.with_borrow_mut(Option::take);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+struct Clock {
+    time: Arc<Mutex<Reading>>,
+    previous: Option<Arc<Mutex<Reading>>>,
+}
+impl Clock {
+    fn new() -> Self {
+        Self::install(Arc::new(Mutex::new(Ok(Moment {
+            monotonic: Duration::from_secs(10_000),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100_000),
+        }))))
+    }
+    fn install(time: Arc<Mutex<Reading>>) -> Self {
+        let previous = CLOCK.with_borrow_mut(|clock| clock.replace(time.clone()));
+        Self { time, previous }
+    }
+    fn set(&self, moment: Reading) {
+        *self.time.lock().unwrap() = moment;
+    }
+}
+impl Drop for Clock {
+    fn drop(&mut self) {
+        CLOCK.with_borrow_mut(|clock| *clock = self.previous.take());
+        AFTER_PROFILE.with_borrow_mut(|hook| *hook = None);
+    }
+}
+
 enum Step {
     Success,
+    Receipt(Authenticated),
     Error(VerificationError),
     Panic,
     Deferred(oneshot::Sender<Challenge>, oneshot::Receiver<Result<Authenticated, VerificationError>>),
@@ -49,6 +92,7 @@ impl Verifier for Fake {
         Box::pin(async move {
             match step {
                 Step::Success => Ok(Authenticated::now()),
+                Step::Receipt(receipt) => Ok(receipt),
                 Step::Error(error) => Err(error),
                 Step::Deferred(started, reply) => {
                     let _ = started.send(challenge);
@@ -315,10 +359,10 @@ async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
     assert!(challenge.is_cancelled());
     assert!(reply.send(Ok(Authenticated::now())).is_err());
     assert_reauth(guard(&app));
-    let old = Authenticated(Moment {
-        monotonic: Instant::now() - Duration::from_secs(1),
+    let old = Authenticated(Some(Moment {
+        monotonic: Moment::now().unwrap().monotonic.saturating_sub(Duration::from_secs(1)),
         wall: SystemTime::now() - Duration::from_secs(1),
-    });
+    }));
     let (started, reply) = fake.defer();
     let request = tokio::spawn(authenticate(app.clone()));
     started.await.unwrap();
@@ -524,7 +568,7 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
             let mut state = app.native_auth.state.lock().unwrap();
             let proof = state.proof.as_mut().unwrap();
             proof.at = Moment {
-                monotonic: Instant::now() - Duration::from_secs(601),
+                monotonic: Moment::now().unwrap().monotonic.saturating_sub(Duration::from_secs(601)),
                 wall: SystemTime::now() - Duration::from_secs(601),
             };
             proof.observed_wall = proof.at.wall;
@@ -555,57 +599,171 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
     }
 }
 
-// TS: hub/convex/lib/signIns.ts:10-22, native timing equivalent. Exact 600 uses the private guard
-// in a real mutation transaction; actual registered schedules use 599/601 on the unchanged live clock.
-// No public clock or proof-seeding hook exists. Exact-time schedule injection remains a parent gate.
+// TS: hub/convex/lib/signIns.ts:10-22, native timing equivalent through BOTH registered schedules.
+// Route authentication establishes real private proof; only the OS clock is scoped under cfg(test).
 #[tokio::test]
-async fn private_guard_accepts_exact600_and_actual_schedules_accept599_refuse601() {
+async fn actual_schedules_enforce_exact_non_sliding_deadline_and_sleep_inclusive_time() {
     let (app, _, _) = installed();
     let workspace = proof_workspace(&app);
+    let clock = Clock::new();
     for (path, args) in schedule_calls(&workspace) {
-        assert_eq!(authenticate(app.clone()).await.0, 200);
-        let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
-        app.store
-            .write(|w| {
-                let exact = Moment { monotonic: at.monotonic + FRESH, wall: at.wall + FRESH };
-                assert!(require_recent_at(&Ctx::new(&app, &app.identity), w, exact).is_ok());
-                Ok(())
-            })
-            .unwrap();
-        // A new real route success clears the synthetic observation before using the live clock.
-        assert_eq!(authenticate(app.clone()).await.0, 200);
-        {
-            let mut state = app.native_auth.state.lock().unwrap();
-            let proof = state.proof.as_mut().unwrap();
-            proof.at = Moment {
-                monotonic: Instant::now() - Duration::from_secs(599),
-                wall: SystemTime::now() - Duration::from_secs(599),
-            };
-            proof.observed_wall = proof.at.wall;
+        for (elapsed, wall_elapsed, allowed) in [
+            (Duration::from_secs(599), Duration::from_secs(599), true),
+            (FRESH, FRESH, true),
+            (FRESH + Duration::from_nanos(1), FRESH, false),
+            (Duration::from_secs(601), Duration::from_secs(601), false),
+            // Twenty minutes of suspend + an unobserved backwards wall-clock correction.
+            (Duration::from_secs(1200), Duration::from_secs(300), false),
+        ] {
+            assert_eq!(authenticate(app.clone()).await.0, 200);
+            let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
+            clock.set(Ok(Moment { monotonic: at.monotonic + elapsed, wall: at.wall + wall_elapsed }));
+            let before = lifecycle_rows(&app);
+            let out = lifecycle_mutation(&app, &app.identity, false, path, args.clone());
+            if allowed {
+                assert!(out.unwrap()["at"].is_number());
+                assert_eq!(app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at.monotonic, at.monotonic);
+                let cancel = path.replace(":schedule", ":cancel");
+                let cancel_args =
+                    if cancel.starts_with("workspace") { json!({ "workspaceId": workspace }) } else { json!({}) };
+                assert_eq!(lifecycle_mutation(&app, &app.identity, false, &cancel, cancel_args).unwrap(), Value::Null);
+                // An allowed use at 599/600 must not slide the deadline forward.
+                clock.set(Ok(Moment {
+                    monotonic: at.monotonic + FRESH + Duration::from_nanos(1),
+                    wall: at.wall + FRESH,
+                }));
+                let before = lifecycle_rows(&app);
+                assert_eq!(
+                    lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()
+                        ["errorData"]["code"],
+                    "reauth"
+                );
+                assert_eq!(lifecycle_rows(&app), before);
+            } else {
+                assert_eq!(out.unwrap_err().to_result()["errorData"]["code"], "reauth");
+                assert_eq!(lifecycle_rows(&app), before);
+                assert!(app.native_auth.state.lock().unwrap().proof.is_none());
+            }
         }
-        let out = lifecycle_mutation(&app, &app.identity, false, path, args).unwrap();
-        assert!(out["at"].is_number());
-        let cancel = path.replace(":schedule", ":cancel");
-        let args = if cancel.starts_with("workspace") { json!({ "workspaceId": workspace }) } else { json!({}) };
-        assert_eq!(lifecycle_mutation(&app, &app.identity, false, &cancel, args).unwrap(), Value::Null);
-        assert_eq!(authenticate(app.clone()).await.0, 200);
-        let (path, args) = schedule_calls(&workspace).into_iter().find(|(p, _)| *p == path).unwrap();
-        {
-            let mut state = app.native_auth.state.lock().unwrap();
-            let proof = state.proof.as_mut().unwrap();
-            proof.at = Moment {
-                monotonic: Instant::now() - Duration::from_secs(601),
-                wall: SystemTime::now() - Duration::from_secs(601),
-            };
-            proof.observed_wall = proof.at.wall;
-        }
-        let before = lifecycle_rows(&app);
-        assert_eq!(
-            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"]["code"],
-            "reauth"
-        );
-        assert_eq!(lifecycle_rows(&app), before);
     }
+}
+
+#[tokio::test]
+async fn actual_schedules_sample_after_profile_reads_and_mutex_waits() {
+    let (app, _, _) = installed();
+    let workspace = proof_workspace(&app);
+    let clock = Clock::new();
+    for (path, args) in schedule_calls(&workspace) {
+        for mutex_wait in [false, true] {
+            assert_eq!(authenticate(app.clone()).await.0, 200);
+            let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
+            let expired = Moment { monotonic: at.monotonic + FRESH + Duration::from_nanos(1), wall: at.wall + FRESH };
+            let before = lifecycle_rows(&app);
+            let result = if mutex_wait {
+                // Hold the real proof mutex until the mutation has completed its profile read.
+                let locked = app.native_auth.state.lock().unwrap();
+                std::thread::scope(|scope| {
+                    let (read, reached) = std::sync::mpsc::channel();
+                    let time = clock.time.clone();
+                    let app = &app;
+                    let args = args.clone();
+                    let worker = scope.spawn(move || {
+                        let _clock = Clock::install(time);
+                        AFTER_PROFILE.with_borrow_mut(|hook| *hook = Some(Box::new(move || read.send(()).unwrap())));
+                        lifecycle_mutation(app, &app.identity, false, path, args)
+                    });
+                    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+                    clock.set(Ok(expired));
+                    drop(locked);
+                    worker.join().unwrap()
+                })
+            } else {
+                let time = clock.time.clone();
+                AFTER_PROFILE
+                    .with_borrow_mut(|hook| *hook = Some(Box::new(move || *time.lock().unwrap() = Ok(expired))));
+                lifecycle_mutation(&app, &app.identity, false, path, args.clone())
+            };
+            assert_eq!(result.unwrap_err().to_result()["errorData"]["code"], "reauth");
+            assert_eq!(lifecycle_rows(&app), before);
+            assert!(app.native_auth.state.lock().unwrap().proof.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_or_reversed_clock_cannot_grant_or_revive_proof() {
+    let (app, _, fake) = installed();
+    let workspace = proof_workspace(&app);
+    let clock = Clock::new();
+    for (path, args) in schedule_calls(&workspace) {
+        for failure in [false, true] {
+            assert_eq!(authenticate(app.clone()).await.0, 200);
+            let at = app.native_auth.state.lock().unwrap().proof.as_ref().unwrap().at;
+            clock.set(if failure {
+                Err(VerificationError::Unavailable)
+            } else {
+                Ok(Moment { monotonic: at.monotonic - Duration::from_nanos(1), wall: at.wall })
+            });
+            let before = lifecycle_rows(&app);
+            assert_eq!(
+                lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()
+                    ["errorData"]["code"],
+                "reauth"
+            );
+            assert_eq!(lifecycle_rows(&app), before);
+            clock.set(Ok(at));
+            assert_reauth(guard(&app));
+        }
+    }
+    let valid = Moment::now().unwrap();
+    clock.set(Err(VerificationError::Unavailable));
+    let unusable = Authenticated::now();
+    assert_eq!(authenticate(app.clone()).await.0, 503);
+    assert!(!app.native_auth.state.lock().unwrap().pending);
+    clock.set(Ok(valid));
+    fake.push(Step::Receipt(unusable));
+    assert_eq!(authenticate(app.clone()).await.0, 403);
+    assert_reauth(guard(&app));
+    assert_eq!(authenticate(app.clone()).await.0, 200);
+}
+
+#[tokio::test]
+async fn late_final_profile_read_cannot_publish_and_expired_challenges_stay_cancelled() {
+    let (app, _, _) = installed();
+    let clock = Clock::new();
+    let at = Moment::now().unwrap();
+    let time = clock.time.clone();
+    AFTER_PROFILE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            *time.lock().unwrap() =
+                Ok(Moment { monotonic: at.monotonic + CHALLENGE_LIMIT + Duration::from_nanos(1), wall: at.wall });
+        }))
+    });
+    let before = rows(&app);
+    assert_eq!(authenticate(app.clone()).await.0, 408);
+    assert_reauth(guard(&app));
+    assert!(!app.native_auth.state.lock().unwrap().pending);
+    assert_eq!(rows(&app), before);
+    let pending = app.native_auth.begin().unwrap().unwrap();
+    clock.set(Ok(Moment {
+        monotonic: pending.challenge.started.monotonic + CHALLENGE_LIMIT + Duration::from_nanos(1),
+        wall: pending.challenge.started.wall,
+    }));
+    assert!(pending.challenge.is_cancelled());
+    assert_eq!(pending.challenge.remaining(), Duration::ZERO);
+    clock.set(Ok(pending.challenge.started));
+    assert!(pending.challenge.is_cancelled());
+    drop(pending);
+    clock.set(Ok(at));
+    assert_eq!(authenticate(app.clone()).await.0, 200);
+}
+
+#[test]
+fn invalid_os_clock_fields_refuse_without_duration_normalization_or_panics() {
+    for (seconds, nanos) in [(-1, 0), (0, -1), (0, 1_000_000_000), (i64::MAX, i64::MAX)] {
+        assert_eq!(clock_duration(seconds, nanos), Err(VerificationError::Unavailable));
+    }
+    assert_eq!(clock_duration(1, 999_999_999), Ok(Duration::new(1, 999_999_999)));
 }
 
 #[tokio::test]
