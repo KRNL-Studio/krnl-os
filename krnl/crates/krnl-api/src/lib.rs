@@ -6,6 +6,7 @@
 pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
+mod attachments;
 pub mod functions;
 pub mod live;
 pub mod native_auth;
@@ -397,6 +398,7 @@ pub fn router(app: Arc<App>) -> Router {
         // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
         .route("/api/storage/{*path}", get(storage::serve_file))
+        .route("/api/attachments/{*path}", any(attachments::handle))
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
