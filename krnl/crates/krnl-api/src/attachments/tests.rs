@@ -140,7 +140,10 @@ async fn public_signed_board_upload_and_private_download_controls() {
 // TS: hub/server/files.test.ts:89; hub/server/handler.test.ts:141 (native direct paths).
 #[tokio::test]
 async fn public_round_trip_71_bytes_and_multiple_chunks_with_idempotent_finish_and_api_readback() {
-    for bytes in [vec![0x71; 71], vec![0x3a; 5 * CHUNK + 71]] {
+    for mut bytes in [vec![0x71; 71], vec![0x3a; 5 * CHUNK + 71]] {
+        if bytes.len() > 71 {
+            bytes[42] = 0xff;
+        }
         let w = World::new("attachment-round-trip");
         let d = doc(&w);
         let initial_ops = count(&w.app, "ops");
@@ -156,6 +159,7 @@ async fn public_round_trip_71_bytes_and_multiple_chunks_with_idempotent_finish_a
         let file = finish(&w.app, &session).await;
         assert_eq!(file.status, 200, "{}", file.json());
         let file = file.json();
+        assert_eq!(file["name"], "private.pdf");
         assert_eq!(file["size"], bytes.len());
         assert_eq!(file["contentType"], "application/pdf");
         let ops = count(&w.app, "ops");
@@ -173,6 +177,7 @@ async fn public_round_trip_71_bytes_and_multiple_chunks_with_idempotent_finish_a
             got.headers["cache-control"].to_str().unwrap().strip_prefix("private, max-age=").unwrap().parse().unwrap();
         assert!((1..=600).contains(&age));
         assert_eq!(got.headers["x-content-type-options"], "nosniff");
+        assert!(got.headers["content-disposition"].to_str().unwrap().contains("attachment"));
         let unsigned = file["url"].as_str().unwrap().split('?').next().unwrap();
         assert_eq!(send(&w.app, "GET", unsigned, None, None, b"").await.status, 403);
         let calls = json!({"calls":[
@@ -293,7 +298,7 @@ async fn body_whole_file_checksum_content_type_and_zero_byte_rules() {
 // TS: hub/server/files.test.ts:337; handler.test.ts:233, native Host and launch identity controls.
 #[tokio::test]
 async fn authentication_and_refusals_precede_body_capability_and_access_checks() {
-    let w = World::new("attachment-auth");
+    let mut w = World::new("attachment-auth");
     let d = doc(&w);
     for auth in [None, Some("invalid-token")] {
         assert_eq!(
@@ -338,6 +343,16 @@ async fn authentication_and_refusals_precede_body_capability_and_access_checks()
     assert_eq!(stored.2, digest(key(&s).as_bytes()));
     assert_eq!(stored.3.len(), 64);
     assert_ne!(stored.3, w.app.token);
+    // TS: hub/server/files.test.ts:343-344, a verified person outside the document's workspace.
+    let outsider = crate::functions::world::person("outsider");
+    w.ok(&outsider, "users:ensure", json!({}));
+    w = reopen(w, outsider);
+    assert_eq!(
+        start_request(&w.app, &start_body(&d, b"foreign")).await.error(),
+        (403, "No access to that workspace".into())
+    );
+    let owner = w.owner.clone();
+    w = reopen(w, owner);
     let bad = w.put(Table::Docs, json!({"title":"Imported without workspace"}));
     assert_eq!(start_request(&w.app, &start_body(&bad, b"a")).await.status, 403);
     w.patch(Table::Members, &w.me, json!({"workspaceId":null}));
