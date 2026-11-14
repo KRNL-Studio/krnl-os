@@ -284,24 +284,25 @@ fn argument_validation_precedes_access_and_browser_values_do_not_panic() {
 #[test]
 fn missing_optional_fields_and_malformed_retained_rows_do_not_panic() {
     let (w, project, issue) = world("github-links-malformed");
-    let link = seed(
-        &w,
-        &project,
-        &issue,
-        &w.ws,
-        1.0,
-        1.0,
-        json!({
-            "number": null, "sha": null, "state": null, "author": null, "branch": null, "checks": null,
-        }),
-    );
+    let link = seed(&w, &project, &issue, &w.ws, 1.0, 1.0, json!({}));
     assert_eq!(
         read(&w, &w.owner, &issue),
         json!([{
             "_id": link, "kind": "pull", "repo": "krnl/atlas", "title": "Add webhooks", "url": "https://example.test/pull/9", "at": 1,
         }])
     );
-    for bad in [json!({ "title": false }), json!({ "at": "now" }), json!({ "checks": [] })] {
+    // Source v.optional fields may be absent, but explicit null is malformed stored data.
+    for bad in [
+        json!({ "title": false }),
+        json!({ "at": "now" }),
+        json!({ "checks": [] }),
+        json!({ "number": null }),
+        json!({ "sha": null }),
+        json!({ "state": null }),
+        json!({ "author": null }),
+        json!({ "branch": null }),
+        json!({ "checks": null }),
+    ] {
         let id = seed(&w, &project, &issue, &w.ws, 2.0, 2.0, bad);
         assert!(matches!(
             w.call(&w.owner, "github:issueLinks", json!({ "issueId": issue })),

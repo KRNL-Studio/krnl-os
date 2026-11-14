@@ -92,14 +92,24 @@ pub(crate) fn unchanged_except_flag(before: &Value, after: &Value) {
 }
 
 pub(crate) async fn post(app: &std::sync::Arc<App>, path: &str, bearer: Option<&str>, body: Value) -> (u16, Value) {
-    let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+    let port = app.port.get_or_init(|| 12345);
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json");
     if let Some(token) = bearer {
         req = req.header("authorization", format!("Bearer {token}"));
     }
     let response = crate::router(app.clone()).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
     let status = response.status().as_u16();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
+    let value = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        // The launch-token guard's unauthorised response is plain text, before RPC JSON.
+        assert_eq!(status, 401, "expected a JSON response: {error}");
+        Value::Null
+    });
+    (status, value)
 }
 
 async fn app_call(w: &mut World, who: &Identity, path: &str, a: Value) -> Value {
