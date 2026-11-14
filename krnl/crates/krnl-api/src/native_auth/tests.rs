@@ -21,7 +21,15 @@ thread_local! {
     static AFTER_PROFILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn sample() -> Option<Reading> {
-    CLOCK.with_borrow(|clock| clock.as_ref().map(|clock| *clock.lock().unwrap()))
+    let reading = CLOCK.with_borrow(|clock| clock.as_ref().map(|clock| *clock.lock().unwrap()));
+    // Unsupported platforms still run the fake-verifier protocol tests with a TEST clock. The
+    // production continuous_time() keeps returning Unavailable and has no Instant fallback.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let reading = reading.or_else(|| {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Some(Ok(Moment { monotonic: START.get_or_init(std::time::Instant::now).elapsed(), wall: SystemTime::now() }))
+    });
+    reading
 }
 pub(super) fn after_profile_read() {
     let hook = AFTER_PROFILE.with_borrow_mut(Option::take);
@@ -764,6 +772,12 @@ fn invalid_os_clock_fields_refuse_without_duration_normalization_or_panics() {
         assert_eq!(clock_duration(seconds, nanos), Err(VerificationError::Unavailable));
     }
     assert_eq!(clock_duration(1, 999_999_999), Ok(Duration::new(1, 999_999_999)));
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn unsupported_production_clock_has_no_test_clock_fallback() {
+    assert_eq!(continuous_time(), Err(VerificationError::Unavailable));
 }
 
 #[tokio::test]
