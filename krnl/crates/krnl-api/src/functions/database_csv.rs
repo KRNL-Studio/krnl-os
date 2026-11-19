@@ -2,7 +2,7 @@
 use super::database_shared::{automatic, field, parse_cell, string};
 use serde_json::{json, Map, Value};
 
-// TS: hub/shared/databaseCsv.ts:65-88 (csvValues)
+// TS: hub/shared/databaseCsv.ts:57 (csvValues)
 pub(super) fn csv_values(
     record: &[String],
     mapping: &[Option<&Value>],
@@ -19,12 +19,8 @@ pub(super) fn csv_values(
         if field(p, "type") == "person" {
             if let Some(values) = value.as_array_mut() {
                 for v in values {
-                    if let Some(member) = members.iter().find(|m| field(m, "id") == v).or_else(|| {
-                        members.iter().find(|m| {
-                            field(m, "name")
-                                .as_str()
-                                .is_some_and(|name| !name.is_empty() && name.to_lowercase() == string(v).to_lowercase())
-                        })
+                    if let Some(member) = members.iter().find(|m| {
+                        field(m, "id") == v || string(field(m, "name")).to_lowercase() == string(v).to_lowercase()
                     }) {
                         *v = field(member, "id").clone();
                     }
