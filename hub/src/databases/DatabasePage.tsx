@@ -739,12 +739,12 @@ export function DatabaseView({
       toast.error(errorText(e));
     }
   };
-  const undoBatch = async (batchId: string, importId?: Id<'databaseImports'>) => {
+  const undoBatch = async (batchId: string) => {
     let cursor: string | undefined;
     const undoId = crypto.randomUUID();
     let conflicts = 0;
     do {
-      const result = await undo({ databaseId, batchId, undoId, cursor, ...(importId ? { importId } : {}) });
+      const result = await undo({ databaseId, batchId, undoId, cursor });
       cursor = result.cursor ?? undefined;
       conflicts += result.conflicts;
     } while (cursor);
@@ -959,7 +959,6 @@ export function DatabaseView({
             visible={visible}
             editable={data.canEdit && !data.database.conversion}
             imported={setLastBatch}
-            undoImport={undoBatch}
             members={members}
           />
         </div>

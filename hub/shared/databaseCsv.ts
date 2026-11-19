@@ -67,15 +67,7 @@ export function csvValues(
       // Exports write people by name. A name that matches no member is kept, and the write reports it.
       out[property.id] =
         property.type === 'person' && Array.isArray(value)
-          ? value.map(
-              (v) =>
-                (
-                  members.find((m) => m.id === v) ??
-                  members.find(
-                    (m) => typeof m.name === 'string' && m.name.length > 0 && m.name.toLowerCase() === v.toLowerCase(),
-                  )
-                )?.id ?? v,
-            )
+          ? value.map((v) => members.find((m) => m.id === v || m.name.toLowerCase() === v.toLowerCase())?.id ?? v)
           : value;
     }
   return out;
