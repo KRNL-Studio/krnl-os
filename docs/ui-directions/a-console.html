@@ -1,0 +1,872 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>KRNL OS · A Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="data.js"></script>
+<style>
+/* A · Console. Graphite from the mark, one signal colour (KRNL orange) for live and needs-you only.
+   Type: Geist 13 for UI, Geist Mono 12 for every machine fact. Five sizes: 11, 12, 13, 15, 22. */
+:root {
+  --font: 'Geist', ui-sans-serif, system-ui, sans-serif;
+  --mono: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --row: 30px;
+  --r-sm: 4px; --r: 6px; --r-lg: 8px;
+}
+[data-theme='dark'] {
+  --chrome: #0e0e0d; --pane: #141413; --raised: #1b1b1a; --hover: rgba(231,231,230,.045); --sel: rgba(231,231,230,.08);
+  --line: rgba(231,231,230,.08); --line-2: rgba(231,231,230,.14);
+  --text: #e7e7e6; --text-2: #a5a5a0; --text-3: #6f6f6a;
+  --signal: #ff6a35; --signal-text: #ff8b5e; --signal-bg: rgba(255,106,53,.10); --signal-line: rgba(255,106,53,.38);
+  --bad: #f2675f; --good: #86c99f;
+  --term: #0b0b0a; --term-text: #d6d6d2; --term-dim: #7a7a75; --term-line: rgba(231,231,230,.07);
+  --btn: #e7e7e6; --btn-text: #141413;
+  color-scheme: dark;
+}
+[data-theme='light'] {
+  --chrome: #f1f1ef; --pane: #ffffff; --raised: #f7f7f5; --hover: rgba(31,31,30,.035); --sel: rgba(31,31,30,.065);
+  --line: rgba(31,31,30,.09); --line-2: rgba(31,31,30,.16);
+  --text: #1f1f1e; --text-2: #5c5c58; --text-3: #8e8e89;
+  --signal: #ea4711; --signal-text: #c13a0c; --signal-bg: rgba(234,71,17,.07); --signal-line: rgba(234,71,17,.4);
+  --bad: #c4302a; --good: #2f7a4d;
+  --term: #1f1f1e; --term-text: #e7e7e6; --term-dim: #8f8f8a; --term-line: rgba(231,231,230,.08);
+  --btn: #1f1f1e; --btn-text: #fafaf9;
+  color-scheme: light;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body { font: 400 13px/20px var(--font); color: var(--text); background: var(--chrome); -webkit-font-smoothing: antialiased; font-feature-settings: 'ss01'; overflow: hidden; }
+button, input, textarea { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; }
+.mono { font-family: var(--mono); font-size: 12px; letter-spacing: -0.01em; }
+.m2 { color: var(--text-2); } .m3 { color: var(--text-3); }
+.sig { color: var(--signal-text); }
+.label { font: 500 11px/16px var(--mono); color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; }
+svg.i { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+svg.i.s { width: 14px; height: 14px; }
+
+/* Window: title bar, rail, context column, main pane. */
+.app { display: grid; grid-template-columns: 52px 244px minmax(0, 1fr); grid-template-rows: 40px minmax(0, 1fr); height: 100vh; }
+.titlebar { grid-column: 1 / -1; display: grid; grid-template-columns: 296px 1fr auto 1fr; align-items: center; border-bottom: 1px solid var(--line); padding-right: 12px; }
+.lights { display: flex; gap: 8px; padding-left: 14px; align-items: center; }
+.lights i { width: 12px; height: 12px; border-radius: 50%; background: var(--line-2); display: block; }
+.ws { display: flex; align-items: center; gap: 8px; margin-left: 18px; font-weight: 600; }
+.crumbs { display: flex; align-items: center; gap: 6px; padding: 0 16px; color: var(--text-2); min-width: 0; white-space: nowrap; overflow: hidden; }
+.crumbs b { color: var(--text); font-weight: 500; }
+.crumbs svg { color: var(--text-3); }
+.search { width: 420px; height: 26px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--r); background: var(--pane); color: var(--text-3); }
+.search span { flex: 1; }
+kbd { font: 500 11px/16px var(--mono); color: var(--text-3); border: 1px solid var(--line-2); border-radius: 4px; padding: 0 4px; }
+.tb-right { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
+.livechip { display: inline-flex; align-items: center; gap: 6px; color: var(--signal-text); }
+
+.rail { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 0; border-right: 1px solid var(--line); }
+.rail a { position: relative; width: 36px; height: 34px; display: grid; place-items: center; border-radius: var(--r); color: var(--text-3); }
+.rail a.on { background: var(--sel); color: var(--text); }
+.rail a svg { width: 18px; height: 18px; }
+.rail .badge { position: absolute; top: 3px; right: 2px; font: 500 10px/14px var(--mono); color: var(--text); background: var(--chrome); padding: 0 3px; border-radius: 4px; }
+.rail .pip { position: absolute; top: 6px; right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--signal); box-shadow: 0 0 0 2px var(--chrome); }
+.rail .grow { flex: 1; }
+
+.ctx { overflow: hidden; display: flex; flex-direction: column; padding: 10px 8px; gap: 14px; }
+.ctx .label { padding: 0 8px; margin-bottom: 4px; display: flex; justify-content: space-between; }
+.item { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: var(--r); color: var(--text-2); white-space: nowrap; }
+.item.on { background: var(--sel); color: var(--text); }
+.item .n { margin-left: auto; font: 12px var(--mono); color: var(--text-3); }
+.item .n.sig { color: var(--signal-text); }
+.item.sub { padding-left: 26px; height: 26px; }
+.item .t { overflow: hidden; text-overflow: ellipsis; }
+.ctx-foot { margin-top: auto; padding: 8px; border-top: 1px solid var(--line); color: var(--text-3); }
+
+.main { background: var(--pane); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.toolbar { height: 44px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.toolbar h1 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.spacer { flex: 1; }
+.btn { height: 26px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: var(--r); border: 1px solid var(--line-2); color: var(--text); white-space: nowrap; font-weight: 500; }
+.btn.primary { background: var(--btn); color: var(--btn-text); border-color: transparent; }
+.btn.primary kbd { color: inherit; border-color: color-mix(in srgb, var(--btn-text) 30%, transparent); opacity: .7; }
+.btn.ghost { border-color: transparent; color: var(--text-2); }
+.btn.sigb { border-color: var(--signal-line); color: var(--signal-text); }
+.btn.sm { height: 24px; padding: 0 8px; font-size: 12px; }
+.tabs { display: flex; gap: 2px; }
+.tabs a { height: 26px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: var(--r); color: var(--text-2); }
+.tabs a.on { background: var(--sel); color: var(--text); }
+.tabs a .n { font: 12px var(--mono); color: var(--text-3); }
+
+/* Live state. */
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); flex: none; display: inline-block; }
+.dot.live { background: var(--signal); box-shadow: 0 0 0 3px var(--signal-bg); }
+.dot.ask { background: transparent; box-shadow: inset 0 0 0 2px var(--signal); }
+.dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-3); }
+.dot.ok { background: var(--text-2); }
+
+/* Avatars: people are circles, agents are squares. Never coloured. */
+.av { width: 20px; height: 20px; flex: none; display: inline-grid; place-items: center; font: 600 9px/1 var(--font); letter-spacing: .02em; color: var(--text-2); background: var(--raised); box-shadow: inset 0 0 0 1px var(--line-2); border-radius: 50%; }
+.av.agent { border-radius: 5px; font-family: var(--mono); font-weight: 500; }
+.av.lg { width: 28px; height: 28px; font-size: 11px; }
+.av.agent.lg { border-radius: 7px; }
+
+/* Mission control. */
+.stats { display: flex; align-items: center; gap: 14px; color: var(--text-2); }
+.stats b { color: var(--text); font-weight: 500; }
+.stats .sig b { color: var(--signal-text); }
+.needs { flex: none; border-bottom: 1px solid var(--line); }
+.need { display: grid; grid-template-columns: 16px 1fr auto; column-gap: 10px; align-items: center; padding: 9px 16px; background: var(--signal-bg); }
+.need + .need { border-top: 1px solid var(--line); }
+.need .who { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; color: var(--text-2); }
+.need .who b { color: var(--text); font-weight: 500; }
+.need .q { grid-column: 2; font-size: 13px; color: var(--text); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.need .acts { grid-row: 1 / span 2; grid-column: 3; display: flex; gap: 6px; align-items: center; }
+.need .acts .reply { width: 220px; height: 26px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--pane); padding: 0 8px; color: var(--text-3); display: flex; align-items: center; }
+.need > .dot { grid-row: 1 / span 2; justify-self: center; }
+
+.wall { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.tp { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-bottom: 1px solid var(--line); }
+.tp:nth-child(odd) { border-right: 1px solid var(--line); }
+.tp header { padding: 8px 12px 7px; display: flex; flex-direction: column; gap: 1px; }
+.tp .l1 { display: flex; align-items: center; gap: 8px; white-space: nowrap; min-width: 0; }
+.tp .l1 b { font-weight: 600; }
+.tp .l1 .ttl { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; }
+.tp .l2 { color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-left: 15px; }
+.tp .ico { color: var(--text-3); width: 24px; height: 24px; display: grid; place-items: center; border-radius: var(--r-sm); }
+.term { flex: 1; min-height: 0; background: var(--term); color: var(--term-text); font: 12px/18px var(--mono); padding: 8px 12px; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0 8px; border-radius: var(--r); }
+.term div { white-space: pre; overflow: hidden; text-overflow: ellipsis; flex: none; }
+.term .d { color: var(--term-dim); }
+.term .tool b { font-weight: 500; color: var(--term-text); }
+.term .ok { color: #86c99f; } .term .bad { color: #f2867f; }
+.term .ask { color: #ff9a6e; white-space: normal; }
+.term .live { color: var(--term-text); }
+.caret { display: inline-block; width: 7px; height: 14px; background: #ff6a35; vertical-align: -2px; margin-left: 2px; }
+.tp footer { display: flex; gap: 6px; padding: 8px; }
+.steer { flex: 1; height: 26px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border: 1px solid var(--line-2); border-radius: var(--r); color: var(--text-3); min-width: 0; white-space: nowrap; overflow: hidden; }
+.steer kbd { margin-left: auto; }
+.tp.waiting .l2 { color: var(--signal-text); }
+
+.dock { flex: none; height: 176px; display: grid; grid-template-columns: 1fr 1fr; }
+.dock section { min-width: 0; display: flex; flex-direction: column; }
+.dock section + section { border-left: 1px solid var(--line); }
+.dock h2 { height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 16px; font-weight: 500; font-size: 13px; }
+.dock h2 .n { font: 12px var(--mono); color: var(--text-3); }
+.row { display: flex; align-items: center; gap: 10px; height: var(--row); padding: 0 16px; white-space: nowrap; min-width: 0; }
+.row:hover { background: var(--hover); }
+.row .t { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.row .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row .end { margin-left: auto; }
+.key { font: 12px var(--mono); color: var(--text-3); flex: none; }
+.slots { display: inline-flex; gap: 2px; }
+.slots i { width: 5px; height: 9px; border-radius: 1px; background: var(--line-2); }
+.slots i.on { background: var(--text-2); }
+
+/* Issues. */
+.cols { display: grid; grid-template-columns: 16px 46px 16px minmax(0, 1fr) 92px 48px 20px; gap: 10px; align-items: center; padding: 0 16px; }
+.ihead { height: 30px; border-bottom: 1px solid var(--line); }
+.grp { height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 16px; background: var(--raised); border-bottom: 1px solid var(--line); font-weight: 500; }
+.grp .n { font: 12px var(--mono); color: var(--text-3); }
+.irow { height: 36px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.irow.on { background: var(--sel); }
+.irow .t { overflow: hidden; text-overflow: ellipsis; }
+.irow .lab { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
+.livetag { display: inline-flex; align-items: center; gap: 6px; font: 12px var(--mono); color: var(--signal-text); }
+.split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 400px; }
+.split > .pane-l { min-width: 0; overflow: hidden; border-right: 1px solid var(--line); }
+.peek { min-width: 0; overflow: hidden; display: flex; flex-direction: column; }
+.peek .ph { padding: 14px 16px 10px; border-bottom: 1px solid var(--line); }
+.peek h2 { font-size: 15px; font-weight: 600; line-height: 22px; letter-spacing: -0.01em; margin-top: 2px; }
+.props { display: grid; grid-template-columns: 88px 1fr; row-gap: 4px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.props dt { color: var(--text-3); height: 26px; display: flex; align-items: center; }
+.props dd { display: flex; align-items: center; gap: 8px; height: 26px; min-width: 0; white-space: nowrap; }
+.sect { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.sect .label { margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+.mini { margin: 0; flex: none; height: auto; max-height: 160px; }
+.act { display: flex; gap: 8px; color: var(--text-2); padding: 4px 0; }
+.act .m3 { margin-left: auto; }
+
+/* Doc. */
+.docwrap { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 260px; }
+.doc { overflow: hidden; padding: 40px 48px; }
+.doc article { max-width: 680px; margin: 0 auto; }
+.doc h1 { font-size: 22px; line-height: 30px; font-weight: 600; letter-spacing: -0.015em; }
+.doc .meta { margin: 6px 0 22px; color: var(--text-3); display: flex; gap: 8px; align-items: center; }
+.doc p, .doc li { font-size: 14px; line-height: 23px; color: var(--text); }
+.doc p { margin: 0 0 14px; }
+.doc h2 { font-size: 15px; font-weight: 600; margin: 26px 0 8px; letter-spacing: -0.01em; }
+.doc ul { padding-left: 20px; margin-bottom: 14px; }
+.doc li::marker { color: var(--text-3); }
+.doc table { width: 100%; border-collapse: collapse; margin: 4px 0 18px; font-size: 13px; }
+.doc th { text-align: left; font-weight: 500; color: var(--text-2); padding: 6px 10px; border-bottom: 1px solid var(--line-2); }
+.doc td { padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.doc td:last-child { font-family: var(--mono); font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.edit-note { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: var(--r); margin: 0 0 16px; color: var(--text-2); }
+.edit-note .end { margin-left: auto; display: flex; gap: 4px; }
+.rrail { border-left: 1px solid var(--line); padding: 20px 16px; display: flex; flex-direction: column; gap: 22px; overflow: hidden; }
+.rrail a { display: block; color: var(--text-2); padding: 3px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rrail a.on { color: var(--text); }
+.rrail .label { margin-bottom: 6px; }
+
+/* Chat. */
+.chatwrap { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 380px; }
+.feed { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
+.msgs { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; padding: 8px 0; }
+.day { display: flex; align-items: center; gap: 10px; margin: 10px 16px; color: var(--text-3); font: 11px var(--mono); }
+.day::before, .day::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.msg { display: grid; grid-template-columns: 28px 1fr; column-gap: 10px; padding: 5px 16px; }
+.msg.cont { padding-top: 1px; }
+.msg.cont .av { visibility: hidden; height: 0; }
+.msg .hd { display: flex; align-items: baseline; gap: 8px; }
+.msg .hd b { font-weight: 600; }
+.tag { font: 500 10px/14px var(--mono); color: var(--text-3); border: 1px solid var(--line-2); border-radius: 3px; padding: 0 4px; text-transform: lowercase; }
+.tag.sig { color: var(--signal-text); border-color: var(--signal-line); }
+.body { font-size: 13.5px; line-height: 21px; max-width: 720px; }
+.body strong { font-weight: 600; }
+.body code { font: 12px var(--mono); background: var(--raised); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+.body .mention { color: var(--text); font-weight: 500; background: var(--sel); border-radius: 3px; padding: 0 3px; }
+.codeblk { font: 12px/18px var(--mono); background: var(--raised); border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px; margin-top: 6px; max-width: 720px; white-space: pre; overflow: hidden; color: var(--text-2); }
+.runchip { display: flex; align-items: center; gap: 8px; margin-top: 6px; max-width: min(560px, 100%); overflow: hidden; height: 30px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: var(--r); white-space: nowrap; color: var(--text-2); }
+.runchip b { color: var(--text); font-weight: 500; }
+.runchip .end { margin-left: auto; }
+.replies { margin-top: 4px; color: var(--text-2); font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.replies b { color: var(--text); font-weight: 500; }
+.composer { margin: 0 16px 14px; border: 1px solid var(--line-2); border-radius: var(--r-lg); background: var(--pane); }
+.composer .in { padding: 10px 12px 4px; color: var(--text-3); min-height: 40px; }
+.composer .cb { display: flex; align-items: center; gap: 4px; padding: 4px 6px 6px; color: var(--text-3); }
+.composer .cb .end { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.thread { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+
+/* Inbox. */
+.ibwrap { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 520px; }
+.ilist { overflow: hidden; border-right: 1px solid var(--line); }
+.ib { display: grid; grid-template-columns: 8px 20px minmax(0, 1fr) auto; column-gap: 10px; align-items: center; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.ib.on { background: var(--sel); }
+.ib .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.ib.read .t { font-weight: 400; color: var(--text-2); }
+.ib .p { grid-column: 3 / span 2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); }
+.ib .u { width: 6px; height: 6px; border-radius: 50%; background: var(--text); grid-row: 1; }
+.ib .u.sig { background: var(--signal); }
+.ib .ac { display: flex; gap: 6px; grid-column: 3 / span 2; margin-top: 7px; }
+.detail { overflow: hidden; display: flex; flex-direction: column; }
+.detail .dh { padding: 16px 20px 14px; border-bottom: 1px solid var(--line); }
+.detail .dh h2 { font-size: 15px; font-weight: 600; margin: 6px 0 2px; }
+.qbox { padding: 18px 20px; border-bottom: 1px solid var(--line); }
+.detail .sect, .detail .props { padding-left: 20px; padding-right: 20px; }
+.qbox p { font-size: 15px; line-height: 23px; margin-bottom: 14px; }
+.choice { display: flex; align-items: center; gap: 10px; padding: 0 12px; height: 36px; border: 1px solid var(--line-2); border-radius: var(--r); margin-bottom: 6px; }
+.choice kbd { margin-left: auto; }
+.ta { margin-top: 10px; height: 64px; border: 1px solid var(--line-2); border-radius: var(--r); padding: 8px 10px; color: var(--text-3); }
+
+/* Browser tab: the sidebar runs to the top and the header row sits over the content only. */
+.browser { height: 76px; background: #dedcd8; border-bottom: 1px solid rgba(0,0,0,.12); display: flex; flex-direction: column; font: 12px/1 system-ui, sans-serif; color: #3a3a38; }
+[data-theme='dark'] .browser { background: #2a2a29; color: #cfcfcb; border-color: rgba(255,255,255,.08); }
+.browser .tabs-b { height: 38px; display: flex; align-items: flex-end; padding-left: 12px; gap: 6px; }
+.browser .tab-b { height: 30px; width: 260px; white-space: nowrap; overflow: hidden; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-radius: 8px 8px 0 0; background: var(--chrome); color: var(--text); }
+.browser .addr { height: 38px; display: flex; align-items: center; gap: 10px; padding: 0 12px; background: var(--chrome); }
+.browser .url { flex: 1; height: 26px; display: flex; align-items: center; padding: 0 12px; border-radius: 13px; background: var(--pane); color: var(--text-2); }
+.app.web { height: calc(100vh - 76px); grid-template-columns: 52px 244px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.app.web .rail, .app.web .ctx, .app.web .main { grid-row: 1; }
+.webhead { height: 44px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.webhead .search { width: 300px; margin-left: auto; }
+.ctxhead { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; font-weight: 600; }
+
+/* Terminal, full size. */
+.proc { display: grid; grid-template-columns: 10px 1fr auto; column-gap: 8px; align-items: center; padding: 4px 8px 4px 26px; border-radius: var(--r); }
+.proc.on { background: var(--sel); }
+.proc .a { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.proc .b { grid-column: 2 / span 2; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.termfull { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 300px; }
+.tbig { display: flex; flex-direction: column; min-height: 0; background: var(--term); color: var(--term-text); font: 12.5px/20px var(--mono); }
+.tbig .scroll { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; padding: 14px 18px 6px; }
+.tbig .scroll > div { white-space: pre; overflow: hidden; text-overflow: ellipsis; flex: none; }
+.tbig .d { color: var(--term-dim); } .tbig .ok { color: #86c99f; } .tbig .bad { color: #f2867f; }
+.tbig .add { color: #86c99f; } .tbig .del { color: #f2867f; }
+.tbig .usr { color: #ffb08f; margin: 6px 0; }
+.tbig .prompt { display: flex; align-items: center; gap: 10px; padding: 10px 18px; border-top: 1px solid var(--term-line); }
+.tbig .prompt .who { color: #ff8b5e; }
+.tbig .hint { display: flex; gap: 16px; padding: 0 18px 10px; color: var(--term-dim); font-size: 11.5px; }
+.insp { border-left: 1px solid var(--line); overflow: hidden; }
+
+/* Offline. */
+.offstrip { flex: none; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--raised); color: var(--text-2); }
+.offchip { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+.pop { position: absolute; top: 44px; right: 12px; width: 360px; background: var(--pane); border: 1px solid var(--line-2); border-radius: var(--r-lg); z-index: 20; }
+[data-theme='dark'] .pop { background: var(--raised); }
+.pop header { padding: 12px 14px 10px; border-bottom: 1px solid var(--line); }
+.pop .pr { display: flex; align-items: center; gap: 10px; padding: 7px 14px; }
+.pop footer { padding: 10px 14px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; color: var(--text-2); }
+.unsent { opacity: .72; }
+.wait { display: inline-flex; align-items: center; gap: 6px; font: 11px var(--mono); color: var(--text-3); margin-top: 4px; }
+
+/* Lock, recovery, pairing. */
+.solo { height: calc(100vh - 40px); display: grid; place-items: center; background: var(--pane); border-top: 1px solid var(--line); position: relative; }
+.lockbox { width: 380px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; }
+.lockbox h1 { font-size: 22px; line-height: 30px; font-weight: 600; letter-spacing: -0.015em; }
+.bigbtn { width: 100%; height: 44px; display: flex; align-items: center; justify-content: center; gap: 10px; border-radius: var(--r-lg); font-weight: 500; font-size: 14px; }
+.or { display: flex; align-items: center; gap: 10px; width: 100%; color: var(--text-3); font: 11px var(--mono); }
+.or::before, .or::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.field { width: 100%; height: 40px; display: flex; align-items: center; padding: 0 12px; border: 1px solid var(--line-2); border-radius: var(--r-lg); color: var(--text-3); gap: 8px; }
+.lockfoot { position: absolute; bottom: 20px; left: 0; right: 0; display: flex; justify-content: center; gap: 18px; color: var(--text-3); }
+.flow { width: 860px; display: grid; grid-template-columns: 200px 1fr; gap: 48px; }
+.steps { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; }
+.steps div { display: flex; align-items: center; gap: 10px; height: 30px; color: var(--text-3); }
+.steps div.on { color: var(--text); font-weight: 500; }
+.steps .n { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font: 500 11px var(--mono); box-shadow: inset 0 0 0 1px var(--line-2); }
+.steps .on .n { background: var(--btn); color: var(--btn-text); box-shadow: none; }
+.flow h1 { font-size: 22px; line-height: 30px; font-weight: 600; letter-spacing: -0.015em; margin: 4px 0 8px; }
+.flow p { color: var(--text-2); max-width: 560px; margin-bottom: 18px; font-size: 14px; line-height: 22px; }
+.keygrid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line-2); border-radius: var(--r-lg); overflow: hidden; margin-bottom: 12px; }
+.keygrid span { background: var(--raised); font: 500 20px/1 var(--mono); letter-spacing: .12em; padding: 18px 0; text-align: center; }
+.keygrid span i { display: block; font: 10px var(--mono); color: var(--text-3); letter-spacing: 0; font-style: normal; margin-bottom: 8px; }
+.check { display: flex; align-items: center; gap: 10px; margin: 18px 0; color: var(--text); }
+.check .box { width: 16px; height: 16px; border: 1.5px solid var(--line-2); border-radius: 4px; }
+.btn.disabled { opacity: .4; }
+.scrim { position: absolute; inset: 0; background: rgba(10,10,9,.55); display: grid; place-items: center; z-index: 30; }
+[data-theme='light'] .scrim { background: rgba(31,31,30,.42); }
+.dialog { width: 460px; background: var(--pane); border: 1px solid var(--line-2); border-radius: 10px; overflow: hidden; }
+.dialog .dh2 { padding: 18px 20px 4px; }
+.dialog h2 { font-size: 15px; font-weight: 600; }
+.code { font: 500 40px/1 var(--mono); letter-spacing: .14em; text-align: center; padding: 22px 0; margin: 14px 20px; border: 1px solid var(--line-2); border-radius: var(--r-lg); background: var(--raised); }
+.dialog .df { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--line); }
+
+/* Phone. */
+.phone { display: flex; flex-direction: column; height: 100vh; background: var(--pane); }
+.ptop { height: 52px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--line); background: var(--chrome); }
+.ptop h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ptop .ib44 { width: 44px; height: 44px; display: grid; place-items: center; color: var(--text-2); }
+.ptop .ib44 svg { width: 20px; height: 20px; }
+.pbody { flex: 1; min-height: 0; overflow: hidden; }
+.ptabs { flex: none; height: 74px; padding-bottom: 20px; display: grid; grid-template-columns: repeat(5, 1fr); border-top: 1px solid var(--line); background: var(--chrome); }
+.ptabs a { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 10px; color: var(--text-3); }
+.ptabs a.on { color: var(--text); }
+.ptabs a svg { width: 22px; height: 22px; }
+.ptabs .pip { position: absolute; top: 8px; left: calc(50% + 7px); width: 7px; height: 7px; border-radius: 50%; background: var(--signal); }
+.ptabs .badge { position: absolute; top: 5px; left: calc(50% + 6px); font: 500 10px/14px var(--mono); background: var(--text); color: var(--pane); border-radius: 7px; padding: 0 4px; }
+.chips { display: flex; gap: 6px; padding: 10px 16px; overflow: hidden; white-space: nowrap; border-bottom: 1px solid var(--line); }
+.chip { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 15px; font: 12px var(--mono); color: var(--text-2); }
+.chip.on { background: var(--sel); color: var(--text); border-color: transparent; }
+.chip.sig { color: var(--signal-text); border-color: var(--signal-line); }
+.psec { padding: 12px 16px 6px; }
+.pneed { padding: 12px 16px; background: var(--signal-bg); border-bottom: 1px solid var(--line); }
+.pneed .who { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; }
+.pneed .who b { color: var(--text); font-weight: 500; }
+.pneed p { font-size: 15px; line-height: 22px; margin: 6px 0 10px; }
+.pneed .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pneed .btn { height: 40px; justify-content: center; font-size: 14px; }
+.prun { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.prun .l1 { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.prun .l1 b { font-weight: 600; }
+.prun .l2 { color: var(--text-3); margin: 2px 0 8px 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prun .term { margin: 0; height: 74px; font-size: 11.5px; line-height: 17px; }
+.prun .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+.prun .three .btn { height: 40px; justify-content: center; font-size: 14px; }
+.prow { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+.prow .grow { flex: 1; min-width: 0; }
+.prow .tt { font-size: 15px; line-height: 21px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prow .sub { display: flex; gap: 8px; align-items: center; color: var(--text-3); margin-top: 1px; white-space: nowrap; overflow: hidden; }
+.pgrp { height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 16px; background: var(--raised); border-bottom: 1px solid var(--line); font-weight: 500; font-size: 13px; }
+.pgrp .n { font: 12px var(--mono); color: var(--text-3); }
+.phone .doc { padding: 20px 18px; overflow: hidden; }
+.phone .doc h1 { font-size: 24px; line-height: 31px; }
+.phone .doc p, .phone .doc li { font-size: 16px; line-height: 26px; }
+.phone .doc table { font-size: 13px; display: block; overflow: hidden; }
+.phone .msg { grid-template-columns: 32px 1fr; padding: 6px 14px; }
+.phone .body { font-size: 15px; line-height: 23px; }
+.phone .codeblk { font-size: 11.5px; }
+.pcomp { flex: none; display: flex; align-items: flex-end; gap: 8px; padding: 8px 10px 28px; border-top: 1px solid var(--line); background: var(--chrome); }
+.pcomp .in { flex: 1; min-height: 44px; display: flex; align-items: center; padding: 0 14px; border: 1px solid var(--line-2); border-radius: 22px; background: var(--pane); color: var(--text-3); font-size: 16px; }
+.pcomp .send { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: var(--btn); color: var(--btn-text); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const D = window.KRNL, K = window.KRNLkit, P = D.people;
+const { screen, theme, frame } = K.params();
+const S = D.sync, SEC = D.security, T = D.terminal;
+document.documentElement.dataset.theme = theme;
+const phone = innerWidth < 700;
+
+/* Icons: Lucide geometry, drawn at 1.6 stroke. */
+const ICON = {
+  inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+  mission: '<path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2"/>',
+  issues: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1.5"/>',
+  docs: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+  chat: '<line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/>',
+  boards: '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+  history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+  settings: '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  stop: '<rect width="10" height="10" x="7" y="7" rx="1.5"/>',
+  send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+  right: '<path d="m9 18 6-6-6-6"/>', down: '<path d="m6 9 6 6 6-6"/>', left: '<path d="m15 18-6-6 6-6"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  pr: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" x2="6" y1="9" y2="21"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>', x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  server: '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+  laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
+  expand: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>',
+  at: '<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>',
+  reply: '<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
+  play: '<polygon points="7 4 19 12 7 20 7 4"/>',
+  filter: '<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  paperclip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+  slash: '<path d="M16 3 8 21"/>',
+  sidebar: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+};
+const ic = (n, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON[n]}</svg>`;
+
+/* The KRNL mark from hub/src/shell/mark.ts, on its graphite tile. */
+const MARK = { ridges: ['M18 71Q18 86 17 93Q15 100 14 103Q12 107 9 109L6 111','M174 162Q150 149 143 141Q135 133 133 129Q131 125 127 115Q123 105 121 86Q119 67 117 60Q115 54 110 48Q104 41 97 38Q90 35 85 35Q80 34 74 35Q67 36 62 38Q57 40 52 44Q47 48 44 55Q40 62 40 77Q39 92 36 102Q34 112 29 119Q24 127 19 130Q15 133 12 135L8 136','M80 79Q80 101 79 107Q78 113 76 121Q74 129 71 135Q68 141 64 147Q60 153 55 157Q51 162 40 169L29 177','M143 194Q125 182 118 175Q111 168 104 159Q98 150 95 149Q92 147 90 149Q87 150 81 159Q75 167 70 171Q66 176 56 183L46 191','M115 205Q98 187 95 186Q92 184 90 185Q87 186 82 192Q78 197 73 201L68 205','M160 179Q142 169 134 161Q126 154 117 141Q108 128 105 117L101 106','M185 141Q171 134 166 130Q162 127 156 120Q150 113 148 106Q145 100 145 86Q144 73 142 64Q140 54 135 46Q130 37 124 32L118 26','M188 118Q177 111 173 105Q168 100 167 97Q166 94 166 82Q165 70 163 63Q162 56 157 49L153 42'], accent: 'M100 85Q98 67 94 63Q91 58 85 57Q80 55 76 56Q72 57 70 58Q67 60 64 65Q61 70 60 88Q58 105 54 116Q51 128 47 134Q44 139 40 142Q37 146 26 152L16 158' };
+const mark = (s = 18) => `<svg width="${s}" height="${s}" viewBox="0 0 100 100" aria-label="KRNL"><rect width="100" height="100" rx="22.5" fill="#1f1f1e"/><g transform="translate(17 10.7) scale(0.34)" fill="none" stroke-linecap="round" stroke-width="13.5"><g stroke="#e7e7e6">${MARK.ridges.map((d) => `<path d="${d}"/>`).join('')}</g><path d="${MARK.accent}" stroke="#ea4711"/><circle cx="100" cy="85" r="10" fill="#ea4711"/></g></svg>`;
+
+const av = (id, cls = '') => { const p = P[id]; return p ? `<span class="av ${p.kind === 'agent' ? 'agent' : ''} ${cls}" title="${p.name}">${p.initials}</span>` : `<span class="av ${cls}" style="opacity:.5">–</span>`; };
+const nm = (id) => P[id]?.name ?? 'Unassigned';
+const mach = (id) => D.machines.find((m) => m.id === id);
+
+/* Status and priority as shapes, never colour. */
+const STATUS = {
+  backlog: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.2 2.2"/>',
+  todo: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/>',
+  in_progress: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5a3.5 3.5 0 0 1 0 7z" fill="currentColor"/>',
+  in_review: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5a3.5 3.5 0 1 1-3.5 3.5H8z" fill="currentColor"/>',
+  done: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="m5.2 8.2 1.9 1.9 3.7-3.9" fill="none" stroke="var(--pane)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+};
+const st = (s) => `<svg width="14" height="14" viewBox="0 0 16 16" style="flex:none;color:${s === 'done' ? 'var(--text-3)' : s === 'backlog' ? 'var(--text-3)' : 'var(--text-2)'}">${STATUS[s]}</svg>`;
+const pri = (p) => {
+  if (p === 1) return '<svg width="14" height="14" viewBox="0 0 16 16" style="flex:none"><rect x="1.5" y="1.5" width="13" height="13" rx="3" fill="var(--text-2)"/><path d="M8 4.5v4.5M8 11.2v.3" stroke="var(--pane)" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  const n = { 2: 3, 3: 2, 4: 1 }[p] ?? 0;
+  return `<svg width="14" height="14" viewBox="0 0 16 16" style="flex:none">${[0, 1, 2].map((i) => `<rect x="${2 + i * 4.5}" y="${10 - i * 3}" width="3" height="${4 + i * 3}" rx="1" fill="${i < n ? 'var(--text-2)' : 'var(--line-2)'}"/>`).join('')}</svg>`;
+};
+const slots = (m) => `<span class="slots" title="${m.running} of ${m.limit} running">${Array.from({ length: m.limit }, (_, i) => `<i class="${i < m.running ? 'on' : ''}"></i>`).join('')}</span>`;
+
+/* Terminal lines from a run's tail. */
+const termLines = (tail) => tail.map(([k, a, b, c]) => {
+  if (k === 'tool') return `<div class="tool"><span class="d">● </span><b>${a}</b> <span class="d">${K.esc(b)}${c ? '  ' + c : ''}</span></div>`;
+  if (k === 'say') return `<div>${K.esc(a)}</div>`;
+  if (k === 'out') return `<div class="${/✓/.test(a) ? 'ok' : /✗/.test(a) ? 'bad' : 'd'}">${K.esc(a)}</div>`;
+  if (k === 'err') return `<div class="bad">${K.esc(a)}</div>`;
+  if (k === 'ask') return `<div class="ask">? ${K.esc(a)}</div>`;
+  if (k === 'live') return `<div class="live"><span class="d">◌ </span>${K.esc(a)}<span class="caret"></span></div>`;
+  return '';
+}).join('');
+
+/* ------------------------------------------------------------ desktop shell */
+const NAV = [['inbox', 'Inbox'], ['mission', 'Mission control'], ['issues', 'Issues'], ['docs', 'Docs'], ['chat', 'Chat'], ['boards', 'Boards'], ['history', 'History']];
+const navKey = { mission: 'mission', issues: 'issues', doc: 'docs', chat: 'chat', inbox: 'inbox', terminal: 'mission', offline: 'chat', pair: 'mission' }[screen];
+
+function shell({ crumbs, ctx, main, right = null }) {
+  const rail = `<nav class="rail">
+    ${frame === 'web' ? `<a title="KRNL">${mark(22)}</a>` : ''}
+    ${NAV.map(([k, label]) => `<a class="${k === navKey ? 'on' : ''}" title="${label}">${ic(k)}${k === 'inbox' ? '<span class="badge">6</span>' : ''}${k === 'mission' ? '<span class="pip"></span>' : ''}</a>`).join('')}
+    <span class="grow"></span><a title="Settings">${ic('settings')}</a>
+  </nav>`;
+  const status = right ?? `<span class="livechip mono"><span class="dot live"></span>4 live</span>`;
+  if (frame === 'web') {
+    /* In a browser tab there is no title bar: the sidebar runs to the top and the header row sits over the content. */
+    return `<div class="browser"><div class="tabs-b"><div class="tab-b">${mark(14)}<span>Issues · ResumeGuru · KRNL OS</span><span class="spacer"></span>${ic('x', 's')}</div></div>
+      <div class="addr">${ic('left', 's')}${ic('right', 's')}<div class="url">os.krnl.studio/w/krnl/p/rg/issues</div></div></div>
+    <div class="app web">${rail}
+      <aside class="ctx"><div class="ctxhead">KRNL ${ic('down', 's m3')}</div>${ctx}</aside>
+      <main class="main"><div class="webhead"><div class="crumbs" style="padding:0">${crumbs}</div><div class="search">${ic('search', 's')}<span>Search or ask an agent</span><kbd>⌘K</kbd></div>${status}${av('rohit')}</div>${main}</main></div>`;
+  }
+  return `<div class="app">
+  <header class="titlebar" data-drag>
+    <div style="display:flex;align-items:center;align-self:stretch" data-drag><div class="lights" data-lights><i></i><i></i><i></i></div><div class="ws">${mark(18)}<span>KRNL</span>${ic('down', 's m3')}</div></div>
+    <div class="crumbs" data-drag style="align-self:stretch">${crumbs}</div>
+    <div class="search">${ic('search', 's')}<span>Search, run a command or ask an agent</span><kbd>⌘K</kbd></div>
+    <div class="tb-right" data-drag style="align-self:stretch">${status}${av('rohit')}</div>
+  </header>
+  ${rail}
+  <aside class="ctx">${ctx}</aside>
+  <main class="main" style="position:relative">${main}</main>
+</div>`;
+}
+
+/* ------------------------------------------------------------ mission control */
+function missionCtx() {
+  const agentsOn = { mac: [['mac', 'ask', 'RG-32 asks']], rog: [['opus', 'live', 'RG-38 12m'], ['codex', 'live', 'RG-34 31m'], ['scout', 'off', 'idle']], build: [['terra', 'live', 'KOS-5 47m']], gpu: [] };
+  return `<div><div class="label"><span>Machines</span><span>${ic('plus', 's')}</span></div>
+  ${D.machines.map((m) => `<div class="item ${m.id === 'rog' ? '' : ''}">${ic(m.id === 'mac' ? 'laptop' : 'server', 's')}<span class="t" style="color:var(--text)">${m.label}</span>${m.online ? `<span class="n">${slots(m)}</span>` : '<span class="n">off 3h</span>'}</div>
+    <div class="item sub" style="height:20px;margin-top:-4px"><span class="mono m3 t">${m.via === 'This Mac' ? 'this Mac' : m.via.startsWith('SSH over') ? 'ssh · tailscale' : 'ssh'} · ${m.online ? `load ${m.load}` : m.note.toLowerCase()}</span></div>
+    ${agentsOn[m.id].map(([a, s, what]) => `<div class="item sub"><span class="dot ${s}"></span><span class="t">${P[a].name.split('@')[0]}</span><span class="n ${s === 'ask' ? 'sig' : ''}">${what}</span></div>`).join('')}`).join('')}
+  <div class="item" style="color:var(--text-3)">${ic('plus', 's')}Connect a machine over SSH</div></div>
+  <div><div class="label"><span>Views</span></div>
+    <div class="item on">All runs<span class="n">8</span></div>
+    <div class="item">Needs you<span class="n sig">2</span></div>
+    <div class="item">Running<span class="n">4</span></div>
+    <div class="item">Queued<span class="n">3</span></div>
+    <div class="item">Failed today<span class="n">1</span></div></div>
+  <div class="ctx-foot mono">Today: 38 runs · $3.45</div>`;
+}
+function termPane(r) {
+  const m = mach(r.machine), waiting = !!r.ask;
+  return `<article class="tp ${waiting ? 'waiting' : ''}">
+    <header>
+      <div class="l1"><span class="dot ${waiting ? 'ask' : 'live'}"></span><b>${P[r.agent].name}</b><span class="key">${r.issue}</span><span class="ttl">${r.title}</span><span class="spacer"></span><span class="mono m2">${r.started}</span><span class="ico">${ic('expand', 's')}</span></div>
+      <div class="l2 mono">${waiting ? 'waiting for you · ' : ''}${m.label} · ${r.branch} · ${r.tokens} · beat ${r.beat}</div>
+    </header>
+    <div class="term">${termLines(r.tail)}</div>
+    <footer>${waiting
+      ? `<button class="btn sm sigb">Graduate data</button><button class="btn sm sigb">New fixture</button><div class="steer">${ic('reply', 's')}Or answer in your own words</div>`
+      : `<div class="steer">${ic('terminal', 's')}Steer ${P[r.agent].short}…<kbd>⌘↵</kbd></div>`}<button class="btn sm">${ic('stop', 's')}Stop</button></footer>
+  </article>`;
+}
+function missionMain() {
+  const r = D.runs, rev = D.review[0];
+  return `<div class="toolbar">
+    <div class="stats mono"><span><span class="dot live"></span> <b>4</b> running</span><span class="sig"><b>2</b> need you</span><span><b>3</b> queued</span><span><b>3/4</b> machines</span></div>
+    <span class="spacer"></span><div class="tabs"><a class="on">Wall</a><a>List</a></div><button class="btn ghost">${ic('filter', 's')}All machines</button><button class="btn primary">${ic('play', 's')}New run<kbd>N</kbd></button>
+  </div>
+  <section class="needs">
+    <div class="need"><span class="dot ask"></span>
+      <div class="who">${av('mac')}<b>${P.mac.name}</b> asks on <span class="key">RG-32</span> Template picker: show a live preview <span class="mono m3">· MacBook Air · 1m</span></div>
+      <div class="acts"><button class="btn sm sigb">Graduate data</button><button class="btn sm sigb">New fixture</button><div class="reply mono">Reply…</div></div>
+      <div class="q">The preview needs a sample resume. Use the graduate template data, or add a new fixture?</div></div>
+    <div class="need"><span class="dot ask"></span>
+      <div class="who">${ic('pr', 's')}<b>${rev.issue}</b> ${rev.title} <span class="mono m3">· PR ${rev.pr} · ${P[rev.agent].name} · attempt ${rev.attempts}</span></div>
+      <div class="acts"><button class="btn sm">Open diff</button><button class="btn sm">Send back</button><button class="btn sm primary">${ic('check', 's')}Accept</button></div>
+      <div class="q">${rev.summary}</div></div>
+  </section>
+  <div class="wall">${[r[0], r[2], r[1], r[3]].map(termPane).join('')}</div>
+  <div class="dock">
+    <section><h2>Queue <span class="n">3</span><span class="spacer"></span><button class="btn ghost sm">Pause queue</button></h2>
+      ${D.queued.map((q) => `<div class="row">${av(q.agent)}<span class="key">${q.issue}</span><span class="t" style="max-width:190px">${q.title}</span><span class="grow m3">${q.waiting}</span><button class="btn sm ghost">Start now</button></div>`).join('')}</section>
+    <section><h2>Recent <span class="n">4</span><span class="spacer"></span><button class="btn ghost sm">History</button></h2>
+      ${D.recent.map((x) => `<div class="row">${x.status === 'done' ? ic('check', 's m2') : x.status === 'failed' ? `<span style="color:var(--bad);display:flex">${ic('x', 's')}</span>` : ic('stop', 's m3')}${av(x.agent)}<span class="t" style="max-width:220px">${x.title}</span><span class="grow m3">${x.result}</span><span class="mono m3">${x.ended}</span></div>`).join('')}</section>
+  </div>`;
+}
+
+/* ------------------------------------------------------------ issues */
+function issuesCtx() {
+  return `<div><div class="label"><span>Projects</span><span>${ic('plus', 's')}</span></div>
+    ${D.projects.map((p) => `<div class="item ${p.current ? 'on' : ''}"><span class="key" style="width:30px">${p.key}</span><span class="t">${p.name}</span>${p.current ? '<span class="n">14</span>' : ''}</div>`).join('')}</div>
+  <div><div class="label"><span>Views</span></div>
+    <div class="item on">All issues<span class="n">14</span></div><div class="item">Active<span class="n">7</span></div><div class="item">Agent work<span class="n">6</span></div><div class="item">Needs review<span class="n sig">1</span></div><div class="item">My issues<span class="n">3</span></div><div class="item">Backlog<span class="n">2</span></div></div>
+  <div><div class="label"><span>ResumeGuru</span></div>
+    <div class="item">${ic('docs', 's')}Docs</div><div class="item">${ic('chat', 's')}resumeguru</div><div class="item">${ic('boards', 's')}Boards</div><div class="item">${ic('settings', 's')}Settings</div></div>`;
+}
+function issueRow(i, on) {
+  const live = i.live ? D.runs.find((r) => r.id === i.live) : null;
+  const state = i.ask ? `<span class="livetag"><span class="dot ask"></span>asks you</span>` : live ? `<span class="livetag"><span class="dot live"></span>${live.started}</span>` : i.queued ? '<span class="mono m3">queued</span>' : i.pr ? `<span class="mono m2">${i.pr}</span>` : '';
+  return `<div class="cols irow ${on ? 'on' : ''}">${pri(i.priority)}<span class="key">${i.key}</span>${st(i.status)}<span class="t">${i.title}</span><span class="lab">${state || (i.labels.join(', '))}</span><span class="mono m3">${i.due ?? ''}</span>${av(i.assignee)}</div>`;
+}
+function issuesMain() {
+  const r = D.runs[0];
+  return `<div class="toolbar"><div class="tabs"><a class="on">All <span class="n">14</span></a><a>Active <span class="n">7</span></a><a>Agent work <span class="n">6</span></a><a>Backlog <span class="n">2</span></a></div>
+    <span class="spacer"></span><button class="btn ghost">${ic('filter', 's')}Filter</button><button class="btn ghost">List</button><button class="btn primary">${ic('plus', 's')}New issue<kbd>C</kbd></button></div>
+  <div class="split"><div class="pane-l">
+    <div class="cols ihead label"><span></span><span>ID</span><span></span><span>Title</span><span>State</span><span>Due</span><span></span></div>
+    ${D.statuses.map(([s, label]) => { const list = D.issues.filter((i) => i.status === s); return `<div class="grp">${st(s)}${label}<span class="n">${list.length}</span></div>${list.map((i) => issueRow(i, i.key === 'RG-38')).join('')}`; }).join('')}
+  </div>
+  <aside class="peek">
+    <div class="ph"><div class="mono m3" style="display:flex;gap:8px;align-items:center">RG-38 <span class="spacer"></span>${ic('link', 's')}${ic('expand', 's')}</div><h2>Stripe webhook retries</h2></div>
+    <dl class="props">
+      <dt>Status</dt><dd>${st('in_progress')}In progress</dd>
+      <dt>Priority</dt><dd>${pri(1)}Urgent</dd>
+      <dt>Assignee</dt><dd>${av('opus')}${P.opus.name}</dd>
+      <dt>Labels</dt><dd class="m2">billing</dd>
+      <dt>Branch</dt><dd class="mono m2">rg-38-stripe-webhook-retries</dd>
+    </dl>
+    <div class="sect" style="border-bottom:0;padding-bottom:6px"><div class="label"><span class="dot live"></span>Live on ROG workstation<span class="spacer"></span><span class="mono" style="text-transform:none">12m · beat 2s</span></div></div>
+    <div class="term mini" style="margin:0 16px">${termLines(r.tail.slice(-7))}</div>
+    <div style="display:flex;gap:6px;padding:8px 16px 12px;border-bottom:1px solid var(--line)"><div class="steer">${ic('terminal', 's')}Steer Opus…<kbd>⌘↵</kbd></div><button class="btn sm">${ic('stop', 's')}Stop</button></div>
+    <div class="sect" style="border:0"><div class="label">Activity</div>
+      <div class="act">${av('rohit')}<span>Rohit asked Opus to pick this up</span><span class="mono m3">12m</span></div>
+      <div class="act">${av('opus')}<span>Opus started on ROG workstation</span><span class="mono m3">12m</span></div>
+      <div class="act">${av('scout')}<span>Scout set priority to Urgent</span><span class="mono m3">9h</span></div></div>
+  </aside></div>`;
+}
+
+/* ------------------------------------------------------------ doc */
+function docCtx() {
+  return `<div><div class="label"><span>ResumeGuru docs</span><span>${ic('plus', 's')}</span></div>
+    <div class="item">${ic('down', 's m3')}<span class="t">Product</span></div>
+    <div class="item sub on"><span class="t">ResumeGuru product brief</span></div>
+    <div class="item sub"><span class="t">Launch plan</span></div>
+    <div class="item sub"><span class="t">Brand voice</span></div>
+    <div class="item">${ic('right', 's m3')}<span class="t">Research</span><span class="n">6</span></div>
+    <div class="item">${ic('right', 's m3')}<span class="t">Engineering</span><span class="n">11</span></div>
+    <div class="item"><span style="width:14px"></span><span class="t">Interview notes: students</span></div></div>
+  <div><div class="label"><span>Workspace</span></div><div class="item">${ic('docs', 's')}All docs<span class="n">142</span></div><div class="item">${ic('history', 's')}Recently edited</div></div>`;
+}
+function docBody(pad = true) {
+  return D.doc.blocks.map(([k, a, b]) => {
+    if (k === 'p') return `<p>${K.esc(a)}</p>`;
+    if (k === 'h2') return `<h2>${K.esc(a)}</h2>`;
+    if (k === 'ul') return `<ul>${a.map((x) => `<li>${K.esc(x)}</li>`).join('')}</ul>`;
+    if (k === 'table') return `<table><thead><tr>${a[0].map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${a.slice(1).map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    if (k === 'agent') return `<div class="edit-note">${av(a)}<span><b style="font-weight:500;color:var(--text)">${P[a].short}</b> ${K.esc(b)}</span>${pad ? '<span class="end"><button class="btn sm ghost">Show change</button><button class="btn sm ghost">Undo</button></span>' : ''}</div>`;
+    return '';
+  }).join('');
+}
+function docMain() {
+  return `<div class="toolbar"><span class="mono m3">Edited 20m ago by Maya Chen</span><span class="spacer"></span>${av('maya')}${av('opus')}<button class="btn ghost">${ic('history', 's')}Changes</button><button class="btn">Share</button><span class="ico m3">${ic('more')}</span></div>
+  <div class="docwrap"><div class="doc"><article><h1>${D.doc.title}</h1><div class="meta mono">Product · 4 min read · 2 editors</div>${docBody()}</article></div>
+  <aside class="rrail">
+    <div><div class="label">On this page</div><a class="on">Who ResumeGuru is for</a><a>Not yet</a><a>How we measure it</a></div>
+    <div><div class="label">Linked from</div>${D.doc.backlinks.map((b) => `<a>${b}</a>`).join('')}</div>
+    <div><div class="label">Changes</div>
+      <div class="act">${av('opus')}<span>Added acceptance criteria</span><span class="mono m3">20m</span></div>
+      <div class="act">${av('maya')}<span>Edited the table</span><span class="mono m3">20m</span></div>
+      <div class="act">${av('sam')}<span>Wrote Not yet</span><span class="mono m3">2d</span></div></div>
+  </aside></div>`;
+}
+
+/* ------------------------------------------------------------ chat */
+function chatCtx() {
+  return `<div><div class="label"><span>Channels</span><span>${ic('plus', 's')}</span></div>
+    ${D.channels.map((c) => `<div class="item ${c.name === 'general' ? 'on' : ''}">${ic('chat', 's')}<span class="t" style="${c.unread ? 'color:var(--text);font-weight:500' : ''}">${c.name}</span>${c.unread ? `<span class="n">${c.unread}</span>` : ''}</div>`).join('')}</div>
+  <div><div class="label"><span>Direct</span></div>
+    <div class="item">${av('maya')}<span class="t">Maya Chen</span></div><div class="item">${av('sam')}<span class="t">Sam Okafor</span></div></div>
+  <div><div class="label"><span>Agents</span></div>
+    ${['opus', 'codex', 'mac', 'terra', 'scout'].map((a) => `<div class="item">${av(a)}<span class="t">${P[a].name}</span><span class="n">${a === 'scout' ? '' : '<span class="dot live"></span>'}</span></div>`).join('')}</div>`;
+}
+function message(m, prev, compact) {
+  const p = P[m.by], cont = prev && prev.by === m.by && !m.day;
+  const tag = p.kind === 'agent' ? `<span class="tag">agent</span>` : '';
+  const kind = m.kind === 'result' ? '<span class="tag">result</span>' : m.kind === 'question' ? '<span class="tag sig">needs answer</span>' : '';
+  const run = m.run ? D.runs.find((r) => r.id === m.run) : null;
+  return `${m.day ? `<div class="day">${m.day}</div>` : ''}<div class="msg ${cont ? 'cont' : ''}">${av(m.by, 'lg')}<div style="min-width:0">
+    ${cont ? '' : `<div class="hd"><b>${p.kind === 'agent' ? p.name : p.name}</b>${tag}${kind}<span class="mono m3">${m.at.replace(/^Mon /, '')}</span></div>`}
+    <div class="body">${K.md(m.body)}</div>
+    ${m.code ? `<div class="codeblk">${K.esc(m.code)}</div>` : ''}
+    ${run ? `<div class="runchip"><span class="dot live"></span><b>${P[run.agent].name}</b><span class="key">${run.issue}</span><span>${run.step}</span><span class="end mono m3">${run.started} · rog</span><span class="sig" style="font-weight:500">Watch</span></div>` : ''}
+    ${m.issue ? `<div class="runchip">${ic('pr', 's')}<span class="key">${m.issue}</span><b>Stripe webhook retries</b><span class="m3">PR #128 open</span><span class="end mono m3">In review</span></div>` : ''}
+    ${m.replies ? `<div class="replies">${ic('reply', 's')}<b>${m.replies} replies</b><span class="mono m3">last 5m</span></div>` : ''}
+  </div></div>`;
+}
+function chatMain() {
+  const msgs = D.chat.map((m, i) => message(m, D.chat[i - 1])).join('');
+  return `<div class="toolbar"><span class="m2">Everyone in the workspace</span><span class="spacer"></span><span class="mono m3">3 people · 5 agents</span><button class="btn ghost">${ic('search', 's')}Find</button></div>
+  <div class="chatwrap"><div class="feed"><div class="msgs">${msgs}</div>
+    <div class="composer"><div class="in">Message #general. Mention an agent to start a run.</div><div class="cb"><span class="ico">${ic('paperclip', 's')}</span><span class="ico">${ic('at', 's')}</span><span class="ico">${ic('slash', 's')}</span><span class="end"><span class="mono">↵ send · ⇧↵ new line</span><button class="btn sm primary">${ic('send', 's')}</button></span></div></div></div>
+  <aside class="thread"><div class="toolbar" style="height:44px"><b style="font-weight:600">Thread</b><span class="m3">#general</span><span class="spacer"></span><span class="ico m3">${ic('x', 's')}</span></div>
+    <div class="msgs" style="justify-content:flex-start">
+      ${message({ by: 'rohit', at: '14:40', body: '@claude-opus pick up RG-38 and open a PR when it is ready', run: 'r1' })}
+      <div class="day">2 replies</div>
+      ${message({ by: 'opus', at: '14:41', body: 'Started on ROG workstation, branch `rg-38-stripe-webhook-retries`. I will post here when the PR is open.' })}
+      ${message({ by: 'opus', at: '15:15', kind: 'result', body: 'Opened **#128** for RG-38. Tests pass locally; the preview is up for review.' })}
+    </div>
+    <div class="composer"><div class="in">Reply, or steer Opus</div><div class="cb"><span class="ico">${ic('at', 's')}</span><span class="end"><button class="btn sm primary">${ic('send', 's')}</button></span></div></div>
+  </aside></div>`;
+}
+
+/* ------------------------------------------------------------ inbox */
+function inboxCtx() {
+  return `<div><div class="label"><span>Inbox</span></div>
+    <div class="item on">${ic('inbox', 's')}All<span class="n">10</span></div>
+    <div class="item"><span class="dot ask" style="margin:0 3.5px"></span>Needs you<span class="n sig">2</span></div>
+    <div class="item">${ic('at', 's')}Mentions and replies<span class="n">4</span></div>
+    <div class="item">${ic('terminal', 's')}Runs<span class="n">2</span></div>
+    <div class="item">${ic('issues', 's')}Assigned<span class="n">1</span></div>
+    <div class="item">${ic('check', 's')}Done</div></div>`;
+}
+function inboxMain() {
+  const r3 = D.runs[2];
+  const ib = (x, i) => `<div class="ib ${i === 0 ? 'on' : ''} ${x.unread ? '' : 'read'}"><span class="u ${x.kind === 'ask' || x.kind === 'review' ? 'sig' : ''}" style="${x.unread ? '' : 'visibility:hidden'}"></span>${av(x.actor)}<span class="t">${x.title}${x.more ? ` <span class="mono m3" style="font-weight:400">+${x.more}</span>` : ''}</span><span class="mono m3">${x.at}</span><span class="p">${x.preview}</span>
+    ${x.kind === 'review' ? '<div class="ac"><button class="btn sm primary">Accept</button><button class="btn sm">Send back</button><button class="btn sm ghost">Open diff</button></div>' : ''}</div>`;
+  return `<div class="toolbar"><div class="tabs"><a class="on">Open <span class="n">10</span></a><a>Done</a></div><span class="spacer"></span><span class="mono m3">J K to move · E done</span><button class="btn ghost">Mark all read</button></div>
+  <div class="ibwrap"><div class="ilist">${D.inbox.map(ib).join('')}</div>
+  <aside class="detail">
+    <div class="dh"><div class="mono m3" style="display:flex;gap:8px;align-items:center"><span class="dot ask"></span>Run on MacBook Air · ${r3.branch} · 4m</div><h2>${P.mac.name} needs an answer on RG-32</h2><div class="m2">Template picker: show a live preview · asked by Maya</div></div>
+    <div class="qbox"><p>The preview needs a sample resume. Use the graduate template data, or add a new fixture?</p>
+      <div class="choice">Use the graduate template data<kbd>1</kbd></div><div class="choice">Add a new fixture<kbd>2</kbd></div>
+      <div class="ta">Or answer in your own words…</div></div>
+    <div class="sect"><div class="label">Where it is</div><div class="term mini" style="margin:0">${termLines(r3.tail)}</div></div>
+    <dl class="props" style="border:0"><dt>Issue</dt><dd><span class="key">RG-32</span>Template picker: show a live preview</dd><dt>Status</dt><dd>${st('in_progress')}In progress</dd><dt>Asked by</dt><dd>${av('maya')}Maya Chen</dd><dt>Machine</dt><dd class="mono m2">MacBook Air · this Mac · 1 of 3 slots</dd><dt>Hand-off</dt><dd class="m2">Started by Opus, 1 of 3 hand-offs</dd></dl>
+  </aside></div>`;
+}
+
+/* ------------------------------------------------------------ phone */
+const PTABS = [['inbox', 'Inbox'], ['mission', 'Mission'], ['issues', 'Issues'], ['docs', 'Docs'], ['chat', 'Chat']];
+const ptabs = () => `<nav class="ptabs">${PTABS.map(([k, l]) => `<a class="${k === navKey ? 'on' : ''}">${ic(k)}${l}${k === 'inbox' ? '<span class="badge">6</span>' : ''}${k === 'mission' ? '<span class="pip"></span>' : ''}</a>`).join('')}</nav>`;
+const ptop = (title, left = '', right = `<span class="ib44">${ic('search')}</span><span class="ib44">${ic('plus')}</span>`) => `<header class="ptop">${left}<h1>${title}</h1>${right}</header>`;
+
+function phoneMission() {
+  const prun = (r) => `<div class="prun"><div class="l1"><span class="dot ${r.ask ? 'ask' : 'live'}"></span><b>${P[r.agent].short}</b><span class="key">${r.issue}</span><span class="spacer"></span><span class="mono m2">${r.started}</span></div>
+    <div class="l2 mono">${mach(r.machine).label} · ${r.title}</div><div class="term">${termLines(r.tail.slice(-4))}</div>
+    <div class="three"><button class="btn">${ic('expand', 's')}Watch</button><button class="btn">${ic('terminal', 's')}Steer</button><button class="btn">${ic('stop', 's')}Stop</button></div></div>`;
+  return `${ptop('Mission control')}<div class="pbody">
+    <div class="chips"><span class="chip on"><span class="dot live"></span>4 running</span><span class="chip sig">2 need you</span><span class="chip">3 queued</span><span class="chip">3/4 machines</span></div>
+    <div class="pneed"><div class="who">${av('mac')}<b>Claude</b> on <span class="key">RG-32</span><span class="spacer"></span><span class="mono m3">1m</span></div><p>The preview needs a sample resume. Use the graduate template data, or add a new fixture?</p><div class="two"><button class="btn sigb">Graduate data</button><button class="btn sigb">New fixture</button></div></div>
+    <div class="pneed"><div class="who">${ic('pr', 's')}<b>RG-33</b> PR #131 is ready<span class="spacer"></span><span class="mono m3">2h</span></div><p style="font-size:14px">${D.review[0].summary}</p><div class="two"><button class="btn">Send back</button><button class="btn primary">Accept</button></div></div>
+    ${[D.runs[0], D.runs[1], D.runs[3]].map(prun).join('')}
+  </div>${ptabs()}`;
+}
+function phoneIssues() {
+  const prow = (i) => { const live = i.live && D.runs.find((r) => r.id === i.live); return `<div class="prow">${st(i.status)}<div class="grow"><div class="tt">${i.title}</div><div class="sub mono">${pri(i.priority)}<span>${i.key}</span>${i.ask ? '<span class="sig">asks you</span>' : live ? `<span class="sig">● ${live.started}</span>` : i.labels[0] ? `<span>${i.labels[0]}</span>` : ''}</div></div>${av(i.assignee)}</div>`; };
+  return `${ptop('Issues', `<span class="ib44" style="margin-left:-12px">${ic('left')}</span>`)}<div class="pbody">
+    <div class="chips"><span class="chip on">All 14</span><span class="chip">Active 7</span><span class="chip">Agent work 6</span><span class="chip">Backlog 2</span></div>
+    ${D.statuses.slice(0, 3).map(([s, label]) => { const list = D.issues.filter((i) => i.status === s); return `<div class="pgrp">${st(s)}${label}<span class="n">${list.length}</span></div>${list.map(prow).join('')}`; }).join('')}
+  </div>${ptabs()}`;
+}
+function phoneDoc() {
+  return `${ptop('Product brief', `<span class="ib44" style="margin-left:-12px">${ic('left')}</span>`, `<span class="ib44">${ic('more')}</span>`)}<div class="pbody"><div class="doc"><h1>${D.doc.title}</h1><div class="meta mono">Edited 20m ago by Maya</div>${docBody(false)}</div></div>${ptabs()}`;
+}
+function phoneChat() {
+  const msgs = D.chat.slice(-6).map((m, i, a) => message(m, a[i - 1])).join('');
+  return `${ptop('# general', `<span class="ib44" style="margin-left:-12px">${ic('left')}</span>`, `<span class="ib44">${ic('search')}</span>`)}<div class="pbody" style="display:flex;flex-direction:column;justify-content:flex-end">${msgs}</div>
+    <div class="pcomp"><div class="in">Message #general</div><span class="send">${ic('send')}</span></div>`;
+}
+function phoneInbox() {
+  const row = (x) => `<div class="prow" style="align-items:flex-start">${av(x.actor)}<div class="grow"><div class="tt" style="font-size:14px;font-weight:${x.unread ? 500 : 400}">${x.title}</div><div class="m3" style="font-size:13px;line-height:19px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${x.preview}</div></div><span class="mono m3">${x.at}</span></div>`;
+  return `${ptop('Inbox', '', `<span class="ib44">${ic('check')}</span>`)}<div class="pbody">
+    <div class="chips"><span class="chip on">Open 10</span><span class="chip sig">Needs you 2</span><span class="chip">Mentions 4</span><span class="chip">Done</span></div>
+    <div class="pneed"><div class="who">${av('mac')}<b>Claude</b> asks on <span class="key">RG-32</span><span class="spacer"></span><span class="mono m3">1m</span></div><p>The preview needs a sample resume. Use the graduate template data, or add a new fixture?</p><div class="two"><button class="btn sigb">Graduate data</button><button class="btn sigb">New fixture</button></div></div>
+    <div class="pneed"><div class="who">${ic('pr', 's')}<b>RG-33</b> is ready for your review<span class="spacer"></span><span class="mono m3">2h</span></div><div class="two" style="margin-top:10px"><button class="btn">Send back</button><button class="btn primary">Accept</button></div></div>
+    ${D.inbox.slice(2).map(row).join('')}
+  </div>${ptabs()}`;
+}
+
+
+/* ------------------------------------------------------------ terminal, full size */
+const bigLines = (lines) => lines.map(([k, a, b, c]) => {
+  if (k === 'dim') return `<div class="d">${K.esc(a)}</div>`;
+  if (k === 'say') return `<div>${K.esc(a)}</div>`;
+  if (k === 'tool') return `<div><span class="d">● </span><b style="font-weight:500">${a}</b> <span class="d">${K.esc(b)}${c ? '  ' + c : ''}</span></div>`;
+  if (k === 'diff') return `<div class="${a.startsWith('+') ? 'add' : 'del'}">    ${K.esc(a)}</div>`;
+  if (k === 'out') return `<div class="${/✓/.test(a) ? 'ok' : /✗/.test(a) ? 'bad' : 'd'}">${K.esc(a)}</div>`;
+  if (k === 'user') return `<div class="usr">› ${P[a].short}: ${K.esc(b)}</div>`;
+  if (k === 'live') return `<div><span class="d">◌ </span>${K.esc(a)}<span class="caret"></span></div>`;
+  return '';
+}).join('');
+function machinesWithProcs(selected) {
+  return `<div><div class="label"><span>Machines</span><span>${ic('plus', 's')}</span></div>
+  ${D.machines.map((m) => `<div class="item">${ic(m.id === 'mac' ? 'laptop' : 'server', 's')}<span class="t" style="color:${m.online ? 'var(--text)' : 'var(--text-3)'}">${m.label}</span><span class="n">${m.online ? slots(m) : 'offline'}</span></div>
+    <div class="item sub" style="height:18px;margin-top:-4px"><span class="mono m3 t">${m.id === 'mac' ? 'this Mac' : m.via.startsWith('SSH over') ? 'ssh · tailscale' : 'ssh'} · ${m.online ? `load ${m.load} · ${m.mem}` : `last seen ${m.lastSeen}`}</span></div>
+    ${D.processes.filter((x) => x.machine === m.id).map((x) => { const r = x.run && D.runs.find((y) => y.id === x.run); return `<div class="proc ${x.run === selected ? 'on' : ''}"><span class="dot ${x.state === 'running' ? 'live' : x.state === 'waiting' ? 'ask' : 'off'}"></span><span class="a">${P[x.agent].name.split('@')[0]} <span class="mono m3">${r ? r.issue : 'idle'}</span></span><span class="mono m3">${x.cpu}</span><span class="b mono">${x.cli} · pid ${x.pid} · ${x.mem} · ${x.up}</span></div>`; }).join('')}`).join('')}
+  <div class="item" style="color:var(--text-3)">${ic('plus', 's')}Connect a machine over SSH</div></div>`;
+}
+function terminalMain() {
+  const r = D.runs[0];
+  return `<div class="toolbar"><span class="dot live"></span><b style="font-weight:600">${P[r.agent].name}</b><span class="key">${r.issue}</span><span class="m2">${r.title}</span><span class="mono m3">· ${r.started} · beat ${r.beat}</span>
+    <span class="spacer"></span><button class="btn ghost">${ic('x', 's')}Interrupt<kbd>⌃C</kbd></button><button class="btn ghost">Detach<kbd>Esc</kbd></button><button class="btn">${ic('stop', 's')}Stop</button></div>
+  <div class="termfull"><div class="tbig"><div class="scroll">${bigLines(T.scrollback)}</div>
+    <div class="prompt"><span class="who">rohit ›</span><span>${K.esc(T.typing)}</span><span class="caret" style="background:var(--term-text);margin-left:-6px"></span></div>
+    <div class="hint"><span>↵ send to Opus</span><span>⌃C interrupt</span><span>Esc detach, it keeps running</span><span style="margin-left:auto">You are steering · Maya is watching</span></div></div>
+  <aside class="insp">
+    <dl class="props"><dt>Issue</dt><dd><span class="key">${r.issue}</span>${r.title}</dd><dt>Machine</dt><dd>ROG workstation <span class="mono m3">ssh</span></dd><dt>Process</dt><dd class="mono m2">claude · pid 902114</dd><dt>Directory</dt><dd class="mono m2">${r.cwd}</dd><dt>Branch</dt><dd class="mono m2" style="overflow:hidden;text-overflow:ellipsis">${r.branch}</dd><dt>Started by</dt><dd>${av('rohit')}Rohit, from ${r.from}</dd><dt>Usage</dt><dd class="mono m2">${r.tokens} tokens · ${r.cost}</dd></dl>
+    <div class="sect"><div class="label">Files changed</div>${T.files.map(([f, d]) => `<div class="act mono" style="font-size:12px"><span class="t" style="color:var(--text)">${f.split('/').pop()}</span><span class="m3">${d}</span></div>`).join('')}</div>
+    <div class="sect" style="border:0"><div class="label">Here now</div>
+      <div class="act">${av('rohit')}<span style="color:var(--text)">Rohit</span><span class="mono m3">steering</span></div>
+      <div class="act">${av('maya')}<span style="color:var(--text)">Maya Chen</span><span class="mono m3">watching</span></div></div>
+  </aside></div>`;
+}
+function phoneTerminal() {
+  const r = D.runs[0];
+  return `${ptop(`${P.opus.short} · ${r.issue}`, `<span class="ib44" style="margin-left:-12px">${ic('left')}</span>`, `<span class="ib44">${ic('stop')}</span>`)}
+  <div class="chips" style="background:var(--chrome)"><span class="chip on"><span class="dot live"></span>${r.started}</span><span class="chip">ROG · ssh</span><span class="chip">Maya watching</span></div>
+  <div class="tbig" style="flex:1;font-size:11.5px;line-height:18px"><div class="scroll" style="padding:12px 14px 6px">${bigLines(T.scrollback.slice(-13))}</div></div>
+  <div class="pcomp" style="background:var(--term);border-color:var(--term-line)"><div class="in" style="background:var(--term);color:var(--term-text);border-color:rgba(231,231,230,.2);font-family:var(--mono);font-size:16px;line-height:22px;padding:10px 14px;white-space:nowrap;overflow:hidden">${K.esc(T.typing)}</div><span class="send" style="background:#ff6a35;color:#141413">${ic('send')}</span></div>`;
+}
+
+/* ------------------------------------------------------------ offline */
+const offChip = `<span class="offchip mono"><span class="dot off"></span>Offline ${S.since} · <b style="color:var(--text);font-weight:500">3 waiting</b>${ic('down', 's')}</span>`;
+function offlineCtx() {
+  return `<div><div class="label"><span>Channels</span></div>
+    ${D.channels.map((c) => `<div class="item ${c.name === 'general' ? 'on' : ''}">${ic('chat', 's')}<span class="t">${c.name}</span>${c.unread ? `<span class="n">${c.unread}</span>` : ''}</div>`).join('')}</div>
+  <div><div class="label"><span>Direct</span></div><div class="item">${av('maya')}<span class="t">Maya Chen</span><span class="n">unknown</span></div><div class="item">${av('sam')}<span class="t">Sam Okafor</span><span class="n">unknown</span></div></div>
+  <div><div class="label"><span>Agents</span></div>
+    <div class="item">${av('mac')}<span class="t">claude-code@macbook</span><span class="n"><span class="dot ask"></span></span></div>
+    ${['opus', 'codex', 'terra'].map((a) => `<div class="item" style="color:var(--text-3)">${av(a)}<span class="t">${P[a].name}</span><span class="n">unreachable</span></div>`).join('')}</div>
+  <div class="ctx-foot mono">This Mac keeps working offline. Everything is stored and encrypted here.</div>`;
+}
+function offlineMain() {
+  const msgs = D.chat.slice(3).map((m, i, a) => message(m, a[i - 1])).join('');
+  return `<div class="toolbar"><span class="m2">Everyone in the workspace</span><span class="spacer"></span><span class="mono m3">presence unknown while offline</span></div>
+  <div class="offstrip mono">${ic('server', 's')}<span>Offline since 15:02. Keep working; changes sync when you reconnect.</span><span class="spacer"></span><button class="btn sm">Try now</button></div>
+  <div class="feed" style="flex:1;border:0"><div class="msgs">${msgs}
+    <div class="msg unsent">${av('rohit', 'lg')}<div><div class="hd"><b>Rohit Goyal</b><span class="mono m3">15:16</span></div><div class="body">${K.esc(S.unsent)}</div><div class="wait">${ic('history', 's')}Waiting to send · sends when you're back online</div></div></div></div>
+    <div class="composer"><div class="in">Message #general. It sends when you reconnect.</div><div class="cb"><span class="ico">${ic('paperclip', 's')}</span><span class="ico">${ic('at', 's')}</span><span class="end"><span class="mono">↵ queue</span><button class="btn sm primary">${ic('send', 's')}</button></span></div></div></div>
+  <div class="pop"><header><div style="display:flex;align-items:center;gap:8px"><span class="dot off"></span><b style="font-weight:600">Offline</b><span class="mono m3">last synced ${S.lastSynced}</span></div></header>
+    <div class="label" style="padding:10px 14px 2px">Waiting to sync · 3</div>
+    ${S.pending.map((x) => `<div class="pr">${ic(x.kind === 'issue' ? 'issues' : x.kind === 'doc' ? 'docs' : 'chat', 's m2')}<span class="t" style="flex:1">${x.what}</span><span class="mono m3">${x.at}</span></div>`).join('')}
+    <footer><div class="mono" style="font-size:12px">This Mac · 1 agent running<br>ROG workstation, build-01 · unreachable</div><div style="display:flex;gap:6px"><button class="btn sm">Try to reconnect</button><button class="btn sm ghost">Sync settings</button></div></footer></div>`;
+}
+function phoneOffline() {
+  const msgs = D.chat.slice(-3).map((m, i, a) => message(m, a[i - 1])).join('');
+  return `${ptop('# general', `<span class="ib44" style="margin-left:-12px">${ic('left')}</span>`, `<span class="ib44">${ic('search')}</span>`)}
+  <div class="offstrip mono" style="height:auto;padding:10px 16px;font-size:12px;line-height:17px;align-items:flex-start"><span class="dot off" style="margin-top:5px"></span><span>Offline 14m · 3 changes waiting to sync. Keep working; they send when you reconnect.</span></div>
+  <div class="pbody" style="display:flex;flex-direction:column;justify-content:flex-end">${msgs}
+    <div class="msg unsent">${av('rohit', 'lg')}<div><div class="hd"><b>Rohit Goyal</b><span class="mono m3">15:16</span></div><div class="body">${K.esc(S.unsent)}</div><div class="wait">${ic('history', 's')}Waiting to send</div></div></div></div>
+  <div class="pcomp"><div class="in">Sends when you reconnect</div><span class="send">${ic('send')}</span></div>`;
+}
+
+/* ------------------------------------------------------------ lock, recovery, pairing */
+const winbar = (title = '') => `<header class="titlebar" data-drag style="grid-template-columns:296px 1fr auto 1fr;border:0;height:40px"><div style="display:flex;align-items:center"><div class="lights" data-lights><i></i><i></i><i></i></div></div><div class="crumbs">${title}</div><div></div><div></div></header>`;
+const fp = `<svg class="i" viewBox="0 0 24 24" style="width:20px;height:20px"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>`;
+function lockScreen() {
+  return `${winbar()}<div class="solo"><div class="lockbox">${mark(52)}<h1>KRNL is locked</h1><div class="mono m3">Encrypted on this Mac · locked after ${SEC.lockedAfter}</div>
+    <button class="btn primary bigbtn" style="margin-top:10px">${fp}Unlock with Touch ID</button><div class="or">or</div>
+    <div class="field"><svg class="i s" viewBox="0 0 24 24"><rect width="16" height="10" x="4" y="11" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Passphrase<span class="spacer"></span><kbd>↵</kbd></div></div>
+    <div class="lockfoot mono"><span><span class="dot live"></span> 4 agents kept running while locked</span><span>Their output waits here, encrypted</span></div></div>`;
+}
+function phoneLock() {
+  return `<div class="pbody" style="display:grid;place-items:center;background:var(--chrome)"><div class="lockbox" style="width:300px">${mark(56)}<h1>KRNL is locked</h1><div class="mono m3">Encrypted on this phone</div>
+    <button class="btn primary bigbtn" style="height:50px;margin-top:16px;font-size:16px">Unlock with Face ID</button><div class="or">or</div><div class="field" style="height:50px;font-size:16px">Passphrase</div>
+    <div class="mono m3" style="margin-top:22px"><span class="dot live"></span> 4 agents kept running</div></div></div>`;
+}
+const keyGrid = () => `<div class="keygrid">${SEC.recoveryKey.map((g, i) => `<span><i>${i + 1}</i>${g}</span>`).join('')}</div>`;
+function recoveryScreen() {
+  return `${winbar('Set up KRNL on this Mac')}<div class="solo"><div class="flow">
+    <div class="steps"><div>${'<span class="n">✓</span>'}Passphrase</div><div class="on"><span class="n">2</span>Recovery key</div><div><span class="n">3</span>Connect machines</div></div>
+    <div><div class="label">Step 2 of 3</div><h1>Save your recovery key</h1>
+      <p>Your workspaces are encrypted on your devices. If you lose every device and forget your passphrase, this key is the only way back in. KRNL never sees it and cannot reset it.</p>
+      ${keyGrid()}
+      <div style="display:flex;gap:8px"><button class="btn">${ic('paperclip', 's')}Copy</button><button class="btn">${ic('docs', 's')}Save as a file</button><button class="btn ghost">Print</button></div>
+      <div class="check"><span class="box"></span>I have stored this key somewhere other than this Mac</div>
+      <div style="display:flex;gap:8px"><button class="btn primary disabled">Continue</button><button class="btn ghost">Back</button></div></div></div></div>`;
+}
+function phoneRecovery() {
+  return `${ptop('Recovery key', `<span class="ib44" style="margin-left:-12px">${ic('left')}</span>`, '<span class="mono m3" style="padding-right:12px">2 of 3</span>')}<div class="pbody" style="padding:20px 16px;overflow:hidden">
+    <p style="font-size:15px;line-height:23px;color:var(--text-2);margin-bottom:18px">If you lose every device and forget your passphrase, this key is the only way back in. KRNL cannot reset it.</p>
+    <div class="keygrid" style="grid-template-columns:repeat(2,1fr)">${SEC.recoveryKey.map((g, i) => `<span style="font-size:22px"><i>${i + 1}</i>${g}</span>`).join('')}</div>
+    <div class="two" style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><button class="btn" style="height:44px;justify-content:center">Copy</button><button class="btn" style="height:44px;justify-content:center">Save to Files</button></div>
+    <div class="check" style="font-size:15px"><span class="box" style="width:22px;height:22px"></span>I have stored it somewhere other than this phone</div>
+    <button class="btn primary bigbtn disabled" style="height:50px">Continue</button></div>`;
+}
+function pairScreen() {
+  const pr = SEC.pairing;
+  return shell({ crumbs: crumbsFor.mission, ctx: missionCtx(), main: missionMain() }).replace('</main>', `</main><div class="scrim" style="position:fixed;inset:40px 0 0 0"><div class="dialog">
+    <div class="dh2"><div class="label" style="margin-bottom:8px">New device</div><h2>${pr.device} wants to join KRNL as you</h2><div class="mono m3" style="margin-top:4px">${pr.platform} · ${pr.via} · ${pr.requested}</div></div>
+    <p style="padding:14px 20px 0;color:var(--text-2)">Check that ${pr.device} shows this code. If it does, it gets the keys to your workspaces.</p>
+    <div class="code">${pr.code}</div>
+    <p style="padding:0 20px;color:var(--text-3);font-size:12px">Your devices: ${SEC.devices.map((d) => d.name + (d.current ? ' (this Mac)' : '')).join(', ')}. You can remove any of them in Settings.</p>
+    <div class="df"><button class="btn">They don't match</button><button class="btn primary">${ic('check', 's')}Codes match, add it</button></div></div></div>`);
+}
+function phonePair() {
+  const pr = SEC.pairing;
+  return `${ptop('Add this phone', '', '')}<div class="pbody" style="padding:28px 18px;display:flex;flex-direction:column;gap:16px">
+    <div class="label">Waiting for approval</div>
+    <p style="font-size:17px;line-height:25px">Open KRNL on a device you already use and check it shows this code.</p>
+    <div class="code" style="margin:6px 0;font-size:44px">${pr.code}</div>
+    <div class="mono m3" style="display:flex;gap:8px;align-items:center"><span class="dot ask"></span>Asked MacBook Air and iPhone 16 · just now</div>
+    <p style="font-size:14px;line-height:21px;color:var(--text-3)">Nothing is shared with this phone until you approve it there. If the codes don't match, decline it on your other device.</p>
+    <button class="btn bigbtn" style="height:50px;margin-top:auto">Cancel</button></div>`;
+}
+
+/* ------------------------------------------------------------ render */
+const crumbsFor = {
+  mission: `<b>Mission control</b>`,
+  issues: `<span>ResumeGuru</span>${ic('right', 's')}<b>Issues</b>`,
+  doc: `<span>ResumeGuru</span>${ic('right', 's')}<span>Product</span>${ic('right', 's')}<b>${D.doc.title}</b>`,
+  chat: `<b># general</b>`,
+  inbox: `<b>Inbox</b>`,
+  terminal: `<span>Mission control</span>${ic('right', 's')}<b>claude-opus · RG-38</b>`,
+  offline: `<b># general</b>`,
+};
+const desktop = { mission: [missionCtx, missionMain], issues: [issuesCtx, issuesMain], doc: [docCtx, docMain], chat: [chatCtx, chatMain], inbox: [inboxCtx, inboxMain], terminal: [() => machinesWithProcs('r1'), terminalMain], offline: [offlineCtx, offlineMain] };
+const whole = { lock: lockScreen, recovery: recoveryScreen, pair: pairScreen };
+const phones = { mission: phoneMission, issues: phoneIssues, doc: phoneDoc, chat: phoneChat, inbox: phoneInbox, terminal: phoneTerminal, offline: phoneOffline, lock: phoneLock, recovery: phoneRecovery, pair: phonePair };
+document.getElementById('root').innerHTML = phone
+  ? `<div class="phone">${phones[screen]()}</div>`
+  : whole[screen] ? whole[screen]()
+  : shell({ crumbs: crumbsFor[screen], ctx: desktop[screen][0](), main: desktop[screen][1](), right: screen === 'offline' ? offChip : null });
+</script>
+</body>
+</html>
