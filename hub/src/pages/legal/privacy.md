@@ -4,7 +4,7 @@ title: Privacy Policy
 tier: legal
 status: draft
 covers:
-  paths: ["hub/convex/databaseExport.ts", "hub/convex/deleteForever.ts", "hub/convex/schema.ts"]
+  paths: ["hub/convex/databaseExport.ts", "hub/convex/deleteForever.ts", "hub/convex/schema.ts", "krnl/crates/krnl-api/src/functions/database_export.rs", "krnl/crates/krnl-api/src/functions/delete_forever.rs", "krnl/crates/krnl-store/src/schema/**"]
   features: [privacy, auth, data, files]
   routes: [/privacy]
 ---

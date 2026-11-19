@@ -4,7 +4,7 @@ title: Security
 tier: legal
 status: draft
 covers:
-  paths: ["hub/convex/auth.config.ts", "hub/convex/filesAccess.ts", "hub/vercel.json"]
+  paths: ["hub/convex/auth.config.ts", "hub/convex/filesAccess.ts", "hub/vercel.json", "krnl/crates/krnl-api/src/functions/files_access.rs"]
   features: [security, auth, files]
   routes: [/security]
 ---
