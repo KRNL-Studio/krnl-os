@@ -12,11 +12,9 @@ import terms from './legal/terms.md?raw';
 import security from './legal/security.md?raw';
 import pricing from './legal/pricing.md?raw';
 import contact from './legal/contact.md?raw';
+import { withoutFrontMatter } from './legal/frontMatter';
 
 const TEXT: Record<LegalSlug, string> = { privacy, terms, security, pricing, contact };
-
-/** The front matter at the top of each page is for what's true?, which keeps these pages checked. Readers never see it. */
-const withoutFrontMatter = (md: string) => md.replace(/^---\n[\s\S]*?\n---\n+/, '');
 
 /** "[confirm: …]" becomes a link to #confirm, which renders as a highlight rather than a link. */
 const marked = (md: string) => md.replace(/\[confirm: ([^\]]+)\]/g, '[confirm: $1](#confirm)');
