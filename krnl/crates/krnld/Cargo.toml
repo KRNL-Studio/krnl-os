@@ -1,0 +1,51 @@
+[package]
+name = "krnld"
+description = "The helper on each machine: agents in real terminals, streamed live to any viewer, every agent on the machine, other machines over SSH."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "io-std", "fs", "process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+rand.workspace = true
+portable-pty = "0.9"
+vt100 = "0.18"
+libc = "0.2"
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+
+# SSH to other machines: russh on ring (no C build tools beyond a compiler), and what OpenSSH's
+# hashed known_hosts lines need, at the versions russh itself uses.
+[target.'cfg(unix)'.dependencies]
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+hmac = "0.13"
+sha1 = "0.11"
+data-encoding = "2.3"
+# Self-update from signed releases (src/update.rs), with what the desktop app's updater uses:
+# reqwest on rustls with ring, minisign signatures, gzipped tar archives.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+minisign-verify = "0.3"
+semver = "1"
+base64.workspace = true
+tar = "0.4"
+flate2 = "1"
+# The runner's live subscription (src/runner/live.rs): Phoenix over a websocket, as atlas-live.mjs.
+# wss:// for a hosted KRNL OS, trusting the system's roots as reqwest's platform verifier does
+# (ring is installed by api.rs before a socket opens).
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+futures-util.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+minisign = "0.7"
+# tests/serve_runner.rs runs the runner against a KRNL OS core of its own on 127.0.0.1.
+krnl-api.workspace = true
+krnl-store.workspace = true
+

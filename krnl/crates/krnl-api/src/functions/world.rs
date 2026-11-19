@@ -1,0 +1,131 @@
+//! A workspace to test functions in, as today's tests make one with `setup()` and `signIn`: Rohit,
+//! his workspace and its #general, with calls made the way `/api/rpc` makes them.
+
+use std::sync::Arc;
+
+use krnl_core::access::Visible;
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::sign_in::{self, Via};
+use krnl_store::Store;
+use serde_json::{json, Value};
+
+use super::{fields, find, now_ms, Run};
+use crate::rpc::{ActionCtx, Ctx};
+use crate::{App, Identity};
+
+pub(crate) struct World {
+    /// Shared as `serve` shares it, so a test can run the app's due jobs (`scheduler::run_due`).
+    pub app: Arc<App>,
+    pub owner: Identity,
+    pub ws: String,
+    pub general: String,
+    pub me: String,
+}
+
+pub(crate) fn person(letters: &str) -> Identity {
+    Identity {
+        token_identifier: format!("test|{letters}"),
+        name: letters[..1].to_uppercase() + &letters[1..],
+        email: String::new(),
+    }
+}
+
+impl World {
+    /// As inbox.test.ts `world()`: Rohit, his workspace and its #general.
+    pub(crate) fn new(name: &str) -> World {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("krnl-world-{}-{name}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[6u8; 32]).unwrap();
+        let owner = person("rohit");
+        let app = Arc::new(App::new(store, owner.clone(), None));
+        let mut w = World { app, owner, ws: String::new(), general: String::new(), me: String::new() };
+        let me = w.owner.clone();
+        w.call(&me, "users:ensure", json!({})).unwrap();
+        w.ws = w.call(&me, "workspaces:create", json!({ "name": "KRNL" })).unwrap().as_str().unwrap().into();
+        let got = w.call(&me, "workspaces:get", json!({ "workspaceId": w.ws })).unwrap();
+        w.me = got["me"]["_id"].as_str().unwrap().into();
+        let general = got["channels"].as_array().unwrap().iter().find(|c| c.get("projectId").is_none()).unwrap();
+        w.general = general["_id"].as_str().unwrap().into();
+        w
+    }
+
+    /// A call by `who`, as /api/rpc runs it: a query in a snapshot, a mutation in its own
+    /// transaction, rolled back when it fails, an action outside any.
+    pub(crate) fn call(&self, who: &Identity, path: &str, a: Value) -> AppResult<Value> {
+        let ctx = Ctx::new(&self.app, who);
+        let run =
+            ["query", "mutation", "action"].into_iter().find_map(|k| find(path, k)).unwrap_or_else(|| panic!("{path}"));
+        match run {
+            Run::Query(q) => self.app.store.read(|r| Ok(q(&ctx, r, a).map(Visible::into_inner))).unwrap(),
+            Run::Mutation(m) => {
+                self.app.store.write(|w| m(&ctx, w, a).map_err(anyhow::Error::from)).map_err(|e| match e.downcast() {
+                    Ok(app) => app,
+                    Err(e) => AppError::Internal(e),
+                })
+            }
+            Run::Action(f) => f(&ActionCtx::new(&self.app, Some(who)), a),
+        }
+    }
+
+    pub(crate) fn ok(&self, who: &Identity, path: &str, a: Value) -> Value {
+        self.call(who, path, a).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    pub(crate) fn refused(&self, who: &Identity, path: &str, a: Value) -> String {
+        match self.call(who, path, a) {
+            Err(e) => e.to_string(),
+            Ok(v) => panic!("{path} was not refused: {v}"),
+        }
+    }
+
+    pub(crate) fn put(&self, table: Table, v: Value) -> String {
+        self.app
+            .store
+            .write(|w| {
+                let token = v.get("tokenIdentifier").and_then(Value::as_str).map(str::to_owned);
+                let id = w.insert(table, fields(v))?;
+                if let (Table::Users, Some(token)) = (table, token) {
+                    sign_in::bind(w, &token, &id, Via::Ensure)?;
+                }
+                Ok(id)
+            })
+            .unwrap()
+    }
+
+    pub(crate) fn patch(&self, table: Table, id: &str, v: Value) {
+        self.app.store.write(|w| w.patch(table, id, fields(v)).map(|_| ())).unwrap();
+    }
+
+    /// Make a row older than a function could write it: its creation time is set in the table.
+    pub(crate) fn backdate(&self, table: Table, id: &str, age: f64) {
+        let sql = format!("update {} set created = ?1 where id = ?2", table.name());
+        self.app
+            .store
+            .write(|w| Ok(w.conn().execute(&sql, krnl_store::rusqlite::params![now_ms() - age, id])?))
+            .unwrap();
+    }
+
+    /// A second person in the workspace, a member like any other, in by a workspace code.
+    pub(crate) fn join(&self, letters: &str) -> (Identity, String) {
+        let who = person(letters);
+        let user = self.put(Table::Users, json!({ "tokenIdentifier": who.token_identifier, "name": who.name }));
+        let me = self.put(
+            Table::Members,
+            json!({ "workspaceId": self.ws, "kind": "human", "userId": user, "name": who.name, "role": "member" }),
+        );
+        // What a workspace code grants by default (rooms.ts createCode, ALL_EDIT, and enter).
+        let all_edit = json!({ "chat": "edit", "issues": "edit", "docs": "edit", "boards": "edit", "agents": "edit" });
+        self.put(Table::Grants, json!({ "workspaceId": self.ws, "memberId": me, "perms": all_edit }));
+        (who, me)
+    }
+
+    /// An agent in the workspace, like the ones that run on someone's device.
+    pub(crate) fn add_agent(&self, name: &str) -> String {
+        self.put(
+            Table::Members,
+            json!({ "workspaceId": self.ws, "name": name, "kind": "agent", "role": "member",
+                    "agent": { "runtime": "local", "createdBy": self.me } }),
+        )
+    }
+}

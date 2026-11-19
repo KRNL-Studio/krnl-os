@@ -142,7 +142,13 @@ test('template attachments are privately copied and survive template removal', a
       const live = await liveDocument(ctx, source);
       await commitPreparedDocument(ctx, me, {
         docId: source,
-        content: JSON.stringify(blocksNode([{ type: 'image', props: { url: `atlas://file/${storageId}` } }]).toJSON()),
+        content: JSON.stringify(
+          blocksNode([
+            { type: 'image', props: { url: `atlas://file/${storageId}` } },
+            // A download link names the file too, and is copied to the copy's file (KOB-406).
+            { type: 'image', props: { url: `https://atlas.test/api/storage/template-image?storageId=${storageId}` } },
+          ]).toJSON(),
+        ),
         baseVersion: live.version,
         expectedRevision: page.revision,
         reason: 'template image',
@@ -199,9 +205,10 @@ test('template attachments are privately copied and survive template removal', a
         })
       ).page,
     ).toMatchObject([{ propertyId: '__created', kind: 'created' }]);
-    expect(await t.run(async (ctx) => documentMarkdown((await liveDocument(ctx, pageId)).doc))).toContain(
-      attachment!.storageId,
-    );
+    const copiedPage = await t.run(async (ctx) => documentMarkdown((await liveDocument(ctx, pageId)).doc));
+    expect(copiedPage).toContain(`atlas://file/${attachment!.storageId}`);
+    expect(copiedPage).toContain(`storageId=${attachment!.storageId}`);
+    expect(copiedPage).not.toContain(sourceMedia!.storageId);
     await owner.mutation(api.databaseTemplates.remove, { databaseId, templateId: id });
     expect(await owner.query(api.docs.get, { docId: pageId })).toBeTruthy();
     expect((await sql`select count(*)::int as count from ${sql(t.schema)}.files`)[0].count).toBe(3);

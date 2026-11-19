@@ -1,0 +1,4 @@
+# Lines up to 120 columns, and short expressions kept on one line, which is how the code was written
+# before rustfmt checked it. CI runs `cargo fmt --check` (.github/workflows/krnl-ci.yml).
+max_width = 120
+use_small_heuristics = "Max"

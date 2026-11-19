@@ -1,0 +1,595 @@
+//! Live queries for the runner (TS: hub/public/agent/atlas-live.mjs), so it waits on a subscription
+//! instead of polling. KRNL OS answers a query with the realtime topics it read, and the query is run
+//! again only when a write is announced on one of them (a run queued, a run cancelled).
+//!
+//! It speaks the Phoenix websocket protocol the core's realtime socket and Supabase Realtime speak,
+//! with Phoenix's 1.0.0 frames, as atlas-live.mjs does. Channels are private: the socket admits this
+//! device only with a pass from KRNL OS (`/api/realtime-token`), which names the key's workspace and
+//! lasts ten minutes, and is renewed before it runs out. Without one, `Live::start` gives None and
+//! the runner polls instead.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
+
+use super::api::Hub;
+
+/// TS: `setInterval(..., 25_000)`, the heartbeat that also renews the pass.
+const HEARTBEAT: Duration = Duration::from_secs(25);
+/// TS: `backoff = 1000`, and at most a minute between tries to reconnect.
+const RECONNECT_FIRST: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// A pass is renewed once it has less than this left. TS: `pass.expiresAt - Date.now() > 120_000`
+const RENEW_BEFORE_MS: f64 = 120_000.0;
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type OnUpdate = Box<dyn Fn(Value) + Send>;
+type OnError = Box<dyn Fn(&str) + Send>;
+
+/// One topic a query read, and the tables it read there.
+#[derive(Clone, Debug, PartialEq)]
+struct Dep {
+    topic: String,
+    tables: Vec<String>,
+}
+
+/// A pass to listen with, and when it runs out (ms).
+#[derive(Clone)]
+struct Pass {
+    token: String,
+    expires_at: f64,
+}
+
+/// What is said to the connection's task.
+enum Say {
+    Watch {
+        name: String,
+        args: Value,
+        on_update: OnUpdate,
+        on_error: OnError,
+    },
+    /// A query's answer: its value and deps, or why it failed.
+    Answered {
+        watch: usize,
+        result: Result<(Value, Vec<Dep>), String>,
+    },
+}
+
+/// A live connection. Dropping it closes the socket and stops every query it has out (TS: `close()`).
+pub struct Live {
+    say: mpsc::UnboundedSender<Say>,
+    task: tokio::task::JoinHandle<()>,
+    open: Arc<AtomicBool>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The HTTP side: where KRNL OS is, and the device key.
+#[derive(Clone)]
+struct Http {
+    base: String,
+    key: String,
+    client: reqwest::Client,
+}
+
+fn ms_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
+}
+
+impl Http {
+    /// TS: atlas-live.mjs rpc, a query by its name with no sign-in: the key is in its arguments.
+    async fn rpc(&self, name: &str, args: &Value) -> Result<(Value, Vec<Dep>), String> {
+        let body = json!({ "calls": [{ "kind": "query", "path": name, "args": args }] });
+        let res = self
+            .client
+            .post(format!("{}/api/rpc", self.base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("HTTP {}", res.status().as_u16()));
+        }
+        let answer = json_of(res).await?;
+        let r = &answer["results"][0];
+        if r["status"] != "success" {
+            let message = [&r["errorData"]["message"], &r["errorMessage"]]
+                .into_iter()
+                .find_map(|m| m.as_str().filter(|m| !m.is_empty()))
+                .unwrap_or("Query failed");
+            return Err(message.to_owned());
+        }
+        Ok((r["value"].clone(), deps_of(&r["deps"])))
+    }
+
+    /// A pass, from KRNL OS for the device key. TS: freshPass's fetch
+    async fn pass(&self) -> Result<Pass, String> {
+        let res = self
+            .client
+            .post(format!("{}/api/realtime-token", self.base))
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("HTTP {}", res.status().as_u16()));
+        }
+        let body = json_of(res).await?;
+        let token = body["pass"]["token"].as_str().filter(|t| !t.is_empty()).ok_or("no pass")?;
+        Ok(Pass { token: token.to_owned(), expires_at: body["pass"]["expiresAt"].as_f64().unwrap_or(0.0) })
+    }
+}
+
+/// A response's body as JSON (TS: `res.json()`).
+async fn json_of(res: reqwest::Response) -> Result<Value, String> {
+    let bytes = res.bytes().await.map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+fn deps_of(v: &Value) -> Vec<Dep> {
+    let Some(deps) = v.as_array() else { return Vec::new() };
+    deps.iter()
+        .filter_map(|d| {
+            let topic = d["topic"].as_str()?.to_owned();
+            let tables = d["tables"].as_array()?.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect();
+            Some(Dep { topic, tables })
+        })
+        .collect()
+}
+
+/// TS: encodeURIComponent
+fn uri_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Whether a pass may go to the realtime server at `realtime`, which is told it in the socket's
+/// frames: over https or wss always, and in the clear only to the host the hub itself is reached
+/// at in the clear, where the key already goes. TS connects to whatever it is told (KOB-505).
+fn may_send_pass(hub: &str, realtime: &str) -> bool {
+    let (Ok(hub), Ok(rt)) = (reqwest::Url::parse(hub), reqwest::Url::parse(realtime)) else { return false };
+    match rt.scheme() {
+        "https" | "wss" => true,
+        "http" | "ws" => hub.scheme() == "http" && hub.host_str() == rt.host_str(),
+        _ => false,
+    }
+}
+
+impl Live {
+    /// A connection to the hub this runner answers to, or None when live updates are unavailable
+    /// there, saying why. TS: atlas-live.mjs live
+    pub async fn start(hub: &Hub) -> Option<Live> {
+        let base = hub.cfg.url.trim_end_matches('/').to_owned();
+        // As the agent API's calls: no proxy from the environment. Nor a redirect, which would send
+        // the key in a query's arguments on to wherever it pointed (TS's fetch follows it; KOB-505).
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
+        let http = Http { base, key: hub.cfg.key.clone(), client };
+        let config = async {
+            let res = http
+                .client
+                .get(format!("{}/api/config", http.base))
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            json_of(res).await
+        };
+        let rt = match config.await {
+            Ok(config) => config["realtime"].clone(),
+            Err(e) => {
+                tracing::info!("could not reach KRNL OS for live updates ({e}); polling instead");
+                return None;
+            }
+        };
+        let (Some(url), Some(key)) =
+            (rt["url"].as_str().filter(|u| !u.is_empty()), rt["key"].as_str().filter(|k| !k.is_empty()))
+        else {
+            tracing::info!("this KRNL OS server has no live updates; polling instead");
+            return None;
+        };
+        if !may_send_pass(&http.base, url) {
+            tracing::info!("this KRNL OS server's live updates are not over https; polling instead");
+            return None;
+        }
+        let pass = match http.pass().await {
+            Ok(pass) => pass,
+            Err(e) => {
+                tracing::info!("could not get a live-updates pass ({e}); polling instead");
+                return None;
+            }
+        };
+        let socket_url = format!(
+            "{}/realtime/v1/websocket?apikey={}&vsn=1.0.0",
+            url.strip_prefix("http").map_or_else(|| url.to_owned(), |rest| format!("ws{rest}")),
+            uri_component(key)
+        );
+        let (say, heard) = mpsc::unbounded_channel();
+        let open = Arc::new(AtomicBool::new(false));
+        let conn = Connection {
+            open: open.clone(),
+            opened_at: None,
+            http,
+            url: socket_url,
+            pass: Some(pass),
+            say: say.clone(),
+            watches: Vec::new(),
+            topics: HashMap::new(),
+            ws: None,
+            r#ref: 0,
+            backoff: RECONNECT_FIRST,
+            reconnect_at: Some(Instant::now()),
+        };
+        let task = tokio::spawn(conn.run(heard));
+        Some(Live { say, task, open })
+    }
+
+    /// Whether the socket is open now. While it is not, a change would not be heard.
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// Calls `on_update` with every new result of the query, and `on_error` with each failure.
+    /// TS: watch
+    pub fn watch(
+        &self,
+        name: &str,
+        args: Value,
+        on_update: impl Fn(Value) + Send + 'static,
+        on_error: impl Fn(&str) + Send + 'static,
+    ) {
+        let _ = self.say.send(Say::Watch {
+            name: name.to_owned(),
+            args,
+            on_update: Box::new(on_update),
+            on_error: Box::new(on_error),
+        });
+    }
+}
+
+/// One watched query.
+struct Watch {
+    name: String,
+    args: Value,
+    on_update: OnUpdate,
+    on_error: OnError,
+    deps: Vec<Dep>,
+    running: bool,
+    again: bool,
+    failures: u32,
+    retry_at: Option<Instant>,
+    /// The query out now, stopped if the connection is dropped.
+    asking: Option<tokio::task::AbortHandle>,
+}
+
+impl Watch {
+    fn hears(&self, topic: &str, tables: &[String]) -> bool {
+        self.deps.iter().any(|d| d.topic == topic && d.tables.iter().any(|t| tables.contains(t)))
+    }
+}
+
+/// The connection's task: the socket, the topics joined, and the watches.
+struct Connection {
+    /// Whether the socket is open, for `Live::is_open`.
+    open: Arc<AtomicBool>,
+    /// When the socket opened.
+    opened_at: Option<Instant>,
+    http: Http,
+    url: String,
+    pass: Option<Pass>,
+    say: mpsc::UnboundedSender<Say>,
+    watches: Vec<Watch>,
+    /// topic -> number of watches on it
+    topics: HashMap<String, usize>,
+    ws: Option<Socket>,
+    r#ref: u64,
+    backoff: Duration,
+    /// When to try to connect again, while there is no socket.
+    reconnect_at: Option<Instant>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::Relaxed);
+        for w in &self.watches {
+            if let Some(q) = &w.asking {
+                q.abort();
+            }
+        }
+    }
+}
+
+impl Connection {
+    async fn run(mut self, mut heard: mpsc::UnboundedReceiver<Say>) {
+        let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+        loop {
+            let retry_at = self.watches.iter().filter_map(|w| w.retry_at).min();
+            let reconnect_at = self.reconnect_at.filter(|_| self.ws.is_none());
+            tokio::select! {
+                said = heard.recv() => match said {
+                    Some(Say::Watch { name, args, on_update, on_error }) => {
+                        self.watches.push(Watch { name, args, on_update, on_error, deps: Vec::new(), running: false, again: false, failures: 0, retry_at: None, asking: None });
+                        self.refresh(self.watches.len() - 1);
+                    }
+                    Some(Say::Answered { watch, result }) => self.answered(watch, result).await,
+                    None => return,
+                },
+                frame = next_frame(&mut self.ws) => match frame {
+                    Some(text) => self.on_frame(&text),
+                    None => self.closed(),
+                },
+                _ = heartbeat.tick(), if self.ws.is_some() => {
+                    self.send(json!({ "topic": "phoenix", "event": "heartbeat", "payload": {} })).await;
+                    self.renew(false).await;
+                }
+                _ = sleep_until(reconnect_at), if reconnect_at.is_some() => {
+                    if self.connect().await {
+                        heartbeat.reset();
+                    }
+                }
+                _ = sleep_until(retry_at), if retry_at.is_some() => {
+                    let now = Instant::now();
+                    for i in 0..self.watches.len() {
+                        if self.watches[i].retry_at.is_some_and(|at| at <= now) {
+                            self.watches[i].retry_at = None;
+                            self.refresh(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// TS: connect and onopen. Anything may have happened while disconnected, so every watch is
+    /// asked again. A pass is fetched anew on every connection: a core started again since has a
+    /// new secret, and its socket refuses the last pass, which atlas-live.mjs would keep using
+    /// until it ran out.
+    async fn connect(&mut self) -> bool {
+        let opened = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(&self.url)).await;
+        let Ok(Ok((ws, _))) = opened else {
+            self.closed();
+            return false;
+        };
+        self.ws = Some(ws);
+        self.reconnect_at = None;
+        self.opened_at = Some(Instant::now());
+        self.open.store(true, Ordering::Relaxed);
+        self.renew(true).await;
+        let topics: Vec<String> = self.topics.keys().cloned().collect();
+        for t in topics {
+            self.join(&t).await;
+        }
+        for i in 0..self.watches.len() {
+            self.refresh(i);
+        }
+        true
+    }
+
+    /// TS: onclose. Connect again after the backoff, which doubles up to a minute. It starts again
+    /// from a second only once a socket has stayed open a minute, so a server that takes the socket
+    /// and drops it at once is not asked every second (TS starts again on every open).
+    fn closed(&mut self) {
+        if self.opened_at.take().is_some_and(|at| at.elapsed() >= RECONNECT_MAX) {
+            self.backoff = RECONNECT_FIRST;
+        }
+        self.open.store(false, Ordering::Relaxed);
+        self.ws = None;
+        self.reconnect_at = Some(Instant::now() + self.backoff);
+        self.backoff = (self.backoff * 2).min(RECONNECT_MAX);
+    }
+
+    /// TS: send. A frame and its ref, only while the socket is open.
+    async fn send(&mut self, mut msg: Value) {
+        let Some(ws) = self.ws.as_mut() else { return };
+        self.r#ref += 1;
+        msg["ref"] = json!(self.r#ref.to_string());
+        if ws.send(Message::Text(msg.to_string().into())).await.is_err() {
+            self.closed();
+        }
+    }
+
+    /// TS: join
+    async fn join(&mut self, topic: &str) {
+        let token = self.pass.as_ref().map(|p| p.token.clone());
+        let msg = json!({
+            "topic": format!("realtime:{topic}"),
+            "event": "phx_join",
+            "join_ref": (self.r#ref + 1).to_string(),
+            "payload": {
+                "config": { "broadcast": { "self": false }, "presence": { "key": "" }, "private": true },
+                "access_token": token,
+            },
+        });
+        self.send(msg).await;
+    }
+
+    /// TS: renew. A renewed pass goes to every channel, as Supabase's own client does. A failure
+    /// keeps the current pass; the next heartbeat tries again. `force` fetches one however long the
+    /// current one has left.
+    async fn renew(&mut self, force: bool) {
+        let before = self.pass.as_ref().map(|p| p.token.clone());
+        if !force && self.pass.as_ref().is_some_and(|p| p.expires_at - ms_now() > RENEW_BEFORE_MS) {
+            return;
+        }
+        let Ok(pass) = self.http.pass().await else { return };
+        let token = pass.token.clone();
+        self.pass = Some(pass);
+        if before.as_deref() != Some(token.as_str()) {
+            let topics: Vec<String> = self.topics.keys().cloned().collect();
+            for t in topics {
+                let msg = json!({ "topic": format!("realtime:{t}"), "event": "access_token", "payload": { "access_token": token } });
+                self.send(msg).await;
+            }
+        }
+    }
+
+    /// TS: onmessage. A change notice on a topic a watch read, naming a table it read there.
+    fn on_frame(&mut self, text: &str) {
+        let Ok(m) = serde_json::from_str::<Value>(text) else { return };
+        if m["event"] != "broadcast" || m["payload"]["event"] != "changed" {
+            return;
+        }
+        let full = m["topic"].as_str().unwrap_or_default();
+        let topic = full.strip_prefix("realtime:").unwrap_or(full);
+        let tables: Vec<String> = m["payload"]["payload"]["tables"]
+            .as_array()
+            .map(|t| t.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        for i in 0..self.watches.len() {
+            if self.watches[i].hears(topic, &tables) {
+                self.refresh(i);
+            }
+        }
+    }
+
+    /// TS: refresh. One query at a time per watch: asked while one is out, it is asked again once
+    /// that one is answered.
+    fn refresh(&mut self, i: usize) {
+        let w = &mut self.watches[i];
+        if w.running {
+            w.again = true;
+            return;
+        }
+        w.running = true;
+        w.again = false;
+        let (http, name, args, say) = (self.http.clone(), w.name.clone(), w.args.clone(), self.say.clone());
+        let asking = tokio::spawn(async move {
+            let result = http.rpc(&name, &args).await;
+            let _ = say.send(Say::Answered { watch: i, result });
+        });
+        w.asking = Some(asking.abort_handle());
+    }
+
+    /// A query's answer: its new topics are joined before the old ones are left, so nothing is
+    /// missed between them. A query that fails leaves the watch with no topics to hear, so it is
+    /// asked again with backoff, up to a minute: until it succeeds once more, nothing else would
+    /// wake it.
+    async fn answered(&mut self, i: usize, result: Result<(Value, Vec<Dep>), String>) {
+        match result {
+            Ok((value, deps)) => {
+                self.watches[i].failures = 0;
+                self.watches[i].retry_at = None;
+                self.track(&deps, true).await;
+                let old = std::mem::replace(&mut self.watches[i].deps, deps);
+                self.track(&old, false).await;
+                (self.watches[i].on_update)(value);
+            }
+            Err(e) => {
+                let w = &mut self.watches[i];
+                (w.on_error)(&e);
+                if w.retry_at.is_none() {
+                    w.failures += 1;
+                    let wait = Duration::from_millis(1000 * 2u64.pow(w.failures.min(6))).min(RECONNECT_MAX);
+                    w.retry_at = Some(Instant::now() + wait);
+                }
+            }
+        }
+        let w = &mut self.watches[i];
+        w.running = false;
+        w.asking = None;
+        if w.again {
+            self.refresh(i);
+        }
+    }
+
+    /// TS: track. Joins a topic when a first watch reads it and leaves it when the last stops.
+    async fn track(&mut self, deps: &[Dep], add: bool) {
+        for d in deps {
+            let n = self.topics.get(&d.topic).copied().unwrap_or(0);
+            if !add && n <= 1 {
+                self.topics.remove(&d.topic);
+                self.send(json!({ "topic": format!("realtime:{}", d.topic), "event": "phx_leave", "payload": {} }))
+                    .await;
+            } else if add {
+                if n == 0 {
+                    self.join(&d.topic).await;
+                }
+                self.topics.insert(d.topic.clone(), n + 1);
+            } else {
+                self.topics.insert(d.topic.clone(), n - 1);
+            }
+        }
+    }
+}
+
+/// The next text frame, None once the socket is closed. Pending forever while there is no socket.
+async fn next_frame(ws: &mut Option<Socket>) -> Option<String> {
+    let Some(ws) = ws.as_mut() else { return std::future::pending().await };
+    loop {
+        match ws.next().await? {
+            Ok(Message::Text(t)) => return Some(t.to_string()),
+            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(_) => continue,
+        }
+    }
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_encoded_as_encode_uri_component_encodes_it() {
+        assert_eq!(uri_component("local"), "local");
+        assert_eq!(uri_component("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+        assert_eq!(uri_component("-_.!~*'()"), "-_.!~*'()");
+    }
+
+    #[test]
+    fn a_pass_goes_in_the_clear_only_where_the_key_already_does() {
+        assert!(may_send_pass("https://os.krnl.studio", "https://abc.supabase.co"));
+        assert!(may_send_pass("http://127.0.0.1:4000", "wss://abc.supabase.co"));
+        assert!(may_send_pass("http://127.0.0.1:4000", "http://127.0.0.1:4000"));
+        assert!(may_send_pass("http://lab.local:4000", "ws://lab.local:4001"));
+        assert!(!may_send_pass("https://os.krnl.studio", "http://os.krnl.studio"));
+        assert!(!may_send_pass("http://127.0.0.1:4000", "http://realtime.example"));
+        assert!(!may_send_pass("http://127.0.0.1:4000", "ftp://127.0.0.1"));
+        assert!(!may_send_pass("http://127.0.0.1:4000", "not a url"));
+    }
+
+    #[test]
+    fn a_watch_hears_a_change_only_to_a_table_it_read_on_a_topic_it_read() {
+        let w = Watch {
+            name: String::new(),
+            args: Value::Null,
+            on_update: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+            deps: deps_of(&json!([{ "topic": "atlas-wA-x", "tables": ["runs", "apiKeys"] }])),
+            running: false,
+            again: false,
+            failures: 0,
+            retry_at: None,
+            asking: None,
+        };
+        assert!(w.hears("atlas-wA-x", &["runs".into()]));
+        assert!(!w.hears("atlas-wA-x", &["messages".into()]));
+        assert!(!w.hears("atlas-wB-x", &["runs".into()]));
+    }
+}

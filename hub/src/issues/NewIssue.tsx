@@ -10,7 +10,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { useMentionables } from '@/chat/Composer';
 import { RunConfirm } from '@/chat/RunConfirm';
-import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/runConfirm';
+import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/confirmAgents';
 import { useNoRun } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { FolderPicker } from '@/folders/FolderUI';

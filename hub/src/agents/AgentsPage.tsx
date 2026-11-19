@@ -32,7 +32,7 @@ import { SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/databases/Confirm';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
-import { askAgainFor, useSkippedAgents } from '@/chat/runConfirm';
+import { askAgainFor, useSkippedAgents } from '@/chat/confirmAgents';
 
 const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default: m.McpConnections })));
 

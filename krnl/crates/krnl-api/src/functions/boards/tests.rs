@@ -1,0 +1,442 @@
+use super::*;
+use crate::functions::world::{person, World};
+fn create(w: &World, name: &str) -> Value {
+    w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"name":name}))
+}
+fn op(hid: &str) -> Value {
+    json!({"hid":hid,"label":hid,"op":"{\"type\":\"noop\"}","inv":"{\"type\":\"noop\"}"})
+}
+fn append(w: &World, b: &Value, ops: Vec<Value>) {
+    assert_eq!(w.ok(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":ops})), Value::Null);
+}
+fn ops(w: &World, b: &Value) -> Vec<Value> {
+    w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":0})).as_array().unwrap().clone()
+}
+fn can_preview_as(w: &World, who: &crate::Identity, b: &Value) -> bool {
+    let ctx = Ctx::new(&w.app, who);
+    w.app.store.read(|r| Ok(can_preview(&ctx, r, b.as_str().unwrap()))).unwrap().unwrap()
+}
+fn project(w: &World) -> Value {
+    w.ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"Boards"}))
+}
+fn folder(w: &World, p: &Value, name: &str, parent: Option<&Value>) -> Value {
+    let mut a = json!({"projectId":p,"name":name});
+    if let Some(up) = parent {
+        a["parentId"] = up.clone();
+    }
+    w.ok(&w.owner, "folders:create", a)
+}
+fn filed_board(w: &World, p: &Value, f: &Value) -> Value {
+    w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"projectId":p,"folderId":f,"name":"Plan"}))
+}
+// TS: hub/convex/boards.test.ts:5
+#[test]
+fn edits_arrive_as_ops_and_archived_boards_disappear() {
+    let w = World::new("board-edits");
+    let b = create(&w, "Plan");
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["name"], "Plan");
+    append(
+        &w,
+        &b,
+        vec![
+            json!({"hid":"one","label":"Add card","op":"{\"type\":\"createCard\"}","inv":"{\"type\":\"deleteCard\"}"}),
+        ],
+    );
+    let rows = ops(&w, &b);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["hid"], "one");
+    w.ok(&w.owner, "boards:update", json!({"boardId":b,"archived":true}));
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b})), Value::Null);
+    assert_eq!(w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}))["boards"], json!([]));
+}
+// TS: hub/convex/boards.test.ts:24
+#[test]
+fn outsiders_cannot_read_or_change_boards() {
+    let w = World::new("board-outsider");
+    let b = create(&w, "Private");
+    let stranger = person("stranger");
+    assert!(can_preview_as(&w, &w.owner, &b));
+    assert!(!can_preview_as(&w, &stranger, &b));
+    assert_eq!(w.ok(&stranger, "boards:load", json!({"boardId":b})), Value::Null);
+    assert_eq!(w.ok(&stranger, "boards:ops", json!({"boardId":b,"after":0})), json!([]));
+    assert!(w.call(&stranger, "boards:appendOps", json!({"boardId":b,"ops":[]})).is_err());
+}
+// TS: hub/convex/boards.test.ts:37
+#[test]
+fn archived_boards_do_not_crowd_out_active_boards() {
+    let w = World::new("board-active");
+    let seed = create(&w, "Seed");
+    w.app
+        .store
+        .write(|db| {
+            let mut b = db.get(Table::Boards, seed.as_str().unwrap())?.unwrap();
+            b.remove("_id");
+            b.remove("_creationTime");
+            b.insert("archived".into(), json!(true));
+            for i in 0..500 {
+                b.insert("name".into(), json!(format!("Old {i}")));
+                db.insert(Table::Boards, b.clone())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    create(&w, "Active");
+    let list = w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}));
+    let names: Vec<_> = list["boards"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"Seed") && names.contains(&"Active"));
+}
+// TS: hub/convex/boards.test.ts:55
+#[test]
+fn malformed_operations_reject_the_whole_batch() {
+    let w = World::new("board-batch");
+    let b = create(&w, "Plan");
+    let good = op("good");
+    for (text, inv, message) in [
+        ("{", "{\"type\":\"noop\"}", "That change is not valid JSON"),
+        ("{\"type\":\"explode\"}", "{\"type\":\"noop\"}", "That change is not a board operation"),
+        ("{\"type\":\"noop\"}", "[]", "That change is not a board operation"),
+    ] {
+        let mut bad = op("bad");
+        bad["op"] = json!(text);
+        bad["inv"] = json!(inv);
+        assert_eq!(w.refused(&w.owner, "boards:appendOps", json!({"boardId":b,"ops":[good,bad]})), message);
+        assert!(ops(&w, &b).is_empty());
+    }
+    append(&w, &b, vec![good]);
+    assert_eq!(ops(&w, &b).len(), 1);
+}
+// TS: hub/convex/boards.test.ts:69
+#[test]
+fn a_resent_operation_is_stored_once() {
+    let w = World::new("board-resend");
+    let b = create(&w, "Plan");
+    append(&w, &b, vec![op("same")]);
+    append(&w, &b, vec![op("same"), op("next")]);
+    assert_eq!(ops(&w, &b).iter().map(|o| o["hid"].clone()).collect::<Vec<_>>(), vec![json!("same"), json!("next")]);
+}
+// TS: hub/convex/boards.test.ts:81
+#[test]
+fn a_board_keeps_its_starting_document() {
+    let w = World::new("board-document");
+    let doc = r#"{"id":"b1","name":"Fresh","theme":"paper","cards":[{"id":"c1","x":0,"y":0}]}"#;
+    let b = w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"name":"Fresh","board":doc}));
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["board"], doc);
+}
+// TS: hub/convex/boards.test.ts:90
+#[test]
+fn history_contains_only_changes_up_to_the_snapshot() {
+    let w = World::new("board-history");
+    let b = create(&w, "Plan");
+    append(&w, &b, vec![op("first"), op("second")]);
+    let second = ops(&w, &b)[1]["_creationTime"].clone();
+    append(&w, &b, vec![op("after the snapshot")]);
+    let h = w.ok(&w.owner, "boards:history", json!({"boardId":b,"at":second}));
+    assert_eq!(
+        h.as_array().unwrap().iter().map(|h| h["label"].clone()).collect::<Vec<_>>(),
+        vec![json!("first"), json!("second")]
+    );
+    assert_eq!(
+        h[0],
+        json!({"_creationTime":h[0]["_creationTime"],"hid":"first","by":w.me,"label":"first","op":"{\"type\":\"noop\"}","inv":"{\"type\":\"noop\"}"})
+    );
+    assert!(h[0]["_creationTime"].is_number());
+    assert_eq!(w.ok(&person("stranger"), "boards:history", json!({"boardId":b,"at":now_ms()})), json!([]));
+}
+// TS: hub/convex/boards.test.ts:109
+#[test]
+fn history_drops_a_step_cut_by_its_limit() {
+    let w = World::new("board-whole-step");
+    let b = create(&w, "Plan");
+    append(&w, &b, (0..10).map(|i| op(&format!("gcall~h{i}"))).collect());
+    for start in [0, 100, 200] {
+        append(&w, &b, (start..295.min(start + 100)).map(|i| op(&format!("single{i}"))).collect());
+    }
+    let h = w.ok(&w.owner, "boards:history", json!({"boardId":b,"at":9007199254740991_f64}));
+    assert_eq!(h.as_array().unwrap().len(), 295);
+    assert!(h.as_array().unwrap().iter().all(|h| !h["hid"].as_str().unwrap().starts_with("gcall~")));
+}
+// TS: hub/convex/folders.test.ts:71. Channel, issue, doc, search, inbox and agent API assertions
+// are left to their modules; these are the board list and load assertions.
+#[test]
+fn a_restricted_folders_boards_are_hidden() {
+    let w = World::new("board-restricted");
+    let (priya, pid) = w.join("priya");
+    let (sam, _) = w.join("sam");
+    let p = project(&w);
+    let f = folder(&w, &p, "Admin", None);
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":f,"members":[pid]}));
+    let b = w.ok(&priya, "boards:create", json!({"workspaceId":w.ws,"projectId":p,"folderId":f,"name":"Hiring plan"}));
+    for who in [&priya, &w.owner] {
+        assert!(!w.ok(who, "boards:load", json!({"boardId":b})).is_null());
+    }
+    assert_eq!(w.ok(&sam, "boards:list", json!({"workspaceId":w.ws,"projectId":p}))["boards"], json!([]));
+    assert!(w.ok(&sam, "boards:load", json!({"boardId":b})).is_null());
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":f,"members":null}));
+    assert!(!w.ok(&sam, "boards:load", json!({"boardId":b})).is_null());
+}
+// TS: hub/convex/folders.test.ts:147. The TS case files an issue only. This board variant
+// exercises the same filing checks; issue and folder audience assertions stay in their module.
+#[test]
+fn filing_a_board_changes_visibility_and_requires_an_admin() {
+    let w = World::new("board-filing");
+    let (priya, pid) = w.join("priya");
+    let (sam, _) = w.join("sam");
+    let p = project(&w);
+    let open = folder(&w, &p, "Marketing", None);
+    let shut = folder(&w, &p, "Admin", None);
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":shut,"members":[pid]}));
+    let b = filed_board(&w, &p, &open);
+    let file =
+        |who: &crate::Identity, f: Value| w.call(who, "folders:file", json!({"kind":"board","id":b,"folderId":f}));
+    assert!(file(&priya, shut.clone()).unwrap_err().to_string().contains("Ask an admin"));
+    file(&w.owner, shut.clone()).unwrap();
+    assert!(w.ok(&sam, "boards:load", json!({"boardId":b})).is_null());
+    assert!(file(&priya, open).unwrap_err().to_string().contains("Ask an admin"));
+    file(&w.owner, Value::Null).unwrap();
+    assert!(!w.ok(&sam, "boards:load", json!({"boardId":b})).is_null());
+}
+// TS: hub/convex/folders.test.ts:245. The issue, doc and channel assertions are left to their
+// modules. The child folder and board move, then the board moves to the project top.
+#[test]
+fn deleting_a_folder_moves_its_board_up() {
+    let w = World::new("board-folder-delete");
+    let p = project(&w);
+    let marketing = folder(&w, &p, "Marketing", None);
+    let campaigns = folder(&w, &p, "Campaigns", Some(&marketing));
+    let q4 = folder(&w, &p, "Q4", Some(&campaigns));
+    let b = filed_board(&w, &p, &campaigns);
+    assert_eq!(w.ok(&w.owner, "folders:remove", json!({"folderId":campaigns})), json!({"moved":2}));
+    w.app
+        .store
+        .read(|r| {
+            assert_eq!(r.get(Table::Boards, b.as_str().unwrap())?.unwrap()["folderId"], marketing);
+            assert_eq!(r.get(Table::Folders, q4.as_str().unwrap())?.unwrap()["parentId"], marketing);
+            Ok(())
+        })
+        .unwrap();
+    w.ok(&w.owner, "folders:remove", json!({"folderId":marketing}));
+    let listed = w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws,"projectId":p}));
+    assert!(listed["boards"][0].get("folderId").is_none());
+}
+// TS: hub/convex/folders.security.test.ts:230. board_read is an agent API action reserved for
+// the next unit. Here its shared boundary is checked through boards:update; issue/doc/channel
+// and agent-name assertions are left out.
+#[test]
+fn hidden_and_missing_boards_are_answered_alike() {
+    let w = World::new("board-hidden-missing");
+    let (sam, _) = w.join("sam");
+    let p = project(&w);
+    let f = folder(&w, &p, "Admin", None);
+    w.ok(&w.owner, "folders:setAccess", json!({"folderId":f,"members":[w.me]}));
+    let b = filed_board(&w, &p, &f);
+    for board in [b, json!(krnl_core::new_id(Table::Boards))] {
+        assert!(w.ok(&sam, "boards:load", json!({"boardId":board})).is_null());
+        assert_eq!(w.refused(&sam, "boards:update", json!({"boardId":board,"name":"x"})), "No such board");
+    }
+}
+
+#[test]
+fn snapshot_rename_archive_and_preview_metadata() {
+    let w = World::new("board-meta");
+    let b = create(&w, " Plan ");
+    w.ok(&w.owner,"boards:saveSnapshot",json!({"boardId":b,"at":20,"board":"{\"id\":\"b1\",\"theme\":\"dark\",\"cards\":[{\"x\":1,\"y\":2,\"width\":{\"value\":1},\"height\":{\"value\":900},\"components\":[{\"text\":\"hello\"}]}]}"}));
+    w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"at":19,"board":"{"}));
+    let listed = w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}));
+    assert_eq!(listed["boards"][0]["preview"], json!([{"x":1,"y":2,"w":100,"h":500,"label":"hello"}]));
+    assert_eq!(listed["boards"][0]["key"], "b1");
+    assert_eq!(listed["boards"][0]["cards"], 1);
+    w.ok(&w.owner, "boards:update", json!({"boardId":b,"name":" ","archived":true}));
+    let a = w.ok(&w.owner, "boards:archived", json!({"workspaceId":w.ws}));
+    assert_eq!(a[0]["name"], "Untitled board");
+    assert_eq!(a[0]["canEdit"], true);
+    w.ok(&w.owner, "boards:update", json!({"boardId":b,"archived":false}));
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["theme"], "dark");
+}
+#[test]
+fn board_write_refusals_keep_their_order_and_messages() {
+    let w = World::new("board-refusals");
+    let b = create(&w, "Plan");
+    let missing = krnl_core::new_id(Table::Boards);
+    for (path, a, msg) in [
+        (
+            "boards:create",
+            json!({"workspaceId":w.ws,"projectId":krnl_core::new_id(Table::Projects)}),
+            "No such project",
+        ),
+        (
+            "boards:create",
+            json!({"workspaceId":w.ws,"folderId":krnl_core::new_id(Table::Folders)}),
+            "Only things in a project go in its folders",
+        ),
+        ("boards:create", json!({"workspaceId":w.ws,"board":"{"}), "Board is not valid JSON"),
+        ("boards:create", json!({"workspaceId":w.ws,"board":"x".repeat(MAX_BOARD+1)}), "That board is too large"),
+        ("boards:appendOps", json!({"boardId":b,"ops":vec![op("x");201]}), "Too many ops at once"),
+        (
+            "boards:appendOps",
+            json!({"boardId":b,"ops":[{"hid":"huge","label":"","op":"😀".repeat(MAX_OP/2),"inv":"{}"}]}),
+            "That change is too large",
+        ),
+        ("boards:saveSnapshot", json!({"boardId":b,"at":1,"board":"{"}), "Board is not valid JSON"),
+        ("boards:saveSnapshot", json!({"boardId":b,"at":1,"board":"x".repeat(MAX_BOARD+1)}), "That board is too large"),
+        ("boards:appendOps", json!({"boardId":missing,"ops":vec![op("x");201]}), "No such board"),
+    ] {
+        assert_eq!(w.refused(&w.owner, path, a), msg, "{path}");
+    }
+    assert!(ops(&w, &b).is_empty());
+}
+fn image(w: &World, b: &Value, content_type: &str) -> String {
+    w.put(Table::Storage,json!({"path":"unused","size":3,"contentType":content_type,"owner":w.me,"workspaceId":w.ws,"grant":{"target":b,"owner":w.me,"workspace":w.ws}}))
+}
+#[test]
+fn media_claims_upload_grants_and_attachment_access() {
+    let w = World::new("board-media");
+    let b = create(&w, "Images");
+    let s = image(&w, &b, "image/png");
+    let name = "0123456789abcdef.png";
+    let a = json!({"boardId":b,"name":name,"storageId":s});
+    let url = w.ok(&w.owner, "boards:addMedia", a.clone());
+    assert!(url.is_string());
+    assert_eq!(w.ok(&w.owner, "boards:addMedia", a.clone()), url);
+    assert_eq!(w.ok(&w.owner, "boards:media", json!({"boardId":b}))[name], url);
+    assert_eq!(w.ok(&w.owner, "filesAccess:read", json!({"storageId":s}))["name"], name);
+    let other = create(&w, "Other");
+    assert_eq!(
+        w.refused(&w.owner, "boards:addMedia", json!({"boardId":other,"name":"bad","storageId":s})),
+        "This file belongs to another attachment"
+    );
+    let fresh = image(&w, &b, "image/png");
+    assert_eq!(
+        w.refused(&w.owner, "boards:addMedia", json!({"boardId":b,"name":"bad","storageId":fresh})),
+        "Only images, named by their hash"
+    );
+    let wrong = image(&w, &b, "text/plain");
+    assert_eq!(
+        w.refused(&w.owner, "boards:addMedia", json!({"boardId":b,"name":name,"storageId":wrong})),
+        "That is not an image"
+    );
+    w.patch(Table::Storage, &fresh, json!({"grant":{"target":other,"owner":w.me,"workspace":w.ws}}));
+    assert_eq!(
+        w.refused(&w.owner, "boards:addMedia", json!({"boardId":b,"name":name,"storageId":fresh})),
+        "This upload was not made for this board"
+    );
+    let dup = image(&w, &b, "image/png");
+    assert_eq!(w.ok(&w.owner, "boards:addMedia", json!({"boardId":b,"name":name,"storageId":dup})), url);
+    w.app
+        .store
+        .read(|r| {
+            assert!(r.get(Table::Storage, &dup)?.is_none());
+            let claims = claims_of(r, &s)?;
+            assert_eq!(claims.count, 1);
+            assert_eq!(claims.board_media.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    assert!(w.ok(&w.owner, "boards:uploadUrl", json!({"boardId":b})).as_str().unwrap().contains("target="));
+    assert!(w.ok(&person("stranger"), "filesAccess:read", json!({"storageId":s})).is_null());
+    w.ok(&w.owner, "boards:update", json!({"boardId":b,"archived":true}));
+    assert!(w.ok(&w.owner, "filesAccess:read", json!({"storageId":s})).is_null());
+}
+#[test]
+fn board_root_purges_changes_media_and_notifications() {
+    let w = World::new("board-purge");
+    let b = create(&w, "Purge");
+    append(&w, &b, vec![op("first")]);
+    let s = image(&w, &b, "image/png");
+    w.ok(&w.owner, "boards:addMedia", json!({"boardId":b,"name":"0123456789abcdef.png","storageId":s}));
+    let n = w.put(Table::Notifications, json!({"workspaceId":w.ws,"recipientId":w.me,"boardId":b}));
+    w.app
+        .store
+        .write(|db| {
+            let root = super::super::purge::Root {
+                kind: super::super::purge::RootKind::Board,
+                id: b.as_str().unwrap().into(),
+            };
+            super::super::purge::purge(db, &root, Default::default())?;
+            Ok(())
+        })
+        .unwrap();
+    w.app
+        .store
+        .read(|r| {
+            assert!(r.get(Table::Boards, b.as_str().unwrap())?.is_none());
+            assert!(r.get(Table::Storage, &s)?.is_none());
+            assert!(r.get(Table::Notifications, &n)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn board_permissions_folder_contents_and_truncated_op_ids() {
+    let w = World::new("board-permissions");
+    let p = project(&w);
+    let f = folder(&w, &p, "Filed", None);
+    let b = filed_board(&w, &p, &f);
+    let (reader, rid) = w.join("reader");
+    w.app
+        .store
+        .write(|db| {
+            let grants =
+                crate::access::take(db.scan(Table::Grants, &[("memberId", json!(rid))], Order::Asc, None)?, 10, |_| {
+                    true
+                });
+            for g in grants {
+                db.patch(
+                    Table::Grants,
+                    id(&g),
+                    fields(
+                        json!({"perms":{"chat":"view","issues":"view","docs":"view","boards":"view","agents":"view"}}),
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(w.ok(&reader, "boards:load", json!({"boardId":b}))["canEdit"], false);
+    assert!(!can_preview_as(&w, &reader, &b));
+    assert_eq!(
+        w.refused(&reader, "boards:appendOps", json!({"boardId":b,"ops":[]})),
+        "You need edit access to boards here"
+    );
+    let contents = w.ok(&w.owner, "folders:contents", json!({"projectId":p}));
+    assert_eq!(contents, json!([{"kind":"board","id":b,"folderId":f,"title":"Plan"}]));
+    let long = "a".repeat(80);
+    let mut first = op(&(long.clone() + "first"));
+    first["label"] = json!("é".repeat(90));
+    append(&w, &b, vec![first, op(&(long.clone() + "second"))]);
+    let rows = ops(&w, &b);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["hid"], long);
+    assert_eq!(rows[0]["label"], "é".repeat(80));
+    w.ok(&w.owner, "boards:update", json!({"boardId":b,"archived":true}));
+    assert_eq!(w.ok(&w.owner, "folders:contents", json!({"projectId":p})), json!([]));
+}
+
+#[test]
+fn board_json_parsing_reaches_the_typescript_nesting_limits() {
+    let w = World::new("board-json-depth");
+    let nested = format!("{}0{}", "{\"next\":".repeat(160), "}".repeat(160));
+    let snapshot = format!("{{\"cards\":[],\"extra\":{nested}}}");
+    let b = w.ok(&w.owner, "boards:create", json!({"workspaceId":w.ws,"board":snapshot}));
+    assert_eq!(w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}))["boards"][0]["cards"], 0);
+    let change = format!("{{\"type\":\"noop\",\"extra\":{nested}}}");
+    let mut change_op = op("deep");
+    change_op["op"] = json!(change);
+    append(&w, &b, vec![change_op]);
+    assert_eq!(ops(&w, &b).len(), 1);
+    w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":snapshot,"at":1}));
+}
+#[test]
+fn ops_after_a_point_are_only_the_newer_ones_oldest_first() {
+    let w = World::new("board-ops-after");
+    let b = create(&w, "Plan");
+    append(&w, &b, vec![op("one"), op("two"), op("three")]);
+    let all = ops(&w, &b);
+    let at = all[0]["_creationTime"].clone();
+    let after = w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":at}));
+    let hids: Vec<_> = after.as_array().unwrap().iter().map(|o| o["hid"].clone()).collect();
+    assert_eq!(hids, [json!("two"), json!("three")]);
+    let last = all[2]["_creationTime"].clone();
+    assert_eq!(w.ok(&w.owner, "boards:ops", json!({"boardId":b,"after":last})), json!([]));
+}

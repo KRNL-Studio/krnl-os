@@ -3,8 +3,11 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
+import type { MutationCtx } from '../convex/_generated/server';
 import { ALL_EDIT } from '../convex/lib/access';
 import { attachFile } from '../convex/filesAccess';
+import { blocksNode } from '../convex/lib/document';
+import { commitPreparedDocument, initializeDocument, liveDocument } from '../convex/prosemirror';
 import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
 import { moduleLoaders } from './modules';
@@ -16,7 +19,7 @@ const identity = (subject: string): Identity => ({ issuer: 'test', subject, toke
 const owner = identity('owner'); const viewer = identity('viewer'); const outsider = identity('outsider');
 const hex = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 let sql: postgres.Sql<Record<string, never>>; let schema: string;
-let ws: Id<'workspaces'>; let docId: Id<'docs'>; let otherDocId: Id<'docs'>; let foreignDocId: Id<'docs'>; let viewerId: Id<'members'>; let ownerId: Id<'members'>; let projectId: Id<'projects'>; let folderId: Id<'folders'>;
+let ws: Id<'workspaces'>; let docId: Id<'docs'>; let otherDocId: Id<'docs'>; let foreignDocId: Id<'docs'>; let viewerId: Id<'members'>; let outsiderId: Id<'members'>; let foreignWs: Id<'workspaces'>; let ownerId: Id<'members'>; let projectId: Id<'projects'>; let folderId: Id<'folders'>;
 const pathOf = (url: string) => decodeURIComponent(new URL(url).pathname.split('/').at(-1)!);
 const query = (as: Identity | null, path: string, args: Record<string, unknown>) => runQuery(newRoot(as), { component: '', udfPath: path }, args);
 const edit = (as: Identity, fn: Parameters<typeof runStorageMutation>[1]) => runStorageMutation(newRoot(as), fn);
@@ -37,10 +40,10 @@ beforeEach(async () => {
     const viewUser = await ctx.db.insert('users', { tokenIdentifier: viewer.tokenIdentifier, name: 'Viewer' });
     const foreignUser = await ctx.db.insert('users', { tokenIdentifier: outsider.tokenIdentifier, name: 'Outsider' });
     ws = await ctx.db.insert('workspaces', { name: 'Private', color: 'blue', createdBy: user });
-    const foreignWs = await ctx.db.insert('workspaces', { name: 'Foreign', color: 'red', createdBy: foreignUser });
+    foreignWs = await ctx.db.insert('workspaces', { name: 'Foreign', color: 'red', createdBy: foreignUser });
     ownerId = await ctx.db.insert('members', { workspaceId: ws, userId: user, kind: 'human', name: 'Owner', role: 'owner' });
     viewerId = await ctx.db.insert('members', { workspaceId: ws, userId: viewUser, kind: 'human', name: 'Viewer', role: 'member' });
-    const outsiderId = await ctx.db.insert('members', { workspaceId: foreignWs, userId: foreignUser, kind: 'human', name: 'Outsider', role: 'owner' });
+    outsiderId = await ctx.db.insert('members', { workspaceId: foreignWs, userId: foreignUser, kind: 'human', name: 'Outsider', role: 'owner' });
     await ctx.db.insert('grants', { workspaceId: ws, memberId: viewerId, perms: ALL_EDIT });
     projectId = await ctx.db.insert('projects', { workspaceId: ws, name: 'Project', key: 'P', color: 'blue', status: 'active', nextIssueNumber: 1, order: 0 });
     folderId = await ctx.db.insert('folders', { workspaceId: ws, projectId, name: 'Private folder', order: 0 });
@@ -183,6 +186,117 @@ test('a file an older revision shows leaves the page but stays readable, so the 
   expect((await download(file.url)).status).toBe(200);
   // Removing it again says it is not attached.
   await expect(detach()).rejects.toThrow(/not attached/);
+});
+
+async function legacyUpload(owner: Id<'members'>, workspace: Id<'workspaces'>) {
+  const url = await fileStorage(sql, schema, secret).uploadUrl({ target: 'legacy', owner: String(owner), workspace: String(workspace) });
+  const result = await handleUpload(sql, schema, secret, new Request(url, { method: 'POST', body: 'small' })); expect(result.status).toBe(200);
+  return (await result.json() as { storageId: Id<'_storage'> }).storageId;
+}
+const showing = (storageId: string, text = 'See the file') => JSON.stringify(blocksNode([
+  { type: 'paragraph', content: [{ type: 'text', text, styles: {} }] },
+  { type: 'image', props: { url: `atlas://file/${storageId}` } },
+]).toJSON());
+
+test('a file another page or its revision shows stays when it is taken off its own page (KOB-406)', async () => {
+  const { file } = await uploaded();
+  const detach = () => runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  // The other page came to show the file before pages were held to their own files.
+  await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `![](atlas://file/${file.storageId})` }));
+  expect(await detach()).toBeNull();
+  // Off its own page's list, but the other page still shows it, through the claim that stays.
+  expect(await query(owner, 'filesAccess:list', { docId })).toEqual([]);
+  expect(await query(owner, 'filesAccess:read', { storageId: file.storageId })).not.toBeNull();
+  expect((await download(file.url)).status).toBe(200);
+  await expect(detach()).rejects.toThrow(/not attached/);
+  // Only a revision of the other page shows the second file: it stays as well.
+  const second = (await uploaded()).file;
+  await edit(owner, async ctx => {
+    await ctx.db.patch('docs', otherDocId, { markdown: 'Nothing shown now' });
+    await ctx.db.insert('docRevisions', { docId: otherDocId, workspaceId: ws, revision: 1, markdown: `![](atlas://file/${second.storageId})`, createdBy: ownerId, createdAt: Date.now(), kind: 'edit' });
+    return null;
+  });
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: second.storageId })).toBeNull();
+  expect((await download(second.url)).status).toBe(200);
+  // A page in another workspace does not hold it: its reference could never be read.
+  const third = (await uploaded()).file;
+  await edit(owner, ctx => ctx.db.patch('docs', foreignDocId, { markdown: `![](atlas://file/${third.storageId})` }));
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: third.storageId })).toBeNull();
+  expect((await download(third.url)).status).not.toBe(200);
+});
+
+test('a page cannot newly show a file another page holds, and keeps one it already showed (KOB-406)', async () => {
+  const { file } = await uploaded();
+  const me = async (ctx: Parameters<Parameters<typeof edit>[1]>[0]) => (await ctx.db.get('members', ownerId))!;
+  await expect(edit(owner, async ctx => initializeDocument(ctx, otherDocId, ownerId, showing(file.storageId)))).rejects.toThrow('That file is attached to another page. Upload it to this page instead.');
+  // Its own page may show it, and a file no page holds is no one else's.
+  await edit(owner, async ctx => initializeDocument(ctx, docId, ownerId, showing(file.storageId)));
+  await edit(owner, async ctx => initializeDocument(ctx, otherDocId, ownerId, showing(await legacyUpload(ownerId, ws))));
+  const write = (page: Id<'docs'>, content: string) => edit(owner, async ctx => {
+    const live = await liveDocument(ctx, page);
+    return commitPreparedDocument(ctx, await me(ctx), { docId: page, content, baseVersion: live.version });
+  });
+  await expect(write(otherDocId, showing(file.storageId))).rejects.toThrow(/attached to another page/);
+  // A file the page showed before it was claimed elsewhere keeps its place while the page is edited.
+  const held = await legacyUpload(ownerId, ws);
+  await write(otherDocId, showing(held));
+  await edit(owner, async ctx => attachFile(ctx, await me(ctx), { docId, storageId: held, name: 'held.pdf' }));
+  expect(await write(otherDocId, showing(held, 'Edited around the file'))).toMatchObject({ markdown: expect.stringContaining('Edited around the file') });
+});
+
+test('a link with an escaped or nested file id names the file all the same (KOB-406)', async () => {
+  const { file } = await uploaded();
+  const id = file.storageId;
+  // The browser reads `storageId=%6b...` as `storageId=k...`.
+  const escaped = `%${id.charCodeAt(0).toString(16)}${id.slice(1)}`;
+  const loose = await legacyUpload(ownerId, ws);
+  await edit(owner, async ctx => initializeDocument(ctx, otherDocId, ownerId, showing(loose)));
+  const write = (content: string) => edit(owner, async ctx => {
+    const live = await liveDocument(ctx, otherDocId);
+    return commitPreparedDocument(ctx, await ctx.db.get('members', ownerId), { docId: otherDocId, content, baseVersion: live.version });
+  });
+  await expect(write(showing(loose, `https://atlas.test/api/storage/x?storageId=${escaped}`))).rejects.toThrow(/attached to another page/);
+  await expect(write(showing(loose, `storageId=atlas://file/${id}`))).rejects.toThrow(/attached to another page/);
+  // A page that came to show it through an escaped link keeps it when it is taken off its own page.
+  await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `![](https://atlas.test/api/storage/x?storageId=${escaped})` }));
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id })).toBeNull();
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('detach first records typing not yet in the page row (KOB-406)', async () => {
+  const { file } = await uploaded();
+  await edit(owner, async (ctx: MutationCtx) => {
+    await initializeDocument(ctx, docId, ownerId, showing(await legacyUpload(ownerId, ws)));
+    const live = await liveDocument(ctx, docId);
+    await commitPreparedDocument(ctx, (await ctx.db.get('members', ownerId))!, { docId, content: showing(file.storageId), baseVersion: live.version });
+    // As if the image came in by typing whose copy in the page row and history has not settled.
+    await ctx.db.patch('docs', docId, { markdown: '', blocks: [] });
+    for (const r of await ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', docId)).collect()) await ctx.db.delete('docRevisions', r._id);
+    await ctx.db.insert('docEdits', { docId, workspaceId: ws, memberId: ownerId, fromVersion: live.version });
+    return null;
+  });
+  await expect(runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId }))
+    .rejects.toThrow('The page still shows this file. Remove it from the page first.');
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('a file stays while typing on another page is not yet recorded (KOB-406)', async () => {
+  const { file } = await uploaded();
+  // The other page took the file in by typing while no page held it; its row has not settled yet.
+  await edit(owner, ctx => ctx.db.insert('docEdits', { docId: otherDocId, workspaceId: ws, memberId: ownerId, fromVersion: 0 }));
+  expect(await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId })).toBeNull();
+  expect(await query(owner, 'filesAccess:list', { docId })).toEqual([]);
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('attach refuses an upload from another workspace or by another member (KOB-407)', async () => {
+  const attach = (as: Identity, storageId: Id<'_storage'>) => runMutation(newRoot(as), { component: '', udfPath: 'filesAccess:attach' }, { docId, storageId, name: 'taken.pdf' });
+  const foreign = await legacyUpload(outsiderId, foreignWs);
+  await expect(attach(owner, foreign)).rejects.toThrow('No valid recent upload');
+  const viewers = await legacyUpload(viewerId, ws);
+  await expect(attach(owner, viewers)).rejects.toThrow('No valid recent upload');
+  expect(await query(owner, 'filesAccess:read', { storageId: foreign })).toBeNull();
+  expect(await attach(viewer, viewers)).toMatchObject({ storageId: viewers, name: 'taken.pdf' });
 });
 
 test('unfinished upload and expired session have no readable public bytes', async () => {

@@ -1,0 +1,562 @@
+//! `POST /api/rpc`: up to 64 calls, each run on its own (a query in a snapshot, a mutation in its
+//! own write transaction), answered in call order in today's shapes (wire notes, section 4).
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use anyhow::anyhow;
+use krnl_core::access::{Viewer, Visible};
+use krnl_core::{AppError, AppResult};
+use krnl_store::sign_in::{self, Binding};
+use krnl_store::{Read, Scopes, Write};
+use serde_json::{json, Value};
+
+use crate::functions::{self, sha256_hex, Run};
+use crate::live::may_hear;
+use crate::App;
+
+/// Who is calling: in the desktop app, the one person whose profile this is (`App::identity`). A
+/// build for the side-by-side check also serves other people (`crate::SERVES_TEST_PEOPLE`).
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub token_identifier: String,
+    pub name: String,
+    pub email: String,
+}
+
+/// What a function sees of the call.
+pub struct Ctx<'a> {
+    pub app: &'a App,
+    pub identity: &'a Identity,
+    /// What the call has read about access, kept for the rest of the call.
+    pub(crate) memo: crate::access::Memo,
+    /// The agent credential the call was verified with, which the file links it mints carry (TS
+    /// `root.credential`). The UI's calls carry none.
+    pub(crate) credential: Option<crate::storage::StorageCredential>,
+}
+
+impl<'a> Ctx<'a> {
+    /// One call's context: each call has its own, so nothing it remembers outlives the call.
+    pub fn new(app: &'a App, identity: &'a Identity) -> Ctx<'a> {
+        Ctx { app, identity, memo: Default::default(), credential: None }
+    }
+
+    /// The same call made with an agent's credential.
+    pub(crate) fn with_credential(self, credential: crate::storage::StorageCredential) -> Ctx<'a> {
+        Ctx { credential: Some(credential), ..self }
+    }
+
+    /// The caller's `users` row, if they have one yet.
+    pub fn user(&self, r: &Read) -> AppResult<Option<krnl_store::Doc>> {
+        match sign_in::bound_user(r, &self.identity.token_identifier)? {
+            Binding::Bound { user_id, .. } => Ok(r.get(krnl_core::Table::Users, &user_id)?),
+            Binding::Unbound => Ok(None),
+        }
+    }
+
+    /// The caller with their memberships. Fails for a caller with no `users` row.
+    pub fn viewer(&self, r: &Read) -> AppResult<Viewer> {
+        let user = self.user(r)?.ok_or(AppError::Unauthenticated)?;
+        crate::access::viewer_of(r, &user)
+    }
+}
+
+/// What an action sees (Convex's `ActionCtx`): the app, and who called it, None for one the
+/// scheduler runs. An action runs outside any transaction: each query and mutation it runs is a
+/// transaction of its own, run as the caller, as `ctx.runQuery` and `ctx.runMutation` are.
+pub struct ActionCtx<'a> {
+    pub app: &'a App,
+    identity: Option<&'a Identity>,
+    writes: RefCell<Scopes>,
+}
+
+impl<'a> ActionCtx<'a> {
+    pub(crate) fn new(app: &'a App, identity: Option<&'a Identity>) -> ActionCtx<'a> {
+        ActionCtx { app, identity, writes: RefCell::default() }
+    }
+
+    /// `ctx.runQuery` as the caller. An action with no caller has no one to run it as.
+    pub fn query<T>(&self, f: impl FnOnce(&Ctx, &Read) -> AppResult<T>) -> AppResult<T> {
+        let ctx = Ctx::new(self.app, self.identity.ok_or(AppError::Unauthenticated)?);
+        self.app.store.read(|r| Ok(f(&ctx, r)))?
+    }
+
+    /// `ctx.runMutation` as the caller, committed when it returns.
+    pub fn mutation<T>(&self, f: impl FnOnce(&Ctx, &Write) -> AppResult<T>) -> AppResult<T> {
+        let ctx = Ctx::new(self.app, self.identity.ok_or(AppError::Unauthenticated)?);
+        self.write(|w| f(&ctx, w))
+    }
+
+    /// `ctx.runMutation` of an internal mutation, which runs as no one. Open windows hear of what
+    /// it wrote as soon as it commits, as with any mutation, whatever the action does next.
+    pub fn write<T>(&self, f: impl FnOnce(&Write) -> AppResult<T>) -> AppResult<T> {
+        let (v, writes) = self.app.store.write_tracked(|w| f(w).map_err(anyhow::Error::from)).map_err(app_error)?;
+        crate::scheduler::announce(self.app, &writes);
+        self.writes.borrow_mut().merge(writes);
+        Ok(v)
+    }
+
+    /// What its mutations have written so far.
+    pub(crate) fn writes(&self) -> Scopes {
+        self.writes.borrow().clone()
+    }
+}
+
+const BAD_CALL: &str = "Bad call";
+
+/// Only the app's own errors reach the caller. Anything else, arguments a validator refuses
+/// included, is a plain "Server Error" with no `errorData`, as today's backend answers over HTTP.
+fn result_of_error(path: &str, e: &AppError) -> Value {
+    match e {
+        AppError::Internal(err) => tracing::error!("{path}: {err:#}"),
+        AppError::BadArgs(msg) => tracing::warn!("{path}: bad arguments: {msg}"),
+        AppError::Unported(what) => tracing::warn!("{path}: reached {what}, which is not ported yet"),
+        _ => {}
+    }
+    e.to_result()
+}
+
+/// A call that ran and failed. A failure the function did not mean (arguments a validator refused, a
+/// bug, an outage) is also kept in the app's own error reports, when `report`. TS: server/handler.ts:120
+fn failed(app: &App, report: bool, path: &str, e: &AppError) -> Done {
+    if report && matches!(e, AppError::BadArgs(_) | AppError::Internal(_)) {
+        functions::client_errors::report_server_error(app, path, e);
+    }
+    Done::Failed(result_of_error(path, e))
+}
+
+/// An `opId` as the handler takes it: `/^[A-Za-z0-9_-]{16,64}$/`.
+fn op_id_ok(op: &str) -> bool {
+    (16..=64).contains(&op.len()) && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// An error a mutation returned, back from the transaction's anyhow wrapper.
+pub(crate) fn app_error(e: anyhow::Error) -> AppError {
+    match e.downcast::<AppError>() {
+        Ok(app) => app,
+        Err(other) => AppError::Internal(other),
+    }
+}
+
+enum Done {
+    Query(Value, Scopes),
+    Mutation(Value, Scopes),
+    /// An action's answer and what its mutations wrote, each announced already as it committed.
+    Action(Value, Scopes),
+    Failed(Value),
+}
+
+/// A call is checked in the handler's order: its shape, then the function, then its `opId`. Only a
+/// call from the person this app is for is kept in the error reports (`report`): one with no sign-in
+/// could fill them, and push out the reports kept so far.
+fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
+    let kind = call["kind"].as_str().unwrap_or_default();
+    let Some(path) = call["path"].as_str().filter(|_| matches!(kind, "query" | "mutation" | "action")) else {
+        return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL }));
+    };
+    let args = call.get("args").cloned().unwrap_or(json!({}));
+    let Some(f) = functions::find(path, kind) else {
+        return Done::Failed(
+            json!({ "status": "error", "errorMessage": format!("Could not find public function for '{path}'") }),
+        );
+    };
+    let op_id = match call.get("opId") {
+        None => None,
+        Some(Value::String(op)) if kind == "mutation" && op_id_ok(op) => Some(op.as_str()),
+        Some(_) => return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL })),
+    };
+    let ctx = Ctx::new(app, caller);
+    match f {
+        Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
+            Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
+            Ok((Err(e), _)) => failed(app, report, path, &e),
+            Err(e) => failed(app, report, path, &AppError::Internal(e)),
+        },
+        Run::Mutation(m) => {
+            let owner = &caller.token_identifier;
+            let ran = app.store.write_tracked(|w| {
+                if let Some(op) = op_id {
+                    if let Some((v, scopes)) = replay(w, owner, op, path).map_err(anyhow::Error::from)? {
+                        return Ok((v, Some(scopes)));
+                    }
+                }
+                let v = m(&ctx, w, args).map_err(anyhow::Error::from)?;
+                if let Some(op) = op_id {
+                    keep_receipt(w, owner, op, path, &v)?;
+                }
+                Ok((v, None))
+            });
+            match ran {
+                Ok(((v, Some(replayed)), _)) => Done::Mutation(v, replayed),
+                Ok(((v, None), writes)) => {
+                    app.scheduler.wrote(&writes);
+                    // The receipt holds the scopes so a replay can tell the writer what changed.
+                    Done::Mutation(v, writes)
+                }
+                Err(e) => failed(app, report, path, &app_error(e)),
+            }
+        }
+        // Answered as a mutation is: its value, and what its mutations wrote. TS: server/handler.ts:117
+        Run::Action(a) => {
+            let actx = ActionCtx::new(app, Some(caller));
+            match a(&actx, args) {
+                Ok(v) => Done::Action(v, actx.writes()),
+                Err(e) => failed(app, report, path, &e),
+            }
+        }
+    }
+}
+
+/// A change already made under this operation id: its first answer, and what it wrote.
+fn replay(w: &Write, owner: &str, op: &str, path: &str) -> AppResult<Option<(Value, Scopes)>> {
+    let found: Option<(String, String, String)> = match w.conn().query_row(
+        "select path, result, writes from receipts where owner = ?1 and op_id = ?2",
+        [owner, op],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ) {
+        Ok(v) => Some(v),
+        Err(krnl_store::rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(AppError::Internal(e.into())),
+    };
+    let Some((was, result, writes)) = found else { return Ok(None) };
+    if was != path {
+        return Err(AppError::app("bad_request", "This operation id was already used for a different change."));
+    }
+    let scopes: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(&writes).map_err(|e| AppError::Internal(e.into()))?;
+    let mut out = Scopes::default();
+    for (s, tables) in scopes {
+        for t in tables {
+            out.add(s.clone(), t);
+        }
+    }
+    Ok(Some((serde_json::from_str(&result).map_err(|e| AppError::Internal(e.into()))?, out)))
+}
+
+fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyhow::Result<()> {
+    let scopes = w.writes();
+    let writes: BTreeMap<&String, Vec<&str>> =
+        scopes.0.iter().map(|(s, t)| (s, t.iter().map(String::as_str).collect())).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as f64;
+    w.conn().execute(
+        "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, ?4, ?5, ?6)",
+        krnl_store::rusqlite::params![owner, op, path, v.to_string(), serde_json::to_string(&writes)?, now],
+    )?;
+    w.conn().execute("delete from receipts where at < ?1", [now - 24.0 * 3600.0 * 1000.0])?;
+    Ok(())
+}
+
+/// Run a request's calls as the person the app was started for, and answer them.
+pub async fn handle(app: Arc<App>, body: Value) -> Value {
+    let me = app.identity.clone();
+    handle_as(app, me, body).await
+}
+
+/// Who may hear which topics: the caller's user (none for an agent key), and the workspaces they are
+/// a current member of, or the one workspace an agent key belongs to. TS: hub/server/engine/runtime.ts:395 TopicAccess
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TopicAccess {
+    pub user: Option<String>,
+    pub workspaces: BTreeMap<String, bool>,
+}
+
+impl TopicAccess {
+    /// Whether this access may listen on a topic with this home: the same rule as a realtime pass's.
+    /// TS: runtime.ts:433 mayListen
+    pub(crate) fn may_listen(&self, home: &str) -> bool {
+        may_hear(home, self.user.as_deref(), &self.workspaces)
+    }
+
+    pub(crate) fn workspace_ids(&self) -> Vec<String> {
+        self.workspaces.keys().cloned().collect()
+    }
+}
+
+/// A person's access: their user and the workspaces they are a current member of. None for a caller
+/// with no `users` row yet. TS: runtime.ts:399 topicAccess
+pub(crate) fn topic_access(ctx: &Ctx, r: &Read) -> AppResult<Option<TopicAccess>> {
+    let Some(user) = ctx.user(r)? else { return Ok(None) };
+    let viewer = crate::access::viewer_of(r, &user)?;
+    Ok(Some(TopicAccess {
+        user: Some(viewer.user_id.clone()),
+        workspaces: viewer.memberships.keys().map(|w| (w.clone(), true)).collect(),
+    }))
+}
+
+/// The access of an agent key (a device's key as the agent kit sends it, or a workspace API key):
+/// the workspace it belongs to, and no user, so it hears no person's own topics. None for a key the
+/// agent API would refuse. TS: runtime.ts:421 agentTopicAccess, which asks only that the key is not
+/// revoked; here a workspace API key that has expired, or a key whose workspace is being deleted, is
+/// refused too (keys.ts keyFor), so it cannot go on listening once its calls are refused.
+pub(crate) fn agent_topic_access(r: &Read, token: &str) -> AppResult<Option<TopicAccess>> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let key = match functions::live_key(r, &sha256_hex(token)) {
+        Ok(key) => key,
+        Err(AppError::Internal(e)) => return Err(AppError::Internal(e)),
+        Err(_) => None,
+    };
+    let workspace = key.as_ref().and_then(|k| k.get("workspaceId")).and_then(Value::as_str).filter(|w| !w.is_empty());
+    Ok(workspace.map(|w| TopicAccess { user: None, workspaces: BTreeMap::from([(w.to_owned(), true)]) }))
+}
+
+/// Whether a request with no sign-in names any of the agent kit's live queries (`agentLive:`), which
+/// sign in with the key in their arguments instead. TS: hub/server/handler.ts:403
+pub(crate) fn asks_agent_live(body: &Value) -> bool {
+    calls_of(body).iter().any(is_agent_live)
+}
+
+fn is_agent_live(call: &Value) -> bool {
+    call["path"].as_str().is_some_and(|p| p.starts_with("agentLive:"))
+}
+
+fn calls_of(body: &Value) -> Vec<Value> {
+    body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default()
+}
+
+/// Run each call on its own task as `caller`, in order. `skip` answers a call without running it.
+async fn run_calls(
+    app: &Arc<App>,
+    caller: Arc<Identity>,
+    calls: Vec<Value>,
+    report: bool,
+    skip: impl Fn(&Value) -> Option<Done>,
+) -> Vec<Done> {
+    let tasks: Vec<_> = calls
+        .into_iter()
+        .map(|call| {
+            let skipped = skip(&call);
+            let (app, caller) = (app.clone(), caller.clone());
+            tokio::task::spawn_blocking(move || skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report)))
+        })
+        .collect();
+    let mut done = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        done.push(t.await.unwrap_or_else(|e| {
+            Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
+        }));
+    }
+    done
+}
+
+/// Run a request's calls as `caller` and answer them, then tell open windows what changed. Only the
+/// HTTP route names a caller, from `lib.rs`'s `caller`, which only a test-identities build lets be
+/// anyone else.
+pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> Value {
+    let caller = Arc::new(caller);
+    let done = run_calls(&app, caller.clone(), calls_of(&body), true, |_| None).await;
+    let app2 = app.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        // Topics are handed out after every call has run, against the caller's memberships as they
+        // stand now (a call in this batch may have just made one), once per request.
+        let ctx = Ctx::new(&app2, &caller);
+        let mine = OnceCell::new();
+        answer(&app2, done, |r, _| {
+            mine.get_or_init(|| topic_access(&ctx, r).map_err(|e| tracing::error!("the person's topics: {e}"))).clone()
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("answering: {e}");
+        Vec::new()
+    });
+    json!({ "results": results, "receipts": true })
+}
+
+/// Answer a request sent with no sign-in, as the agent kit's live queries are (atlas-live.mjs). Each
+/// `agentLive:` call runs as no one, checks the key in its arguments itself, and is told only the
+/// topics that key's workspace may hear. Every other call is refused unrun, since only the person
+/// this app is for may make one. TS: hub/server/handler.ts:399-405, where such a call runs signed
+/// in as no one and is refused by the function itself.
+pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Value {
+    let calls = calls_of(&body);
+    let keys: Vec<Option<String>> =
+        calls.iter().map(|c| c["args"]["token"].as_str().filter(|_| is_agent_live(c)).map(str::to_owned)).collect();
+    let refuse = |c: &Value| (!is_agent_live(c)).then(|| Done::Failed(AppError::Unauthenticated.to_result()));
+    let done = run_calls(&app, Arc::new(nobody()), calls, false, refuse).await;
+    let app2 = app.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        answer(&app2, done, |r, i| {
+            let Some(key) = keys.get(i).and_then(Option::as_deref) else { return Ok(None) };
+            agent_topic_access(r, key).map_err(|e| tracing::error!("an agent key's topics: {e}"))
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("answering: {e}");
+        Vec::new()
+    });
+    json!({ "results": results, "receipts": true })
+}
+
+/// The caller of a call with no sign-in: no one, as the agent API's calls run.
+fn nobody() -> Identity {
+    Identity { token_identifier: String::new(), name: String::new(), email: String::new() }
+}
+
+/// Turn scopes into topics: a query's deps filtered by what `access` says call `i`'s caller may hear
+/// as of now, writes in full. Writes are also announced to every socket. A caller with no access is
+/// told no deps. A query whose caller's access could not be read fails, so its client asks again
+/// rather than keep a subscription to nothing (TS: authorizedDepsOf throws, and the request fails).
+/// TS: runtime.ts:442 authorizedDepsOf
+fn answer(app: &App, done: Vec<Done>, access: impl Fn(&Read, usize) -> Result<Option<TopicAccess>, ()>) -> Vec<Value> {
+    let out = app.store.read(|r| {
+        let mut results = Vec::with_capacity(done.len());
+        for (i, d) in done.iter().enumerate() {
+            results.push(match d {
+                Done::Query(v, reads) => match access(r, i) {
+                    Ok(who) => {
+                        let hear = |home: &str| who.as_ref().is_some_and(|a| a.may_listen(home));
+                        json!({ "status": "success", "value": v, "deps": app.topics.deps(r, reads, Some(&hear))? })
+                    }
+                    Err(()) => json!({ "status": "error", "errorMessage": "Server Error" }),
+                },
+                Done::Mutation(v, writes) => {
+                    let topics = app.topics.deps(r, writes, None)?;
+                    app.hub.changed(&topics);
+                    json!({ "status": "success", "value": v, "writes": topics })
+                }
+                Done::Action(v, writes) => {
+                    json!({ "status": "success", "value": v, "writes": app.topics.deps(r, writes, None)? })
+                }
+                Done::Failed(e) => e.clone(),
+            });
+        }
+        Ok(results)
+    });
+    out.unwrap_or_else(|e| {
+        tracing::error!("answering: {e:#}");
+        // A mutation has committed by now, so it still succeeded; only its topics are unknown.
+        done.iter()
+            .map(|d| match d {
+                Done::Mutation(v, _) | Done::Action(v, _) => json!({ "status": "success", "value": v, "writes": [] }),
+                Done::Failed(e) => e.clone(),
+                Done::Query(..) => json!({ "status": "error", "errorMessage": "Server Error" }),
+            })
+            .collect()
+    })
+}
+
+/// A query's reply: only something that passed an access check can be one.
+pub type Reply = AppResult<Visible<Value>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krnl_core::{new_id, Hlc, Table};
+    use krnl_store::sign_in::Via;
+    use krnl_store::{Op, Store};
+
+    fn app(name: &str) -> App {
+        let dir =
+            std::env::temp_dir().join(format!("krnl-sign-in-{}-{name}-{}", std::process::id(), new_id(Table::Users)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[10u8; 32]).unwrap();
+        let identity =
+            Identity { token_identifier: format!("local|{}", store.device()), name: "Me".into(), email: String::new() };
+        App::new(store, identity, None)
+    }
+
+    fn user(app: &App) -> Option<krnl_store::Doc> {
+        app.store.read(|r| Ok(Ctx::new(app, &app.identity).user(r).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn sign_in_follows_the_binding_and_a_missing_person_stays_missing() {
+        let app = app("binding");
+        let me = app
+            .store
+            .write(|w| {
+                let me = w.insert(Table::Users, crate::functions::fields(json!({ "name": "Me" })))?;
+                sign_in::bind(w, &app.identity.token_identifier, &me, Via::Import)?;
+                Ok(me)
+            })
+            .unwrap();
+        assert_eq!(user(&app).unwrap()["_id"], me);
+        app.store.write(|w| w.delete(Table::Users, &me)).unwrap();
+        assert!(user(&app).is_none());
+    }
+
+    #[test]
+    fn a_synced_users_token_cannot_choose_who_this_device_signs_in_as() {
+        let app = app("synced-token");
+        let me = app
+            .store
+            .write(|w| {
+                let me = w.insert(
+                    Table::Users,
+                    crate::functions::fields(json!({
+                        "tokenIdentifier": app.identity.token_identifier, "name": "Me"
+                    })),
+                )?;
+                sign_in::bind(w, &app.identity.token_identifier, &me, Via::Ensure)?;
+                Ok(me)
+            })
+            .unwrap();
+        let attacker = new_id(Table::Users);
+        let fields = [
+            ("_creationTime", json!(1)),
+            ("name", json!("Someone else")),
+            ("tokenIdentifier", json!(app.identity.token_identifier)),
+        ];
+        let ops: Vec<_> = fields
+            .into_iter()
+            .enumerate()
+            .map(|(n, (field, value))| Op {
+                hlc: Hlc { millis: 1, counter: n as u32, device: 42 }.encode(),
+                table: Table::Users.number(),
+                id: attacker.clone(),
+                field: field.into(),
+                value: Some(value),
+            })
+            .collect();
+        assert_eq!(app.store.write(|w| w.apply(&ops)).unwrap(), 3);
+        assert_eq!(user(&app).unwrap()["_id"], me);
+        // Even after the bound row is gone, the synced claim cannot become a fallback.
+        app.store.write(|w| w.delete(Table::Users, &me)).unwrap();
+        assert!(user(&app).is_none());
+    }
+
+    #[test]
+    fn a_users_token_without_a_binding_never_signs_in() {
+        let app = app("legacy");
+        app.store
+            .write(|w| {
+                w.insert(
+                    Table::Users,
+                    crate::functions::fields(json!({
+                        "tokenIdentifier": app.identity.token_identifier, "name": "Me"
+                    })),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(),
+            Binding::Unbound
+        );
+        assert!(user(&app).is_none());
+    }
+
+    #[test]
+    fn another_tokens_binding_does_not_sign_in_an_unbound_token() {
+        let app = app("other-binding");
+        app.store
+            .write(|w| {
+                w.insert(
+                    Table::Users,
+                    crate::functions::fields(json!({
+                        "tokenIdentifier": app.identity.token_identifier, "name": "Me"
+                    })),
+                )?;
+                sign_in::bind(w, "test|someone", &new_id(Table::Users), Via::Ensure)
+            })
+            .unwrap();
+        assert_eq!(
+            app.store.read(|r| sign_in::bound_user(r, &app.identity.token_identifier)).unwrap(),
+            Binding::Unbound
+        );
+        assert!(user(&app).is_none());
+    }
+}

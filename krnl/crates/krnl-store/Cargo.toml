@@ -1,0 +1,19 @@
+[package]
+name = "krnl-store"
+description = "KRNL OS's local database: SQLite encrypted with SQLCipher, typed tables, snapshot reads and one writer."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+krnl-core.workspace = true
+anyhow.workspace = true
+# `functions`: the search indexes' triggers call a function of the store's (search.rs).
+rusqlite = { workspace = true, features = ["functions"] }
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+rand.workspace = true
+tracing.workspace = true
+

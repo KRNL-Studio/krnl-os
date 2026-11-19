@@ -1,0 +1,779 @@
+//! The canvas's operations, inverses and replay. TS: hub/convex/lib/boardOps.ts.
+//! Objects keep insertion order here because a rebuilt board is saved as JSON text.
+
+use super::agent_api::args::js_number_json;
+use super::js::{js_len, truthy};
+use super::text_merge::merge_text;
+use krnl_core::{AppError, AppResult};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
+use std::fmt;
+
+pub const MAX_BOARD: usize = 900_000;
+pub const MAX_OP: usize = 200_000;
+pub const MAX_REPLAY_CHARS: usize = 5_000_000;
+pub const BOARD_OP_TYPES: &[&str] = &[
+    "setChrome",
+    "moveCards",
+    "moveCard",
+    "resizeCard",
+    "addComponent",
+    "removeComponent",
+    "placeComponent",
+    "moveComponent",
+    "patchComponent",
+    "createCard",
+    "deleteCard",
+    "createArrow",
+    "deleteArrow",
+    "setTheme",
+    "setBoard",
+    "setFrame",
+    "noop",
+];
+
+// JSON objects cannot use serde_json's sorted map: their own key order survives replay.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Undefined,
+    Function,
+    Scalar(Value),
+    Array(Vec<Node>),
+    Object(Vec<(String, Node)>),
+}
+const NULL: Node = Node::Scalar(Value::Null);
+const UNDEFINED: Node = Node::Undefined;
+const FUNCTION: Node = Node::Function;
+static PROTOTYPE: Node = Node::Object(Vec::new());
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Node;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Node, E> {
+                Ok(NULL)
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Node, E> {
+                Ok(Node::Scalar(v.into()))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Node, E> {
+                Ok(Node::Scalar(v.into()))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Node, E> {
+                Ok(Node::Scalar(v.into()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Node, E> {
+                Ok(Node::Scalar(Value::from(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Node, E> {
+                Ok(Node::text(v))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
+                let mut out = vec![];
+                while let Some(v) = a.next_element()? {
+                    out.push(v);
+                }
+                Ok(Node::Array(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
+                let mut out = Node::object();
+                while let Some((k, v)) = a.next_entry::<String, Node>()? {
+                    out.set(&k, v);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+impl Node {
+    pub fn parse(s: &str) -> Result<Self, serde_json::Error> {
+        let mut de = serde_json::Deserializer::from_str(s);
+        de.disable_recursion_limit();
+        let value = Self::deserialize(&mut de)?;
+        de.end()?;
+        Ok(value)
+    }
+    pub(crate) fn object() -> Self {
+        Self::Object(vec![])
+    }
+    pub(crate) fn text(s: &str) -> Self {
+        Self::Scalar(Value::String(s.into()))
+    }
+    pub(crate) fn num(n: usize) -> Self {
+        Self::Scalar(Value::from(n))
+    }
+    pub(crate) fn get(&self, k: &str) -> &Node {
+        if let Some((_, v)) = self.entries().iter().find(|(key, _)| key == k) {
+            return v;
+        }
+        // JSON objects inherit these properties even though assignments use own properties.
+        if self.obj() {
+            match k {
+                "__proto__" => return &PROTOTYPE,
+                "constructor"
+                | "toString"
+                | "toLocaleString"
+                | "valueOf"
+                | "hasOwnProperty"
+                | "isPrototypeOf"
+                | "propertyIsEnumerable"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__" => return &FUNCTION,
+                _ => {}
+            }
+        }
+        &UNDEFINED
+    }
+    pub(crate) fn has(&self, k: &str) -> bool {
+        self.entries().iter().any(|(key, _)| key == k)
+    }
+    pub(crate) fn entries(&self) -> &[(String, Node)] {
+        match self {
+            Self::Object(o) => o,
+            _ => &[],
+        }
+    }
+    pub(crate) fn arr(&self) -> &[Node] {
+        match self {
+            Self::Array(a) => a,
+            _ => &[],
+        }
+    }
+    pub(crate) fn array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+    fn index_key(k: &str) -> (u8, u32) {
+        k.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == k).map_or((1, 0), |n| (0, n))
+    }
+    pub(crate) fn obj(&self) -> bool {
+        matches!(self, Self::Object(_))
+    }
+    pub(crate) fn str(&self) -> Option<&str> {
+        match self {
+            Self::Scalar(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+    pub(crate) fn yes(&self) -> bool {
+        match self {
+            Self::Undefined => false,
+            Self::Scalar(v) => truthy(Some(v)),
+            _ => true,
+        }
+    }
+    pub(crate) fn set(&mut self, k: &str, v: Node) {
+        if let Self::Object(o) = self {
+            if let Some((_, old)) = o.iter_mut().find(|(key, _)| key == k) {
+                *old = v;
+            } else {
+                o.push((k.into(), v));
+                o.sort_by_key(|(k, _)| Self::index_key(k));
+            }
+        }
+    }
+    fn drop(&mut self, k: &str) {
+        if let Self::Object(o) = self {
+            o.retain(|(key, _)| key != k);
+        }
+    }
+    fn at_mut(&mut self, path: &[String]) -> &mut Node {
+        if path.is_empty() {
+            return self;
+        }
+        let next = match self {
+            Self::Object(o) => &mut o.iter_mut().find(|(k, _)| k == &path[0]).unwrap().1,
+            Self::Array(a) => &mut a[path[0].parse::<usize>().unwrap()],
+            _ => unreachable!(),
+        };
+        next.at_mut(&path[1..])
+    }
+    pub(crate) fn at(&self, path: &[String]) -> &Node {
+        if path.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Object(_) => self.get(&path[0]).at(&path[1..]),
+            Self::Array(a) => a[path[0].parse::<usize>().unwrap()].at(&path[1..]),
+            _ => &UNDEFINED,
+        }
+    }
+    fn list_mut(&mut self) -> &mut Vec<Node> {
+        match self {
+            Self::Array(a) => a,
+            _ => unreachable!(),
+        }
+    }
+    pub fn json(&self) -> String {
+        match self {
+            Self::Undefined | Self::Function => "null".into(),
+            Self::Scalar(Value::Number(n)) => js_number_json(n.as_f64().unwrap()),
+            Self::Scalar(v) => v.to_string(),
+            Self::Array(a) => format!("[{}]", a.iter().map(Node::json).collect::<Vec<_>>().join(",")),
+            Self::Object(o) => {
+                let mut keys: Vec<_> =
+                    o.iter().filter(|(_, v)| !matches!(v, Self::Undefined | Self::Function)).collect();
+                keys.sort_by_key(|(k, _)| {
+                    k.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == *k).map_or((1, 0), |n| (0, n))
+                });
+                format!(
+                    "{{{}}}",
+                    keys.iter()
+                        .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), v.json()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
+        }
+    }
+}
+fn obj(fields: &[(&str, Node)]) -> Node {
+    Node::Object(fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+}
+fn inverse(t: &str, fields: &[(&str, Node)]) -> Node {
+    let mut o = obj(&[("type", Node::text(t))]);
+    for (k, v) in fields {
+        o.set(k, v.clone());
+    }
+    o
+}
+fn copy(target: &mut Node, k: &str, source: &Node, from: &str) {
+    target.set(k, source.get(from).clone());
+}
+fn nullish(x: &Node) -> bool {
+    matches!(x, Node::Undefined | Node::Scalar(Value::Null))
+}
+pub(crate) fn strict_eq(a: &Node, b: &Node) -> bool {
+    match (a, b) {
+        (Node::Undefined, Node::Undefined) => true,
+        (Node::Scalar(Value::Number(a)), Node::Scalar(Value::Number(b))) => a.as_f64() == b.as_f64(),
+        (Node::Scalar(a), Node::Scalar(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn spread(x: &Node) -> Node {
+    let mut o = Node::object();
+    assign(&mut o, x);
+    o
+}
+fn assign(target: &mut Node, patch: &Node) {
+    match patch {
+        Node::Object(o) => {
+            for (k, v) in o {
+                target.set(k, v.clone());
+            }
+        }
+        Node::Array(a) => {
+            for (i, v) in a.iter().enumerate() {
+                target.set(&i.to_string(), v.clone());
+            }
+        }
+        Node::Scalar(Value::String(s)) => {
+            for (i, c) in s.chars().enumerate() {
+                target.set(&i.to_string(), Node::text(&c.to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+fn unset(op: &Node) -> Vec<String> {
+    op.get("unset").arr().iter().filter_map(|v| v.str().map(str::to_owned)).collect()
+}
+fn keys(op: &Node) -> Vec<String> {
+    op.get("patch").entries().iter().map(|(k, _)| k.clone()).chain(unset(op)).collect()
+}
+fn drop_keys(target: &mut Node, keys: &[String]) {
+    for k in keys {
+        target.drop(k);
+    }
+}
+fn patch_inverse(t: &str, fields: &[(&str, Node)], mut before: Node, mut gone: Vec<String>) -> Node {
+    for (k, v) in before.entries().to_vec() {
+        if matches!(v, Node::Undefined) {
+            before.drop(&k);
+            gone.push(k);
+        }
+    }
+    let mut out = inverse(t, fields);
+    out.set("patch", before);
+    let mut unique = vec![];
+    for k in gone {
+        if !unique.contains(&k) {
+            unique.push(k);
+        }
+    }
+    if !unique.is_empty() {
+        out.set("unset", Node::Array(unique.iter().map(|k| Node::text(k)).collect()));
+    }
+    out
+}
+fn bad(s: &str) -> AppError {
+    AppError::app("bad_request", s)
+}
+fn deep() -> AppError {
+    bad("Board nesting is too deep")
+}
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub path: Vec<String>,
+    pub parent: Option<Vec<String>>,
+}
+// TS: hub/convex/lib/boardOps.ts:41 (findCard)
+pub fn find_card(board: &Node, id: &Node) -> AppResult<Option<Found>> {
+    fn walk(
+        b: &Node,
+        id: &Node,
+        path: Vec<String>,
+        parent: Option<Vec<String>>,
+        depth: usize,
+    ) -> AppResult<Option<Found>> {
+        if depth > 100 {
+            return Err(deep());
+        }
+        for (i, c) in b.at(&path).arr().iter().enumerate() {
+            if !c.obj() {
+                continue;
+            }
+            let mut p = path.clone();
+            p.push(i.to_string());
+            if strict_eq(c.get("id"), id) {
+                return Ok(Some(Found { path: p, parent }));
+            }
+            let mut kids = p.clone();
+            kids.push("children".into());
+            if let Some(f) = walk(b, id, kids, Some(p), depth + 1)? {
+                return Ok(Some(f));
+            }
+        }
+        Ok(None)
+    }
+    walk(board, id, vec!["cards".into()], None, 0)
+}
+fn card_of(board: &Node, id: &Node) -> AppResult<Option<Found>> {
+    if id.yes() {
+        find_card(board, id)
+    } else {
+        Ok(None)
+    }
+}
+// TS: hub/convex/lib/boardOps.ts:62 (findPart)
+pub(crate) fn find_part(card: &Node, id: &Node) -> AppResult<Option<Vec<String>>> {
+    fn walk(c: &Node, id: &Node, path: Vec<String>, depth: usize) -> AppResult<Option<Vec<String>>> {
+        if depth > 100 {
+            return Err(deep());
+        }
+        for (i, x) in c.at(&path).arr().iter().enumerate() {
+            if !x.obj() {
+                continue;
+            }
+            let mut p = path.clone();
+            p.push(i.to_string());
+            if strict_eq(x.get("id"), id) {
+                return Ok(Some(p));
+            }
+            if x.get("children").array() {
+                p.push("children".into());
+                if let Some(p) = walk(c, id, p, depth + 1)? {
+                    return Ok(Some(p));
+                }
+            }
+        }
+        Ok(None)
+    }
+    walk(card, id, vec!["components".into()], 0)
+}
+fn owner(card: &Node, p: &[String]) -> Node {
+    if p.len() > 2 {
+        let id = card.at(&p[..p.len() - 2]).get("id");
+        if nullish(id) {
+            NULL
+        } else {
+            id.clone()
+        }
+    } else {
+        NULL
+    }
+}
+fn number(x: &Node) -> f64 {
+    if matches!(x, Node::Undefined) {
+        return f64::NAN;
+    }
+    super::agent_api::args::js_to_number(Some(&serde_json::from_str::<Value>(&x.json()).unwrap_or(Value::Null)))
+}
+fn at(x: &Node, len: usize, absent_end: bool) -> usize {
+    if nullish(x) && absent_end {
+        return len;
+    }
+    let n = number(x);
+    if n.is_nan() {
+        0
+    } else {
+        n.max(0.0).min(len as f64).trunc() as usize
+    }
+}
+fn splice_at(x: &Node, len: usize) -> usize {
+    let n = number(x);
+    if n < 0.0 {
+        (len as f64 + n.trunc()).max(0.0) as usize
+    } else {
+        at(x, len, false)
+    }
+}
+fn target_parts(card: &mut Node, parent: &Node) -> AppResult<Vec<String>> {
+    if parent.yes() {
+        if let Some(mut p) = find_part(card, parent)? {
+            let cmp = card.at_mut(&p);
+            if !cmp.get("children").array() {
+                cmp.set("children", Node::Array(vec![]));
+            }
+            p.push("children".into());
+            return Ok(p);
+        }
+    }
+    Ok(vec!["components".into()])
+}
+// TS: hub/convex/lib/boardOps.ts:324 (applyBoardOp)
+pub fn apply_board_op(board: &mut Node, op: &Node) -> AppResult<Option<Node>> {
+    let t = op.get("type").str().unwrap_or("");
+    if !BOARD_OP_TYPES.contains(&t) {
+        return Err(bad("Unsupported board change; save a board snapshot first"));
+    }
+    let noop = || Some(inverse("noop", &[]));
+    let cid = op.get("cardId");
+    match t {
+        "noop" => Ok(noop()),
+        "setChrome" => {
+            let Some(f) = card_of(board, cid)? else { return Ok(None) };
+            let card = board.at_mut(&f.path);
+            if !card.get("chrome").obj() {
+                return Ok(None);
+            }
+            let before = card.get("chrome").clone();
+            let gone = keys(op).into_iter().filter(|k| !before.has(k)).collect();
+            let mut chrome = before.clone();
+            assign(&mut chrome, op.get("patch"));
+            drop_keys(&mut chrome, &unset(op));
+            card.set("chrome", chrome);
+            Ok(Some(patch_inverse(t, &[("cardId", cid.clone())], before, gone)))
+        }
+        "moveCard" | "resizeCard" => {
+            let Some(f) = card_of(board, cid)? else { return Ok(None) };
+            let card = board.at_mut(&f.path);
+            let mut inv = inverse(t, &[("cardId", cid.clone())]);
+            for k in if t == "moveCard" { ["x", "y"] } else { ["width", "height"] } {
+                if t == "resizeCard" {
+                    inv.set(k, spread(card.get(k)));
+                    if op.get(k).yes() {
+                        card.set(k, spread(op.get(k)));
+                    }
+                } else {
+                    copy(&mut inv, k, card, k);
+                    copy(card, k, op, k);
+                }
+            }
+            Ok(Some(inv))
+        }
+        "moveCards" => {
+            let moves = op.get("moves");
+            if !moves.array() || !moves.arr().iter().all(Node::obj) {
+                return Ok(None);
+            }
+            let mut before = vec![];
+            for m in moves.arr() {
+                if let Some(f) = card_of(board, m.get("cardId"))? {
+                    let c = board.at(&f.path);
+                    let mut b = obj(&[("cardId", m.get("cardId").clone())]);
+                    for k in ["x", "y"] {
+                        copy(&mut b, k, c, k);
+                    }
+                    before.push(b);
+                }
+            }
+            for m in moves.arr() {
+                if let Some(f) = card_of(board, m.get("cardId"))? {
+                    for k in ["x", "y"] {
+                        copy(board.at_mut(&f.path), k, m, k);
+                    }
+                }
+            }
+            Ok(Some(inverse(t, &[("moves", Node::Array(before))])))
+        }
+        "addComponent" | "removeComponent" | "placeComponent" | "moveComponent" | "patchComponent" => {
+            let Some(f) = card_of(board, cid)? else { return Ok(noop()) };
+            let card = board.at_mut(&f.path);
+            if t == "addComponent" {
+                if !op.get("component").obj() || !card.get("components").array() {
+                    return Ok(None);
+                }
+                let p = target_parts(card, op.get("parentCmpId"))?;
+                let parts = card.at_mut(&p).list_mut();
+                let i = if nullish(op.get("index")) { parts.len() } else { splice_at(op.get("index"), parts.len()) };
+                parts.insert(i, op.get("component").clone());
+                let mut inv = inverse("removeComponent", &[("cardId", cid.clone())]);
+                copy(&mut inv, "cmpId", op.get("component"), "id");
+                return Ok(Some(inv));
+            }
+            let Some(p) = find_part(card, op.get("cmpId"))? else { return Ok(noop()) };
+            if t == "patchComponent" {
+                let cmp = card.at_mut(&p);
+                let mut before = Node::object();
+                let gone = vec![];
+                for k in keys(op) {
+                    before.set(&k, cmp.get(&k).clone());
+                }
+                let mut wrote = Node::object();
+                for (k, v) in op.get("patch").entries() {
+                    let from = op.get("base").get(k);
+                    let now = cmp.get(k);
+                    let next = match (v.str(), from.str(), now.str()) {
+                        (Some(v), Some(base), Some(now)) => Node::text(&merge_text(base, now, v)),
+                        _ => v.clone(),
+                    };
+                    cmp.set(k, next);
+                    if v.str().is_some() && from.str().is_some() && before.get(k).str().is_some() {
+                        wrote.set(k, cmp.get(k).clone());
+                    }
+                }
+                drop_keys(cmp, &unset(op));
+                let mut inv =
+                    patch_inverse(t, &[("cardId", cid.clone()), ("cmpId", op.get("cmpId").clone())], before, gone);
+                if !wrote.entries().is_empty() {
+                    inv.set("base", wrote);
+                }
+                return Ok(Some(inv));
+            }
+            let i = p.last().unwrap().parse::<usize>().unwrap();
+            let parent = owner(card, &p);
+            let list = &p[..p.len() - 1];
+            let to = at(op.get("to"), card.at(list).arr().len().saturating_sub(1), false);
+            let cmp = card.at_mut(list).list_mut().remove(i);
+            if t == "removeComponent" {
+                return Ok(Some(inverse(
+                    "addComponent",
+                    &[("cardId", cid.clone()), ("parentCmpId", parent), ("index", Node::num(i)), ("component", cmp)],
+                )));
+            }
+            if t == "moveComponent" {
+                card.at_mut(list).list_mut().insert(to, cmp);
+                return Ok(Some(inverse(
+                    t,
+                    &[("cardId", cid.clone()), ("cmpId", op.get("cmpId").clone()), ("to", Node::num(i))],
+                )));
+            }
+            let target = target_parts(card, op.get("parentCmpId"))?;
+            let parts = card.at_mut(&target).list_mut();
+            let to = at(op.get("index"), parts.len(), false);
+            parts.insert(to, cmp);
+            Ok(Some(inverse(
+                t,
+                &[
+                    ("cardId", cid.clone()),
+                    ("cmpId", op.get("cmpId").clone()),
+                    ("parentCmpId", parent),
+                    ("index", Node::num(i)),
+                ],
+            )))
+        }
+        "createCard" => {
+            let p = if op.get("parentId").yes() {
+                match card_of(board, op.get("parentId"))? {
+                    Some(mut f) => {
+                        f.path.push("children".into());
+                        f.path
+                    }
+                    None => return Ok(noop()),
+                }
+            } else {
+                vec!["cards".into()]
+            };
+            if !board.at(&p).array() {
+                return Ok(noop());
+            }
+            if !op.get("card").obj() {
+                return Ok(None);
+            }
+            let cards = board.at_mut(&p).list_mut();
+            let i = at(op.get("index"), cards.len(), true);
+            cards.insert(i, op.get("card").clone());
+            if !op.get("arrows").arr().is_empty() {
+                if !board.get("arrows").array() {
+                    board.set("arrows", Node::Array(vec![]));
+                }
+                let arrows = board.at_mut(&["arrows".into()]).list_mut();
+                for entry in op.get("arrows").arr() {
+                    if entry.obj() && entry.get("arrow").yes() {
+                        let i = at(entry.get("index"), arrows.len(), false);
+                        arrows.insert(i, entry.get("arrow").clone());
+                    } else {
+                        arrows.push(entry.clone());
+                    }
+                }
+            }
+            let mut inv = inverse("deleteCard", &[]);
+            copy(&mut inv, "cardId", op.get("card"), "id");
+            Ok(Some(inv))
+        }
+        "deleteCard" => {
+            let Some(f) = find_card(board, cid)? else { return Ok(noop()) };
+            let i = f.path.last().unwrap().parse::<usize>().unwrap();
+            let parent = f.parent.as_ref().map_or(NULL, |p| {
+                let id = board.at(p).get("id");
+                if nullish(id) {
+                    NULL
+                } else {
+                    id.clone()
+                }
+            });
+            let gone = board.at_mut(&f.path[..f.path.len() - 1]).list_mut().remove(i);
+            let mut arrows = board.get("arrows").arr().to_vec();
+            let mut orphaned = vec![];
+            for i in (0..arrows.len()).rev() {
+                if ["from", "to"].iter().any(|k| strict_eq(arrows[i].get(k).get("cardId"), cid)) {
+                    orphaned.insert(0, obj(&[("index", Node::num(i)), ("arrow", arrows.remove(i))]));
+                }
+            }
+            board.set("arrows", Node::Array(arrows));
+            Ok(Some(inverse(
+                "createCard",
+                &[("parentId", parent), ("index", Node::num(i)), ("card", gone), ("arrows", Node::Array(orphaned))],
+            )))
+        }
+        "createArrow" => {
+            if !board.get("arrows").array() {
+                board.set("arrows", Node::Array(vec![]));
+            }
+            if !op.get("arrow").obj() {
+                return Ok(None);
+            }
+            let arrows = board.at_mut(&["arrows".into()]).list_mut();
+            let i = at(op.get("index"), arrows.len(), true);
+            arrows.insert(i, op.get("arrow").clone());
+            let mut inv = inverse("deleteArrow", &[]);
+            copy(&mut inv, "arrowId", op.get("arrow"), "id");
+            Ok(Some(inv))
+        }
+        "deleteArrow" => {
+            let Some(i) =
+                board.get("arrows").arr().iter().position(|a| a.obj() && strict_eq(a.get("id"), op.get("arrowId")))
+            else {
+                return Ok(noop());
+            };
+            let gone = board.at_mut(&["arrows".into()]).list_mut().remove(i);
+            Ok(Some(inverse("createArrow", &[("index", Node::num(i)), ("arrow", gone)])))
+        }
+        "setTheme" => {
+            let mut inv = inverse(t, &[]);
+            copy(&mut inv, "theme", board, "theme");
+            copy(board, "theme", op, "theme");
+            Ok(Some(inv))
+        }
+        "setBoard" => {
+            let mut before = Node::object();
+            let gone = vec![];
+            for k in keys(op) {
+                before.set(&k, board.get(&k).clone());
+            }
+            assign(board, op.get("patch"));
+            drop_keys(board, &unset(op));
+            Ok(Some(patch_inverse(t, &[], before, gone)))
+        }
+        "setFrame" => {
+            if op.get("frameId").str().is_none() || (!nullish(op.get("frame")) && !op.get("frame").obj()) {
+                return Ok(None);
+            }
+            let mut frames = board.get("frames").arr().to_vec();
+            let i = frames.iter().position(|f| f.obj() && strict_eq(f.get("id"), op.get("frameId")));
+            let before = i.map(|i| frames.remove(i));
+            if op.get("frame").yes() {
+                let index = if nullish(op.get("index")) {
+                    i.unwrap_or(frames.len())
+                } else {
+                    at(op.get("index"), frames.len(), true)
+                };
+                let mut f = spread(op.get("frame"));
+                f.set("id", op.get("frameId").clone());
+                frames.insert(index, f);
+            }
+            board.set("frames", Node::Array(frames));
+            let mut inv = inverse(t, &[("frameId", op.get("frameId").clone())]);
+            if let Some(f) = before {
+                inv.set("frame", f);
+                inv.set("index", Node::num(i.unwrap()));
+            }
+            Ok(Some(inv))
+        }
+        _ => unreachable!(),
+    }
+}
+// TS: hub/convex/lib/boardOps.ts:339 (safeIds)
+pub fn safe_ids(x: &mut Node, depth: usize) -> AppResult<()> {
+    if depth > 200 {
+        return Err(deep());
+    }
+    match x {
+        Node::Array(a) => {
+            for v in a {
+                safe_ids(v, depth + 1)?;
+            }
+        }
+        Node::Object(o) => {
+            for (k, v) in o {
+                if let Some(s) = v.str() {
+                    if (k == "id" || k.ends_with("Id"))
+                        && !((1..=64).contains(&s.len())
+                            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
+                    {
+                        let safe: String = s
+                            .encode_utf16()
+                            .map(|c| {
+                                if c < 128 && ((c as u8).is_ascii_alphanumeric() || c == 95 || c == 45) {
+                                    char::from_u32(c as u32).unwrap()
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .take(64)
+                            .collect();
+                        *v = Node::text(if safe.is_empty() { "_" } else { &safe });
+                    }
+                } else if v.obj() || v.array() {
+                    safe_ids(v, depth + 1)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+// TS: hub/convex/lib/boardOps.ts:355 (replayBoard)
+pub fn replay_board(snapshot: &str, operations: &[String]) -> AppResult<Node> {
+    if js_len(snapshot) + operations.iter().map(|s| js_len(s)).sum::<usize>() > MAX_REPLAY_CHARS {
+        return Err(bad("Board changes are too large to read; open the board in KRNL OS to save it first"));
+    }
+    let mut b = Node::parse(snapshot).map_err(|_| bad("Invalid board snapshot"))?;
+    if !b.obj() || (b.has("cards") && !b.get("cards").array()) {
+        return Err(bad("Invalid board content"));
+    }
+    if !b.get("cards").array() {
+        b.set("cards", Node::Array(vec![]));
+    }
+    safe_ids(&mut b, 0)?;
+    for encoded in operations {
+        let mut op = Node::parse(encoded).map_err(|_| bad("Invalid board change"))?;
+        if !op.obj() {
+            return Err(bad("Invalid board change"));
+        }
+        safe_ids(&mut op, 0)?;
+        apply_board_op(&mut b, &op)?;
+    }
+    Ok(b)
+}
+
+#[cfg(test)]
+mod tests;

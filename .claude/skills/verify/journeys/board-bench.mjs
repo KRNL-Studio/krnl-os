@@ -61,8 +61,10 @@ const pct = (xs, p) => {
   const s = [...xs].sort((a, b) => a - b);
   return Math.round(s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] * 10) / 10;
 };
+// Wheel input can add frames between screen refreshes, so `fps` can read over 60: judge it beside `over16` and `worst`.
 const frameStats = (intervals) => ({
   frames: intervals.length,
+  fps: intervals.length ? Math.round((intervals.length / intervals.reduce((a, b) => a + b, 0)) * 10000) / 10 : null,
   over16: intervals.length ? Math.round((intervals.filter((d) => d > 16.7 * 1.5).length / intervals.length) * 1000) / 10 : null,
   over50: intervals.filter((d) => d > 50).length,
   worst: Math.round(Math.max(0, ...intervals)),

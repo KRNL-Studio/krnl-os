@@ -1,0 +1,161 @@
+//! `POST /api/pair { code, device, found }`: a device trades the one-time code from Agents → Connect a
+//! device for its key, with no sign-in. The route reads the body and answers; the pairing itself is
+//! keys.rs's `redeem_pairing`, charged to the caller's network address. TS: hub/convex/http.ts:164
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Extension, Router};
+use serde_json::{json, Map, Value};
+
+use crate::functions::js::{js_len, js_slice};
+use crate::functions::keys::redeem_pairing;
+use crate::rpc::{Ctx, Identity};
+use crate::App;
+
+pub(crate) fn router() -> Router<Arc<App>> {
+    // Today's server answers any other method on the route as a path it does not have, and takes the
+    // path with a trailing slash as the same route. TS: hub/server/handler.ts:247
+    let not_found = || async { reply(404, &json!({ "error": "not_found" })) };
+    Router::new().route("/api/pair", post(pair).fallback(not_found)).route("/api/pair/", post(pair).fallback(not_found))
+}
+
+fn reply(status: u16, body: &Value) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, [(header::CONTENT_TYPE, "application/json")], krnl_mcp::js_text(body)).into_response()
+}
+
+fn error(status: u16, code: &str, message: &str) -> Response {
+    reply(status, &json!({ "error": { "code": code, "message": message } }))
+}
+
+/// The address a request's per-client limit is keyed by. The core is reached on this machine only,
+/// with nothing in front of it, so only the socket address counts and forwarded headers are
+/// whatever the caller typed. TS: hub/server/clientAddress.ts:24 (not on Vercel)
+fn client_address(peer: Option<SocketAddr>) -> Option<String> {
+    let address = peer?.ip().to_string();
+    // `/^[0-9a-fA-F:.]{2,64}$/`
+    let usable =
+        (2..=64).contains(&address.len()) && address.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+    usable.then_some(address)
+}
+
+/// `code.slice(0, 40)`. A cut through a surrogate pair keeps half of it in TS, which trimming keeps
+/// and no code matches. U+FFFD stands in for that half, so such a code is refused as today.
+fn code_cut(code: &str) -> String {
+    let cut = js_slice(code, 40);
+    if cut.len() < code.len() && js_len(cut) < 40 {
+        format!("{cut}\u{fffd}")
+    } else {
+        cut.to_owned()
+    }
+}
+
+/// `/^[A-Za-z0-9_-]{1,60}$/`
+fn device_ok(device: &str) -> bool {
+    (1..=60).contains(&device.len()) && device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// What the device found it can run, as the route keeps it: entries with a text name and a true or
+/// false `ready`, cut to 40 and 200 UTF-16 units. TS: http.ts:179
+fn found_of(found: Option<&Value>) -> Vec<Value> {
+    let Some(Value::Array(found)) = found else { return Vec::new() };
+    found
+        .iter()
+        .filter_map(|f| {
+            let (Some(Value::String(name)), Some(Value::Bool(ready))) = (f.get("name"), f.get("ready")) else {
+                return None;
+            };
+            let mut out = Map::new();
+            out.insert("name".into(), json!(js_slice(name, 40)));
+            out.insert("ready".into(), json!(ready));
+            if let Some(Value::String(note)) = f.get("note") {
+                out.insert("note".into(), json!(js_slice(note, 200)));
+            }
+            Some(Value::Object(out))
+        })
+        .collect()
+}
+
+/// TS: http.ts:168
+async fn pair(
+    State(app): State<Arc<App>>,
+    // Set when the core is served with its callers' addresses (`serve`); a router built without them has none.
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // `(await req.json()) ?? {}`: the body's UTF-8, less a byte order mark, as JSON, and null as nothing.
+    let text = String::from_utf8_lossy(&body);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(b) = serde_json::from_str::<Value>(text) else {
+        return error(400, "bad_request", "Body must be JSON");
+    };
+    // Anything but an object has no `code` or `device`.
+    let b = b.as_object().cloned().unwrap_or_default();
+    let (Some(Value::String(code)), Some(Value::String(device))) = (b.get("code"), b.get("device")) else {
+        return error(400, "bad_request", "Send { code, device }");
+    };
+    if !device_ok(device) {
+        return error(400, "bad_request", "Send { code, device }");
+    }
+    let args = json!({ "code": code_cut(code), "device": device, "found": found_of(b.get("found")) });
+    let ip = client_address(peer.map(|Extension(ConnectInfo(a))| a));
+    let ran = tokio::task::spawn_blocking({
+        let app = app.clone();
+        move || {
+            let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+            let ctx = Ctx::new(&app, &nobody);
+            let (r, writes) = app
+                .store
+                .write_tracked(|w| redeem_pairing(&ctx, w, ip.as_deref(), args).map_err(anyhow::Error::from))?;
+            // The setup page watches keys:pairing to show the device arriving.
+            crate::scheduler::announce(&app, &writes);
+            Ok::<_, anyhow::Error>(r)
+        }
+    })
+    .await;
+    let r = match ran {
+        Ok(Ok(r)) => r,
+        other => {
+            tracing::error!("/api/pair: {other:?}");
+            return error(500, "server_error", "Something went wrong on the server");
+        }
+    };
+    if r["ok"] != Value::Bool(true) {
+        return error(403, "forbidden", r["error"].as_str().unwrap_or_default());
+    }
+    // Everything an agent needs to start, so a hosted bot can connect from this one reply. The origin
+    // is the address the caller reached, as the MCP routes take it.
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    let origin = format!("http://{host}");
+    let (key, label) = (&r["key"], &r["label"]);
+    let label_text = label.as_str().unwrap_or_default();
+    reply(
+        200,
+        &json!({
+            "result": {
+                "key": key,
+                "workspace": r["workspace"],
+                "agent": label,
+                "mcp": {
+                    "url": format!("{origin}/api/mcp"),
+                    "headers": { "Authorization": format!("Bearer {}", key.as_str().unwrap_or_default()), "X-Atlas-Agent": label },
+                },
+                "api": {
+                    "url": format!("{origin}/api/agent"),
+                    "body": { "agent": label, "action": "checkin", "args": { "doing": "Joined KRNL OS" } },
+                },
+                "next": format!("Keep the key secret. Connect over MCP with the url and headers above, or POST the api body to the api url with \"Authorization: Bearer <key>\". Start with checkin, as \"{label_text}\"."),
+            },
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests;

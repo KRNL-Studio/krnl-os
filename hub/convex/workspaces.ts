@@ -143,6 +143,20 @@ export const update = mutation({
   },
 });
 
+/** Turn Triage on or off for the workspace (KOB-162). A person's call: Triage is what holds agents back, so no agent
+ *  tool reaches this. */
+export const setAgentTriage = mutation({
+  args: { workspaceId: v.id('workspaces'), on: v.boolean() },
+  returns: v.null(),
+  handler: async (ctx, { workspaceId, on }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (me.kind === 'agent' || !isAdmin(me)) fail('forbidden', 'Only an owner or admin can change Triage');
+    await assertOpen(ctx, workspaceId);
+    await ctx.db.patch('workspaces', workspaceId, { agentTriage: on });
+    return null;
+  },
+});
+
 /** The workspace's longest name, once trimmed. */
 export const WORKSPACE_NAME_MAX = 60;
 

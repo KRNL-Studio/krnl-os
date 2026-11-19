@@ -1,0 +1,7 @@
+# The Rust that builds and checks the core, locally (through rustup) and in CI
+# (.github/workflows/krnl-ci.yml reads this file). It is the ROG's system Rust too. Move it on
+# deliberately: a newer clippy brings new lints, which CI treats as errors.
+[toolchain]
+channel = "1.93.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
