@@ -649,3 +649,199 @@ fn revoke_many_rolls_back_a_storage_failure_and_can_retry_atomically() {
     assert_eq!(c.w.ui("mcpOAuth:revokeMany", args.clone()), json!({ "done": 2, "skipped": [] }));
     assert_eq!(c.w.ui("mcpOAuth:revokeMany", args)["done"], 0);
 }
+
+fn existing(w: &World, workspace: &str, name: &str) -> Value {
+    w.ui("mcpOAuth:existingAgent", json!({ "workspaceId": workspace, "name": name }))
+}
+
+// Consent/exchange are unported. Seed only the invited key/member those functions and checkin
+// would leave; these fixtures prove the lookup, not consent, token issuance or reconnection writes.
+fn invited_lookup(label: &str) -> (World, Studio, String, String) {
+    let w = World::new(label);
+    let s = w.studio("KRNL");
+    let (key, _) = w.key(&s, "Scout");
+    w.patch(Table::ApiKeys, &key, json!({ "invited": true, "perms": crate::access::Perms::VIEW }));
+    let member = w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "kind": "agent", "name": "Scout", "role": "member",
+            "agent": { "keyId": key, "runtime": "local", "createdBy": s.owner } }),
+    );
+    (w, s, member, key)
+}
+
+// TS: hub/convex/mcpOAuth.test.ts:502-553, existingAgent assertions at :522 and :532 only.
+// The source's consent/exchange/checkin and reconnect writes are excluded (see fixture above).
+// TS: hub/convex/mcpOAuth.ts:145 additionally requires a revoked key to be absent from this lookup.
+#[test]
+fn existing_agent_reconnect_lookup_projects_the_current_invited_keys_permissions_only() {
+    let w = World::new("oauth-existing-empty");
+    let s = w.studio("Empty");
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    let (w, s, member, key) = invited_lookup("oauth-existing-view");
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
+    w.patch(Table::ApiKeys, &key, json!({ "perms": crate::access::Perms::ALL_EDIT }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::ALL_EDIT }));
+    w.patch(Table::ApiKeys, &key, json!({ "revoked": true }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    let (replacement, _) = w.key(&s, "Replacement");
+    w.patch(Table::ApiKeys, &replacement, json!({ "invited": true, "perms": crate::access::Perms::VIEW }));
+    w.patch(Table::Members, &member, json!({ "agent": { "keyId": replacement } }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
+}
+
+// TS: hub/convex/mcpOAuth.test.ts:550-552, the nonmember existingAgent refusal.
+// TS: hub/convex/lib/access.ts:80-94 also refuses missing/removed memberships and deleting accounts.
+#[test]
+fn existing_agent_requires_current_membership_before_any_name_lookup() {
+    let (w, s, _, _) = invited_lookup("oauth-existing-membership");
+    let stranger =
+        crate::Identity { token_identifier: "local|mallory".into(), name: "Mallory".into(), email: String::new() };
+    for provisioned in [false, true] {
+        if provisioned {
+            w.ui_as(&stranger, "users:ensure", json!({})).unwrap();
+        }
+        for name in ["Scout", "Missing", " \n "] {
+            let err =
+                w.ui_as(&stranger, "mcpOAuth:existingAgent", json!({ "workspaceId": s.ws, "name": name })).unwrap_err();
+            assert!(
+                matches!(err, AppError::App { code: "forbidden", ref message } if message == "You are not in this workspace")
+            );
+        }
+    }
+    w.patch(Table::Members, &s.owner, json!({ "removed": true }));
+    let ask = || w.ui_as(&w.app.identity, "mcpOAuth:existingAgent", json!({ "workspaceId": s.ws, "name": "Scout" }));
+    assert!(matches!(ask(), Err(AppError::App { code: "forbidden", .. })));
+    w.patch(Table::Members, &s.owner, json!({ "removed": null }));
+    let owner = w.app.store.read(|r| r.get(Table::Members, &s.owner)).unwrap().unwrap();
+    w.patch(Table::Users, str_of(&owner, "userId"), json!({ "deletion": { "at": now_ms() + 1_000.0 } }));
+    assert!(matches!(ask(), Err(AppError::App { code: "forbidden", .. })));
+    w.app.store.write(|tx| tx.delete(Table::Members, &s.owner).map(|_| ())).unwrap();
+    w.patch(Table::Users, str_of(&owner, "userId"), json!({ "deletion": null }));
+    assert!(matches!(ask(), Err(AppError::App { code: "forbidden", .. })));
+}
+
+// TS: hub/convex/mcpOAuth.ts:134-135 and lib/access.ts:114. Use the caller's current role;
+// neither workspace grants nor an agent's device owner replaces that role.
+#[test]
+fn existing_agent_uses_the_members_current_owner_or_admin_role() {
+    let (w, s, _, key) = invited_lookup("oauth-existing-role");
+    w.set_access(&s.owner, None, json!(crate::access::Perms::NONE));
+    for role in ["owner", "admin", "member", "guest"] {
+        w.patch(Table::Members, &s.owner, json!({ "role": role }));
+        let expected = if matches!(role, "owner" | "admin") {
+            json!({ "perms": crate::access::Perms::VIEW })
+        } else {
+            Value::Null
+        };
+        assert_eq!(existing(&w, &s.ws, "Scout"), expected);
+    }
+    // Even an agent membership whose device key belongs to an owner still has its own role here.
+    let other_owner =
+        w.put(Table::Members, json!({ "workspaceId": s.ws, "name": "Other owner", "kind": "human", "role": "owner" }));
+    w.patch(Table::ApiKeys, &key, json!({ "createdBy": other_owner }));
+    w.patch(Table::Members, &s.owner, json!({ "role": "member", "kind": "agent", "agent": { "keyId": key } }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    w.patch(Table::Members, &s.owner, json!({ "role": "admin" }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
+}
+
+// TS: hub/convex/mcpOAuth.ts:143-145. Optional stored fields are absent in old/imported rows.
+#[test]
+fn existing_agent_handles_removed_members_missing_keys_and_optional_key_flags() {
+    let (w, s, member, key) = invited_lookup("oauth-existing-optional");
+    w.patch(Table::Members, &member, json!({ "removed": true }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    w.patch(Table::Members, &member, json!({ "removed": null }));
+    for agent in [json!(null), json!({}), json!({ "keyId": "" }), json!({ "keyId": krnl_core::new_id(Table::ApiKeys) })]
+    {
+        w.patch(Table::Members, &member, json!({ "agent": agent }));
+        assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    }
+    w.patch(Table::Members, &member, json!({ "agent": { "keyId": key } }));
+    for invited in [json!(false), Value::Null] {
+        w.patch(Table::ApiKeys, &key, json!({ "invited": invited }));
+        assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    }
+    w.patch(Table::ApiKeys, &key, json!({ "invited": true, "revoked": null }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
+    w.app.store.write(|tx| tx.delete(Table::ApiKeys, &key).map(|_| ())).unwrap();
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    w.app.store.write(|tx| tx.delete(Table::Members, &member).map(|_| ())).unwrap();
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+}
+
+// TS: hub/convex/mcpOAuth.ts:136-145. `.first()` does not skip a removed/unkeyed first match.
+// It does not add kind, archive, key workspace or key-owner checks that the source never makes.
+#[test]
+fn existing_agent_uses_the_first_member_and_its_exact_key_reference() {
+    let (w, s, member, key) = invited_lookup("oauth-existing-first");
+    w.put(
+        Table::Members,
+        json!({ "workspaceId": s.ws, "name": "Scout", "kind": "agent", "role": "member", "agent": { "keyId": key } }),
+    );
+    w.patch(Table::Members, &member, json!({ "removed": true }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    w.patch(Table::Members, &member, json!({ "removed": null, "agent": null }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
+    w.patch(Table::Members, &member, json!({ "kind": "human", "archivedAt": 123, "agent": { "keyId": key } }));
+    let other = w.studio("Elsewhere");
+    w.patch(Table::ApiKeys, &key, json!({ "workspaceId": other.ws, "createdBy": other.owner, "label": "Different" }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
+    assert_eq!(existing(&w, &other.ws, "Scout"), Value::Null);
+}
+
+// TS: hub/convex/mcpOAuth.ts:140: JS trim, then slice at 60 UTF-16 units, with no name validator.
+#[test]
+fn existing_agent_trims_javascript_whitespace_and_bounds_utf16_before_the_lookup() {
+    let (w, s, member, _) = invited_lookup("oauth-existing-name");
+    assert_eq!(existing(&w, &s.ws, "\u{feff}\u{a0} Scout\r\n"), json!({ "perms": crate::access::Perms::VIEW }));
+    assert_eq!(existing(&w, &s.ws, "\u{85}Scout"), Value::Null);
+    let name = format!("{}😀", "a".repeat(58));
+    w.patch(Table::Members, &member, json!({ "name": name }));
+    assert_eq!(existing(&w, &s.ws, &format!("  {name}suffix  ")), json!({ "perms": crate::access::Perms::VIEW }));
+    for raw in ["", " \n ", "<missing>\n"] {
+        assert_eq!(existing(&w, &s.ws, raw), Value::Null);
+    }
+}
+
+// TS: hub/convex/mcpOAuth.ts:134 uses membership alone, without assertOpen or workspace lookup.
+#[test]
+fn existing_agent_scopes_the_member_lookup_without_adding_workspace_liveness_rules() {
+    let (w, s, _, _) = invited_lookup("oauth-existing-workspace");
+    let err = w
+        .ui_as(
+            &w.app.identity,
+            "mcpOAuth:existingAgent",
+            json!({ "workspaceId": krnl_core::new_id(Table::Workspaces), "name": "Scout" }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::App { code: "forbidden", ref message } if message == "You are not in this workspace")
+    );
+    w.patch(Table::Workspaces, &s.ws, json!({ "deletion": { "at": now_ms() + 1_000.0 } }));
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
+    w.app.store.write(|tx| tx.delete(Table::Workspaces, &s.ws).map(|_| ())).unwrap();
+    assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
+}
+
+// TS: hub/convex/mcpOAuth.ts:130. The exact argument validator runs before requireMember.
+#[test]
+fn existing_agent_validates_before_membership_and_is_only_a_public_query() {
+    let w = World::new("oauth-existing-validator");
+    let workspace = krnl_core::new_id(Table::Workspaces);
+    for a in [
+        json!({ "workspaceId": workspace }),
+        json!({ "name": "Scout" }),
+        json!({ "workspaceId": workspace, "name": null }),
+        json!({ "workspaceId": workspace, "name": 1 }),
+        json!({ "workspaceId": workspace, "name": "Scout", "extra": true }),
+        json!({ "workspaceId": "bad", "name": "Scout" }),
+        json!({ "workspaceId": krnl_core::new_id(Table::Members), "name": "Scout" }),
+    ] {
+        assert!(matches!(w.ui_as(&w.app.identity, "mcpOAuth:existingAgent", a), Err(AppError::BadArgs(_))));
+    }
+    assert!(matches!(crate::functions::find("mcpOAuth:existingAgent", "query"), Some(Run::Query(_))));
+    for kind in ["mutation", "action"] {
+        assert!(crate::functions::find("mcpOAuth:existingAgent", kind).is_none());
+    }
+}

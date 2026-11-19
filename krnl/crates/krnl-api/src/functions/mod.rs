@@ -76,6 +76,8 @@ mod exports;
 pub(crate) mod files_access;
 mod folders;
 mod form_turnstile;
+mod github_issue_links;
+mod github_management;
 mod github_read;
 mod history;
 mod history_web;
@@ -212,6 +214,8 @@ const MODULES: &[Functions] = &[
     exports::FUNCTIONS,
     files_access::FUNCTIONS,
     folders::FUNCTIONS,
+    github_issue_links::FUNCTIONS,
+    github_management::FUNCTIONS,
     github_read::FUNCTIONS,
     history::FUNCTIONS,
     history_web::FUNCTIONS,
