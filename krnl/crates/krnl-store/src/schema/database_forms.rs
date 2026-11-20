@@ -32,3 +32,45 @@ pub(super) static SCHEMA: Schema = Schema {
         Index::new(Table::DatabaseForms, "by_tokenHash", &["tokenHash"]),
     ],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::super::migrations;
+    use crate::{connect, temp_db, Store};
+
+    const ADDED: &str = "database_forms/002-durable-form-limits";
+    const FORM: &str = " {\"name\":\"Existing form\",\"databaseId\":\"database\",\"enabled\":false}\n";
+
+    // Native only: a profile made before the limits table opens with it empty, its forms as they were, and the
+    // migration recorded once.
+    #[test]
+    fn an_old_profile_opens_with_the_limits_table_empty_and_its_forms_intact() {
+        let path = temp_db("form-limits-upgrade");
+        let key = [62; 32];
+        {
+            let c = connect(&path, &key).unwrap();
+            c.execute_batch("create table migrations(name text primary key,at real not null) without rowid").unwrap();
+            c.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            for m in migrations().filter(|m| m.name != ADDED) {
+                c.execute_batch(m.sql).unwrap();
+                c.execute("insert into migrations values(?1,42.25)", [m.name]).unwrap();
+            }
+            c.execute("insert into databaseForms(id,created,doc) values('old-form',12.5,?1)", [FORM]).unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        store
+            .read(|r| {
+                let c = r.conn();
+                let form = c.query_row("select created,doc from databaseForms where id='old-form'", [], |r| {
+                    Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                assert_eq!(form, (12.5, FORM.to_owned()));
+                assert_eq!(c.query_row("select count(*) from databaseFormLimits", [], |r| r.get::<_, i64>(0))?, 0);
+                let recorded =
+                    c.query_row("select count(*) from migrations where name=?1", [ADDED], |r| r.get::<_, i64>(0))?;
+                assert_eq!(recorded, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
