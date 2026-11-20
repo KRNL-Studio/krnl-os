@@ -6,6 +6,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { formulaFunctions, formulaLimits } from '../../shared/databaseFormula';
 import { displayValue, type Property } from '../../shared/databases';
 import { OptionSelect } from '@/components/OptionSelect';
+import { Card } from '@/components/ui/card';
 
 export function FormulaEditor({
   databaseId,
@@ -113,7 +114,7 @@ export function FormulaEditor({
           ),
         )}
       </div>
-      <details className="group rounded-lg border p-3">
+      <Card variant="padded" render={<details />} className="group p-3">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-ink-700 [&::-webkit-details-marker]:hidden">
           <ChevronRight
             aria-hidden
@@ -135,7 +136,7 @@ export function FormulaEditor({
             </div>
           ))}
         </dl>
-      </details>
+      </Card>
     </div>
   );
 }

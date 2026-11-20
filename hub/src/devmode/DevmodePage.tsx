@@ -127,7 +127,7 @@ function CopyBlock({ text, label }: { text: string; label: string }) {
 function PolicyCard() {
   const os = window.location.origin;
   return (
-    <section className="rounded-lg border p-4" aria-label="Content-Security-Policy">
+    <Card variant="padded" render={<section />} aria-label="Content-Security-Policy">
       <h2 className="font-display text-lg font-semibold">If the app sets a Content-Security-Policy</h2>
       <p className="mt-1 text-sm text-muted-foreground">
         Add these to the matching directives. The snippet is a file from {new URL(os).host}, so every page needs
@@ -143,7 +143,7 @@ function PolicyCard() {
           </li>
         ))}
       </ul>
-    </section>
+    </Card>
   );
 }
 
