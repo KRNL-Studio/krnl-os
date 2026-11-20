@@ -102,3 +102,11 @@ export function SelectCheck({
     />
   );
 }
+
+/**
+ * The room a tick box takes, in a row that cannot be ticked (your own, a revoked key, a finished run), so its avatar and
+ * name line up with the rows that can. It follows the box's size on a phone too (src/mobile.css).
+ */
+export function SelectCheckSpace() {
+  return <span className="select-check-space block w-4 shrink-0" aria-hidden />;
+}

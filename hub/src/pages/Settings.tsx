@@ -17,7 +17,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { OptionSelect } from '@/components/OptionSelect';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { SelectCheck, SelectionDock } from '@/components/SelectionBar';
+import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
@@ -358,7 +358,7 @@ function MemberList({ rows, onEdit, ticks }: { rows: Row[]; onEdit?: (r: Row) =>
         const ticked = !!ticks?.checked.has(r.member._id);
         return (
           <li key={r.member._id} data-select-row className={cn('member-list-row flex items-center gap-3 px-3 py-2.5', ticked && 'bg-accent')}>
-            {ticks && (r.member._id === w.me._id ? <span className="w-4 shrink-0" aria-hidden /> : <Tick ticks={ticks} id={r.member._id} name={r.member.name} />)}
+            {ticks && (r.member._id === w.me._id ? <SelectCheckSpace /> : <Tick ticks={ticks} id={r.member._id} name={r.member.name} />)}
             <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
             <div className="min-w-0 flex-1">
               <p className="member-list-title truncate text-base font-medium">
@@ -776,7 +776,7 @@ function RevokeKey({ name, onRevoke }: { name: string; onRevoke: () => Promise<u
 
 /** The tick box column of a keys table: empty for a revoked key, which has nothing left to do. */
 function TickCell({ ticks, id, name, live }: { ticks: Ticks; id: string; name: string; live: boolean }) {
-  return <TableCell className="w-0 pr-0">{live ? <Tick ticks={ticks} id={id} name={name} /> : <span className="block w-4" aria-hidden />}</TableCell>;
+  return <TableCell className="w-0 pr-0">{live ? <Tick ticks={ticks} id={id} name={name} /> : <SelectCheckSpace />}</TableCell>;
 }
 
 /** A key's name and the last characters of its secret, the way a person tells two keys apart. */

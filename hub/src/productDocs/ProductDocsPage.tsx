@@ -154,7 +154,7 @@ function NotLinked({
       }
     >
       what's true? finds docs that may no longer be true after a merge and opens{' '}
-      <code className="font-mono text-xs">docs</code> issues here. People approve the fixes in what's true?.
+      <code className="font-mono text-xs">docs</code> issues here. People approve the fixes in what's true? itself.
       {!canManage && (
         <span className="mt-3 block">
           {managers.length
@@ -183,7 +183,7 @@ function useOverview(projectId: Id<'projects'>) {
       const overview = await read({ projectId });
       if (mine === generation.current) setState({ overview, error: '', reading: false });
     } catch (e) {
-      const error = e instanceof ConvexError ? errorText(e) : "Could not reach what's true?. Try again in a moment.";
+      const error = e instanceof ConvexError ? errorText(e) : "Could not reach what's true? just now. Try again in a moment.";
       if (mine === generation.current) setState((was) => ({ overview: was.overview, error, reading: false }));
     }
   }, [read, projectId]);
@@ -299,7 +299,7 @@ function LinkedDocs({
       )}
 
       <footer className="space-y-4 border-t border-border pt-4 text-sm text-muted-foreground">
-        <p>Approving fixes and answering legal questions happen only in what's true?.</p>
+        <p>Approving fixes and answering legal questions happen only in what's true? itself.</p>
         {canManage && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <p className="min-w-0 flex-1 text-xs">Unlinking stops new docs issues here. Issues already opened stay.</p>

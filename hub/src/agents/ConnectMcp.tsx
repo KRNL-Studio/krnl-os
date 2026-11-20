@@ -18,7 +18,7 @@ import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
 import { rowAction } from '@/lib/labels';
-import { SelectCheck, SelectionDock } from '@/components/SelectionBar';
+import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 
@@ -445,7 +445,7 @@ export function McpConnections({
               )}
             >
               {connection.revoked ? (
-                <span className="w-4 shrink-0 max-md:w-6" aria-hidden />
+                <SelectCheckSpace />
               ) : (
                 <SelectCheck
                   className="mt-1"

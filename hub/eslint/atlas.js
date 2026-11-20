@@ -221,6 +221,31 @@ const tokenColours = {
   },
 };
 
+/**
+ * A choice is the system Select. A native <select> opens the browser's own menu, which takes none of the tokens,
+ * looks different on every system and has no phone sheet. KOB-166 replaced the last of them (NativeSelect and the
+ * two ChoiceSelects).
+ */
+const systemSelect = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Choices use the system Select, never a native <select>.' },
+    messages: {
+      found:
+        'A native <select> takes none of the tokens and has no phone sheet. Use OptionSelect (@/components/OptionSelect) ' +
+        'for a short list, or Select from @/components/ui/select.',
+    },
+    schema: [],
+  },
+  create(context) {
+    return {
+      JSXOpeningElement(node) {
+        if (node.name.type === 'JSXIdentifier' && node.name.name === 'select') context.report({ node, messageId: 'found' });
+      },
+    };
+  },
+};
+
 export default {
   rules: {
     'filter-after-limit': filterAfterLimit,
@@ -228,5 +253,6 @@ export default {
     'no-smooth-scroll': noSmoothScroll,
     'type-scale': typeScale,
     'token-colours': tokenColours,
+    'system-select': systemSelect,
   },
 };

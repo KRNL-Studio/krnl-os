@@ -17,7 +17,7 @@ export function UnlinkQuestion({ product, open, onOpenChange, onConfirm }: { pro
       open={open}
       onOpenChange={onOpenChange}
       title={`Unlink ${productLabel(product)}?`}
-      description="Its token is revoked, so this project no longer reads or writes its log. what changed? keeps the product and what it has published."
+      description="Its token is revoked, so this project no longer reads or writes its log. The product stays in what changed? with everything it has published."
       confirmLabel="Unlink"
       destructive
       onConfirm={onConfirm}

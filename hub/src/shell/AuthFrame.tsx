@@ -3,13 +3,8 @@ import { cn } from '@/lib/utils';
 import { Logo } from './Logo';
 import { LegalLinks } from './LegalLinks';
 
-/**
- * The screens around the app (sign in, welcome, join): the app's one inset panel on its chrome, with what the
- * screen asks in the middle of it, like a lock screen. No card inside: the panel is the box. A phone has no chrome,
- * as in the app.
- */
-/** The title on every screen around the app, as on Sign in: 28 px. */
-export const authTitleClass = 'text-2xl leading-tight font-semibold tracking-[-0.035em]';
+/** The title on every screen around the app, as on Sign in: 28 px, its lines balanced so no word is left alone. */
+export const authTitleClass = 'text-2xl leading-tight font-semibold tracking-[-0.035em] text-balance';
 
 /**
  * How a screen around the app opens: the mark, the title, and a line under it. What the screen asks follows with mt-7.
@@ -25,6 +20,11 @@ export function AuthHeading({ title, children, mark = true }: { title: React.Rea
   );
 }
 
+/**
+ * The screens around the app (sign in, welcome, join): the app's one inset panel on its chrome, with what the
+ * screen asks in the middle of it, like a lock screen. No card inside: the panel is the box. A phone has no chrome,
+ * as in the app.
+ */
 export function AuthFrame({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
     <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">

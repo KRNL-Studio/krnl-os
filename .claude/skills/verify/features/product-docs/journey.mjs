@@ -152,7 +152,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.goto(url(route));
     await settle();
     await main.getByRole('region', { name: 'May no longer be true' }).getByText('Refund policy', { exact: true }).waitFor();
-    for (const text of ['acme/launch-site', "Branch protection requires the what's true? check", 'Health by tier', 'PR 12, "Change refund window", changed app/billing.ts, app/refunds/policy.ts', 'refund_window_days changed from "30" to "14" in PR 12', 'PR 14, "New returns flow", is labelled returns', 'Being fixed', 'Fix in review', 'Terms of service', 'Approving fixes and answering legal questions happen only in what\'s true?.'])
+    for (const text of ['acme/launch-site', "Branch protection requires the what's true? check", 'Health by tier', 'PR 12, "Change refund window", changed app/billing.ts, app/refunds/policy.ts', 'refund_window_days changed from "30" to "14" in PR 12', 'PR 14, "New returns flow", is labelled returns', 'Being fixed', 'Fix in review', 'Terms of service', 'Approving fixes and answering legal questions happen only in what\'s true? itself.'])
       check(await main.getByText(text, { exact: false }).first().isVisible(), `not shown: ${text}`);
     check(!(await main.getByText('Privacy policy').count()), 'a doc due in 80 days is listed as due');
     const issueLink = main.getByRole('link', { name: refund.krnlIssue.key });

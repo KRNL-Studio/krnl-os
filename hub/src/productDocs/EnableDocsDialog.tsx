@@ -63,7 +63,7 @@ export function EnableDocsDialog({
       setFound(answer);
       setWorkspaceId(answer.workspaces[0]?.id ?? '');
     } catch (e) {
-      setLoadError(said(e, "Could not reach what's true?. Try again in a moment."));
+      setLoadError(said(e, "Could not reach what's true? just now. Try again in a moment."));
     }
   }
   useEffect(() => {

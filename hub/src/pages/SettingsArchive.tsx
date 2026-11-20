@@ -188,7 +188,7 @@ export function SettingsArchive() {
   );
 }
 
-/** What to settle before a project goes: move its knowledge elsewhere, if it is wanted, and unlink what changed?. */
+/** What to settle before a project goes: move its knowledge elsewhere, if it is wanted, and unlink it from what changed? first. */
 function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
   const w = useWorkspace();
   const project = w.projects.find((p) => p.project._id === projectId)?.project;
@@ -284,7 +284,9 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
                   { value: '', label: 'Choose a project' },
                   ...others.map((p) => ({ value: p.project._id, label: p.project.name })),
                 ]}
-                className="min-w-0 flex-1"
+                // Its width comes from the row (w-0, then flex-1), never from the name chosen, so a long one is cut
+                // short instead of widening the dialog past a phone's screen.
+                className="w-0 flex-1"
               />
               <Button
                 type="button"
@@ -305,7 +307,7 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
         <div className="grid gap-1.5 border-t pt-3">
           <p className="font-medium">Linked to what changed?</p>
           <p className="text-muted-foreground">
-            Unlink each product first, so its token is revoked. The product stays in what changed?.
+            Unlink each product first, so its token is revoked. The product itself stays in what changed? as it is.
           </p>
           {links.map((l) => (
             <div key={l.productId} className="flex items-center gap-2">

@@ -141,8 +141,8 @@ export function GitHubFeeds({
                       )}
                       {unlisted && (
                         <p className="text-xs text-warning-fg">
-                          {productLabel(target)} doesn’t list this repository, so it refuses what it sends. Add it to
-                          the product’s repositories in what changed?.
+                          {productLabel(target)} doesn’t list this repository, so it refuses what it sends. In what
+                          changed?, add it to the product’s repositories.
                         </p>
                       )}
                     </div>

@@ -28,7 +28,7 @@ import { NewAgent } from './NewAgent';
 import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
-import { SelectCheck, SelectionDock } from '@/components/SelectionBar';
+import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
@@ -700,7 +700,7 @@ function RunRow({ r, open, canUse, checked, onCheck }: { r: Run; open: boolean; 
   const tick = !canUse ? null : live ? (
     <SelectCheck label={rowAction('Select', runName)} checked={checked} onCheck={onCheck} />
   ) : (
-    <span className="w-4 shrink-0 max-md:w-6" aria-hidden />
+    <SelectCheckSpace />
   );
   return (
     <Card

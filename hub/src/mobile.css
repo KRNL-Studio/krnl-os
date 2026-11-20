@@ -32,6 +32,8 @@
   label:has(> input[type='checkbox'], > input[type='radio']) { min-height: 44px; }
   /* A list row's tick box has no label around it, so the box itself is the target. */
   [data-slot='checkbox'].select-check { width: 24px; height: 24px; }
+  /* A row that cannot be ticked keeps the box's room, so its avatar lines up with the rest (SelectCheckSpace). */
+  .select-check-space { width: 24px; }
   /* Choosing issues on a phone: every row shows its box from the start, as on a touch screen. */
   .phone-issue-pick .select-check { opacity: 1; }
   summary { display: flex; align-items: center; }
@@ -97,7 +99,8 @@
     overscroll-behavior: contain;
     overflow-wrap: anywhere;
   }
-  [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
+  /* Room for the close button in the corner. A question (AlertDialog) has none, so its text spans the sheet. */
+  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
   [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
@@ -220,13 +223,19 @@
   .doc-library-row .mt-1 { margin-top: 2px; }
   .board-library { display: block; overflow: hidden; border-radius: 12px; background: var(--card); box-shadow: var(--shadow-raised); }
   .board-library > li + li { border-top: 1px solid var(--border); }
-  .board-library-row { display: grid; min-height: 72px; grid-template-columns: minmax(0, 1fr) 56px; grid-template-rows: auto auto; align-content: center; gap: 2px 8px; border-radius: 0; padding: 8px 12px; box-shadow: none; transform: none; }
-  .board-library-preview { grid-column: 2; grid-row: 1 / 3; align-self: center; width: 56px; height: 48px; margin: 0; }
+  .board-library-row { display: grid; min-height: 72px; grid-template-columns: minmax(0, 1fr) 56px; grid-template-rows: auto auto auto; align-content: center; gap: 2px 8px; border-radius: 0; padding: 8px 12px; box-shadow: none; transform: none; }
+  /* Beside every line (the title, the facts and a folder when it shows), so it is always level with the row's middle. */
+  .board-library-preview { grid-column: 2; grid-row: 1 / 4; align-self: center; width: 56px; height: 48px; margin: 0; }
   .board-library-title { grid-column: 1; grid-row: 1; padding: 0; }
   .board-library-meta { grid-column: 1; grid-row: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; }
-  /* A row with a tick box keeps room for it on the left (KOB-146): the box level with a one-line row's middle, so it
-     stays by the title on a taller row, and the row's 8px gap between it and what follows. */
-  .doc-select, .board-select { top: 32px; left: 12px; translate: 0 -50%; }
+  /* A row with a tick box keeps room for it on the left (KOB-146), with the row's 8px gap between it and what follows.
+     A page's box and icon share one line, a one-line row's middle (32px), so both stay by the title on a taller row
+     and on a page with child pages under it. A board row holds nothing nested, so its box is centred on the row,
+     level with the preview. */
+  .doc-select, .board-select { left: 12px; translate: 0 -50%; }
+  .doc-select { top: 32px; }
+  .board-select { top: 50%; }
+  .doc-library-row > :first-child { align-self: flex-start; height: 48px; margin-top: 0; align-items: center; }
   li:has(> .doc-select) > .doc-library-row, li:has(> .board-select) > .board-library-row { padding-left: 44px; }
   .search-result { display: grid; grid-template-columns: 16px minmax(0, 1fr); min-height: 56px; align-content: center; gap: 2px 8px; padding-block: 8px; }
   .search-result > svg { grid-column: 1; grid-row: 1 / 3; align-self: center; }

@@ -143,3 +143,21 @@ tester.run('atlas/token-colours', atlas.rules['token-colours'], {
     { code: `const glow = 'bg-linear-to-r from-sky-500 to-violet-500/40 placeholder:text-zinc-400 shadow-orange-500/20';`, errors: [{ messageId: 'palette' }, { messageId: 'palette' }, { messageId: 'palette' }, { messageId: 'palette' }] },
   ],
 });
+
+tester.run('atlas/system-select', atlas.rules['system-select'], {
+  valid: [
+    // The fix: the system Select, through OptionSelect or the primitives.
+    { code: `<OptionSelect aria-label="Role" value={role} onChange={setRole} options={roles} />`, ...jsx },
+    { code: `<Select value={v}><SelectTrigger><SelectValue /></SelectTrigger></Select>`, ...jsx },
+    // A property type called select is data, not a control.
+    `const status = properties.find((p) => p.type === 'select');`,
+  ],
+  invalid: [
+    // NativeSelect before KOB-166 (88c5dc02): a styled browser menu that took none of the tokens.
+    {
+      code: `<span><select value={value} onChange={(e) => onChange(e.target.value)} className="h-8 appearance-none">{options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select></span>`,
+      ...jsx,
+      errors: [{ messageId: 'found' }],
+    },
+  ],
+});

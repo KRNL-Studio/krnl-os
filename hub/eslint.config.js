@@ -104,6 +104,7 @@ export default defineConfig([
       'atlas/no-smooth-scroll': 'error',
       'atlas/type-scale': 'error',
       'atlas/token-colours': 'error',
+      'atlas/system-select': 'error',
       // window.confirm, alert and prompt block the page and cannot be styled: use confirmAction (src/lib/confirm.ts).
       'no-alert': 'error',
     },
