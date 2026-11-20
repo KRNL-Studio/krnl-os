@@ -231,6 +231,23 @@ async fn successful_and_failed_exit_codes_keep_output_and_session_metadata() {
 }
 
 #[tokio::test]
+async fn a_run_killed_by_a_signal_reports_its_node_signal_name() {
+    for (signal, number) in [("TERM", libc::SIGTERM), ("KILL", libc::SIGKILL), ("USR1", libc::SIGUSR1)] {
+        let script = format!("printf 'hello\\n'; kill -{signal} \"$$\"");
+        let r = Rig::new(&script, true, Options::default(), answer).await;
+        let run = r.run("prompt");
+        ended(r.start(&run, claim()).await).await;
+        assert_eq!(
+            r.reports(),
+            [
+                json!({ "id": run.id, "status": "failed", "tail": format!("hello\n[atlas-runner] killed by SIG{signal}") })
+            ]
+        );
+        assert_eq!(r.daemon.list()[0].exit.as_ref().unwrap().signal_number, Some(number));
+    }
+}
+
+#[tokio::test]
 async fn a_long_stdin_prompt_arrives_whole_in_a_private_file_that_is_removed() {
     let r =
         Rig::new("cat > received; touch ready; printf received; sleep 0.4", false, Options::default(), answer).await;

@@ -266,7 +266,7 @@ impl Session {
 
         let s = session.clone();
         let waiting = std::thread::Builder::new().name(format!("krnld-wait-{id}")).spawn(move || {
-            wait_without_reaping(pid);
+            let signal_number = wait_without_reaping(pid);
             if let Some(pty) = lock(&s.pty).as_mut() {
                 pty.group = None;
             }
@@ -274,10 +274,10 @@ impl Session {
             let _ = drained_rx.recv_timeout(DRAIN);
             let exit = match status {
                 Ok(st) => match st.signal() {
-                    Some(sig) => Exit { code: None, signal: Some(sig.to_string()) },
-                    None => Exit { code: Some(st.exit_code()), signal: None },
+                    Some(sig) => Exit { code: None, signal: Some(sig.to_string()), signal_number },
+                    None => Exit { code: Some(st.exit_code()), signal: None, signal_number: None },
                 },
-                Err(_) => Exit { code: None, signal: None },
+                Err(_) => Exit { code: None, signal: None, signal_number },
             };
             s.on_exit(exit);
         });
@@ -322,7 +322,7 @@ impl Session {
         let cut_off = view.state == State::Running;
         if cut_off {
             view.state = State::Ended;
-            view.exit = Some(Exit { code: None, signal: None });
+            view.exit = Some(Exit { code: None, signal: None, signal_number: None });
             view.ended_at = Some(now_ms());
         }
         let session = Arc::new(Session {
@@ -688,21 +688,29 @@ fn reap(pid: Option<u32>) {
 }
 
 /// Blocks until process `pid` has exited, without reaping it: until it is reaped its id, and so
-/// its process group's id, cannot be given to another process.
-fn wait_without_reaping(pid: Option<u32>) {
+/// its process group's id, cannot be given to another process. Returns the signal that killed it.
+fn wait_without_reaping(pid: Option<u32>) -> Option<i32> {
     #[cfg(unix)]
     if let Some(pid) = pid {
         loop {
-            // SAFETY: waitid(2) writes only into `info`, which we own.
-            let done = unsafe {
-                let mut info: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
-            };
-            if done == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return;
+            // SAFETY: zero is a valid initial value for siginfo_t, and waitid writes into it.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waitid writes only into the valid siginfo_t above.
+            let done =
+                unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if done == 0 {
+                return match info.si_code {
+                    // SAFETY: waitid filled in the child status, which holds the signal in these cases.
+                    libc::CLD_KILLED | libc::CLD_DUMPED => Some(unsafe { info.si_status() }),
+                    _ => None,
+                };
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
             }
         }
     }
     #[cfg(not(unix))]
     let _ = pid;
+    None
 }
