@@ -36,9 +36,9 @@ made at the old address ends (its grant names the old resource) and has to be ma
 an address (`krnl-serve`) reads the two variables from its environment, as `main` does, so the side-by-side
 check still gets 503 from an unconfigured core.
 
-`POST /api/pair` hands out the configured MCP address for the `mcp` and `api` URLs, whatever `Host` the
-request names. On `main` it hands out the address the request reached (`hub/convex/http.ts:197`). A core
-with no MCP address configured does the same, as `main` does.
+`POST /api/pair` uses the configured MCP origin for the `mcp` and `api` URLs. With missing or invalid MCP
+configuration, it uses `http://127.0.0.1:<bound port>`. Both addresses come from the core under D7. On
+`main`, pairing uses the request URL's parsed origin (`hub/convex/http.ts:198`).
 
 ## 20 Nov 2026: GitHub and release rows an earlier import kept aside move into their tables
 

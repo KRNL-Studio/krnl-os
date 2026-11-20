@@ -261,10 +261,10 @@ async fn an_invited_agent_pairs_with_no_sign_in_then_works_over_mcp_with_its_key
     task.abort();
 }
 
-// D7: pairing hands out the configured MCP address whatever Host the request names; a core with none
-// configured hands out the address the caller reached, as http.ts:197 does.
+// TS: hub/convex/http.ts:198 uses the request URL's origin. D7 uses the configured address or the
+// bound loopback address for both URLs.
 #[tokio::test]
-async fn pairing_hands_out_the_configured_address_whatever_host_says() {
+async fn pairing_advertises_its_own_address_whatever_host_says() {
     let w = World::new("pair-host");
     let s = w.studio("KRNL");
     let listener = crate::bind(0).await.unwrap();
@@ -283,7 +283,6 @@ async fn pairing_hands_out_the_configured_address_whatever_host_says() {
         assert_eq!(status, 200, "{paired}");
         assert_eq!(urls(&paired), configured, "{host}");
     }
-    task.abort();
     // The route alone, with no check on the name, as hosted behind another name.
     let at = |host: &str, body: String| {
         let req = Request::post("/api/pair").header("host", host).body(Body::from(body)).unwrap();
@@ -295,10 +294,16 @@ async fn pairing_hands_out_the_configured_address_whatever_host_says() {
     };
     assert_eq!(urls(&at("evil.example", pair("Elsewhere")).await), configured);
     w.app.mcp.set(|_| None);
-    assert_eq!(
-        urls(&at("evil.example", pair("Unconfigured")).await),
-        (json!("http://evil.example/api/mcp"), json!("http://evil.example/api/agent"))
-    );
+    let host = format!("localhost:{port}");
+    let (status, paired) = send_as(port, &host, "POST", "/api/pair", &json, &pair("Unconfigured")).await;
+    assert_eq!(status, 200);
+    assert_eq!(urls(&paired), configured);
+
+    w.app.set_mcp_origin("invalid");
+    let (status, paired) = send_as(port, &host, "POST", "/api/pair", &json, &pair("InvalidOrigin")).await;
+    assert_eq!(status, 200);
+    assert_eq!(urls(&paired), configured);
+    task.abort();
 }
 
 // TS: deviceNames.test.ts:11 and http.ts:179: what the device found is kept as the route cuts it,

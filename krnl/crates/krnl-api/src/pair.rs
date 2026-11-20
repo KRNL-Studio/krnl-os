@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router};
@@ -87,7 +87,6 @@ async fn pair(
     State(app): State<Arc<App>>,
     // Set when the core is served with its callers' addresses (`serve`); a router built without them has none.
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     // `(await req.json()) ?? {}`: the body's UTF-8, less a byte order mark, as JSON, and null as nothing.
@@ -131,12 +130,11 @@ async fn pair(
         return error(403, "forbidden", r["error"].as_str().unwrap_or_default());
     }
     // Everything an agent needs to start, so a hosted bot can connect from this one reply.
-    // TS: http.ts:197 `new URL(req.url).origin`, the address the caller reached. The configured MCP
-    // address is handed out instead, whatever `Host` says (D7); with none configured, the address the
-    // caller reached, as main hands out.
+    // TS: hub/convex/http.ts:198 uses the request URL's origin. D7 uses the configured MCP address
+    // or this listener's loopback address for both URLs.
     let origin = app.mcp.origin().unwrap_or_else(|_| {
-        let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
-        format!("http://{host}")
+        let port = app.port.get().copied().unwrap_or(0);
+        format!("http://127.0.0.1:{port}")
     });
     let (key, label) = (&r["key"], &r["label"]);
     let label_text = label.as_str().unwrap_or_default();

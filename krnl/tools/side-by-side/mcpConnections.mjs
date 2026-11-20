@@ -61,4 +61,9 @@ export default [
     body: form({ grant_type: 'refresh_token', client_id: 'atlas_client_none', refresh_token: 'atlas_refresh_none' }),
   }),
   endpoint('mcpOAuth:exchange', '/api/mcp/token', { method: 'POST', headers: FORM, body: form({ grant_type: 'password' }) }),
+  // Handler normalization and the configuration check for unrecognized paths under both prefixes.
+  endpoint('mcpOAuth:exchange', '/api/mcp/token/', { method: 'POST', headers: FORM, body: form({ grant_type: 'password' }) }),
+  endpoint('mcpOAuth:metadata', '/.well-known/oauth-protected-resource/api/mcp///'),
+  endpoint('mcpOAuth:route', '/api/mcp/other'),
+  endpoint('mcpOAuth:route', '/.well-known/oauth-authorization-server/other'),
 ];
