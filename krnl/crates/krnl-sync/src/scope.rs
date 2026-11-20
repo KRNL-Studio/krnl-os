@@ -52,6 +52,11 @@ impl Scope {
             | Table::DocRevisions
             | Table::DocUpdates
             | Table::Docs => Some(Scope::Docs),
+            // A project's what's true? link travels with the project (D9).
+            Table::WhatsTrueLinks => Some(Scope::Workspace),
+            // The events what's true? sent stay on the device that took them (D9); the issues they
+            // opened and moved travel as changes of their own.
+            Table::WhatsTrueEvents => None,
             // A stored file's row. Its bytes (`fileChunks`) do not travel yet: KOB-349.
             Table::Storage => Some(Scope::Workspace),
             Table::AgentSessions

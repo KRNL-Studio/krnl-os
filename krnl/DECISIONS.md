@@ -23,6 +23,44 @@ go with its issues. Handled webhook deliveries, the changes waiting for what cha
 their way there stay on the device that handled the delivery, so a project's "still sending" hold is
 seen only on that device.
 
+## 20 Nov 2026: what's true? on the desktop holds no token and enables nothing
+
+Decided in the KOB-187 port plan (D4 and D5).
+
+On `main` a project links its docs to what's true? with a product token sealed under
+`WHATS_TRUE_ENCRYPTION_KEY` (`hub/convex/lib/whatsTrue.ts:152-174`), and Enable docs makes the product and
+its token through provisioning (`docsProvisioning`, :74-95), which needs WorkOS and a secret shared with
+what's true?. The desktop has neither. The key sits behind a seam, `sealing_key(workspace)` in
+`krnl/crates/krnl-api/src/functions/whats_true/lib.rs`, which has no key yet, and provisioning is always
+off. So every call answers as `main` does with both unset:
+
+- `whatsTrue:status` says `available: false` and `provisioning: null`.
+- `whatsTrue:products` answers `not_configured` "Enable docs is not set up on this KRNL OS. Link a
+  self-hosted what's true? with a token instead."
+- `whatsTrue:enable` and `whatsTrue:link` answer `not_configured` "what's true? encryption is not configured
+  on this KRNL OS" once their own checks pass, and `whatsTrue:overview` does for a linked project.
+- `whatsTrue:unlink` works, but never revokes the token, as no session to what's true? opens: it answers
+  `revoked: false` with the notice to revoke the token in what's true?.
+
+The rate limit Enable docs spends (`whatsTrue:spend`) is not ported: only an open session reaches it. The
+key is to come from the workspace's sync scope key, which every member device holds, so a link made on one
+device opens on another.
+
+## 20 Nov 2026: a what's true? link with no credential
+
+Decided in the KOB-187 port plan (D6).
+
+An export never carries a link's `credential` or `tokenId` (`hub/convex/lib/purge.ts:316-318`), so a link
+an import brought has neither. On `main` every link has a credential (`hub/convex/schema.ts`
+`whatsTrueLinks`). For a link without one the core answers:
+
+- `whatsTrue:status` shows it, not provisioned.
+- `whatsTrue:unlink` removes it without asking what's true? anything, which is what lets its project or
+  workspace be deleted for good. On `main` the lease's `claim` would refuse it, as its returns validator
+  wants a credential.
+- `whatsTrue:overview` and the docs tools answer `not_configured` "what's true? encryption is not
+  configured on this KRNL OS", where `main`'s `unseal(undefined, ...)` would throw.
+
 ## 20 Nov 2026: a local profile with no email types DELETE LOCAL PROFILE
 
 Decided by the orchestrator with Rohit's standing delegation.

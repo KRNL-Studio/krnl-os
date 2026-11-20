@@ -109,6 +109,8 @@ tables! {
     SiteConnections = 10191 => "siteConnections",
     Sites = 10190 => "sites",
     Users = 10016 => "users",
+    WhatsTrueEvents = 10370 => "whatsTrueEvents",
+    WhatsTrueLinks = 10360 => "whatsTrueLinks",
     WorkingRules = 10330 => "workingRules",
     Workspaces = 10017 => "workspaces",
 }
@@ -137,6 +139,7 @@ impl Table {
                 | Table::McpClients
                 | Table::McpTokens
                 | Table::Users
+                | Table::WhatsTrueEvents
                 | Table::Workspaces
         )
     }

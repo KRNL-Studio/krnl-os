@@ -116,9 +116,9 @@ pub(crate) struct Hop {
     pub membership: bool,
 }
 
-// TS: hub/convex/lib/purge.ts:316-319. This table remains raw rows in importedRows.
+// The tables that remain raw rows in importedRows; none does now.
 type KeptHop = (&'static str, &'static str, &'static str, &'static str, Option<&'static str>);
-const KEPT: &[KeptHop] = &[("whatsTrueLinks", "projects", "by_projectId", "projectId", None)];
+const KEPT: &[KeptHop] = &[];
 
 // TS: hub/convex/lib/exportWalk.ts:52 hopFor, 69 hopsFrom. Breadth first, map and parent order.
 pub(crate) fn hops_from(root: &str, target: &str) -> AppResult<Option<Vec<Hop>>> {

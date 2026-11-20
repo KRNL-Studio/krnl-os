@@ -439,6 +439,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(history_http::router())
         .merge(pair::router())
         .merge(side_by_side::router())
+        .merge(functions::whats_true::events::router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .with_state(app)

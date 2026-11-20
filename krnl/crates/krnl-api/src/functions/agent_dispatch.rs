@@ -225,7 +225,14 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
     }
     if DOCS_TOOLS.contains(&action) {
         take(Limit::AgentRead, token_hash, true)?;
-        return Ok(reply_of(AppError::Unported("whatsTrue:agentCall")));
+        let nobody = nobody();
+        let ctx = ActionCtx::new(app, Some(&nobody));
+        let caller =
+            super::whats_true::agent::Caller { token_hash, agent: d.agent, grant_token_hash: d.grant_token_hash };
+        return Ok(match super::whats_true::agent::agent_call(&ctx, &caller, action, d.args) {
+            Ok(v) => Reply::Result(v),
+            Err(e) => reply_of(e),
+        });
     }
     if GITHUB.contains(&action) {
         let reads = action == "github_repos";

@@ -929,6 +929,7 @@ fn carried(t: Table) -> bool {
             | Table::Sites
             | Table::Storage
             | Table::Users
+            | Table::WhatsTrueLinks
             | Table::WorkingRules
             | Table::Workspaces
     )
