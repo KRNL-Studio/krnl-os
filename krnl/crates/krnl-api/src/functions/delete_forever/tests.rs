@@ -900,7 +900,10 @@ fn a_project_with_a_whats_true_link_is_refused_until_it_is_unlinked() {
     assert_eq!(x.what_goes(&x.rohit, "project", &x.vale)["refused"], words);
     assert_eq!(x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string(), words);
     assert!(!x.gone(Table::Projects, &x.vale));
-    x.w.app.store.write(|tx| tx.delete(Table::WhatsTrueLinks, &link)).unwrap();
+    // A link an import brought has no token to revoke, so unlinking it asks what's true? nothing (D6).
+    let unlinked = x.ok(&x.rohit, "whatsTrue:unlink", json!({ "projectId": x.vale }));
+    assert_eq!(unlinked["revoked"], false);
+    assert!(x.gone(Table::WhatsTrueLinks, &link));
     x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
     x.settle();
     assert!(x.gone(Table::Projects, &x.vale));
