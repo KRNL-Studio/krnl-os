@@ -214,7 +214,7 @@ fn revoke_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 
 /// The person behind a live OAuth connection that was not approved as an agent: TS principalFor's
 /// answer, field for field.
-#[allow(dead_code, reason = "filesAccess reads only its scope and member; T6's documentAccess is to read the rest")]
+#[allow(dead_code, reason = "principalFor's whole answer; its callers read the scope, workspace and member")]
 pub(crate) struct Principal {
     pub grant_id: String,
     pub scope: String,
@@ -267,6 +267,12 @@ fn live_grant(r: &Read, token_hash: &str, resource: &dyn Fn() -> AppResult<Strin
 /// connection approved as an agent never acts as them. TS: hub/convex/mcpOAuth.ts:271 principalFor
 pub(crate) fn principal_for(r: &Read, token_hash: &str) -> AppResult<Option<Principal>> {
     principal_at(r, token_hash, &mcp_resource)
+}
+
+/// principalFor at the resource the MCP request was served with (mcpResource() from its configuration),
+/// for a person's tool calls. TS: hub/convex/mcpOAuth.ts:271 principalFor
+pub(crate) fn principal_with(r: &Read, token_hash: &str, resource: &str) -> AppResult<Option<Principal>> {
+    principal_at(r, token_hash, &|| Ok(resource.to_owned()))
 }
 
 /// principalFor with the resource given: `principal_for` passes mcpResource, and tests a fixed one.

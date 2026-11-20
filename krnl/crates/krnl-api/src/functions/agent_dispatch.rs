@@ -563,10 +563,148 @@ impl Connections {
 }
 
 impl Connections {
-    /// A person's tool call through their own connection. TS: handler.ts:340-356
-    async fn person(&self, _token_hash: &str, _action: &str, _args: Map<String, Value>) -> Result<Value, CallError> {
-        let what = AppError::Unported("agentApi:remoteRead and remoteCall");
-        Err(CallError { code: Some("unported".into()), message: what.to_string() })
+    /// A person's tool call through their own connection. TS: handler.ts:343-356
+    async fn person(&self, token_hash: &str, action: &str, args: Map<String, Value>) -> Result<Value, CallError> {
+        // The knowledge transport, the Sheets import and the docs tools take no OAuth token in the core yet.
+        if ["doc_read", "doc_write", "doc_restore", "knowledge_import", "knowledge_export"].contains(&action) {
+            return Err(person_error(AppError::Unported("knowledgeTransport:call with an OAuth token")));
+        }
+        if action == "db_import_sheet" {
+            return Err(person_error(AppError::Unported("databaseSheets:call")));
+        }
+        if DOCS_TOOLS.contains(&action) {
+            return Err(person_error(AppError::Unported("whatsTrue:agentCall")));
+        }
+        let writes = [
+            "doc_metadata",
+            "doc_move",
+            "db_create",
+            "db_property_add",
+            "db_rows_add",
+            "db_rows_update",
+            "board_create",
+            "board_add",
+            "board_edit",
+        ];
+        // `args.markdown !== undefined || args.blocks !== undefined`
+        let page_write = action == "db_row_page" && (args.contains_key("markdown") || args.contains_key("blocks"));
+        if writes.contains(&action) || page_write {
+            return self.as_person(token_hash, action, args, true).await;
+        }
+        if action == "search" || action == "fetch" {
+            return self.person_knowledge_pair(token_hash, action, &args).await;
+        }
+        self.as_person(token_hash, action, args, false).await
+    }
+
+    /// agentApi:remoteRead, or agentApi:remoteCall when `write`, off the async threads, with the credential
+    /// handler.ts gives a person's call (`{ tokenHash, agent: '', mcp: true }`).
+    async fn as_person(
+        &self,
+        token_hash: &str,
+        action: &str,
+        args: Map<String, Value>,
+        write: bool,
+    ) -> Result<Value, CallError> {
+        let app = self.agents.app.clone();
+        let (token_hash, action, resource) = (token_hash.to_owned(), action.to_owned(), self.resource.clone());
+        let ran = tokio::task::spawn_blocking(move || {
+            let nobody = nobody();
+            let ctx = Ctx::new(&app, &nobody).with_credential(StorageCredential {
+                token_hash: token_hash.clone(),
+                agent: String::new(),
+                mcp: true,
+                grant: None,
+            });
+            let args = Value::Object(args);
+            if !write {
+                return app.store.read(|r| {
+                    agent_api::remote_read(&ctx, r, &token_hash, &action, &args, &resource)
+                        .map(|v| v.into_inner())
+                        .map_err(anyhow::Error::from)
+                });
+            }
+            let (value, writes) = app.store.write_tracked(|w| {
+                agent_api::remote_call(&ctx, w, &token_hash, &action, &args, &resource)
+                    .map(|v| v.into_inner())
+                    .map_err(anyhow::Error::from)
+            })?;
+            // Open windows hear of what the person changed through their connection.
+            crate::scheduler::announce(&app, &writes);
+            Ok(value)
+        })
+        .await;
+        match ran {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(person_error(crate::rpc::app_error(e))),
+            Err(e) => {
+                tracing::error!("MCP: a person's call panicked: {e}");
+                Err(CallError { code: None, message: SERVER_ERROR.into() })
+            }
+        }
+    }
+
+    /// handler.ts:190-198 `knowledgePair`, over the person's reads.
+    async fn person_knowledge_pair(
+        &self,
+        token_hash: &str,
+        action: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, CallError> {
+        let crashed = || CallError { code: None, message: SERVER_ERROR.into() };
+        if action == "search" {
+            let mut a = Map::new();
+            if let Some(q) = args.get("query") {
+                a.insert("query".into(), q.clone());
+            }
+            a.insert("limit".into(), json!(20));
+            let found = self.as_person(token_hash, "knowledge_search", a, false).await?;
+            let hits = found.get("results").and_then(Value::as_array).ok_or_else(crashed)?;
+            let results: Vec<Value> = hits
+                .iter()
+                .map(|hit| {
+                    let mut o = Map::new();
+                    o.insert("id".into(), json!(format!("{}:{}", template(hit.get("type")), template(hit.get("id")))));
+                    for (from, to) in [("title", "title"), ("url", "url"), ("snippet", "text")] {
+                        if let Some(v) = hit.get(from) {
+                            o.insert(to.into(), v.clone());
+                        }
+                    }
+                    Value::Object(o)
+                })
+                .collect();
+            return Ok(json!({ "results": results }));
+        }
+        let mut a = Map::new();
+        if let Some(id) = args.get("id") {
+            a.insert("id".into(), id.clone());
+        }
+        let Value::Object(mut metadata) = self.as_person(token_hash, "knowledge_fetch", a, false).await? else {
+            return Err(crashed());
+        };
+        let mut o = Map::new();
+        for k in ["id", "title", "text", "url"] {
+            if let Some(v) = metadata.remove(k) {
+                o.insert(k.into(), v);
+            }
+        }
+        o.insert("metadata".into(), Value::Object(metadata));
+        Ok(Value::Object(o))
+    }
+}
+
+/// What a person is told of a refusal: the app's code and message, which MCP shows them only for their own
+/// input (bad_request), and nothing of a crash.
+fn person_error(e: AppError) -> CallError {
+    match e {
+        AppError::App { code, message } | AppError::AppWithData { code, message, .. } => {
+            CallError { code: Some(code.to_string()), message }
+        }
+        AppError::Unported(_) => CallError { code: Some("unported".into()), message: e.to_string() },
+        other => {
+            tracing::error!("MCP: a person's call: {other:#}");
+            CallError { code: None, message: SERVER_ERROR.into() }
+        }
     }
 }
 

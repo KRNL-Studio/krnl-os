@@ -84,8 +84,15 @@ fn member_for(
     if caller.mcp_token_hash.as_deref() == Some("") {
         return Err(AppError::app("unauthorized", "Invalid OAuth token"));
     }
-    if caller.mcp_token_hash.is_some() {
-        krnl_core::unported!("knowledge memberFor with an OAuth token");
+    // TS: knowledge.ts:105-112. `edit` is whether the call records (`record`).
+    if let Some(hash) = caller.mcp_token_hash.as_deref().filter(|h| !h.is_empty()) {
+        let edit = record.is_some();
+        let principal = super::mcp_oauth::principal_for(r, hash)?
+            .filter(|p| p.workspace_id == workspace_id && !(edit && p.scope != "write"));
+        let Some(principal) = principal else {
+            return Err(AppError::app("forbidden", "OAuth grant does not allow this knowledge operation"));
+        };
+        return Ok(principal.member);
     }
     if caller.token_hash.is_some() || caller.agent.is_some() {
         let (Some(token), Some(agent)) = (&caller.token_hash, &caller.agent) else {

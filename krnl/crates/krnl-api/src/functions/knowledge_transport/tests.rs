@@ -782,13 +782,15 @@ fn device_grant_and_caller_refusals_precede_missing_document_and_keep_oauth_boun
         "forbidden",
         REVOKED_CONNECTION,
     );
-    assert!(matches!(
+    // A token that is no live connection. TS: prosemirror.ts:48-52
+    error(
         ask(
             page["id"].as_str().unwrap(),
-            prosemirror::DocumentCaller { mcp_token_hash: Some("cloud".into()), ..Default::default() }
+            prosemirror::DocumentCaller { mcp_token_hash: Some("cloud".into()), ..Default::default() },
         ),
-        Err(AppError::Unported("documentAccess with an OAuth token"))
-    ));
+        "forbidden",
+        "OAuth grant does not allow this document operation",
+    );
     for action in ["doc_write", "doc_restore"] {
         let a = json!({ "id": page["id"], "markdown": "Denied", "revision": 1, "expectedRevision": 1 });
         let req =
@@ -1712,15 +1714,17 @@ fn transfer_caller_exclusivity_oauth_boundary_and_current_workspace_are_preserve
         "unauthorized",
         "Invalid OAuth token",
     );
-    assert!(matches!(
+    // A token that is no live connection. TS: knowledge.ts:105-110
+    error(
         import_document_for(
             &action,
             &me,
             make_args(),
-            &KnowledgeCaller { mcp_token_hash: Some("cloud".into()), ..Default::default() }
+            &KnowledgeCaller { mcp_token_hash: Some("cloud".into()), ..Default::default() },
         ),
-        Err(AppError::Unported("knowledge memberFor with an OAuth token"))
-    ));
+        "forbidden",
+        "OAuth grant does not allow this knowledge operation",
+    );
     let foreign = f.w.studio("Other");
     let (_, foreign_key) = f.w.key(&foreign, "Foreign key");
     error(

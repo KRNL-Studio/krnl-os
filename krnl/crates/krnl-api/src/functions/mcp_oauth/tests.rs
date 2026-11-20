@@ -1811,3 +1811,253 @@ fn consent_refuses_in_its_order_and_writes_nothing_when_it_does() {
     assert_eq!(as_guest(json!({})), ("forbidden".into(), "A current human membership is required".into()));
     assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1, before[4]]);
 }
+
+/* ------------------------------------------------------------------ a person's tools (agentApi.ts:3143-3181) */
+
+/// The loopback origin a desktop serves MCP at, configured as mcpConfig.ts reads it outside Vercel.
+const LOOPBACK: &str = "http://127.0.0.1:5173";
+
+fn loopback_env(name: &str) -> Option<String> {
+    (name == "ATLAS_MCP_DEV_ORIGIN").then(|| LOOPBACK.to_owned())
+}
+
+/// The person's consent for `scope` and the tokens its code is exchanged for at `env`'s origin, as the
+/// connect screen and the client make them (mcpIntegration.test.ts:154-175).
+async fn connected_at(w: &World, s: &Studio, env: &mcp_config::Env, client_id: &str, scope: &str) -> Value {
+    let resource = mcp_config::mcp_resource(env).unwrap();
+    let code = {
+        let at = || Ok(resource.clone());
+        let ctx = Ctx::new(&w.app, &w.app.identity);
+        let request = json!({ "clientId": client_id, "redirectUri": REDIRECT, "resource": resource,
+            "challenge": challenge_of(VERIFIER), "responseType": "code", "challengeMethod": "S256",
+            "requestedScope": "write", "workspaceId": s.ws, "scope": scope });
+        let granted =
+            w.app.store.write(|wr| consent_at(&ctx, wr, request, now_ms(), &at).map_err(anyhow::Error::from)).unwrap();
+        granted["code"].as_str().unwrap().to_owned()
+    };
+    let form = format!(
+        "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri={REDIRECT}&resource={resource}&code_verifier={VERIFIER}"
+    );
+    let res = crate::functions::agent_dispatch::serve_mcp(
+        w.app.clone(),
+        mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", form, &[]),
+        env,
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    body_of(res).await
+}
+
+/// A tool call as mcpIntegration.test.ts:51-61 reads it: the tool's JSON, `{ "denied": true }` for a
+/// refused call, or the JSON-RPC error.
+async fn person_tool(w: &World, env: &mcp_config::Env, tokens: &Value, name: &str, args: Value) -> Value {
+    let access = tokens["access_token"].as_str().unwrap();
+    let req = mcp_rpc(access, "tools/call", json!({ "name": name, "arguments": args }));
+    let res = crate::functions::agent_dispatch::serve_mcp(w.app.clone(), req, env).await;
+    assert!([200, 403].contains(&res.status().as_u16()), "{name}: {}", res.status());
+    let body = body_of(res).await;
+    if body.get("error").is_some() {
+        return json!({ "error": body["error"] });
+    }
+    if body["result"]["isError"] == true {
+        return json!({ "denied": true });
+    }
+    serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+// The lane's end state: at a configured loopback origin a client registers, the person consents, the
+// client exchanges the code and refreshes, and its tools read and write as the person within the grant.
+// TS: mcpIntegration.test.ts:62-304, the steps whose tools the core has (no doc_read, doc_write or
+// db_import_sheet, which go through the knowledge transport and Sheets).
+#[tokio::test]
+async fn at_a_loopback_origin_a_client_signs_in_and_its_tools_act_as_the_person_within_the_grant() {
+    use crate::functions::agent_dispatch::serve_mcp;
+    let env = &loopback_env;
+    let w = World::new("oauth-loopback");
+    let s = w.studio("Allowed workspace");
+    let other = w.studio("Other workspace");
+    w.project(&s, "Shared project");
+    let register = json!({ "client_name": "Synthetic cloud client", "redirect_uris": [REDIRECT],
+        "token_endpoint_auth_method": "none" });
+    let res =
+        serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register.to_string(), &[]), env)
+            .await;
+    assert_eq!(res.status(), 201);
+    let client_id = body_of(res).await["client_id"].as_str().unwrap().to_owned();
+    let read = connected_at(&w, &s, env, &client_id, "read").await;
+    let write = connected_at(&w, &s, env, &client_id, "write").await;
+
+    let listed = body_of(
+        serve_mcp(w.app.clone(), mcp_rpc(read["access_token"].as_str().unwrap(), "tools/list", json!({})), env).await,
+    )
+    .await;
+    let names: Vec<&str> =
+        listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for name in ["search", "fetch", "knowledge_search", "projects", "db_list"] {
+        assert!(names.contains(&name), "{name}");
+    }
+    for name in ["db_create", "post", "summon", "checkin"] {
+        assert!(!names.contains(&name), "{name}");
+    }
+
+    let projects = person_tool(&w, env, &read, "projects", json!({})).await;
+    assert!(projects.to_string().contains("Shared project"), "{projects}");
+    assert_eq!(
+        person_tool(&w, env, &read, "search", json!({ "query": "nothing is called this" })).await,
+        json!({ "results": [] })
+    );
+    assert!(person_tool(&w, env, &read, "db_create", json!({ "project": "Shared project", "name": "Denied" }))
+        .await
+        .get("error")
+        .is_some());
+    assert_eq!(
+        person_tool(&w, env, &read, "docs_page", json!({ "workspaceId": other.ws })).await,
+        json!({ "denied": true })
+    );
+    let made =
+        person_tool(&w, env, &write, "db_create", json!({ "project": "Shared project", "name": "Created remotely" }))
+            .await;
+    let database = made["id"].as_str().unwrap().to_owned();
+    let listed = person_tool(&w, env, &read, "db_list", json!({})).await;
+    assert!(listed.to_string().contains(&database), "{listed}");
+    assert!(
+        person_tool(
+            &w,
+            env,
+            &write,
+            "db_property_add",
+            json!({ "database": database, "property": { "name": "Amount", "type": "number" } })
+        )
+        .await["name"]
+            == "Amount"
+    );
+    assert_eq!(
+        person_tool(
+            &w,
+            env,
+            &write,
+            "db_rows_add",
+            json!({ "database": database, "rows": [{ "Name": "New lead", "Amount": 20 }] })
+        )
+        .await["added"],
+        1
+    );
+
+    // A refreshed token keeps speaking for the person.
+    let refresh = format!(
+        "grant_type=refresh_token&client_id={client_id}&refresh_token={}&resource={LOOPBACK}/api/mcp",
+        read["refresh_token"].as_str().unwrap()
+    );
+    let res =
+        serve_mcp(w.app.clone(), mcp_post("/api/mcp/token", "application/x-www-form-urlencoded", refresh, &[]), env)
+            .await;
+    assert_eq!(res.status(), 200);
+    let refreshed = body_of(res).await;
+    assert!(person_tool(&w, env, &refreshed, "projects", json!({})).await.to_string().contains("Shared project"));
+
+    // Another origin's resource names nothing: the same token at the default configuration is refused.
+    let res = serve_mcp(
+        w.app.clone(),
+        mcp_rpc(refreshed["access_token"].as_str().unwrap(), "tools/list", json!({})),
+        &mcp_config::process_env,
+    )
+    .await;
+    assert_eq!(res.status(), 401);
+
+    // Revoking the write connection ends it; the person's agents are untouched, and none was made.
+    let grant = w.first(Table::McpGrants, &[("scope", json!("write"))]).unwrap();
+    w.ui("mcpOAuth:revoke", json!({ "grantId": grant["_id"] }));
+    let res =
+        serve_mcp(w.app.clone(), mcp_rpc(write["access_token"].as_str().unwrap(), "tools/list", json!({})), env).await;
+    assert_eq!(res.status(), 401);
+    assert!(w.first(Table::Members, &[("workspaceId", json!(s.ws)), ("kind", json!("agent"))]).is_none());
+}
+
+// TS: agentApi.ts:3155-3165 remoteMember, in its order.
+#[test]
+fn a_persons_call_is_checked_against_its_connection_in_the_source_order() {
+    let f = flow("oauth-remote-member", "write");
+    let tokens = f.exchange(json!({}));
+    let hash = sha256(tokens["access_token"].as_str().unwrap());
+    let read_flow = flow_at("oauth-remote-member-read", "read", now_ms());
+    let read_tokens = read_flow.exchange(json!({}));
+    let read_hash = sha256(read_tokens["access_token"].as_str().unwrap());
+    // The credential handler.ts gives a person's call.
+    fn ctx_of(w: &World) -> Ctx<'_> {
+        Ctx::new(&w.app, &w.app.identity).with_credential(crate::storage::StorageCredential {
+            token_hash: String::new(),
+            agent: String::new(),
+            mcp: true,
+            grant: None,
+        })
+    }
+    let read = |w: &World, hash: &str, action: &str, args: Value| {
+        let ctx = ctx_of(w);
+        w.app
+            .store
+            .read(|r| {
+                crate::functions::agent_api::remote_read(&ctx, r, hash, action, &args, RESOURCE)
+                    .map(|v| v.into_inner())
+                    .map_err(anyhow::Error::from)
+            })
+            .map_err(crate::rpc::app_error)
+    };
+    let call = |w: &World, hash: &str, action: &str, args: Value| {
+        let ctx = ctx_of(w);
+        w.app
+            .store
+            .write(|wr| {
+                crate::functions::agent_api::remote_call(&ctx, wr, hash, action, &args, RESOURCE)
+                    .map(|v| v.into_inner())
+                    .map_err(anyhow::Error::from)
+            })
+            .map_err(crate::rpc::app_error)
+    };
+    let refused = |result: AppResult<Value>| refusal(result);
+    let forbidden = |message: &str| ("forbidden".to_owned(), message.to_owned());
+    assert_eq!(
+        refused(read(&f.w, &sha256("atlas_mcp_none"), "projects", json!({}))),
+        ("unauthorized".into(), "OAuth access token is invalid or expired".into())
+    );
+    assert_eq!(
+        refused(read(&f.w, &hash, "projects", json!(["not", "an", "object"]))),
+        ("bad_request".into(), "Tool arguments must be an object".into())
+    );
+    assert_eq!(
+        refused(read(&f.w, &hash, "projects", json!({ "workspaceId": null }))),
+        forbidden("This OAuth token belongs to another workspace")
+    );
+    assert_eq!(
+        refused(read(&f.w, &hash, "db_query", json!({ "prepare": true }))),
+        forbidden("Remote MCP cannot prepare a query. Save a view with this filter in the app.")
+    );
+    assert_eq!(
+        refused(read(&f.w, &hash, "db_row_page", json!({ "markdown": "" }))),
+        forbidden("Page writes require the write path")
+    );
+    for action in ["history_search", "members", "messages", "checkin", "doc_read"] {
+        assert_eq!(
+            refused(read(&f.w, &hash, action, json!({}))),
+            forbidden("This operation is unavailable through remote MCP"),
+            "{action}"
+        );
+    }
+    for action in ["post", "issue_update", "projects", "summon"] {
+        assert_eq!(
+            refused(call(&f.w, &hash, action, json!({}))),
+            forbidden("This operation is unavailable through remote MCP"),
+            "{action}"
+        );
+    }
+    assert_eq!(
+        refused(call(&read_flow.w, &read_hash, "db_create", json!({}))),
+        forbidden("OAuth write scope is required")
+    );
+    assert_eq!(
+        refused(call(&f.w, &hash, "doc_metadata", json!({ "status": "approved" }))),
+        forbidden("A person must approve knowledge in KRNL OS")
+    );
+    // Null arguments are none; the person's own workspace passes.
+    let projects = read(&f.w, &hash, "projects", Value::Null).unwrap();
+    assert_eq!(read(&f.w, &hash, "projects", json!({ "workspaceId": f.s.ws })).unwrap(), projects);
+}
