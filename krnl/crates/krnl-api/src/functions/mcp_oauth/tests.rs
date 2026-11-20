@@ -1883,6 +1883,45 @@ async fn person_tool(w: &World, tokens: &Value, name: &str, args: Value) -> Valu
     serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+// TS: hub/server/mcpIntegration.test.ts:206-213 and hub/convex/knowledge.test.ts:360-367,433-441.
+#[tokio::test]
+async fn mcp_knowledge_tools_cite_the_configured_origin() {
+    use crate::functions::agent_dispatch::serve_mcp;
+    let w = World::new("oauth-citation-origin");
+    let s = w.studio("Atlas");
+    let project = w.project(&s, "Launch");
+    let doc = w.ui("docs:create", json!({ "workspaceId": s.ws, "projectId": project, "title": "Cobalt manual" }));
+    let doc = doc.as_str().unwrap();
+    let (_, hash) = w.key(&s, "Citer");
+    w.ok(&hash, "Citer", "checkin", json!({}));
+    let agent = json!({ "access_token": w.raw_key("Citer") });
+    let register = json!({ "client_name": "Citation client", "redirect_uris": [REDIRECT] }).to_string();
+
+    for origin in ["https://atlas.test", LOOPBACK] {
+        if origin == LOOPBACK {
+            w.app.set_mcp_origin(origin);
+        }
+        let res =
+            serve_mcp(w.app.clone(), mcp_post("/api/mcp/register", "application/json", register.clone(), &[])).await;
+        assert_eq!(res.status(), 201);
+        let client = body_of(res).await;
+        let person = connected_at(&w, &s, client["client_id"].as_str().unwrap(), "read").await;
+        let id = format!("doc:{doc}");
+        let url = format!("{origin}/w/{}/p/{project}/docs/{doc}", s.ws);
+        // mcp_rpc sets a Host that differs from the configured origin.
+        for tokens in [&person, &agent] {
+            for tool in ["search", "knowledge_search"] {
+                let found = person_tool(&w, tokens, tool, json!({ "query": "cobalt" })).await;
+                assert_eq!(found["results"][0]["url"], url, "{tool}: {found}");
+            }
+            for tool in ["fetch", "knowledge_fetch"] {
+                let found = person_tool(&w, tokens, tool, json!({ "id": id })).await;
+                assert_eq!(found["url"], url, "{tool}: {found}");
+            }
+        }
+    }
+}
+
 // The lane's end state: on an app given its loopback address as the desktop gives it, a client registers,
 // the person consents, the client exchanges the code and refreshes, and its tools read and write as the
 // person within the grant. TS: mcpIntegration.test.ts:62-304, the steps whose tools the core has (no
