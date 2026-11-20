@@ -160,34 +160,34 @@ pub struct Scan<'r, 'c> {
 
 pub(crate) const BATCH: usize = 64;
 
-/// Whether an index of `table` starts with exactly the fields of `eq`, in any order. Then a scan
-/// seeks it by its key columns (index.rs). One with no other fields is also in the scan's order
-/// (`created`, `id` after them), so its rows need no sort.
-fn keyed(table: Table, eq: &[(String, Value)]) -> bool {
-    !eq.is_empty()
-        && crate::schema::indexes().any(|i| {
-            i.table() == table
-                && i.fields().len() >= eq.len()
-                && eq.iter().all(|(f, _)| i.fields()[..eq.len()].contains(&f.as_str()))
-        })
+/// Generated-column indexes whose leading fields all have equality filters.
+fn matching_keys(table: Table, eq: &[(String, Value)]) -> impl Iterator<Item = &'static crate::Index> + '_ {
+    crate::schema::indexes().filter(move |i| {
+        !eq.is_empty()
+            && i.table() == table
+            && i.fields()
+                .get(..eq.len())
+                .is_some_and(|prefix| prefix.iter().all(|f| eq.iter().any(|(k, _)| k.as_str() == *f)))
+    })
 }
 
-/// The slice's expression indexes offer creation order for these single-field seeks, where
-/// a generated-column index has further keys before `created, id`.
+/// An equality on any of these fields can seek an expression index in creation order.
+/// Additional filters can be checked as rows stream out of the index.
 fn ordered_expression(table: Table, eq: &[(String, Value)]) -> bool {
-    let [(field, value)] = eq else { return false };
-    !value.is_array()
-        && !value.is_object()
-        && matches!(
-            (table, field.as_str()),
-            (Table::AgentStatus, "memberId" | "workspaceId")
-                | (Table::Issues | Table::IssueViews, "projectId")
-                | (Table::IssueActivity, "issueId")
-                | (Table::Members, "workspaceId" | "userId")
-                | (Table::Messages, "parentId")
-                | (Table::Projects | Table::Channels | Table::Folders, "workspaceId")
-                | (Table::Notifications, "recipientId")
-        )
+    eq.iter().any(|(field, value)| {
+        !value.is_array()
+            && !value.is_object()
+            && matches!(
+                (table, field.as_str()),
+                (Table::AgentStatus, "memberId" | "workspaceId")
+                    | (Table::Issues | Table::IssueViews, "projectId")
+                    | (Table::IssueActivity, "issueId")
+                    | (Table::Members, "workspaceId" | "userId")
+                    | (Table::Messages, "parentId")
+                    | (Table::Projects | Table::Channels | Table::Folders, "workspaceId")
+                    | (Table::Notifications, "recipientId")
+            )
+    })
 }
 
 // TS: hub/server/engine/sql.ts:172 compares exact JSON kinds, including absent fields.
@@ -236,7 +236,14 @@ impl<'r, 'c> Scan<'r, 'c> {
     fn query(&self) -> (String, Vec<Sql>) {
         let mut sql = format!("select id, created, doc from {} where 1", self.table.name());
         let mut params: Vec<Sql> = Vec::new();
-        let keyed = !ordered_expression(self.table, &self.eq) && keyed(self.table, &self.eq);
+        let mut indexes = matching_keys(self.table, &self.eq);
+        let keyed = if ordered_expression(self.table, &self.eq) {
+            // Any unfixed key before (created, id) would require sorting the matches.
+            self.eq.iter().all(|(_, v)| !v.is_array() && !v.is_object())
+                && indexes.any(|i| i.fields().len() == self.eq.len())
+        } else {
+            indexes.next().is_some()
+        };
         conditions(keyed, &self.eq, &mut sql, &mut params);
         let (cmp, dir) = if self.order == Order::Asc { (">", "asc") } else { ("<", "desc") };
         if let Some(p) = &self.after {
@@ -338,7 +345,7 @@ impl<'c> Read<'c> {
         track::note_range_read(self, table, &eq)?;
         let mut sql = format!("select count(*) from {} where 1", table.name());
         let mut params = Vec::new();
-        conditions(keyed(table, &eq), &eq, &mut sql, &mut params);
+        conditions(matching_keys(table, &eq).next().is_some(), &eq, &mut sql, &mut params);
         Ok(self.conn.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))?
             as u64)
     }
@@ -884,6 +891,15 @@ mod tests {
         }
         let plan = scan_plan(&store, Table::Messages, &[("channelId", json!("channel")), ("parentId", Value::Null)]);
         assert!(plan.starts_with("SEARCH messages USING INDEX messages_by_channel ("), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn an_issue_scan_by_project_and_status_streams_in_creation_order() {
+        let store = Store::open(&temp_db("ordered-issue-status-scan"), &[8u8; 32]).unwrap();
+        let plan = scan_plan(&store, Table::Issues, &[("projectId", json!("project")), ("status", json!("todo"))]);
+        assert!(plan.starts_with("SEARCH issues USING INDEX issues_by_project ("), "{plan}");
+        assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
