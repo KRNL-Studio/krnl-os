@@ -249,7 +249,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         take(if reads { Limit::AgentRead } else { Limit::AgentWrite }, token_hash, reads)?;
         read_only_refusal()?;
         let nobody = nobody();
-        let by = super::github_actions::Caller {
+        let by = super::agent_caller::Caller {
             token_hash: token_hash.to_owned(),
             agent: d.agent.to_owned(),
             grant_token_hash: d.grant_token_hash.map(str::to_owned),
@@ -264,7 +264,7 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         take(if reads { Limit::AgentRead } else { Limit::AgentWrite }, token_hash, reads)?;
         read_only_refusal()?;
         let nobody = nobody();
-        let by = super::what_changed::Caller {
+        let by = super::agent_caller::Caller {
             token_hash: token_hash.to_owned(),
             agent: d.agent.to_owned(),
             grant_token_hash: d.grant_token_hash.map(str::to_owned),

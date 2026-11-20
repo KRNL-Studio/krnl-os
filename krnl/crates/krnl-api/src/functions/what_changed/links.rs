@@ -17,13 +17,12 @@ use super::lib::{
     TOKEN_MORE_PRODUCTS, TOKEN_OTHER_PRODUCT, TOKEN_REJECTED,
 };
 use super::{links_of, rights, Rights};
-use crate::access::{access, decider_for, live_project, Decision, Feature, Level, Place, REVOKED_CONNECTION};
-use crate::functions::agent_api::caller_for;
+use crate::access::{access, decider_for, live_project, Decision, Feature, Level, Place};
+use crate::functions::agent_caller::{agent_member, Caller};
 use crate::functions::args::{args, id_arg, optional};
 use crate::functions::database_relations::random_uuid;
 use crate::functions::github_store::drop_product_feeds;
 use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
-use crate::functions::mcp_oauth::agent_grant_live;
 use crate::functions::{fields, now_ms, str_of};
 use crate::rpc::{ActionCtx, Ctx};
 
@@ -47,28 +46,6 @@ const CALLS_MS: f64 = 60_000.0;
 const BUSY: &str = "Another change to this project\u{2019}s products is still going. Try again in a minute.";
 /// TS: lib/provision.ts:297-298 PROVISION_MESSAGES.notRevoked
 const NOT_REVOKED: &str = "The link is removed, but its token could not be revoked. Open what changed?, go to Agents and revoke it there, or it stays valid.";
-
-/// Who an agent's call speaks for, read again in every step of an action, so a run's token is sealed
-/// in each (lib/agentCaller.ts `caller`). None is a person in the app.
-pub(crate) struct Caller {
-    pub token_hash: String,
-    pub agent: String,
-    pub grant_token_hash: Option<String>,
-}
-
-// TS: lib/agentCaller.ts:12-20 agentMember: the agent a caller names, or None for no caller.
-pub(super) fn agent_member(ctx: &Ctx, r: &Read, c: Option<&Caller>) -> AppResult<Option<Doc>> {
-    let Some(c) = c else { return Ok(None) };
-    if let Some(grant) = &c.grant_token_hash {
-        if !agent_grant_live(ctx.app, r, grant, &c.token_hash)? {
-            return Err(fail("forbidden", REVOKED_CONNECTION));
-        }
-    }
-    match caller_for(ctx, r, &c.token_hash, &c.agent, false)?.me {
-        Some(me) => Ok(Some(me)),
-        None => Err(fail("unauthorized", "Check in first")),
-    }
-}
 
 // TS: whatChanged.ts:62-66 mustManage: an agent in a run hears that a run cannot decide, not that
 // its device's owner may not.

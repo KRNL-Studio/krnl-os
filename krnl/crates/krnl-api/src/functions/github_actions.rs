@@ -7,11 +7,11 @@ use std::collections::HashSet;
 
 use krnl_core::collate::locale_compare;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Read};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::agent_api::names::project_for;
+use super::agent_caller::{agent_member, Caller};
 use super::args::{args, id_arg};
 use super::github::{import_batch, managed_repo, save_proposals, save_repo, Imported, MergedPull, RepoToSave};
 use super::github_lib::{finished_keys, gh, github_config, installation_token, GitHubConfig, Init};
@@ -19,10 +19,7 @@ use super::github_management::managed;
 use super::github_store::{connected_repo, installations, project_repos, repo_name};
 use super::js::{date_parse, js_number, js_number_text, js_slice, js_trim, truthy};
 use super::{now_ms, str_of, Functions, Run};
-use crate::access::REVOKED_CONNECTION;
-use crate::functions::agent_api::caller_for;
-use crate::functions::mcp_oauth::agent_grant_live;
-use crate::rpc::{ActionCtx, Ctx};
+use crate::rpc::ActionCtx;
 
 #[cfg(test)]
 mod tests;
@@ -59,28 +56,6 @@ fn field<'v>(v: &'v Value, k: &str) -> Option<&'v Value> {
 /// the step it is passed to, and either way a server error to the caller.
 fn shape(what: &str) -> AppError {
     AppError::Internal(anyhow::anyhow!("GitHub's answer has no {what}"))
-}
-
-/// Who an agent's call speaks for, read again in every step of an action (lib/agentCaller.ts `caller`). None is a
-/// person in the app.
-pub(crate) struct Caller {
-    pub(crate) token_hash: String,
-    pub(crate) agent: String,
-    pub(crate) grant_token_hash: Option<String>,
-}
-
-// TS: lib/agentCaller.ts:13-20 (agentMember)
-fn agent_member(ctx: &Ctx, r: &Read, c: Option<&Caller>) -> AppResult<Option<Doc>> {
-    let Some(c) = c else { return Ok(None) };
-    if let Some(grant) = &c.grant_token_hash {
-        if !agent_grant_live(ctx.app, r, grant, &c.token_hash)? {
-            return Err(fail("forbidden", REVOKED_CONNECTION));
-        }
-    }
-    match caller_for(ctx, r, &c.token_hash, &c.agent, false)?.me {
-        Some(me) => Ok(Some(me)),
-        None => Err(fail("unauthorized", "Check in first")),
-    }
 }
 
 /// The installations a manager may use for this project, and the repositories it has. TS: github.ts:220-236

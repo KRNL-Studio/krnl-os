@@ -18,6 +18,7 @@ pub mod people;
 mod account_deletion;
 pub(crate) mod agent_api;
 mod agent_boards;
+mod agent_caller;
 mod agent_dispatch;
 mod agent_hooks;
 #[cfg(test)]
