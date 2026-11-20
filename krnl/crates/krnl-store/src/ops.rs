@@ -9,6 +9,7 @@
 //! brings the row back.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use krnl_core::{Hlc, Table};
@@ -78,14 +79,19 @@ fn clean_op_value(table: Table, id: &str, field: &str, value: &mut Option<Value>
 /// Restore fields affected by legacy keys from the original history. Exclude a change from
 /// merges when its field name is invalid, while keeping the original op available for sync.
 pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
+    let started = Instant::now();
     let mut affected: BTreeMap<(u32, String), BTreeSet<String>> = BTreeMap::new();
+    // The field is plain SQLite text. The value is JSON text and escapes U+0000.
     let mut candidates = conn.prepare(
         "select hlc, tbl, id, field, value from ops
           where (instr(field, char(0)) > 0 or instr(value, ?1) > 0) and field <> ?2",
     )?;
     let mut candidates = candidates.query([r"\u0000", TOMBSTONE])?;
     let mut ignore = conn.prepare("insert into ignored_nul_ops (hlc) values (?1)")?;
+    let mut candidate_ops = 0;
+    let mut excluded_ops = 0;
     while let Some(row) = candidates.next()? {
+        candidate_ops += 1;
         let number = row.get(1)?;
         let Some(table) = Table::from_number(number) else { continue };
         let id: String = row.get(2)?;
@@ -101,12 +107,15 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
         if invalid_field || invalid_keys {
             warn_dropped_key(table, &id, &field);
             if invalid_field {
-                ignore.execute([row.get::<_, String>(0)?])?;
+                excluded_ops += ignore.execute([row.get::<_, String>(0)?])?;
             }
             let field = per_key_field(table, &field).map(str::to_owned).unwrap_or(field);
             affected.entry((number, id)).or_default().insert(field);
         }
     }
+    let affected_rows = affected.len();
+    let mut updated_rows = 0;
+    let mut deleted_rows = 0;
     for ((number, id), fields) in affected {
         let table = Table::from_number(number).expect("affected table was checked");
         let name = table.name();
@@ -120,7 +129,7 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
             && !conn
                 .query_row("select exists(select 1 from merge_ops where id = ?1)", [&id], |r| r.get::<_, bool>(0))?
         {
-            conn.execute(&format!("delete from {name} where id = ?1"), [&id])?;
+            deleted_rows += conn.execute(&format!("delete from {name} where id = ?1"), [&id])?;
             continue;
         }
         let mut doc: Doc = serde_json::from_str(&body)?;
@@ -152,11 +161,21 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
                 }
             }
         }
-        conn.execute(
+        updated_rows += conn.execute(
             &format!("update {name} set doc = ?2, created = ?3 where id = ?1"),
             params![id, serde_json::to_string(&doc)?, created],
         )?;
     }
+    tracing::info!(
+        migration = crate::schema::normalize_text::SKIP_KEYS,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        candidate_ops,
+        excluded_ops,
+        affected_rows,
+        updated_rows,
+        deleted_rows,
+        "Restored fields affected by legacy keys"
+    );
     Ok(())
 }
 
