@@ -100,12 +100,13 @@ function Browse({ base }: { base: string }) {
               <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" aria-hidden />
               <Input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder={mobile ? 'Search your history' : 'Search everything you have said to an agent'} aria-label="Search history" className="pl-8" />
             </div>
-            <div className="mt-2 flex flex-wrap gap-2">
-              <OptionSelect aria-label="Project" value={f.project} onChange={set('project')} className="min-w-32 flex-1" options={[{ ...all, label: 'All projects' }, ...(projects ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sessions})` }))]} />
-              {!!facets?.kinds.length && <OptionSelect aria-label="Kind" value={f.kind} onChange={set('kind')} className="min-w-28 flex-1" options={opts('Any kind', facets.kinds)} />}
-              {!!facets?.outcomes.length && <OptionSelect aria-label="Outcome" value={f.outcome} onChange={set('outcome')} className="min-w-28 flex-1" options={opts('Any outcome', facets.outcomes)} />}
-              {!!facets?.topics.length && <OptionSelect aria-label="Topic" value={f.topic} onChange={set('topic')} className="min-w-28 flex-1" options={opts('Any topic', facets.topics)} />}
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground"><Checkbox checked={auto} onCheckedChange={(yes) => setAuto(yes)} /> Agent-spawned runs</label>
+            {/* Two to a row on a phone, where a tap target's minimum width would squeeze them in one row. */}
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+              <OptionSelect aria-label="Project" value={f.project} onChange={set('project')} className="w-full sm:w-auto sm:min-w-32 sm:flex-1" options={[{ ...all, label: 'All projects' }, ...(projects ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sessions})` }))]} />
+              {!!facets?.kinds.length && <OptionSelect aria-label="Kind" value={f.kind} onChange={set('kind')} className="w-full sm:w-auto sm:min-w-28 sm:flex-1" options={opts('Any kind', facets.kinds)} />}
+              {!!facets?.outcomes.length && <OptionSelect aria-label="Outcome" value={f.outcome} onChange={set('outcome')} className="w-full sm:w-auto sm:min-w-28 sm:flex-1" options={opts('Any outcome', facets.outcomes)} />}
+              {!!facets?.topics.length && <OptionSelect aria-label="Topic" value={f.topic} onChange={set('topic')} className="w-full sm:w-auto sm:min-w-28 sm:flex-1" options={opts('Any topic', facets.topics)} />}
+              <label className="col-span-2 flex items-center gap-1.5 text-xs text-muted-foreground"><Checkbox checked={auto} onCheckedChange={(yes) => setAuto(yes)} /> Agent-spawned runs</label>
             </div>
 
             {q.length >= 2 ? (
