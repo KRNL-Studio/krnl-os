@@ -108,7 +108,8 @@ export default async ({ page, state, url, settle, shot, rpc }) => {
 
     // 2. The address holds the view: open an issue, go Back, then reload.
     const combinedAddress = page.url();
-    await issues.getByRole('button', { name: 'Fix sitemap' }).click();
+    // Exactly: the row's priority, status and assignee buttons name the issue too.
+    await issues.getByRole('button', { name: 'Fix sitemap', exact: true }).click();
     await page.waitForURL(/\/issues\/[^?]+$/);
     await settle();
     await page.goBack();
