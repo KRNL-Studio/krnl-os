@@ -37,6 +37,16 @@ export function restoreDesktopPlace() {
   }
 }
 
+export function listenForDesktopMenu(openSettings: () => void, openCommands: () => void) {
+  if (!inDesktop()) return;
+  window.addEventListener('krnl:open-settings', openSettings);
+  window.addEventListener('krnl:open-command-menu', openCommands);
+  return () => {
+    window.removeEventListener('krnl:open-settings', openSettings);
+    window.removeEventListener('krnl:open-command-menu', openCommands);
+  };
+}
+
 export function useSidebarBranch(kind: 'project' | 'folder', id: string, here: boolean) {
   const key = `atlas.desktop.${kind}.${id}.open`;
   const [open, setOpen] = useState(() => here || read(key) === '1');

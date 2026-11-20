@@ -33,6 +33,7 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod menu;
 mod native_auth;
 mod startup;
 mod update;
@@ -313,7 +314,9 @@ fn main() -> Result<()> {
         .init();
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
-    let app = tauri::Builder::default()
+    let shell = tauri::Builder::default();
+    let shell = if cfg!(target_os = "macos") { shell.menu(menu::build).on_menu_event(menu::handle) } else { shell };
+    let app = shell
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |tauri_app| {

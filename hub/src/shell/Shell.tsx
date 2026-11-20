@@ -77,7 +77,7 @@ import { projectPages } from './projectPages';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
-import { rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
+import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
 
@@ -112,9 +112,15 @@ export function Shell() {
 /* The palette and the dialogs live here, not in the sidebar: on a phone the
    sidebar is not mounted until it is opened, and ⌘K has to work regardless. */
 function ShellFrame({ data }: { data: WorkspaceData }) {
+  const navigate = useNavigate();
+  const workspaceId = data.workspace._id;
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newProject, setNewProject] = useState(false);
   const [invite, setInvite] = useState(false);
+  useEffect(() => listenForDesktopMenu(
+    () => { void navigate(`/w/${workspaceId}/settings`); },
+    () => { if (!modalOpen()) setPaletteOpen(true); },
+  ), [navigate, workspaceId]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!modifierShortcut(e, 'k')) return;
