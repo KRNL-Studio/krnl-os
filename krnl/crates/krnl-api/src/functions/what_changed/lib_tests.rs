@@ -182,7 +182,10 @@ fn remote_sends_one_command_and_reads_what_changeds_answer() {
                 match body["command"].as_str().unwrap() {
                     "down" => Err(Failure::Network("fetch failed".into())),
                     "slow" => Err(Failure::Timeout),
-                    "moved" => Ok(Response::new(302, "").with_header("location", "https://elsewhere.example")),
+                    moved if moved.starts_with("moved ") => {
+                        let status = moved["moved ".len()..].parse().unwrap();
+                        Ok(Response::new(status, r#"{"ok":true}"#).with_header("location", "https://elsewhere.example"))
+                    }
                     "html" => Ok(Response::new(502, "<html>Bad gateway</html>")),
                     "no-ok" => Ok(Response::of_json(200, &json!({ "ok": "yes" }))),
                     "list" => Ok(Response::of_json(200, &json!([true]))),
@@ -199,7 +202,10 @@ fn remote_sends_one_command_and_reads_what_changeds_answer() {
     };
     assert_eq!(refused("down"), ("service_unreachable".into(), UNREACHABLE.into()));
     assert_eq!(refused("slow"), ("service_unreachable".into(), TIMED_OUT.into()));
-    assert_eq!(refused("moved"), ("service_unreachable".into(), UNREACHABLE.into()));
+    // Every redirect fetch would follow is refused as fetch rejects it, whatever the answer holds.
+    for status in [301, 302, 303, 307, 308] {
+        assert_eq!(refused(&format!("moved {status}")), ("service_unreachable".into(), UNREACHABLE.into()));
+    }
     for command in ["html", "no-ok", "list"] {
         assert_eq!(refused(command), ("service_unreachable".into(), NOT_WHAT_CHANGED.into()));
     }
