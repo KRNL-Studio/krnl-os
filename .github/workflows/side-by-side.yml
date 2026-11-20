@@ -14,12 +14,15 @@ name: Side-by-side
 #
 # A change to either side can make them differ, so a pull request that changes krnl/ or hub/ runs it.
 # It has a workflow of its own because Core CI runs for krnl/ alone, and its Mac and Windows jobs have
-# no reason to run for a change to hub/.
+# no reason to run for a change to hub/. Before the scripts, node --test checks the scripts themselves,
+# the form page's HTML against the TS renderer, and the core's dev mode passes against @krnl/devmode's
+# verifier (packages/devmode), so a change to that package runs it too.
 on:
   pull_request:
     paths:
       - 'krnl/**'
       - 'hub/**'
+      - 'packages/devmode/**'
       - '.claude/skills/verify/**'
       - '.github/workflows/side-by-side.yml'
   # Also on main, so a pull request's first run starts from main's build cache.
@@ -28,6 +31,7 @@ on:
     paths:
       - 'krnl/**'
       - 'hub/**'
+      - 'packages/devmode/**'
       - '.claude/skills/verify/**'
       - '.github/workflows/side-by-side.yml'
   # Actions, Side-by-side, Run workflow: any branch.
@@ -96,7 +100,13 @@ jobs:
       - name: Install the hub's packages
         working-directory: hub
         run: npm ci
-      - name: Test answer normalisation
+      # Only jose: the pass test runs the package's verifier from its source.
+      - name: Install @krnl/devmode's dependencies
+        working-directory: packages/devmode
+        run: npm ci --omit=dev
+      - name: Test the scripts, the form page's HTML and dev mode passes
+        env:
+          KRNL_SERVE: krnl/target/debug/krnl-serve
         run: node --test krnl/tools/side-by-side/tests/*.test.mjs
       # The verify skill's start ends with a picture of the app's first page, in headless Chromium.
       - name: Install Chromium for the verify skill
