@@ -67,8 +67,8 @@ fn context<'a>(app: &'a App, who: &'a Identity, trusted: &StorageContext) -> Ctx
     }
 }
 
-// TS: hub/server/files.ts:222. Called by authenticated start, including an invalid start body.
-// Cascades remove only these sessions' private chunks and account links, at most 100 sessions.
+// TS: hub/server/files.ts:216. At most 100 sessions, oldest first; their chunks go with them. Run by
+// every authenticated start, before its body is read, and by the scheduler's periodic tick.
 pub(crate) fn cleanup_expired_uploads(w: &Write) -> Result<()> {
     w.conn().execute("delete from fileUploads where id in (select id from fileUploads where expires_at <= ?1 order by expires_at limit 100)", [now()])?;
     Ok(())

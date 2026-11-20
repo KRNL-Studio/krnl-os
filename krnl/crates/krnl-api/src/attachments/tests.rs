@@ -404,7 +404,8 @@ async fn folder_member_document_and_upload_owner_access_is_current() {
     }
 }
 
-// TS: hub/server/files.test.ts:302. Cleanup is owned by start, not chunk or finish; persists on reopen.
+// TS: hub/server/files.test.ts:302-311. Chunk and finish requests leave expired sessions; the next start
+// clears them, at most 100 at a time (files.ts:216,292). Sessions survive a reopen.
 #[tokio::test]
 async fn unfinished_expired_and_reopened_sessions_have_no_public_bytes_and_cleanup_is_bounded() {
     let mut w = World::new("attachment-expiry");
@@ -424,7 +425,10 @@ async fn unfinished_expired_and_reopened_sessions_have_no_public_bytes_and_clean
     assert_eq!(count(&w.app, "fileUploadChunks"), 1);
     assert_eq!(send(&app, "POST", "/api/attachments/start", None, None, b"{}").await.status, 401);
     assert_eq!(count(&w.app, "fileUploads"), 1);
-    assert_eq!(send(&app, "POST", "/api/attachments/start", Some(&app.token), None, b"{").await.status, 400);
+    assert_eq!(
+        send(&app, "POST", "/api/attachments/start", Some(&app.token), None, b"{").await.error(),
+        (400, "Invalid upload request".into())
+    );
     assert_eq!(count(&w.app, "fileUploads"), 0);
     assert_eq!(count(&w.app, "fileUploadChunks"), 0);
     w.app.store.write(|tx| {
