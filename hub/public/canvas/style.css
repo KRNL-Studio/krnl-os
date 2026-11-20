@@ -14,13 +14,13 @@
   --muted-foreground: #5e5e59;
   --accent: #f0f0ee;
   --accent-foreground: #1c1c1b;
-  --primary: #b5370c;
+  --primary: #1c1c1b;
   --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
   --destructive: #c4302a;
   --border: rgb(28 28 27 / 0.08);
   --input: rgb(28 28 27 / 0.14);
-  --ring: #c93d0e;
+  --ring: #474744;
   --elev-1: 0 0 0 1px rgb(28 28 27 / 0.08);
 
   /* Note colours: the app's tinted fills, so a note reads like the rest of the app. */
@@ -55,13 +55,13 @@
   --muted-foreground: #a4a49f;
   --accent: #252524;
   --accent-foreground: #ededeb;
-  --primary: #ff7d4a;
+  --primary: #ededeb;
   --primary-fill: #d4420e;
   --primary-foreground: #ffffff;
   --destructive: #f2675f;
   --border: rgb(237 237 235 / 0.075);
   --input: rgb(237 237 235 / 0.13);
-  --ring: #ff7d4a;
+  --ring: #c4c4bf;
   --elev-1: 0 0 0 1px rgb(237 237 235 / 0.075);
 
   --ink-100: #232322;
@@ -83,7 +83,7 @@ body {
 button, select, input { font: inherit; color: inherit; }
 button { background: none; border: 0; cursor: default; }
 [contenteditable] { outline: none; -webkit-user-select: text; user-select: text; cursor: text; }
-::selection { background: color-mix(in oklch, var(--primary) 28%, transparent); }
+::selection { background: color-mix(in oklch, var(--foreground) 18%, transparent); }
 * { scrollbar-width: thin; scrollbar-color: color-mix(in oklch, var(--foreground) 16%, transparent) transparent; }
 
 /* ---------------------------------------------------------------- canvas */
@@ -218,7 +218,7 @@ body.dragging .card { transition: none; }
 }
 .cmp.checklist .tick:hover { border-color: var(--ring); }
 .cmp.checklist .tick:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-.cmp.checklist li.ticked .tick { background: var(--primary-fill); border-color: var(--primary-fill); color: var(--primary-foreground); }
+.cmp.checklist li.ticked .tick { background: var(--foreground); border-color: var(--foreground); color: var(--background); }
 /* Done, not deleted: struck through and stepped back. */
 .cmp.checklist li.ticked > span { text-decoration: line-through; color: var(--muted-foreground); }
 
