@@ -108,6 +108,13 @@ pub(crate) fn answer(app: &App, identity: Option<&Identity>, text: &str, now: f6
         return empty(StatusCode::BAD_REQUEST);
     }
     let workspace_id = body.get("workspaceId").and_then(Value::as_str);
+    // The core's own line, not today's: what took a page or panel down, in the app's log as well as
+    // in the table, cleaned as the table keeps it.
+    tracing::warn!(
+        "[client-errors] the page failed at {}: {}",
+        super::clean_route(route),
+        super::clean_message(message)
+    );
     let report = Report { source: "browser", message, route, workspace_id, commit: None, count: 1 };
     let ctx = identity.map(|i| Ctx::new(app, i));
     match app.store.write(|w| record(w, ctx.as_ref(), &report).map_err(anyhow::Error::from)) {
