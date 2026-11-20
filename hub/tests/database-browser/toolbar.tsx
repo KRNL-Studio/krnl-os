@@ -16,7 +16,7 @@ const view = {
   _id: 'view',
   name: 'List',
   type: 'list',
-  config: {},
+  config: { filters: { propertyId: 'title', op: 'contains', value: 'Example' } },
 } as DatabaseData['views'][number];
 const workspace = { workspace: { _id: 'workspace' }, me: { role: 'owner' }, projects: [] } as WorkspaceData;
 const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });

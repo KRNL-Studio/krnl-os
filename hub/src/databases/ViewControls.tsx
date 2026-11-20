@@ -541,7 +541,8 @@ function FilterPanel({
         <span className="tabular-nums">
           {matched !== undefined && totalRows !== undefined && count > 0 ? (
             <>
-              <strong>{matched.toLocaleString('en-IN')}</strong> of {plural(totalRows, 'row')} match
+              <strong>{matched.toLocaleString('en-IN')}</strong> matching {matched === 1 ? 'row' : 'rows'} out of{' '}
+              {totalRows.toLocaleString('en-IN')}
             </>
           ) : (
             plural(totalRows ?? 0, 'row')

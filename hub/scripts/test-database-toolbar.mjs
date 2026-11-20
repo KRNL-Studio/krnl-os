@@ -84,3 +84,9 @@ test('the new-property type picker names the Properties list as its Back destina
   await editor.getByRole('button', { name: 'Back to properties', exact: true }).click({ timeout: 5000 });
   await expect(editor.getByRole('heading', { name: 'Properties', exact: true })).toBeVisible();
 });
+
+test('the filter summary reads correctly when one row out of one matches', async (t) => {
+  const page = await openToolbar(t, 1100);
+  await page.getByRole('button', { name: 'Filter', exact: true }).click();
+  await expect(page.locator('.db-panel-foot')).toHaveText(/1 matching row out of 1/);
+});
