@@ -2,29 +2,14 @@ import { FormulaEditor } from './FormulaEditor';
 import { useEffect, useState, type DragEvent } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
-import {
-  ArrowLeft,
-  ChevronRight,
-  GripVertical,
-  Pencil,
-  Plus,
-  Search,
-  Trash2,
-  Type,
-  X,
-} from 'lucide-react';
+import { ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -33,9 +18,12 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { nextOptionColour, OPTION_COLOURS, optionSwatch } from './presentation';
 import { typeLabel, typeMeta } from './propertyTypes';
+import { ChoiceSelect } from './ChoiceSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
 
 const pickable = propertyTypes.filter((t) => t !== 'title');
+/** "Sum", "Percent empty": a setting's name as a menu shows it. */
+const sentence = (value: string) => value[0].toUpperCase() + value.slice(1).replace(/_/g, ' ');
 
 function colorInputValue(color: string) {
   return optionSwatch(color).hex;
@@ -129,7 +117,10 @@ export function PropertyEditor({
     try {
       const saved = draft && properties.some((p) => p.id === draft.id);
       const usage = saved
-        ? ((await convex.query(api.databases.optionUsage, { databaseId, propertyId: draft.id })) as Record<string, number>)
+        ? ((await convex.query(api.databases.optionUsage, { databaseId, propertyId: draft.id })) as Record<
+            string,
+            number
+          >)
         : {};
       const count = usage[option.id] ?? 0;
       if (count) setRemoval({ id: option.id, name: option.name, count });
@@ -140,13 +131,8 @@ export function PropertyEditor({
   };
   const remove = async () => {
     if (!draft) return;
-    try {
-      await update({ databaseId, properties: properties.filter((p) => p.id !== draft.id) });
-      setConfirming(false);
-      back();
-    } catch (e) {
-      toast.error(errorText(e));
-    }
+    await update({ databaseId, properties: properties.filter((p) => p.id !== draft.id) });
+    back();
   };
   const settings = draft?.settings ?? {};
   const setSettings = (value: Partial<NonNullable<Property['settings']>>) => {
@@ -257,10 +243,10 @@ export function PropertyEditor({
           </SheetHeader>
           <div className="space-y-4 px-4 pb-5 db-controls">
             {conversion && (
-              <div className="rounded-lg border p-3 space-y-2">
+              <Card variant="padded" className="space-y-2">
                 <p className="text-sm">
-                  Conversion paused. Resume to finish changing {conversion.target.name}, or cancel to keep its
-                  current type and values.
+                  Conversion paused. Resume to finish changing {conversion.target.name}, or cancel to keep its current
+                  type and values.
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <Button disabled={busy} onClick={() => void save()}>
@@ -270,11 +256,11 @@ export function PropertyEditor({
                     Cancel conversion
                   </Button>
                 </div>
-              </div>
+              </Card>
             )}
             {view.step === 'list' && (
               <div className="space-y-3">
-                <ul className="divide-y divide-border/70 rounded-xl border" aria-label="Properties">
+                <Card variant="list" render={<ul />} aria-label="Properties">
                   {properties.map((p) => {
                     const Icon = typeMeta[p.type]?.icon ?? Type;
                     return (
@@ -293,7 +279,7 @@ export function PropertyEditor({
                       </li>
                     );
                   })}
-                </ul>
+                </Card>
                 <Button
                   variant="outline"
                   className="w-full max-md:min-h-11"
@@ -313,8 +299,8 @@ export function PropertyEditor({
                     aria-hidden
                   />
                   <span className="sr-only">Search property types</span>
-                  <input
-                    className="db-cell-input w-full pl-8 max-md:min-h-11"
+                  <Input
+                    className="pl-8 max-md:min-h-11"
                     placeholder="Search property types"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
@@ -380,8 +366,8 @@ export function PropertyEditor({
                 </div>
                 <label className="block space-y-1.5">
                   <span className="text-sm font-medium">Name</span>
-                  <input
-                    className="db-cell-input w-full max-md:min-h-11"
+                  <Input
+                    className="max-md:min-h-11"
                     aria-label="Property name"
                     value={draft.name}
                     onChange={(e) => setDraft({ ...draft, name: e.target.value })}
@@ -390,19 +376,17 @@ export function PropertyEditor({
                 {draft.type === 'relation' && (
                   <label className="block space-y-1.5">
                     <span className="text-sm font-medium">Database</span>
-                    <select
-                      className="db-cell-input w-full max-md:min-h-11"
-                      aria-label="Relation database"
+                    <ChoiceSelect
+                      label="Relation database"
+                      className="w-full max-md:min-h-11"
+                      size="default"
                       value={settings.relation?.databaseId ?? ''}
-                      onChange={(e) => setSettings({ relation: { databaseId: e.target.value, twoWay: true } })}
-                    >
-                      <option value="">Choose database</option>
-                      {targets?.map((t: { id: string; name: string }) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(value) => setSettings({ relation: { databaseId: value, twoWay: true } })}
+                      choices={[
+                        { value: '', label: 'Choose database' },
+                        ...(targets ?? []).map((t: { id: string; name: string }) => ({ value: t.id, label: t.name })),
+                      ]}
+                    />
                   </label>
                 )}
                 {draft.type === 'formula' && (
@@ -417,80 +401,72 @@ export function PropertyEditor({
                   <div className="space-y-3">
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Relation</span>
-                      <select
-                        className="db-cell-input w-full max-md:min-h-11"
-                        aria-label="Rollup relation"
+                      <ChoiceSelect
+                        label="Rollup relation"
+                        className="w-full max-md:min-h-11"
+                        size="default"
                         value={settings.rollup?.relationId ?? ''}
-                        onChange={(e) =>
+                        onChange={(value) =>
                           setSettings({
-                            rollup: { relationId: e.target.value, operation: settings.rollup?.operation ?? 'count' },
+                            rollup: { relationId: value, operation: settings.rollup?.operation ?? 'count' },
                           })
                         }
-                      >
-                        <option value="">Choose relation</option>
-                        {properties
-                          .filter((p) => p.type === 'relation')
-                          .map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                      </select>
+                        choices={[
+                          { value: '', label: 'Choose relation' },
+                          ...properties
+                            .filter((p) => p.type === 'relation')
+                            .map((p) => ({ value: p.id, label: p.name })),
+                        ]}
+                      />
                     </label>
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Calculate</span>
-                      <select
-                        className="db-cell-input w-full max-md:min-h-11"
-                        aria-label="Rollup operation"
+                      <ChoiceSelect
+                        label="Rollup operation"
+                        className="w-full max-md:min-h-11"
+                        size="default"
                         value={settings.rollup?.operation ?? 'count'}
-                        onChange={(e) =>
+                        onChange={(value) =>
                           setSettings({
                             rollup: {
                               relationId: settings.rollup?.relationId ?? '',
                               propertyId: settings.rollup?.propertyId,
-                              operation: e.target.value as (typeof rollupOperations)[number],
+                              operation: value as (typeof rollupOperations)[number],
                             },
                           })
                         }
-                      >
-                        {rollupOperations.map((op) => (
-                          <option key={op} value={op}>
-                            {op.replace(/_/g, ' ')}
-                          </option>
-                        ))}
-                      </select>
+                        choices={rollupOperations.map((op) => ({ value: op, label: sentence(op) }))}
+                      />
                     </label>
                     {settings.rollup?.operation !== 'count' && (
                       <label className="block space-y-1.5">
                         <span className="text-sm font-medium">Property</span>
-                        <select
-                          className="db-cell-input w-full max-md:min-h-11"
-                          aria-label="Related property"
+                        <ChoiceSelect
+                          label="Related property"
+                          className="w-full max-md:min-h-11"
+                          size="default"
                           value={settings.rollup?.propertyId ?? ''}
-                          onChange={(e) =>
+                          onChange={(value) =>
                             setSettings({
                               rollup: {
                                 relationId: settings.rollup?.relationId ?? '',
                                 operation: settings.rollup?.operation ?? 'count',
-                                propertyId: e.target.value,
+                                propertyId: value,
                               },
                             })
                           }
-                        >
-                          <option value="">Choose property</option>
-                          {targets
-                            ?.find(
-                              (t: { id: string }) =>
-                                t.id ===
-                                properties.find((p) => p.id === settings.rollup?.relationId)?.settings?.relation
-                                  ?.databaseId,
-                            )
-                            ?.properties.map((p: Property) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name}
-                              </option>
-                            ))}
-                        </select>
+                          choices={[
+                            { value: '', label: 'Choose property' },
+                            ...(
+                              targets?.find(
+                                (t: { id: string }) =>
+                                  t.id ===
+                                  properties.find((p) => p.id === settings.rollup?.relationId)?.settings?.relation
+                                    ?.databaseId,
+                              )?.properties ?? []
+                            ).map((p: Property) => ({ value: p.id, label: p.name })),
+                          ]}
+                        />
                       </label>
                     )}
                   </div>
@@ -499,40 +475,41 @@ export function PropertyEditor({
                   <div className="space-y-3">
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Format</span>
-                      <select
-                        className="db-cell-input w-full max-md:min-h-11"
-                        aria-label="Number format"
+                      <ChoiceSelect
+                        label="Number format"
+                        className="w-full max-md:min-h-11"
+                        size="default"
                         value={settings.format ?? 'plain'}
-                        onChange={(e) => setSettings({ format: e.target.value as 'plain' })}
-                      >
-                        {['plain', 'comma', 'currency', 'percent'].map((v) => (
-                          <option key={v} value={v}>
-                            {v}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(value) => setSettings({ format: value as 'plain' })}
+                        choices={['plain', 'comma', 'currency', 'percent'].map((v) => ({
+                          value: v,
+                          label: sentence(v),
+                        }))}
+                      />
                     </label>
                     {settings.format === 'currency' && (
                       <label className="block space-y-1.5">
                         <span className="text-sm font-medium">Currency</span>
-                        <select
-                          className="db-cell-input w-full max-md:min-h-11"
-                          aria-label="Currency"
+                        <ChoiceSelect
+                          label="Currency"
+                          className="w-full max-md:min-h-11"
+                          size="default"
                           value={settings.currency ?? '₹'}
-                          onChange={(e) => setSettings({ currency: e.target.value as '₹' | '$' })}
-                        >
-                          <option>₹</option>
-                          <option>$</option>
-                        </select>
+                          onChange={(value) => setSettings({ currency: value as '₹' | '$' })}
+                          choices={[
+                            { value: '₹', label: '₹' },
+                            { value: '$', label: '$' },
+                          ]}
+                        />
                       </label>
                     )}
                     <div className="flex gap-3">
                       {(['min', 'max'] as const).map((bound) => (
                         <label key={bound} className="block flex-1 space-y-1.5">
                           <span className="text-sm font-medium capitalize">{bound}</span>
-                          <input
+                          <Input
                             type="number"
-                            className="db-cell-input w-full max-md:min-h-11"
+                            className="max-md:min-h-11"
                             aria-label={`Number ${bound}`}
                             value={settings[bound] ?? ''}
                             onChange={(e) =>
@@ -547,8 +524,8 @@ export function PropertyEditor({
                 {draft.type === 'unique_id' && (
                   <label className="block space-y-1.5">
                     <span className="text-sm font-medium">Prefix</span>
-                    <input
-                      className="db-cell-input w-full max-md:min-h-11"
+                    <Input
+                      className="max-md:min-h-11"
                       aria-label="ID prefix"
                       value={settings.prefix ?? ''}
                       onChange={(e) => setSettings({ prefix: e.target.value })}
@@ -569,7 +546,7 @@ export function PropertyEditor({
                       <span className="text-sm font-medium">Options</span>
                       <span className="text-xs text-muted-foreground">{options.length} · drag to reorder</span>
                     </div>
-                    <ul className="space-y-1.5">
+                    <Card variant="list" render={<ul />}>
                       {options.map((option, i) => {
                         const patch = (value: Partial<typeof option>) =>
                           setOptions(options.map((o, j) => (j === i ? { ...o, ...value } : o)));
@@ -581,10 +558,7 @@ export function PropertyEditor({
                             onDragEnd={() => setDragging(null)}
                             onDragOver={(e) => e.preventDefault()}
                             onDrop={(e) => dropAt(e, i)}
-                            className={cn(
-                              'flex flex-wrap items-center gap-1.5 rounded-lg border bg-card p-1 pl-1',
-                              dragging === i && 'opacity-50',
-                            )}
+                            className={cn('flex items-center gap-1.5 p-1.5 pl-1', dragging === i && 'opacity-50')}
                           >
                             <span
                               className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11"
@@ -597,23 +571,24 @@ export function PropertyEditor({
                               value={colorInputValue(option.color)}
                               onPick={(hex) => patch({ color: hex })}
                             />
-                            <input
+                            <Input
                               aria-label="Option name"
-                              className="db-cell-input min-w-40 flex-[1_1_10rem] max-md:min-h-11"
+                              className="h-7 min-w-0 flex-1 max-md:min-h-11"
                               value={option.name}
                               onChange={(e) => patch({ name: e.target.value })}
                             />
                             {draft.type === 'status' && (
-                              <select
-                                aria-label={`Group for ${option.name}`}
-                                className="db-cell-input w-32 flex-none max-md:min-h-11"
+                              <ChoiceSelect
+                                label={`Group for ${option.name}`}
+                                className="w-28 min-w-0 flex-none max-md:min-h-11"
                                 value={option.group ?? 'todo'}
-                                onChange={(e) => patch({ group: e.target.value as 'todo' })}
-                              >
-                                <option value="todo">To do</option>
-                                <option value="in_progress">In progress</option>
-                                <option value="done">Done</option>
-                              </select>
+                                onChange={(value) => patch({ group: value as 'todo' })}
+                                choices={[
+                                  { value: 'todo', label: 'To do' },
+                                  { value: 'in_progress', label: 'In progress' },
+                                  { value: 'done', label: 'Done' },
+                                ]}
+                              />
                             )}
                             <span className="flex shrink-0 items-center">
                               <button
@@ -646,7 +621,7 @@ export function PropertyEditor({
                           </li>
                         );
                       })}
-                    </ul>
+                    </Card>
                     <Button
                       size="sm"
                       variant="outline"
@@ -719,27 +694,19 @@ export function PropertyEditor({
           if (removal) setOptions(options.filter((o) => o.id !== removal.id));
         }}
       />
-      <Dialog open={confirming} onOpenChange={setConfirming}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>Delete “{draft?.name}”?</DialogTitle>
-            <DialogDescription>
-              {draft?.type === 'select' || draft?.type === 'multi_select' || draft?.type === 'status'
-                ? `Its ${draft.settings?.options?.length ?? 0} options and the values on every row are removed from every view.`
-                : 'Its values on every row are removed from every view.'}{' '}
-              This can’t be undone.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="ghost" className="max-md:min-h-11" onClick={() => setConfirming(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" className="max-md:min-h-11" onClick={() => void remove()}>
-              Delete property
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={`Delete “${draft?.name ?? ''}”?`}
+        description={`${
+          draft?.type === 'select' || draft?.type === 'multi_select' || draft?.type === 'status'
+            ? `Its ${draft.settings?.options?.length ?? 0} options and the values on every row are removed from every view.`
+            : 'Its values on every row are removed from every view.'
+        } This can’t be undone.`}
+        confirmLabel="Delete property"
+        destructive
+        onConfirm={remove}
+      />
     </>
   );
 }
@@ -756,30 +723,13 @@ function ToggleRow({
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2">
+    <label className="flex cursor-pointer items-center justify-between gap-3 py-1">
       <span className="min-w-0">
         <span className="block text-sm font-medium">{label}</span>
         <span className="block text-xs text-muted-foreground">{hint}</span>
       </span>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={label}
-        onClick={() => onChange(!checked)}
-        className={cn(
-          'relative h-6 w-10 shrink-0 rounded-full transition-colors max-md:h-7 max-md:w-12',
-          checked ? 'bg-foreground' : 'bg-ink-300',
-        )}
-      >
-        <span
-          className={cn(
-            'absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-sm transition-transform max-md:size-6',
-            checked && 'translate-x-4 bg-background max-md:translate-x-5',
-          )}
-        />
-      </button>
-    </div>
+      <Switch aria-label={label} checked={checked} onCheckedChange={(next) => onChange(next)} />
+    </label>
   );
 }
 
@@ -794,7 +744,7 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
         aria-expanded={open}
         className="grid size-7 shrink-0 place-items-center rounded-full max-md:size-11"
       >
-        <span className="size-4 rounded-full ring-1 ring-black/10" style={{ background: current.hex }} aria-hidden />
+        <span className="size-4 rounded-full ring-1 ring-border" style={{ background: current.hex }} aria-hidden />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-auto p-2">
         <div role="radiogroup" aria-label={`Colour for ${name}`} className="grid grid-cols-5 gap-2">
@@ -814,7 +764,7 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
                 }}
                 className={cn(
                   'grid size-11 place-items-center rounded-full md:size-7',
-                  selected && 'ring-2 ring-offset-2 ring-ink-900',
+                  selected && 'ring-2 ring-ink-900 ring-offset-2 ring-offset-popover',
                 )}
               >
                 <span className="size-6 rounded-full md:size-5" style={{ background: swatch.hex }} aria-hidden />
