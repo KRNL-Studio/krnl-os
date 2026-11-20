@@ -100,18 +100,66 @@ pub struct Scan<'r, 'c> {
 
 pub(crate) const BATCH: usize = 64;
 
+/// Whether an index of `table` starts with exactly the fields of `eq`, in any order. Then a scan
+/// seeks it by its key columns (index.rs). One with no other fields is also in the scan's order
+/// (`created`, `id` after them), so its rows need no sort.
+fn keyed(table: Table, eq: &[(String, Value)]) -> bool {
+    !eq.is_empty()
+        && crate::schema::indexes().any(|i| {
+            i.table() == table
+                && i.fields().len() >= eq.len()
+                && eq.iter().all(|(f, _)| i.fields()[..eq.len()].contains(&f.as_str()))
+        })
+}
+
+// TS: hub/server/engine/sql.ts:172 compares exact JSON kinds, including absent fields.
+// Indexed predicates use the generated kind and value columns so SQLite can seek the index.
+fn conditions(table: Table, eq: &[(String, Value)], sql: &mut String, params: &mut Vec<Sql>) {
+    let keyed = keyed(table, eq);
+    for (f, v) in eq {
+        if v.is_array() || v.is_object() {
+            // JSONB compares nested numbers by value. An index stores the original JSON text.
+            let (kind, value) = crate::index::arg_key(v);
+            if keyed {
+                let [t, _] = crate::index::columns(f);
+                *sql += &format!(" and {t} = {kind}");
+            }
+            let json = field(f).replacen("->>", "->", 1);
+            params.push(value);
+            *sql += &format!(" and krnl_jsonb_eq({json}, ?{})", params.len());
+            continue;
+        }
+        if keyed {
+            let [t, c] = crate::index::columns(f);
+            let (kind, value) = crate::index::arg_key(v);
+            params.push(value);
+            *sql += &format!(" and {t} = {kind} and {c} = ?{}", params.len());
+        } else {
+            let kind = format!("json_type(doc, '$.{f}')");
+            let types = match v {
+                Value::Null => {
+                    *sql += &format!(" and {kind} is null");
+                    continue;
+                }
+                Value::Bool(_) => "'true', 'false'",
+                Value::Number(_) => "'integer', 'real'",
+                Value::String(_) => "'text'",
+                Value::Array(_) => "'array'",
+                Value::Object(_) => "'object'",
+            };
+            params.push(to_sql(v));
+            *sql += &format!(" and {kind} in ({types}) and {} = ?{}", field(f), params.len());
+        }
+    }
+}
+
 impl<'r, 'c> Scan<'r, 'c> {
-    fn fill(&mut self) -> Result<()> {
+    /// The next batch uses exact JSON kinds. Where an index covers the equal fields, its
+    /// generated kind/value columns let SQLite seek it.
+    fn query(&self) -> (String, Vec<Sql>) {
         let mut sql = format!("select id, created, doc from {} where 1", self.table.name());
         let mut params: Vec<Sql> = Vec::new();
-        for (f, v) in &self.eq {
-            if v.is_null() {
-                sql += &format!(" and {} is null", field(f));
-            } else {
-                params.push(to_sql(v));
-                sql += &format!(" and {} = ?{}", field(f), params.len());
-            }
-        }
+        conditions(self.table, &self.eq, &mut sql, &mut params);
         let (cmp, dir) = if self.order == Order::Asc { (">", "asc") } else { ("<", "desc") };
         if let Some(p) = &self.after {
             params.push(Sql::Real(p.created));
@@ -119,6 +167,11 @@ impl<'r, 'c> Scan<'r, 'c> {
             sql += &format!(" and (created, id) {cmp} (?{}, ?{})", params.len() - 1, params.len());
         }
         sql += &format!(" order by created {dir}, id {dir} limit {BATCH}");
+        (sql, params)
+    }
+
+    fn fill(&mut self) -> Result<()> {
+        let (sql, params) = self.query();
         let mut stmt = self.read.conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |r| {
@@ -207,14 +260,7 @@ impl<'c> Read<'c> {
         track::note_range_read(self, table, &eq)?;
         let mut sql = format!("select count(*) from {} where 1", table.name());
         let mut params = Vec::new();
-        for (f, v) in &eq {
-            if v.is_null() {
-                sql += &format!(" and {} is null", field(f));
-            } else {
-                params.push(to_sql(v));
-                sql += &format!(" and {} = ?{}", field(f), params.len());
-            }
-        }
+        conditions(table, &eq, &mut sql, &mut params);
         Ok(self.conn.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))?
             as u64)
     }
@@ -442,7 +488,7 @@ impl<'c> Write<'c> {
 mod tests {
     use super::*;
     use crate::{temp_db, Store};
-    use krnl_core::access::Viewer;
+    use krnl_core::access::{Viewer, Visible};
     use serde_json::json;
 
     fn obj(v: Value) -> Doc {
@@ -637,5 +683,155 @@ mod tests {
         });
         assert!(format!("{:#}", read.expect_err("a read with a read it could not note answered"))
             .contains("reading issueActivity"));
+    }
+
+    /// The plan SQLite makes for a scan of `table` by `eq`, from a cursor.
+    fn scan_plan(store: &Store, table: Table, eq: &[(&str, Value)]) -> String {
+        store
+            .read(|r| {
+                let eq = eq.iter().map(|(f, v)| ((*f).to_owned(), v.clone())).collect();
+                let after = Some(Page { created: 1.0, id: "x".into() });
+                let scan =
+                    Scan { read: r, table, eq, order: Order::Asc, after, batch: Vec::new().into_iter(), done: false };
+                let (sql, params) = scan.query();
+                let plan: Vec<String> = r
+                    .conn()
+                    .prepare(&format!("explain query plan {sql}"))?
+                    .query_map(rusqlite::params_from_iter(params), |row| row.get(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(plan.join("; "))
+            })
+            .unwrap()
+    }
+
+    /// A scan by equal fields seeks the index that starts with them, as today's backend reads the
+    /// same rows through an index: without it a lookup that finds nothing reads the whole table.
+    #[test]
+    fn a_scan_seeks_the_index_that_starts_with_its_fields() {
+        let store = Store::open(&temp_db("docs-scan-plan"), &[8u8; 32]).unwrap();
+        for eq in [
+            vec![("boardId", json!("b")), ("name", json!("a.png"))],
+            vec![("name", json!("a.png")), ("boardId", json!("b"))],
+        ] {
+            let plan = scan_plan(&store, Table::BoardMedia, &eq);
+            assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_boardId_and_name ("), "{plan}");
+            assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        let plan = scan_plan(&store, Table::BoardMedia, &[("storageId", json!("s"))]);
+        assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_storageId ("), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        // Booleans use one exact kind and retain the index seek.
+        let plan = scan_plan(&store, Table::BoardMedia, &[("storageId", json!(true))]);
+        assert!(plan.starts_with("SEARCH boardMedia USING INDEX boardMedia_by_storageId ("), "{plan}");
+        // A field no index starts with is filtered as before.
+        let plan = scan_plan(&store, Table::BoardMedia, &[("name", json!("a.png"))]);
+        assert!(plan.starts_with("SCAN boardMedia"), "{plan}");
+    }
+
+    // TS: hub/server/engine/sql.ts:172 and runtime.ts:781 distinguish JSON kinds and absent from explicit null.
+    #[test]
+    fn scans_first_and_count_use_typed_equality_across_batches_and_cursors() {
+        let store = Store::open(&temp_db("docs-scan-typed"), &[9u8; 32]).unwrap();
+        let values = [
+            json!(1),
+            json!(1.0),
+            json!(true),
+            json!(0),
+            json!(false),
+            json!([1]),
+            json!("[1]"),
+            json!({"a":1}),
+            json!("{\"a\":1}"),
+            json!(null),
+        ];
+        store
+            .write(|w| {
+                for _ in 0..BATCH + 2 {
+                    for value in &values {
+                        w.insert(Table::BoardMedia, obj(json!({"storageId":value,"probe":value})))?;
+                    }
+                    w.insert(Table::BoardMedia, Doc::new())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let all: Vec<Doc> = store
+            .read(|r| {
+                Ok(r.scan(Table::BoardMedia, &[], Order::Asc, None)?
+                    .visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10000)
+                    .into_iter()
+                    .map(Visible::into_inner)
+                    .collect())
+            })
+            .unwrap();
+        for field in ["storageId", "probe"] {
+            for (probe, stored) in [(json!([1.0]), json!([1])), (json!({"a":1.0}), json!({"a":1}))] {
+                let eq = [(field, probe)];
+                store
+                    .read(|r| {
+                        assert_eq!(r.count(Table::BoardMedia, &eq)?, (BATCH + 2) as u64);
+                        assert_eq!(r.first(Table::BoardMedia, &eq)?.unwrap()[field], stored);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            // indexed and unindexed
+            for value in values.iter().chain([json!("missing")].iter()) {
+                let mut want: Vec<Doc> = all
+                    .iter()
+                    .filter(|doc| {
+                        if value.is_null() {
+                            return !doc.contains_key(field);
+                        }
+                        match (doc.get(field), value) {
+                            (Some(Value::Number(a)), Value::Number(b)) => a.as_f64() == b.as_f64(),
+                            (Some(a), b) => a == b,
+                            _ => false,
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                let eq = [(field, value.clone())];
+                store
+                    .read(|r| {
+                        assert_eq!(r.first(Table::BoardMedia, &eq)?, want.first().cloned());
+                        assert_eq!(r.count(Table::BoardMedia, &eq)?, want.len() as u64);
+                        Ok(())
+                    })
+                    .unwrap();
+                for order in [Order::Asc, Order::Desc] {
+                    if order == Order::Desc {
+                        want.reverse();
+                    }
+                    let got: Vec<Doc> = store
+                        .read(|r| {
+                            Ok(r.scan(Table::BoardMedia, &eq, order, None)?
+                                .visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10000)
+                                .into_iter()
+                                .map(Visible::into_inner)
+                                .collect())
+                        })
+                        .unwrap();
+                    assert_eq!(got, want, "{field} {value} {order:?}");
+                    if let Some(at) = want.get(BATCH) {
+                        let after = Page {
+                            created: at.get("_creationTime").unwrap().as_f64().unwrap(),
+                            id: at.get("_id").unwrap().as_str().unwrap().to_owned(),
+                        };
+                        let rest: Vec<Doc> = store
+                            .read(|r| {
+                                Ok(r.scan(Table::BoardMedia, &eq, order, Some(after))?
+                                    .visible_take(&me(), &|_: &Viewer, _: &Doc| true, 10000)
+                                    .into_iter()
+                                    .map(Visible::into_inner)
+                                    .collect())
+                            })
+                            .unwrap();
+                        assert_eq!(rest, want[BATCH + 1..]);
+                    }
+                }
+            }
+        }
     }
 }

@@ -443,15 +443,21 @@ fn jsonb_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Gives `conn` the function the words tables' triggers call, `krnl_search_lexemes(json)`: the
-/// lexemes of a field from its JSON (`doc -> '$.field'`, null when the row has no such field), as a
-/// JSON array. Every connection has it, so every write keeps the words tables (`search!`).
+/// Registers the search triggers' lexeme extractor and JSONB equality for compound scan keys.
 pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function("krnl_search_lexemes", 1, flags, |ctx| {
         let json = ctx.get_raw(0).as_str_or_null().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         let words = lexemes(json).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         Ok(Value::from(words).to_string())
+    })?;
+    conn.create_scalar_function("krnl_jsonb_eq", 2, flags, |ctx| {
+        let Some(left) = ctx.get::<Option<String>>(0)? else {
+            return Ok(false);
+        };
+        let right: String = ctx.get(1)?;
+        let parse = |text: &str| serde_json::from_str(text).map_err(|e| rusqlite::Error::UserFunctionError(e.into()));
+        Ok(jsonb_eq(&parse(&left)?, &parse(&right)?))
     })
 }
 

@@ -87,7 +87,7 @@ impl Index {
 }
 
 /// The two key columns of a field (schema/mod.rs, `key!`): its kind of value, then the value.
-fn columns(field: &str) -> [String; 2] {
+pub(crate) fn columns(field: &str) -> [String; 2] {
     [format!("ix_{field}_t"), format!("ix_{field}_v")]
 }
 
@@ -245,7 +245,7 @@ fn sort_key(v: Option<&Value>) -> (i64, Sql) {
 }
 
 /// The key of a value a caller gives, where null means the field is absent.
-fn arg_key(v: &Value) -> (i64, Sql) {
+pub(crate) fn arg_key(v: &Value) -> (i64, Sql) {
     sort_key(Some(v).filter(|v| !v.is_null()))
 }
 
