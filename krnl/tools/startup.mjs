@@ -40,7 +40,9 @@ const MARKS = [
 function once() {
   return new Promise((resolve, reject) => {
     const args = ['--windows', WINDOWS, ...(DB ? ['--db', DB] : [])];
-    const child = spawn(BIN, args, { env: { ...process.env, RUST_LOG: 'info', NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    // KRNL_NO_DIALOG: an app that can't start says why on stderr and quits, rather than wait on a dialog.
+    const env = { ...process.env, RUST_LOG: 'info', NO_COLOR: '1', KRNL_NO_DIALOG: '1' };
+    const child = spawn(BIN, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const marks = {};
     let text = '';
     const onData = (chunk) => {

@@ -54,6 +54,11 @@ The desktop app, with two windows on one database (build the UI first):
 cargo run -p krnl-desktop -- --windows 2
 ```
 
+When it can't start, it says why in a dialog, adds the details to `startup.log` in the app's log
+folder, and exits with code 1 once the dialog is answered. Unattended runs set `KRNL_NO_DIALOG=1`
+(as `tools/smoke.mjs` and `tools/startup.mjs` do, and `--smoke` implies it): the app then prints the
+message and the error to stderr and exits 1 at once, with no dialog to wait on.
+
 The packages, as the Desktop release workflow builds them (`.github/workflows/krnl-release.yml`):
 a `.deb` and an AppImage on Ubuntu 22.04, and one `.dmg` holding the Apple silicon and Intel builds.
 Each is then installed on a clean runner and opened with `tools/smoke.mjs --installed`, and the

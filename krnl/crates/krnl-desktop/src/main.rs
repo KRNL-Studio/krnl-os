@@ -27,10 +27,14 @@ use anyhow::{Context, Result};
 use krnl_api::{App, Identity};
 use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
+use startup::{At, Failure, Step};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(target_os = "macos")]
+mod macos;
 mod native_auth;
+mod startup;
 mod update;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
@@ -91,10 +95,47 @@ fn lock_file(db: &Path) -> PathBuf {
 /// The lock on a link's own name, held as long as the app runs.
 struct LinkLock(#[allow(dead_code)] DbLock);
 
+struct Opened {
+    /// The database's real path, every link resolved.
+    db: PathBuf,
+    store: Store,
+    /// Held when the database was named through a link.
+    link: Option<LinkLock>,
+}
+
+/// Opens the database at `given` under its lock, with its key from `keys`.
+fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Opened, Failure> {
+    let found = |path: &Path| krnl_keys::real_path(path).at(Step::Files(given.to_owned()));
+    // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
+    let db = found(given)?;
+    // The lock comes first: two launches at once must not both make a key.
+    let lock = DbLock::take(&db).at(Step::Lock(db.clone()))?;
+    // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
+    let link = if found(&lock_file(given))? != found(&lock_file(&db))? {
+        Some(LinkLock(DbLock::take(given).at(Step::Lock(db.clone()))?))
+    } else {
+        None
+    };
+    // The key's step checks the files too; a database whose files don't add up fails here instead,
+    // so that step fails only for the keychain.
+    krnl_keys::database_is_new(&db).at(Step::Files(db.clone()))?;
+    let key = krnl_keys::database_key_for(keys, &db).at(Step::Key(db.clone()))?;
+    tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
+    let store = Store::open_locked(lock, &db, &key)
+        .with_context(|| format!("opening {}", db.display()))
+        .at(Step::Open(db.clone()))?;
+    tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
+    Ok(Opened { db, store, link })
+}
+
 /// The person's name, from the account they are signed in to the computer with.
 fn os_name() -> String {
     if let Ok(n) = std::env::var("KRNL_NAME") {
         return n;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(full) = macos::full_name() {
+        return full;
     }
     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
     #[cfg(target_os = "linux")]
@@ -143,6 +184,36 @@ fn open_window(app: &tauri::AppHandle, n: usize, origin: &str, script: &str, sta
     Ok(())
 }
 
+/// The core's own async runtime, so a start that fails once the core is serving can stop it: dropping
+/// this ends its tasks (the server, the scheduler), which lets go of the database, its lock and the
+/// port. On Tauri's runtime they would run on until the process ends.
+struct Core(Option<tokio::runtime::Runtime>);
+
+impl Core {
+    fn start() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("krnl-core")
+            .build()
+            .context("starting the core's threads")?;
+        Ok(Core(Some(runtime)))
+    }
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.0.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // A task busy with the database gets a moment to finish, so the database is closed rather than
+        // cut off mid-write when the process ends. One that takes longer is left to run.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+}
+
 /// Listen on the port this database used last time, so the window keeps its origin and with it
 /// everything the UI saved in the browser storage (the theme, view choices, unsent drafts). Only
 /// when that port is taken does it move to a new one, and remember that.
@@ -158,76 +229,296 @@ async fn listen(app: &Arc<App>, db: &Path) -> Result<u16> {
         },
         None => krnl_api::serve(app.clone(), 0).await?,
     };
-    // The server task runs for the life of the process; its handle is not needed.
+    // The server task runs until the core stops (`Core`); its handle is not needed.
     let (port, _task) = served;
     if last != Some(port) {
-        std::fs::write(&file, port.to_string())?;
+        std::fs::write(&file, port.to_string()).with_context(|| format!("saving the port in {}", file.display()))?;
     }
     Ok(port)
 }
 
+/// Everything from the shell being ready to the windows being open.
+fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result<(), Failure> {
+    tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
+    let profile = key_profile()?;
+    let handle = tauri_app.handle().clone();
+    let data = handle.path().app_data_dir().context("no app data folder")?;
+    std::fs::create_dir_all(&data)
+        .with_context(|| format!("making {}", data.display()))
+        .at(Step::Files(data.clone()))?;
+    let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+    let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile }, started)?;
+    if let Some(file) = arg("--import") {
+        let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
+        let report = krnl_import::import(&store, Path::new(&file), &email)?;
+        print!("{report}");
+        tracing::info!(target: "krnl::import", "moved in {} rows and {} files from {file}", report.rows(), report.files);
+    }
+    let bundled = handle.path().resource_dir().map(|d| d.join("ui")).ok();
+    let ui = bundled.filter(|d| d.join("index.html").is_file()).or_else(|| {
+        // Run from the source tree: the UI built next door.
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../hub/dist-desktop");
+        dev.join("index.html").is_file().then_some(dev)
+    });
+    let ui = ui.context("the UI is not built: run `npm run build:desktop` in hub/")?;
+    let identity =
+        Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
+    let name = identity.name.clone();
+    let mut app = App::new(store, identity, Some(ui));
+    app.started = started;
+    native_auth::install(&mut app);
+    let app = Arc::new(app);
+    let core = Core::start()?;
+    let port = core.block_on(listen(&app, &db))?;
+    let origin = format!("http://127.0.0.1:{port}");
+    tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
+    #[cfg(feature = "smoke")]
+    smoke::announce(&origin, &app.token);
+    let script = token_script(&origin, &app.token, &name);
+    for n in 0..windows {
+        open_window(&handle, n, &origin, &script, started)?;
+    }
+    // Kept only now: a failure before this lets go of the core, the database and its locks.
+    tauri_app.manage(app);
+    tauri_app.manage(core);
+    if let Some(link) = link {
+        tauri_app.manage(link);
+    }
+    update::check_in_background(handle);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let started = Instant::now();
+    #[cfg(target_os = "macos")]
+    macos::ignore_saved_state();
     krnl_api::limit_heaps();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let windows: usize = arg("--windows").map(|n| n.parse()).transpose()?.unwrap_or(1).max(1);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |tauri_app| {
-            tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
-            let profile = key_profile()?;
-            let handle = tauri_app.handle().clone();
-            let data = handle.path().app_data_dir().context("no app data folder")?;
-            std::fs::create_dir_all(&data)?;
-            let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
-            // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
-            let db = krnl_keys::real_path(&given)?;
-            // The lock comes first: two launches at once must not both make a key.
-            let lock = DbLock::take(&db)?;
-            // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
-            if krnl_keys::real_path(&lock_file(&given))? != krnl_keys::real_path(&lock_file(&db))? {
-                tauri_app.manage(LinkLock(DbLock::take(&given)?));
+            // Never an error back to Tauri: it would panic, and the app would vanish without a word.
+            if let Err(failure) = start(tauri_app, windows, started) {
+                startup::fail(tauri_app.handle(), failure);
             }
-            let key = krnl_keys::database_key_for(&KeySource::Keychain { profile }, &db)?;
-            tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
-            let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
-            tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
-            if let Some(file) = arg("--import") {
-                let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
-                let report = krnl_import::import(&store, Path::new(&file), &email)?;
-                print!("{report}");
-                tracing::info!(target: "krnl::import", "moved in {} rows and {} files from {file}", report.rows(), report.files);
-            }
-            let ui = handle.path().resource_dir().map(|d| d.join("ui")).ok().filter(|d| d.join("index.html").is_file()).or_else(|| {
-                // Run from the source tree: the UI built next door.
-                let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../hub/dist-desktop");
-                dev.join("index.html").is_file().then_some(dev)
-            });
-            let ui = ui.context("the UI is not built: run `npm run build:desktop` in hub/")?;
-            let identity = Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
-            let name = identity.name.clone();
-            let mut app = App::new(store, identity, Some(ui));
-            app.started = started;
-            native_auth::install(&mut app);
-            let app = Arc::new(app);
-            let port = tauri::async_runtime::block_on(listen(&app, &db))?;
-            let origin = format!("http://127.0.0.1:{port}");
-            tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
-            #[cfg(feature = "smoke")]
-            smoke::announce(&origin, &app.token);
-            let script = token_script(&origin, &app.token, &name);
-            for n in 0..windows {
-                open_window(&handle, n, &origin, &script, started)?;
-            }
-            tauri_app.manage(app);
-            update::check_in_background(handle);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .context("running the window")?;
+        .build(tauri::generate_context!())
+        .context("building the app")?;
+    app.run(|handle, event| startup::on_event(handle, &event));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use startup::notice;
+
+    /// A folder of a test's own in the temp folder, removed with everything in it when dropped.
+    pub(crate) struct Scratch(PathBuf);
+
+    impl Scratch {
+        pub(crate) fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("krnl-desktop-{}-{name}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            let_in(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Gives back the permissions a test took from the folders under `path`, so they can be removed.
+    #[cfg(unix)]
+    fn let_in(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                let_in(&entry.path());
+            }
+        }
+    }
+
+    /// A database path, `krnl.db` in a scratch folder that goes when the first is dropped.
+    fn temp_db(name: &str) -> (Scratch, PathBuf) {
+        let dir = Scratch::new(name);
+        let db = dir.path().join("krnl.db");
+        (dir, db)
+    }
+
+    /// Whether the system kept this account out (`tried` failed). Root is let in everywhere, and then
+    /// `test` says on stderr, which the test harness leaves alone, that it checked nothing.
+    #[cfg(unix)]
+    fn kept_out<T>(test: &str, tried: std::io::Result<T>) -> bool {
+        use std::io::Write;
+        if tried.is_ok() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{test}: checked nothing, as this account (root?) opens files and folders it has no permission to"
+            );
+        }
+        tried.is_err()
+    }
+
+    /// The `n`th of a few test keys.
+    fn key(n: u8) -> KeySource {
+        KeySource::Hex(format!("{n:02x}").repeat(32))
+    }
+
+    fn open(db: &Path, n: u8) -> Result<Opened, Failure> {
+        open_database(db, &key(n), Instant::now())
+    }
+
+    /// The dialog's title and message when opening `db` with key `n` fails.
+    fn refused(db: &Path, n: u8) -> startup::Notice {
+        let failure = open(db, n).err().expect("the database opened");
+        notice(&failure, None)
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_says_to_update_or_move_it() {
+        let (_dir, named) = temp_db("newer-name");
+        let opened = open(&named, 1).unwrap();
+        opened
+            .store
+            .write(|w| {
+                Ok(w.conn().execute("insert into migrations (name, at) values ('later/001-something', 0)", [])?)
+            })
+            .unwrap();
+        drop(opened);
+        let n = refused(&named, 1);
+        assert_eq!(n.title, "This database needs a newer version of KRNL OS");
+        assert!(n.message.contains("Install the latest version of KRNL OS"), "{}", n.message);
+        let real = krnl_keys::real_path(&named).unwrap();
+        assert!(n.message.contains(&format!("The database is {}.", real.display())), "{}", n.message);
+        assert!(n.message.contains("whose name starts with \"krnl.db\""), "{}", n.message);
+        assert!(n.message.contains("which this build does not know"), "{}", n.message);
+
+        let (_dir, counted) = temp_db("newer-count");
+        let opened = open(&counted, 1).unwrap();
+        opened.store.write(|w| Ok(w.conn().execute_batch("pragma user_version = 4")?)).unwrap();
+        drop(opened);
+        assert_eq!(refused(&counted, 1).title, "This database needs a newer version of KRNL OS");
+    }
+
+    #[test]
+    fn a_database_another_copy_holds_says_so() {
+        let (_dir, db) = temp_db("held");
+        let _held = open(&db, 2).unwrap();
+        assert_eq!(refused(&db, 2).title, "KRNL OS is already open");
+    }
+
+    #[test]
+    fn a_key_that_does_not_open_the_database_says_so() {
+        let (_dir, db) = temp_db("wrong-key");
+        drop(open(&db, 3).unwrap());
+        let n = refused(&db, 4);
+        assert_eq!(n.title, "The key on this computer doesn't open your database");
+        assert!(n.message.contains("Nothing in it has been changed"), "{}", n.message);
+    }
+
+    #[test]
+    fn a_key_that_cant_be_had_is_told_as_the_keychains() {
+        let (_dir, db) = temp_db("no-key");
+        let failure =
+            open_database(&db, &KeySource::Hex("not hex".into()), Instant::now()).err().expect("opened without a key");
+        assert_eq!(notice(&failure, None).title, "KRNL OS couldn't get your database key");
+    }
+
+    /// Names the database `keyless_launch` opens.
+    #[cfg(target_os = "linux")]
+    const KEYLESS: &str = "KRNL_TEST_KEYLESS_DB";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_database_whose_key_is_nowhere_says_so() {
+        let (_dir, db) = temp_db("keyless");
+        // Its key given here, so it is kept nowhere: not in a key store, not beside it.
+        drop(open(&db, 7).unwrap());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::keyless_launch", "--ignored", "--nocapture"])
+            .env(KEYLESS, &db)
+            // A bus that isn't there: krnl-keys finds no keyring to ask, so this account's is never asked.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/krnl-desktop-test-bus")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains("1 passed"), "keyless_launch did not run: {said}");
+    }
+
+    /// A launch on the database `KEYLESS` names with the key store out of reach, as
+    /// `a_database_whose_key_is_nowhere_says_so` runs it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by a_database_whose_key_is_nowhere_says_so, with no session bus"]
+    fn keyless_launch() {
+        let Ok(db) = std::env::var(KEYLESS) else { return };
+        let keys = KeySource::Keychain { profile: "test-keyless".into() };
+        let failure = open_database(Path::new(&db), &keys, Instant::now()).err().expect("opened with no key");
+        let n = notice(&failure, None);
+        assert_eq!(n.title, "KRNL OS can't find the key for your database", "{:#}", failure.error);
+        assert!(n.message.contains("this computer's keyring, where it may be kept, isn't running"), "{}", n.message);
+        let real = krnl_keys::real_path(Path::new(&db)).unwrap();
+        assert!(n.message.contains(&format!("The database is {}.", real.display())), "{}", n.message);
+    }
+
+    #[test]
+    fn files_that_dont_add_up_are_not_blamed_on_the_keychain() {
+        let (_dir, db) = temp_db("lone-log");
+        std::fs::write(&db, "").unwrap();
+        std::fs::write(db.with_file_name("krnl.db-wal"), "pages").unwrap();
+        let n = refused(&db, 5);
+        assert_eq!(n.title, "KRNL OS couldn't start");
+        assert!(n.message.contains("write-ahead log"), "{}", n.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_the_account_cant_read_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, db) = temp_db("unreadable");
+        drop(open(&db, 6).unwrap());
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if kept_out("a_database_the_account_cant_read_says_so", std::fs::File::open(&db)) {
+            let n = refused(&db, 6);
+            assert_eq!(n.title, "KRNL OS can't open your database file");
+            let real = krnl_keys::real_path(&db).unwrap();
+            assert!(n.message.contains(&format!("change {}, or the folder it is in", real.display())), "{}", n.message);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_account_cant_open_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("closed-folder");
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if kept_out("a_folder_the_account_cant_open_says_so", std::fs::read_dir(&closed)) {
+            let db = closed.join("krnl.db");
+            let n = refused(&db, 8);
+            assert_eq!(n.title, "KRNL OS can't open your database file");
+            assert!(n.message.contains(&format!("change {}, or the folder it is in", db.display())), "{}", n.message);
+        }
+    }
 }

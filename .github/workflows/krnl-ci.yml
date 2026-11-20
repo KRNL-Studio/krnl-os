@@ -126,7 +126,11 @@ jobs:
       - name: Stand in for the built UI
         run: mkdir -p ../hub/dist-desktop
       - name: Clippy
-        run: cargo clippy -p krnl-desktop --locked -- -D warnings
+        run: cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings
+      # What the app tells a person when it can't start depends on the words of other crates' errors,
+      # and these tests are what notices when those words change.
+      - name: Test
+        run: cargo test -p krnl-desktop --locked
       # krnl-api's test-identities feature answers requests as people other than the app's own. The
       # desktop app must refuse to build with it, and refuse for that reason.
       - name: The desktop app refuses the side-by-side build

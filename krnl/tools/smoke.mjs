@@ -91,9 +91,11 @@ const MARKS = [
   ['firstAnswer', /first answer at (\d+) ms/],
 ];
 
-/** The app's environment. On Linux, everything it and its helpers keep lives under the temporary folder. */
+/** The app's environment. On Linux, everything it and its helpers keep lives under the temporary folder.
+    KRNL_NO_DIALOG: an app that can't start says why on stderr and quits, rather than wait on a dialog
+    nobody here answers (an --installed launch has no --smoke to tell it by). */
 function environment() {
-  const env = { ...process.env, RUST_LOG: 'info', NO_COLOR: '1', KRNL_NAME: 'Smoke Test' };
+  const env = { ...process.env, RUST_LOG: 'info', NO_COLOR: '1', KRNL_NAME: 'Smoke Test', KRNL_NO_DIALOG: '1' };
   if (!ISOLATED) return env;
   env.SMOKE_KEYRING_PID = KEYRING_PID;
   // TMPDIR too: xvfb-run keeps its Xauthority file in a folder of its own there.
