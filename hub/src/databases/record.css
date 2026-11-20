@@ -25,7 +25,7 @@
   margin: 0;
   padding: 0;
   font-family: var(--font-display, 'Geist', system-ui, sans-serif);
-  font-size: 28px;
+  font-size: var(--text-2xl);
   line-height: 34px;
   font-weight: 700;
   letter-spacing: -0.03em;
@@ -37,7 +37,7 @@
   color: var(--muted-foreground);
 }
 .record-peek .record-title {
-  font-size: 20px;
+  font-size: var(--text-xl);
   line-height: 28px;
 }
 
@@ -120,7 +120,7 @@
 }
 
 .record-section-title {
-  font-size: 15px;
+  font-size: var(--text-md);
   line-height: 22px;
   font-weight: 600;
   color: var(--foreground);
@@ -165,7 +165,7 @@
   align-items: center;
   gap: 6px;
   height: 24px;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--muted-foreground);
   white-space: nowrap;
 }
@@ -180,7 +180,7 @@
   min-height: 24px;
   display: flex;
   align-items: center;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 20px;
   color: var(--foreground);
   overflow-wrap: break-word;
@@ -255,7 +255,7 @@
   min-height: 30px;
   padding: 0 8px;
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 500;
   line-height: 18px;
   color: var(--muted-foreground);
@@ -337,7 +337,7 @@
   resize: vertical;
   border: 0;
   background: transparent;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 20px;
   outline: none;
 }
@@ -451,7 +451,7 @@
   padding: 4px 8px;
   border-radius: 6px;
   text-align: left;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 18px;
 }
 .db-option-row:hover,
@@ -494,7 +494,7 @@
   min-width: 0;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
   color: var(--ink-900);
 }
@@ -526,7 +526,7 @@
   gap: 6px;
   padding: 0 8px;
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--ink-600);
 }
 .db-linked-tab[aria-selected='true'] {
@@ -552,7 +552,7 @@
   padding: 6px 10px;
   border-radius: 8px;
   background: var(--ink-50);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 16px;
   color: var(--ink-700);
 }
@@ -590,11 +590,11 @@
   background: var(--ink-50);
 }
 .db-linked-choice strong {
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
 }
 .db-linked-choice span {
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 16px;
   color: var(--ink-600);
 }
@@ -603,6 +603,6 @@
   padding: 12px 14px;
   border: 1px dashed var(--border);
   border-radius: 12px;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--ink-600);
 }
