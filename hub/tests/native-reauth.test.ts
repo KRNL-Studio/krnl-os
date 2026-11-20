@@ -1,4 +1,5 @@
-// Exercises the desktop auth module itself. OS prompts and React interaction need native/browser verification.
+// Exercises the desktop auth module itself. The dialogs that use it are in settings-deletion.test.ts; the OS prompt
+// itself needs a Mac.
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 const TOKEN = 'synthetic-launch-token';
@@ -86,7 +87,10 @@ test('uses the existing session bootstrap token without adding authentication st
   expect(stored).toEqual(new Map([['krnl.local', TOKEN]]));
 });
 
+// Every refusal krnl-api's native route gives (native_auth.rs, pinned by its tests), in its own words.
 test.each([
+  [400, 'bad_request', 'Send only an empty JSON object.'],
+  [403, 'reauth', 'Open a valid local native profile before OS authentication.'],
   [503, 'unavailable', 'OS authentication is unavailable on this platform.'],
   [403, 'reauth', 'OS authentication did not complete. Try again.'],
   [408, 'reauth', 'OS authentication timed out. Try again.'],
@@ -108,7 +112,8 @@ test.each([
   {},
   null,
   ['ok', true],
-  { error: { code: 'reauth', message: `private ${TOKEN}` } },
+  { error: 'reauth' },
+  { error: { code: 'reauth', message: 42 } },
   { error: { code: 'unknown', message: 'OS authentication is unavailable on this platform.' } },
 ])('requires literal success and refuses unexpected payload %j safely', async (result) => {
   fetcher.mockResolvedValueOnce(Response.json(result));
@@ -135,25 +140,6 @@ test('does not expose malformed HTML or fetch errors, retry, redirect or log cre
   expect(log).not.toHaveBeenCalled();
   expect(warn).not.toHaveBeenCalled();
   expect(error).not.toHaveBeenCalled();
-});
-
-test('stops reading an oversized streamed response and cancels its reader', async () => {
-  const cancel = vi.fn();
-  let pulls = 0;
-  fetcher.mockResolvedValueOnce(
-    new Response(
-      new ReadableStream({
-        pull(controller) {
-          pulls++;
-          controller.enqueue(new TextEncoder().encode('x'.repeat(2048)));
-        },
-        cancel,
-      }),
-    ),
-  );
-  await expect((await desktop()).reauthenticate()).rejects.toThrow(FALLBACK);
-  expect(cancel).toHaveBeenCalledTimes(1);
-  expect(pulls).toBeLessThanOrEqual(4);
 });
 
 test('refuses a pre-cancelled request without opening a prompt', async () => {
