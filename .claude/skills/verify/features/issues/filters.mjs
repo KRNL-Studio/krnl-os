@@ -213,8 +213,11 @@ export default async ({ page, state, url, settle, shot, rpc }) => {
     await shot('filters-phone-3-filtered');
     // Sort, from the sheet.
     await openSheet();
-    await sheet.getByLabel('Sort by').selectOption({ label: 'Title' });
-    await sheet.getByLabel('Sort order').selectOption({ label: 'Z to A' });
+    // The system Select: open it, then pick the option.
+    await sheet.getByRole('combobox', { name: 'Sort by' }).click();
+    await page.getByRole('option', { name: 'Title', exact: true }).click();
+    await sheet.getByRole('combobox', { name: 'Sort order' }).click();
+    await page.getByRole('option', { name: 'Z to A', exact: true }).click();
     check(query().get('sort') === 'title' && query().get('dir') === 'desc', `sort in the address: ${query()}`);
     await closeSheet();
   }

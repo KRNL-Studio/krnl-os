@@ -35,30 +35,27 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   });
   await page.goto(url(state.routes.issues));
   await settle();
+  // The system Select: open it, then pick the option by its label.
+  const choose = async (name, option) => {
+    await page.getByRole("combobox", { name, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  };
   if (await page.getByRole("combobox", { name: "Issue view" }).isVisible())
-    await page
-      .getByRole("combobox", { name: "Issue view" })
-      .selectOption("queue");
+    await choose("Issue view", "Work queue");
   else
     await page.getByRole("button", { name: "Work queue", exact: true }).click();
   await page
     .getByRole("heading", { name: "Work queue", exact: true })
     .waitFor();
-  await page
-    .getByRole("combobox", { name: "Queue issue", exact: true })
-    .selectOption(issue.id);
-  await page
-    .getByRole("combobox", { name: "Queue worker", exact: true })
-    .selectOption(agentId);
+  await choose("Queue issue", `${issue.key}: Queue checklist ${widthKey}`);
+  await choose("Queue worker", agent);
   await page.getByRole("button", { name: "Add to queue", exact: true }).click();
   const first = page.getByRole("region", {
     name: `${issue.key}: Queue checklist ${widthKey}`,
     exact: true,
   });
   await first.waitFor();
-  await page
-    .getByRole("combobox", { name: "Queue issue", exact: true })
-    .selectOption(follow.id);
+  await choose("Queue issue", `${follow.key}: Integrate reviewed checklist`);
   await page
     .getByRole("checkbox", {
       name: `${issue.key}: Queue checklist ${widthKey}`,

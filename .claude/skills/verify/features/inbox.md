@@ -14,8 +14,8 @@ badge. Nothing is deleted.
   under the Snoozed tab (shown only when something is snoozed), and comes back unread by itself or with
   Bring back now.
 - `inbox-older` questions nobody has touched for a week, under a collapsed Older section.
-- `inbox-mark-all` Mark all as done confirms the count and moves exactly the rows on screen (not snoozed
-  or Older ones), with Undo.
+- `inbox-mark-all` Mark all as done confirms the count (an `alertdialog` named "Mark all as done?") and moves
+  exactly the rows on screen (not snoozed or Older ones), with Undo.
 - `inbox-done` lists the ones dealt with; Move back to open returns one.
 - `inbox-select` a row's tick box (shown on hover, focus, once any row is ticked, and always on touch screens)
   ticks it; Shift ticks a range. A group is one row and its items go together. The "Selected inbox items" bar

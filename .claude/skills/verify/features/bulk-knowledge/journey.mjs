@@ -61,7 +61,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await archive.getByText(`${shown} selected`).waitFor();
   await shot('bulk-archive-all');
   await archive.getByRole('button', { name: 'Delete forever' }).click();
-  const dialog = page.getByRole('dialog').filter({ hasText: 'forever?' });
+  const dialog = page.getByRole('alertdialog').filter({ hasText: 'forever?' });
   await dialog.getByText(`Delete ${shown} ${shown === 1 ? 'page' : 'pages'} forever?`).waitFor();
   await dialog.getByText(`“${names[0]}”`, { exact: false }).waitFor();
   const confirm = dialog.getByRole('button', { name: 'Delete forever' });
@@ -119,7 +119,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await tickRows();
   await rows.getByText('4 selected').waitFor();
   await rows.getByRole('button', { name: 'Delete forever' }).click();
-  const rowsDialog = page.getByRole('dialog').filter({ hasText: 'Delete 4 rows forever?' });
+  const rowsDialog = page.getByRole('alertdialog').filter({ hasText: 'Delete 4 rows forever?' });
   await rowsDialog.getByLabel('Type 4 to confirm').fill('4');
   await rowsDialog.getByRole('button', { name: 'Delete forever' }).click();
   await toast('4 rows deleted for good').waitFor();

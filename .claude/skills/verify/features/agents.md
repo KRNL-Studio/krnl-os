@@ -22,7 +22,8 @@ every time an agent starts, live. MCP clients connect here too.
 - `agents-levels` sets how far each allowed person's runs reach on a device (KOB-11). In the same form,
   ticking "<name> on <device>" under "Allow people" shows a select "Level for <name> on <device>" (`chat`,
   the default for someone newly allowed, or `edit`) and, when the device has more than one agent, one
-  "<name>'s level for <agent>" select per agent (`default`, `chat`, `edit`). Read back as `settings.levels`
+  "<name>'s level for <agent>" select per agent (`default`, `chat`, `edit`). These are system Selects: click
+  the `combobox`, then the `option` by its label. Read back as `settings.levels`
   from `runLimits:devices`, which also lists the device's `agents` for its owner.
 - `agents-projects` asks a device's owner for a projects folder (KOB-11). When the runner polls with
   `projects: false`, the device row says "No projects folder, so every run here works in an empty folder of
