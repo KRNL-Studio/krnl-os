@@ -387,7 +387,8 @@ function ReleaseCard({ release: r, wc, to }: { release: Release; wc: WhatChanged
       <p className="mt-2 text-base leading-snug font-medium">{r.title || 'Untitled release'}</p>
       {r.summary && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{r.summary}</p>}
       <div className="mt-3 flex items-center justify-between gap-2">
-        <span className="flex -space-x-1.5">{people.map((a) => <AuthorMark key={a.name} author={a} size={18} className="ring-2 ring-card" />)}</span>
+        {/* Side by side: the identity tint's own hairline replaces a separating ring, so overlapping marks hid each other's initials. */}
+        <span className="flex gap-1">{people.map((a) => <AuthorMark key={a.name} author={a} size={18} />)}</span>
         <span className="text-right text-xs text-muted-foreground">
           {stale ? <span className="font-medium text-status-progress-fg">Edited after approval</span> : r.state === 'published' ? `Sent ${shortDate(r.publishedAt)}` : r.state === 'scheduled' ? `Sends ${shortDate(r.scheduledAt)}` : `Revision ${r.revision}`}
           {failed > 0 && <span className="block font-medium text-status-blocked-fg">{failed} need{failed === 1 ? 's' : ''} a look</span>}
