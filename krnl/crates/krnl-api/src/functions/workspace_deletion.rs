@@ -1,12 +1,12 @@
 //! Workspace deletion lifecycle from hub/convex/workspaceDeletion.ts, with native OS authentication.
 
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::rusqlite::OptionalExtension;
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg};
+use super::delete_forever::{kept_link, links_of};
 use super::js::{js_number, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::purge::{purge, Options, Root, RootKind};
@@ -23,7 +23,7 @@ pub const JOBS: Jobs = &[("workspaceDeletion:due", Job::Mutation(due))];
 // TS: hub/shared/deletion.ts:6.
 const WORKSPACE_GRACE_MS: f64 = 14.0 * 24.0 * 60.0 * 60_000.0;
 
-// TS: hub/convex/workspaceDeletion.ts:18-23. Closing workspaces still allow an owner to cancel.
+// TS: hub/convex/workspaceDeletion.ts:18-22. Closing workspaces still allow an owner to cancel.
 fn require_owner(ctx: &Ctx, r: &Read, workspace_id: &str) -> AppResult<Doc> {
     let me = require_member(ctx, r, workspace_id)?;
     if str_of(&me, "kind") != "human" || str_of(&me, "role") != "owner" {
@@ -58,26 +58,13 @@ fn tell_owners(w: &Write, ws: &Doc, actor: &Doc, title: String, preview: String)
     Ok(())
 }
 
-// TS: hub/convex/whatChanged.ts:80-83 (linksOf), including the legacy single-object shape.
-fn has_links(project: &Doc) -> bool {
-    match project.get("whatChanged") {
-        None => false,
-        Some(Value::Array(links)) => !links.is_empty(),
-        Some(_) => true,
-    }
-}
-
-// Native kept-link boundary, as delete_forever.rs link_of, but workspace-wide so orphans count.
-// The stamp is authoritative. Read safely even if an old kept row has no usable projectId.
+// TS: hub/convex/workspaceDeletion.ts:67-72. The workspace's first docs link names its project, or
+// "each project" once that project has gone. A kept row that is not JSON is an error, as whats_true.rs's is.
 fn docs_link(r: &Read, workspace_id: &str) -> AppResult<Option<String>> {
-    let raw: Option<String> = r.conn().query_row(
-        "select doc from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 order by created, id limit 1",
-        [workspace_id], |row| row.get(0),
-    ).optional().map_err(anyhow::Error::from)?;
-    let Some(raw) = raw else { return Ok(None) };
-    let doc: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let Some(raw) = kept_link(r, workspace_id, None)? else { return Ok(None) };
+    let link: Value = serde_json::from_str(&raw).map_err(anyhow::Error::from)?;
     let project =
-        match doc.get("projectId").and_then(Value::as_str).filter(|id| krnl_core::id::is_id_of(id, Table::Projects)) {
+        match link.get("projectId").and_then(Value::as_str).filter(|id| krnl_core::id::is_id_of(id, Table::Projects)) {
             Some(id) => r.get(Table::Projects, id)?,
             None => None,
         };
@@ -109,11 +96,12 @@ fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     native_auth::require_recent(ctx, w)?;
     let projects = Index::get(Table::Projects, "by_workspaceId_and_order")?.eq("workspaceId", workspace_id.as_str());
     let linked = take(w.walk(&projects, Order::Asc, None)?, 1, |p| {
-        has_links(p) || p.get("whatChangedOpen").and_then(Value::as_array).is_some_and(|open| !open.is_empty())
+        !links_of(p).is_empty()
+            || p.get("whatChangedOpen").and_then(Value::as_array).is_some_and(|open| !open.is_empty())
     });
     if let Some(project) = linked.first() {
         let name = str_of(project, "name");
-        if !has_links(project) {
+        if links_of(project).is_empty() {
             return Err(AppError::app("bad_request", format!("An Enable releases in {name} did not finish, and what changed? may still hold a token for it. KRNL OS is revoking it: try again later.")));
         }
         return Err(AppError::app(
@@ -151,7 +139,7 @@ struct WorkspaceArgs {
     workspace_id: String,
 }
 
-// TS: hub/convex/workspaceDeletion.ts:89-108. Any current human owner, with no freshness requirement.
+// TS: hub/convex/workspaceDeletion.ts:89-107. Any current human owner, with no freshness requirement.
 fn cancel(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let WorkspaceArgs { workspace_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;

@@ -220,7 +220,7 @@ pub(super) fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
 
 /// A project's what changed? links: none, one saved before a project could hold several, or a list.
 /// TS: whatChanged.ts:74 linksOf
-fn links_of(project: &Doc) -> Vec<Value> {
+pub(super) fn links_of(project: &Doc) -> Vec<Value> {
     match project.get("whatChanged") {
         None => Vec::new(),
         Some(Value::Array(links)) => links.clone(),
@@ -228,25 +228,25 @@ fn links_of(project: &Doc) -> Vec<Value> {
     }
 }
 
-/// The project's what's true? link: any link row of the project, as `linkOf` takes the first by `by_projectId`.
-/// TS: whatsTrue.ts:45 linkOf. The core has no `whatsTrueLinks` table yet, but an export carries those rows
-/// (without their credential) and krnl-import keeps them aside, so an imported project's link is there. The
-/// lookup reads the kept links of the project's workspace, at most one a project. Decided: such a project
-/// stays refused until what's true? is ported with its unlink, which revokes the token (tracked).
-fn link_of(r: &Read, project: &Doc) -> AppResult<Option<String>> {
-    let found = r
-        .conn()
-        .query_row(
-            &format!(
-                "select id from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 and {} = ?2 limit 1",
-                kept_field("projectId")
-            ),
-            [str_of(project, "workspaceId"), id_of(project)],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(anyhow::Error::from)?;
-    Ok(found)
+/// The first what's true? link kept aside in a workspace, as stored text: of one project there, as `linkOf`
+/// takes the first by `by_projectId` (TS: whatsTrue.ts:45 linkOf), or of any project, as a workspace's deletion
+/// takes the first by `by_workspaceId` (TS: workspaceDeletion.ts:67). The core has no `whatsTrueLinks` table
+/// yet, but an export carries those rows (without their credential) and krnl-import keeps them aside, so an
+/// imported project's link is there; the workspace's stamp says whose it is. Decided: such a project or
+/// workspace stays refused until what's true? is ported with its unlink, which revokes the token (tracked).
+pub(super) fn kept_link(r: &Read, workspace_id: &str, project_id: Option<&str>) -> AppResult<Option<String>> {
+    let sql = |project: &str| {
+        format!("select doc from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 {project} order by created, id limit 1")
+    };
+    let found = match project_id {
+        Some(project) => {
+            r.conn().query_row(&sql(&format!("and {} = ?2", kept_field("projectId"))), [workspace_id, project], |row| {
+                row.get(0)
+            })
+        }
+        None => r.conn().query_row(&sql(""), [workspace_id], |row| row.get(0)),
+    };
+    Ok(found.optional().map_err(anyhow::Error::from)?)
 }
 
 /// Until when a change GitHub sent may still be on its way to what changed?. TS: lib/releaseFeeds.ts:23
@@ -319,7 +319,7 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
                 "An Enable releases did not finish, and what changed? may still hold a token for it. KRNL OS is revoking it: try again later.",
             ));
         }
-        if link_of(r, project)?.is_some() {
+        if kept_link(r, str_of(project, "workspaceId"), Some(id_of(project)))?.is_some() {
             return Err(fail(
                 "bad_request",
                 "Unlink the project’s docs first, on its Docs page, so the token is revoked",
