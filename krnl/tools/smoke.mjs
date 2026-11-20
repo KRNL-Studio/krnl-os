@@ -20,6 +20,10 @@
    --keep leaves the temporary folder (the database, and on Linux the keyring) for a look, and on a
    Mac the run's keychain entry, printing how to delete it.
 
+   On Linux it first launches the app once on a database in a folder that isn't there, with
+   KRNL_NO_DIALOG=1, and checks that a start that fails ends at once with exit code 1, says why on
+   stderr and adds an entry to startup.log in the app's log folder.
+
    --no-keyring (Linux) starts no keyring on the private bus, as on a machine with no Secret Service,
    so the app keeps its key as a systemd credential (krnl-keys' fallback, systemd 256 or newer). The
    test checks the credential is there after the first launch, and the restart proves it opens.
@@ -416,8 +420,41 @@ async function openInstalled() {
   console.log('the installed app opened');
 }
 
+/** The title the app gives a database in a folder that isn't there (krnl-desktop's src/startup.rs). */
+const NO_FOLDER = "The folder for your database isn't there";
+
+/** A start that fails, told with no one to answer a dialog: exit code 1 at once, the title on stderr,
+    and an entry in startup.log. Its database's folder isn't there, so it fails before any key is made.
+    Linux only, on the private bus and display: on a Mac the log is the person's own. */
+async function failedStart() {
+  const log = path.join(dir, 'data', 'studio.krnl.os', 'logs', 'startup.log');
+  const entries = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split(' could not start ').length - 1 : 0);
+  const before = entries();
+  const app = [BIN, '--db', path.join(dir, 'not-there', 'krnl.db')];
+  const [cmd, ...args] = ['dbus-run-session', `--config-file=${busConfig()}`, '--', 'xvfb-run', '-a', '-s', '-screen 0 1440x900x24', ...app];
+  const started = Date.now();
+  const child = spawn(cmd, args, { env: environment(), stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => (stderr += chunk));
+  const timer = setTimeout(() => kill(-child.pid, 'SIGKILL'), 30_000);
+  const [code, signal] = await new Promise((resolve) => child.on('exit', (...ended) => resolve(ended)));
+  clearTimeout(timer);
+  const took = Date.now() - started;
+  const problems = [];
+  if (code !== 1) problems.push(`it ended with ${signal ?? `exit ${code}`}, not exit 1`);
+  if (!stderr.includes(NO_FOLDER)) problems.push(`stderr has no "${NO_FOLDER}"`);
+  if (entries() !== before + 1) problems.push(`startup.log gained ${entries() - before} entries, not 1`);
+  if (problems.length) {
+    const e = new Error(`a start that fails: ${problems.join('; ')}`);
+    e.run = { lines: stderr.split('\n') };
+    throw e;
+  }
+  console.log(`a start that fails: exit 1 after ${took} ms, said why on stderr and in startup.log`);
+}
+
 /** The smoke test: write, restart, read back. */
 async function writeRestartReadBack() {
+  if (ISOLATED && !NO_KEYRING) await failedStart();
   const first = await launch('first');
   report.launches.push({ url: first.url, marks: first.marks });
   console.log(`launch 1 (new database): ${marksOf(first)}`);
