@@ -4,6 +4,7 @@ import { ConvexError } from 'convex/values';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { errorText } from '@/lib/errors';
 import { productLabel, type LinkedProduct } from './model';
@@ -81,7 +82,7 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
     );
 
   return (
-    <section className="animate-rise mx-auto w-full max-w-lg space-y-4 rounded-2xl border border-border bg-card p-6" aria-label="Link what changed?">
+    <Card render={<section />} className="animate-rise mx-auto w-full max-w-lg space-y-4 p-6" aria-label="Link what changed?">
       <div>
         <h2 className="font-display text-lg font-bold tracking-[-0.02em]">{current ? 'Link another product' : 'Link a what changed? product'}</h2>
         <p className="mt-1 text-sm text-muted-foreground">
@@ -95,6 +96,6 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
         <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
       </div>
       {alert}
-    </section>
+    </Card>
   );
 }

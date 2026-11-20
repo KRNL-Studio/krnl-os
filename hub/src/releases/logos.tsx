@@ -80,7 +80,7 @@ export function AuthorMark({ author, size = 24, className }: { author: Author; s
   const logo = authorLogo(author);
   if (!logo) return <Avatar name={author.name} agent={author.type === 'agent'} size={size} className={className} />;
   return (
-    <span aria-hidden title={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-[30%] text-white shadow-[inset_0_0_0_1px_rgb(255_255_255/0.14)]', className)} style={{ width: size, height: size, background: LOGOS[logo].color }}>
+    <span aria-hidden title={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-[30%] text-white ring-1 ring-border ring-inset', className)} style={{ width: size, height: size, background: LOGOS[logo].color }}>
       <Logo name={logo} size={Math.round(size * 0.58)} />
     </span>
   );

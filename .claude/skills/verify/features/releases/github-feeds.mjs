@@ -81,10 +81,17 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await region().getByRole('button', { name: 'Choose' }).click();
     const site = region().getByRole('combobox', { name: 'What krnl/site sends' });
     const tools = region().getByRole('combobox', { name: 'What krnl/tools sends' });
-    check((await tools.locator('option').allTextContents()).join('|') === 'Nothing|Merged pull requests|Pushes to trunk', 'the choices should name the default branch');
-    await site.selectOption('pulls');
+    // The system Select: open it, then pick the option by its label.
+    const choose = async (select, label) => {
+      await select.click();
+      await page.getByRole('option', { name: label, exact: true }).click();
+    };
+    await tools.click();
+    check((await page.getByRole('option').allTextContents()).join('|') === 'Nothing|Merged pull requests|Pushes to trunk', 'the choices should name the default branch');
+    await page.keyboard.press('Escape');
+    await choose(site, 'Merged pull requests');
     await page.getByText('krnl/site sends merged pull requests to the log.').waitFor();
-    await tools.selectOption('pushes');
+    await choose(tools, 'Pushes to trunk');
     await page.getByText('krnl/tools sends pushes to the log.').waitFor();
     await region().getByText('The next merge goes to the log.').waitFor();
     await region().getByText('The next push to trunk goes to the log.').waitFor();
@@ -100,7 +107,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await settle();
     await region().getByText('2 of 2 repositories send to the log').waitFor();
     await region().getByRole('button', { name: 'Choose' }).click();
-    check((await site.inputValue()) === 'pulls' && (await tools.inputValue()) === 'pushes', 'the choices did not survive a reload');
+    check((await site.textContent()).includes('Merged pull requests') && (await tools.textContent()).includes('Pushes to trunk'), 'the choices did not survive a reload');
 
     // One change what changed? stopped taking and one on its way, as a long outage leaves them. The waiting one is not due
     // yet, so the sweep leaves it be.
@@ -137,7 +144,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check((await region().getByText('One change wasn’t sent.').count()) === 0, 'the stopped change is still shown after Send again');
     await shot('feeds-sent-again');
 
-    await tools.selectOption('off');
+    await choose(tools, 'Nothing');
     await page.getByText('krnl/tools sends nothing now.').waitFor();
     const after = await rpc('query', 'releaseFeeds:list', { projectId, productId });
     check(after.repos.find((r) => r.fullName === 'krnl/tools').mode === 'off', 'turning a repository off did not save');

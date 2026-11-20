@@ -8,7 +8,8 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
-import { NativeSelect } from '@/components/NativeSelect';
+import { Card } from '@/components/ui/card';
+import { OptionSelect } from '@/components/OptionSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -98,6 +99,8 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
     { label: published ? `Sent ${shortDate(release?.publishedAt ?? null)}` : sending ? 'On its way' : scheduled ? `Sends ${shortDate(release.scheduledAt)}` : 'Send it', done: published || scheduled || sending },
   ];
   const next = steps.findIndex((s) => !s.done);
+  // The next step is this person's move only when they may take it: saving needs edit access, the rest admin.
+  const mine = next === 0 ? canEdit : canPublish;
 
   const attempt = async <T,>(name: string, args: Record<string, unknown>, done: string) => {
     try { const result = await run<T>(name, args); toast.success(done); return result; } catch (e) { toast.error((e as Error).message); return undefined; }
@@ -134,20 +137,20 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
         {dirty && <span className="inline-flex items-center gap-1.5 text-xs font-medium text-status-progress-fg"><span className="size-1.5 rounded-full bg-current" />Unsaved</span>}
         <span className="ml-auto flex gap-2">
           {!published && <Button size="sm" variant={dirty || !release ? 'default' : 'outline'} disabled={busy || !canEdit || !title.trim() || (!dirty && !!release)} onClick={() => void save()}>{release ? 'Save' : 'Save draft'}</Button>}
-          {release && !published && <Button size="sm" variant="outline" className="border-accent-500/40 text-accent-500 hover:bg-accent-50" disabled={busy || !canPublish || dirty || approved} title={dirty ? 'Save first, then approve that revision.' : !canPublish ? 'Approving needs admin access to this project.' : undefined} onClick={() => void approve()}><ShieldCheck /> {approved ? 'Approved' : `Approve revision ${release.revision}`}</Button>}
+          {release && !published && <Button size="sm" variant={canPublish && !dirty && !approved ? 'default' : 'outline'} disabled={busy || !canPublish || dirty || approved} title={dirty ? 'Save first, then approve that revision.' : !canPublish ? 'Approving needs admin access to this project.' : undefined} onClick={() => void approve()}><ShieldCheck /> {approved ? 'Approved' : `Approve revision ${release.revision}`}</Button>}
         </span>
       </div>
       {!published && stale && <p className="mb-4 rounded-lg bg-status-progress-bg px-3 py-2 text-sm text-status-progress-fg">This changed after revision {release?.approvedRevision} was approved. {dirty ? 'Save, then approve the new revision.' : `Approve revision ${release?.revision} before sending.`}</p>}
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <div className="relative min-w-0 rounded-2xl border border-border bg-card p-6 sm:p-8">
+        <Card className="relative min-w-0 p-6 sm:p-8">
           {(approved || published) && (
-            <span key={stamp} aria-hidden className={cn('animate-rise pointer-events-none float-right mb-2 ml-3 grid rotate-[-9deg] sm:absolute sm:top-5 sm:right-5 sm:float-none sm:m-0 justify-items-center rounded-md border-4 border-double px-3 py-1 text-lg font-extrabold tracking-[0.08em] uppercase', published ? 'border-status-done-fg text-status-done-fg' : 'border-accent-500 text-accent-500')}>
+            <span key={stamp} aria-hidden className={cn('animate-rise pointer-events-none float-right mb-2 ml-3 grid rotate-[-9deg] sm:absolute sm:top-5 sm:right-5 sm:float-none sm:m-0 justify-items-center rounded-md border-2 px-3 py-1 text-lg font-extrabold tracking-[0.08em] uppercase', published ? 'border-status-done-fg text-status-done-fg' : canPublish ? 'border-accent-500 text-accent-500' : 'border-foreground/60 text-foreground')}>
               {published ? 'Sent' : 'Approved'}<small className="text-2xs tracking-[0.14em]">Revision {release?.approvedRevision}</small>
             </span>
           )}
           <label className="sr-only" htmlFor="release-title">Title</label>
-          <textarea id="release-title" rows={1} value={title} readOnly={locked} maxLength={200} onChange={(e) => edit(setTitle)(e.target.value.replace(/\n/g, ' '))} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e)) e.preventDefault(); }} placeholder="A title people want to open" className="field-sizing-content w-full resize-none bg-transparent font-display text-2xl leading-tight font-bold tracking-[-0.03em] placeholder:text-muted-foreground sm:pr-32 sm:text-3xl" />
+          <textarea id="release-title" rows={1} value={title} readOnly={locked} maxLength={200} onChange={(e) => edit(setTitle)(e.target.value.replace(/\n/g, ' '))} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e)) e.preventDefault(); }} placeholder="A title people want to open" className="field-sizing-content w-full resize-none bg-transparent font-display text-xl leading-tight font-bold tracking-[-0.03em] placeholder:text-muted-foreground sm:pr-32 sm:text-2xl" />
           {reading ? (
             <p className="mt-3 text-base text-muted-foreground sm:pr-24">{summary || <span className="italic">No summary yet.</span>}</p>
           ) : (
@@ -174,29 +177,29 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
               <Textarea id="release-body" value={body} onChange={(e) => edit(setBody)(e.target.value)} placeholder={'What changed for your users?\n\n## Headings, lists and **bold** work here'} className="mt-2 min-h-80 border-0 bg-transparent px-0 text-md leading-7 shadow-none focus-visible:ring-0 dark:bg-transparent" />
             </>
           )}
-        </div>
+        </Card>
 
         <aside className="space-y-3">
-          <section className="rounded-xl border border-border bg-card p-4" aria-label="Steps">
+          <Card render={<section />} variant="padded" aria-label="Steps">
             <ol className="space-y-2">
               {steps.map((s, i) => (
                 <li key={i} className={cn('flex items-center gap-2.5 text-sm', s.done ? 'text-foreground' : i === next ? 'font-medium text-foreground' : 'text-muted-foreground')}>
-                  <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border text-3xs font-bold', s.done ? 'border-foreground bg-foreground text-background' : i === next ? 'border-accent-500 text-accent-500' : 'border-border')}>{s.done ? <Check className="size-3" strokeWidth={3} /> : i + 1}</span>
+                  <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border text-3xs font-bold', s.done ? 'border-foreground bg-foreground text-background' : i === next ? (mine ? 'border-accent-500 text-accent-500' : 'border-foreground text-foreground') : 'border-border')}>{s.done ? <Check className="size-3" strokeWidth={3} /> : i + 1}</span>
                   {s.label}
                 </li>
               ))}
             </ol>
-          </section>
+          </Card>
 
-          <section className="space-y-3 rounded-xl border border-border bg-card p-4" aria-label="Details">
+          <Card render={<section />} variant="padded" className="space-y-3" aria-label="Details">
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1 text-xs font-medium text-muted-foreground"><span>Version</span><Input value={version} disabled={locked} onChange={(e) => edit(setVersion)(e.target.value)} placeholder="2.4" className="h-8" /></label>
-              <label className="space-y-1 text-xs font-medium text-muted-foreground"><span>Type</span><NativeSelect className="w-full" value={kind} disabled={locked} onChange={(v) => edit(setKind)(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} /></label>
+              <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-kind" className="block">Type</label><OptionSelect id="release-kind" className="w-full" value={kind} disabled={locked} onChange={(v) => edit(setKind)(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} /></div>
             </div>
-            <label className="block space-y-1 text-xs font-medium text-muted-foreground"><span>Who can read it</span><NativeSelect className="w-full" value={audience} disabled={locked} onChange={edit(setAudience)} options={[{ value: 'public', label: 'Everyone' }, { value: 'internal', label: 'Product members' }, ...(snapshot?.audiences ?? []).map((a) => ({ value: a.id, label: a.name }))]} /></label>
-          </section>
+            <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-audience" className="block">Who can read it</label><OptionSelect id="release-audience" className="w-full" value={audience} disabled={locked} onChange={edit(setAudience)} options={[{ value: 'public', label: 'Everyone' }, { value: 'internal', label: 'Product members' }, ...(snapshot?.audiences ?? []).map((a) => ({ value: a.id, label: a.name }))]} /></div>
+          </Card>
 
-          <section className="rounded-xl border border-border bg-card p-4" aria-label="Behind this release">
+          <Card render={<section />} variant="padded" aria-label="Behind this release">
             <div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Behind this release</h2>{!locked && <Button size="xs" variant="ghost" onClick={() => setPicking(!picking)}>{picking ? 'Done' : 'Change'}</Button>}</div>
             {picking ? (
               <ul className="max-h-72 space-y-0.5 overflow-y-auto">
@@ -205,15 +208,15 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
                 ))}
               </ul>
             ) : behind.length ? (
-              <ul className="space-y-1 rounded-lg bg-info-bg/60 p-1.5">
-                {behind.map((e) => { const a = authorOf(e); return <li key={e.id} className="flex items-center gap-2 px-1 py-0.5 text-sm text-info-fg"><AuthorMark author={a} size={18} /><span className="min-w-0 flex-1 truncate">{e.title}</span></li>; })}
+              <ul className="space-y-1 rounded-lg bg-muted/60 p-1.5">
+                {behind.map((e) => { const a = authorOf(e); return <li key={e.id} className="flex items-center gap-2 px-1 py-0.5 text-sm"><AuthorMark author={a} size={18} /><span className="min-w-0 flex-1 truncate">{e.title}</span></li>; })}
               </ul>
             ) : <p className="text-sm text-muted-foreground">No changes linked yet.</p>}
-            <p className="mt-2 flex items-center gap-1.5 text-xs text-info-fg"><Lock className="size-3" aria-hidden /> Readers never see this list.</p>
-          </section>
+            <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground"><Lock className="size-3" aria-hidden /> Readers never see this list.</p>
+          </Card>
 
           {release && !published && (
-            <section className="space-y-3 rounded-xl border border-border bg-card p-4" aria-label="Send it">
+            <Card render={<section />} variant="padded" className="space-y-3" aria-label="Send it">
               <h2 className="text-sm font-semibold">Send it</h2>
               {destinations.length ? (
                 <ul className="space-y-1">
@@ -234,15 +237,15 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
               ) : <p className="text-sm text-muted-foreground">Add a destination in what changed? first.</p>}
               <label className="block space-y-1 text-xs font-medium text-muted-foreground"><span>Schedule, optional</span><Input type="datetime-local" value={when} onChange={(e) => setWhen(e.target.value)} className="h-8" /><span className="block font-normal">In {zone()}.{product ? ` ${product.name} publishes in ${product.timezone}.` : ''}</span></label>
               <div className="flex flex-wrap gap-2">
-                <Button size="sm" disabled={!approved || !canPublish || busy || !targets.length} onClick={() => void send()}>{when ? <Clock /> : <Send />} {when ? 'Schedule' : 'Send now'}</Button>
+                <Button size="sm" variant={approved && canPublish ? 'default' : 'outline'} disabled={!approved || !canPublish || busy || !targets.length} onClick={() => void send()}>{when ? <Clock /> : <Send />} {when ? 'Schedule' : 'Send now'}</Button>
                 {release.state === 'scheduled' && <Button size="sm" variant="ghost" disabled={!canPublish || busy} onClick={() => void attempt('release.unschedule', { id: release.id }, 'Back in drafts.')}>Cancel schedule</Button>}
               </div>
               {!approved && <p className="text-xs text-muted-foreground">{canPublish ? 'Approve the current revision to send it.' : 'Sending needs admin access to this project.'}</p>}
-            </section>
+            </Card>
           )}
 
           {receipts.length > 0 && (
-            <section className="rounded-xl border border-border bg-card p-4" aria-label="Receipts">
+            <Card render={<section />} variant="padded" aria-label="Receipts">
               <h2 className="mb-2 text-sm font-semibold">Receipts</h2>
               <ul className="space-y-1.5">
                 {receipts.map((d) => (
@@ -253,23 +256,23 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
                   </li>
                 ))}
               </ul>
-            </section>
+            </Card>
           )}
 
           {published && canEdit && (
-            <section className="rounded-xl border border-border bg-card p-4" aria-label="Correct it">
+            <Card render={<section />} variant="padded" aria-label="Correct it">
               <p className="text-sm text-muted-foreground">Sent. To fix something, create a correction. The original keeps its history and receipts.</p>
               <Button className="mt-2" size="sm" variant="outline" disabled={busy} onClick={() => void (async () => { const result = await attempt<Release>('release.correct', { id: release.id, title, summary, body, version, kind, audience, entryIds }, 'Correction drafted. Approve it to send the fix.'); if (result) navigate(wc.href(`/${result.id}`)); })()}>Create a correction</Button>
-            </section>
+            </Card>
           )}
 
           {release && (
-            <section className="rounded-xl border border-border bg-card p-4" aria-label="History">
+            <Card render={<section />} variant="padded" aria-label="History">
               <div className="flex items-center justify-between"><h2 className="flex items-center gap-1.5 text-sm font-semibold"><History className="size-4" aria-hidden /> History</h2>{!history && <Button size="xs" variant="ghost" onClick={() => void loadHistory()}>Show</Button>}</div>
               {history && (history.length ? (
                 <ul className="mt-2 space-y-1.5">{history.map((h, i) => <li key={h.id ?? i} className="rounded-md bg-muted/60 px-2 py-1.5 text-xs"><span className="font-medium">Revision {h.release?.revision ?? i + 1}</span> · {h.release?.title || 'Untitled'}<span className="block text-muted-foreground">{shortDate(h.createdAt ?? null)}{h.release?.approvedRevision === h.release?.revision ? ', approved' : ''}</span></li>)}</ul>
               ) : <p className="mt-2 text-xs text-muted-foreground">This is the first revision.</p>)}
-            </section>
+            </Card>
           )}
         </aside>
       </div>

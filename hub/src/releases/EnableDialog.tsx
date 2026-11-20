@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { NativeSelect } from '@/components/NativeSelect';
+import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { LinkPanel } from './LinkPanel';
 import { changelogAddress, productLabel, validAddress, type LinkedProduct } from './model';
@@ -125,7 +125,7 @@ export function EnableDialog({
   const picker = choices && choices.length > 1 && (
     <div className="space-y-1.5">
       <Label htmlFor="enable-workspace">what changed? workspace</Label>
-      <NativeSelect
+      <OptionSelect
         id="enable-workspace"
         className="w-full"
         value={workspaceId}
