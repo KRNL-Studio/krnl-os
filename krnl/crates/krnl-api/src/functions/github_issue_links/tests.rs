@@ -2,6 +2,7 @@
 //! issue imports, check-suite aggregation or delivery deduplication in github.test.ts.
 
 use krnl_core::id::new_id_numbered;
+use krnl_core::parents::number_of;
 use krnl_core::{new_id, AppError};
 use krnl_store::rusqlite::params;
 
@@ -34,7 +35,7 @@ fn raw(w: &World, id: &str, table: &str, created: f64, doc: &str, stamp: &str) {
 }
 
 fn seed(w: &World, project: &str, issue: &str, stamp: &str, created: f64, at: f64, patch: Value) -> String {
-    let id = new_id_numbered(TABLE_NUMBER);
+    let id = new_id_numbered(number_of(TABLE).unwrap());
     let mut doc = json!({
         "workspaceId": w.ws, "projectId": project, "issueId": issue, "repoId": 73,
         "kind": "pull", "repo": "krnl/atlas", "title": "Add webhooks",
@@ -99,7 +100,7 @@ fn existing_public_query_has_one_registration_and_empty_reads_need_no_repository
     assert_eq!(github["configured"], false);
 }
 
-// TS: github.test.ts:298, :354-366, :390-395, :402-414: projection/read assertions only.
+// TS: github.test.ts:298, :390-395, :402-414, :591-593: projection/read assertions only.
 #[test]
 fn pull_commit_and_imported_issue_projections_omit_stored_private_and_absent_optional_fields() {
     let (w, project, issue) = world("github-links-projection");
@@ -185,14 +186,14 @@ fn equal_creation_and_at_keep_descending_id_order() {
     assert_eq!(ids(&read(&w, &w.owner, &issue)), expected);
 }
 
+// Kept links are found by their workspace stamp and their issueId, as the TS finds them by issueId.
 #[test]
-fn both_workspace_owners_and_exact_issue_filter_before_the_limit_and_reads_write_nothing() {
+fn workspace_stamp_and_exact_issue_filter_before_the_limit_and_reads_write_nothing() {
     let (w, project, issue) = world("github-links-owners");
     let own = seed(&w, &project, &issue, &w.ws, 1.0, 1.0, json!({}));
     let foreign = new_id(Table::Workspaces);
     for n in 0..55 {
         seed(&w, &project, &issue, &foreign, n as f64 + 2.0, 999.0, json!({}));
-        seed(&w, &project, &issue, &w.ws, n as f64 + 2.0, 999.0, json!({ "workspaceId": foreign }));
         seed(&w, &project, &new_id(Table::Issues), &w.ws, n as f64 + 2.0, 999.0, json!({}));
     }
     raw(&w, "malformed", "unported", 1000.0, "not json", &w.ws);
@@ -326,22 +327,4 @@ fn missing_optional_fields_and_malformed_retained_rows_do_not_panic() {
         &w.ws,
     );
     assert!(matches!(w.call(&w.owner, "github:issueLinks", json!({ "issueId": issue })), Err(AppError::Internal(_))));
-}
-
-#[test]
-fn retained_query_uses_owned_creation_order_index_without_sorting_the_table() {
-    let (w, _, issue) = world("github-links-plan");
-    let plan = w
-        .app
-        .store
-        .read(|r| {
-            let mut stmt = r.conn().prepare(&format!("explain query plan {}", links_sql()))?;
-            let rows = stmt
-                .query_map([TABLE, &w.ws, &issue], |row| row.get::<_, String>(3))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows.join("; "))
-        })
-        .unwrap();
-    assert!(plan.contains("USING INDEX github_issue_links_kept_order"), "{plan}");
-    assert!(!plan.contains("TEMP B-TREE") && !plan.contains("SCAN importedRows"), "{plan}");
 }

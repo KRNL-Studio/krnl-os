@@ -214,7 +214,7 @@ pub(super) fn readable_project<'a>(
 /// An issue the caller may see: its project is readable and its folder lets them in (`readableProject`, then
 /// `r.ac.open(issue.folderId)`, as get, children and the rest ask it).
 // TS: hub/convex/issues.ts:250
-fn readable_issue<'a>(
+pub(super) fn readable_issue<'a>(
     ctx: &'a Ctx<'a>,
     r: &'a Read<'a>,
     issue_id: &str,
