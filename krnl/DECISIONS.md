@@ -4,6 +4,21 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: native sync v2 addresses and operation identity
+
+Decided for KOB-445, KOB-449 and KOB-510. Native v2 reserves `krnl/sync/2`, `krnl/join/2`
+and `krnl/pair/2`. The scope address is the typed workspace row, place, feature and epoch.
+An import origin carries all 32 bytes of the archive SHA-256 and the importer plan number.
+The signed policy and the transport that enable v2 use these contracts when they land.
+
+The operation ID is the compact UTF-8 JSON tuple of format, row creation origin, HLC as
+`[millis,counter,device]`, table number, row ID, write kind and change. Object keys are sorted
+recursively. The complete tuple avoids digest collisions and requires no new dependency.
+Treat these bytes as operation data and keep them inside the encrypted journal and transport.
+At equal clocks compare the bytes lexicographically. User writes outrank baselines, which
+use the fixed zero clock. A set to JSON null, a clear and a row delete have distinct tags.
+Transaction, batch and placement metadata do not change the ID. These formats are native-only.
+
 ## 21 Nov 2026: legacy sync changes with U+0000 keys
 
 Decided in the KOB-187 review. The hosted store rejects U+0000 in object keys. On native upgrade
