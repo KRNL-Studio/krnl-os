@@ -259,7 +259,8 @@ export function DateField({
       </PopoverTrigger>
       <PopoverContent
         align="start"
-        className="w-auto gap-2 p-2"
+        // No taller than the room over or under the field, as a menu or a select is: a calendar flipped above ran off the top.
+        className="max-h-(--available-height) w-auto gap-2 overflow-y-auto p-2"
         initialFocus={() => document.getElementById(gridId)?.querySelector<HTMLElement>('[tabindex="0"]') ?? true}
         onKeyDown={(e) => {
           // Inside another popover (a database cell's editor), Escape closes this one only.

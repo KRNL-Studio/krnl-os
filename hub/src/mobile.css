@@ -115,9 +115,11 @@
   [data-slot='command-input-wrapper'] { padding: 10px 56px 8px 12px; }
   [data-slot='command-input-wrapper'] [data-slot='input-group'] { height: 44px !important; }
   [data-slot='command-list'] { flex: 1; max-height: none; }
+  /* No taller than the room over or under its button either (--available-height), or a popover that flips above
+     (a date field's calendar) runs off the top of the screen. */
   [data-slot='dropdown-menu-content'], [data-slot='popover-content'], [data-slot='select-content'] {
     max-width: calc(100vw - 16px);
-    max-height: min(60vh, calc(var(--visual-h, 100dvh) - 80px));
+    max-height: min(60vh, calc(var(--visual-h, 100dvh) - 80px), var(--available-height, 100dvh));
     overflow-y: auto;
   }
   [data-slot='sheet-content'] {
