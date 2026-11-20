@@ -31,6 +31,8 @@ use startup::{At, Failure, Step};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(target_os = "macos")]
+mod macos;
 mod native_auth;
 mod startup;
 mod update;
@@ -248,6 +250,8 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
 
 fn main() -> Result<()> {
     let started = Instant::now();
+    #[cfg(target_os = "macos")]
+    macos::ignore_saved_state();
     krnl_api::limit_heaps();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
