@@ -61,7 +61,9 @@ function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt
   );
 }
 
-/** How long the issue has been In progress or In review, where waiting matters, and whether it has gone stale (KOB-129). */
+/** How long the issue has been In progress or In review, where waiting matters, and whether it has gone stale (KOB-129).
+ *  Render it keyed by statusSince(issue), so a status change starts a fresh clock: the clock read when the page
+ *  opened would put the change after "now", and the age shown would be the time from opening the page to the change. */
 function StatusAge({ issue }: { issue: Doc<'issues'> }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -173,7 +175,7 @@ function IssueDetailView() {
   const properties = (<>
           <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-base">
             <dt className="text-muted-foreground">Status</dt>
-            <dd className="flex min-w-0 flex-wrap items-center gap-x-2"><StatusPicker value={issue.status} disabled={!canEdit} onChange={setStatus} /><StatusAge issue={issue} /></dd>
+            <dd className="flex min-w-0 flex-wrap items-center gap-x-2"><StatusPicker value={issue.status} disabled={!canEdit} onChange={setStatus} /><StatusAge key={statusSince(issue)} issue={issue} /></dd>
             <dt className="text-muted-foreground">Priority</dt>
             <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
             <dt className="text-muted-foreground">Assignee</dt>
