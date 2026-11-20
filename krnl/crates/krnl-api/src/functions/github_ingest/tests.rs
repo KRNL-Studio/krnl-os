@@ -336,6 +336,30 @@ fn commits_link_once_and_checks_report_on_pull_requests() {
     assert_eq!(checks(), None);
 }
 
+// TS: hub/convex/github.ts:1137 and hub/server/engine/runtime.ts:1446. The write fails if slice splits a pair.
+#[test]
+fn a_commit_title_split_inside_an_emoji_rolls_back_the_delivery() {
+    let g = world("ingest-split-commit-title");
+    g.connect(&g.project, true);
+    let push = |filler| {
+        json!({ "ref": "refs/heads/atl-1-webhooks", "commits": [
+            { "id": "first", "message": "A normal title", "url": "u" },
+            { "id": "second", "message": format!("{}🙂 suffix", "a".repeat(filler)), "url": "u" },
+        ] })
+    };
+
+    assert_eq!(g.send_as("push", push(299), Some("retry"), None), 500);
+    assert!(rows(&g, Table::GithubLinks).is_empty());
+    assert!(rows(&g, Table::GithubDeliveries).is_empty());
+
+    assert_eq!(g.send_as("push", push(298), Some("retry"), None), 200);
+    let links = rows(&g, Table::GithubLinks);
+    assert_eq!(links.len(), 2);
+    let second = links.iter().find(|l| l["sha"] == "second").unwrap();
+    assert_eq!(second["title"], format!("{}🙂", "a".repeat(298)));
+    assert_eq!(rows(&g, Table::GithubDeliveries).len(), 1);
+}
+
 // TS: hub/convex/github.test.ts:417-471
 #[test]
 fn a_release_becomes_a_changelog_entry_with_the_issues_merged_since_the_last_one() {

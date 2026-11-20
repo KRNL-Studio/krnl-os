@@ -17,7 +17,7 @@ use super::github::{key_parts, merged_from_github};
 use super::github_lib::{issue_keys, pull_keys, CheckSuite, Commit, Digest, Pull, PullKeys, Push, Release, RepoRef};
 use super::github_store::{drop_repo, take};
 use super::issues::{add_activity_by, move_from_github, By, GitHubCause};
-use super::js::{js_number, js_number_text, js_slice, truthy};
+use super::js::{js_len, js_number, js_number_text, js_slice, truthy};
 use super::project_keys::{had_key, projects_with_key, workspace_projects};
 use super::release_feeds::{forward_to_releases, take_kept};
 use super::{fields, now_ms, str_of};
@@ -402,10 +402,16 @@ fn on_push(w: &Write, d: &Push) -> AppResult<()> {
             if !had.insert(issue_id.to_owned()) {
                 continue;
             }
+            // TS: hub/convex/github.ts:1137, hub/server/engine/runtime.ts:1446. A split surrogate fails the jsonb insert.
+            let first_line = c.message.split('\n').next().unwrap_or_default();
+            let title = js_slice(first_line, 300);
+            if title.len() < first_line.len() && js_len(title) < 300 {
+                return Err(anyhow::anyhow!("GitHub commit title ends in an unpaired UTF-16 surrogate").into());
+            }
             let mut link = fields(json!({
                 "workspaceId": issue.get("workspaceId"), "projectId": issue.get("projectId"), "issueId": issue_id,
                 "repoId": js_number(d.repo.id), "repo": d.repo.full_name, "kind": "commit", "sha": c.sha,
-                "title": js_slice(c.message.split('\n').next().unwrap_or_default(), 300), "url": c.url,
+                "title": title, "url": c.url,
                 "at": js_number(c.at),
             }));
             if let Some(author) = &c.author {
