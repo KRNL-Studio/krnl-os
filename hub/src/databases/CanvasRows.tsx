@@ -109,13 +109,13 @@ function drawPill(
   return width;
 }
 
-/** A checkbox: a rounded box, filled with the accent and a tick when on. */
+/** A checkbox: a rounded box, filled with ink and ticked in the page colour when on, so the tick shows in both themes. */
 function drawCheck(
   context: CanvasRenderingContext2D,
   x: number,
   cy: number,
   on: boolean,
-  { border, primary, alpha = 1 }: { border: string; primary: string; alpha?: number },
+  { border, primary, tick, alpha = 1 }: { border: string; primary: string; tick: string; alpha?: number },
 ) {
   const y = cy - CHECK_SIZE / 2;
   context.save();
@@ -125,7 +125,7 @@ function drawCheck(
   if (on) {
     context.fillStyle = primary;
     context.fill();
-    context.strokeStyle = '#fff';
+    context.strokeStyle = tick;
     context.lineWidth = 1.75;
     context.lineCap = 'round';
     context.lineJoin = 'round';
@@ -253,7 +253,12 @@ export function CanvasRows(props: Props) {
               context.fillText(chip.text, x + chip.left + 7, cy);
             }
           } else if (p.type === 'checkbox' && !error) {
-            drawCheck(context, x + 10, cy, row.values[p.id] === true, { border: strong, primary, alpha });
+            drawCheck(context, x + 10, cy, row.values[p.id] === true, {
+              border: strong,
+              primary,
+              tick: background,
+              alpha,
+            });
           } else {
             const full = labels(row, p);
             const depth = row.ancestors?.length ?? 0;
@@ -336,6 +341,7 @@ export function CanvasRows(props: Props) {
                 drawCheck(context, x + (CHECK_GUTTER - CHECK_SIZE) / 2, cy, ticked, {
                   border: strong,
                   primary,
+                  tick: background,
                   alpha: ticked || hover ? 1 : 0.6,
                 });
               if (props.tree && row.hasChildren)
