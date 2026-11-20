@@ -1,0 +1,876 @@
+name: Desktop release
+
+# Builds the desktop app's packages: a .deb and an AppImage for Linux, and one .dmg for Macs with
+# Apple silicon or Intel. Then it installs each package on a clean runner, opens the app on a new
+# database, waits for its window's first answer and keeps a picture of the window
+# (krnl/tools/smoke.mjs --installed). The Mac app and its .dmg are signed with the Developer ID and
+# notarised by Apple in a job of their own (apple, below), when this repository has the Developer ID's
+# secrets; without them they stay signed ad hoc. The update jobs check that an
+# installed app updates itself from a signed release and refuses one signed with another key
+# (krnl/tools/update-test.sh).
+#
+# Each build makes the update packages too (the .deb and the AppImage themselves, and the .app as a
+# .app.tar.gz), as a release needs them. Tauri makes those only when it can sign them, so a build
+# signs with a key made on its own runner and thrown away with it; that signature is never used.
+#
+# A tag app-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: once every package has been
+# built, opened and updated above, the sign job signs the three update packages with the release key
+# on a fresh runner where nothing of the build runs, and the publish job puts the packages, their
+# signatures and app.json on a release of that tag in the public repository KRNL-Studio/krnl-os-releases
+# (krnl/tools/release-assets.mjs, release-publish.sh), and app.json on its rolling `updates` release,
+# which installed apps read (GATE-RELEASES). Then the update-live jobs check that an installed older
+# build updates itself from that release. No job that builds or runs anything built ever has the
+# release key or the token that publishes.
+# krnld's releases are tagged krnld-vX.Y.Z (krnld-release.yml) and published there the same way.
+on:
+  push:
+    tags: ['app-v*']
+  # A pull request that changes how the app is packaged or opened. Not every pull request: the Mac
+  # build costs ten Linux minutes a minute, and the debug app is already checked by Desktop smoke.
+  pull_request:
+    paths:
+      - '.github/workflows/krnl-release.yml'
+      - 'krnl/crates/krnl-desktop/tauri.conf.json'
+      - 'krnl/crates/krnl-desktop/icons/**'
+      - 'krnl/crates/krnl-desktop/Cargo.toml'
+      - 'krnl/crates/krnl-desktop/src/update.rs'
+      - 'krnl/tools/smoke.mjs'
+      - 'krnl/tools/update-test.sh'
+      - 'krnl/tools/release-assets.mjs'
+      - 'krnl/tools/release-publish.sh'
+  # Actions, Desktop release, Run workflow: the packages of any branch.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its run still in progress. Tag and manual runs all finish.
+concurrency:
+  group: krnl-release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Tauri's bundler, at the version matching the tauri crate's 2.12 line in krnl/Cargo.lock.
+  TAURI_CLI: '@tauri-apps/cli@2.12.4'
+  # Each build's update packages, made with a key of that runner's own (see above).
+  UPDATER: '{"bundle":{"createUpdaterArtifacts":true}}'
+  # Where releases are published: this repository is private, so installed apps could not download
+  # from it. The app reads app.json on this repository's `updates` release (tauri.conf.json).
+  RELEASES_REPO: KRNL-Studio/krnl-os-releases
+
+# Third-party actions are pinned to a commit, as in krnl-ci.yml.
+jobs:
+  # A tag's release is published with the repository secret KRNL_RELEASES_TOKEN, a token that may
+  # write KRNL-Studio/krnl-os-releases' contents (this repository's own token reaches only this
+  # repository). Checked first, so a tag without it fails now rather than after the builds: it makes a
+  # draft release there, which no one but the repository's writers sees and which makes no tag, and
+  # deletes it. Nothing waits on this job but publish.
+  releases-token:
+    name: releases token
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: Check the token may publish in the releases repository
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::the repository secret KRNL_RELEASES_TOKEN is missing: a token that may write $RELEASES_REPO's contents"; exit 1; }
+          id=$(gh api -X POST "repos/$RELEASES_REPO/releases" -f tag_name="token-check-$GITHUB_RUN_ID" -F draft=true \
+            -f name="A check of the publishing token, deleted at once" --jq .id)
+          gh api -X DELETE "repos/$RELEASES_REPO/releases/$id"
+          echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
+
+  # The React UI from hub/, built once and put inside every package.
+  ui:
+    name: build (UI)
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+      - name: Build the UI
+        working-directory: hub
+        run: npm ci && npm run build:desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui
+          path: hub/dist-desktop/
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: build (linux)
+    needs: ui
+    # Ubuntu 22.04, so the packages need no newer system libraries than 22.04 has, and run there and
+    # on everything since.
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    # The packages' artifact by ID, for the jobs that open, sign and publish them: they take exactly
+    # what this job uploaded, and fail if it is gone, never another artifact uploaded under its name.
+    outputs:
+      packages: ${{ steps.packages.outputs.artifact-id }}
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - name: Install WebKitGTK and the packaging tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config patchelf file
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui
+          path: hub/dist-desktop
+      - name: Check the tag names this version
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # path+file:///.../krnl-desktop#0.1.0, or ...#krnl-desktop@0.1.0
+          id=$(cargo pkgid -p krnl-desktop)
+          version=${id##*[#@]}
+          [ "$TAG" = "app-v$version" ] || { echo "the tag $TAG is not app-v$version, the version in krnl/Cargo.toml"; exit 1; }
+      # The update packages are the .deb and the AppImage themselves. Their signatures, by this
+      # runner's own key, are left out: the sign job signs the packages again with the release key.
+      - name: Build the .deb and the AppImage
+        working-directory: krnl/crates/krnl-desktop
+        env:
+          # The AppImage tools are AppImages themselves, and a runner has no FUSE to mount them.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        # Bundling downloads the AppImage tools from GitHub each time, and that download has timed out (504) on
+        # two releases in a row. A second try reuses the compiled app, so only the bundling is done again.
+        run: |
+          npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
+          for try in 1 2 3; do
+            if TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
+              npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" -- --locked; then
+              exit 0
+            fi
+            echo "::warning::Bundling failed on try $try of 3"
+            sleep $((try * 30))
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        id: packages
+        with:
+          name: linux-packages
+          path: |
+            krnl/target/release/bundle/deb/*.deb
+            krnl/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 30
+      # Two more builds for the update test (the update-linux job): 0.0.1, and 0.0.2 signed with a key
+      # made here. They differ from the packages above only in that version, that key and the
+      # release channel's address.
+      - name: Build the update test's two versions
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-test-linux
+          path: ${{ runner.temp }}/update-test/
+          if-no-files-found: error
+          retention-days: 7
+      # On a tag, one more: 0.0.1 as people get it, with the pinned key and the real release channel,
+      # which the update-live-linux job installs once the release is published.
+      - name: Build the live update test's old version
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        with:
+          name: update-live-linux
+          path: ${{ runner.temp }}/update-live/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Blacksmith's Mac, as GitHub's own runners are refused while the organisation's billing is stuck
+  # (6 Nov 2026). Its Macs are all Apple silicon: the Intel half of the app is cross-compiled, as it
+  # already was on GitHub's Apple silicon Mac.
+  mac:
+    name: build (mac)
+    needs: ui
+    runs-on: blacksmith-6vcpu-macos-15
+    # By ID, as on Linux.
+    outputs:
+      packages: ${{ steps.packages.outputs.artifact-id }}
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui
+          path: hub/dist-desktop
+      # One app holding both builds, so one download works on any Mac, and its update package (the
+      # .app as a .app.tar.gz), made with this runner's own key as on Linux and signed again by the
+      # sign job.
+      - name: Build the .dmg, for Apple silicon and Intel
+        working-directory: krnl/crates/krnl-desktop
+        run: |
+          npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
+          TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
+            npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg --config "$UPDATER" -- --locked
+      - uses: actions/upload-artifact@v4
+        id: packages
+        with:
+          name: mac-packages
+          path: |
+            krnl/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            krnl/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+      # The update test's two builds for Apple silicon, as on Linux (the update-mac job).
+      - name: Build the update test's two versions
+        run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-test-mac
+          path: ${{ runner.temp }}/update-test/
+          if-no-files-found: error
+          retention-days: 7
+      # The live update test's old version for Apple silicon, as on Linux (the update-live-mac job).
+      - name: Build the live update test's old version
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        with:
+          name: update-live-mac
+          path: ${{ runner.temp }}/update-live/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The Mac app and its .dmg signed with the Developer ID and notarised by Apple (GATE-APPLE), so a Mac
+  # opens them without a warning. In a job of its own for the reason the release key is (see sign,
+  # below): the certificate's key could sign anything as KRNL Studio, so it never reaches a job where
+  # build scripts or the bundler run. This job runs only Apple's own tools on the built packages.
+  # With no Developer ID in this repository's secrets (a fork's pull request has none) it signs nothing
+  # and passes the build's ad hoc packages on.
+  #   APPLE_CERTIFICATE           the Developer ID Application certificate and key, a .p12 in base64
+  #   APPLE_CERTIFICATE_PASSWORD  the .p12's password
+  #   APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_PRIVATE_KEY
+  #                               an App Store Connect API key (its ID, issuer and .p8), for notarytool
+  apple:
+    name: sign and notarise (mac)
+    needs: mac
+    runs-on: blacksmith-6vcpu-macos-15
+    # The packages every later job takes, by ID: this job's when it signed, else the build's.
+    outputs:
+      packages: ${{ steps.signed.outputs.artifact-id || needs.mac.outputs.packages }}
+    steps:
+      - name: Is there a Developer ID?
+        id: has
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+        run: |
+          if [ -n "$CERT" ]; then echo "id=1" >> "$GITHUB_OUTPUT"
+          else echo "no Developer ID in this repository's secrets: the Mac packages stay signed ad hoc (GATE-APPLE)"; fi
+      - name: Check the build's artifact ID is one ID
+        if: steps.has.outputs.id
+        env:
+          MAC: ${{ needs.mac.outputs.packages }}
+        run: '[[ "$MAC" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: ''$MAC''"; exit 1; }'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.has.outputs.id
+        with:
+          artifact-ids: ${{ needs.mac.outputs.packages }}
+          path: built
+          merge-multiple: true
+      # A keychain of this job's own, with a random password, holding only the Developer ID.
+      - name: Put the Developer ID in a keychain of this job's own
+        if: steps.has.outputs.id
+        id: keychain
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/developer-id.keychain-db"
+          kp=$(openssl rand -hex 24)
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          umask 077
+          printf %s "$CERT" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kp" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p')
+          [ "$(printf '%s\n' "$identity" | grep -c .)" = 1 ] || { echo "expected one Developer ID Application identity in the .p12"; exit 1; }
+          echo "signing as $identity"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "keychain=$kc" >> "$GITHUB_OUTPUT"
+      - name: Sign the app, notarise it and staple the ticket to it
+        if: steps.has.outputs.id
+        env:
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$API_PRIVATE_KEY" > "$RUNNER_TEMP/notary.p8"
+          umask 022
+          # notarytool waits for Apple's answer; a rejection prints Apple's log of why.
+          notarise() {
+            local out id status
+            out=$(xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" \
+              --wait --timeout 45m --output-format json) || true
+            echo "$out"
+            id=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+            status=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
+            if [ "$status" != Accepted ]; then
+              [ -n "$id" ] && xcrun notarytool log "$id" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" || true
+              echo "Apple did not accept $1: ${status:-no answer}"; exit 1
+            fi
+          }
+          dmg=$(find built -name '*.dmg')
+          [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/built-dmg" "$dmg"
+          name=$(basename "$(ls -d "$RUNNER_TEMP"/built-dmg/*.app)")
+          mkdir -p "$RUNNER_TEMP/stage"
+          ditto "$RUNNER_TEMP/built-dmg/$name" "$RUNNER_TEMP/stage/$name"
+          hdiutil detach "$RUNNER_TEMP/built-dmg"
+          app="$RUNNER_TEMP/stage/$name"
+          # The hardened runtime and a secure timestamp, which notarisation requires; every piece of
+          # code inside the app is signed too.
+          codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/app.zip"
+          notarise "$RUNNER_TEMP/app.zip"
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          # The .dmg again, around the signed app, signed, notarised and stapled itself.
+          ln -s /Applications "$RUNNER_TEMP/stage/Applications"
+          mkdir -p signed/dmg signed/macos
+          signed_dmg="signed/dmg/$(basename "$dmg")"
+          hdiutil create -volname "${name%.app}" -srcfolder "$RUNNER_TEMP/stage" -fs HFS+ -format UDZO -ov "$signed_dmg"
+          codesign --force --timestamp --sign "$IDENTITY" "$signed_dmg"
+          notarise "$signed_dmg"
+          xcrun stapler staple "$signed_dmg"
+          xcrun stapler validate "$signed_dmg"
+          # The update package from the same signed app, one gzip member as the bundler makes it, with
+          # no AppleDouble files.
+          (cd "$RUNNER_TEMP/stage" && COPYFILE_DISABLE=1 tar -czf "$GITHUB_WORKSPACE/signed/macos/$name.tar.gz" "$name")
+          rm -f "$RUNNER_TEMP/notary.p8"
+          find signed -type f
+      - name: Remove the keychain
+        if: always() && steps.keychain.outputs.keychain
+        env:
+          KC: ${{ steps.keychain.outputs.keychain }}
+        run: security delete-keychain "$KC"; rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.has.outputs.id
+        id: signed
+        with:
+          name: mac-packages-signed
+          path: |
+            signed/dmg/*.dmg
+            signed/macos/*.app.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  # Each Linux package on a clean runner. The test installs only what it runs the app in (a private
+  # D-Bus session, a throwaway keyring, Xvfb and ImageMagick for the picture); the .deb brings the
+  # app's own libraries, and the AppImage carries them. Blacksmith's runners, as GitHub's own Linux
+  # runners are refused while the organisation's billing is stuck (6 Nov 2026).
+  open-linux:
+    name: open (${{ matrix.package }}, ${{ matrix.os }})
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2204 }
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2404 }
+          - { package: deb, os: blacksmith-2vcpu-ubuntu-2604 }
+          - { package: appimage, os: blacksmith-2vcpu-ubuntu-2404 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+        run: |
+          for id in "$LINUX"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
+          path: packages
+          merge-multiple: true
+      - name: Install what the test runs the app in
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick
+      - name: Install the .deb
+        if: matrix.package == 'deb'
+        id: deb
+        run: |
+          deb=$(ls packages/deb/*.deb)
+          sudo apt-get install -y -q "./$deb"
+          name=$(dpkg-deb -f "$deb" Package)
+          bin=$(dpkg -L "$name" | awk '/^\/usr\/bin\// && !found { print; found = 1 }')
+          echo "installed $name; the app is $bin"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Find the AppImage
+        if: matrix.package == 'appimage'
+        id: appimage
+        run: |
+          bin="$PWD/$(ls packages/appimage/*.AppImage)"
+          chmod +x "$bin"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Open the app
+        env:
+          BIN: ${{ steps.deb.outputs.bin || steps.appimage.outputs.bin }}
+          SHOT: shots/${{ matrix.package }}-${{ matrix.os }}.png
+          # A runner has no FUSE to mount the AppImage, so it unpacks itself into the test's folder.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-${{ matrix.package }}-${{ matrix.os }}
+          path: shots/
+          if-no-files-found: warn
+
+  # The .dmg on a clean Mac, once for each half of the app: Apple silicon natively, then Intel. Blacksmith
+  # has no Intel Mac, so the Intel half runs under Rosetta on its Apple silicon Mac: the same Intel
+  # code a real Intel Mac runs, translated, which checks the half is there, is built for Intel and opens.
+  open-mac:
+    name: open (dmg, ${{ matrix.arch }})
+    needs: apple
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: blacksmith-6vcpu-macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          MAC: ${{ needs.apple.outputs.packages }}
+        run: |
+          for id in "$MAC"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.apple.outputs.packages || 'none' }}
+          path: packages
+          merge-multiple: true
+      - name: Install the .dmg into Applications
+        id: install
+        env:
+          ARCH: ${{ matrix.arch }}
+          RELEASE: ${{ startsWith(github.ref, 'refs/tags/app-v') }}
+        run: |
+          # The artifact keeps the folders below what its paths share: bundle/dmg/ and bundle/macos/.
+          dmg=$(find packages -name '*.dmg')
+          [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$dmg"
+          app=$(ls -d "$RUNNER_TEMP"/dmg/*.app)
+          # The update package (the .app as a .app.tar.gz) is what installed apps update to, and what
+          # the sign job signs, so it must hold this same app: the same files, each with the same
+          # type, mode and bytes.
+          update=$(find packages -name '*.app.tar.gz')
+          [ "$(printf '%s\n' "$update" | grep -c .)" = 1 ] || { echo "expected one .app.tar.gz: $update"; exit 1; }
+          # The updater reads only the first gzip member, where tar reads them all, so the package
+          # must be exactly one member with nothing after it, or the two would see different apps.
+          python3 -I -c 'import sys, zlib
+          d = zlib.decompressobj(31)
+          d.decompress(open(sys.argv[1], "rb").read())
+          d.flush()
+          sys.exit(0 if d.eof and not d.unused_data else sys.argv[1] + " is not exactly one gzip member")' "$update"
+          mkdir "$RUNNER_TEMP/update"
+          tar -xzf "$update" -C "$RUNNER_TEMP/update"
+          [ "$(ls -A "$RUNNER_TEMP/update")" = "$(basename "$app")" ] || { echo "the update package holds:"; ls -A "$RUNNER_TEMP/update"; exit 1; }
+          listing() { (cd "$1" && find . -exec stat -f '%Sp %HT %N' {} + | LC_ALL=C sort); }
+          diff <(listing "$app") <(listing "$RUNNER_TEMP/update/$(basename "$app")")
+          diff -r "$app" "$RUNNER_TEMP/update/$(basename "$app")"
+          echo "the update package holds the .dmg's app"
+          cp -R "$app" /Applications/
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          app="/Applications/$(basename "$app")"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          echo "this Mac: $(uname -m); the app holds: $(lipo -archs "$app/Contents/MacOS/$exe")"
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app" 2>&1
+          # Signed with the Developer ID (the apple job had one): notarised, its ticket stapled, and
+          # Gatekeeper lets it open, as on a Mac that downloaded it.
+          # The signer's chain (Authority=…) shows from verbosity 2.
+          signer=$(codesign -dvv "$app" 2>&1)
+          if [[ "$signer" == *$'\n'"Authority=Developer ID Application"* ]]; then
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+            echo "Gatekeeper accepts the app: signed with the Developer ID and notarised"
+          elif [ "$RELEASE" = true ]; then
+            echo "a release's app must be signed with the Developer ID, and this one is signed ad hoc"; exit 1
+          else
+            echo "the app is signed ad hoc (no Developer ID in this repository's secrets)"
+          fi
+          bin="$app/Contents/MacOS/$exe"
+          if [ "$ARCH" = x86_64 ]; then
+            # Rosetta, if this Mac lacks it (its license is Apple's usual one for Rosetta).
+            arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+            # The app's Intel half, under Rosetta. exec keeps the app the process smoke.mjs started.
+            printf '#!/bin/sh\nexec arch -x86_64 "%s" "$@"\n' "$bin" > "$RUNNER_TEMP/intel-app"
+            chmod +x "$RUNNER_TEMP/intel-app"
+            bin="$RUNNER_TEMP/intel-app"
+            echo "opening the app's Intel half under Rosetta"
+          fi
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Open the app
+        env:
+          BIN: ${{ steps.install.outputs.bin }}
+          SHOT: shots/dmg-${{ matrix.arch }}.png
+        run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-dmg-${{ matrix.arch }}
+          path: shots/
+          if-no-files-found: warn
+
+  # An installed app updates itself from a release signed with its pinned key, and refuses the same
+  # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
+  # runner, mounted with FUSE as on a desktop, and a .app on a clean Mac.
+  update-linux:
+    name: update (appimage, blacksmith-2vcpu-ubuntu-2404)
+    needs: linux
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-test-linux
+          path: ${{ runner.temp }}/update-test
+      - name: Install what the test runs the app in, and FUSE for the AppImage
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64
+      - name: Update test
+        run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-linux
+          path: ${{ runner.temp }}/update-test/shots/
+          if-no-files-found: warn
+
+  update-mac:
+    name: update (app, blacksmith-6vcpu-macos-15)
+    needs: mac
+    runs-on: blacksmith-6vcpu-macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-test-mac
+          path: ${{ runner.temp }}/update-test
+      # Blacksmith's Mac is a CI runner with nothing else on it; the test checks its keychain holds no
+      # KRNL OS entry before it starts.
+      - name: Update test
+        env:
+          UPDATE_TEST_CI_MAC: '1'
+        run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-mac
+          path: ${{ runner.temp }}/update-test/shots/
+          if-no-files-found: warn
+
+  # A tag's update packages, signed for its version with the release key, once every package has been
+  # built, opened and updated above: only the artifacts those runs checked are signed, taken by the
+  # IDs the builds uploaded them under. Not in a build, where build scripts, Tauri's bundler and its
+  # AppImage tools run and could read the key: here, on a fresh runner, nothing of the build runs.
+  # Linux's and the Mac's packages stay in folders of their own and must be exactly the four packages
+  # of this version, so nothing else a build left there is signed. The signer is installed at its
+  # pinned version, with no install scripts, before any step has the key, and only the step that
+  # signs has it in its environment. The runner holds the job's secrets for the whole job, though, so
+  # any code here could reach the key: each action is pinned to a commit, and the job runs nothing
+  # else but the signer.
+  sign:
+    name: sign
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: [linux, mac, apple, open-linux, open-mac, update-linux, update-mac]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # The signatures' artifact by ID, for publish.
+    outputs:
+      signatures: ${{ steps.signatures.outputs.artifact-id }}
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install the signer
+        run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+          MAC: ${{ needs.apple.outputs.packages }}
+        run: |
+          for id in "$LINUX" "$MAC"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
+          path: packages/linux
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.apple.outputs.packages || 'none' }}
+          path: packages/mac
+          merge-multiple: true
+      - name: Check the packages are this version's four, and nothing else
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#app-v}
+          expected=$(printf '%s\n' "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/linux/deb/KRNL OS_${v}_amd64.deb" \
+            "packages/mac/dmg/KRNL OS_${v}_universal.dmg" "packages/mac/macos/KRNL OS.app.tar.gz" | LC_ALL=C sort)
+          [ "$(find packages ! -type d | LC_ALL=C sort)" = "$expected" ] || { echo "the packages are:"; find packages ! -type d; exit 1; }
+          [ "$(find packages -type f | LC_ALL=C sort)" = "$expected" ] || { echo "not all regular files:"; find packages ! -type d ! -type f; exit 1; }
+      - name: Sign the update packages
+        env:
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          v=${TAG#app-v}
+          for f in "packages/linux/deb/KRNL OS_${v}_amd64.deb" "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/mac/macos/KRNL OS.app.tar.gz"; do
+            "$RUNNER_TEMP/signer/node_modules/.bin/tauri" signer sign --app-version "$v" "$f"
+          done
+      # Only the signatures, each in its package's folder (linux/deb/…, linux/appimage/…,
+      # mac/macos/…): the packages published are the ones the builds uploaded and the runs above
+      # checked.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: signatures
+        with:
+          name: signatures
+          path: packages/*/*/*.sig
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  # A tag's release, once every package has been built, opened, updated and signed above: the
+  # packages under names with no spaces, the update packages' signatures (each checked against the
+  # pinned key, this file and this version) and app.json, on a release of the tag in
+  # KRNL-Studio/krnl-os-releases, the repository's latest; then app.json on its `updates` release,
+  # which is when installed apps are offered it (krnl/tools/release-publish.sh). Only the step that
+  # publishes has the token.
+  publish:
+    name: publish
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: [releases-token, linux, mac, apple, open-linux, open-mac, update-linux, update-mac, sign]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # One app release published at a time, so release-publish.sh's check that `updates` offers nothing
+    # newer holds until it has written. GitHub keeps at most one waiting: a third tag's publish cancels
+    # the one waiting, which is then re-run by hand.
+    concurrency:
+      group: krnl-os-releases-app
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # Each artifact ID a job before this one gave must be one number: the download takes a
+      # comma-separated list, and a build's own code could make its output name two artifacts.
+      - name: Check each artifact ID is one ID
+        env:
+          LINUX: ${{ needs.linux.outputs.packages }}
+          MAC: ${{ needs.apple.outputs.packages }}
+          SIGNATURES: ${{ needs.sign.outputs.signatures }}
+        run: |
+          for id in "$LINUX" "$MAC" "$SIGNATURES"; do
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "not one artifact ID: '$id'"; exit 1; }
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux.outputs.packages || 'none' }}
+          path: packages/linux
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.apple.outputs.packages || 'none' }}
+          path: packages/mac
+          merge-multiple: true
+      # Each signature beside its package.
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signatures || 'none' }}
+          path: packages
+          merge-multiple: true
+      - name: Lay out the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#app-v}
+          expected=$(printf '%s\n' "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/linux/deb/KRNL OS_${v}_amd64.deb" \
+            "packages/mac/dmg/KRNL OS_${v}_universal.dmg" "packages/mac/macos/KRNL OS.app.tar.gz" \
+            "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage.sig" "packages/linux/deb/KRNL OS_${v}_amd64.deb.sig" \
+            "packages/mac/macos/KRNL OS.app.tar.gz.sig" | LC_ALL=C sort)
+          [ "$(find packages ! -type d | LC_ALL=C sort)" = "$expected" ] || { echo "the packages are:"; find packages ! -type d; exit 1; }
+          [ "$(find packages -type f | LC_ALL=C sort)" = "$expected" ] || { echo "not all regular files:"; find packages ! -type d ! -type f; exit 1; }
+          node krnl/tools/release-assets.mjs --version "$v" --base "https://github.com/$RELEASES_REPO/releases/download/$TAG" --out release packages
+      - name: Publish it, and offer it to installed apps
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#app-v}
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          KRNL OS $v.
+
+          - **Mac** (Apple silicon or Intel): \`krnl-os_${v}_universal.dmg\`, signed with KRNL Studio's Developer ID and notarised by Apple.
+          - **Linux** (x86-64): \`krnl-os_${v}_amd64.deb\` for Debian and Ubuntu, or \`krnl-os_${v}_amd64.AppImage\`.
+
+          An installed KRNL OS updates itself to this release. Each update package's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
+          EOF
+          krnl/tools/release-publish.sh "$TAG" "KRNL OS $v" "$RUNNER_TEMP/notes.md" release
+
+  # An installed older build, as people get it (the pinned key, the real release channel), updates
+  # itself from the release just published, and then starts as it and finds itself up to date
+  # (krnl/tools/update-test.sh live): the AppImage on a clean Linux runner, the .app on a clean Mac.
+  update-live-linux:
+    name: update from the release (appimage, blacksmith-2vcpu-ubuntu-2404)
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: publish
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-live-linux
+          path: ${{ runner.temp }}/update-live
+      - name: Install what the test runs the app in, and FUSE for the AppImage
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64
+      - name: Update from the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: krnl/tools/update-test.sh live "$RUNNER_TEMP/update-live" "${TAG#app-v}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-live-linux
+          path: ${{ runner.temp }}/update-live/shots/
+          if-no-files-found: warn
+
+  update-live-mac:
+    name: update from the release (app, blacksmith-6vcpu-macos-15)
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: publish
+    runs-on: blacksmith-6vcpu-macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: update-live-mac
+          path: ${{ runner.temp }}/update-live
+      - name: Update from the release
+        env:
+          TAG: ${{ github.ref_name }}
+          UPDATE_TEST_CI_MAC: '1'
+        run: krnl/tools/update-test.sh live "$RUNNER_TEMP/update-live" "${TAG#app-v}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shot-update-live-mac
+          path: ${{ runner.temp }}/update-live/shots/
+          if-no-files-found: warn

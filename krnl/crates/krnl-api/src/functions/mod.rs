@@ -1,0 +1,320 @@
+//! The functions the UI calls, by the names it calls them (`module:function`). Each is a port of
+//! the TypeScript function of the same name in hub/convex, returning the same shapes.
+//!
+//! A query returns `Reply`, which can only be made from rows that passed an access check
+//! (`krnl_core::access`): there is no way to answer with a row nobody checked.
+//!
+//! Each module lists its own functions in `FUNCTIONS`; a new module adds itself to `MODULES`. The
+//! functions only the app runs (Convex's internal mutations and actions, which the scheduler runs)
+//! are listed the same way, in a module's `JOBS` and `MODULE_JOBS`. What modules share lives in the
+//! helper modules: `args` (validators), `js` (JavaScript's values), `access` (membership and
+//! levels), `people` (authors and mentions) and `paging`.
+
+pub mod args;
+pub mod js;
+pub mod paging;
+pub mod people;
+
+pub(crate) mod agent_api;
+mod agent_boards;
+mod agent_dispatch;
+mod agent_hooks;
+#[cfg(test)]
+mod agent_hooks_tests;
+mod agent_limits;
+mod agent_live;
+mod agents;
+mod archive;
+mod board_comments;
+mod board_ops;
+mod boards;
+mod boot;
+mod branch_name;
+mod channels;
+mod chat;
+mod claims;
+pub(crate) mod client_errors;
+mod colors;
+mod database_agent;
+mod database_computed;
+mod database_export;
+mod database_form_limits;
+mod database_forms;
+mod database_formula;
+mod database_formulas;
+mod database_move_in;
+mod database_pages;
+mod database_query;
+mod database_relations;
+mod database_row_copies;
+mod database_runtime;
+mod database_shared;
+mod database_subitems;
+mod database_templates;
+mod database_values;
+mod databases;
+mod delete_forever;
+mod deletions;
+mod devmode;
+mod doc_content;
+mod doc_mentions;
+mod doc_move_in;
+mod docs;
+mod docs_node;
+pub(crate) mod files_access;
+mod folders;
+mod history;
+mod history_web;
+mod knowledge;
+mod knowledge_transport;
+mod many;
+mod mcp_oauth;
+mod notify;
+mod project_keys;
+mod projects;
+mod purge;
+mod run_limits;
+mod run_policy;
+mod runs;
+mod scan;
+mod search;
+mod session_route;
+mod sessions;
+mod text_merge;
+mod users;
+mod work_queue;
+mod work_queue_state;
+mod working_rules;
+#[cfg(test)]
+mod working_rules_tests;
+mod workspaces;
+
+/// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
+pub(crate) use agent_api::key_for as live_key;
+/// `/api/agent` and the local MCP server.
+pub use agent_dispatch::router as agent_router;
+/// How the agent API reads a key from a request, and hashes it, for the live updates an agent key
+/// may have (rpc.rs, lib.rs).
+pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
+/// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
+pub(crate) use chat::is_deleted;
+mod duplicates;
+mod inbox;
+mod issue_bulk;
+mod issue_bulk_move;
+#[cfg(test)]
+mod issue_bulk_move_tests;
+#[cfg(test)]
+mod issue_bulk_tests;
+mod issue_views;
+mod issues;
+#[cfg(test)]
+mod issues_tests;
+pub(crate) mod keys;
+mod link_preview;
+mod live_sessions;
+mod members;
+#[cfg(test)]
+mod messages_tests;
+mod presence;
+mod prosemirror;
+mod reviews;
+#[cfg(test)]
+mod reviews_tests;
+mod revision_maintenance;
+mod rooms;
+#[cfg(test)]
+mod threads;
+#[cfg(test)]
+pub(crate) mod world;
+
+use krnl_core::{AppResult, Table};
+use krnl_store::{Doc, Read, Write};
+use serde_json::Value;
+
+use crate::rpc::{ActionCtx, Ctx, Reply};
+use crate::App;
+
+pub type Query = fn(&Ctx, &Read, Value) -> Reply;
+pub type Mutation = fn(&Ctx, &Write, Value) -> AppResult<Value>;
+/// An action runs outside any transaction, and may wait on the network. Each query or mutation it
+/// runs is a transaction of its own (`ActionCtx`).
+pub type Action = fn(&ActionCtx, Value) -> AppResult<Value>;
+/// A mutation only the app runs (Convex's `internalMutation`). It runs as no one.
+pub type Internal = fn(&App, &Write, Value) -> AppResult<Value>;
+
+#[derive(Clone, Copy)]
+pub enum Run {
+    Query(Query),
+    Mutation(Mutation),
+    Action(Action),
+}
+
+/// A function only the app runs, which the scheduler runs by its path.
+#[derive(Clone, Copy)]
+pub enum Job {
+    Mutation(Internal),
+    Action(Action),
+}
+
+/// A module's functions, by path.
+pub type Functions = &'static [(&'static str, Run)];
+/// A module's jobs, by path.
+pub type Jobs = &'static [(&'static str, Job)];
+
+const MODULES: &[Functions] = &[
+    agent_live::FUNCTIONS,
+    agents::FUNCTIONS,
+    archive::FUNCTIONS,
+    board_comments::FUNCTIONS,
+    boards::FUNCTIONS,
+    channels::FUNCTIONS,
+    chat::FUNCTIONS,
+    database_export::FUNCTIONS,
+    database_forms::FUNCTIONS,
+    database_formulas::FUNCTIONS,
+    database_pages::FUNCTIONS,
+    database_relations::FUNCTIONS,
+    database_templates::FUNCTIONS,
+    database_row_copies::FUNCTIONS,
+    databases::FUNCTIONS,
+    delete_forever::FUNCTIONS,
+    devmode::FUNCTIONS,
+    docs::FUNCTIONS,
+    files_access::FUNCTIONS,
+    folders::FUNCTIONS,
+    history::FUNCTIONS,
+    history_web::FUNCTIONS,
+    inbox::FUNCTIONS,
+    issue_bulk::FUNCTIONS,
+    issue_bulk_move::FUNCTIONS,
+    issue_views::FUNCTIONS,
+    issues::FUNCTIONS,
+    keys::FUNCTIONS,
+    knowledge::FUNCTIONS,
+    link_preview::FUNCTIONS,
+    live_sessions::FUNCTIONS,
+    members::FUNCTIONS,
+    presence::FUNCTIONS,
+    projects::FUNCTIONS,
+    prosemirror::FUNCTIONS,
+    reviews::FUNCTIONS,
+    rooms::FUNCTIONS,
+    run_limits::FUNCTIONS,
+    runs::FUNCTIONS,
+    search::FUNCTIONS,
+    users::FUNCTIONS,
+    work_queue::FUNCTIONS,
+    working_rules::FUNCTIONS,
+    workspaces::FUNCTIONS,
+    crate::scheduler::TEST_FUNCTIONS,
+];
+
+const MODULE_JOBS: &[Jobs] = &[
+    agents::JOBS,
+    client_errors::JOBS,
+    database_agent::JOBS,
+    database_move_in::JOBS,
+    databases::JOBS,
+    deletions::JOBS,
+    doc_move_in::JOBS,
+    docs_node::JOBS,
+    history::JOBS,
+    inbox::JOBS,
+    issue_bulk::JOBS,
+    prosemirror::JOBS,
+    revision_maintenance::JOBS,
+    runs::JOBS,
+    crate::scheduler::TEST_JOBS,
+];
+
+/// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
+/// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
+/// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
+/// before the digest, `issueAging:digest` after.
+/// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
+/// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
+///   (database_move_in.rs).
+pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn"];
+
+/// The job at `path`, for the scheduler.
+pub fn job(path: &str) -> Option<Job> {
+    MODULE_JOBS.iter().flat_map(|m| m.iter()).find(|(p, _)| *p == path).map(|(_, j)| *j)
+}
+
+/// The paths of the jobs that are mutations, for the scheduler.
+pub fn mutation_jobs() -> impl Iterator<Item = &'static str> {
+    MODULE_JOBS.iter().flat_map(|m| m.iter()).filter(|(_, j)| matches!(j, Job::Mutation(_))).map(|(p, _)| *p)
+}
+
+fn all() -> impl Iterator<Item = &'static (&'static str, Run)> {
+    MODULES.iter().flat_map(|m| m.iter())
+}
+
+pub fn find(path: &str, kind: &str) -> Option<Run> {
+    let (_, run) = all().find(|(p, _)| *p == path)?;
+    match (run, kind) {
+        (Run::Query(_), "query") | (Run::Mutation(_), "mutation") | (Run::Action(_), "action") => Some(*run),
+        _ => None,
+    }
+}
+
+pub fn paths() -> impl Iterator<Item = &'static str> {
+    all().map(|(p, _)| *p)
+}
+
+/// A table name from a stored receipt, as the static name the notices use.
+pub fn table_name(name: &str) -> &'static str {
+    Table::ALL.into_iter().map(Table::name).find(|n| *n == name).unwrap_or("unknown")
+}
+
+/// A JSON object literal as a row's fields.
+pub fn fields(v: Value) -> Doc {
+    match v {
+        Value::Object(m) => m,
+        _ => Doc::new(),
+    }
+}
+
+pub fn str_of<'d>(d: &'d Doc, field: &str) -> &'d str {
+    d.get(field).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `Date.now()`.
+pub fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_path_is_registered_twice() {
+        let mut seen = std::collections::HashSet::new();
+        for path in paths() {
+            assert!(seen.insert(path), "{path} is registered twice");
+        }
+    }
+
+    #[test]
+    fn every_path_is_a_module_and_a_function() {
+        let jobs = MODULE_JOBS.iter().flat_map(|m| m.iter()).map(|(p, _)| *p);
+        for path in paths().chain(jobs) {
+            let parts: Vec<&str> = path.split(':').collect();
+            assert!(parts.len() == 2 && parts.iter().all(|p| !p.is_empty()), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_registered_once_and_is_not_also_public() {
+        let mut seen = std::collections::HashSet::new();
+        for (path, _) in MODULE_JOBS.iter().flat_map(|m| m.iter()) {
+            assert!(seen.insert(*path), "{path} is registered twice");
+            assert!(!paths().any(|p| p == *path), "{path} is both a job and a public function");
+        }
+        for path in PERIODIC {
+            assert!(job(path).is_some(), "{path} runs every five minutes but is not a job");
+        }
+    }
+}

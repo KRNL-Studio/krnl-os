@@ -1,0 +1,1248 @@
+//! Stored files: the engine's storage calls (hub/server/engine/runtime.ts) and the small-upload route
+//! (hub/server/files.ts, blobs.ts). The bytes are written in the same store transaction as their
+//! `_storage` row, so they commit or roll back together, and stay inside the encrypted database.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, Result};
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
+use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
+use krnl_core::id::is_id_of;
+use krnl_core::{AppError, Table};
+use krnl_store::{
+    rusqlite::{params, OptionalExtension},
+    Read, Write,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::functions::files_access::{attachment_name, authorize};
+use crate::functions::js::js_trim;
+use crate::{App, Identity};
+
+// TS: hub/server/files.ts:11-20; hub/server/blobs.ts:16-20,239
+pub const SMALL_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const ATTACHMENT_CHUNK_BYTES: usize = 1024 * 1024;
+pub const ATTACHMENT_MAX_BYTES: u64 = 100 * 1024 * 1024;
+pub const UPLOAD_TTL_MS: u64 = 60 * 60_000;
+pub const DOWNLOAD_TTL_MS: u64 = 5 * 60_000;
+pub const ORPHAN_AFTER_MS: u64 = 24 * 60 * 60_000;
+pub const LINK_WINDOW_MS: u64 = 5 * 60_000;
+pub const WORKSPACE_QUOTA_BYTES: u64 = 5 * 1024_u64.pow(3);
+pub const STORAGE_CEILING_BYTES: u64 = 50 * 1024_u64.pow(3);
+pub const STORED_TOTAL_TTL_MS: u64 = 30_000;
+pub const STORAGE_FULL: &str =
+    "KRNL OS storage is full right now, so nothing new can be uploaded. Email team@krnl.studio and we will make room.";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UploadGrant {
+    pub target: String,
+    pub owner: String,
+    pub workspace: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageIdentity {
+    pub issuer: String,
+    pub subject: String,
+    pub token_identifier: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCredential {
+    pub token_hash: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct StorageContext {
+    pub identity: Option<StorageIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<StorageCredential>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadRecord {
+    pub path: String,
+    pub store: String,
+    pub key: String,
+    pub workspace_id: String,
+    pub owner: String,
+    pub size: u64,
+    pub sha256: String,
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<UploadGrant>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Metadata {
+    pub storage_id: String,
+    pub sha256: String,
+    pub size: u64,
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct StoredFileSize {
+    pub id: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub quota_bytes: u64,
+    pub ceiling_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { quota_bytes: WORKSPACE_QUOTA_BYTES, ceiling_bytes: STORAGE_CEILING_BYTES }
+    }
+}
+
+/// Shared with the writes that reserved part of it, so one that rolls back can take its part back.
+#[derive(Default)]
+pub(crate) struct StoredTotal(Arc<Mutex<Option<Total>>>);
+
+struct Total {
+    bytes: u64,
+    read_at: u64,
+}
+
+fn now_ms() -> u64 {
+    crate::functions::now_ms() as u64
+}
+
+// TS: hub/server/files.ts:21
+pub fn link_expiry(now: u64) -> u64 {
+    (now + DOWNLOAD_TTL_MS).div_ceil(LINK_WINDOW_MS) * LINK_WINDOW_MS
+}
+
+// TS: hub/server/files.ts:22
+fn private_headers() -> [(HeaderName, &'static str); 3] {
+    [
+        (header::CACHE_CONTROL, "private, no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ]
+}
+
+// TS: hub/server/files.ts:23
+fn json(body: Value, status: StatusCode) -> Response {
+    (status, private_headers(), Json(body)).into_response()
+}
+
+// TS: hub/server/files.ts:24
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+// TS: hub/server/files.ts:25
+pub fn constant_equal(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+// TS: hub/server/files.ts:26
+pub fn sign(secret: &[u8], purpose: &str, payload: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts a key of any length");
+    mac.update(purpose.as_bytes());
+    mac.update(b":");
+    mac.update(payload.as_bytes());
+    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
+
+// TS: hub/server/files.ts:34
+fn minimal_context(context: Option<&StorageContext>) -> StorageContext {
+    let mut context = context.cloned().unwrap_or_default();
+    if let Some(credential) = &mut context.credential {
+        credential.grant = credential.grant.take().filter(|g| !g.is_empty());
+    }
+    context
+}
+
+// TS: hub/server/files.ts:50
+pub fn upload_payload(exp: &str, nonce: &str, grant: &UploadGrant) -> String {
+    [exp, nonce, &grant.target, &grant.owner, &grant.workspace].join("|")
+}
+
+fn encode_component(value: &str, form: bool) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || b"*-._".contains(&b) || (!form && b"!~'()".contains(&b)) {
+            out.push(b as char);
+        } else if form && b == b' ' {
+            out.push('+');
+        } else {
+            const HEX: &[u8] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+// TS: hub/server/files.ts:56
+pub fn upload_url(app: &App, grant: &UploadGrant) -> String {
+    let exp = (now_ms() + UPLOAD_TTL_MS).to_string();
+    let mut nonce = [0; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let nonce = URL_SAFE_NO_PAD.encode(nonce);
+    let sig = sign(&app.secrets.topic, "upload", &upload_payload(&exp, &nonce, grant));
+    let query = [
+        ("exp", &exp),
+        ("nonce", &nonce),
+        ("target", &grant.target),
+        ("owner", &grant.owner),
+        ("workspace", &grant.workspace),
+        ("sig", &sig),
+    ]
+    .into_iter()
+    .map(|(k, v)| format!("{k}={}", encode_component(v, true)))
+    .collect::<Vec<_>>()
+    .join("&");
+    format!("http://127.0.0.1:{}/api/storage/upload?{query}", app.port.get().copied().unwrap_or(0))
+}
+
+// TS: hub/server/files.ts:64
+pub fn public_url(app: &App, path: &str, storage_id: Option<&str>, context: Option<&StorageContext>) -> String {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Payload<'a> {
+        v: u8,
+        path: &'a str,
+        storage_id: &'a str,
+        exp: u64,
+        #[serde(flatten)]
+        context: StorageContext,
+    }
+    let storage_id = storage_id.unwrap_or_default();
+    let payload = Payload { v: 1, path, storage_id, exp: link_expiry(now_ms()), context: minimal_context(context) };
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("download payload is JSON"));
+    format!(
+        "http://127.0.0.1:{}/api/storage/{}?storageId={}&token={payload}.{}",
+        app.port.get().copied().unwrap_or(0),
+        encode_component(path, false),
+        encode_component(storage_id, false),
+        sign(&app.secrets.topic, "download", &payload)
+    )
+}
+
+// TS: hub/server/engine/runtime.ts:1505
+pub fn storage_generate_upload_url() -> Result<String> {
+    bail!("Upload links need an owner, a target and a workspace")
+}
+
+// TS: hub/server/engine/runtime.ts:1508
+pub fn get_url(app: &App, r: &Read, storage_id: &str, context: Option<&StorageContext>) -> Result<Option<String>> {
+    let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };
+    Ok(Some(public_url(app, row.get("path").and_then(Value::as_str).unwrap_or("undefined"), Some(storage_id), context)))
+}
+
+/// The caller a link carries, from the one a function runs as: today's root identity, as
+/// `minimalContext` keeps it (Convex's tokenIdentifier is `issuer|subject`). A call made as no one
+/// carries none. The UI's calls carry no agent or OAuth credential.
+pub(crate) fn context_for(identity: &Identity) -> StorageContext {
+    let token = &identity.token_identifier;
+    if token.is_empty() {
+        return StorageContext::default();
+    }
+    let (issuer, subject) = token.split_once('|').unwrap_or(("", token));
+    StorageContext {
+        identity: Some(StorageIdentity {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            token_identifier: token.clone(),
+        }),
+        credential: None,
+    }
+}
+
+/// The caller a link carries for this call: its identity and, for an agent's call, the credential it
+/// was verified with (runtime.ts:1514, `e.root.credential`).
+pub(crate) fn context_of(ctx: &crate::rpc::Ctx) -> StorageContext {
+    StorageContext { credential: ctx.credential.clone(), ..context_for(ctx.identity) }
+}
+
+// TS: hub/server/engine/runtime.ts:1517
+pub fn get_metadata(r: &Read, storage_id: &str) -> Result<Option<Metadata>> {
+    let Some(row) = r.get(Table::Storage, storage_id)? else { return Ok(None) };
+    Ok(Some(Metadata {
+        storage_id: storage_id.into(),
+        sha256: row.get("sha256").and_then(Value::as_str).unwrap_or_default().into(),
+        size: row.get("size").and_then(Value::as_u64).unwrap_or(0),
+        content_type: row.get("contentType").and_then(Value::as_str).map(str::to_owned),
+    }))
+}
+
+// TS: hub/server/files.ts:88
+fn drop_bytes(w: &Write, key: &str) -> Result<()> {
+    w.conn().execute("delete from fileChunks where id = ?1", [key])?;
+    Ok(())
+}
+
+// TS: hub/server/engine/runtime.ts:1523
+pub fn delete(w: &Write, storage_id: &str) -> Result<()> {
+    let Some(row) = w.get(Table::Storage, storage_id)? else { return Ok(()) };
+    let key = row
+        .get("key")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("path").and_then(Value::as_str))
+        .unwrap_or("undefined");
+    w.delete(Table::Storage, storage_id)?;
+    drop_bytes(w, key)
+}
+
+// TS: hub/server/engine/runtime.ts:1572
+pub fn mint_upload_url(app: &App, grant: &UploadGrant) -> String {
+    upload_url(app, grant)
+}
+
+// TS: hub/server/engine/runtime.ts:1591
+pub fn record_upload(w: &Write, meta: &UploadRecord) -> Result<String> {
+    w.insert(Table::Storage, serde_json::to_value(meta)?.as_object().expect("upload record is an object").clone())
+}
+
+// TS: hub/server/files.ts:116 (randomUUID)
+fn new_path() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let h = hex::encode(bytes);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+// TS: hub/server/files.ts:76; hub/server/blobs.ts:130
+fn copy(w: &Write, app: &App, key: &str, workspace_id: &str, size: u64, limits: Limits) -> Result<String> {
+    reserve_storage(w, app, workspace_id, size, "", limits)?;
+    let path = new_path();
+    if w.conn().execute(
+        "insert into fileChunks (id, n, bytes) select ?1, n, bytes from fileChunks where id = ?2",
+        params![path, key],
+    )? == 0
+    {
+        return Err(AppError::app("not_found", "That file is no longer stored").into());
+    }
+    Ok(path)
+}
+
+// TS: hub/server/engine/runtime.ts:1602
+pub fn copy_stored_file(
+    w: &Write,
+    app: &App,
+    storage_id: &str,
+    workspace_id: &str,
+    owner: &str,
+    limits: Limits,
+) -> Result<String> {
+    let Some(row) = w.get(Table::Storage, storage_id)? else { bail!("No such template attachment") };
+    let key = row
+        .get("key")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("path").and_then(Value::as_str))
+        .unwrap_or("undefined");
+    let size = row.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let path = copy(w, app, key, workspace_id, size, limits)?;
+    record_upload(
+        w,
+        &UploadRecord {
+            key: path.clone(),
+            path,
+            store: "postgres".into(),
+            workspace_id: workspace_id.into(),
+            owner: owner.into(),
+            size,
+            sha256: row.get("sha256").and_then(Value::as_str).unwrap_or_default().into(),
+            content_type: row.get("contentType").and_then(Value::as_str).map(str::to_owned),
+            grant: None,
+        },
+    )
+}
+
+// TS: hub/server/engine/runtime.ts:1613
+pub fn stored_files_in(r: &Read, workspace_id: &str, limit: f64) -> Result<Vec<StoredFileSize>> {
+    let mut stmt = r.conn().prepare_cached("select id, coalesce(doc ->> '$.size', 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1 order by id limit ?2")?;
+    let rows = stmt
+        .query_map(params![workspace_id, limit.floor().max(0.0) as i64], |row| {
+            Ok(StoredFileSize { id: row.get(0)?, size: row.get(1)? })
+        })?
+        .collect::<krnl_store::rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+// TS: hub/server/blobs.ts:223
+pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> Result<()> {
+    // A write that does not commit stored nothing, so the total forgets it and the next upload reads
+    // it afresh: once this write has added its bytes, and once it has read the total itself, since
+    // that read counts this write's own changes, which a rollback takes back. A refusal against a
+    // total read before keeps it, as today's backend does. Today's backend keeps rolled-back bytes in
+    // its total until its next read, up to 30 seconds on.
+    let forget = || {
+        let cache = Arc::clone(&app.stored_total.0);
+        w.on_rollback(move || *cache.lock().unwrap_or_else(|e| e.into_inner()) = None);
+    };
+    let mut total = app.stored_total.0.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_ms();
+    let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
+    if read_here {
+        let stored = w.conn().query_row(
+            "select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage",
+            [],
+            |r| r.get(0),
+        )?;
+        *total = Some(Total { bytes: stored, read_at: now_ms() });
+        forget();
+    }
+    let total = total.as_mut().expect("stored total was read");
+    if u128::from(total.bytes) + u128::from(bytes) > u128::from(ceiling_bytes) {
+        return Err(AppError::app("storage_full", STORAGE_FULL).into());
+    }
+    if !read_here {
+        forget();
+    }
+    total.bytes += bytes;
+    Ok(())
+}
+
+// TS: hub/server/blobs.ts:241
+fn gb(bytes: u64) -> String {
+    format!("{} GB", ((bytes as f64 / 1024_f64.powi(3)) * 100.0).round() / 100.0)
+}
+
+// TS: hub/server/blobs.ts:248
+pub fn reserve_quota(w: &Write, workspace_id: &str, bytes: u64, quota_bytes: u64, except_upload: &str) -> Result<()> {
+    // The store's single writer serialises writes in place of Postgres's advisory lock. S1 has no pending uploads.
+    let _ = except_upload;
+    let stored: u64 = w.conn().query_row("select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1", [workspace_id], |r| r.get(0))?;
+    if u128::from(stored) + u128::from(bytes) > u128::from(quota_bytes) {
+        return Err(AppError::app(
+            "quota_exceeded",
+            format!(
+                "This workspace has used its {} of file storage. Delete some files to upload more.",
+                gb(quota_bytes)
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+// TS: hub/server/blobs.ts:272
+pub fn reserve_storage(
+    w: &Write,
+    app: &App,
+    workspace_id: &str,
+    bytes: u64,
+    except_upload: &str,
+    limits: Limits,
+) -> Result<()> {
+    reserve_quota(w, workspace_id, bytes, limits.quota_bytes, except_upload)?;
+    if except_upload.is_empty() {
+        reserve_ceiling(w, app, bytes, limits.ceiling_bytes)?;
+    }
+    Ok(())
+}
+
+// TS: hub/server/blobs.ts:125
+pub fn put_bytes(w: &Write, key: &str, bytes: &[u8]) -> Result<()> {
+    let mut stmt = w.conn().prepare_cached("insert into fileChunks (id, n, bytes) values (?1, ?2, ?3)")?;
+    if bytes.is_empty() {
+        // Keep an empty object present so copying it can distinguish it from a missing object.
+        stmt.execute(params![key, 0, bytes])?;
+    }
+    for (n, part) in bytes.chunks(ATTACHMENT_CHUNK_BYTES).enumerate() {
+        stmt.execute(params![key, n as i64, part])?;
+    }
+    Ok(())
+}
+
+// TS: hub/server/blobs.ts:134
+pub fn read_range(r: &Read, key: &str, size: u64, start: u64, end: u64) -> Result<Vec<u8>> {
+    if size == 0 || end < start {
+        return Ok(Vec::new());
+    }
+    let chunk_bytes = ATTACHMENT_CHUNK_BYTES as u64;
+    let mut offset = start;
+    let mut out = Vec::new();
+    let mut stmt = r.conn().prepare_cached("select substr(bytes, ?3, ?4) from fileChunks where id = ?1 and n = ?2")?;
+    while offset <= end {
+        let within = offset % chunk_bytes;
+        let length = (chunk_bytes - within).min(end - offset + 1);
+        let part: Option<Vec<u8>> = stmt
+            .query_row(params![key, (offset / chunk_bytes) as i64, (within + 1) as i64, length as i64], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(part) = part.filter(|p| !p.is_empty()) else {
+            return Err(AppError::app("not_found", "File removed during download").into());
+        };
+        offset += part.len() as u64;
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
+
+// TS: hub/server/files.ts:93
+async fn bounded_body(req: Request, limit: usize) -> Result<Vec<u8>> {
+    if let Some(declared) = req.headers().get(header::CONTENT_LENGTH) {
+        let declared = declared.as_bytes();
+        if !declared.is_empty()
+            && (!declared.iter().all(u8::is_ascii_digit)
+                || std::str::from_utf8(declared)?.parse::<f64>().unwrap_or(f64::INFINITY) > limit as f64)
+        {
+            return Err(FileError("Request body too large", StatusCode::PAYLOAD_TOO_LARGE).into());
+        }
+    }
+    let mut stream = req.into_body().into_data_stream();
+    let mut body = Vec::new();
+    while let Some(part) = stream.next().await {
+        let part = part?;
+        if part.len() > limit - body.len() {
+            return Err(FileError("Request body too large", StatusCode::PAYLOAD_TOO_LARGE).into());
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
+}
+
+struct NewFile<'a> {
+    workspace_id: &'a str,
+    owner: &'a str,
+    sha256: &'a str,
+    content_type: &'a str,
+    upload_id: &'a str,
+    grant: Option<&'a UploadGrant>,
+}
+
+// TS: hub/server/files.ts:113
+fn store_new(w: &Write, app: &App, f: NewFile<'_>, bytes: &[u8], limits: Limits) -> Result<String> {
+    reserve_storage(w, app, f.workspace_id, bytes.len() as u64, f.upload_id, limits)?;
+    let path = new_path();
+    put_bytes(w, &path, bytes)?;
+    record_upload(
+        w,
+        &UploadRecord {
+            key: path.clone(),
+            path,
+            store: "postgres".into(),
+            workspace_id: f.workspace_id.into(),
+            owner: f.owner.into(),
+            size: bytes.len() as u64,
+            sha256: STANDARD.encode(hex::decode(f.sha256)?),
+            content_type: Some(f.content_type.into()),
+            grant: f.grant.cloned(),
+        },
+    )
+}
+
+fn identifier(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+// TS: hub/server/files.ts:125
+pub async fn handle_upload(State(app): State<Arc<App>>, req: Request) -> Response {
+    handle_upload_with_limits(app, req, Limits::default()).await
+}
+
+// TS: hub/server/files.ts:125; hub/server/blobs.ts:202 (the limits parameter is also used by tests).
+pub async fn handle_upload_with_limits(app: Arc<App>, req: Request, limits: Limits) -> Response {
+    let Ok(Query(query)) = Query::<Vec<(String, String)>>::try_from_uri(req.uri()) else {
+        return json(json!({ "error": "Upload link expired" }), StatusCode::FORBIDDEN);
+    };
+    let value = |key: &str| query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
+    let exp = value("exp");
+    let nonce = value("nonce");
+    let grant = UploadGrant {
+        target: value("target").into(),
+        owner: value("owner").into(),
+        workspace: value("workspace").into(),
+    };
+    let grant_ok = identifier(nonce, 20, 64)
+        && [&grant.target, &grant.owner, &grant.workspace].into_iter().all(|v| identifier(v, 1, 80));
+    let expiry = exp.parse::<f64>().unwrap_or(f64::INFINITY);
+    if exp.is_empty()
+        || !exp.bytes().all(|b| b.is_ascii_digit())
+        || !grant_ok
+        || !constant_equal(value("sig"), &sign(&app.secrets.topic, "upload", &upload_payload(exp, nonce, &grant)))
+        || expiry <= now_ms() as f64
+        || expiry > (now_ms() + UPLOAD_TTL_MS) as f64
+    {
+        return json(json!({ "error": "Upload link expired" }), StatusCode::FORBIDDEN);
+    }
+    let headers = req.headers().clone();
+    let result = async {
+        let body = bounded_body(req, SMALL_MAX_BYTES).await?;
+        let content_type = valid_content_type(&content_type(&headers))?;
+        let nonce = nonce.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // The nonce stays claimed even when the later write rolls back.
+            let claimed = app.store.write(|w| {
+                Ok(w.conn().execute(
+                    "insert into fileUploadNonces (nonce, created) values (?1, ?2) on conflict do nothing",
+                    params![nonce, now_ms() as f64],
+                )?)
+            })?;
+            if claimed == 0 {
+                return Err(FileError("This upload link has already been used", StatusCode::FORBIDDEN).into());
+            }
+            let sha256 = digest(&body);
+            let (storage_id, writes) = app.store.write_tracked(|w| {
+                store_new(
+                    w,
+                    &app,
+                    NewFile {
+                        workspace_id: &grant.workspace,
+                        owner: &grant.owner,
+                        sha256: &sha256,
+                        content_type: &content_type,
+                        upload_id: "",
+                        grant: Some(&grant),
+                    },
+                    &body,
+                    limits,
+                )
+            })?;
+            crate::scheduler::announce(&app, &writes);
+            Ok::<_, anyhow::Error>(storage_id)
+        })
+        .await?
+    }
+    .await;
+    match result {
+        Ok(storage_id) => json(json!({ "storageId": storage_id }), StatusCode::OK),
+        Err(error) => file_error(error),
+    }
+}
+
+/// Bytes a download reads from the store at a time. TS: hub/server/blobs.ts:27
+const READ_CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// One `bytes=` range of a download. TS: hub/server/files.ts:145 byteRange
+#[derive(Debug, PartialEq, Eq)]
+pub enum ByteRange {
+    /// No range, or one this parser does not read: the whole file (TS null).
+    Whole,
+    Part {
+        start: u64,
+        end: u64,
+    },
+    /// A 416 (TS 'unsatisfiable').
+    Unsatisfiable,
+}
+
+// TS: hub/server/files.ts:145
+pub fn byte_range(header: Option<&str>, size: u64) -> ByteRange {
+    let Some(header) = header else { return ByteRange::Whole };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let parts = js_trim(header).strip_prefix("bytes=").and_then(|rest| rest.split_once('-'));
+    let Some((from, to)) = parts.filter(|(from, to)| digits(from) && digits(to)) else { return ByteRange::Whole };
+    if from.is_empty() && to.is_empty() {
+        return ByteRange::Whole;
+    }
+    if size == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    // `Number(digits)`: a number past 2^64 is still a number, not an error.
+    let number = |s: &str| s.parse::<f64>().unwrap_or(f64::INFINITY);
+    let size = size as f64;
+    if from.is_empty() {
+        let n = number(to);
+        if n == 0.0 {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Part { start: (size - n).max(0.0) as u64, end: (size - 1.0) as u64 };
+    }
+    let start = number(from);
+    let last = if to.is_empty() { size - 1.0 } else { number(to).min(size - 1.0) };
+    if start >= size || (!to.is_empty() && number(to) < start) {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Part { start: start as u64, end: last as u64 }
+}
+
+/// `decodeURIComponent`, which refuses a broken escape or bytes that are not UTF-8.
+fn decode_component(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok())?;
+            out.push(u8::from_str_radix(hex, 16).ok().filter(|_| hex.bytes().all(|b| b.is_ascii_hexdigit()))?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A download link's signed payload. TS: hub/server/files.ts:165
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Signed {
+    #[serde(default)]
+    v: Value,
+    #[serde(default)]
+    path: Value,
+    #[serde(default)]
+    storage_id: Value,
+    #[serde(default)]
+    exp: Value,
+    #[serde(flatten)]
+    context: StorageContext,
+}
+
+/// `Number.isSafeInteger`.
+fn safe_integer(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+}
+
+/// A file name for `filename="..."`: no quote, backslash or anything but printable ASCII, each
+/// UTF-16 unit of anything else one `_`. TS: hub/server/files.ts:178
+fn quoted_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in attachment_name(name).chars() {
+        match c {
+            '"' | '\\' => out.push('_'),
+            ' '..='~' => out.push(c),
+            _ => out.extend(std::iter::repeat_n('_', c.len_utf16())),
+        }
+    }
+    out
+}
+
+/// What the download route sends once the link and the caller are checked.
+struct Download {
+    authorized: crate::functions::files_access::Authorized,
+    store: String,
+    key: String,
+    size: u64,
+}
+
+/// GET /api/storage/{path}: a file's bytes, for a link `public_url` signed, after its caller's access
+/// to the file is checked again. A link is only a signed pointer: who it was made for must still be
+/// able to see what holds the file. TS: hub/server/files.ts:158 serveFile; hub/server/handler.ts:414
+pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
+    // TS: handler.ts:247 drops trailing slashes from the path before it routes.
+    let path = req.uri().path().trim_end_matches('/');
+    let Some(path) = path.strip_prefix("/api/storage/") else {
+        return json(json!({ "error": "not_found" }), StatusCode::NOT_FOUND);
+    };
+    let Some(path) = decode_component(path) else {
+        // decodeURIComponent throws before serveFile runs, and nothing catches it.
+        return json(json!({ "error": "Attachment request failed" }), StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let query = Query::<Vec<(String, String)>>::try_from_uri(req.uri()).map(|Query(q)| q).unwrap_or_default();
+    let param = |key: &str| query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let range =
+        req.headers().get(header::RANGE).map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>());
+    let result = async {
+        let token = param("token").unwrap_or_default();
+        if token.encode_utf16().count() > 8000 {
+            return Err(FileError("Invalid download link", StatusCode::FORBIDDEN).into());
+        }
+        let pieces: Vec<&str> = token.split('.').collect();
+        if pieces.len() != 2 || !constant_equal(pieces[1], &sign(&app.secrets.topic, "download", pieces[0])) {
+            return Err(FileError("Invalid download link", StatusCode::FORBIDDEN).into());
+        }
+        let signed: Signed = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(pieces[0])?)?;
+        let now = now_ms() as f64;
+        let exp = safe_integer(&signed.exp);
+        if signed.v.as_f64() != Some(1.0)
+            || signed.path.as_str() != Some(path.as_str())
+            || signed.storage_id.as_str().is_none_or(|id| param("storageId") != Some(id))
+            || exp.is_none_or(|exp| exp <= now || exp > now + (DOWNLOAD_TTL_MS + LINK_WINDOW_MS) as f64)
+        {
+            return Err(FileError("Download link expired", StatusCode::FORBIDDEN).into());
+        }
+        let exp = exp.unwrap_or_default();
+        let storage_id = signed.storage_id.as_str().unwrap_or_default().to_owned();
+        let context = minimal_context(Some(&signed.context));
+        let reader = app.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            // filesAccess:authorize's validator takes only a storage id.
+            if !is_id_of(&storage_id, Table::Storage) {
+                bail!("storageId is not an id of _storage");
+            }
+            let identity = Identity {
+                token_identifier: context.identity.map(|i| i.token_identifier).unwrap_or_default(),
+                name: String::new(),
+                email: String::new(),
+            };
+            reader.store.read(|r| {
+                let ctx = crate::rpc::Ctx::new(&reader, &identity);
+                let Some(authorized) = authorize(&ctx, r, &storage_id, context.credential.as_ref())? else {
+                    return Err(FileError("No access to that file", StatusCode::FORBIDDEN).into());
+                };
+                let row = r
+                    .get(Table::Storage, &storage_id)?
+                    .filter(|d| d.get("path").and_then(Value::as_str) == Some(&path));
+                // TS: hub/server/blobs.ts:65 storedFileOf
+                Ok(row.map(|d| Download {
+                    authorized,
+                    store: if d.get("store").and_then(Value::as_str) == Some("r2") { "r2" } else { "postgres" }.into(),
+                    key: d.get("key").and_then(Value::as_str).unwrap_or(&path).to_owned(),
+                    size: d.get("size").and_then(Value::as_u64).unwrap_or(0),
+                }))
+            })
+        })
+        .await??;
+        Ok::<_, anyhow::Error>((file, exp))
+    }
+    .await;
+    let (file, exp) = match result {
+        Ok((Some(file), exp)) => (file, exp),
+        Ok((None, _)) => return json(json!({ "error": "Not found" }), StatusCode::NOT_FOUND),
+        Err(error) => return file_error(error),
+    };
+    let size = file.size;
+    let range = byte_range(range.as_deref(), size);
+    if range == ByteRange::Unsatisfiable {
+        let mut answer = (StatusCode::RANGE_NOT_SATISFIABLE, private_headers()).into_response();
+        if let Ok(v) = format!("bytes */{size}").parse() {
+            answer.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+        return answer;
+    }
+    if file.store == "r2" {
+        // TS: hub/server/blobs.ts:216, the only store this device has is its own database.
+        return file_error(AppError::app("unavailable", "File storage on R2 is not configured").into());
+    }
+    let (start, end, partial) = match range {
+        ByteRange::Part { start, end } => (start, end, true),
+        _ => (0, size.saturating_sub(1), false),
+    };
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let content_type = &file.authorized.content_type;
+    let inline = matches!(content_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+    let name = &file.authorized.name;
+    let disposition = format!(
+        "{}; filename=\"{}\"; filename*=UTF-8''{}",
+        if inline { "inline" } else { "attachment" },
+        quoted_name(name),
+        encode_component(name, false)
+    );
+    // A stored file never changes; this link may be reused (by this browser only) until it expires.
+    let cache_for = ((exp - now_ms() as f64) / 1000.0).floor().max(0.0);
+    let mut headers = HeaderMap::new();
+    for (k, v) in private_headers() {
+        headers.insert(k, axum::http::HeaderValue::from_static(v));
+    }
+    let values = [
+        (header::CACHE_CONTROL, format!("private, max-age={cache_for}")),
+        (header::ACCEPT_RANGES, "bytes".into()),
+        (header::CONTENT_TYPE, content_type.clone()),
+        (header::CONTENT_LENGTH, length.to_string()),
+        (header::CONTENT_DISPOSITION, disposition),
+    ];
+    for (k, v) in
+        values.into_iter().chain(partial.then(|| (header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))))
+    {
+        match axum::http::HeaderValue::from_str(&v) {
+            Ok(v) => {
+                headers.insert(k, v);
+            }
+            Err(e) => return file_error(e.into()),
+        }
+    }
+    let body = if size == 0 { axum::body::Body::empty() } else { download_body(app, file.key, size, start, end) };
+    let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    (status, headers, body).into_response()
+}
+
+/// The bytes `start..=end` of a stored file, read a chunk at a time as they are sent, so a whole file
+/// never sits in memory. A file deleted part way ends the download with an error. TS: hub/server/blobs.ts:134
+fn download_body(app: Arc<App>, key: String, size: u64, start: u64, end: u64) -> axum::body::Body {
+    let parts = futures_util::stream::unfold(start, move |offset| {
+        let (app, key) = (app.clone(), key.clone());
+        async move {
+            if offset > end {
+                return None;
+            }
+            let last = (offset + READ_CHUNK_BYTES - 1).min(end);
+            let read = tokio::task::spawn_blocking(move || app.store.read(|r| read_range(r, &key, size, offset, last)))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            Some(match read {
+                Ok(part) => (Ok(axum::body::Bytes::from(part)), last + 1),
+                Err(e) => (Err(std::io::Error::other(e.to_string())), end + 1),
+            })
+        }
+    });
+    axum::body::Body::from_stream(parts)
+}
+
+fn content_type(headers: &HeaderMap) -> String {
+    headers
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect())
+        .unwrap_or_else(|| "application/octet-stream".into())
+}
+
+// TS: hub/server/files.ts:46
+#[derive(Debug)]
+struct FileError(&'static str, StatusCode);
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FileError {}
+
+// TS: hub/server/files.ts:196,47
+fn file_error(error: anyhow::Error) -> Response {
+    if let Some(FileError(message, status)) = error.downcast_ref::<FileError>() {
+        return json(json!({ "error": message }), *status);
+    }
+    if let Some(AppError::App { code, message }) = error.downcast_ref::<AppError>() {
+        let status = match *code {
+            "not_found" => StatusCode::NOT_FOUND,
+            "bad_request" => StatusCode::BAD_REQUEST,
+            "quota_exceeded" => StatusCode::PAYLOAD_TOO_LARGE,
+            "storage_full" => StatusCode::INSUFFICIENT_STORAGE,
+            "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::FORBIDDEN,
+        };
+        return json(json!({ "error": message, "code": code }), status);
+    }
+    json(json!({ "error": "Attachment request failed" }), StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+// TS: hub/server/files.ts:203
+fn valid_content_type(value: &str) -> Result<String> {
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b);
+    let valid = value.split_once('/').is_some_and(|(kind, rest)| {
+        let end = rest.bytes().take_while(|&b| token(b)).count();
+        !kind.is_empty()
+            && kind.bytes().all(token)
+            && end > 0
+            && (end == rest.len()
+                || rest[end..]
+                    .trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}')
+                    .starts_with(';'))
+    });
+    if value.encode_utf16().count() > 160 || value.chars().any(|c| c < ' ' || c == '\u{7f}') || !valid {
+        return Err(FileError("Invalid content type", StatusCode::BAD_REQUEST).into());
+    }
+    Ok(value.to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestApp {
+        app: App,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for TestApp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    fn app(name: &str) -> TestApp {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = root.join("storage-tests").join(format!("{}-{name}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = krnl_store::Store::open(&dir.join("krnl.db"), &[9; 32]).unwrap();
+        let identity = crate::Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() };
+        TestApp { app: App::new(store, identity, None), dir }
+    }
+
+    #[test]
+    fn storage_sign_and_upload_payload_match_node() {
+        // node -e 'const c=require("node:crypto"); const p=["1700003600000","abcdefghijklmnopqrstuvwx01234567","board_1","member_2","workspace_3"].join("|"); console.log(p); for(const [s,k,v] of [["storage-test-secret","upload",p],["storage-test-secret","download","payload"],[Buffer.alloc(32,7),"upload",p]]) console.log(c.createHmac("sha256",s).update(k+":"+v).digest("base64url"));'
+        let grant = UploadGrant { target: "board_1".into(), owner: "member_2".into(), workspace: "workspace_3".into() };
+        let payload = upload_payload("1700003600000", "abcdefghijklmnopqrstuvwx01234567", &grant);
+        assert_eq!(payload, "1700003600000|abcdefghijklmnopqrstuvwx01234567|board_1|member_2|workspace_3");
+        assert_eq!(sign(b"storage-test-secret", "upload", &payload), "zu3W7GgB3O6YMlXOHVhpyvbTirBMtFZ9Dj37t-ZoRmg");
+        assert_eq!(sign(b"storage-test-secret", "download", "payload"), "QW0hF0hFuwYEhiWTB6Pxx21maCYF0vuGxJXV21bjR3Q");
+        assert_eq!(sign(&[7; 32], "upload", &payload), "Htq4v4gGQdudk9Usj_EE-0McgRRUMow0aijXgTTYDFs");
+    }
+
+    #[test]
+    fn storage_constant_equal_compares_bytes_and_lengths() {
+        assert!(constant_equal("", ""));
+        assert!(constant_equal("é", "é"));
+        assert!(!constant_equal("é", "ee"));
+        assert!(!constant_equal("abc", "ab"));
+        assert!(!constant_equal("abc", "abd"));
+    }
+
+    #[test]
+    fn storage_link_expiry_rounds_up_in_the_same_window() {
+        assert_eq!(link_expiry(0), DOWNLOAD_TTL_MS);
+        assert_eq!(link_expiry(1), 2 * LINK_WINDOW_MS);
+        assert_eq!(link_expiry(LINK_WINDOW_MS - 1), 2 * LINK_WINDOW_MS);
+        assert_eq!(link_expiry(LINK_WINDOW_MS), 2 * LINK_WINDOW_MS);
+        assert_eq!(link_expiry(LINK_WINDOW_MS + 1), 3 * LINK_WINDOW_MS);
+    }
+
+    #[test]
+    fn storage_content_type_matches_the_typescript_pattern_and_controls() {
+        for bad in [
+            "",
+            "bad",
+            "text/plain ",
+            "text/plain\t;charset=x",
+            "text/plain;name=\u{7f}",
+            "text/plain;\r\nx-header: bad",
+            "text/plain\u{0085};x=y",
+        ] {
+            let error = valid_content_type(bad).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<FileError>(),
+                Some(FileError("Invalid content type", StatusCode::BAD_REQUEST))
+            ));
+        }
+        for value in [
+            "TEXT/PLAIN",
+            "image/svg+xml",
+            "text/plain; Charset=UTF-8",
+            "x!#$&^_.+-/y!#$&^_.+-",
+            "text/plain\u{00a0};X=É",
+            "text/plain\u{feff};X=Y",
+        ] {
+            assert_eq!(valid_content_type(value).unwrap(), value.to_lowercase());
+        }
+        assert!(valid_content_type(&format!("text/plain;{}", "x".repeat(149))).is_ok());
+        assert!(valid_content_type(&format!("text/plain;{}", "x".repeat(150))).is_err());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_bytes(b"TEXT/PLAIN;NAME=\xc9").unwrap());
+        assert_eq!(valid_content_type(&content_type(&headers)).unwrap(), "text/plain;name=é");
+    }
+
+    #[test]
+    fn storage_minimal_context_omits_false_mcp_and_empty_grants() {
+        let context = StorageContext {
+            identity: Some(StorageIdentity {
+                issuer: "test".into(),
+                subject: "owner".into(),
+                token_identifier: "test|owner".into(),
+            }),
+            credential: Some(StorageCredential {
+                token_hash: "hash".into(),
+                agent: "agent".into(),
+                mcp: false,
+                grant: Some(String::new()),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(minimal_context(Some(&context))).unwrap(),
+            json!({
+                "identity": { "issuer": "test", "subject": "owner", "tokenIdentifier": "test|owner" },
+                "credential": { "tokenHash": "hash", "agent": "agent" },
+            })
+        );
+        assert_eq!(serde_json::to_value(minimal_context(None)).unwrap(), json!({ "identity": null }));
+        assert_eq!(encode_component("a /é!~'()*", false), "a%20%2F%C3%A9!~'()*");
+        assert_eq!(encode_component("a /é!~'()*", true), "a+%2F%C3%A9%21%7E%27%28%29*");
+    }
+
+    #[tokio::test]
+    async fn storage_bounded_body_rejects_bad_declared_lengths_and_reads_the_actual_body() {
+        for declared in ["bad", "-1", "+1", "1.0", "1e3", "5", &"9".repeat(400)] {
+            let req =
+                Request::builder().header(header::CONTENT_LENGTH, declared).body(axum::body::Body::empty()).unwrap();
+            let error = bounded_body(req, 4).await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<FileError>(),
+                Some(FileError("Request body too large", StatusCode::PAYLOAD_TOO_LARGE))
+            ));
+        }
+        for declared in [None, Some(""), Some("0"), Some("0004")] {
+            let mut req = Request::builder();
+            if let Some(declared) = declared {
+                req = req.header(header::CONTENT_LENGTH, declared);
+            }
+            let req = req.body(axum::body::Body::from(vec![1, 2, 3, 4])).unwrap();
+            assert_eq!(bounded_body(req, 4).await.unwrap(), vec![1, 2, 3, 4]);
+        }
+        let req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        assert!(bounded_body(req, 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn storage_file_error_maps_all_codes_and_hides_internal_errors() {
+        for (code, status) in [
+            ("not_found", 404),
+            ("bad_request", 400),
+            ("quota_exceeded", 413),
+            ("storage_full", 507),
+            ("unavailable", 503),
+            ("forbidden", 403),
+        ] {
+            let answer = file_error(AppError::app(code, "today's text").into());
+            assert_eq!(answer.status().as_u16(), status);
+            for (key, value) in private_headers() {
+                assert_eq!(answer.headers()[key], value);
+            }
+            let bytes = axum::body::to_bytes(answer.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": "today's text", "code": code })
+            );
+        }
+        let answer = file_error(anyhow::anyhow!("private database detail"));
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(answer.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({ "error": "Attachment request failed" }));
+    }
+
+    #[test]
+    fn storage_ceiling_caches_reservations_refreshes_after_the_ttl_and_forgets_a_rolled_back_one() {
+        let test = app("total-ttl");
+        let app = &test.app;
+        let id = app
+            .store
+            .write(|w| {
+                record_upload(
+                    w,
+                    &UploadRecord {
+                        path: "path".into(),
+                        store: "postgres".into(),
+                        key: "path".into(),
+                        workspace_id: "workspace".into(),
+                        owner: "owner".into(),
+                        size: 2,
+                        sha256: String::new(),
+                        content_type: None,
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap();
+        app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap();
+        app.store.write(|w| delete(w, &id)).unwrap();
+        let error = app.store.write(|w| reserve_ceiling(w, app, 1, 3)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
+        app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = now_ms() - STORED_TOTAL_TTL_MS;
+        let rolled_back: Result<()> = app.store.write(|w| {
+            reserve_ceiling(w, app, 3, 3)?;
+            bail!("test rollback")
+        });
+        assert!(rolled_back.is_err());
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 0);
+        // The rolled-back write stored nothing, so its 3 bytes are not held against the ceiling.
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        app.store.write(|w| reserve_ceiling(w, app, 3, 3)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 3);
+    }
+
+    #[test]
+    fn storage_a_refused_reservation_forgets_a_total_that_counted_its_own_rolled_back_changes() {
+        let test = app("refused");
+        let app = &test.app;
+        let upload = |w: &Write, path: &str, size: u64| {
+            record_upload(
+                w,
+                &UploadRecord {
+                    path: path.into(),
+                    store: "postgres".into(),
+                    key: path.into(),
+                    workspace_id: "workspace".into(),
+                    owner: "owner".into(),
+                    size,
+                    sha256: String::new(),
+                    content_type: None,
+                    grant: None,
+                },
+            )
+        };
+        let small = app.store.write(|w| upload(w, "small", 1)).unwrap();
+        app.store.write(|w| upload(w, "big", 8)).unwrap();
+        // 9 of 10 bytes are stored. One write takes the small file off, so the total it reads is 8,
+        // and its 8 more are refused, which rolls the write back.
+        let refused = app.store.write(|w| {
+            delete(w, &small)?;
+            reserve_ceiling(w, app, 8, 10)
+        });
+        assert_eq!(refused.unwrap_err().to_string(), STORAGE_FULL);
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 2);
+        // So the total it read is forgotten, and 2 more bytes are refused against the 9 still stored.
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        let error = app.store.write(|w| reserve_ceiling(w, app, 2, 10)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
+    }
+
+    #[test]
+    fn storage_a_failed_upload_write_releases_its_ceiling_reservation_and_keeps_the_others() {
+        let test = app("release");
+        let app = &test.app;
+        let limits = Limits { quota_bytes: 100, ceiling_bytes: 10 };
+        let file = |w: &Write, size: usize| {
+            store_new(
+                w,
+                app,
+                NewFile {
+                    workspace_id: "workspace",
+                    owner: "owner",
+                    sha256: &digest(&vec![1; size]),
+                    content_type: "application/octet-stream",
+                    upload_id: "",
+                    grant: None,
+                },
+                &vec![1; size],
+                limits,
+            )
+        };
+        app.store.write(|w| file(w, 4)).unwrap();
+        // The bytes and their row are written, then the write fails after its reservation.
+        let failed: Result<String> = app.store.write(|w| {
+            file(w, 6)?;
+            bail!("the attachment was refused")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the attachment was refused");
+        assert_eq!(app.store.read(|r| r.count(Table::Storage, &[])).unwrap(), 1);
+        // Without the release, 4 + 6 reserved would leave no room under 10 until the total is read again.
+        app.store.write(|w| file(w, 6)).unwrap();
+        let error = app.store.write(|w| file(w, 1)).unwrap_err();
+        assert_eq!(error.to_string(), STORAGE_FULL);
+    }
+
+    #[test]
+    fn storage_existing_upload_reservations_skip_the_ceiling_and_still_check_quota() {
+        let test = app("except-upload");
+        let app = &test.app;
+        let limits = Limits { quota_bytes: 3, ceiling_bytes: 0 };
+        app.store.write(|w| reserve_storage(w, app, "workspace", 3, "upload", limits)).unwrap();
+        assert!(app.stored_total.0.lock().unwrap().is_none());
+        let error = app.store.write(|w| reserve_storage(w, app, "workspace", 4, "upload", limits)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "This workspace has used its 0 GB of file storage. Delete some files to upload more."
+        );
+        assert_eq!(gb(WORKSPACE_QUOTA_BYTES), "5 GB");
+        assert_eq!(gb(107_374_182), "0.1 GB");
+    }
+}

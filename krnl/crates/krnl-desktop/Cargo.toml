@@ -1,0 +1,32 @@
+[package]
+name = "krnl-desktop"
+description = "KRNL OS for the desktop: the Rust core and the React UI in one window, offline, on an encrypted database."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# For the smoke test (krnl/tools/smoke.mjs) only. Launched with `--smoke PROFILE --db PATH`, the app
+# keeps its database key under that keychain profile and prints the core's address and launch token,
+# so the test can write and read back through the core. Off unless asked for, and a release build
+# with it does not compile (src/main.rs, build.rs).
+smoke = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+krnl-api.workspace = true
+krnl-store.workspace = true
+krnl-keys.workspace = true
+krnl-import.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tauri = { version = "2", features = [] }
+# Updates from signed releases (src/update.rs), and the question it asks before a restart.
+tauri-plugin-updater = "2.14"
+tauri-plugin-dialog = "2.8"
+tokio.workspace = true

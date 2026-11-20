@@ -1,0 +1,569 @@
+//! KRNL OS's API on this device. It speaks the protocol the React UI already speaks to today's
+//! TypeScript backend (`/api/rpc`, `/api/realtime-token`, the Phoenix websocket), so the UI runs on
+//! it unchanged. It listens on 127.0.0.1 only, on a port picked at launch, and answers only a
+//! caller holding the token made at launch, which the desktop window is given and nothing else is.
+
+pub mod access;
+#[cfg(test)]
+mod agent_keys_tests;
+pub mod functions;
+pub mod live;
+mod pair;
+pub mod presence;
+pub mod realtime;
+pub mod rpc;
+pub mod scheduler;
+mod side_by_side;
+pub mod storage;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{RawQuery, Request, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use krnl_store::Store;
+use rand::RngCore;
+use serde_json::{json, Value};
+
+pub use rpc::Identity;
+
+/// Whether this build serves people besides the one it was started for, each named by an
+/// `x-krnl-person` header beside the launch token, as today's backend serves `Bearer dev:<letters>`.
+/// Only for the side-by-side check: krnl-serve built with `--features test-identities`. The desktop
+/// app never is: krnl-desktop fails to compile if it is on. Nothing at run time can turn it on.
+pub const SERVES_TEST_PEOPLE: bool = cfg!(feature = "test-identities");
+
+const PERSON: &str = "x-krnl-person";
+
+const ONE_PERSON: &str =
+    "This core serves one person: build krnl-serve with --features test-identities to sign others in";
+
+/// Who a request is from: the person the app was started for, or (in a build that serves test
+/// people) the one its `x-krnl-person` header names, by lower-case letters as today's backend takes
+/// them. None for a header this build cannot honour, so no request is answered as the wrong person.
+fn caller(app: &App, headers: &HeaderMap) -> Option<Identity> {
+    let Some(person) = headers.get(PERSON) else { return Some(app.identity.clone()) };
+    let letters =
+        person.to_str().ok().filter(|p| (1..=20).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()))?;
+    if !SERVES_TEST_PEOPLE {
+        return None;
+    }
+    // TS: hub/server/auth.ts identify(), "dev:<letters>": named by its letters, with no email.
+    Some(Identity {
+        token_identifier: format!("test|{letters}"),
+        name: letters[..1].to_uppercase() + &letters[1..],
+        email: String::new(),
+    })
+}
+
+/// Call first in `main`. glibc gives each thread that meets contention a heap of its own and keeps
+/// what it frees there, so after the blocking pool has built a few large answers the core holds
+/// memory it no longer uses: 366 MB after the 10,000-row bench, against 58 MB with two heaps. Two
+/// are plenty for one person's requests.
+pub fn limit_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        // SAFETY: mallopt only sets a tuning value in glibc's allocator.
+        unsafe {
+            mallopt(M_ARENA_MAX, 2);
+        }
+    }
+}
+
+pub struct Secrets {
+    /// Signs realtime passes.
+    pub realtime: [u8; 32],
+    /// Keys the topic names.
+    pub topic: [u8; 32],
+}
+
+impl Secrets {
+    pub fn random() -> Self {
+        let mut s = Secrets { realtime: [0; 32], topic: [0; 32] };
+        rand::rngs::OsRng.fill_bytes(&mut s.realtime);
+        rand::rngs::OsRng.fill_bytes(&mut s.topic);
+        s
+    }
+}
+
+pub struct App {
+    pub store: Store,
+    pub secrets: Secrets,
+    pub topics: live::Topics,
+    pub hub: live::Hub,
+    pub presence: presence::Presence,
+    /// The bearer token the UI must send. Made at launch, held in memory only.
+    pub token: String,
+    pub identity: Identity,
+    /// The built UI (hub/dist-desktop), if this core serves it.
+    pub ui: Option<PathBuf>,
+    /// The port, once bound: requests for any other host are refused.
+    pub port: std::sync::OnceLock<u16>,
+    /// When the program started, for the first-answer timing in the log.
+    pub started: std::time::Instant,
+    /// What error reports keep between calls (`functions::client_errors`).
+    pub(crate) errors: functions::client_errors::Reporting,
+    /// Runs the functions scheduled for later (`scheduler`).
+    pub(crate) scheduler: scheduler::Scheduler,
+    /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
+    pub(crate) stored_total: storage::StoredTotal,
+}
+
+impl App {
+    pub fn new(store: Store, identity: Identity, ui: Option<PathBuf>) -> Self {
+        let secrets = Secrets::random();
+        let mut token = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut token);
+        App {
+            store,
+            topics: live::Topics::new(secrets.topic),
+            secrets,
+            hub: live::Hub::default(),
+            presence: presence::Presence::new(),
+            token: hex::encode(token),
+            identity,
+            ui,
+            port: std::sync::OnceLock::new(),
+            started: std::time::Instant::now(),
+            errors: Default::default(),
+            scheduler: Default::default(),
+            stored_total: Default::default(),
+        }
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+fn authorized(app: &App, headers: &HeaderMap) -> bool {
+    bearer(headers).is_some_and(|t| bool::from(subtle::ConstantTimeEq::ct_eq(t.as_bytes(), app.token.as_bytes())))
+}
+
+fn json_answer(status: StatusCode, body: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// A request naming a person this build cannot answer as.
+fn no_such_person() -> Response {
+    let why = if SERVES_TEST_PEOPLE { "x-krnl-person takes 1 to 20 lower-case letters" } else { ONE_PERSON };
+    json_answer(StatusCode::BAD_REQUEST, json!({ "status": "error", "errorMessage": why }))
+}
+
+async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if !authorized(&app, &headers) {
+        // With no sign-in at all, the agent kit's live queries may still run: they sign in with the
+        // device key in their arguments (rpc.rs handle_keyed). A sign-in that is wrong is refused
+        // whole, as today's backend refuses one it cannot verify. TS: hub/server/handler.ts:374-405
+        if functions::bearer_token(&headers).is_none() {
+            let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
+            if rpc::asks_agent_live(&body) {
+                return match tokio::spawn(rpc::handle_keyed(app.clone(), body)).await {
+                    Ok(answer) => json_answer(StatusCode::OK, answer),
+                    Err(e) => {
+                        tracing::error!("rpc: {e}");
+                        json_answer(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "status": "error", "errorMessage": "Server Error" }),
+                        )
+                    }
+                };
+            }
+        }
+        return json_answer(
+            StatusCode::UNAUTHORIZED,
+            json!({ "status": "error", "errorMessage": "Unauthenticated", "code": "unauthenticated" }),
+        );
+    }
+    let Some(caller) = caller(&app, &headers) else { return no_such_person() };
+    let body: Value = serde_json::from_slice(&body).unwrap_or(json!({ "calls": [] }));
+    // Its own task, so a window that closes mid-write still has the write announced to the others.
+    let answer = match tokio::spawn(rpc::handle_as(app.clone(), caller, body)).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!("rpc: {e}");
+            return json_answer(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": "error", "errorMessage": "Server Error" }),
+            );
+        }
+    };
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(target: "krnl::timing", "first answer at {} ms", app.started.elapsed().as_millis());
+    }
+    json_answer(StatusCode::OK, answer)
+}
+
+/// A pass to listen on the realtime socket: for the person this app is for, or for an agent key (the
+/// agent kit's device key, or a workspace API key), when it is sent in place of the launch token. It
+/// names the workspaces the caller is a current member of, or the key's one workspace and no user.
+/// TS: hub/server/handler.ts:438-451
+async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    enum Who {
+        Person(Identity),
+        Key(String),
+    }
+    let who = if authorized(&app, &headers) {
+        match caller(&app, &headers) {
+            Some(person) => Who::Person(person),
+            None => return no_such_person(),
+        }
+    } else {
+        match functions::bearer_token(&headers).filter(|t| t.starts_with("atlas")) {
+            Some(key) => Who::Key(key),
+            None => return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" })),
+        }
+    };
+    let a = app.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        a.store.read(|r| {
+            let access = match &who {
+                Who::Person(person) => rpc::topic_access(&rpc::Ctx::new(&a, person), r),
+                Who::Key(key) => rpc::agent_topic_access(r, key),
+            };
+            access.map_err(|e| anyhow::anyhow!("{e}"))
+        })
+    })
+    .await;
+    match found {
+        Ok(Ok(Some(access))) => json_answer(
+            StatusCode::OK,
+            realtime::pass(&app.secrets.realtime, access.user.as_deref(), &access.workspace_ids()),
+        ),
+        Ok(Ok(None)) => json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "unauthenticated" })),
+        other => {
+            tracing::error!("realtime pass: {other:?}");
+            json_answer(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "server" }))
+        }
+    }
+}
+
+/// Public: where the agent kit (atlas-live.mjs) listens for changes. Here that is this core itself, at
+/// the origin the request named (local_only has checked it), with the key the desktop UI is built
+/// with (hub/vite.desktop.config.ts). TS: hub/server/handler.ts:455-456, which answers any method.
+async fn config(headers: HeaderMap) -> Response {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    json_answer(StatusCode::OK, json!({ "realtime": { "url": format!("http://{host}"), "key": "local" } }))
+}
+
+/// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a
+/// pass for its key's workspace (`realtime_token`) listens here as the UI does.
+async fn websocket(State(app): State<Arc<App>>, RawQuery(query): RawQuery, ws: WebSocketUpgrade) -> Response {
+    let vsn = realtime::Vsn::of_query(query.as_deref());
+    ws.on_upgrade(move |socket| realtime::socket(app, socket, vsn))
+}
+
+async fn rest_broadcast(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    realtime::rest_broadcast(&app, bearer(&headers), &body).into_response()
+}
+
+/// The headers today's site sends (hub/shared/securityHeaders.ts), with the websocket on this port
+/// allowed in `connect-src` and no Supabase.
+fn security_headers(port: u16) -> Vec<(header::HeaderName, String)> {
+    let csp = [
+        "default-src 'self'".to_string(),
+        "script-src 'self'".into(),
+        "style-src 'self' 'unsafe-inline'".into(),
+        "img-src 'self' data: blob: https:".into(),
+        "font-src 'self' data:".into(),
+        format!("connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}"),
+        "media-src 'self' blob: data: https:".into(),
+        "frame-src 'self'".into(),
+        "worker-src 'self' blob:".into(),
+        "manifest-src 'self'".into(),
+        "object-src 'none'".into(),
+        "base-uri 'self'".into(),
+        "form-action 'self'".into(),
+        "frame-ancestors 'self'".into(),
+    ]
+    .join("; ");
+    vec![
+        (header::CONTENT_SECURITY_POLICY, csp),
+        (header::X_FRAME_OPTIONS, "SAMEORIGIN".into()),
+        (header::REFERRER_POLICY, "strict-origin-when-cross-origin".into()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        (
+            header::HeaderName::from_static("permissions-policy"),
+            "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()".into(),
+        ),
+    ]
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or_default() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "webmanifest" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The UI: a file if there is one, a 404 for a missing asset (the UI reloads on it), and the app
+/// shell for every other path, as client-side routes.
+async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
+    let Some(root) = &app.ui else { return (StatusCode::NOT_FOUND, "No UI").into_response() };
+    let path = req.uri().path();
+    if path.starts_with("/api/") {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
+    }
+    let rel = path.trim_start_matches('/');
+    // Plain names only: no `..`, no dot files, and nothing Windows reads as a drive or a separator.
+    let safe = !rel.contains(['\\', ':'])
+        && rel.split('/').all(|seg| !seg.starts_with('.'))
+        && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let file = root.join(rel);
+    let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
+        (file, rel.starts_with("assets/"))
+    } else if rel.starts_with("assets/") {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "Not found").into_response();
+    } else {
+        (root.join("index.html"), false)
+    };
+    let Ok(bytes) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
+    let mut res = Response::new(Body::from(bytes));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-store" }),
+    );
+    for (k, v) in security_headers(app.port.get().copied().unwrap_or(0)) {
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            h.insert(k, v);
+        }
+    }
+    if file.extension().is_some_and(|e| e == "html") {
+        // Tells the UI's first script there is a session, so `/` opens the app, not the landing page.
+        h.insert(header::SET_COOKIE, HeaderValue::from_static("krnl_signed_in=1; Path=/; SameSite=Strict"));
+    }
+    res
+}
+
+/// Only this machine, by this port's own name: a web page that rebinds a name to 127.0.0.1 still
+/// sends its own name as the host and is refused.
+async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let port = app.port.get().copied().unwrap_or(0);
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+        return (StatusCode::FORBIDDEN, "Wrong host").into_response();
+    }
+    // A build that serves one person refuses a request naming anyone, on every route and method, so
+    // none is ever answered as the app's own person by mistake.
+    if !SERVES_TEST_PEOPLE && req.headers().contains_key(PERSON) {
+        return no_such_person();
+    }
+    if req.method() == Method::HEAD && req.uri().path().starts_with("/api/") {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    next.run(req).await
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/api/rpc", post(rpc))
+        .route("/api/realtime-token", post(realtime_token))
+        .route("/api/config", any(config))
+        .route("/api/client-error", post(functions::client_errors::handle))
+        // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
+        .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
+        .route("/api/storage/{*path}", get(storage::serve_file))
+        .route("/api/health", get(|| async { Json(json!({ "ok": true, "people": SERVES_TEST_PEOPLE })) }))
+        .route("/realtime/v1/websocket", any(websocket))
+        .route("/realtime/v1/api/broadcast", post(rest_broadcast))
+        .merge(functions::agent_router())
+        .merge(pair::router())
+        .merge(side_by_side::router())
+        .fallback(static_ui)
+        .layer(middleware::from_fn_with_state(app.clone(), local_only))
+        .with_state(app)
+}
+
+/// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's
+/// scheduled functions start running too, once.
+pub async fn serve(app: Arc<App>, port: u16) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let port = listener.local_addr()?.port();
+    app.port.set(port).ok();
+    scheduler::start(&app);
+    let router = router(app);
+    let task = tokio::spawn(async move {
+        // Each request carries its caller's address, for the per-client limits (POST /api/pair).
+        let router = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        if let Err(e) = axum::serve(listener, router).await {
+            tracing::error!("server stopped: {e}");
+        }
+    });
+    Ok((port, task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("krnl-caller-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("krnl.db"), &[3u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
+        App::new(store, me, None)
+    }
+
+    fn naming(person: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(PERSON, HeaderValue::from_str(person).unwrap());
+        h
+    }
+
+    #[test]
+    fn a_request_naming_no_one_is_from_the_apps_own_person() {
+        let app = app("own");
+        assert_eq!(caller(&app, &HeaderMap::new()).unwrap().token_identifier, "local|me");
+    }
+
+    #[test]
+    fn a_person_who_is_not_letters_is_answered_as_no_one() {
+        let app = app("letters");
+        for bad in ["", "Bea", "bea1", "b ea", "abcdefghijklmnopqrstu"] {
+            assert!(caller(&app, &naming(bad)).is_none(), "{bad:?}");
+        }
+    }
+
+    #[cfg(not(feature = "test-identities"))]
+    #[test]
+    fn this_build_answers_no_one_else() {
+        assert!(caller(&app("one"), &naming("bea")).is_none());
+    }
+
+    /// An app being served, whose own person has signed in, so it has a realtime pass to give. It
+    /// keeps the port it was first served on as its own, so it is served once.
+    struct Served {
+        app: Arc<App>,
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn served(name: &str) -> Served {
+        let app = Arc::new(app(name));
+        let me = functions::fields(json!({ "tokenIdentifier": "local|me", "name": "Me" }));
+        app.store
+            .write(|w| {
+                let user = w.insert(krnl_core::Table::Users, me)?;
+                krnl_store::sign_in::bind(w, "local|me", &user, krnl_store::sign_in::Via::Ensure)
+            })
+            .unwrap();
+        let (port, task) = serve(app.clone(), 0).await.unwrap();
+        Served { app, port, task }
+    }
+
+    /// One request, by hand: the status it was answered with, and the body.
+    async fn send(served: &Served, method: &str, path: &str, person: &[&str]) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = served.port;
+        let named: String = person.iter().map(|p| format!("{PERSON}: {p}\r\n")).collect();
+        let body = if method == "POST" { r#"{"calls":[]}"# } else { "" };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{named}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            served.app.token,
+            body.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+        (out[9..12].parse().unwrap(), body)
+    }
+
+    async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
+        send(served, "POST", path, person).await.0
+    }
+
+    #[cfg(not(feature = "test-identities"))]
+    #[tokio::test]
+    async fn this_build_refuses_a_request_naming_anyone_on_every_route() {
+        let app = served("routes-one").await;
+        assert_eq!(status_of(&app, "/api/realtime-token", &[]).await, 200);
+        for path in ["/api/rpc", "/api/realtime-token", "/api/health", "/realtime/v1/api/broadcast"] {
+            for person in [&["bea"][..], &[""], &["me"], &["bea", "cal"]] {
+                assert_eq!(status_of(&app, path, person).await, 400, "{path} {person:?}");
+            }
+        }
+        for (method, path) in [("GET", "/api/health"), ("HEAD", "/api/health"), ("HEAD", "/api/rpc")] {
+            assert_eq!(send(&app, method, path, &["bea"]).await.0, 400, "{method} {path}");
+        }
+    }
+
+    #[cfg(feature = "test-identities")]
+    #[tokio::test]
+    async fn a_realtime_pass_is_for_the_person_named() {
+        // Bea has not signed in: she gets no pass, and in particular not the app's own person's.
+        let app = served("routes-people").await;
+        assert_eq!(status_of(&app, "/api/realtime-token", &[]).await, 200);
+        assert_eq!(status_of(&app, "/api/realtime-token", &["bea"]).await, 401);
+        assert_eq!(status_of(&app, "/api/realtime-token", &[""]).await, 400);
+        assert_eq!(status_of(&app, "/api/rpc", &["bea"]).await, 200);
+        // Once she has, her pass is hers: her user, and her workspace only.
+        let (bea, ws) = app
+            .app
+            .store
+            .write(|w| {
+                let bea = w.insert(
+                    krnl_core::Table::Users,
+                    functions::fields(json!({ "tokenIdentifier": "test|bea", "name": "Bea" })),
+                )?;
+                krnl_store::sign_in::bind(w, "test|bea", &bea, krnl_store::sign_in::Via::Ensure)?;
+                let ws = w.insert(
+                    krnl_core::Table::Workspaces,
+                    functions::fields(json!({ "name": "Bea's", "color": "#000", "createdBy": bea })),
+                )?;
+                w.insert(
+                    krnl_core::Table::Members,
+                    functions::fields(
+                        json!({ "workspaceId": ws, "kind": "human", "userId": bea, "name": "Bea", "role": "owner" }),
+                    ),
+                )?;
+                Ok((bea, ws))
+            })
+            .unwrap();
+        let (status, body) = send(&app, "POST", "/api/realtime-token", &["bea"]).await;
+        assert_eq!(status, 200);
+        let pass: Value = serde_json::from_str(&body).unwrap();
+        let claims = realtime::verify(&app.app.secrets.realtime, pass["pass"]["token"].as_str().unwrap()).unwrap();
+        assert_eq!(claims.user.as_deref(), Some(bea.as_str()));
+        assert_eq!(claims.workspaces.into_keys().collect::<Vec<_>>(), vec![ws]);
+    }
+
+    #[cfg(feature = "test-identities")]
+    #[test]
+    fn each_person_named_is_a_person_of_their_own() {
+        let app = app("people");
+        let bea = caller(&app, &naming("bea")).unwrap();
+        assert_eq!((bea.token_identifier.as_str(), bea.name.as_str(), bea.email.as_str()), ("test|bea", "Bea", ""));
+        assert_ne!(caller(&app, &naming("cal")).unwrap().token_identifier, bea.token_identifier);
+    }
+}

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { PREVIEW_FILLS, PREVIEW_RAIL, fitPreview, previewCards, previewMarkup } from '../src/boards/boardPreview';
+import { PREVIEW_FILLS, PREVIEW_RAIL, fitPreview, previewCards, previewMarkup } from '../src/boards/previewLayout';
 
 /*
  * The board page draws a board as boxes while the canvas starts (KOB-83), and the canvas then draws the

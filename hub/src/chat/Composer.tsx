@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils';
 import { useNoRun, useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, shiftMentions, type Mention } from './mentionText';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from './mentionPicker';
-import { agentsToConfirm, skipAgents, skippedAgents } from './runConfirm';
+import { agentsToConfirm, skipAgents, skippedAgents } from './confirmAgents';
 import { RunConfirm } from './RunConfirm';
 import { composing } from '@/lib/keys';
 

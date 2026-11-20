@@ -118,7 +118,8 @@ async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>
       contentType: file.contentType,
     });
     copied.set(file.storageId, storageId);
-    content = content.split(`atlas://file/${file.storageId}`).join(`atlas://file/${storageId}`);
+    for (const prefix of ['atlas://file/', 'storageId='])
+      content = content.split(`${prefix}${file.storageId}`).join(`${prefix}${storageId}`);
   }
   return { content, copied };
 }

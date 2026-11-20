@@ -1,0 +1,664 @@
+//! The supported runner cases from sealedRuns.test.ts, agentApi.test.ts and agentRuns.test.ts.
+
+use std::ffi::{c_int, c_uint, c_void, CStr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use krnl_core::{AppError, AppResult, Table};
+use krnl_store::rusqlite::{ffi, Connection};
+use krnl_store::Doc;
+use serde_json::{json, Value};
+
+use super::super::tests::{message, Studio, World};
+use crate::access::{foreign_run, held_runs, perms_for, run_starters, seal_to};
+use crate::functions::agent_api::{handle_call, Call};
+use crate::functions::keys::sha256;
+use crate::functions::world::person;
+use crate::functions::{fields, now_ms};
+use crate::rpc::Ctx;
+use crate::Identity;
+
+const RUNNER: &str = "claude-code@mac";
+const SCOUT: &str = "cursor@mac";
+const CODEX: &str = "codex@mac";
+
+struct People {
+    rohit: String,
+    priya: String,
+    sam: String,
+    scout: String,
+    codex: String,
+}
+
+struct Claimed {
+    token: String,
+    release: Option<String>,
+}
+
+struct SamDevice {
+    id: String,
+    key: String,
+}
+
+struct Sealed {
+    w: World,
+    s: Studio,
+    res: String,
+    sam: Identity,
+    ids: People,
+    key_id: String,
+    key: String,
+    hash: String,
+    admin_folder: String,
+    doc: String,
+    issue: Value,
+}
+
+// TS: hub/convex/sealedRuns.test.ts:13
+impl Sealed {
+    fn new(name: &str) -> Self {
+        let w = World::new(name);
+        let s = w.studio("KRNL");
+        let res = w.project(&s, "ResumeGuru");
+        let invite = w.ui("rooms:createCode", json!({ "workspaceId": s.ws }));
+        let priya = person("priya");
+        let sam = person("sam");
+        for who in [&priya, &sam] {
+            w.ui_as(who, "users:ensure", json!({})).unwrap();
+            w.ui_as(who, "rooms:enter", json!({ "code": invite["display"] })).unwrap();
+        }
+        let made = w.ui("keys:create", json!({ "workspaceId": s.ws, "label": "MacBook" }));
+        let key_id = made["id"].as_str().unwrap().to_owned();
+        let key = made["key"].as_str().unwrap().to_owned();
+        let hash = sha256(&key);
+        for agent in [RUNNER, SCOUT, CODEX] {
+            w.ok(&hash, agent, "checkin", json!({}));
+        }
+        let ids = People {
+            rohit: w.member(&s, "Rohit"),
+            priya: w.member(&s, "Priya"),
+            sam: w.member(&s, "Sam"),
+            scout: w.member(&s, SCOUT),
+            codex: w.member(&s, CODEX),
+        };
+        w.ui(
+            "runLimits:update",
+            json!({
+                "keyId": key_id,
+                "settings": { "allowed": [ids.priya, ids.sam], "dailyLimit": 20, "overrides": [] },
+            }),
+        );
+        let admin_folder =
+            w.ui("folders:create", json!({ "projectId": res, "name": "Admin" })).as_str().unwrap().to_owned();
+        w.ui("folders:setAccess", json!({ "folderId": admin_folder, "members": [ids.priya, ids.scout] }));
+        // docs:create is not ported. These cases only need its id for a refused call, not its content.
+        let doc = w.put(
+            Table::Docs,
+            json!({
+                "workspaceId": s.ws, "projectId": res, "folderId": admin_folder,
+                "title": "Salaries", "type": "note", "createdBy": ids.priya,
+            }),
+        );
+        let issue = w
+            .ui_as(
+                &priya,
+                "issues:create",
+                json!({
+                    "projectId": res, "folderId": admin_folder, "title": "Salary review",
+                }),
+            )
+            .unwrap();
+        Self { w, s, res, sam, ids, key_id, key, hash, admin_folder, doc, issue }
+    }
+
+    fn start(&self, who: &Identity, args: Value) -> String {
+        self.w.ui_as(who, "runs:start", args).unwrap().as_str().unwrap().to_owned()
+    }
+
+    fn start_owner(&self, args: Value) -> String {
+        self.w.ui("runs:start", args).as_str().unwrap().to_owned()
+    }
+
+    fn runner(&self, action: &str, args: Value) -> Value {
+        self.w.ok(&self.hash, RUNNER, action, args)
+    }
+
+    fn raw(&self, bearer: &str, action: &str, args: Value, agent: Option<&str>) -> AppResult<Value> {
+        self.w.call(&sha256(bearer), agent.unwrap_or_default(), action, args)
+    }
+
+    fn run_of(&self, id: &str) -> Doc {
+        self.w.app.store.read(|r| r.get(Table::Runs, id)).unwrap().unwrap()
+    }
+
+    fn claim(&self, id: &str) -> Claimed {
+        let run = self.run_of(id);
+        let foreign = foreign_run(&run, &fields(json!({ "createdBy": self.ids.rohit })));
+        let won = self
+            .runner("run_claim", json!({ "id": id, "device": "mac", "runner": "r1", "hold": true, "levels": true }));
+        assert_eq!(won["won"], true);
+        let token = won["token"].as_str().unwrap().to_owned();
+        assert!(token.starts_with("atlasrun_"));
+        let release = won.get("release").map(|r| r.as_str().unwrap().to_owned());
+        if foreign {
+            assert!(release.as_ref().unwrap().starts_with("atlasrel_"));
+        } else {
+            assert!(release.is_none());
+        }
+        Claimed { token, release }
+    }
+
+    // TS: hub/convex/sealedRuns.test.ts:451
+    fn sams_device(&self) -> SamDevice {
+        self.w.ui("members:setRole", json!({ "memberId": self.ids.sam, "role": "admin" }));
+        let other =
+            self.w.ui_as(&self.sam, "keys:create", json!({ "workspaceId": self.s.ws, "label": "Sam box" })).unwrap();
+        let key = other["key"].as_str().unwrap().to_owned();
+        for name in ["codex@sam", "claude-code@sam"] {
+            self.raw(&key, "checkin", json!({}), Some(name)).unwrap();
+        }
+        let id = other["id"].as_str().unwrap().to_owned();
+        let agent = self.w.member(&self.s, "codex@sam");
+        self.w
+            .ui_as(
+                &self.sam,
+                "runLimits:update",
+                json!({
+                    "keyId": id,
+                    "settings": { "allowed": [self.ids.rohit, self.ids.priya], "dailyLimit": 20, "overrides": [] },
+                }),
+            )
+            .unwrap();
+        self.w.ui("members:setRole", json!({ "memberId": self.ids.sam, "role": "member" }));
+        let source = self.start_owner(json!({ "agentId": agent, "prompt": "go" }));
+        let claimed = self
+            .raw(
+                &key,
+                "run_claim",
+                json!({
+                    "id": source, "device": "sam", "hold": true, "levels": true,
+                }),
+                Some("codex@sam"),
+            )
+            .unwrap();
+        assert_eq!(claimed["won"], true);
+        assert!(claimed["release"].as_str().unwrap().starts_with("atlasrel_"));
+        SamDevice { id, key }
+    }
+}
+
+fn refusal(result: AppResult<Value>, code: &str, expected: Option<&str>) {
+    match result {
+        Err(AppError::App { code: got, message }) => {
+            assert_eq!(got, code);
+            if let Some(expected) = expected {
+                assert_eq!(message, expected);
+            }
+        }
+        other => panic!("expected {code}, got {other:?}"),
+    }
+}
+
+// TS: hub/convex/agentApi.test.ts:53
+#[test]
+fn a_device_cannot_claim_another_keys_run_or_finish_an_unclaimed_run() {
+    let w = World::new("runner-device-boundaries");
+    let s = w.studio("Atlas");
+    let first = w.ui("keys:create", json!({ "workspaceId": s.ws, "label": "First device" }));
+    let second = w.ui("keys:create", json!({ "workspaceId": s.ws, "label": "Second device" }));
+    let h1 = sha256(first["key"].as_str().unwrap());
+    let h2 = sha256(second["key"].as_str().unwrap());
+    w.ok(&h1, "codex@one", "checkin", json!({}));
+    w.ok(&h2, "codex@two", "checkin", json!({}));
+    let agent = w.member(&s, "codex@one");
+    let run = w.ui("runs:start", json!({ "agentId": agent, "prompt": "Test the runner" }));
+    let claimed = w.call(&h2, "codex@two", "run_claim", json!({ "id": run, "device": "two" }));
+    assert!(message(claimed.unwrap_err()).contains("No such run"));
+    let finished = w.call(&h1, "codex@one", "run_update", json!({ "id": run, "status": "done" }));
+    assert!(message(finished.unwrap_err()).contains("No such run"));
+}
+
+// TS: hub/convex/sealedRuns.test.ts:305
+#[test]
+fn an_old_kits_runner_waits_for_foreign_runs_while_the_owners_runs_still_go() {
+    let f = Sealed::new("runner-old-kit");
+    let old = json!({ "device": "mac", "agents": [RUNNER, SCOUT, CODEX] });
+    let sam_run = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "look around" }));
+    let mine = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "tidy up" }));
+    let offered = f.runner("runner_poll", old.clone());
+    assert_eq!(offered["runs"].as_array().unwrap().iter().map(|r| &r["id"]).collect::<Vec<_>>(), vec![&json!(mine)]);
+    assert_eq!(
+        f.runner("run_claim", json!({ "id": sam_run, "device": "mac", "runner": "old" })),
+        json!({ "won": false, "status": "queued" })
+    );
+    let run = f.run_of(&sam_run);
+    assert_eq!(run["status"], "queued");
+    assert_eq!(run["waiting"], "Waiting for this device's kit to update: its runner is older than sealed runs.");
+    let listed = f.w.ui_as(&f.sam, "runs:list", json!({ "workspaceId": f.s.ws })).unwrap();
+    let shown = listed.as_array().unwrap().iter().find(|r| r["run"]["_id"] == sam_run).unwrap();
+    assert!(shown["run"]["waiting"].as_str().unwrap().contains("kit to update"));
+    assert_eq!(f.runner("run_claim", json!({ "id": mine, "device": "mac", "runner": "old" }))["won"], true);
+    f.runner("run_update", json!({ "id": mine, "status": "done" }));
+    let offered = f.runner(
+        "runner_poll",
+        json!({ "device": "mac", "agents": [RUNNER, SCOUT, CODEX], "sealed": true, "levels": true }),
+    );
+    assert_eq!(offered["runs"].as_array().unwrap().iter().map(|r| &r["id"]).collect::<Vec<_>>(), vec![&json!(sam_run)]);
+    f.claim(&sam_run);
+    assert!(!f.run_of(&sam_run).contains_key("waiting"));
+}
+
+// TS: hub/convex/sealedRuns.test.ts:323
+#[test]
+fn an_old_kits_runner_gets_the_owners_run_behind_twenty_foreign_runs() {
+    let f = Sealed::new("runner-old-kit-window");
+    let sam_run = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "look around" }));
+    let mut copy = f.run_of(&sam_run);
+    copy.remove("_id");
+    copy.remove("_creationTime");
+    f.w.app
+        .store
+        .write(|w| {
+            for _ in 0..19 {
+                w.insert(Table::Runs, copy.clone())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mine = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "tidy up" }));
+    let offered = f.runner("runner_poll", json!({ "device": "mac", "agents": [RUNNER, CODEX] }));
+    assert_eq!(offered["runs"].as_array().unwrap().iter().map(|r| &r["id"]).collect::<Vec<_>>(), vec![&json!(mine)]);
+}
+
+// TS: hub/convex/sealedRuns.test.ts:351
+#[test]
+fn the_owner_run_sweep_uses_heartbeat_time_and_never_releases_quiet_foreign_runs() {
+    let f = Sealed::new("runner-sweep-heartbeat");
+    let fresh = f.start_owner(json!({ "agentId": f.ids.codex, "prompt": "quiet work" }));
+    f.claim(&fresh);
+    let now = now_ms();
+    let (foreign, cancelled) = f.w.app.store.write(|w| {
+        w.patch(Table::Runs, &fresh, fields(json!({ "startedAt": 1, "heartbeatAt": now - 5.0 * 60.0 * 60_000.0, "unstarted": null })))?;
+        let foreign = w.insert(Table::Runs, fields(json!({
+            "workspaceId": f.s.ws, "agentId": f.ids.scout, "requestedBy": f.ids.sam, "starterId": f.ids.sam,
+            "deviceKeyId": f.key_id, "heldOn": f.key_id, "releaseHash": "held", "status": "cancelled",
+            "prompt": "x", "heartbeatAt": 1, "expiresAt": 3,
+        })))?;
+        for _ in 0..50 {
+            w.insert(Table::Runs, fields(json!({
+                "workspaceId": f.s.ws, "agentId": f.ids.scout, "requestedBy": f.ids.rohit, "starterId": f.ids.rohit,
+                "deviceKeyId": f.key_id, "status": "cancelled", "prompt": "ended", "heartbeatAt": 1, "endedAt": 2, "expiresAt": 3,
+            })))?;
+            w.insert(Table::Runs, fields(json!({
+                "workspaceId": f.s.ws, "agentId": f.ids.scout, "requestedBy": f.ids.rohit, "starterId": f.ids.rohit,
+                "deviceKeyId": f.key_id, "status": "running", "prompt": "fresh", "heartbeatAt": now, "expiresAt": now + 1000.0,
+            })))?;
+        }
+        let cancelled = w.insert(Table::Runs, fields(json!({
+            "workspaceId": f.s.ws, "agentId": f.ids.scout, "requestedBy": f.ids.rohit, "starterId": f.ids.rohit,
+            "deviceKeyId": f.key_id, "heldOn": f.key_id, "status": "cancelled", "prompt": "x",
+            "heartbeatAt": now - 7.0 * 60.0 * 60_000.0, "expiresAt": 3,
+        })))?;
+        Ok((foreign, cancelled))
+    }).unwrap();
+    f.runner("runner_poll", json!({ "device": "mac", "agents": [CODEX], "sealed": true, "levels": true }));
+    assert_eq!(f.run_of(&fresh)["status"], "running");
+    let ended = f.run_of(&cancelled);
+    assert_eq!(ended["status"], "failed");
+    assert!(ended["endedAt"].is_number());
+    let held = f.run_of(&foreign);
+    assert_eq!(held["status"], "cancelled");
+    assert_eq!(held["heldOn"], f.key_id);
+    assert!(!held.contains_key("releasedAt"));
+}
+
+// TS: hub/convex/sealedRuns.test.ts:390
+#[test]
+fn a_run_token_only_works_on_its_claiming_device_and_before_key_revocation() {
+    let f = Sealed::new("runner-token-device");
+    f.w.ui("members:setRole", json!({ "memberId": f.ids.sam, "role": "admin" }));
+    let other = f.w.ui_as(&f.sam, "keys:create", json!({ "workspaceId": f.s.ws, "label": "Sam box" })).unwrap();
+    f.raw(other["key"].as_str().unwrap(), "checkin", json!({}), Some("codex@sam")).unwrap();
+    let run = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "go" }));
+    let claimed = f.claim(&run);
+    refusal(
+        f.raw(&claimed.token, "checkin", json!({}), Some("codex@sam")),
+        "forbidden",
+        Some("This run is codex@mac; it cannot act as codex@sam"),
+    );
+    let mut agent = f.w.app.store.read(|r| r.get(Table::Members, &f.ids.codex)).unwrap().unwrap()["agent"].clone();
+    agent["keyId"] = other["id"].clone();
+    f.w.patch(Table::Members, &f.ids.codex, json!({ "agent": agent }));
+    refusal(
+        f.raw(&claimed.token, "doc_read", json!({ "id": f.doc }), None),
+        "unauthorized",
+        Some("This run has ended; its token no longer works"),
+    );
+    agent["keyId"] = json!(f.key_id);
+    f.w.patch(Table::Members, &f.ids.codex, json!({ "agent": agent }));
+    f.raw(&claimed.token, "checkin", json!({}), None).unwrap();
+    f.w.ui("keys:revoke", json!({ "keyId": f.key_id }));
+    refusal(f.raw(&claimed.token, "checkin", json!({}), None), "unauthorized", None);
+}
+
+// TS: hub/convex/sealedRuns.test.ts:416
+#[test]
+fn a_run_token_stays_sealed_to_its_run_for_the_whole_request() {
+    let f = Sealed::new("runner-seal-request");
+    let run = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "go" }));
+    f.claim(&run);
+    let starters =
+        f.w.app
+            .store
+            .write(|w| {
+                w.patch(Table::Runs, &run, fields(json!({ "releasedAt": now_ms(), "heldOn": null })))?;
+                let run = w.get(Table::Runs, &run)?.unwrap();
+                let agent = w.get(Table::Members, &f.ids.codex)?.unwrap();
+                let ctx = Ctx::new(&f.w.app, &f.w.app.identity);
+                seal_to(&ctx, &agent, &run);
+                let again = w.get(Table::Members, &f.ids.codex)?.unwrap();
+                perms_for(&ctx, w, &again, None)?;
+                Ok(run_starters(&ctx, w, &again)?
+                    .into_iter()
+                    .map(|m| m.map(|m| m["_id"].clone()).unwrap_or(Value::Null))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+    assert_eq!(starters, vec![json!(f.ids.sam)]);
+}
+
+// TS: hub/convex/sealedRuns.test.ts:497
+#[test]
+fn foreign_holds_remain_indexed_when_the_quota_starter_becomes_the_device_owner() {
+    let f = Sealed::new("runner-foreign-index");
+    let source = f.sams_device();
+    let summoned = f.raw(&source.key, "summon", json!({ "to": SCOUT, "prompt": "go" }), Some("codex@sam")).unwrap();
+    let run = summoned["run"].as_str().unwrap().to_owned();
+    let mut agent = f.w.app.store.read(|r| r.get(Table::Members, &f.ids.scout)).unwrap().unwrap()["agent"].clone();
+    agent["keyId"] = json!(source.id);
+    f.w.patch(Table::Members, &f.ids.scout, json!({ "agent": agent }));
+    let claimed = f
+        .raw(
+            &source.key,
+            "run_claim",
+            json!({ "id": run, "device": "sam", "hold": true, "levels": true }),
+            Some("codex@sam"),
+        )
+        .unwrap();
+    assert_eq!(claimed["won"], true);
+    assert!(claimed["release"].as_str().unwrap().starts_with("atlasrel_"));
+    let held = f.run_of(&run);
+    assert_eq!(held["starterId"], f.ids.sam);
+    assert_eq!(held["deviceKeyId"], source.id);
+    assert_eq!(held["heldOn"], source.id);
+    assert_eq!(held["foreignHold"], true);
+    let held_ids =
+        f.w.app
+            .store
+            .read(|r| {
+                let ctx = Ctx::new(&f.w.app, &f.w.app.identity);
+                Ok(held_runs(&ctx, r, &source.id)?.unwrap().iter().map(|r| r["_id"].clone()).collect::<Vec<_>>())
+            })
+            .unwrap();
+    assert!(held_ids.contains(&json!(run)));
+    f.w.patch(Table::Runs, &run, json!({ "heartbeatAt": 1 }));
+    f.raw(
+        &source.key,
+        "runner_poll",
+        json!({ "device": "sam", "agents": ["codex@sam"], "sealed": true, "levels": true }),
+        Some("codex@sam"),
+    )
+    .unwrap();
+    let held = f.run_of(&run);
+    assert_eq!(held["status"], "running");
+    assert_eq!(held["foreignHold"], true);
+    assert_eq!(held["heldOn"], source.id);
+}
+
+// TS: hub/convex/sealedRuns.test.ts:519. Its last line, that scout still reads the Admin doc, is left out:
+// docs:create is not ported, so there is no doc here to read.
+#[test]
+fn an_owners_agent_summoning_another_of_their_agents_stays_an_owner_run() {
+    let f = Sealed::new("runner-owner-summon");
+    let queued = f.w.ok(&f.hash, SCOUT, "summon", json!({ "to": CODEX, "prompt": "tidy up" }));
+    let run = queued["run"].as_str().unwrap().to_owned();
+    let row = f.run_of(&run);
+    assert_eq!(
+        (&row["requestedBy"], &row["starterId"], &row["requesterOwnerId"], &row["accountableStarterIds"]),
+        (&json!(f.ids.scout), &json!(f.ids.rohit), &json!(f.ids.rohit), &json!([f.ids.rohit]))
+    );
+    assert!(f.claim(&run).release.is_none());
+    assert!(!f.run_of(&run).contains_key("heldOn"));
+}
+
+// TS: hub/convex/sealedRuns.test.ts:552
+#[test]
+fn a_queued_run_waits_until_people_behind_other_held_runs_can_see_it() {
+    let f = Sealed::new("runner-device-visibility");
+    let sam_run = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "look around" }));
+    let held = f.claim(&sam_run);
+    let mine =
+        f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Review the salaries", "issueId": f.issue["id"] }));
+    let agents = json!({ "device": "mac", "agents": [RUNNER, SCOUT, CODEX] });
+    assert_eq!(f.runner("runner_poll", agents.clone())["runs"], json!([]));
+    assert_eq!(
+        f.runner("run_claim", json!({ "id": mine, "device": "mac", "hold": true, "levels": true })),
+        json!({ "won": false, "status": "queued" })
+    );
+    f.runner("run_update", json!({ "id": sam_run, "status": "done", "release": held.release }));
+    let offered = f.runner("runner_poll", agents);
+    assert_eq!(offered["runs"].as_array().unwrap().iter().map(|r| &r["id"]).collect::<Vec<_>>(), vec![&json!(mine)]);
+    f.claim(&mine);
+    let later = f.start(&f.sam, json!({ "agentId": f.ids.codex, "prompt": "look again" }));
+    assert_eq!(
+        f.runner("run_claim", json!({ "id": later, "device": "mac", "hold": true, "levels": true })),
+        json!({ "won": false, "status": "queued" })
+    );
+}
+
+// KOB-496: a run's writes reach only where its starters can, as its reads do (lib/access.ts), and
+// what it says is recorded against it.
+#[test]
+fn a_run_writes_only_inside_the_folders_its_starters_can_see() {
+    let f = Sealed::new("runner-writes-scope");
+    let key = f.issue["key"].clone();
+    let hidden = Some("No issue \"RES-1\". Use a key like VAL-12.");
+    let sams = f.start(&f.sam, json!({ "agentId": f.ids.scout, "prompt": "tidy the salaries" }));
+    let held = f.claim(&sams);
+    // Sam is not on Admin's list, so his run on scout cannot write there, though scout is.
+    for (action, args) in [
+        ("issue_comment", json!({ "id": key, "text": "seen it" })),
+        ("issue_update", json!({ "id": key, "claim": true })),
+        ("post", json!({ "text": "About the salaries", "issue": key })),
+    ] {
+        refusal(f.raw(&held.token, action, args, None), "not_found", hidden);
+    }
+    // While it is held, scout on the device key is cut to Sam too.
+    refusal(f.w.call(&f.hash, SCOUT, "issue_comment", json!({ "id": key, "text": "seen it" })), "not_found", hidden);
+    // Where Sam can see, it writes, and its post is the run's own, so the run's end posts no fallback for it.
+    let posted = f
+        .raw(&held.token, "post", json!({ "text": "Tidied.", "project": "ResumeGuru", "kind": "result" }), None)
+        .unwrap();
+    let m = f.w.app.store.read(|r| r.get(Table::Messages, posted["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!((&m["authorId"], &m["runId"]), (&json!(f.ids.scout), &json!(sams)));
+    assert!(m.get("sessionId").is_none());
+    f.runner("run_update", json!({ "id": sams, "status": "done", "release": held.release }));
+    let activity =
+        f.w.app.store.read(|r| r.count(Table::IssueActivity, &[("issueId", f.issue["id"].clone())])).unwrap();
+
+    // Priya is on the list: her run on scout comments, and its claim names the run.
+    let priya = crate::functions::world::person("priya");
+    let priyas = f.start(&priya, json!({ "agentId": f.ids.scout, "prompt": "review the salaries" }));
+    let hers = f.claim(&priyas);
+    assert_eq!(
+        f.raw(&hers.token, "issue_comment", json!({ "id": key, "text": "Looked" }), None).unwrap(),
+        json!({ "ok": true })
+    );
+    let claimed = f.raw(&hers.token, "issue_update", json!({ "id": key, "claim": true }), None).unwrap();
+    assert_eq!(claimed["assignee"], SCOUT);
+    let issue = f.w.app.store.read(|r| r.get(Table::Issues, f.issue["id"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!((&issue["claim"]["memberId"], &issue["claim"]["runId"]), (&json!(f.ids.scout), &json!(priyas)));
+    let after = f.w.app.store.read(|r| r.count(Table::IssueActivity, &[("issueId", f.issue["id"].clone())])).unwrap();
+    assert!(after > activity);
+    // Admin has no channel of its own, so even her run cannot post about it anywhere wider.
+    refusal(f.raw(&hers.token, "post", json!({ "text": "Done", "issue": key }), None), "bad_request", None);
+    // Nor can a run's token mark another member's inbox item done.
+    let theirs = f.w.first(Table::Notifications, &[("recipientId", json!(f.ids.priya))]).unwrap();
+    refusal(f.raw(&hers.token, "done", json!({ "id": theirs["_id"] }), None), "not_found", Some("No such inbox item"));
+}
+
+// TS: hub/convex/agentRuns.test.ts:134, on scout rather than the runner's own agent.
+#[test]
+fn a_run_that_posted_its_own_result_gets_no_fallback_however_busy_the_channel() {
+    let f = Sealed::new("runner-own-result");
+    let general = f.w.id_of(
+        Table::Channels,
+        &[("workspaceId", json!(f.s.ws)), ("projectId", json!(f.res)), ("name", json!("general"))],
+    );
+    let run = f.start_owner(json!({ "agentId": f.ids.scout, "prompt": "Tidy the copy", "channelId": general }));
+    let held = f.claim(&run);
+    f.raw(
+        &held.token,
+        "post",
+        json!({ "project": "ResumeGuru", "text": "Done: the copy is tidy.", "kind": "result" }),
+        None,
+    )
+    .unwrap();
+    let other = f.w.send(&f.s, &general, "Unrelated thread", &[]);
+    for i in 0..120 {
+        f.w.put(
+            Table::Messages,
+            json!({ "workspaceId": f.s.ws, "channelId": general, "parentId": other, "authorId": f.ids.rohit,
+                    "body": format!("reply {i}"), "kind": "note", "mentions": [] }),
+        );
+    }
+    f.runner("run_update", json!({ "id": run, "status": "done", "exit": 0 }));
+    let fallbacks = f
+        .w
+        .app
+        .store
+        .read(|r| {
+            let walk = r.scan(Table::Messages, &[("channelId", json!(general))], krnl_store::Order::Asc, None)?;
+            let rows = crate::functions::agent_api::names::decide(walk, 500);
+            Ok(rows.iter().filter(|m| m["body"].as_str().is_some_and(|b| b.contains("posted nothing itself"))).count())
+        })
+        .unwrap();
+    assert_eq!(fallbacks, 0);
+}
+
+struct FolderQueries<'a> {
+    conn: &'a Connection,
+    count: Box<AtomicUsize>,
+}
+
+impl<'a> FolderQueries<'a> {
+    fn start(conn: &'a Connection) -> Self {
+        let guard = Self { conn, count: Box::new(AtomicUsize::new(0)) };
+        // SAFETY: the boxed counter stays at this address until Drop removes the callback.
+        let rc = unsafe {
+            ffi::sqlite3_trace_v2(
+                conn.handle(),
+                ffi::SQLITE_TRACE_STMT,
+                Some(count_folder_queries),
+                (&*guard.count as *const AtomicUsize).cast_mut().cast(),
+            )
+        };
+        assert_eq!(rc, ffi::SQLITE_OK);
+        guard
+    }
+}
+
+impl Drop for FolderQueries<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the connection outlives the guard; remove its callback before freeing the counter.
+        unsafe {
+            ffi::sqlite3_trace_v2(self.conn.handle(), 0, None, std::ptr::null_mut());
+        }
+    }
+}
+
+unsafe extern "C" fn count_folder_queries(
+    event: c_uint,
+    context: *mut c_void,
+    _: *mut c_void,
+    sql: *mut c_void,
+) -> c_int {
+    if event != ffi::SQLITE_TRACE_STMT || context.is_null() || sql.is_null() {
+        return 0;
+    }
+    // SAFETY: SQLite supplies a nul-terminated SQL string for this event, valid during the callback.
+    let sql = unsafe { CStr::from_ptr(sql.cast()) }.to_bytes();
+    let table = b" from folders ";
+    if sql.starts_with(b"select id, created, doc") && sql.windows(table.len()).any(|part| part == table) {
+        // SAFETY: the guard owns this boxed counter and unregisters the callback before dropping it.
+        unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+    }
+    0
+}
+
+// TS: hub/convex/sealedRuns.test.ts:580
+#[test]
+fn runner_poll_reads_the_folders_once_however_many_runs_are_queued() {
+    let f = Sealed::new("runner-folder-reads");
+    for i in 0..8 {
+        let folder = f
+            .w
+            .ui("folders:create", json!({ "projectId": f.res, "parentId": f.admin_folder, "name": format!("F{i}") }));
+        let issue =
+            f.w.ui("issues:create", json!({ "projectId": f.res, "folderId": folder, "title": format!("Task {i}") }));
+        f.start_owner(json!({ "agentId": f.ids.scout, "prompt": format!("task {i}"), "issueId": issue["id"] }));
+    }
+    let hash = sha256(&f.key);
+    let args = json!({ "device": "mac", "agents": [RUNNER, SCOUT] });
+    let (out, reads) = f
+        .w
+        .app
+        .store
+        .write(|w| {
+            let queries = FolderQueries::start(w.conn());
+            let nobody = Identity { token_identifier: String::new(), name: String::new(), email: String::new() };
+            let ctx = Ctx::new(&f.w.app, &nobody);
+            let call = Call { token_hash: &hash, agent: RUNNER, action: "runner_poll", args: &args, session_id: None };
+            let out = handle_call(&ctx, w, &call, || Ok(()))?.into_inner();
+            Ok((out, queries.count.load(Ordering::Relaxed)))
+        })
+        .unwrap();
+    assert_eq!(out["runs"].as_array().unwrap().len(), 8);
+    assert_eq!(reads, 1);
+}
+
+// TS: hub/convex/agentRuns.test.ts:175
+#[test]
+fn thread_returns_the_newest_replies_of_a_long_thread() {
+    let w = World::new("runner-thread");
+    let s = w.studio("KRNL");
+    let project = w.project(&s, "ResumeGuru");
+    let (_, key) = w.key(&s, "MacBook");
+    w.ok(
+        &key,
+        "claude-code@mac",
+        "runner_poll",
+        json!({ "device": "mac", "agents": ["claude-code@mac", "cursor@mac", "codex@mac"], "sealed": true, "levels": true }),
+    );
+    let general = w.channel(&s, Some(&project));
+    let root = w.ui("messages:send", json!({ "channelId": general, "body": "Long one" }));
+    w.app
+        .store
+        .write(|write| {
+            for i in 0..230 {
+                write.insert(
+                    Table::Messages,
+                    fields(json!({
+                        "workspaceId": s.ws, "channelId": general, "parentId": root, "authorId": s.owner,
+                        "body": format!("reply {i}"), "kind": "note", "mentions": [],
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let thread = w.ok(&key, "cursor@mac", "thread", json!({ "id": root }));
+    let texts: Vec<&str> = thread.as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(texts[0], "Long one");
+    assert_eq!(texts.last(), Some(&"reply 229"));
+    assert_eq!(texts[1], "reply 30");
+}

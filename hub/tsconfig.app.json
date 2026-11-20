@@ -29,5 +29,5 @@
       "@convex-dev/presence/react": ["./src/backend/presence.ts"]
     }
   },
-  "include": ["src", "preview", "verify"]
+  "include": ["src", "preview", "verify", "desktop"]
 }

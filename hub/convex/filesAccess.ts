@@ -106,6 +106,10 @@ export async function attachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   const { docMedia: claims, count } = await claimsOf(ctx, a.storageId);
   if (count !== claims.length || claims.length > 1 || (claims[0] && claims[0].docId !== doc._id)) fail('forbidden', 'This file belongs to another attachment');
   if (claims[0]) return await readFileFor(ctx, me, { storageId: a.storageId });
+  // Only the person who uploaded it may claim an upload, and only in its own workspace: a storage id
+  // alone must not bring another workspace's file under this page's access (KOB-407).
+  const stored = meta as typeof meta & { workspaceId?: string; owner?: string };
+  if (stored.workspaceId !== doc.workspaceId || stored.owner !== me._id) fail('bad_request', 'No valid recent upload');
   const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', doc._id)).take(500);
   if (existing.length >= 500) fail('bad_request', 'Document has too many attachments');
   const name = attachmentName(a.name);
@@ -152,18 +156,31 @@ export const list = query({
 
 /** Whether a page's saved content points at a file: an image, file block or link to it. */
 function contentUses(doc: Doc<'docs'>, storageId: Id<'_storage'>) {
-  const text = doc.markdown + (doc.blocks ? JSON.stringify(doc.blocks) : '');
+  return shows(doc.markdown, doc.blocks, storageId);
+}
+
+function shows(markdown: string, blocks: unknown[] | undefined, storageId: Id<'_storage'>) {
+  const text = unescaped(markdown + (blocks ? JSON.stringify(blocks) : ''));
   return text.includes(`atlas://file/${storageId}`) || text.includes(`storageId=${storageId}`);
 }
 
+/**
+ * Text with each %XX escape of an ASCII character read as that character, as a browser reads a link's
+ * query: `storageId=%6b...` names the same file as `storageId=k...` (KOB-406).
+ */
+function unescaped(text: string) {
+  return text.replace(/%([0-7][0-9A-Fa-f])/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
+
 const REVISIONS_CHECKED = 2000;
+/** Past this many pages and revisions of other pages read, a file is kept rather than risk one not read. */
+const OTHER_PAGES_CHECKED = 2000;
 
 /** Whether a kept revision of the page shows the file, so restoring or reading it still needs it. */
 async function revisionUses(ctx: Ctx, docId: Id<'docs'>, storageId: Id<'_storage'>) {
   let read = 0;
   for await (const r of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', docId))) {
-    const text = (r.markdown ?? '') + (r.blocks ? JSON.stringify(r.blocks) : '');
-    if (text.includes(`atlas://file/${storageId}`) || text.includes(`storageId=${storageId}`)) return true;
+    if (shows(r.markdown ?? '', r.blocks, storageId)) return true;
     // Past the cap, keep the file rather than risk breaking a revision not looked at.
     if (++read >= REVISIONS_CHECKED) return true;
   }
@@ -171,20 +188,69 @@ async function revisionUses(ctx: Ctx, docId: Id<'docs'>, storageId: Id<'_storage
 }
 
 /**
+ * Whether another page in the workspace, a kept revision of one, or typing on one not yet recorded, shows
+ * the file. Such a page reads it through this page's claim, so the claim and the bytes must stay (KOB-406).
+ */
+async function elsewhereUses(ctx: Ctx, doc: Doc<'docs'>, storageId: Id<'_storage'>) {
+  let read = 0;
+  for await (const other of ctx.db.query('docs').withIndex('by_workspaceId', q => q.eq('workspaceId', doc.workspaceId))) {
+    if (other._id === doc._id) continue;
+    if (contentUses(other, storageId)) return true;
+    // Typing there not yet in its row may show the file: keep it rather than read the steps.
+    if (await ctx.db.query('docEdits').withIndex('by_docId', q => q.eq('docId', other._id)).first()) return true;
+    if (++read >= OTHER_PAGES_CHECKED) return true;
+    for await (const r of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', other._id))) {
+      if (shows(r.markdown ?? '', r.blocks, storageId)) return true;
+      if (++read >= OTHER_PAGES_CHECKED) return true;
+    }
+  }
+  return false;
+}
+
+/** The files content points at: an image, file block or link to one. */
+function fileIdsIn(blocks: unknown[]) {
+  const text = unescaped(JSON.stringify(blocks));
+  const ids = new Set<string>();
+  // Each prefix on its own, so one inside the other (`storageId=atlas://file/...`) is still found.
+  for (const prefix of [/atlas:\/\/file\/([A-Za-z0-9_-]+)/g, /storageId=([A-Za-z0-9_-]+)/g])
+    for (const m of text.matchAll(prefix)) ids.add(m[1]);
+  return ids;
+}
+
+/**
+ * A page shows only files attached to it (KOB-406). A file another page claims is read through that page's
+ * access and goes when it is taken off there, so content that newly shows one is refused: upload the file to
+ * this page instead. A file the page already showed keeps its place, so older pages stay editable.
+ */
+export async function checkFileLinks(ctx: MutationCtx, docId: Id<'docs'>, blocks: unknown[], previous: unknown[] = []) {
+  const old = fileIdsIn(previous);
+  for (const id of fileIdsIn(blocks)) {
+    if (old.has(id)) continue;
+    const storageId = ctx.db.system.normalizeId('_storage', id);
+    if (!storageId) continue;
+    const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).take(2);
+    if (claims.some(c => c.docId !== docId)) fail('forbidden', 'That file is attached to another page. Upload it to this page instead.');
+  }
+}
+
+/**
  * Takes a file off a page. A file the page still shows is kept: remove it from the page first. A file
- * an older revision shows leaves the attachment list but stays readable, so that revision still opens
- * and restores whole. Otherwise its bytes are deleted.
+ * an older revision or another page shows leaves the attachment list but stays readable, so that
+ * revision still opens and restores whole and that page still shows it. Otherwise its bytes are deleted.
  */
 export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docId: Id<'docs'>; storageId: Id<'_storage'> }) {
-  const doc = await ctx.db.get('docs', a.docId);
-  if (!doc || doc.archived || doc.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
+  const found = await ctx.db.get('docs', a.docId);
+  if (!found || found.archived || found.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
   const ac = access(ctx, me);
-  if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
+  if (!atLeast((await ac.at(await ac.docPlace(found))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
+  // Typing not yet in the page row may show the file: record it first, as every guard does.
+  const { settleEdits } = await import('./prosemirror');
+  const doc = (await settleEdits(ctx, found._id)) ? (await ctx.db.get('docs', found._id))! : found;
   const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).take(2);
   const claim = claims.find(c => c.docId === doc._id);
   if (!claim || claim.removedAt) fail('not_found', 'That file is not attached to this page');
   if (contentUses(doc, a.storageId)) fail('conflict', 'The page still shows this file. Remove it from the page first.');
-  if (await revisionUses(ctx, doc._id, a.storageId)) {
+  if ((await revisionUses(ctx, doc._id, a.storageId)) || (await elsewhereUses(ctx, doc, a.storageId))) {
     await ctx.db.patch('docMedia', claim._id, { removedAt: Date.now() });
     await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
     return null;

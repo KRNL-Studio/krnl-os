@@ -168,7 +168,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
         open={removing !== null}
         onOpenChange={(open) => !open && setRemoving(null)}
         title={`Remove ${removing?.name ?? 'this file'}?`}
-        description="The file is deleted. Older versions of the page that showed it can no longer open it."
+        description="It leaves this page. The file is deleted unless an older version of this page, or another page, still shows it."
         confirmLabel="Remove file"
         destructive
         onConfirm={async () => {
