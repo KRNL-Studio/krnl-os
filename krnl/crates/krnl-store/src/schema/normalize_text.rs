@@ -30,6 +30,7 @@ pub(crate) fn run(conn: &Connection) -> Result<()> {
     let mut scanned_tables = 0;
     let mut candidates = 0;
     let mut updated = 0;
+    let mut skipped = 0;
     for table in Table::ALL {
         // Tables introduced by later migrations may not be present in an older database yet.
         let name = table.name();
@@ -43,20 +44,36 @@ pub(crate) fn run(conn: &Connection) -> Result<()> {
         }
         scanned_tables += 1;
         // JSON text stores U+0000 escaped. Reading candidates first keeps writes apart from the scan.
-        let rows: Vec<(String, String)> = conn
-            .prepare(&format!("select id, doc from {name} where instr(doc, ?1) > 0"))?
-            .query_map([r"\u0000"], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows = conn
+            .prepare(&format!("select id, doc from {name} where instr(doc, ?1) > 0 or instr(doc, char(0)) > 0"))?
+            .query_map([r"\u0000"], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1))))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         candidates += rows.len();
         if rows.is_empty() {
             continue;
         }
         let mut update = conn.prepare(&format!("update {name} set doc = ?2 where id = ?1"))?;
         for (id, text) in rows {
-            let mut doc: Value = serde_json::from_str(&text)?;
+            let Some(mut doc) = text.ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
+                skipped += 1;
+                tracing::warn!(migration = NAME, table = name, row_id = id, "Could not read legacy document JSON");
+                continue;
+            };
             // A literal backslash-u sequence also matches the prefilter. Skip its index writes.
             if strip_nul(&mut doc) {
-                updated += update.execute((&id, doc.to_string()))?;
+                match update.execute((&id, doc.to_string())) {
+                    Ok(rows) => updated += rows,
+                    Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) => {
+                        skipped += 1;
+                        tracing::warn!(
+                            migration = NAME,
+                            table = name,
+                            row_id = id,
+                            "Legacy normalization would violate a constraint"
+                        );
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
     }
@@ -66,6 +83,7 @@ pub(crate) fn run(conn: &Connection) -> Result<()> {
         scanned_tables,
         candidate_rows = candidates,
         updated_rows = updated,
+        skipped_rows = skipped,
         "Normalized legacy document text"
     );
     Ok(())
@@ -99,6 +117,64 @@ mod tests {
         assert_eq!(ids, ["nul"]);
         let cleaned: String = conn.query_row("select doc from docs where id = 'nul'", [], |r| r.get(0)).unwrap();
         assert_eq!(cleaned, r#"{"text":"ab"}"#);
+    }
+
+    #[test]
+    fn a_profile_with_an_unparsable_document_still_opens() {
+        let path = crate::temp_db("normalize-damaged-document");
+        let key = [3u8; 32];
+        let store = crate::Store::open(&path, &key).unwrap();
+        let damaged = r#"{"text":"a\u0000b","#;
+        let valid = json!({"text": "a\0b"}).to_string();
+        store
+            .write(|w| {
+                w.conn().execute("insert into workspaces values ('damaged', 1, ?1)", [damaged])?;
+                w.conn().execute("insert into workspaces values ('valid', 2, ?1)", [&valid])?;
+                w.conn().execute("delete from migrations where name = ?1", [NAME])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = crate::Store::open(&path, &key).unwrap();
+        store
+            .read(|r| {
+                let mut doc = r.conn().prepare("select doc from workspaces where id = ?1")?;
+                assert_eq!(doc.query_row(["damaged"], |r| r.get::<_, String>(0))?, damaged);
+                assert_eq!(doc.query_row(["valid"], |r| r.get::<_, String>(0))?, r#"{"text":"ab"}"#);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_profile_with_a_normalization_collision_keeps_both_rows() {
+        let path = crate::temp_db("normalize-index-collision");
+        let key = [3u8; 32];
+        let store = crate::Store::open(&path, &key).unwrap();
+        let canonical = json!({"tokenIdentifier": "ab", "userId": "existing"}).to_string();
+        let colliding = json!({"tokenIdentifier": "a\0b", "userId": "legacy"}).to_string();
+        let cleanable = json!({"tokenIdentifier": "c\0d"}).to_string();
+        store
+            .write(|w| {
+                let mut insert = w.conn().prepare("insert into deviceSignIns values (?1, 1, ?2)")?;
+                for (id, doc) in [("a", &colliding), ("b", &canonical), ("c", &cleanable)] {
+                    insert.execute((id, doc))?;
+                }
+                w.conn().execute("delete from migrations where name = ?1", [NAME])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = crate::Store::open(&path, &key).unwrap();
+        store
+            .read(|r| {
+                let mut doc = r.conn().prepare("select doc from deviceSignIns where id = ?1")?;
+                assert_eq!(doc.query_row(["a"], |r| r.get::<_, String>(0))?, colliding);
+                assert_eq!(doc.query_row(["b"], |r| r.get::<_, String>(0))?, canonical);
+                assert_eq!(doc.query_row(["c"], |r| r.get::<_, String>(0))?, r#"{"tokenIdentifier":"cd"}"#);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

@@ -81,10 +81,12 @@ fn clean_op_value(table: Table, id: &str, field: &str, value: &mut Option<Value>
 pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
     let started = Instant::now();
     let mut affected: BTreeMap<(u32, String), BTreeSet<String>> = BTreeMap::new();
+    let mut unreadable = BTreeSet::new();
     // The field is plain SQLite text. The value is JSON text and escapes U+0000.
     let mut candidates = conn.prepare(
         "select hlc, tbl, id, field, value from ops
-          where (instr(field, char(0)) > 0 or instr(value, ?1) > 0) and field <> ?2",
+          where (instr(field, char(0)) > 0 or instr(value, ?1) > 0 or instr(value, char(0)) > 0)
+            and field <> ?2",
     )?;
     let mut candidates = candidates.query([r"\u0000", TOMBSTONE])?;
     let mut ignore = conn.prepare("insert into ignored_nul_ops (hlc) values (?1)")?;
@@ -100,8 +102,12 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
         let invalid_keys = if invalid_field {
             false
         } else {
-            let value: Option<String> = row.get(4)?;
-            let value: Option<Value> = value.as_deref().map(serde_json::from_str).transpose()?;
+            let value = row.get::<_, Option<String>>(4).ok().and_then(|value| parse_op_value(value.as_deref()).ok());
+            let Some(value) = value else {
+                tracing::warn!(table = table.name(), row_id = id, field = ?field, "Could not read legacy change JSON");
+                unreadable.insert((number, id));
+                continue;
+            };
             value.as_ref().is_some_and(|v| refuse_nul(v, false).is_err())
         };
         if invalid_field || invalid_keys {
@@ -116,55 +122,25 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
     let affected_rows = affected.len();
     let mut updated_rows = 0;
     let mut deleted_rows = 0;
-    for ((number, id), fields) in affected {
-        let table = Table::from_number(number).expect("affected table was checked");
-        let name = table.name();
-        let existing: Option<(f64, String)> = conn
-            .query_row(&format!("select created, doc from {name} where id = ?1"), [&id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let Some((mut created, body)) = existing else { continue };
-        // An edit can arrive before its row's creation. If the rejected edit was all we saw,
-        // replay would not have materialized a placeholder row.
-        if created == 0.0
-            && !conn
-                .query_row("select exists(select 1 from merge_ops where id = ?1)", [&id], |r| r.get::<_, bool>(0))?
-        {
-            deleted_rows += conn.execute(&format!("delete from {name} where id = ?1"), [&id])?;
+    let mut skipped_rows = unreadable.len();
+    for (key, fields) in affected {
+        if unreadable.contains(&key) {
             continue;
         }
-        let mut doc: Doc = serde_json::from_str(&body)?;
-        for field in fields {
-            let value = if merged_per_key(table, &field) {
-                settled_per_key(conn, &id, &field)?
-            } else {
-                let encoded: Option<String> = conn
-                    .prepare_cached(
-                        "select value from merge_ops where id = ?1 and field = ?2 order by hlc desc limit 1",
-                    )?
-                    .query_row([&id, &field], |r| r.get(0))
-                    .optional()?
-                    .flatten();
-                encoded.as_deref().map(serde_json::from_str).transpose()?
-            };
-            if field == "_creationTime" {
-                created = value.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                continue;
+        let (number, id) = key;
+        let table = Table::from_number(number).expect("affected table was checked");
+        match restore_fields(conn, table, &id, fields) {
+            Ok((updated, deleted)) => {
+                updated_rows += updated;
+                deleted_rows += deleted;
             }
-            match value {
-                Some(mut v) => {
-                    drop_nul_keys(&mut v);
-                    strip_nul(&mut v);
-                    doc.insert(field, v);
-                }
-                None => {
-                    doc.remove(&field);
-                }
+            Err(error) if !conn.is_autocommit() => {
+                skipped_rows += 1;
+                let sqlite_code = error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
+                tracing::warn!(table = table.name(), row_id = id, ?sqlite_code, "Could not restore legacy row");
             }
+            Err(error) => return Err(error),
         }
-        updated_rows += conn.execute(
-            &format!("update {name} set doc = ?2, created = ?3 where id = ?1"),
-            params![id, serde_json::to_string(&doc)?, created],
-        )?;
     }
     tracing::info!(
         migration = crate::schema::normalize_text::SKIP_KEYS,
@@ -174,9 +150,64 @@ pub(crate) fn ignore_legacy_nul_keys(conn: &Connection) -> Result<()> {
         affected_rows,
         updated_rows,
         deleted_rows,
+        skipped_rows,
         "Restored fields affected by legacy keys"
     );
     Ok(())
+}
+
+fn parse_op_value(encoded: Option<&str>) -> serde_json::Result<Option<Value>> {
+    encoded.map(serde_json::from_str).transpose()
+}
+
+/// A row is only written once all of its affected fields can be restored. The counts are updates
+/// and deletes, respectively.
+fn restore_fields(conn: &Connection, table: Table, id: &str, fields: BTreeSet<String>) -> Result<(usize, usize)> {
+    let name = table.name();
+    let existing: Option<(f64, String)> = conn
+        .query_row(&format!("select created, doc from {name} where id = ?1"), [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((mut created, body)) = existing else { return Ok((0, 0)) };
+    // An edit can arrive before its row's creation. If the rejected edit was all we saw,
+    // replay would not have materialized a placeholder row.
+    if created == 0.0
+        && !conn.query_row("select exists(select 1 from merge_ops where id = ?1)", [id], |r| r.get::<_, bool>(0))?
+    {
+        let deleted = conn.execute(&format!("delete from {name} where id = ?1"), [id])?;
+        return Ok((0, deleted));
+    }
+    let mut doc: Doc = serde_json::from_str(&body)?;
+    for field in fields {
+        let value = if merged_per_key(table, &field) {
+            settled_per_key(conn, id, &field)?
+        } else {
+            let encoded: Option<String> = conn
+                .prepare_cached("select value from merge_ops where id = ?1 and field = ?2 order by hlc desc limit 1")?
+                .query_row([id, &field], |r| r.get(0))
+                .optional()?
+                .flatten();
+            parse_op_value(encoded.as_deref())?
+        };
+        if field == "_creationTime" {
+            created = value.and_then(|v| v.as_f64()).unwrap_or(0.0);
+            continue;
+        }
+        match value {
+            Some(mut v) => {
+                drop_nul_keys(&mut v);
+                strip_nul(&mut v);
+                doc.insert(field, v);
+            }
+            None => {
+                doc.remove(&field);
+            }
+        }
+    }
+    let updated = conn.execute(
+        &format!("update {name} set doc = ?2, created = ?3 where id = ?1"),
+        params![id, serde_json::to_string(&doc)?, created],
+    )?;
+    Ok((updated, 0))
 }
 
 /// One field set (or removed, when `value` is None) on one row. Written as JSON, a removal leaves
@@ -276,7 +307,6 @@ impl<'c> Write<'c> {
 
     fn settle_per_key(&self, table: Table, id: &str, field: &str) -> Result<bool> {
         let mut value = settled_per_key(self.conn(), id, field)?;
-        // Compared as set_field stores it.
         clean_op_value(table, id, field, &mut value);
         let now = self.read_untracked(table, id)?.and_then(|mut d| d.remove(field));
         if now == value {
@@ -331,9 +361,10 @@ fn settled_per_key(conn: &Connection, id: &str, field: &str) -> Result<Option<Va
         )?
         .query_map(rusqlite::params![id, field, lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let parse = |v: &Option<String>| v.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok());
-    let changes: Vec<(&str, &str, Option<Value>)> =
-        changes.iter().map(|(hlc, f, v)| (hlc.as_str(), f.as_str(), parse(v))).collect();
+    let changes = changes
+        .iter()
+        .map(|(hlc, f, v)| Ok((hlc.as_str(), f.as_str(), parse_op_value(v.as_deref())?)))
+        .collect::<serde_json::Result<Vec<_>>>()?;
     let clearing = changes
         .iter()
         .filter(|(_, f, v)| *f == field && !matches!(v, Some(Value::Object(_))))
@@ -610,6 +641,47 @@ mod tests {
         b.write(|w| w.patch(Table::DatabaseRows, &id, obj(json!({"values": {"name": "better"}})))).unwrap();
         sync(&b, &a);
         assert_eq!(row_values(&a, &id), Some(json!({"name": "better"})));
+    }
+
+    #[test]
+    fn a_profile_with_unparsable_legacy_changes_still_opens() {
+        let path = temp_db("normalize-damaged-ops");
+        let key = [5u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        let legacy = json!({"bad\0key": "old", "keep": "new"});
+        let damaged_value = r#"{"kept":"a\u0000b","#;
+        let (damaged, valid, cells) = store
+            .write(|w| {
+                let fields = obj(json!({"description": {}, "title": "old"}));
+                let damaged = w.insert(Table::Issues, fields.clone())?;
+                let valid = w.insert(Table::Issues, fields)?;
+                let cells = w.insert(Table::DatabaseRows, obj(json!({"values": {"a": "old", "b": "old"}})))?;
+                let mut update = w.conn().prepare("update ops set value = ?3 where id = ?1 and field = ?2")?;
+                update.execute((&damaged, "title", damaged_value))?;
+                update.execute((&damaged, "description", &legacy.to_string()))?;
+                update.execute((&valid, "description", &legacy.to_string()))?;
+                // The invalid cell has no NUL marker. Restoring the other cell still reads it.
+                update.execute((&cells, "values.a", "["))?;
+                update.execute((&cells, "values.b", &legacy.to_string()))?;
+                rerun_nul_key_migration(w.conn())?;
+                Ok((damaged, valid, cells))
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        store
+            .read(|r| {
+                let op: String =
+                    r.conn().query_row("select value from ops where id = ?1 and field = 'title'", [&damaged], |r| {
+                        r.get(0)
+                    })?;
+                assert_eq!(op, damaged_value);
+                assert_eq!(r.get(Table::Issues, &damaged)?.unwrap()["description"], json!({}));
+                assert_eq!(r.get(Table::Issues, &valid)?.unwrap()["description"], json!({"keep": "new"}));
+                assert_eq!(r.get(Table::DatabaseRows, &cells)?.unwrap()["values"], json!({"a": "old", "b": "old"}));
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// What a relation or computed refresh writes: the row's whole `values`, as this device holds
