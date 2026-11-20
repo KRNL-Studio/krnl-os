@@ -48,7 +48,8 @@ function readTime(text: string, whole: boolean): string | null {
 /**
  * The time in a date field, on the 24-hour clock as the field reads it, in the app's own input. A time written out
  * in full is written as it is typed, as the browser's time input did, so Enter in a cell editor saves it; a short
- * one (9) is written out (09:00) on Enter or on leaving, and anything else goes back to the time before.
+ * one (9) is written out (09:00) on Enter or on leaving, and anything else, an empty field too, goes back to the
+ * time before.
  */
 function TimeInput({ value, disabled, onChange }: { value: string; disabled: boolean; onChange: (time: string) => void }) {
   const [draft, setDraft] = useState(value);
@@ -59,7 +60,8 @@ function TimeInput({ value, disabled, onChange }: { value: string; disabled: boo
     setDraft(value);
   }
   const settle = () => {
-    const next = readTime(draft, false);
+    // An emptied field keeps the time it had, as the browser's input wrote nothing for an empty one.
+    const next = draft.trim() ? readTime(draft, false) : value;
     setDraft(next ?? value);
     if (next && next !== value) onChange(next);
     return next !== value;
@@ -81,8 +83,8 @@ function TimeInput({ value, disabled, onChange }: { value: string; disabled: boo
       onKeyDown={(e) => {
         if (e.key !== 'Enter' || composing(e)) return;
         e.preventDefault();
-        // A time just written out, or one put back, is not yet what the field holds: this Enter settles it and stops
-        // short of a cell editor's save. A time already written goes on to the save, as it did.
+        // A time just written out, or a wrong one put back, is not yet what the field holds: this Enter settles it
+        // and stops short of a cell editor's save. A time already written goes on to the save, as it did.
         if (settle()) e.stopPropagation();
       }}
       // The label round it is muted; a time that is set reads in full ink, as the date above it does.
