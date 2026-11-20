@@ -239,6 +239,12 @@ impl<'c> Read<'c> {
     fn hits(&self, query: &SearchQuery) -> Result<Vec<Hit>> {
         // TS: runtime.ts:826, no words means no rows.
         let Some(tsquery) = engine_query(&query.text) else { return Ok(Vec::new()) };
+        // TS builds/casts filter parameters only after the no-words return.
+        for (_, want) in &query.eq {
+            if let Want::Equal(value) = want {
+                crate::docs::refuse_nul(value, true)?;
+            }
+        }
         let probes = probes(&tsquery);
         if probes.is_empty() {
             return Ok(Vec::new());
@@ -716,6 +722,31 @@ mod tests {
             SearchIndex::get(Table::Messages, "search_title").unwrap_err().to_string(),
             "Search index \"search_title\" is not declared on \"messages\""
         );
+    }
+
+    #[test]
+    fn raw_nul_filters_refuse_only_when_search_has_words() {
+        let store = Store::open(&temp_db("search-nul-filter"), &[36u8; 32]).unwrap();
+        let id = store
+            .write(|w| w.insert(Table::Messages, obj(json!({"workspaceId":"w","channelId":"c","body":"alpha"}))))
+            .unwrap();
+        let log = store.ops_since(0, 10000).unwrap();
+        for value in [json!("c\u{0}"), json!(["c\u{0}"]), json!({"bad\u{0}key":"c"})] {
+            for text in ["alpha", "no_matches"] {
+                let query = in_w(text).eq("channelId", value.clone());
+                let error = store.read(|r| r.search(&query).map(|_| ())).unwrap_err();
+                assert!(error.to_string().contains("U+0000"), "{error:#}");
+            }
+            for text in ["", "!!!"] {
+                assert!(found(&store, &in_w(text).eq("channelId", value.clone())).is_empty());
+            }
+        }
+        assert!(found(&store, &in_w("alpha").eq("channelId", r"c\u0000")).is_empty());
+        assert_eq!(found(&store, &in_w("alpha").eq("channelId", "c\u{0}").eq("channelId", "c")), [id]);
+        let wrong_field = in_w("alpha").eq("channelId", "c\u{0}").eq("body", "x");
+        let error = store.read(|r| r.search(&wrong_field).map(|_| ())).unwrap_err();
+        assert!(error.to_string().contains("not one of the index's filter fields"));
+        assert_eq!(store.ops_since(0, 10000).unwrap(), log);
     }
 
     /// At most 1024 rows, and a `.filter()` after the search sees only those.

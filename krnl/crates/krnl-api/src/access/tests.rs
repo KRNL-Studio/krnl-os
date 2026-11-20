@@ -861,7 +861,7 @@ fn explicit_null_import_shape_is_not_a_workspace_grant() {
     let w = World::new("null-grant");
     let s = w.studio();
     let grant = krnl_core::new_id(Table::Grants);
-    // Same materialised shape as krnl-import's import_preserves_explicit_null_grant_shape_literal_escape_text_and_binary_nuls.
+    // Apply the malformed grant through sync to exercise materialized data. The importer checks the hosted schema.
     let shape = json!({"workspaceId":s.ws,"memberId":s.sam,"projectId":null,
         "perms":{"chat":"edit","issues":"edit","docs":"edit","boards":"edit","agents":"edit"}});
     let changes: Vec<krnl_store::Op> = shape

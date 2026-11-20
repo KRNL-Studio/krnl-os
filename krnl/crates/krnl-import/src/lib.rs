@@ -361,6 +361,8 @@ impl<'a, 'c> Run<'a, 'c> {
     }
 
     fn row(&mut self, r: Value) -> Result<()> {
+        // Hosted JSONB exports cannot contain NUL. Refuse it before classification and references.
+        krnl_store::refuse_nul(&r, true)?;
         let table = text(&r, "table")?.to_owned();
         let id = text(&r, "id")?.to_owned();
         let created = r["creationTime"].as_f64().with_context(|| format!("{table} {id} has no creation time"))?;

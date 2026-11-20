@@ -14,6 +14,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::docs::{check_key, refuse_nul, strip_nul};
 use crate::{track, Store, Write};
 
 /// The field a tombstone sets. Rows cannot have a field starting with `_`, so no change collides with it.
@@ -78,6 +79,13 @@ impl<'c> Write<'c> {
 
     /// Apply changes from another device. Returns how many changed a row here.
     pub fn apply(&self, ops: &[Op]) -> Result<usize> {
+        // Validate before staging any received change. The raw log stays as received.
+        for op in ops {
+            check_key(&op.field)?;
+            if let Some(value) = &op.value {
+                refuse_nul(value, false)?;
+            }
+        }
         let mut changed = 0;
         for op in ops {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;
@@ -173,12 +181,14 @@ impl<'c> Write<'c> {
                 }
             }
         }
-        let value = if object {
+        let mut value = if object {
             let cells = keys.into_iter().filter_map(|(key, (_, v))| Some((key.to_owned(), v?.clone()))).collect();
             Some(Value::Object(cells))
         } else {
             clearing.and_then(|(_, _, v)| v.clone())
         };
+        // Compared as set_field stores it.
+        value.iter_mut().for_each(strip_nul);
         let now = self.read_untracked(table, id)?.and_then(|mut d| d.remove(field));
         if now == value {
             return Ok(false);
@@ -187,6 +197,8 @@ impl<'c> Write<'c> {
         Ok(true)
     }
 
+    /// Set one field of a row as a change from another device has it. Its value is stored as `insert`
+    /// stores one, without U+0000; the change log keeps it as it came, so it is passed on unchanged.
     fn set_field(&self, table: Table, id: &str, field: &str, value: Option<&Value>) -> Result<()> {
         let before = self.read_untracked(table, id)?;
         if field == "_creationTime" {
@@ -200,7 +212,11 @@ impl<'c> Write<'c> {
                 None => Default::default(),
             };
             match value {
-                Some(v) => body.insert(field.to_owned(), v.clone()),
+                Some(v) => {
+                    let mut v = v.clone();
+                    strip_nul(&mut v);
+                    body.insert(field.to_owned(), v)
+                }
                 None => body.remove(field),
             };
             self.conn
