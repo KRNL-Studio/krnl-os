@@ -406,10 +406,12 @@ pub fn reserve_ceiling(w: &Write, app: &App, bytes: u64, ceiling_bytes: u64) -> 
     let now = now_ms();
     let read_here = total.as_ref().is_none_or(|t| now.saturating_sub(t.read_at) >= STORED_TOTAL_TTL_MS);
     if read_here {
+        // Files the importer kept aside are `_storage` rows on today's backend; here their sizes are
+        // in `importedFiles`, one row each, and their kept rows are not in `_storage`.
         let stored = w.conn().query_row(
             "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage)
-             + (select coalesce(sum(size), 0) from fileUploads where storage_id is null and expires_at > ?1)",
-            [now],
+             + (select coalesce(sum(size), 0) from importedFiles)",
+            [],
             |r| r.get(0),
         )?;
         *total = Some(Total { bytes: stored, read_at: now_ms() });
@@ -433,8 +435,14 @@ fn gb(bytes: u64) -> String {
 
 // TS: hub/server/blobs.ts:248
 pub fn reserve_quota(w: &Write, workspace_id: &str, bytes: u64, quota_bytes: u64, except_upload: &str) -> Result<()> {
-    // The store's single writer serialises both stored bytes and pending reservations.
-    let stored: u64 = w.conn().query_row("select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1", [workspace_id], |r| r.get(0))?;
+    // The store's single writer serialises both stored bytes and pending reservations. Kept imported
+    // files count as the workspace's `_storage` rows do on today's backend.
+    let stored: u64 = w.conn().query_row(
+        "select (select coalesce(sum(cast(doc ->> '$.size' as integer)), 0) from _storage where ix_workspaceId_t = 4 and ix_workspaceId_v = ?1)
+         + (select coalesce(sum(size), 0) from importedFiles where workspaceId = ?1)",
+        [workspace_id],
+        |r| r.get(0),
+    )?;
     let pending: u64 = w.conn().query_row(
         "select coalesce(sum(size), 0) from fileUploads where workspace_id = ?1 and storage_id is null and expires_at > ?2 and id <> ?3",
         params![workspace_id, now_ms(), except_upload], |r| r.get(0),
@@ -452,7 +460,7 @@ pub fn reserve_quota(w: &Write, workspace_id: &str, bytes: u64, quota_bytes: u64
     Ok(())
 }
 
-// TS: hub/server/blobs.ts:272
+// TS: hub/server/blobs.ts:266
 pub fn reserve_storage(
     w: &Write,
     app: &App,
@@ -564,18 +572,49 @@ fn record_new(w: &Write, f: NewFile<'_>, path: String, size: u64) -> Result<Stri
     )
 }
 
-/// TS: files.ts:113,341. Digest verification has already read one bounded chunk at a time.
-/// SQLite copies the staged blobs inside this transaction without collecting a whole file in Rust.
+/// One staged chunk of a complete upload, copied in a write of its own to the bytes of the file it
+/// becomes. That file's path is the upload's id, a random UUID as today's fileId is, so copies a finish
+/// never committed can be found and taken back.
+pub(crate) fn copy_staged_chunk(w: &Write, upload_id: &str, n: usize) -> Result<()> {
+    w.conn().execute(
+        "insert into fileChunks(id, n, bytes) select ?1, chunk_index, content from fileUploadChunks
+         where upload_id = ?1 and chunk_index = ?2 and not exists (select 1 from fileChunks where id = ?1 and n = ?2)",
+        params![upload_id, n],
+    )?;
+    Ok(())
+}
+
+/// Takes back a chunk `copy_staged_chunk` copied for a finish that did not commit, only while its
+/// session is present and unfinished. Once another finish of the same upload has committed, the chunk
+/// is that file's. Once the session is gone, `cleanup_expired_uploads` has taken back its uncommitted
+/// copies in the write that removed it, and `copy_staged_chunk` copies nothing more, as the session's
+/// staged chunks went with it.
+pub(crate) fn drop_copied_chunk(w: &Write, upload_id: &str, n: usize) -> Result<()> {
+    w.conn().execute(
+        "delete from fileChunks where id = ?1 and n = ?2
+         and exists (select 1 from fileUploads where id = ?1 and storage_id is null)",
+        params![upload_id, n],
+    )?;
+    Ok(())
+}
+
+/// TS: files.ts:113 storeNew, for a finished upload whose digest was checked and whose chunks were
+/// copied (`copy_staged_chunk`) before this write. Any chunk a failed finish of the same upload took
+/// back meanwhile is copied again here.
 pub(crate) fn store_pending(w: &Write, app: &App, f: NewFile<'_>, size: u64, limits: Limits) -> Result<String> {
     reserve_storage(w, app, f.workspace_id, size, f.upload_id, limits)?;
-    let path = new_path();
+    let path = f.upload_id.to_owned();
     if size == 0 {
         put_bytes(w, &path, &[])?;
     } else {
-        w.conn().execute(
-            "insert into fileChunks(id, n, bytes) select ?1, chunk_index, content from fileUploadChunks where upload_id = ?2",
-            params![path, f.upload_id],
-        )?;
+        let copied: u64 = w.conn().query_row("select count(*) from fileChunks where id = ?1", [&path], |r| r.get(0))?;
+        if copied < size.div_ceil(ATTACHMENT_CHUNK_BYTES as u64) {
+            w.conn().execute(
+                "insert into fileChunks(id, n, bytes) select ?1, c.chunk_index, c.content from fileUploadChunks c
+                 where c.upload_id = ?1 and not exists (select 1 from fileChunks f where f.id = ?1 and f.n = c.chunk_index)",
+                [&path],
+            )?;
+        }
     }
     record_new(w, f, path, size)
 }
@@ -1274,9 +1313,10 @@ mod tests {
         Ok(())
     }
 
-    // TS: hub/server/blobs.ts:248-279; files-r2.test.ts:152,174,217. Native reservations survive a cache refresh.
+    // TS: hub/server/blobs.ts:248-262. Unexpired sessions of the workspace count toward its quota,
+    // except the one finishing.
     #[test]
-    fn storage_pending_reservations_count_for_quota_ceiling_and_exclude_only_the_finishing_upload() {
+    fn storage_pending_reservations_count_for_quota_and_exclude_only_the_finishing_upload() {
         let test = app("pending-quota");
         let app = &test.app;
         app.store
@@ -1292,10 +1332,42 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        app.store.write(|w| reserve_ceiling(w, app, 0, 10)).unwrap();
-        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 10);
+    }
+
+    // TS: hub/server/blobs.ts:223-229,248-262. The ceiling's total is the stored files' sizes only,
+    // read again once it is 30 seconds old; sessions still open are not part of it. Files the importer
+    // kept aside count once each, toward their workspace's quota and the ceiling, as their `_storage`
+    // rows do on today's backend.
+    #[test]
+    fn storage_the_ceiling_reads_stored_and_kept_imported_files_and_the_quota_counts_kept_files_once() {
+        let test = app("imported");
+        let app = &test.app;
+        let limits = Limits { quota_bytes: 10, ceiling_bytes: 100 };
+        app.store
+            .write(|w| {
+                // A kept file as krnl-import keeps one: its row in `importedRows`, its bytes in `importedFiles`.
+                w.conn().execute(
+                    "insert into importedRows(id,tbl,created,doc,workspaceId) values('kept','_storage',1,?1,'workspace')",
+                    [r#"{"size":6,"workspaceId":"workspace"}"#],
+                )?;
+                w.conn().execute(
+                    "insert into importedFiles(id,workspaceId,contentType,size,sha256,content) values('kept','workspace','text/plain',6,'',x'010203040506')",
+                    [],
+                )?;
+                pending(w, "open", "workspace", 20, now_ms() + UPLOAD_TTL_MS)?;
+                reserve_quota(w, "workspace", 4, 30, "")?;
+                assert!(reserve_quota(w, "workspace", 5, 30, "").is_err());
+                // Another workspace's quota does not count them.
+                reserve_quota(w, "other", 10, 10, "")?;
+                Ok(())
+            })
+            .unwrap();
+        app.store.write(|w| reserve_storage(w, app, "other", 0, "", limits)).unwrap();
+        assert_eq!(app.stored_total.0.lock().unwrap().as_ref().unwrap().bytes, 6);
+        app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
+        assert_eq!(app.store.write(|w| reserve_ceiling(w, app, 1, 100)).unwrap_err().to_string(), STORAGE_FULL);
         app.stored_total.0.lock().unwrap().as_mut().unwrap().read_at = 0;
-        assert_eq!(app.store.write(|w| reserve_ceiling(w, app, 1, 10)).unwrap_err().to_string(), STORAGE_FULL);
+        app.store.write(|w| reserve_ceiling(w, app, 94, 100)).unwrap();
     }
 
     // TS: hub/server/files.test.ts:395. Prove final bytes/metadata were staged before forcing rollback.

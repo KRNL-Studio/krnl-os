@@ -422,9 +422,13 @@ pub(crate) fn purge(app: &App, now: f64) -> anyhow::Result<usize> {
     })
 }
 
-/// What today's /api/jobs runs besides the due jobs: the purge, then each periodic job, one failing
-/// never holding back the next. TS: hub/server/handler.ts:415
-fn run_periodic(app: &Arc<App>) {
+/// What today's /api/jobs runs besides the due jobs: the expired upload sessions, the purge, then
+/// each periodic job, one failing never holding back the next. TS: hub/server/handler.ts:415
+pub(crate) fn run_periodic(app: &Arc<App>) {
+    // Upload housekeeping never holds back the scheduled functions. TS: hub/server/handler.ts:419
+    if let Err(e) = app.store.write(crate::attachments::cleanup_expired_uploads) {
+        tracing::error!("[jobs] upload cleanup failed: {e:#}");
+    }
     if let Err(e) = purge(app, now_ms()) {
         tracing::error!("[jobs] purging finished jobs failed: {e:#}");
     }

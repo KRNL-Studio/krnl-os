@@ -1,12 +1,10 @@
 use super::*;
-use crate::functions::{
-    agent_limits::{self, Limit},
-    fields,
-    world::World,
-};
+use crate::functions::database_form_limits::{DEVMODE_FILE, DEVMODE_PASS};
+use crate::functions::{fields, world::World};
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Request as HttpRequest};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use bytes::Bytes;
 use krnl_core::Table;
 use krnl_store::{Doc, Store};
 use p256::{
@@ -15,12 +13,12 @@ use p256::{
     SecretKey,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use tower::ServiceExt;
 
 const APP: &str = "https://app.example.com";
 const LOCAL: &str = "http://localhost:5173";
 const NOW: f64 = 1_900_000_000_000.0;
-const WORKER: &str = "functions::devmode_http::tests::frame_restart_worker";
 
 struct Fixture {
     w: World,
@@ -28,12 +26,15 @@ struct Fixture {
     token: String,
     member: String,
     project: String,
+    /// ATLAS_DEVMODE_KEYS and ATLAS_PUBLIC_URL as the routes read them: neither is set until `configure`.
+    env: Arc<Mutex<Vec<(&'static str, String)>>>,
+    /// What the routes read as the time: NOW until a test moves it.
+    clock: Arc<Mutex<f64>>,
 }
 impl Fixture {
     fn new(name: &str) -> Self {
-        let mut w = World::new(name);
+        let w = World::new(name);
         w.app.port.set(46831).unwrap();
-        Arc::get_mut(&mut w.app).unwrap().devmode_config.frame_now = Some(NOW);
         let project = w
             .ok(&w.owner, "projects:create", json!({"workspaceId":w.ws,"name":"ResumeGuru"}))
             .as_str()
@@ -50,12 +51,35 @@ impl Fixture {
             .unwrap()
             .to_owned();
         let token = w.ok(&priya, "devmode:connect", json!({"siteId":site,"origin":APP})).as_str().unwrap().to_owned();
-        Self { w, site, token, member, project }
+        Self { w, site, token, member, project, env: Default::default(), clock: Arc::new(Mutex::new(NOW)) }
     }
-    fn configure(&mut self, keys: Option<String>, url: Option<&str>) {
-        let config = &mut Arc::get_mut(&mut self.w.app).unwrap().devmode_config;
-        config.keys = keys;
-        config.public_url = url.map(str::to_owned);
+    fn configure(&self, keys: Option<String>, url: Option<&str>) {
+        let set = [("ATLAS_DEVMODE_KEYS", keys), ("ATLAS_PUBLIC_URL", url.map(str::to_owned))];
+        *self.env.lock().unwrap() = set.into_iter().filter_map(|(name, value)| Some((name, value?))).collect();
+    }
+    fn at(&self, now: f64) {
+        *self.clock.lock().unwrap() = now;
+    }
+    /// The dev mode routes on the fixture's environment and clock.
+    fn routes(&self) -> Router {
+        let (env, clock) = (self.env.clone(), self.clock.clone());
+        super::routes(
+            Arc::new(move |name: &str| {
+                env.lock().unwrap().iter().find(|(key, _)| *key == name).map(|(_, v)| v.clone())
+            }),
+            Arc::new(move || *clock.lock().unwrap()),
+        )
+        .with_state(self.w.app.clone())
+    }
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Body,
+        ip: &str,
+        extra: &[(&str, &str)],
+    ) -> (u16, HeaderMap, String) {
+        send(self.routes(), method, path, body, ip, extra).await
     }
     fn patch(&self, table: Table, id: &str, value: Value) {
         self.w.patch(table, id, value);
@@ -72,22 +96,22 @@ impl Fixture {
             .unwrap()
     }
     async fn get(&self, path: &str) -> (u16, HeaderMap, String) {
-        request(self.w.app.clone(), "GET", path, Body::empty(), "192.0.2.7", &[]).await
+        self.request("GET", path, Body::empty(), "192.0.2.7", &[]).await
     }
     async fn frame(&self) -> (u16, HeaderMap, String) {
         self.get(&format!("/api/devmode/frame?site={}", self.site)).await
     }
     async fn call_as(&self, token: &str, origin: &str, action: &str, args: Value) -> (u16, HeaderMap, Value) {
         let body = json!({"origin":origin,"action":action,"args":args,"memberId":self.w.me,"identity":{"tokenIdentifier":self.w.owner.token_identifier}});
-        let (status, headers, text) = request(
-            self.w.app.clone(),
-            "POST",
-            "/api/devmode/call",
-            Body::from(body.to_string()),
-            "192.0.2.7",
-            &[("authorization", &format!("Bearer {token}")), ("x-krnl-member", &self.w.me)],
-        )
-        .await;
+        let (status, headers, text) = self
+            .request(
+                "POST",
+                "/api/devmode/call",
+                Body::from(body.to_string()),
+                "192.0.2.7",
+                &[("authorization", &format!("Bearer {token}")), ("x-krnl-member", &self.w.me)],
+            )
+            .await;
         (status, headers, serde_json::from_str(&text).unwrap())
     }
     async fn call(&self, action: &str, args: Value) -> (u16, HeaderMap, Value) {
@@ -137,8 +161,8 @@ impl Fixture {
     }
 }
 
-async fn request(
-    app: Arc<App>,
+async fn send(
+    routes: Router,
     method: &str,
     path: &str,
     body: Body,
@@ -153,7 +177,7 @@ async fn request(
     if !ip.is_empty() {
         request.extensions_mut().insert(ConnectInfo(format!("{ip}:51432").parse::<SocketAddr>().unwrap()));
     }
-    let response = crate::router(app).oneshot(request).await.unwrap();
+    let response = routes.oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let text = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
@@ -166,6 +190,13 @@ fn refusal(result: &(u16, HeaderMap, Value), status: u16, code: &str, message: &
     assert_eq!(result.0, status);
     assert_eq!(result.2, json!({"error":{"code":code,"message":message}}));
     assert_eq!(result.1["content-type"], "application/json");
+}
+// TS: hub/server/handler.ts:78 json and :482, the answer when no route matches.
+fn no_route((status, headers, body): (u16, HeaderMap, String)) {
+    assert_eq!(status, 404);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(body, r#"{"error":"not_found"}"#);
 }
 fn protected(headers: &HeaderMap) {
     assert_eq!(headers["cache-control"], "no-store");
@@ -229,7 +260,7 @@ async fn frame_uses_current_origins_escapes_data_and_denies_missing_or_archived_
     refusal(&f.call("hello", json!({})).await, 401, "unauthorized", "Connect dev mode again");
 }
 
-// TS: hub/convex/publicLimits.test.ts:8-51. The fixture clock controls only the frame debit, never global time.
+// TS: hub/convex/publicLimits.test.ts:8-51. The fixture clock holds still, as the TS stubs Date.now.
 #[tokio::test]
 async fn frame_budget_precedes_lookup_ignores_forwarded_headers_and_is_independent_of_forms() {
     let f = Fixture::new("dev-http-limit");
@@ -246,24 +277,16 @@ async fn frame_budget_precedes_lookup_ignores_forwarded_headers_and_is_independe
     assert_eq!(text, "Too many requests. Wait a minute and try again.");
     for spoof in ["x-forwarded-for", "x-real-ip", "forwarded", "x-vercel-forwarded-for"] {
         assert_eq!(
-            request(
-                f.w.app.clone(),
-                "GET",
-                "/api/devmode/frame",
-                Body::empty(),
-                "192.0.2.7",
-                &[(spoof, "203.0.113.8")]
-            )
-            .await
-            .0,
+            f.request("GET", "/api/devmode/frame", Body::empty(), "192.0.2.7", &[(spoof, "203.0.113.8")]).await.0,
             429
         );
     }
-    assert_eq!(request(f.w.app.clone(), "GET", "/api/devmode/frame", Body::empty(), "192.0.2.8", &[]).await.0, 404);
-    assert_eq!(f.get("/api/forms/not-a-form").await.0, 404);
+    assert_eq!(f.request("GET", "/api/devmode/frame", Body::empty(), "192.0.2.8", &[]).await.0, 404);
+    let app = || crate::router(f.w.app.clone());
+    assert_eq!(send(app(), "GET", "/api/forms/not-a-form", Body::empty(), "192.0.2.7", &[]).await.0, 404);
     assert_eq!(
-        request(
-            f.w.app.clone(),
+        send(
+            app(),
             "POST",
             "/api/forms/not-a-form",
             Body::from("{}"),
@@ -289,64 +312,39 @@ async fn frame_budget_precedes_lookup_ignores_forwarded_headers_and_is_independe
     assert!(notices.try_recv().is_err());
     // Every missing ConnectInfo request shares the unknown bucket, regardless of forwarded headers.
     for _ in 0..60 {
-        assert_eq!(request(f.w.app.clone(), "GET", "/api/devmode/frame", Body::empty(), "", &[]).await.0, 404);
+        assert_eq!(f.request("GET", "/api/devmode/frame", Body::empty(), "", &[]).await.0, 404);
     }
     assert_eq!(
-        request(f.w.app.clone(), "GET", "/api/devmode/frame", Body::empty(), "", &[("x-forwarded-for", "192.0.2.99")])
-            .await
-            .0,
+        f.request("GET", "/api/devmode/frame", Body::empty(), "", &[("x-forwarded-for", "192.0.2.99")]).await.0,
         429
     );
 }
 
+// TS: hub/convex/publicLimits.ts:13-15. devmodeFrame is kept with the other buckets, so closing and reopening
+// the profile keeps an address's spent turns, and one comes back each second after.
 #[tokio::test]
-async fn frame_restart_worker() {
-    let Some(path) = std::env::var_os("KRNL_DEVMODE_FRAME_TEST_DB") else {
-        return;
-    };
-    let mut app = App::new(Store::open(std::path::Path::new(&path), &[6; 32]).unwrap(), nobody(), None);
-    app.port.set(46831).unwrap();
-    app.devmode_config.frame_now = Some(NOW);
-    let app = Arc::new(app);
-    let status = request(
-        app.clone(),
-        "GET",
-        "/api/devmode/frame?site=nope",
-        Body::empty(),
-        "192.0.2.7",
-        &[("x-forwarded-for", "198.51.100.22")],
-    )
-    .await
-    .0;
-    assert_eq!(status, 429, "restart reset the persisted budget");
-    assert_eq!(request(app, "GET", "/api/devmode/frame?site=nope", Body::empty(), "192.0.2.8", &[]).await.0, 404);
-    println!("FRAME PROCESS REOPEN: same trusted address=429, another address=404; spoof ignored");
-}
-#[tokio::test]
-async fn frame_budget_persists_in_a_new_process_then_resumes_after_one_second() {
+async fn frame_budget_survives_closing_and_reopening_the_profile_then_refills_after_one_second() {
     let mut f = Fixture::new("dev-http-restart");
     for _ in 0..60 {
         assert_eq!(f.get("/api/devmode/frame").await.0, 404);
     }
     let path = f.w.app.store.path().to_owned();
     drop(f.w.app);
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", WORKER, "--nocapture"])
-        .env("KRNL_DEVMODE_FRAME_TEST_DB", &path)
-        .output()
-        .unwrap();
-    print!("{}", String::from_utf8_lossy(&out.stdout));
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let mut app = App::new(Store::open(&path, &[6; 32]).unwrap(), nobody(), None);
+    let app = App::new(Store::open(&path, &[6; 32]).unwrap(), nobody(), None);
     app.port.set(46831).unwrap();
-    app.devmode_config.frame_now = Some(NOW + 999.0);
     f.w.app = Arc::new(app);
+    let spoofed = [("x-forwarded-for", "198.51.100.22")];
+    assert_eq!(f.request("GET", "/api/devmode/frame?site=nope", Body::empty(), "192.0.2.7", &spoofed).await.0, 429);
+    assert_eq!(f.request("GET", "/api/devmode/frame?site=nope", Body::empty(), "192.0.2.8", &[]).await.0, 404);
+    f.at(NOW + 999.0);
     assert_eq!(f.get("/api/devmode/frame").await.0, 429);
-    Arc::get_mut(&mut f.w.app).unwrap().devmode_config.frame_now = Some(NOW + 1000.0);
+    f.at(NOW + 1000.0);
     assert_eq!(f.get("/api/devmode/frame").await.0, 404);
     assert_eq!(f.get("/api/devmode/frame").await.0, 429);
 }
 
+// TS: hub/convex/http.ts:332-342. The bearer is checked before the body is read, then the body as JSON, then its
+// shape.
 #[tokio::test]
 async fn bearer_is_checked_before_body_and_json_shape_gates_precede_dispatch() {
     let f = Fixture::new("dev-http-body");
@@ -366,7 +364,7 @@ async fn bearer_is_checked_before_body_and_json_shape_gates_precede_dispatch() {
             Err::<Bytes, std::io::Error>(std::io::Error::other("body must stay unread"))
         }));
         let (status, _, text) =
-            request(f.w.app.clone(), "POST", "/api/devmode/call", body, "192.0.2.7", &[("authorization", auth)]).await;
+            f.request("POST", "/api/devmode/call", body, "192.0.2.7", &[("authorization", auth)]).await;
         assert_eq!(status, 401);
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap(),
@@ -374,15 +372,15 @@ async fn bearer_is_checked_before_body_and_json_shape_gates_precede_dispatch() {
         );
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
-    let uppercase = request(
-        f.w.app.clone(),
-        "POST",
-        "/api/devmode/call",
-        Body::from("{"),
-        "192.0.2.7",
-        &[("authorization", "BEARER KRNL_DEV_fixture")],
-    )
-    .await;
+    let uppercase = f
+        .request(
+            "POST",
+            "/api/devmode/call",
+            Body::from("{"),
+            "192.0.2.7",
+            &[("authorization", "BEARER KRNL_DEV_fixture")],
+        )
+        .await;
     assert_eq!(uppercase.0, 400, "the source regex folds the token prefix too");
     assert_eq!(serde_json::from_str::<Value>(&uppercase.2).unwrap()["error"]["message"], "Body must be JSON");
     let auth = format!("bEaReR\t{}", f.token);
@@ -394,15 +392,9 @@ async fn bearer_is_checked_before_body_and_json_shape_gates_precede_dispatch() {
         (r#"{"origin":1,"action":"hello"}"#, "Send { origin, action, args }"),
         (r#"{"origin":"https://app.example.com","action":null}"#, "Send { origin, action, args }"),
     ] {
-        let (status, _, text) = request(
-            f.w.app.clone(),
-            "POST",
-            "/api/devmode/call",
-            Body::from(body.to_owned()),
-            "192.0.2.7",
-            &[("authorization", &auth)],
-        )
-        .await;
+        let (status, _, text) = f
+            .request("POST", "/api/devmode/call", Body::from(body.to_owned()), "192.0.2.7", &[("authorization", &auth)])
+            .await;
         assert_eq!(status, 400);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["message"], message);
     }
@@ -411,15 +403,15 @@ async fn bearer_is_checked_before_body_and_json_shape_gates_precede_dispatch() {
         if let Some(args) = args {
             body["args"] = args;
         }
-        let (status, _, text) = request(
-            f.w.app.clone(),
-            "POST",
-            "/api/devmode/call",
-            Body::from(format!("\u{feff}{}", body)),
-            "192.0.2.7",
-            &[("authorization", &auth)],
-        )
-        .await;
+        let (status, _, text) = f
+            .request(
+                "POST",
+                "/api/devmode/call",
+                Body::from(format!("\u{feff}{}", body)),
+                "192.0.2.7",
+                &[("authorization", &auth)],
+            )
+            .await;
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"result":[]}));
     }
@@ -536,10 +528,18 @@ async fn application_refusals_and_sql_failures_rollback_without_announcements_or
     assert_eq!(f.snapshot(), before);
     assert!(notices.try_recv().is_err());
     f.w.app.store.write(|w| Ok(w.conn().execute_batch("drop trigger owned_pin_failure;")?)).unwrap();
-    // A later refusal and a SQL failure both returned their devmodeFile turns.
-    for _ in 0..30 {
-        assert!(agent_limits::limit(Limit::DevmodeFile, &f.member).is_ok());
-    }
+    // The refusals and the SQL failure each rolled back their devmodeFile turn: all 30 are still there. They are
+    // spent ahead of the clock, so no turn comes back before the next pin.
+    let ahead = now_ms() + 5_000.0;
+    f.w.app
+        .store
+        .write(|w| {
+            for _ in 0..30 {
+                assert!(limit(w, &DEVMODE_FILE, &f.member, 1.0, ahead)?.is_ok());
+            }
+            Ok(())
+        })
+        .unwrap();
     let limited = f.file(json!({})).await;
     refusal(&limited, 429, "rate_limited", "Too many pins in a minute. Wait a moment.");
     assert!(limited.1["retry-after"].to_str().unwrap().parse::<u64>().unwrap() > 0);
@@ -564,14 +564,16 @@ async fn disconnect_is_idempotent_and_revokes_even_after_access_or_origin_change
     refusal(&f.call("hello", json!({})).await, 401, "unauthorized", "Connect dev mode again");
 }
 
-// TS: hub/tests/devmode-pass.test.ts:76-133,192-205,234-250. ES256 is verified against the actual public route; package interoperability is a separate saved command.
+// TS: hub/tests/devmode-pass.test.ts:76,96,173,230. ES256 is checked here against the served key set; the
+// package's own verifier checks these passes in krnl/tools/side-by-side/tests/devmodePass.test.mjs.
 #[tokio::test]
 async fn passes_have_exact_claims_unique_v4_jtis_and_rotation_uses_the_first_key() {
-    let mut f = Fixture::new("dev-http-pass");
+    let f = Fixture::new("dev-http-pass");
     let a = key("a-2026-10", 1);
     let b = key("b-2027-01", 2);
-    f.configure(Some(json!({"keys":[a.clone()]}).to_string()), Some("https://os.krnl.test/path"));
-    assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), true);
+    let raw = json!({"keys":[a.clone()]}).to_string();
+    assert!(pass::signs(Some(&raw)));
+    f.configure(Some(raw), Some("https://os.krnl.test/path"));
     let served = f.get("/.well-known/devmode-jwks.json").await;
     assert_eq!(served.0, 200);
     assert_eq!(served.1["cache-control"], "public, max-age=300");
@@ -580,7 +582,6 @@ async fn passes_have_exact_claims_unique_v4_jtis_and_rotation_uses_the_first_key
     assert_eq!(jwks["keys"][0].as_object().unwrap().len(), 7);
     assert!(jwks["keys"][0].get("d").is_none());
     assert!(!served.2.contains(a["d"].as_str().unwrap()));
-    let before = now_ms();
     let mut jtis = std::collections::HashSet::new();
     let mut first = Value::Null;
     let uuid = regex::Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$").unwrap();
@@ -603,8 +604,8 @@ async fn passes_have_exact_claims_unique_v4_jtis_and_rotation_uses_the_first_key
         ] {
             assert_eq!(claims[k], v);
         }
+        assert_eq!(claims["iat"], json!((NOW / 1000.0).floor() as i64));
         assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 300);
-        assert!((claims["iat"].as_f64().unwrap() * 1000.0 - before).abs() < 5000.0);
         assert_eq!(result["expiresAt"].as_i64().unwrap(), claims["exp"].as_i64().unwrap() * 1000);
         let jti = claims["jti"].as_str().unwrap();
         assert!(uuid.is_match(jti));
@@ -622,9 +623,6 @@ async fn passes_have_exact_claims_unique_v4_jtis_and_rotation_uses_the_first_key
     let only_b: Value = serde_json::from_str(&f.get("/.well-known/devmode-jwks.json").await.2).unwrap();
     assert!(verify(first["token"].as_str().unwrap(), &only_b).is_none());
     assert!(verify(next["token"].as_str().unwrap(), &only_b).is_some());
-    if let Some(path) = std::env::var_os("KRNL_DEVMODE_TEST_PROOF") {
-        std::fs::write(path,serde_json::to_vec(&json!({"first":first,"next":next,"a":jwks,"both":both,"b":only_b,"member":f.member,"site":f.site,"issuer":"https://os.krnl.test","audience":APP})).unwrap()).unwrap();
-    }
     f.configure(Some(a.to_string()), None);
     let fallback = f.call("pass", json!({})).await;
     assert_eq!(
@@ -633,13 +631,13 @@ async fn passes_have_exact_claims_unique_v4_jtis_and_rotation_uses_the_first_key
     );
 }
 
-// TS: hub/tests/devmode-pass.test.ts:135-190,192-233. Source ordering: current authority and budget, committed lastUsedAt, then keys/issuer.
+// TS: hub/tests/devmode-pass.test.ts:122,129,159,173,189; convex/http.ts:346-356. Current authority and budget,
+// committed lastUsedAt, then keys and issuer.
 #[tokio::test]
 async fn pass_refusals_precede_key_checks_and_committed_access_is_not_rolled_back_by_signing_failure() {
-    let mut f = Fixture::new("dev-http-pass-order");
+    let f = Fixture::new("dev-http-pass-order");
     let mut notices = f.w.app.hub.subscribe();
     assert_eq!(f.get("/.well-known/devmode-jwks.json").await.2, "{\"keys\":[]}");
-    assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), false);
     refusal(&f.call("pass", json!({})).await, 503, "not_configured", "This KRNL OS does not issue dev mode passes yet");
     assert!(f.connection().contains_key("lastUsedAt"));
     assert!(notices.try_recv().is_ok());
@@ -664,17 +662,24 @@ async fn pass_refusals_precede_key_checks_and_committed_access_is_not_rolled_bac
     assert_eq!(keys.2, "{\"error\":\"Dev mode keys are not set up correctly\"}");
     f.configure(Some(key("a", 1).to_string()), Some("not a URL"));
     refusal(&f.call("pass", json!({})).await, 500, "server_error", "Something went wrong on the server");
-    // Exhaust the remaining source member turns without slow HTTP/crypto refills; invalid keys must not win.
-    while agent_limits::limit(Limit::DevmodePass, &f.member).is_ok() {}
+    // Spend the member's remaining turns ahead of the clock, so none comes back; unusable keys must not win.
+    let ahead = now_ms() + 5_000.0;
+    f.w.app
+        .store
+        .write(|w| {
+            while limit(w, &DEVMODE_PASS, &f.member, 1.0, ahead)?.is_ok() {}
+            Ok(())
+        })
+        .unwrap();
     let limited = f.call("pass", json!({})).await;
     refusal(&limited, 429, "rate_limited", "Too many passes in a minute. Wait a moment.");
     assert!(limited.1["retry-after"].to_str().unwrap().parse::<u64>().unwrap() > 0);
 }
 
-// TS: hub/tests/devmode-pass.test.ts:147-178. The pass path rechecks folder/origin/site/member state on every request.
+// TS: hub/tests/devmode-pass.test.ts:129. The pass path rechecks folder/origin/site/member state on every request.
 #[tokio::test]
 async fn passes_stop_when_current_site_folder_origin_member_or_connection_changes() {
-    let mut f = Fixture::new("dev-http-pass-access");
+    let f = Fixture::new("dev-http-pass-access");
     f.configure(Some(key("a", 1).to_string()), None);
     assert_eq!(f.call("pass", json!({})).await.0, 200);
     let folder = f.w.ok(&f.w.owner, "folders:create", json!({"projectId":f.project,"name":"Private"}));
@@ -700,10 +705,10 @@ async fn passes_stop_when_current_site_folder_origin_member_or_connection_change
     refusal(&f.call("pass", json!({})).await, 401, "unauthorized", "Connect dev mode again");
 }
 
-// TS: hub/tests/devmode-pass.test.ts:208-233; existing parser tests cover first-point validation and container forms.
+// TS: hub/tests/devmode-pass.test.ts:189,213; existing parser tests cover first-point validation and container forms.
 #[tokio::test]
 async fn unusable_key_sets_never_publish_private_fields_and_signing_shares_the_same_configuration() {
-    let mut f = Fixture::new("dev-http-bad-keys");
+    let f = Fixture::new("dev-http-bad-keys");
     let a = key("fixture-private-key-name", 1);
     let b = key("b", 2);
     for bad in [
@@ -714,59 +719,72 @@ async fn unusable_key_sets_never_publish_private_fields_and_signing_shares_the_s
         json!({"keys":[a.clone(),a.clone()]}).to_string(),
         json!({"keys":[{"kty":"EC","crv":"P-256","x":a["x"],"y":a["y"],"d":a["d"]}]}).to_string(),
     ] {
+        assert!(!pass::signs(Some(&bad)));
         f.configure(Some(bad), None);
-        assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), false);
         let r = f.get("/.well-known/devmode-jwks.json").await;
         assert_eq!(r.0, 503);
         assert_eq!(r.1["cache-control"], "no-store");
         assert!(!r.2.contains(a["d"].as_str().unwrap()));
         refusal(&f.call("pass", json!({})).await, 500, "server_error", "Something went wrong on the server");
     }
+    assert!(!pass::signs(None));
+    assert!(!pass::signs(Some("")));
+    assert!(pass::signs(Some(&b.to_string())));
+    // The query reads the process's ATLAS_DEVMODE_KEYS, as the routes do.
+    let process = std::env::var("ATLAS_DEVMODE_KEYS").ok();
+    assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), pass::signs(process.as_deref()));
     f.configure(Some(b.to_string()), None);
-    assert_eq!(f.w.ok(&f.w.owner, "devmode:signing", json!({})), true);
     let r = f.get("/.well-known/devmode-jwks.json").await;
     let public: Value = serde_json::from_str(&r.2).unwrap();
     assert_eq!(public["keys"][0]["kid"], "b");
     assert!(!r.2.contains(b["d"].as_str().unwrap()));
 }
 
+// TS: hub/server/handler.ts:247,261-263,468,482; the Host and person checks are this core's own. Every trailing
+// slash is dropped before routing, HEAD never reaches a route, the body is read whole, and any other method or
+// path is no route.
 #[tokio::test]
 async fn native_host_person_head_body_and_method_boundaries_remain_in_force() {
     let f = Fixture::new("dev-http-boundary");
+    let app = || crate::router(f.w.app.clone());
     let req =
         HttpRequest::builder().uri("/api/devmode/frame").header("host", "evil.example").body(Body::empty()).unwrap();
-    assert_eq!(crate::router(f.w.app.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
-    for path in ["/api/devmode/frame", "/api/devmode/call"] {
-        assert_eq!(request(f.w.app.clone(), "HEAD", path, Body::empty(), "192.0.2.7", &[]).await.0, 405);
+    assert_eq!(app().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    for path in ["/api/devmode/frame", "/api/devmode/call", "/.well-known/devmode-jwks.json"] {
+        let (status, headers, body) = send(app(), "HEAD", path, Body::empty(), "192.0.2.7", &[]).await;
+        assert_eq!(status, 405, "{path}");
+        assert_eq!(headers["allow"], "GET, POST, PUT, DELETE, OPTIONS");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert!(body.is_empty());
         #[cfg(not(feature = "test-identities"))]
-        assert_eq!(
-            request(f.w.app.clone(), "GET", path, Body::empty(), "192.0.2.7", &[("x-krnl-person", "priya")]).await.0,
-            400
-        );
+        assert_eq!(send(app(), "GET", path, Body::empty(), "192.0.2.7", &[("x-krnl-person", "priya")]).await.0, 400);
     }
     let oversized = vec![b'x'; 2 * 1024 * 1024 + 1];
-    assert_eq!(
-        request(f.w.app.clone(), "POST", "/api/devmode/call", Body::from(oversized.clone()), "192.0.2.7", &[]).await.0,
-        401
-    );
-    assert_eq!(
-        request(
-            f.w.app.clone(),
-            "POST",
-            "/api/devmode/call",
-            Body::from(oversized),
-            "192.0.2.7",
-            &[("authorization", &format!("Bearer {}", f.token))]
-        )
-        .await
-        .0,
-        413
-    );
-    for (method, path) in
-        [("POST", "/api/devmode/frame"), ("GET", "/api/devmode/call"), ("POST", "/.well-known/devmode-jwks.json")]
-    {
-        assert_eq!(request(f.w.app.clone(), method, path, Body::empty(), "192.0.2.7", &[]).await.0, 404);
+    let unsigned = send(app(), "POST", "/api/devmode/call", Body::from(oversized.clone()), "192.0.2.7", &[]).await;
+    assert_eq!(unsigned.0, 401);
+    let bearer = format!("Bearer {}", f.token);
+    let (status, _, text) =
+        send(app(), "POST", "/api/devmode/call", Body::from(oversized), "192.0.2.7", &[("authorization", &bearer)])
+            .await;
+    assert_eq!(status, 400);
+    assert_eq!(text, r#"{"error":{"code":"bad_request","message":"Body must be JSON"}}"#);
+    for (method, path) in [
+        ("POST", "/api/devmode/frame"),
+        ("GET", "/api/devmode/call"),
+        ("POST", "/.well-known/devmode-jwks.json"),
+        ("GET", "/api/devmode"),
+        ("GET", "/api/devmode/"),
+        ("GET", "/api/devmode/frame/extra"),
+        ("GET", "/.well-known/devmode-jwks.json/extra"),
+    ] {
+        no_route(send(app(), method, path, Body::empty(), "192.0.2.7", &[]).await);
     }
     assert_eq!(f.get("/.well-known/devmode-jwks.json/").await.0, 200);
+    assert_eq!(f.get("/.well-known/devmode-jwks.json//").await.0, 200);
     assert_eq!(f.get(&format!("/api/devmode/frame/?site={}", f.site)).await.0, 200);
+    let body = json!({"origin":APP,"action":"pins","args":{}}).to_string();
+    let (status, _, text) =
+        f.request("POST", "/api/devmode/call//", Body::from(body), "192.0.2.7", &[("authorization", &bearer)]).await;
+    assert_eq!(status, 200);
+    assert_eq!(text, r#"{"result":[]}"#);
 }

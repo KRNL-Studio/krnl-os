@@ -22,5 +22,5 @@ pub(super) fn github_no_repository(
     let none = bool(a, "no_repository")?
         .ok_or_else(|| AppError::app("bad_request", "no_repository is required: true or false"))?;
     set_no_repository_for(ctx, w, str_of(&project, "_id"), none, Some(me))?;
-    Ok(plain(json!({ "project": project["name"], "noRepository": none })))
+    Ok(plain(json!({ "project": project.get("name"), "noRepository": none })))
 }

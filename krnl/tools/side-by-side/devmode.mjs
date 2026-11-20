@@ -1,13 +1,16 @@
 /* Dev mode sites on a project of their own, the approval popup's calls, and the three agent actions.
    Every kept step is the owner's (or the guest's room entry) with valid arguments on a live parent.
-   Left out, and covered by the Rust tests in krnl-api's functions/devmode/tests.rs instead:
-   - a connect that succeeds, which answers a fresh secret token;
-   - signing, which says whether ATLAS_DEVMODE_KEYS is set: the verify skill's backend sets a test key,
-     and the core run here has none;
-   - the frame's calls (frameSite, frameRead, framePass, frameWrite) and so pins and screenshots, whose
-     routes are not mounted in the core yet.
+   Then the frame's HTTP routes (convex/http.ts:292-385) as far as they go without a connected browser:
+   the frame for a site that is none, the call's refusals before and after its bearer is checked, a
+   token that is none, and the paths and methods no route takes, each with the headers that come with it.
+   Left out, and covered by the Rust tests in krnl-api's functions/devmode/tests.rs and
+   devmode_http/tests.rs instead:
+   - a connect that succeeds, which answers a fresh secret token, and so the frame of a real site and
+     every call a connected browser makes (pins, screenshots, passes);
+   - signing and the key set at /.well-known/devmode-jwks.json, which depend on ATLAS_DEVMODE_KEYS: the
+     verify skill's backend sets a test key, and the core run here has none.
    The setup's projects and issue are only read; the guest joins with a code for this project alone. */
-import { agent, by, m, mayFail, missing, NO_FOLDER, NO_ISSUE, NO_PROJECT, q, signIn } from './lib.mjs';
+import { agent, by, http, m, mayFail, missing, NO_FOLDER, NO_ISSUE, NO_PROJECT, q, signIn } from './lib.mjs';
 const BOT = 'Devmode Bot';
 const APP = 'https://devmode.example.com';
 const NO_SITE = missing(10190);
@@ -15,6 +18,20 @@ const VIEW = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agent
 const call = (action, args) => agent(action, (s) => ({ key: s.devmodeKey, agent: BOT, args: args(s) }));
 const save = (extra) => m('devmode:saveSite', (s) => ({ projectId: s.devmodeProject, name: 'App', origins: [APP], ...extra }));
 const guest = (s) => by('dvg', s);
+/** What the frame and the call say about themselves (convex/http.ts:296 and :26), and what a path no route
+ *  takes answers with (hub/server/handler.ts:78). The site-wide headers today's dev server adds to the call
+ *  are not compared: the core does not send them. */
+const FRAME = ['content-type', 'cache-control', 'content-security-policy', 'referrer-policy', 'x-content-type-options', 'permissions-policy', 'strict-transport-security', 'retry-after'];
+const CALL = ['content-type', 'cache-control', 'retry-after'];
+const NO_ROUTE = ['content-type', 'cache-control', 'allow'];
+const route = (fn, url, { method = 'GET', headers, body, compare } = {}) =>
+  http(fn, () => ({ url, method, ...(headers ? { headers } : {}), ...(body === undefined ? {} : { body }), compare }));
+const frame = (url) => route('http:devmodeFrame', url, { compare: FRAME });
+/** A call as the frame makes it, with `auth` as its authorization (none when null). */
+const devCall = (auth, body, url = '/api/devmode/call') =>
+  route('http:devmodeCall', url, { method: 'POST', headers: { 'content-type': 'application/json', ...(auth ? { authorization: auth } : {}) }, body, compare: CALL });
+const asks = (action) => JSON.stringify({ origin: APP, action, args: {} });
+const NO_TOKEN = 'Bearer krnl_dev_side-by-side-token-that-is-none';
 export default [
   q('devmode:issuePins', (s) => ({ issueId: s.i1 })),
   q('devmode:issuePins', () => ({ issueId: NO_ISSUE })),
@@ -67,4 +84,28 @@ export default [
   q('devmode:connectInfo', (s) => ({ siteId: s.devmodeSite, origin: APP })),
   m('devmode:connect', (s) => ({ siteId: s.devmodeSite, origin: APP })),
   m('devmode:saveSite', (s) => ({ projectId: s.devmodeProject, siteId: s.devmodeSite, name: 'Archived', origins: ['https://new-devmode.example.com'] })),
+
+  // The frame for a site that is none, or none named, the trailing slash dropped.
+  frame(`/api/devmode/frame?site=${NO_SITE}`),
+  frame('/api/devmode/frame'),
+  frame('/api/devmode/frame/?site=nonsense'),
+  // The call: the bearer is checked before the body is read, then the body, then the token.
+  devCall(null, asks('hello')),
+  devCall('Basic krnl_dev_abc', asks('hello')),
+  devCall('Bearer krnl_dev_', asks('hello')),
+  devCall('Bearer krnl_dev_a b', asks('hello')),
+  devCall(NO_TOKEN, '{'),
+  devCall(NO_TOKEN, 'null'),
+  devCall(NO_TOKEN, JSON.stringify({ origin: APP })),
+  ...['hello', 'pins', 'pass', 'file', 'upload', 'launch', 'disconnect'].map((action) => devCall(NO_TOKEN, asks(action))),
+  devCall(null, asks('hello'), '/api/devmode/call//'),
+  // No route: another method on each path, a path under /api/devmode that is none, and HEAD.
+  route('http:devmodeFrame', '/api/devmode/frame', { method: 'POST', compare: NO_ROUTE }),
+  route('http:devmodeCall', '/api/devmode/call', { compare: NO_ROUTE }),
+  route('http:devmodeJwks', '/.well-known/devmode-jwks.json', { method: 'POST', compare: NO_ROUTE }),
+  route('http:devmodeCall', '/api/devmode', { compare: NO_ROUTE }),
+  route('http:devmodeCall', '/api/devmode/x', { compare: NO_ROUTE }),
+  ...['/api/devmode/frame', '/api/devmode/call', '/.well-known/devmode-jwks.json'].map((url) =>
+    route('http:devmodeCall', url, { method: 'HEAD', compare: NO_ROUTE }),
+  ),
 ];

@@ -1,6 +1,7 @@
 use super::*;
 use crate::functions::agent_api::tests::{Studio, World};
 use crate::functions::agent_dispatch::Reply;
+use crate::functions::knowledge::{AFTER_EXPORT_LIVE, AFTER_IMPORT_MEMBER};
 use crate::functions::{fields, now_ms, prosemirror};
 use crate::rpc::Identity;
 
@@ -133,7 +134,7 @@ fn public_rich_create_append_replace_and_restore_use_current_live_guards() {
     assert_eq!(row["updatedBy"], f.w.member(&f.s, AGENT));
 }
 
-// TS: hub/convex/knowledgeTransport.test.ts:163, first-use and heartbeat control.
+// TS: hub/convex/knowledgeTransport.test.ts:163-175, first-use, heartbeat and notice control.
 #[test]
 fn first_read_initialises_once_and_repeated_reads_do_not_touch_the_key() {
     let f = Fx::new("read-heartbeat");
@@ -141,18 +142,22 @@ fn first_read_initialises_once_and_repeated_reads_do_not_touch_the_key() {
     let nobody = prosemirror::nobody();
     let action = ActionCtx::new(&f.w.app, Some(&nobody));
     super::super::docs_node::seed(&action, json!({ "docId": id, "markdown": "Existing" })).unwrap();
+    // Whether any notice since `notices` was made names the key or member tables.
+    let touched = |mut notices: tokio::sync::broadcast::Receiver<crate::live::Notice>| {
+        std::iter::from_fn(|| notices.try_recv().ok())
+            .any(|n| n.payload["tables"].as_array().is_some_and(|t| t.iter().any(|t| t == "apiKeys" || t == "members")))
+    };
     assert!(f.w.first(Table::Members, &[("name", json!(AGENT))]).is_none());
+    let notices = f.w.app.hub.subscribe();
     assert_eq!(f.read(&id)["markdown"], "Existing\n");
+    assert!(touched(notices), "the first read makes the member");
     let member = f.w.first(Table::Members, &[("name", json!(AGENT))]).unwrap();
     f.w.patch(Table::ApiKeys, &f.key_id, json!({ "lastUsedAt": 0 }));
-    let mut notices = f.w.app.hub.subscribe();
+    let notices = f.w.app.hub.subscribe();
     assert_eq!(f.read(&id)["markdown"], "Existing\n");
     assert_eq!(f.w.first(Table::ApiKeys, &[("tokenHash", json!(f.key))]).unwrap()["lastUsedAt"], 0);
     assert_eq!(f.w.first(Table::Members, &[("name", json!(AGENT))]).unwrap(), member);
-    while let Ok(notice) = notices.try_recv() {
-        let tables = notice.payload["tables"].as_array().cloned().unwrap_or_default();
-        assert!(!tables.contains(&json!("apiKeys")) && !tables.contains(&json!("members")), "{tables:?}");
-    }
+    assert!(!touched(notices));
 }
 
 // TS: hub/convex/knowledgeTransport.test.ts:177, all its assertions. The doc_write and doc_restore after the
@@ -965,13 +970,6 @@ fn paginated_exports_include_active_and_archived_live_pm_pages_and_folder_scope(
     assert_eq!(f.collect(json!({ "project": other_project }), 20).len(), 1);
 }
 
-type ExportLiveHook = Box<dyn FnOnce(&ActionCtx) -> AppResult<()>>;
-type ImportMemberHook = Box<dyn FnOnce(&Ctx, &Write, &Doc) -> AppResult<()>>;
-thread_local! {
-    pub(super) static AFTER_EXPORT_LIVE: std::cell::RefCell<Option<ExportLiveHook>> = const { std::cell::RefCell::new(None) };
-    pub(super) static AFTER_IMPORT_MEMBER: std::cell::RefCell<Option<ImportMemberHook>> = const { std::cell::RefCell::new(None) };
-}
-
 // TS: hub/convex/knowledgeTransport.test.ts:440, every limit/default/clamp assertion.
 #[test]
 fn export_page_limits_default_to_one_and_clamp_large_integers_to_ten() {
@@ -1482,6 +1480,7 @@ async fn download_bytes(f: &Fx, url: &str) -> (axum::http::StatusCode, Vec<u8>) 
     (status, axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
 }
 
+// TS: hub/convex/knowledgeTransport.ts:397-406 fileInfo and :375, its one caller. No TS test calls it alone.
 #[tokio::test]
 async fn private_file_info_signs_actual_device_and_run_context_and_downloads_reauthorise() {
     use axum::http::StatusCode;
@@ -1555,7 +1554,10 @@ async fn private_file_info_signs_actual_device_and_run_context_and_downloads_rea
         Table::McpTokens,
         json!({ "grantId": grant, "tokenHash": "revoked-grant", "kind": "access", "expiresAt": now_ms() + 60_000.0 }),
     );
-    error(info(&f.key, AGENT, Some("revoked-grant"), &id), "forbidden", REVOKED_CONNECTION);
+    // fileInfo takes only the caller's arguments (knowledgeTransport.ts:399), so a revoked grant is not
+    // refused here. The file's own link carries the grant, and reading through it is refused.
+    let granted = info(&f.key, AGENT, Some("revoked-grant"), &id).unwrap();
+    assert_eq!(download_bytes(&f, granted["url"].as_str().unwrap()).await.0, StatusCode::FORBIDDEN);
     let path = url.path().strip_prefix("/api/storage/").unwrap();
     let grant_url = crate::storage::public_url(
         &f.w.app,

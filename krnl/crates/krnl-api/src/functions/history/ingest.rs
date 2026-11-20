@@ -8,15 +8,33 @@ use serde_json::{json, Value};
 
 use super::{
     bad_request, cut, index, number, owner, plain, project_of, scrub, session_by, sync_node, take_count, walk_own, Cut,
-    Nested,
+    V,
 };
 use crate::functions::args::optional;
 use crate::functions::js::js_number;
 use crate::functions::{fields, str_of};
 
-/// Where `sessions: v.array(sessionIn)` nests objects: each session, and each of its messages.
-pub(crate) const SESSIONS: &[(&str, Nested)] =
-    &[("sessions", Nested::Each(&Nested::Object(&[("messages", Nested::Each(&Nested::Object(&[])))])))];
+/// `role`. TS: history.ts:25
+const ROLE: V = V::Union(&[V::Literal("user"), V::Literal("assistant")]);
+
+/// A session's messages. TS: history.ts:38
+pub(crate) const MESSAGES: V =
+    V::Array(&V::Object(&[("role", false, ROLE), ("at", false, V::Number), ("text", false, V::String)]));
+
+/// `sessionIn`. TS: history.ts:27-39
+pub(super) const SESSION_IN: V = V::Object(&[
+    ("source", false, V::String),
+    ("id", false, V::String),
+    ("parent", true, V::String),
+    ("automated", true, V::Boolean),
+    ("title", true, V::String),
+    ("project", true, V::String),
+    ("cwd", true, V::String),
+    ("branch", true, V::String),
+    ("startedAt", false, V::Number),
+    ("from", false, V::Number),
+    ("messages", false, MESSAGES),
+]);
 
 /// Largest message, in UTF-8 bytes. TS: history.ts:23
 const TEXT_MAX: usize = 1024 * 1024;

@@ -1,7 +1,7 @@
 /* github.ts:410-423 and agentApi.ts:2567-2574 only. Owned project/device keys; no GitHub
    connection, credentials, feed work or kept-row activation. The full forProject projection
    depends on backend configuration, so Rust HTTP controls assert its flag separately.
-   One-letter actor aliases fit the runner's default 19-letter prefix. Run/kept/rollback
+   One-letter actor aliases fit the runner's default 11-letter prefix. Run/kept/rollback
    controls use the Rust tests, not fabricated outputs or global normalisation. */
 import { agent, by, m, NO_PROJECT, q, signIn } from './lib.mjs';
 
@@ -36,6 +36,8 @@ export default [
   by('g', m('keys:create', (s) => ({ workspaceId: s.ws, label: 'Github member device' }), 'gmMemberKey')),
   call((s) => ({ project: s.gmProject, no_repository: false }), 'gmAdmin', 'gmMemberKey'),
   m('members:setRole', (s) => ({ memberId: s.gmMember, role: 'member' })),
+  call((s) => ({ project: s.gmProject, no_repository: true }), undefined, 'gmMemberKey'),
+  m('keys:revoke', (s) => ({ keyId: s.gmMemberKey.id })),
   call((s) => ({ project: s.gmProject, no_repository: true }), undefined, 'gmMemberKey'),
   signIn('o'),
   by('o', flag(true)),

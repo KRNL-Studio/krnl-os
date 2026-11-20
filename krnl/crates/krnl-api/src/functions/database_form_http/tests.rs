@@ -1,22 +1,28 @@
 use super::*;
 use crate::functions::database_form_limits::{held, FORM_DAILY, FORM_IP, FORM_TOTAL, FORM_TRAPPED};
-use crate::functions::form_turnstile::{Failure, Settings, TestProvider};
+use crate::functions::form_turnstile::{verdict_of, Failure};
 use crate::functions::{fields, world::World};
 use crate::router;
 use axum::body::{to_bytes, Body};
 use axum::extract::ConnectInfo;
 use axum::http::HeaderMap;
 use axum::http::Request;
+use axum::Router;
 use krnl_core::Table;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
+
+/// What Siteverify answers a fixture, given the secret and the proof.
+type Provider = Arc<dyn Fn(&str, &str) -> Result<(u16, Vec<u8>), Failure> + Send + Sync>;
 
 struct Fixture {
     w: World,
     db: String,
     form: String,
     token: String,
+    /// The form routes with Turnstile's keys set and Siteverify answered by a provider, once `configure`d.
+    turnstile: Option<Router>,
 }
 
 fn fixture(name: &str) -> Fixture {
@@ -41,7 +47,7 @@ fn fixture(name: &str) -> Fixture {
         .to_owned();
     w.ok(&w.owner, "databaseForms:publish", json!({"databaseId":db,"formId":form,"enabled":true}));
     let token = w.ok(&w.owner, "databaseForms:list", json!({"databaseId":db}))[0]["token"].as_str().unwrap().to_owned();
-    Fixture { w, db, form, token }
+    Fixture { w, db, form, token, turnstile: None }
 }
 
 impl Fixture {
@@ -59,10 +65,14 @@ impl Fixture {
     fn inbox(&self) -> Vec<Value> {
         self.w.ok(&self.w.owner, "inbox:list", json!({"workspaceId":self.w.ws})).as_array().unwrap().clone()
     }
-    fn configure(&mut self, site: &str, secret: &str, provider: Option<TestProvider>) {
-        let app = Arc::get_mut(&mut self.w.app).unwrap();
-        app.form_turnstile = Settings::configured(site.into(), secret.into());
-        app.form_turnstile.provider = provider;
+    fn configure(&mut self, site: &str, secret: &str, provider: Provider) {
+        let vars = [("TURNSTILE_SITE_KEY", site.to_owned()), ("TURNSTILE_SECRET_KEY", secret.to_owned())];
+        let env = move |name: &str| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+        let check = move |secret: String, proof: String| {
+            let provider = provider.clone();
+            async move { verdict_of(provider(&secret, &proof)) }
+        };
+        self.turnstile = Some(routes(env, check).with_state(self.w.app.clone()));
     }
     async fn request(
         &self,
@@ -73,7 +83,8 @@ impl Fixture {
         ip: &str,
         extra: &[(&str, &str)],
     ) -> (u16, HeaderMap, String) {
-        request(self.w.app.clone(), method, path, kind, body, ip, extra).await
+        let routes = self.turnstile.clone().unwrap_or_else(|| router(self.w.app.clone()));
+        send(routes, method, path, kind, body, ip, extra).await
     }
     async fn post(&self, values: Value, ip: &str) -> (u16, HeaderMap, String) {
         self.request(
@@ -98,8 +109,8 @@ impl Fixture {
     }
 }
 
-async fn request(
-    app: Arc<App>,
+async fn send(
+    routes: Router,
     method: &str,
     path: &str,
     kind: &str,
@@ -116,7 +127,7 @@ async fn request(
     if !ip.is_empty() {
         request.extensions_mut().insert(ConnectInfo(format!("{ip}:51432").parse::<SocketAddr>().unwrap()));
     }
-    let response = router(app).oneshot(request).await.unwrap();
+    let response = routes.oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
@@ -124,6 +135,13 @@ async fn request(
 }
 fn good(title: &str) -> Value {
     json!({"title":title,"email":"ok@example.com"})
+}
+// TS: hub/server/handler.ts:78 json and :482, the answer when no route matches.
+fn assert_no_route((status, headers, body): (u16, HeaderMap, String)) {
+    assert_eq!(status, 404);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(body, r#"{"error":"not_found"}"#);
 }
 fn assert_html_headers(h: &HeaderMap, check: bool) {
     assert_eq!(h["content-type"], "text/html; charset=utf-8");
@@ -192,15 +210,16 @@ async fn public_page_saves_attributed_rows_and_announces_committed_writes() {
     assert_eq!(notice.event, "changed");
 }
 
-// TS: hub/convex/databaseForms.test.ts:333,425. Current publication and publisher access, raw last path component.
+// TS: hub/convex/databaseForms.test.ts:333,425; hub/server/handler.ts:247,261,482. Current publication and publisher
+// access, raw last path component, trailing slashes dropped before routing.
 #[tokio::test]
 async fn current_links_raw_tokens_and_native_method_host_person_boundaries() {
     let f = fixture("form-http-boundaries");
     let path = format!("/api/forms/{}", f.token);
     assert_eq!(f.get(&format!("/api/forms/nested/{}?ignored=yes", f.token), "192.0.2.1").await.0, 200);
+    assert_eq!(f.get(&format!("{path}/"), "192.0.2.1").await.0, 200);
+    assert_eq!(f.get(&format!("{path}//"), "192.0.2.1").await.0, 200);
     for bad in [
-        "/api/forms/".into(),
-        format!("{path}/"),
         format!("/api/forms/%{}{}", &format!("{:02X}", f.token.as_bytes()[0]), &f.token[1..]),
         "/api/forms/nope".into(),
     ] {
@@ -209,10 +228,18 @@ async fn current_links_raw_tokens_and_native_method_host_person_boundaries() {
         assert_html_headers(&headers, false);
         assert!(body.contains("Form unavailable · KRNL OS"));
     }
-    for method in ["PUT", "PATCH", "DELETE", "OPTIONS"] {
-        assert_eq!(f.request(method, &path, "", Body::empty(), "192.0.2.1", &[]).await.0, 404);
+    for bare in ["/api/forms", "/api/forms/", "/api/forms//"] {
+        assert_no_route(f.get(bare, "192.0.2.1").await);
+        assert_no_route(f.request("POST", bare, "application/json", Body::from("{}"), "192.0.2.1", &[]).await);
     }
-    assert_eq!(f.request("HEAD", &path, "", Body::empty(), "192.0.2.1", &[]).await.0, 405);
+    for method in ["PUT", "PATCH", "DELETE", "OPTIONS"] {
+        assert_no_route(f.request(method, &path, "", Body::empty(), "192.0.2.1", &[]).await);
+    }
+    let (status, headers, body) = f.request("HEAD", &path, "", Body::empty(), "192.0.2.1", &[]).await;
+    assert_eq!(status, 405);
+    assert_eq!(headers["allow"], "GET, POST, PUT, DELETE, OPTIONS");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(body.is_empty());
     let bad_host = Request::builder().uri(&path).header("host", "evil.example").body(Body::empty()).unwrap();
     assert_eq!(router(f.w.app.clone()).oneshot(bad_host).await.unwrap().status(), 403);
     #[cfg(not(feature = "test-identities"))]
@@ -291,8 +318,15 @@ async fn streaming_size_fatal_utf8_and_body_shapes_are_visible_errors() {
         assert!(html.contains("could not read your submission"));
         assert!(!html.contains("We will be in touch."));
     }
-    for kind in ["text/plain", "Application/JSON", "application/json ", ""] {
-        assert_eq!(f.request("POST", &path, kind, Body::from("{}"), "192.0.2.1", &[]).await.0, 400);
+    // TS: hub/convex/databaseFormHttp.ts:56 compares the header's first part exactly, after Headers has trimmed the
+    // value's ends.
+    for kind in ["text/plain", "Application/JSON", "application/json ;charset=utf-8", ""] {
+        assert_eq!(f.request("POST", &path, kind, Body::from("{}"), "192.0.2.1", &[]).await.0, 400, "{kind:?}");
+    }
+    for kind in [" application/json ", "application/json\t"] {
+        let (status, _, html) = f.request("POST", &path, kind, Body::from("{}"), "192.0.2.1", &[]).await;
+        assert_eq!(status, 422, "{kind:?}");
+        assert!(html.contains("Please answer this question."));
     }
     let mut large = good("Exactly at limit");
     large["ignored"] = json!("x".repeat(FORM_BODY_LIMIT - large.to_string().len() - 13));
@@ -387,6 +421,17 @@ async fn retry_keeps_escaped_answers_current_options_and_all_widgets() {
     assert_eq!(own["__proto__"], json!(["one", "two"]));
     assert_eq!(own["constructor"], "own");
     assert_eq!(own["toString"], "own");
+    // TS: hub/convex/databaseFormHttp.ts:58 `new URLSearchParams(text)` drops one leading "?", and only one.
+    let leading = read_values(
+        Request::builder()
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("??title=Kept&email=ok"))
+            .unwrap(),
+    )
+    .await
+    .ok()
+    .unwrap();
+    assert_eq!(Value::Object(leading), json!({"?title":"Kept","email":"ok"}));
     answers["email"] = json!("ok@example.com");
     answers["phone"] = json!("+1 202 555 0123");
     answers["number"] = json!(100);
@@ -415,10 +460,10 @@ async fn trap_is_the_only_silent_success_and_has_its_own_budget() {
     f.configure(
         "site",
         "secret",
-        Some(Arc::new(move |_, _| {
+        Arc::new(move |_, _| {
             watched.fetch_add(1, Ordering::SeqCst);
             panic!("trap asked for proof")
-        })),
+        }),
     );
     for value in [json!("bot"), Value::Null, json!(false), json!([])] {
         let mut input = good("Bot");
@@ -464,13 +509,7 @@ async fn full_attempt_and_failed_save_keep_answers_and_rollback_daily_budget() {
     f.w.app
         .store
         .write(|w| {
-            super::super::database_form_limits::limit(
-                w,
-                &FORM_IP,
-                &caller_key(Some("192.0.2.3")),
-                10.0,
-                now_ms() + 5_000.0,
-            )?;
+            assert!(limit(w, &FORM_IP, &caller_key(Some("192.0.2.3")), 10.0, now_ms() + 5_000.0)?.is_ok());
             Ok(())
         })
         .unwrap();
@@ -500,7 +539,7 @@ async fn configured_proof_missing_pass_failed_and_unavailable_preserve_source_or
     f.configure(
         " site-key-for-test ",
         " secret-for-test ",
-        Some(Arc::new(move |secret, proof| {
+        Arc::new(move |secret, proof| {
             watched.fetch_add(1, Ordering::SeqCst);
             assert_eq!(secret, "secret-for-test");
             Ok(match proof {
@@ -513,7 +552,7 @@ async fn configured_proof_missing_pass_failed_and_unavailable_preserve_source_or
                 "timeout" => return Err(Failure::Timeout),
                 _ => return Err(Failure::Unreadable),
             })
-        })),
+        }),
     );
     let (status, headers, html) = f.get(&format!("/api/forms/{}", f.token), "192.0.2.1").await;
     assert_eq!(status, 200);
@@ -554,13 +593,7 @@ async fn configured_proof_missing_pass_failed_and_unavailable_preserve_source_or
     f.w.app
         .store
         .write(|w| {
-            super::super::database_form_limits::limit(
-                w,
-                &FORM_IP,
-                &caller_key(Some("192.0.2.3")),
-                10.0,
-                now_ms() + 5_000.0,
-            )?;
+            assert!(limit(w, &FORM_IP, &caller_key(Some("192.0.2.3")), 10.0, now_ms() + 5_000.0)?.is_ok());
             Ok(())
         })
         .unwrap();
@@ -575,7 +608,7 @@ async fn configured_proof_missing_pass_failed_and_unavailable_preserve_source_or
 async fn incomplete_settings_take_no_answers_or_body_bytes() {
     for (site, secret) in [("site", ""), ("", "secret")] {
         let mut f = fixture("form-http-half");
-        f.configure(site, secret, Some(Arc::new(|_, _| panic!("incomplete setup verified proof"))));
+        f.configure(site, secret, Arc::new(|_, _| panic!("incomplete setup verified proof")));
         let path = format!("/api/forms/{}", f.token);
         for method in ["GET", "POST"] {
             let (body, polls, _) = probe(good("Unread").to_string().into_bytes());
@@ -589,7 +622,7 @@ async fn incomplete_settings_take_no_answers_or_body_bytes() {
     }
 }
 
-// TS: hub/convex/databaseForms.test.ts:307; databaseFormHttp.ts:136,170,199. Revocation after read, at body or proof, never redirects or saves.
+// TS: hub/convex/databaseForms.test.ts:307; databaseFormHttp.ts:139,163,173,207. Revocation after read, at body or proof, never redirects or saves.
 #[tokio::test]
 async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
     let f = fixture("form-http-revoke-body");
@@ -621,7 +654,7 @@ async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
     f.configure(
         "site",
         "secret",
-        Some(Arc::new(move |_, _| {
+        Arc::new(move |_, _| {
             captured
                 .lock()
                 .unwrap()
@@ -633,7 +666,7 @@ async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
                 .write(|w| w.patch(Table::DatabaseForms, &form, fields(json!({"enabled":false}))))
                 .unwrap();
             Ok((200, br#"{"success":true}"#.to_vec()))
-        })),
+        }),
     );
     *hook.lock().unwrap() = Some(Arc::downgrade(&f.w.app));
     let mut values = good("Late proof");
@@ -647,7 +680,7 @@ async fn late_revocation_at_body_and_after_fixture_proof_is_not_success() {
     assert!(f.bucket(&FORM_IP, &caller_key(Some("192.0.2.1"))).is_some());
 }
 
-// TS: hub/convex/publicLimits.ts:14, databaseFormHttp.ts:108. Limit before form lookup; only socket addresses count.
+// TS: hub/convex/publicLimits.ts:14, databaseFormHttp.ts:109. Limit before form lookup; only socket addresses count.
 #[tokio::test]
 async fn page_turn_is_private_address_scoped_and_precedes_lookup() {
     let f = fixture("form-http-page-limit");
@@ -716,63 +749,49 @@ async fn page_turn_is_private_address_scoped_and_precedes_lookup() {
     );
 }
 
+// TS: hub/convex/publicLimits.ts:13-14. formPage is kept with the other buckets, so closing and reopening the
+// profile keeps an exhausted address exhausted.
 #[tokio::test]
-async fn page_restart_process_worker() {
-    let Some(path) = std::env::var_os("KRNL_FORM_PAGE_TEST_DB") else {
-        return;
+async fn page_limit_survives_closing_and_reopening_the_profile() {
+    let dir =
+        std::env::temp_dir().join(format!("krnl-form-page-reopen-{}-{}", std::process::id(), rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let open = || {
+        let store = krnl_store::Store::open(&dir.join("profile.db"), &[62; 32]).unwrap();
+        let nobody =
+            crate::Identity { token_identifier: "fixture|nobody".into(), name: "Fixture".into(), email: String::new() };
+        let app = Arc::new(App::new(store, nobody, None));
+        app.port.set(46831).unwrap();
+        app
     };
-    let store = krnl_store::Store::open(std::path::Path::new(&path), &[62; 32]).unwrap();
-    let app = Arc::new(App::new(
-        store,
-        crate::Identity { token_identifier: "fixture|nobody".into(), name: "Fixture".into(), email: String::new() },
-        None,
-    ));
-    app.port.set(46831).unwrap();
     let key = caller_key(Some("192.0.2.10"));
-    if std::env::var("KRNL_FORM_PAGE_TEST_STAGE").unwrap() == "take" {
-        app.store
-            .write(|w| {
-                for _ in 0..60 {
-                    assert!(form_page(w, &key, now_ms() + 5_000.0)?.0);
-                }
-                assert!(!form_page(w, &key, now_ms() + 5_000.0)?.0);
-                Ok(())
-            })
-            .unwrap();
-    }
+    let app = open();
+    app.store
+        .write(|w| {
+            for _ in 0..60 {
+                assert!(limit(w, &FORM_PAGE, &key, 1.0, now_ms() + 5_000.0)?.is_ok());
+            }
+            assert!(limit(w, &FORM_PAGE, &key, 1.0, now_ms() + 5_000.0)?.is_err());
+            Ok(())
+        })
+        .unwrap();
+    drop(app);
+    let app = open();
     let (status, headers, _) =
-        request(app.clone(), "GET", "/api/forms/nope", "", Body::empty(), "192.0.2.10", &[]).await;
+        send(router(app.clone()), "GET", "/api/forms/nope", "", Body::empty(), "192.0.2.10", &[]).await;
     assert_eq!(status, 429);
     assert!(headers.contains_key("retry-after"));
-    assert_eq!(request(app.clone(), "GET", "/api/forms/nope", "", Body::empty(), "192.0.2.11", &[]).await.0, 404);
+    assert_eq!(send(router(app.clone()), "GET", "/api/forms/nope", "", Body::empty(), "192.0.2.11", &[]).await.0, 404);
     assert_eq!(
         app.store.read(|r| Ok(r.conn().query_row("select count(*) from ops", [], |r| r.get::<_, i64>(0))?)).unwrap(),
         0
     );
-    println!(
-        "FORM PAGE process {}: persisted address exhausted, other address 404, ops=0",
-        std::env::var("KRNL_FORM_PAGE_TEST_STAGE").unwrap()
-    );
-}
-
-#[test]
-fn page_limit_survives_an_actual_process_restart() {
-    let dir =
-        std::env::temp_dir().join(format!("krnl-form-page-process-{}-{}", std::process::id(), rand::random::<u64>()));
-    std::fs::create_dir(&dir).unwrap();
-    for stage in ["take", "reopen"] {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "functions::database_form_http::tests::page_restart_process_worker", "--nocapture"])
-            .env("KRNL_FORM_PAGE_TEST_DB", dir.join("profile.db"))
-            .env("KRNL_FORM_PAGE_TEST_STAGE", stage)
-            .output()
-            .unwrap();
-        print!("{}", String::from_utf8_lossy(&out.stdout));
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    }
+    drop(app);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// TS: hub/convex/databaseForms.test.ts:569; databaseFormHttp.ts:204-215. A save that fails keeps the answers,
+// spends the attempt but not the day, and announces nothing.
 #[tokio::test]
 async fn a_write_failure_after_debit_rolls_back_domain_rows_not_the_attempt() {
     let f = fixture("form-http-transaction");

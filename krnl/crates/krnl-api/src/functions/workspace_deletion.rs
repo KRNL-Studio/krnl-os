@@ -6,10 +6,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg};
-use super::delete_forever::{kept_link, links_of};
 use super::js::{js_number, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::purge::{purge, Options, Root, RootKind};
+use super::what_changed::links_of;
+use super::whats_true::first_link_in;
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{deletion_day, require_member, require_user, take, viewer_for};
 use crate::rpc::Ctx;
@@ -61,8 +62,7 @@ fn tell_owners(w: &Write, ws: &Doc, actor: &Doc, title: String, preview: String)
 // TS: hub/convex/workspaceDeletion.ts:67-72. The workspace's first docs link names its project, or
 // "each project" once that project has gone. A kept row that is not JSON is an error, as whats_true.rs's is.
 fn docs_link(r: &Read, workspace_id: &str) -> AppResult<Option<String>> {
-    let Some(raw) = kept_link(r, workspace_id, None)? else { return Ok(None) };
-    let link: Value = serde_json::from_str(&raw).map_err(anyhow::Error::from)?;
+    let Some(link) = first_link_in(r, workspace_id)? else { return Ok(None) };
     let project =
         match link.get("projectId").and_then(Value::as_str).filter(|id| krnl_core::id::is_id_of(id, Table::Projects)) {
             Some(id) => r.get(Table::Projects, id)?,

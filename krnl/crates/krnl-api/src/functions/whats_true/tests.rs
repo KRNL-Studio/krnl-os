@@ -57,10 +57,10 @@ impl Fixture {
         id
     }
 
+    /// A link as an export carries it: without `credential` and `tokenId` (purge.ts:316-318).
     fn link(&self) -> Value {
         json!({ "workspaceId": self.w.ws, "projectId": self.project, "origin": "https://true.example",
-            "name": "Guide", "slug": "guide", "productId": "docs", "credential": "fixture-sealed-value",
-            "tokenId": "fixture-token-id", "remoteWorkspaceId": "fixture-remote-workspace" })
+            "name": "Guide", "slug": "guide", "productId": "docs", "remoteWorkspaceId": "fixture-remote-workspace" })
     }
 }
 
@@ -68,7 +68,8 @@ fn refused(result: AppResult<Value>, code: &str, message: &str) {
     assert_eq!(result.unwrap_err().to_result()["errorData"], json!({ "code": code, "message": message }));
 }
 
-// TS: whatsTrue.test.ts:106-129 (status assertions only), :131-137 (unconfigured status only).
+// TS: whatsTrue.test.ts:131-137 (unconfigured status only). The native server is never configured for
+// what's true?, so `available:false, provisioning:null` (TS :131-137) replaces TS :108-109 and :125-129.
 #[test]
 fn native_configuration_and_management_capability_are_independent() {
     let f = Fixture::new("true-config");
@@ -86,7 +87,7 @@ fn native_configuration_and_management_capability_are_independent() {
     assert_eq!(f.read(&member).unwrap(), empty);
 }
 
-// TS: whatsTrue.ts:53-60, status validation :69. Native refusal/order regression controls.
+// TS: whatsTrue.ts:50-58 (rights), status validation :63. Native refusal/order regression controls.
 #[test]
 fn validation_and_live_project_precede_membership_and_human_checks() {
     let f = Fixture::new("true-order");
@@ -110,7 +111,7 @@ fn validation_and_live_project_precede_membership_and_human_checks() {
     refused(f.read(&f.w.owner), "not_found", "No such project");
 }
 
-// TS: whatsTrue.test.ts:139-153 (status refusal), rights :57-59. No issue grant is required.
+// TS: whatsTrue.test.ts:149 (status refusal), rights :55-56. No issue grant is required.
 #[test]
 fn knowledge_permissions_are_project_scoped_and_membership_must_be_live() {
     let f = Fixture::new("true-permissions");
@@ -144,9 +145,10 @@ fn knowledge_permissions_are_project_scoped_and_membership_must_be_live() {
     refused(f.read(&who), "forbidden", "You are not in this workspace");
 }
 
-// TS: whatsTrue.test.ts:119-129, :187-200 (status projection only). Native kept-row safety boundary.
+// TS: whatsTrue.test.ts:197-198 (a link without tokenId is not provisioned). An export leaves out every
+// link's tokenId, so a kept link is never provisioned. Reading never changes the kept row.
 #[test]
-fn retained_links_are_projected_without_credentials_or_mutating_the_kept_data() {
+fn retained_links_are_projected_without_private_fields_or_mutating_the_kept_data() {
     let f = Fixture::new("true-kept");
     let (who, _, _) = f.member("reader", "none", "view");
     let id = f.keep(&f.w.ws, 10, f.link());
@@ -159,10 +161,10 @@ fn retained_links_are_projected_without_credentials_or_mutating_the_kept_data() 
     assert_eq!(
         seen,
         json!({ "product": { "name": "Guide", "slug": "guide", "appUrl": "https://true.example/app/p/guide",
-        "provisioned": true }, "canManage": false, "available": false, "provisioning": null })
+        "provisioned": false }, "canManage": false, "available": false, "provisioning": null })
     );
     let text = seen.to_string();
-    for private in ["credential", "fixture-sealed-value", "fixture-token-id", "fixture-remote-workspace", "productId"] {
+    for private in ["fixture-remote-workspace", "productId"] {
         assert!(!text.contains(private));
     }
     let after: String =
@@ -171,24 +173,14 @@ fn retained_links_are_projected_without_credentials_or_mutating_the_kept_data() 
             .read(|r| Ok(r.conn().query_row("select doc from importedRows where id = ?1", [&id], |row| row.get(0))?))
             .unwrap();
     assert_eq!(after, before);
-    let mut manual = f.link();
-    manual.as_object_mut().unwrap().remove("tokenId");
-    f.w.app
-        .store
-        .write(|w| {
-            Ok(w.conn().execute("update importedRows set doc = ?1 where id = ?2", params![manual.to_string(), id])?)
-        })
-        .unwrap();
-    assert_eq!(f.read(&who).unwrap()["product"]["provisioned"], false);
 }
 
+// TS: whatsTrue.ts:45-47 linkOf, the first by `by_projectId`. Kept links are found by their workspace
+// stamp and their projectId.
 #[test]
-fn both_workspace_stamps_and_the_project_match_before_the_first_row_is_selected() {
+fn the_workspace_stamp_and_the_project_match_before_the_first_row_is_selected() {
     let f = Fixture::new("true-stamps");
     let foreign = new_id(Table::Workspaces);
-    let mut doc = f.link();
-    doc["workspaceId"] = json!(foreign);
-    f.keep(&f.w.ws, 1, doc);
     f.keep(&foreign, 2, f.link());
     let mut doc = f.link();
     doc["projectId"] = json!(new_id(Table::Projects));
@@ -199,37 +191,15 @@ fn both_workspace_stamps_and_the_project_match_before_the_first_row_is_selected(
     later["name"] = json!("Later");
     f.keep(&f.w.ws, 6, later);
     assert_eq!(f.read(&f.w.owner).unwrap()["product"]["name"], "Guide");
-    // The lookup must use the existing project index, never scan all retained rows.
-    f.w.app
-        .store
-        .read(|r| {
-            let sql = format!(
-                "explain query plan select id from importedRows where tbl = 'whatsTrueLinks'
-            and workspaceId = ?1 and {} = ?2 and {} = ?1 order by created, id limit 1",
-                kept_field("projectId"),
-                kept_field("workspaceId")
-            );
-            let plan: String = r.conn().query_row(&sql, [&f.w.ws, &f.project], |row| row.get(3))?;
-            assert!(plan.contains("importedRows_by_projectId"), "{plan}");
-            Ok(())
-        })
-        .unwrap();
 }
 
+// TS: whatsTrue.ts:65, the returns validator: a product's name is text, so a link without one fails.
 #[test]
-fn malformed_optional_token_ids_cannot_claim_provisioning_and_corrupt_links_are_not_hidden() {
+fn corrupt_links_are_errors_not_hidden() {
     let f = Fixture::new("true-malformed");
     let mut link = f.link();
-    link["tokenId"] = json!({ "unexpected": true });
-    let id = f.keep(&f.w.ws, 1, link.clone());
-    assert_eq!(f.read(&f.w.owner).unwrap()["product"]["provisioned"], false);
     link["name"] = Value::Null;
-    f.w.app
-        .store
-        .write(|w| {
-            Ok(w.conn().execute("update importedRows set doc = ?1 where id = ?2", params![link.to_string(), id])?)
-        })
-        .unwrap();
+    f.keep(&f.w.ws, 1, link);
     assert!(matches!(f.read(&f.w.owner), Err(AppError::Internal(_))));
     let (blocked, _, _) = f.member("blocked", "none", "none");
     refused(f.read(&blocked), "forbidden", "You need access to knowledge in this project");

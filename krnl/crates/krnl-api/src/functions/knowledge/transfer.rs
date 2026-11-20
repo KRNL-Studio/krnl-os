@@ -27,6 +27,18 @@ fn bad(message: &str) -> AppError {
     AppError::app("bad_request", message)
 }
 
+// A test can act between an export's live read and its metadata read, or between an import's caller
+// check and its write, as a concurrent caller can.
+#[cfg(test)]
+type ExportLiveHook = Box<dyn FnOnce(&ActionCtx) -> AppResult<()>>;
+#[cfg(test)]
+type ImportMemberHook = Box<dyn FnOnce(&Ctx, &Write, &Doc) -> AppResult<()>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_EXPORT_LIVE: std::cell::RefCell<Option<ExportLiveHook>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_IMPORT_MEMBER: std::cell::RefCell<Option<ImportMemberHook>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The page's details as an export carries them: every outgoing link the page may hold, not the
 /// panel's first hundred. TS: knowledge.ts:1011 exportMetadata
 fn export_metadata(ctx: &Ctx, r: &Read, doc_id: &str, caller: &KnowledgeCaller) -> AppResult<Value> {
@@ -69,7 +81,9 @@ fn export_for_caller(ctx: &ActionCtx, doc_id: &str, caller: &KnowledgeCaller) ->
     }
     let live = read_document(ctx, a)?;
     #[cfg(test)]
-    super::super::knowledge_transport::after_export_live(ctx)?;
+    if let Some(hook) = AFTER_EXPORT_LIVE.with(|h| h.borrow_mut().take()) {
+        hook(ctx)?;
+    }
     let metadata = ctx.query(|c, r| export_metadata(c, r, doc_id, caller))?;
     let mut doc = live["doc"].clone();
     doc["markdown"] = live["markdown"].clone();
@@ -208,7 +222,9 @@ fn import_commit(ctx: &Ctx, w: &Write, a: &ImportArgs, content: &str, caller: &K
     import_valid(a)?;
     let me = member_for(ctx, w, &a.workspace_id, caller, Some(w))?;
     #[cfg(test)]
-    super::super::knowledge_transport::after_import_member(ctx, w, &me)?;
+    if let Some(hook) = AFTER_IMPORT_MEMBER.with(|h| h.borrow_mut().take()) {
+        hook(ctx, w, &me)?;
+    }
     let ws = str_of(&me, "workspaceId").to_owned();
     let range = Index::get(Table::Docs, "by_workspaceId_and_sourceId")?
         .eq("workspaceId", ws.as_str())
@@ -344,7 +360,7 @@ fn import_for_caller(ctx: &ActionCtx, a: ImportArgs, caller: &KnowledgeCaller) -
     ctx.mutation(|c, w| import_commit(c, w, &a, &content, caller))
 }
 
-/// TS: hub/convex/knowledge.ts:1221 importDocumentFor.
+/// TS: hub/convex/knowledge.ts:1220 importDocumentFor.
 pub(crate) fn import_document_for(
     ctx: &ActionCtx,
     me: &Doc,

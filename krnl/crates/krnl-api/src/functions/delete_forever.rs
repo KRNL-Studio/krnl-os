@@ -11,8 +11,7 @@
 
 use krnl_core::access::Visible;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::rusqlite::OptionalExtension;
-use krnl_store::{kept_field, Doc, Read, Write};
+use krnl_store::{Doc, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -25,6 +24,7 @@ use super::issues::leave_family;
 use super::js::{js_number, js_number_text, js_trim, truthy};
 use super::many::{each_once, MANY_MAX};
 use super::purge::{census, purge_within, Census, Options, Root, RootKind, CENSUS_ROWS, PURGE_BATCH};
+use super::what_changed::links_of;
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
     access, assert_can_at, decider_for, is_admin, require_member, seen_member, visible_project_ids, Decision, Feature,
@@ -218,35 +218,11 @@ pub(super) fn stalled(r: &Read, job: Option<&Value>) -> AppResult<bool> {
     Ok(!matches!(state, Some("pending" | "inProgress")))
 }
 
-/// A project's what changed? links: none, one saved before a project could hold several, or a list.
-/// TS: whatChanged.ts:74 linksOf
-pub(super) fn links_of(project: &Doc) -> Vec<Value> {
-    match project.get("whatChanged") {
-        None => Vec::new(),
-        Some(Value::Array(links)) => links.clone(),
-        Some(link) => vec![link.clone()],
-    }
-}
-
-/// The first what's true? link kept aside in a workspace, as stored text: of one project there, as `linkOf`
-/// takes the first by `by_projectId` (TS: whatsTrue.ts:45 linkOf), or of any project, as a workspace's deletion
-/// takes the first by `by_workspaceId` (TS: workspaceDeletion.ts:67). The core has no `whatsTrueLinks` table
-/// yet, but an export carries those rows (without their credential) and krnl-import keeps them aside, so an
-/// imported project's link is there; the workspace's stamp says whose it is. Decided: such a project or
-/// workspace stays refused until what's true? is ported with its unlink, which revokes the token (tracked).
-pub(super) fn kept_link(r: &Read, workspace_id: &str, project_id: Option<&str>) -> AppResult<Option<String>> {
-    let sql = |project: &str| {
-        format!("select doc from importedRows where tbl = 'whatsTrueLinks' and workspaceId = ?1 {project} order by created, id limit 1")
-    };
-    let found = match project_id {
-        Some(project) => {
-            r.conn().query_row(&sql(&format!("and {} = ?2", kept_field("projectId"))), [workspace_id, project], |row| {
-                row.get(0)
-            })
-        }
-        None => r.conn().query_row(&sql(""), [workspace_id], |row| row.get(0)),
-    };
-    Ok(found.optional().map_err(anyhow::Error::from)?)
+/// The project's what's true? link (TS: whatsTrue.ts:45 linkOf), from the rows krnl-import kept aside.
+/// Decided: such a project stays refused until what's true? is ported with its unlink, which revokes the
+/// token (tracked).
+fn link_of(r: &Read, project: &Doc) -> AppResult<Option<Doc>> {
+    super::whats_true::link_of(r, str_of(project, "workspaceId"), id_of(project))
 }
 
 /// Until when a change GitHub sent may still be on its way to what changed?. TS: lib/releaseFeeds.ts:23
@@ -319,7 +295,7 @@ fn right_to(ctx: &Ctx, r: &Read, me: &Doc, t: &Target, item: &Item) -> AppResult
                 "An Enable releases did not finish, and what changed? may still hold a token for it. KRNL OS is revoking it: try again later.",
             ));
         }
-        if kept_link(r, str_of(project, "workspaceId"), Some(id_of(project)))?.is_some() {
+        if link_of(r, project)?.is_some() {
             return Err(fail(
                 "bad_request",
                 "Unlink the project’s docs first, on its Docs page, so the token is revoked",

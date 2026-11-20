@@ -1,5 +1,5 @@
-//! Actual native router regressions for files.ts attachments. The baseline-only 404 probe is
-//! retained with its passing log in the unit's HDD evidence directory. No Mac runtime claim.
+//! The attachment routes (hub/server/files.ts:281-355) through the app's router, as files.test.ts
+//! drives handleAttachment.
 use crate::functions::world::World;
 use crate::{App, Identity};
 use axum::body::{to_bytes, Body};
@@ -104,8 +104,7 @@ fn reopen(mut w: World, identity: Identity) -> World {
     w
 }
 fn count(app: &Arc<App>, table: &str) -> u64 {
-    assert!(["ops", "_storage", "docMedia", "fileChunks", "fileUploads", "fileUploadChunks", "fileUploadUsers"]
-        .contains(&table));
+    assert!(["ops", "_storage", "docMedia", "fileChunks", "fileUploads", "fileUploadChunks"].contains(&table));
     app.store.read(|r| Ok(r.conn().query_row(&format!("select count(*) from {table}"), [], |r| r.get(0))?)).unwrap()
 }
 // TS: hub/server/files.test.ts:347,369; hub/server/handler.test.ts:81.
@@ -405,7 +404,8 @@ async fn folder_member_document_and_upload_owner_access_is_current() {
     }
 }
 
-// TS: hub/server/files.test.ts:302. Cleanup is owned by start, not chunk or finish; persists on reopen.
+// TS: hub/server/files.test.ts:302-311. Chunk and finish requests leave expired sessions; the next start
+// clears them, at most 100 at a time (files.ts:216,292). Sessions survive a reopen.
 #[tokio::test]
 async fn unfinished_expired_and_reopened_sessions_have_no_public_bytes_and_cleanup_is_bounded() {
     let mut w = World::new("attachment-expiry");
@@ -425,7 +425,10 @@ async fn unfinished_expired_and_reopened_sessions_have_no_public_bytes_and_clean
     assert_eq!(count(&w.app, "fileUploadChunks"), 1);
     assert_eq!(send(&app, "POST", "/api/attachments/start", None, None, b"{}").await.status, 401);
     assert_eq!(count(&w.app, "fileUploads"), 1);
-    assert_eq!(send(&app, "POST", "/api/attachments/start", Some(&app.token), None, b"{").await.status, 400);
+    assert_eq!(
+        send(&app, "POST", "/api/attachments/start", Some(&app.token), None, b"{").await.error(),
+        (400, "Invalid upload request".into())
+    );
     assert_eq!(count(&w.app, "fileUploads"), 0);
     assert_eq!(count(&w.app, "fileUploadChunks"), 0);
     w.app.store.write(|tx| {
@@ -484,7 +487,46 @@ async fn pending_reservations_compete_with_board_uploads_and_concurrent_starts()
     assert_eq!(finish(&w.app, &s).await.status, 200);
 }
 
-// TS: hub/server/files.test.ts:395. Actual finish stages a file before attach_file's association cap.
+// TS: hub/server/files-r2.test.ts:152,174 for a workspace moved in from today's app: the files the
+// importer kept aside count once, toward its quota and the ceiling, as their `_storage` rows do there.
+#[tokio::test]
+async fn kept_imported_files_count_once_toward_the_quota_and_the_ceiling() {
+    // A kept file as krnl-import keeps one: its row in `importedRows`, its bytes in `importedFiles`. Its
+    // size stands for bytes the test does not write.
+    let keep = |w: &World, workspace: &str, size: u64| {
+        w.app
+            .store
+            .write(|tx| {
+                let doc = json!({"size":size,"workspaceId":workspace}).to_string();
+                tx.conn().execute("insert into importedRows(id,tbl,created,doc,workspaceId) values('kept','_storage',1,?1,?2)", params![doc, workspace])?;
+                tx.conn().execute("insert into importedFiles(id,workspaceId,contentType,size,sha256,content) values('kept',?1,'image/png',?2,'',x'00')", params![workspace, size])?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    let w = World::new("attachment-imported-quota");
+    let d = doc(&w);
+    keep(&w, &w.ws, crate::storage::WORKSPACE_QUOTA_BYTES - 100);
+    let s = start(&w.app, &d, &[1; 60]).await;
+    assert_eq!(
+        start_request(&w.app, &start_body(&d, &[2; 41])).await.error(),
+        (413, "This workspace has used its 5 GB of file storage. Delete some files to upload more.".into())
+    );
+    assert_eq!(chunk(&w.app, &s, 0, &[1; 60]).await.status, 200);
+    assert_eq!(finish(&w.app, &s).await.status, 200);
+    assert_eq!(start_request(&w.app, &start_body(&d, &[3; 40])).await.status, 200);
+
+    let w = World::new("attachment-imported-ceiling");
+    let d = doc(&w);
+    keep(&w, "foreign", crate::storage::STORAGE_CEILING_BYTES - 71);
+    let s = start(&w.app, &d, &[0; 71]).await;
+    assert_eq!(start_request(&w.app, &start_body(&d, b"x")).await.error(), (507, crate::storage::STORAGE_FULL.into()));
+    assert_eq!(chunk(&w.app, &s, 0, &[0; 71]).await.status, 200);
+    assert_eq!(finish(&w.app, &s).await.status, 200);
+}
+
+// TS: hub/server/files.test.ts:394-402, through a finish: attach_file's association cap refuses after
+// the bytes are copied, and nothing of the file is left; the staged chunks stay for a retry.
 #[tokio::test]
 async fn failed_finish_rolls_back_bytes_metadata_claims_and_ops_but_keeps_staging_for_retry() {
     let w = World::new("attachment-rollback");
@@ -517,6 +559,84 @@ async fn failed_finish_rolls_back_bytes_metadata_claims_and_ops_but_keeps_stagin
     assert_eq!(finish(&w.app, &s).await.status, 200);
     assert_eq!(count(&w.app, "fileChunks"), 1);
     assert_eq!(count(&w.app, "_storage"), 1);
+}
+
+// TS: hub/server/files.ts:339-351, where one transaction holds a finish. Here its bytes are copied
+// one chunk per write before the write that commits them: what a finish that stopped part-way leaves
+// is used by the next one, or taken back with its session when it expires, and never the bytes of a
+// file that did commit.
+#[tokio::test]
+async fn a_finish_copies_before_it_commits_and_what_a_stopped_one_left_is_reused_or_taken_back() {
+    let w = World::new("attachment-finish-copies");
+    let d = doc(&w);
+    let bytes: Vec<u8> = (0..2 * CHUNK + 5).map(|i| (i % 251) as u8).collect();
+    let sent = |s: Value, bytes: Vec<u8>| {
+        let app = w.app.clone();
+        async move {
+            for (n, part) in bytes.chunks(CHUNK).enumerate() {
+                assert_eq!(chunk(&app, &s, n, part).await.status, 200);
+            }
+            s
+        }
+    };
+    let copy = |s: &Value, n: usize| {
+        let id = s["uploadId"].as_str().unwrap();
+        w.app.store.write(|tx| crate::storage::copy_staged_chunk(tx, id, n)).unwrap()
+    };
+    // A finish that stopped after copying two of the three chunks: no file yet, and the next finish
+    // copies the third and commits.
+    let s = sent(start(&w.app, &d, &bytes).await, bytes.clone()).await;
+    copy(&s, 0);
+    copy(&s, 1);
+    assert_eq!((count(&w.app, "fileChunks"), count(&w.app, "_storage")), (2, 0));
+    let file = finish(&w.app, &s).await.json();
+    assert_eq!(count(&w.app, "fileChunks"), 3);
+    assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.body, bytes);
+
+    // Two finishes of one session at once commit one file, and both answer with it.
+    let other: Vec<u8> = bytes.iter().map(|b| b ^ 0x5a).collect();
+    let s = sent(start(&w.app, &d, &other).await, other.clone()).await;
+    let (one, two) = tokio::join!(finish(&w.app, &s), finish(&w.app, &s));
+    assert_eq!((one.status, two.status), (200, 200));
+    assert_eq!(one.json()["storageId"], two.json()["storageId"]);
+    assert_eq!((count(&w.app, "_storage"), count(&w.app, "docMedia"), count(&w.app, "fileChunks")), (2, 2, 6));
+    assert_eq!(send(&w.app, "GET", one.json()["url"].as_str().unwrap(), None, None, b"").await.body, other);
+
+    // A session whose stopped finish copied a chunk expires: the next start takes the copy back with
+    // it, and leaves the bytes of the sessions that finished.
+    let s = sent(start(&w.app, &d, &bytes).await, bytes.clone()).await;
+    copy(&s, 0);
+    assert_eq!(count(&w.app, "fileChunks"), 7);
+    w.app.store.write(|tx| Ok(tx.conn().execute("update fileUploads set expires_at=0", [])?)).unwrap();
+    start(&w.app, &d, b"").await;
+    assert_eq!((count(&w.app, "fileUploads"), count(&w.app, "fileChunks")), (1, 6));
+    assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.body, bytes);
+}
+
+// A finish that fails after another finish of its session committed and the expired session was
+// swept (files.ts:216 sweeps finished sessions too) takes back none of the committed file's bytes.
+#[tokio::test]
+async fn a_finish_that_fails_after_its_committed_session_is_swept_keeps_the_file_bytes() {
+    let w = World::new("attachment-swept-finish");
+    let d = doc(&w);
+    let bytes: Vec<u8> = (0..2 * CHUNK + 5).map(|i| (i % 251) as u8).collect();
+    let s = start(&w.app, &d, &bytes).await;
+    for (n, part) in bytes.chunks(CHUNK).enumerate() {
+        assert_eq!(chunk(&w.app, &s, n, part).await.status, 200);
+    }
+    let file = finish(&w.app, &s).await.json();
+    let id = s["uploadId"].as_str().unwrap();
+    for n in 0..3 {
+        w.app.store.write(|tx| crate::storage::copy_staged_chunk(tx, id, n)).unwrap();
+    }
+    w.app.store.write(|tx| Ok(tx.conn().execute("update fileUploads set expires_at=0", [])?)).unwrap();
+    w.app.store.write(super::cleanup_expired_uploads).unwrap();
+    assert_eq!(count(&w.app, "fileUploads"), 0);
+    for n in 0..3 {
+        w.app.store.write(|tx| crate::storage::drop_copied_chunk(tx, id, n)).unwrap();
+    }
+    assert_eq!(count(&w.app, "fileChunks"), 3);
+    assert_eq!(send(&w.app, "GET", file["url"].as_str().unwrap(), None, None, b"").await.body, bytes);
 }
 
 // TS: hub/server/files.test.ts:410 (device/run credential checks), through the actual byte routes.
@@ -598,9 +718,11 @@ async fn run_uploads_keep_the_current_starter_seal_and_refuse_chat_runs() {
     }
 }
 
-// Existing native prerequisite, deliberately not replaced with a caller-picked OAuth origin.
+// TS: hub/server/files.test.ts:431 lets an MCP connection's write grant start an upload. The core
+// has no public MCP address yet, so mcpResource is unported (KOB-325) and any atlas_mcp_ token fails
+// the start with 500, leaving nothing behind.
 #[tokio::test]
-async fn a_stored_mcp_connection_still_refuses_without_the_native_mcp_resource_helper() {
+async fn an_mcp_connection_cannot_upload_until_mcp_resource_is_ported() {
     let w = World::new("attachment-mcp-resource");
     let d = doc(&w);
     let raw = "atlas_mcp_attachment_access";

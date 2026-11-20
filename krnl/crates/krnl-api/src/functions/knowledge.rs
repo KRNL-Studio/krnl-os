@@ -22,6 +22,8 @@ pub(crate) use page::{page_for, PageArgs};
 pub(crate) mod search;
 mod transfer;
 pub(crate) use transfer::{export_page_for, import_document_for, ImportArgs};
+#[cfg(test)]
+pub(crate) use transfer::{AFTER_EXPORT_LIVE, AFTER_IMPORT_MEMBER};
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};

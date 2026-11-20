@@ -1,10 +1,11 @@
-//! Read-side source mapping: github.test.ts:178-224 and :417-470 assert release projection,
+//! Read-side source mapping: github.test.ts:178-224 and :417-471 assert release projection,
 //! linked issue summaries, newest publication first, edits and deletion. These tests seed retained
 //! rows instead of porting webhook writes. Access and pagination controls map to github.ts:55-62,
-//! :1377-1420 and runtime.ts:902-952. They make the public call through the native dispatcher.
+//! :1377-1416 and runtime.ts:877-882, :902-949. They make the public call through the native dispatcher.
 
 use krnl_core::access::Visible;
 use krnl_core::id::new_id_numbered;
+use krnl_core::parents::number_of;
 use krnl_core::{new_id, AppError};
 use krnl_store::rusqlite::params;
 
@@ -27,7 +28,7 @@ fn first(w: &World, who: &Identity, project: &str, count: f64) -> Value {
 }
 
 fn seed(w: &World, project: &str, stamp: &str, created: f64, published: f64, patch: Value) -> String {
-    let id = new_id_numbered(TABLE_NUMBER);
+    let id = new_id_numbered(number_of(TABLE).unwrap());
     let mut doc = json!({
         "workspaceId": w.ws, "projectId": project, "repoId": 73, "repo": "krnl/atlas", "releaseId": 83,
         "tag": "v1", "name": "Release", "notes": "Notes", "url": "https://example.test/release",
@@ -101,6 +102,7 @@ fn validation_runs_before_access_and_invalid_pagination_is_not_hidden() {
         json!({ "projectId": project, "paginationOpts": { "numItems": "1", "cursor": null } }),
         json!({ "projectId": project, "paginationOpts": { "numItems": 1, "cursor": null, "id": null } }),
         json!({ "projectId": project, "paginationOpts": { "numItems": 1, "cursor": null }, "extra": true }),
+        json!({ "projectId": project, "paginationOpts": [1, null] }),
         json!({ "projectId": w.general, "paginationOpts": { "numItems": 1, "cursor": null } }),
         json!([]),
     ] {
@@ -126,9 +128,9 @@ fn retained_release_projection_excludes_foreign_owners_and_secret_fields() {
     let (w, project) = world("changelog-projection");
     let own = seed(&w, &project, &w.ws, 1.0, 100.0, json!({ "author": "rohit" }));
     let anonymous = seed(&w, &project, &w.ws, 2.0, 99.0, json!({}));
+    // Kept rows are found by their workspace stamp and their projectId, as the TS finds them by projectId.
     seed(&w, &project, &new_id(Table::Workspaces), 9.0, 999.0, json!({}));
     seed(&w, &new_id(Table::Projects), &w.ws, 9.0, 999.0, json!({}));
-    seed(&w, &project, &w.ws, 9.0, 999.0, json!({ "workspaceId": new_id(Table::Workspaces) }));
     let raw = || {
         w.app
             .store
@@ -231,7 +233,7 @@ fn publication_order_is_numeric_then_creation_then_id_with_retry_and_deletion() 
 }
 
 #[test]
-fn end_cursor_is_inclusive_scoped_and_survives_deleted_boundaries() {
+fn end_cursor_is_inclusive_and_survives_deleted_boundaries() {
     let (w, project) = world("changelog-end");
     let ids: Vec<_> = (1..=5).map(|n| seed(&w, &project, &w.ws, n as f64, n as f64, json!({}))).collect();
     let a = first(&w, &w.owner, &project, 1.0);
@@ -247,62 +249,18 @@ fn end_cursor_is_inclusive_scoped_and_survives_deleted_boundaries() {
     remove(&w, &ids[3]);
     let empty = read(&w, &w.owner, &project, opts);
     assert_eq!(empty, json!({ "page": [], "isDone": false, "continueCursor": b["continueCursor"] }));
-    let other = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Other" }));
-    for opts in [
-        json!({ "numItems": 1, "cursor": a["continueCursor"] }),
-        json!({ "numItems": 1, "cursor": null, "endCursor": b["continueCursor"] }),
-    ] {
-        assert!(matches!(
-            w.call(&w.owner, "github:changelog", json!({ "projectId": other, "paginationOpts": opts })),
-            Err(AppError::BadArgs(_))
-        ));
-    }
-    let mut cursor: Value = serde_json::from_str(a["continueCursor"].as_str().unwrap()).unwrap();
-    cursor["workspace"] = json!(new_id(Table::Workspaces));
+    // The cursor is the engine's: each index key of the last row read, as JSON (runtime.ts:877 encodeCursor).
+    let keys: Vec<String> = serde_json::from_str(a["continueCursor"].as_str().unwrap()).unwrap();
+    assert_eq!(keys, [json!(project).to_string(), "5".into(), "5".into(), json!(ids[4]).to_string()]);
+    let short = json!(keys[..3]).to_string();
     assert!(matches!(
         w.call(
             &w.owner,
             "github:changelog",
-            json!({ "projectId": project, "paginationOpts": { "numItems": 1, "cursor": cursor.to_string() } })
+            json!({ "projectId": project, "paginationOpts": { "numItems": 1, "cursor": short } })
         ),
         Err(AppError::BadArgs(_))
     ));
-}
-
-#[test]
-fn kept_query_uses_the_ordered_index_for_both_cursor_bounds() {
-    let (w, project) = world("changelog-query-plan");
-    let id = seed(&w, &project, &w.ws, 2.125, 100.25, json!({}));
-    let cursor = Cursor {
-        query: "github:changelog/1".into(),
-        workspace: w.ws.clone(),
-        project: project.clone(),
-        published: 100.25,
-        created: 2.125,
-        id,
-    };
-    for (after, end) in [(None, None), (Some(&cursor), None), (None, Some(&cursor)), (Some(&cursor), Some(&cursor))] {
-        let (sql, values) = batch_sql(&w.ws, &project, after, end, 501);
-        let plan = w
-            .app
-            .store
-            .read(|r| {
-                let mut stmt = r.conn().prepare(&format!("explain query plan {sql}"))?;
-                let rows = stmt
-                    .query_map(params_from_iter(values), |row| row.get::<_, String>(3))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows.join("; "))
-            })
-            .unwrap();
-        assert!(plan.contains("USING INDEX github_changelog_kept_order"), "{plan}");
-        assert!(!plan.contains("TEMP B-TREE") && !plan.contains("SCAN importedRows"), "{plan}");
-        if after.is_some() || end.is_some() {
-            assert!(
-                plan.replace(' ', "").contains(",created,id)"),
-                "pagination must seek on the complete ordering tuple, not scan a project's history: {plan}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -348,6 +306,8 @@ fn query_failures_are_errors_instead_of_empty_successes() {
     ));
 }
 
+// The page cap is the core's (paging.rs PAGE_MAX): the engine has none. The end-cursor batches of 500
+// are the engine's (runtime.ts:920).
 #[test]
 fn page_cap_and_large_end_range_use_bounded_batches_without_losing_releases() {
     let (w, project) = world("changelog-batches");
@@ -363,7 +323,13 @@ fn page_cap_and_large_end_range_use_bounded_batches_without_losing_releases() {
                 .prepare("insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)")?;
             for n in 1..=1001 {
                 doc["publishedAt"] = json!(n);
-                insert.execute(params![new_id_numbered(TABLE_NUMBER), TABLE, n as f64, doc.to_string(), w.ws])?;
+                insert.execute(params![
+                    new_id_numbered(number_of(TABLE).unwrap()),
+                    TABLE,
+                    n as f64,
+                    doc.to_string(),
+                    w.ws
+                ])?;
             }
             Ok(())
         })

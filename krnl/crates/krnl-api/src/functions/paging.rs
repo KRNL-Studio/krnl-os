@@ -11,7 +11,7 @@ use super::args::{optional, required};
 use super::str_of;
 
 /// The most rows one page holds, whatever `numItems` asks for.
-const PAGE_MAX: usize = 1000;
+pub(crate) const PAGE_MAX: usize = 1000;
 
 /// A paginated query's `paginationOpts`, as `paginationOptsValidator` takes them: `cursor` must be
 /// given, if only as null.

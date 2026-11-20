@@ -439,7 +439,7 @@ pub(crate) fn public_form(ctx: &Ctx, r: &Read, token: &str) -> AppResult<Value> 
 /// TS: databaseForms.ts:254 trap
 pub(crate) fn trap(ctx: &Ctx, w: &Write, token: &str, now: f64) -> AppResult<Value> {
     if let Some(current) = active(ctx, w, token)? {
-        limit(w, &FORM_TRAPPED, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
+        let _ = limit(w, &FORM_TRAPPED, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
     }
     Ok(Value::Null)
 }
@@ -450,8 +450,8 @@ pub(crate) fn attempt(ctx: &Ctx, w: &Write, client_ip: Option<&str>, token: &str
     let Some(current) = active(ctx, w, token)? else { return Ok(json!("unavailable")) };
     // Keyed by the address the transport reports. A forwarded header the caller typed would let one sender
     // rotate through as many buckets as it likes.
-    let ip = limit(w, &FORM_IP, &caller_key(client_ip), 1.0, now)?;
-    let form = limit(w, &FORM_TOTAL, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?;
+    let ip = limit(w, &FORM_IP, &caller_key(client_ip), 1.0, now)?.is_ok();
+    let form = limit(w, &FORM_TOTAL, current.form["_id"].as_str().unwrap_or_default(), 1.0, now)?.is_ok();
     Ok(json!(if ip && form { "ok" } else { "limited" }))
 }
 
@@ -534,7 +534,7 @@ pub(crate) fn submit(ctx: &Ctx, w: &Write, token: &str, answers: &Value, now: f6
     if !room_today(w, form_id, daily, now)? {
         return Ok(json!({ "full": true }));
     }
-    limit(w, &FORM_DAILY, form_id, 1.0, now)?;
+    let _ = limit(w, &FORM_DAILY, form_id, 1.0, now)?;
     let actor_id = form["actorId"].as_str().unwrap_or_default().to_owned();
     let database_id = str_of(&database, "_id");
     let result = add_for(

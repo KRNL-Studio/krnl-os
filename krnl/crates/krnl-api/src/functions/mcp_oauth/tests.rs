@@ -1,5 +1,5 @@
 //! The connection checks from hub/convex/mcpOAuth.ts. Rows are put in the store as today's
-//! consent and exchange functions write them (schema.ts:1132-1171).
+//! consent and exchange functions write them (schema.ts:1132-1173).
 
 use krnl_core::AppError;
 
@@ -71,14 +71,14 @@ fn assert_stops_before_resource(w: &World, token_hash: &str) {
         .unwrap();
 }
 
-// TS: mcpOAuth.ts:262 liveGrant stops when the token does not exist.
+// TS: mcpOAuth.ts:263 liveGrant stops when the token does not exist.
 #[test]
 fn no_token_row_stops_before_the_resource() {
     let w = World::new("oauth-no-token");
     assert_stops_before_resource(&w, &sha256("atlas_missing"));
 }
 
-// TS: mcpOAuth.ts:262 liveGrant only takes access tokens.
+// TS: mcpOAuth.ts:263 liveGrant only takes access tokens.
 #[test]
 fn a_refresh_token_stops_before_the_resource() {
     let c = human_grant("oauth-refresh");
@@ -86,7 +86,7 @@ fn a_refresh_token_stops_before_the_resource() {
     assert_stops_before_resource(&c.w, &c.token_hash);
 }
 
-// TS: mcpOAuth.ts:262 revokedAt !== undefined: even a time of 0 revokes the token.
+// TS: mcpOAuth.ts:263 revokedAt !== undefined: even a time of 0 revokes the token.
 #[test]
 fn a_token_with_revoked_at_stops_before_the_resource() {
     let c = human_grant("oauth-token-revoked");
@@ -94,7 +94,7 @@ fn a_token_with_revoked_at_stops_before_the_resource() {
     assert_stops_before_resource(&c.w, &c.token_hash);
 }
 
-// TS: mcpOAuth.ts:262 liveGrant stops when the access token has expired.
+// TS: mcpOAuth.ts:263 liveGrant stops when the access token has expired.
 #[test]
 fn an_expired_access_token_stops_before_the_resource() {
     let c = human_grant("oauth-expired");
@@ -113,7 +113,7 @@ fn an_expiry_that_is_not_a_number_counts_as_expired() {
     }
 }
 
-// TS: mcpOAuth.ts:264 liveGrant stops when the grant does not exist.
+// TS: mcpOAuth.ts:265 liveGrant stops when the grant does not exist.
 #[test]
 fn a_missing_grant_stops_before_the_resource() {
     let c = human_grant("oauth-no-grant");
@@ -121,7 +121,7 @@ fn a_missing_grant_stops_before_the_resource() {
     assert_stops_before_resource(&c.w, &c.token_hash);
 }
 
-// TS: mcpOAuth.ts:264 revokedAt !== undefined: even a time of 0 revokes the grant.
+// TS: mcpOAuth.ts:265 revokedAt !== undefined: even a time of 0 revokes the grant.
 #[test]
 fn a_grant_with_revoked_at_stops_before_the_resource() {
     let c = human_grant("oauth-grant-revoked");
@@ -129,7 +129,7 @@ fn a_grant_with_revoked_at_stops_before_the_resource() {
     assert_stops_before_resource(&c.w, &c.token_hash);
 }
 
-// TS: mcpOAuth.ts:264 the resource is checked only after finding an unrevoked grant.
+// TS: mcpOAuth.ts:265 the resource is checked only after finding an unrevoked grant.
 #[test]
 fn another_resource_is_not_live_and_the_public_checks_reach_the_unported_resource() {
     let c = human_grant("oauth-resource");
@@ -380,9 +380,6 @@ fn management_and_initial_agents_queries_are_registered() {
     for path in ["mcpOAuth:revoke", "mcpOAuth:revokeMany"] {
         assert!(matches!(find(path, "mutation"), Some(Run::Mutation(_))), "{path}");
     }
-    for path in ["mcpOAuth:register", "mcpOAuth:inspect", "mcpOAuth:consent", "mcpOAuth:exchange"] {
-        assert!(find(path, "query").is_none() && find(path, "mutation").is_none(), "{path}");
-    }
 }
 
 fn connections(c: &Connection, opts: Value) -> AppResult<Value> {
@@ -499,7 +496,7 @@ fn list_pages_all_own_grants_in_creation_order_and_honours_pinned_boundaries() {
     assert!(other_page["page"].as_array().unwrap().iter().all(|g| !expected.iter().any(|id| g["id"] == *id)));
 }
 
-// TS: mcpOAuth.ts:546-553, argument validation precedes requireUser; requireUser precedes
+// TS: mcpOAuth.ts:521-527, :545, :547-548, :553: argument validation precedes requireUser; requireUser precedes
 // integer/size checks, which precede decoding either cursor. The custom opts accepts no extra fields.
 #[test]
 fn management_validation_and_authentication_keep_the_source_order() {
@@ -582,7 +579,7 @@ fn revoke_is_owned_idempotent_and_stops_principals_without_changing_tokens_or_ke
     assert!(principal(&human.w, &human.token_hash).is_none());
 }
 
-// TS: mcpOAuth.ts:574-588 and lib/many.ts:4-32: duplicate input, ownership hiding,
+// TS: mcpOAuth.ts:574-586 and lib/many.ts:4-32: duplicate input, ownership hiding,
 // already-revoked time 0, stable retries, empty input and cap before any write.
 #[test]
 fn revoke_many_changes_each_owned_grant_once_and_preserves_skips_on_retry() {
@@ -671,7 +668,7 @@ fn invited_lookup(label: &str) -> (World, Studio, String, String) {
 
 // TS: hub/convex/mcpOAuth.test.ts:502-553, existingAgent assertions at :522 and :532 only.
 // The source's consent/exchange/checkin and reconnect writes are excluded (see fixture above).
-// TS: hub/convex/mcpOAuth.ts:145 additionally requires a revoked key to be absent from this lookup.
+// TS: hub/convex/mcpOAuth.ts:142 additionally requires a revoked key to be absent from this lookup.
 #[test]
 fn existing_agent_reconnect_lookup_projects_the_current_invited_keys_permissions_only() {
     let w = World::new("oauth-existing-empty");
@@ -720,7 +717,7 @@ fn existing_agent_requires_current_membership_before_any_name_lookup() {
     assert!(matches!(ask(), Err(AppError::App { code: "forbidden", .. })));
 }
 
-// TS: hub/convex/mcpOAuth.ts:134-135 and lib/access.ts:114. Use the caller's current role;
+// TS: hub/convex/mcpOAuth.ts:133-134 and lib/access.ts:114. Use the caller's current role;
 // neither workspace grants nor an agent's device owner replaces that role.
 #[test]
 fn existing_agent_uses_the_members_current_owner_or_admin_role() {
@@ -745,7 +742,7 @@ fn existing_agent_uses_the_members_current_owner_or_admin_role() {
     assert_eq!(existing(&w, &s.ws, "Scout"), json!({ "perms": crate::access::Perms::VIEW }));
 }
 
-// TS: hub/convex/mcpOAuth.ts:143-145. Optional stored fields are absent in old/imported rows.
+// TS: hub/convex/mcpOAuth.ts:141-142. Optional stored fields are absent in old/imported rows.
 #[test]
 fn existing_agent_handles_removed_members_missing_keys_and_optional_key_flags() {
     let (w, s, member, key) = invited_lookup("oauth-existing-optional");
@@ -770,7 +767,7 @@ fn existing_agent_handles_removed_members_missing_keys_and_optional_key_flags() 
     assert_eq!(existing(&w, &s.ws, "Scout"), Value::Null);
 }
 
-// TS: hub/convex/mcpOAuth.ts:136-145. `.first()` does not skip a removed/unkeyed first match.
+// TS: hub/convex/mcpOAuth.ts:135-142. `.first()` does not skip a removed/unkeyed first match.
 // It does not add kind, archive, key workspace or key-owner checks that the source never makes.
 #[test]
 fn existing_agent_uses_the_first_member_and_its_exact_key_reference() {
@@ -790,7 +787,7 @@ fn existing_agent_uses_the_first_member_and_its_exact_key_reference() {
     assert_eq!(existing(&w, &other.ws, "Scout"), Value::Null);
 }
 
-// TS: hub/convex/mcpOAuth.ts:140: JS trim, then slice at 60 UTF-16 units, with no name validator.
+// TS: hub/convex/mcpOAuth.ts:138: JS trim, then slice at 60 UTF-16 units, with no name validator.
 #[test]
 fn existing_agent_trims_javascript_whitespace_and_bounds_utf16_before_the_lookup() {
     let (w, s, member, _) = invited_lookup("oauth-existing-name");
@@ -804,7 +801,7 @@ fn existing_agent_trims_javascript_whitespace_and_bounds_utf16_before_the_lookup
     }
 }
 
-// TS: hub/convex/mcpOAuth.ts:134 uses membership alone, without assertOpen or workspace lookup.
+// TS: hub/convex/mcpOAuth.ts:133 uses membership alone, without assertOpen or workspace lookup.
 #[test]
 fn existing_agent_scopes_the_member_lookup_without_adding_workspace_liveness_rules() {
     let (w, s, _, _) = invited_lookup("oauth-existing-workspace");

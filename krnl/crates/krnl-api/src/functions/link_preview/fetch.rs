@@ -40,7 +40,7 @@ const ZLIB_CHUNK: usize = 16 * 1024;
 /// TLS as Node sets it up for undici: TLS 1.2 or 1.3, offering only HTTP/1.1 (undici
 /// lib/core/connect.js, `allowH2` off), and the certificate checked against Mozilla's roots, the
 /// list Node ships and webpki-roots carries.
-static TLS: LazyLock<TlsConnector> =
+pub(in crate::functions) static TLS: LazyLock<TlsConnector> =
     LazyLock::new(|| tls(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }));
 
 fn tls(roots: rustls::RootCertStore) -> TlsConnector {

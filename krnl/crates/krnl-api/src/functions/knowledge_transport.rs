@@ -74,7 +74,7 @@ fn version(a: &Args, key: &str) -> AppResult<Option<f64>> {
     }
 }
 
-// TS: hub/convex/knowledgeTransport.ts:49-60 exportLimit. Null, like absence, defaults to one.
+// TS: hub/convex/knowledgeTransport.ts:56-60 exportLimit. Null, like absence, defaults to one.
 fn export_limit(a: &Args) -> AppResult<f64> {
     let value = match a.get("limit") {
         None | Some(Value::Null) => 1.0,
@@ -138,7 +138,7 @@ fn input(a: &Args) -> AppResult<Value> {
     })
 }
 
-/// TS: hub/convex/knowledgeTransport.ts:92 archiveBlocks. Only recognised destinations change.
+/// TS: hub/convex/knowledgeTransport.ts:86 archiveBlocks. Only recognised destinations change.
 fn archive_blocks(blocks: &Value, attachments: &[Value]) -> AppResult<Value> {
     let files = attachments
         .iter()
@@ -400,7 +400,7 @@ fn caller(req: &Request, me: &Doc) -> KnowledgeCaller {
     }
 }
 
-// TS: hub/convex/knowledgeTransport.ts:343-368 knowledge_import.
+// TS: hub/convex/knowledgeTransport.ts:343-367 knowledge_import.
 fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResult<Value> {
     let source_id = text(a, "sourceId", 500)?;
     let source_hash = text(a, "sourceHash", 500)?;
@@ -447,7 +447,7 @@ fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResu
     Ok(result)
 }
 
-// TS: hub/convex/knowledgeTransport.ts:369-399 knowledge_export.
+// TS: hub/convex/knowledgeTransport.ts:368-392 knowledge_export.
 fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> {
     let auth = caller(req, &c.me);
     let page = c.page.as_ref().expect("an export context has a page");
@@ -491,19 +491,16 @@ fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> 
     )
 }
 
-/// TS: hub/convex/knowledgeTransport.ts:405 fileInfo. This query is never a public function.
+/// TS: hub/convex/knowledgeTransport.ts:397-406 fileInfo. This query is never a public function. Its
+/// arguments are the caller's alone (`callerArgs`, :17), so the connection grant is not checked here;
+/// the file's credential still carries it, as the action's root credential does.
 fn file_info(ctx: &Ctx, r: &Read, req: &Request, agent: &str, storage_id: &str) -> AppResult<Value> {
     super::args::id_arg(storage_id, Table::Storage, "storageId")?;
     let file_ctx = Ctx::new(ctx.app, ctx.identity);
     let args = json!({});
-    let req = Request {
-        token_hash: req.token_hash,
-        agent,
-        action: "knowledge_export",
-        args: &args,
-        grant_token_hash: req.grant_token_hash,
-    };
-    let me = member(&file_ctx, r, &req, None)?
+    let caller =
+        Request { token_hash: req.token_hash, agent, action: "knowledge_export", args: &args, grant_token_hash: None };
+    let me = member(&file_ctx, r, &caller, None)?
         .ok_or_else(|| AppError::app("unauthorized", "Check in before reading files"))?;
     let file_ctx = file_ctx.with_credential(StorageCredential {
         token_hash: req.token_hash.to_owned(),
@@ -512,22 +509,6 @@ fn file_info(ctx: &Ctx, r: &Read, req: &Request, agent: &str, storage_id: &str) 
         grant: req.grant_token_hash.map(str::to_owned),
     });
     Ok(super::files_access::read_file_for(&file_ctx, r, &me, storage_id)?.into_inner())
-}
-
-#[cfg(test)]
-pub(crate) fn after_import_member(ctx: &Ctx, w: &Write, me: &Doc) -> AppResult<()> {
-    if let Some(hook) = tests::AFTER_IMPORT_MEMBER.with(|h| h.borrow_mut().take()) {
-        hook(ctx, w, me)?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn after_export_live(ctx: &ActionCtx) -> AppResult<()> {
-    if let Some(hook) = tests::AFTER_EXPORT_LIVE.with(|h| h.borrow_mut().take()) {
-        hook(ctx)?;
-    }
-    Ok(())
 }
 
 // TS: hub/convex/knowledgeTransport.ts:250 createWrite. Caller and absence are resolved here again.

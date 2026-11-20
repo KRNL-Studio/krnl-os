@@ -1,9 +1,10 @@
 /* filesAccess: a page's attachments as far as both backends reach them alike: reading and listing,
    attaching and taking off with each refusal, by the owner, by a member shut out of a page's folder
-   and by someone in no workspace, and the download route refusing links it did not sign.
-   No call here stores a file: the core has only the small upload route, whose links boards mint, and
-   neither those nor the chunked attachment routes are in it yet, so a file cannot be made alike on
-   both sides. The Rust tests (functions/files_access/tests.rs) cover stored files and their links,
+   and by someone in no workspace, the download route refusing links it did not sign, and the
+   attachment routes refusing what they are sent before an upload starts.
+   No call here stores a file: an upload goes on with the key its start answers, which is random on
+   each side, so a file cannot be made alike on both sides. The Rust tests
+   (functions/files_access/tests.rs, attachments/tests.rs) cover uploads, stored files and their links,
    and so the two cases of KOB-406 and KOB-407 that need one: a page refused a file another page
    holds, and an upload from another workspace. What is here is the check a write makes of the files
    its content names: a file no page holds, and an id of another table, are let through alike.
@@ -98,4 +99,38 @@ function server() {
   ];
 }
 
-export default [...owner(), ...others(), ...server()];
+/** The attachment routes (hub/server/files.ts:281-355) before an upload starts: no sign-in, the
+ *  requests start refuses and the pages it refuses them for, and chunk and finish requests that
+ *  carry no upload key or name no upload. */
+function uploads() {
+  const EMPTY = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  const NO_UPLOAD = '00000000-0000-4000-8000-000000000000';
+  const KEY = { 'x-atlas-upload-key': 'k'.repeat(43) };
+  const send = (url, method, more = {}) => ({ url, method, signIn: true, ...more });
+  const start = (body) => send('/api/attachments/start', 'POST', { headers: { 'content-type': 'application/json' }, body });
+  const file = (over) => (s) => start(JSON.stringify({ docId: s.open, name: 'Plan.pdf', contentType: 'application/pdf', sha256: EMPTY, size: 0, ...over(s) }));
+  const chunk = (n, more) => () => send(`/api/attachments/${NO_UPLOAD}/chunk/${n}`, 'PUT', { body: 'x', ...more });
+  const finish = (more) => () => send(`/api/attachments/${NO_UPLOAD}/finish`, 'POST', { headers: KEY, ...more });
+  return [
+    http('attachments:start', () => ({ ...start('{}'), signIn: false })),
+    ann(http('attachments:start', () => start('{'))),
+    ann(http('attachments:start', () => start('null'))),
+    ann(http('attachments:start', file(() => ({ size: 1.5 })))),
+    ann(http('attachments:start', file(() => ({ size: 100 * 1024 * 1024 + 1 })))),
+    ann(http('attachments:start', file(() => ({ sha256: 'not a digest' })))),
+    ann(http('attachments:start', file(() => ({ docId: NO_DOC })))),
+    ann(http('attachments:start', file((s) => ({ docId: s.papers })))),
+    ann(http('attachments:start', file((s) => ({ docId: s.old })))),
+    ann(http('attachments:start', file(() => ({ contentType: 'pdf' })))),
+    fay(http('attachments:start', file((s) => ({ docId: s.closed })))),
+    gus(http('attachments:start', file(() => ({})))),
+    ann(http('attachments:start', () => send('/api/attachments/start', 'GET'))),
+    ann(http('attachments:chunk', chunk(0))),
+    ann(http('attachments:chunk', chunk(0, { headers: KEY }))),
+    ann(http('attachments:chunk', chunk('01', { headers: KEY }))),
+    ann(http('attachments:finish', finish({ body: 'x' }))),
+    ann(http('attachments:finish', finish())),
+  ];
+}
+
+export default [...owner(), ...others(), ...server(), ...uploads()];

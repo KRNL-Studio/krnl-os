@@ -1,9 +1,9 @@
 /* knowledgeTransport.ts device knowledge_import/knowledge_export, using one owned project/key
    and a unique agent name. Fewer than ten pages and limit10 keep the real active-to-archived
-   nextCursor comparable, without a new opaque-cursor normaliser. Small keyset pages, scope and
-   cursor edge cases, final caller/rollback races and native attachment bytes use Rust tests.
-   OAuth/cloud, public upload, kept-file activation and full CLI recovery are excluded. G1 runs
-   in CI; native seeded-storage tests do not establish public upload coverage. */
+   nextCursor comparable, without a new opaque-cursor normaliser. Small keyset pages, final
+   caller/rollback races, "too many links" and exports with attachments use Rust tests: a stored
+   file cannot be made alike on both sides (filesAccess.mjs says why). OAuth/cloud callers,
+   kept-file activation and full CLI recovery are excluded. */
 import { agent, m } from './lib.mjs';
 
 const rich = (action, args, keep) => agent(action, (s) => ({
@@ -48,6 +48,14 @@ export default [
   rich('knowledge_import', (s) => ({ ...source(s), blocks: [] })),
   rich('knowledge_import', (s) => ({ ...source(s), expectedRevision: -1 })),
   rich('knowledge_import', (s) => ({ ...source(s), sourceId: 'device-transfer:gone', expectedRevision: 0 })),
+  rich('knowledge_import', (s) => ({ ...source(s), title: '  ' })),
+  rich('knowledge_import', (s) => ({ ...source(s), blocks: 'Not blocks' })),
+  rich('knowledge_import', (s) => ({ ...source(s), sourceUrl: 'x'.repeat(4001) })),
+  rich('knowledge_import', (s) => ({ ...source(s), sourceUrl: 3 })),
+  rich('knowledge_import', (s) => ({ ...source(s), project: 'No such transfer project' })),
+  rich('knowledge_import', (s) => ({ ...source(s), folder: 'No such transfer folder' })),
+  rich('knowledge_export', (s) => ({ ...exportArgs(s), project: 'No such transfer project' })),
+  rich('knowledge_export', (s) => ({ ...exportArgs(s), folder: 'No such transfer folder' })),
   m('keys:revoke', (s) => ({ keyId: s.ktKey.id })),
   rich('knowledge_export', exportArgs),
   rich('knowledge_import', (s) => ({ ...changed(s), expectedRevision: s.ktAccepted.revision })),

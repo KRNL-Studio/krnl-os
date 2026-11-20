@@ -119,10 +119,7 @@ pub(crate) use agent_dispatch::{bearer_token, sha256_hex};
 /// lib/threads.ts `isDeleted`, which the access model asks of an inbox item's message.
 pub(crate) use chat::is_deleted;
 pub(crate) use database_form_http::router as form_router;
-#[cfg(test)]
-pub(crate) use devmode::pass::TestConfig as DevmodeTestConfig;
 pub(crate) use devmode_http::router as devmode_router;
-pub(crate) use form_turnstile::Settings as FormTurnstileSettings;
 mod duplicates;
 mod inbox;
 mod issue_bulk;

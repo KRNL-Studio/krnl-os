@@ -187,7 +187,7 @@ fn need_at(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, need: Level, noun: &str) 
 /// A project the caller may read issues in, with their membership, their perms there and their access
 /// (issues.ts readableProject).
 pub(super) struct Readable<'a> {
-    pub(super) viewer: Viewer,
+    viewer: Viewer,
     me: Visible<Doc>,
     pub(super) project: Visible<Doc>,
     perms: Perms,
@@ -214,7 +214,7 @@ pub(super) fn readable_project<'a>(
 /// An issue the caller may see: its project is readable and its folder lets them in (`readableProject`, then
 /// `r.ac.open(issue.folderId)`, as get, children and the rest ask it).
 // TS: hub/convex/issues.ts:250
-fn readable_issue<'a>(
+pub(super) fn readable_issue<'a>(
     ctx: &'a Ctx<'a>,
     r: &'a Read<'a>,
     issue_id: &str,

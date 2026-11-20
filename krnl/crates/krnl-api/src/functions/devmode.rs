@@ -8,8 +8,8 @@ pub(super) mod pass;
 mod tests;
 
 use self::lib::*;
-use super::agent_limits::{self, Limit};
 use super::args::{args, id_arg, optional};
+use super::database_form_limits::{limit, DEVMODE_CONNECT, DEVMODE_FILE, DEVMODE_PASS};
 use super::database_shared::number_text;
 use super::files_access::claims_of;
 use super::issues::{create_issue, CreateIssueArgs};
@@ -128,12 +128,9 @@ pub(crate) fn sites_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option
     Ok(json!({"sites":out,"canManage":decider.as_ref().is_some_and(is_admin)}))
 }
 // TS: hub/convex/devmode.ts:110 (signing)
-fn signing(ctx: &Ctx, _: &Read, a: Value) -> Reply {
+fn signing(_: &Ctx, _: &Read, a: Value) -> Reply {
     super::args::no_args(a)?;
-    shown(json!(pass::configured_keys(ctx.app)
-        .ok()
-        .flatten()
-        .is_some_and(|k| !k.signing.0.is_empty() && k.jwks["keys"].as_array().is_some_and(|xs| !xs.is_empty()))))
+    shown(json!(pass::signs(std::env::var("ATLAS_DEVMODE_KEYS").ok().as_deref())))
 }
 // TS: hub/convex/devmode.ts:119 (manager)
 fn manager(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<(Doc, Doc)> {
@@ -295,7 +292,7 @@ fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Err(fail("forbidden", "You need edit access to issues where this site files them"));
     }
-    if agent_limits::limit_in(w, Limit::DevmodeConnect, id(&me)).is_err() {
+    if limit(w, &DEVMODE_CONNECT, id(&me), 1.0, now_ms())?.is_err() {
         return Err(fail("rate_limited", "Too many connections. Wait a minute and try again."));
     }
     let rows = take(
@@ -400,13 +397,13 @@ pub(crate) fn frame_pass(ctx: &Ctx, w: &Write, hash: &str, origin: &str) -> AppR
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Ok(forbidden("You can see pins here but not test as other accounts"));
     }
-    if let Err(retry) = agent_limits::limit_in(w, Limit::DevmodePass, id(&me)) {
+    if let Err(retry) = limit(w, &DEVMODE_PASS, id(&me), 1.0, now_ms())? {
         return Ok(
             json!({"error":{"code":"rate_limited","message":"Too many passes in a minute. Wait a moment."},"retryAfter":retry}),
         );
     }
     w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now_ms())})))?;
-    Ok(json!({"result":{"member":id(&me),"site":id(&site),"origin":c["origin"]}}))
+    Ok(json!({"result":{"member":id(&me),"site":id(&site),"origin":c.get("origin")}}))
 }
 // TS: hub/convex/devmode.ts:432 (frameWrite)
 pub(crate) fn frame_write(ctx: &Ctx, w: &Write, hash: &str, origin: &str, action: &str, a: &Value) -> AppResult<Value> {
@@ -432,7 +429,7 @@ pub(crate) fn frame_write(ctx: &Ctx, w: &Write, hash: &str, origin: &str, action
         );
     }
     if action == "file" {
-        if let Err(retry) = agent_limits::limit_in(w, Limit::DevmodeFile, id(&me)) {
+        if let Err(retry) = limit(w, &DEVMODE_FILE, id(&me), 1.0, now_ms())? {
             return Ok(
                 json!({"error":{"code":"rate_limited","message":"Too many pins in a minute. Wait a moment."},"retryAfter":retry}),
             );

@@ -1,5 +1,5 @@
-//! Actual native router coverage of hub/convex/http.ts:99-164. Only owned World fixtures are used.
-//! Existing history tests remain unchanged; these add the HTTP boundary they previously bypassed.
+//! The device history route (hub/convex/http.ts:94-162) through the app's router, with the
+//! history jobs it calls.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,10 +224,11 @@ async fn watcher_forwards_only_booleans_and_stays_private() {
     assert_eq!(h.w.ok(&h.peer, "history:watcher", json!({})), Value::Null);
 }
 
-// TS: hub/convex/http.ts:100-125,146-162. Auth syntax, JSON, sessions, then mutation validation,
-// then current key/owner, then op dispatch. Keep existing native validator text explicit.
+// TS: hub/convex/http.ts:98-160. Auth syntax, JSON, sessions, then the arguments (convexToJson's
+// field names, then checkArgs, hub/server/engine/runtime.ts:1006-1012 and validate.ts:25-107),
+// then current key/owner, then op dispatch.
 #[tokio::test]
-async fn refusals_keep_the_source_order_and_native_validator_messages() {
+async fn refusals_keep_the_source_order_and_validator_messages() {
     let h = world("history-http-order");
     let unauth = (401, error("unauthorized", "Send the key as \"Authorization: Bearer <key>\""));
     for auth in [None, Some("Basic abc"), Some("Bearer"), Some("Bearer "), Some("Bearer a b"), Some("Bearer x ")] {
@@ -255,13 +256,28 @@ async fn refusals_keep_the_source_order_and_native_validator_messages() {
         post(&h, "not-a-key", json!({ "sessions": [] })).await,
         (401, error("unauthorized", "That key is not valid"))
     );
+    let refused = |message: &str| (400, error("bad_request", &format!("ArgumentValidationError: {message}")));
     assert_eq!(
         post(&h, "not-a-key", json!({ "op": 3 })).await,
-        (400, error("bad_request", "ArgumentValidationError: invalid type: integer `3`, expected a string"))
+        refused("Validator error at .op: expected string, got 3 (in history:labelOp)")
     );
     assert_eq!(
         post(&h, "not-a-key", json!({ "op": "nope", "limit": null })).await,
-        (400, error("bad_request", "ArgumentValidationError: invalid type: null, expected f64"))
+        refused("Validator error at .limit: expected number, got null (in history:labelOp)")
+    );
+    assert_eq!(
+        post(&h, "not-a-key", json!({ "sessions": [{ "$id": 1 }] })).await,
+        (400, error("bad_request", "Field name $id starts with a '$', which is reserved."))
+    );
+    assert_eq!(
+        post(&h, "not-a-key", json!({ "op": "written", "written": [{ "café": 1 }] })).await,
+        (
+            400,
+            error(
+                "bad_request",
+                "Field name café has invalid character 'é': Field names can only contain non-control ASCII characters"
+            )
+        )
     );
     assert_eq!(
         post(&h, "not-a-key", json!({ "op": "nope" })).await,
@@ -270,10 +286,35 @@ async fn refusals_keep_the_source_order_and_native_validator_messages() {
     assert_eq!(post(&h, &h.key, json!({ "op": "nope" })).await, (400, error("bad_request", "Unknown op nope")));
     assert_eq!(
         post(&h, &h.key, json!({ "sessions": [[]] })).await,
-        (
-            400,
-            error("bad_request", "ArgumentValidationError: Validator error at .sessions[0]: expected object, got []")
+        refused("Validator error at .sessions[0]: expected object, got [] (in history:ingestWithKey)")
+    );
+    let mut extra = session("s1");
+    extra["messages"][1]["seen"] = json!(true);
+    assert_eq!(
+        post(&h, &h.key, json!({ "sessions": [extra] })).await,
+        refused(
+            r#"Validator error at .sessions[0].messages[1]: expected no field "seen", got {"at":1760000000001,"role":"assistant","seen":true,"text":"Owned rounding answer"} (in history:ingestWithKey)"#
         )
+    );
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "written", "written": [{ "source": "claude", "count": 2.0 }] })).await,
+        refused(
+            r#"Validator error at .written[0]: expected a value for required field "id", got {"count":2,"source":"claude"} (in history:labelOp)"#
+        )
+    );
+    let item = krnl_core::new_id(Table::HistoryItems);
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "item_states", "states": [{ "id": item, "state": "open" }] })).await,
+        refused(
+            r#"Validator error at .states[0].state: expected one of "superseded", "resolved", got "open" (in history:labelOp)"#
+        )
+    );
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "item_states", "states": [{ "id": h.key_id, "state": "resolved" }] })).await,
+        refused(&format!(
+            r#"Validator error at .states[0].id: expected an ID for historyItems, got "{}" (in history:labelOp)"#,
+            h.key_id
+        ))
     );
     assert_eq!(
         post(&h, &h.key, json!({ "op": "reproject" })).await,
@@ -320,21 +361,32 @@ async fn nullish_defaults_and_selected_fields_do_not_forward_caller_authority() 
     let invalid = post(&h, &h.key, json!({ "op": "watching", "written": null })).await;
     assert_eq!(
         invalid,
-        (400, error("bad_request", "ArgumentValidationError: invalid type: null, expected a sequence"))
+        (
+            400,
+            error(
+                "bad_request",
+                "ArgumentValidationError: Validator error at .written: expected array, got null (in history:labelOp)"
+            )
+        )
     );
 }
 
 fn operations(item: &str) -> Vec<Value> {
+    let mut planted = session("planted");
+    planted["title"] = json!("Planted by an outsider");
+    planted["messages"][0]["text"] = json!("planted zebra text");
+    planted["messages"][1]["text"] = json!("ok");
     vec![
-        json!({ "sessions": [session("planted")] }),
+        json!({ "op": "ingest", "sessions": [planted] }),
         json!({ "op": "pending_write" }),
         json!({ "op": "pending_judge" }),
         json!({ "op": "crosscheck" }),
         json!({ "op": "pending_cluster" }),
         json!({ "op": "written", "written": [{ "source": "claude", "id": "s1", "count": 2,
-            "summary": "Planted summary", "topic": "Planted", "items": [] }] }),
-        json!({ "op": "judged", "judged": [] }),
-        json!({ "op": "retopic", "retopic": [] }),
+            "summary": "Planted summary", "topic": "Planted", "items": [{ "type": "open", "seq": 1, "text": "Planted item" }] }] }),
+        json!({ "op": "judged", "judged": [{ "source": "claude", "id": "s1", "kind": "planted", "outcome": "shipped",
+            "topic": "Planted", "conf": { "kind": 1, "outcome": 1, "topic": 1 }, "items": [] }] }),
+        json!({ "op": "retopic", "retopic": [{ "source": "claude", "id": "s1", "topic": "Planted" }] }),
         json!({ "op": "reproject", "reproject": { "source": "claude", "id": "s1", "project": "planted", "fromSeq": 0 } }),
         json!({ "op": "item_states", "states": [{ "id": item, "state": "resolved" }] }),
         json!({ "op": "watching", "claude": true }),
@@ -342,29 +394,72 @@ fn operations(item: &str) -> Vec<Value> {
     ]
 }
 
-// TS: hub/convex/history.test.ts:395-448. All HTTP operation refusals and own-key status controls;
-// pairing and direct internal/agent API assertions remain in the unchanged existing control groups.
+/// The oldest history item, as `ctx.db.query('historyItems').first()` reads it, and its state.
+fn first_item(h: &Hist) -> (String, Option<String>) {
+    h.w.app
+        .store
+        .read(|r| {
+            Ok(r.conn().query_row(
+                "select id, doc ->> '$.state' from historyItems order by created, id limit 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+// TS: hub/convex/history.test.ts:395-445, through the router. This file's sessions all say "zebra",
+// so the planted message is looked for by "planted".
 #[tokio::test]
 async fn every_operation_refuses_an_invited_key_without_reading_or_writing_history() {
     let h = world("history-http-invited");
     ok(&h, json!({ "sessions": [session("s1")] })).await;
+    let written = json!({ "op": "written", "written": [{ "source": "claude", "id": "s1", "count": 2,
+        "summary": "Fixed invoice rounding.", "topic": "Invoice Export",
+        "items": [{ "type": "open", "seq": 1, "text": "Check the tax line" }] }] });
+    assert_eq!(ok(&h, written).await, Value::Null);
+    let (item, _) = first_item(&h);
     let invite = h.w.ok(&h.w.owner, "keys:create", json!({ "workspaceId": h.w.ws, "label": "Outside fixture" }));
     h.w.patch(Table::ApiKeys, invite["id"].as_str().unwrap(), json!({ "invited": true }));
-    let item = krnl_core::new_id(Table::HistoryItems);
-    let before = list(&h, &h.w.owner);
+    let planted = || h.w.ok(&h.w.owner, "history:search", json!({ "q": "planted" }))["messages"].clone();
     for body in operations(&item) {
         assert_eq!(
             post(&h, invite["key"].as_str().unwrap(), body).await,
             (403, error("forbidden", "History is private to the owner's own devices; invited agents cannot read it"))
         );
     }
-    assert_eq!(list(&h, &h.w.owner), before);
+    let page = list(&h, &h.w.owner);
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&page[0]["title"], &page[0]["summary"], &page[0]["topic"], &page[0]["project"]),
+        (
+            &json!("Owned invoice fixture"),
+            &json!("Fixed invoice rounding."),
+            &json!("Invoice Export"),
+            &json!("billing")
+        )
+    );
+    assert_eq!(planted(), json!([]));
+    assert_eq!(first_item(&h), (item.clone(), None));
     assert_eq!(h.w.ok(&h.w.owner, "history:watcher", json!({})), Value::Null);
+
+    // The same bodies work for the person's own device key.
     for body in operations(&item) {
         let status = post(&h, &h.key, body.clone()).await.0;
         assert_eq!(status, if body["op"] == "nope" { 400 } else { 200 }, "{body}");
     }
-    assert_eq!(list(&h, &h.w.owner).as_array().unwrap().len(), 2);
+    assert_eq!(planted().as_array().unwrap().len(), 1);
+    let page = list(&h, &h.w.owner);
+    let s1 = page.as_array().unwrap().iter().find(|s| s["title"] == "Owned invoice fixture").unwrap();
+    assert_eq!((&s1["summary"], &s1["project"]), (&json!("Planted summary"), &json!("planted")));
+    // `written` replaced the session's items, so the state change needs the new item.
+    let (fresh, _) = first_item(&h);
+    assert_ne!(fresh, item);
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "item_states", "states": [{ "id": fresh, "state": "resolved" }] })).await.0,
+        200
+    );
+    assert_eq!(first_item(&h), (fresh, Some("resolved".to_owned())));
 }
 
 // TS: history.ts:153,163,354 and keys.ts:248. Resolve authority freshly on every call.
@@ -488,14 +583,33 @@ async fn methods_paths_host_person_and_existing_native_body_bounds_are_preserved
         );
     }
     let auth = format!("Bearer {}", h.key);
+    // handler.ts:247 removes every trailing slash; a path under the route is still no route.
+    for path in ["/api/history/?owned=1", "/api/history//", "/api/history///?owned=1"] {
+        assert_eq!(
+            send(&h.w.app, request(&h.w.app, Method::POST, path, &[("authorization", &auth)], r#"{"sessions":[]}"#))
+                .await,
+            (200, json!({ "result": [] })),
+            "{path}"
+        );
+    }
     assert_eq!(
-        send(
-            &h.w.app,
-            request(&h.w.app, Method::POST, "/api/history/?owned=1", &[("authorization", &auth)], r#"{"sessions":[]}"#)
-        )
-        .await,
-        (200, json!({ "result": [] }))
+        send(&h.w.app, request(&h.w.app, Method::GET, "/api/history//", &[], "")).await,
+        (404, json!({ "error": "not_found" }))
     );
+    for path in ["/api/history/x", "/api/history/%2F", "/api/history//x/"] {
+        assert_eq!(
+            send(&h.w.app, request(&h.w.app, Method::POST, path, &[("authorization", &auth)], r#"{"sessions":[]}"#))
+                .await,
+            (404, json!({ "error": "not_found" })),
+            "{path}"
+        );
+    }
+    let large = format!("{{\"sessions\":[],\"ignored\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
+    let response = crate::router(h.w.app.clone())
+        .oneshot(request(&h.w.app, Method::POST, "/api/history//", &[("authorization", &auth)], &large))
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 413);
     let wrong = crate::router(h.w.app.clone())
         .oneshot(request(
             &h.w.app,
@@ -583,20 +697,24 @@ async fn errors_keep_the_http_envelope_status_table_and_first_line_cap() {
         ("rate_limited", 429),
         ("read_only", 400),
     ] {
-        let response = super::failed(AppError::app(code, "Owned refusal"));
+        let response = super::failed(AppError::app(code, "Owned refusal"), "history:labelOp");
         assert_eq!(response.status().as_u16(), status);
         assert!(!response.headers().contains_key(header::RETRY_AFTER));
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), error(code, "Owned refusal"));
     }
-    let response = super::failed(AppError::AppWithData {
-        code: "conflict",
-        message: "Owned refusal".into(),
-        data: vec![("privateExtra", json!("not forwarded"))],
-    });
+    let response = super::failed(
+        AppError::AppWithData {
+            code: "conflict",
+            message: "Owned refusal".into(),
+            data: vec![("privateExtra", json!("not forwarded"))],
+        },
+        "history:labelOp",
+    );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), error("conflict", "Owned refusal"));
-    let response = super::failed(AppError::Internal(anyhow::anyhow!("{}\nsecond line", "é".repeat(301))));
+    let response =
+        super::failed(AppError::Internal(anyhow::anyhow!("{}\nsecond line", "é".repeat(301))), "history:labelOp");
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), error("bad_request", &"é".repeat(300)));
 }

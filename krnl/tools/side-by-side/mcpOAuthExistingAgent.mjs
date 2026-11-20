@@ -1,4 +1,4 @@
-/* mcpOAuth.ts:129-145 existingAgent, through its public query. Missing names, ordinary device
+/* mcpOAuth.ts:129-144 existingAgent, through its public query. Missing names, ordinary device
    keys/named agents, owner/admin/member access, removed membership and exact validators compare
    here. Consent/exchange and invited-key provisioning are unported: positive { perms } and revoked
    invited-key results are seeded ONLY in Rust, not proved through consent by this script.
