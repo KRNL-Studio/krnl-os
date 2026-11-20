@@ -140,8 +140,7 @@ fn a_page_never_stores_a_linked_database_name_or_url() {
 }
 
 // TS: hub/convex/databaseLinked.test.ts:30. Agent reads, Markdown round trip, export and local
-// query answers. knowledgeTransport:call still has no doc_write port, so the guarded Markdown
-// replacement uses the human docs:write action. No agent-write transport is asserted here.
+// query answers.
 #[test]
 fn linked_reads_use_local_settings_without_changing_source_settings() {
     let f = fixture("linked-settings");
@@ -185,7 +184,7 @@ fn linked_reads_use_local_settings_without_changing_source_settings() {
     assert_eq!(blocks[0]["props"]["databaseId"], f.db);
     assert_eq!(blocks[0]["props"]["viewId"], f.view);
     assert!(document_markdown(&node).unwrap().contains(&f.db));
-    f.w.ok(&f.w.owner, "docs:write", json!({"docId":f.doc,"markdown":markdown,"expectedRevision":current["revision"]}));
+    http("doc_write", json!({"id":f.doc,"markdown":markdown,"expectedRevision":current["revision"]}));
     let exported = f.w.ok(&f.w.owner, "knowledge:exportPage", json!({"docId":f.doc}));
     assert_eq!(exported["blocks"][0]["type"], "databaseView");
     assert_eq!(exported["blocks"][0]["props"]["databaseId"], f.db);

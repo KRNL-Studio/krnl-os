@@ -3,17 +3,19 @@
    removed member's shape, personal scope with rows of the person's own, role changes, missing
    files, cursors resumed or refused by scope, and deterministic refusals are compared. Signed URLs
    are ephemeral and cannot be compared; real authorised app/credential downloads are covered in
-   scoped Rust tests. Markdown contains clock stamps and id suffixes, and a cursor a page gives
-   embeds clocks and ids, which lib.mjs does not normalise. So no workspace page with Markdown
-   (messages, issues, docs) and no second page is compared; those layout and pagination cases are
-   Rust assertions. Rows are written after the workspace pages that would carry their Markdown.
-   Attachments and file links need upload bytes, which the runner cannot send. "Only a person
-   can export a workspace" needs an agent's session, which the runner has none of. */
+   scoped Rust tests. A cursor holds clocks and ids, so a resumed page is asked for with a cursor
+   each side builds from its own rows. Markdown contains clock stamps and id suffixes, which lib.mjs
+   does not normalise, so no workspace page with Markdown (messages, issues, docs) is compared; those
+   layouts are Rust assertions. Rows are written after the workspace pages that would carry their
+   Markdown. Attachments and file links need upload bytes, which the runner cannot send. "Only a
+   person can export a workspace" needs an agent's session, which the runner has none of. */
 import { by, idOf, jobs, m, missing, q, signIn } from './lib.mjs';
 const own = (step) => by('xp', step);
 const at = (more = () => ({})) => (s) => ({ workspaceId: s.exportsWs, ...more(s) });
 // A cursor as exportWalk.ts encodeCursor writes one, for this person's export of a table.
 const cursorOf = (s, table, pos, workspaceId = s.exportsWs) => JSON.stringify({ v: 1, scope: `workspace:${workspaceId}:${s.exportsMe}:${table}`, pos });
+// A row's position as exportWalk.ts posOf writes it, for a hop whose free index field is `field`.
+const posOf = (row, field) => [row[field] ?? null, row._creationTime, row._id];
 const tables = ['apiKeys', 'roomCodes', 'grants', 'members', 'projects', 'folders', 'channels',
   'messages', 'issues', 'issueDescriptions', 'issueActivity', 'issueMedia', 'reviews', 'issueMoves',
   'retiredKeys', 'sites', 'pins', 'githubInstallations', 'githubRepos', 'workingRules', 'releaseFeeds',
@@ -56,6 +58,11 @@ export default [
   // Past every project id. The value is a string like the field's own: today's backend orders index
   // values as jsonb, where a number sorts above every string, and the core orders them as Convex does.
   own(q('exports:page', at((s) => ({ table: 'channels', cursor: cursorOf(s, 'channels', [['z'.repeat(40), 0, '']]) })))),
+  // #general (no project) and exports-only, by workspaceId_and_projectId. After the first, the other is
+  // left; after the last, nothing.
+  own(q('exports:page', at(() => ({ table: 'channels', cursor: null })), 'exportsChannels', (v) => v.rows)),
+  own(q('exports:page', at((s) => ({ table: 'channels', cursor: cursorOf(s, 'channels', [posOf(s.exportsChannels[0], 'projectId')]) })))),
+  own(q('exports:page', at((s) => ({ table: 'channels', cursor: cursorOf(s, 'channels', [posOf(s.exportsChannels.at(-1), 'projectId')]) })))),
   own(q('exports:page', at((s) => ({ table: 'messages', cursor: cursorOf(s, 'channels', [[null, 0, '']]) })))),
   own(q('exports:page', at((s) => ({ table: 'messages', cursor: cursorOf(s, 'messages', [[null, 0, '']], s.ws) })))),
   own(q('exports:page', at((s) => ({ table: 'messages', cursor: cursorOf(s, 'messages', []) })))),

@@ -1,6 +1,7 @@
 /* knowledgeRestore.ts: internal authorize/prepare/commit reached only through the existing public
    knowledge_restore agent action. Copies, parent-first rich blocks, links, guarded updates and
-   refusal order, including the place, hierarchy, caller, mapping-size and destination refusals.
+   refusal order, including the place, hierarchy, caller, mapping-size, view-only target and
+   destination refusals.
    The fixture alias is kr (runner aliases plus the random person fit 20 letters). OAuth
    provisioning, final-commit races and exclusive attachment/URL checks use local Rust fixtures.
    No upload bytes, HLC, remote-object rollback or live UI coverage is claimed here. */
@@ -37,6 +38,8 @@ export default [
   archive(() => ({ document: source, mode: 'copy', phase: 'content', mcpTokenHash: 'not-a-device' })),
   archive(() => ({ document: source, mode: 'copy', phase: 'content', idMap: Object.fromEntries(Array.from({ length: 10_001 }, (_, i) => [`old${i}`, 'new'])) })),
   viewer(() => ({ document: { ...source, _id: 'viewerCopy' }, mode: 'copy', phase: 'content' })),
+  // A target the key may only view is refused before any guard is read.
+  viewer(replacement),
   // The accepted links advanced the live guards; the original guards are now stale.
   archive(replacement),
   archive((s) => ({ ...replacement(s), expectedRevision: s.restoreLinked.revision, baseVersion: s.restoreLinked.baseVersion }), 'restoreUpdated'),

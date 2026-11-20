@@ -34,7 +34,7 @@ test('restore fixture carries result IDs and revision guards through agent envel
     }
   }
   // After the links, the first replacement still carries the page's original guards.
-  const stale = requests.find(({ keep, request, linked }) => linked && !keep && request.args.document?.title === 'Restored title' && request.args.folder === 'folder');
+  const stale = requests.find(({ keep, request, linked }) => linked && !keep && request.agent === 'recovery@rog' && request.args.document?.title === 'Restored title' && request.args.folder === 'folder');
   assert.equal(stale.request.args.expectedRevision, results.restorePage.revision);
   assert.equal(stale.request.args.baseVersion, results.restorePage.baseVersion);
   // The hierarchy refusal maps the target's parent to the page that hangs beneath the target.
@@ -43,8 +43,11 @@ test('restore fixture carries result IDs and revision guards through agent envel
   const outside = requests.filter(({ request }) => request.args.folder === 'elsewhere');
   assert.deepEqual(outside.map(({ request }) => request.args.mode), ['update', 'copy']);
   assert.equal(outside[1].request.args.document.parentId, 'parent');
-  const viewer = requests.find(({ request }) => request.agent === 'viewer@rog');
-  assert.equal(viewer.request.key, 'viewer-key');
+  const viewer = requests.filter(({ request }) => request.agent === 'viewer@rog');
+  assert.ok(viewer.every(({ request }) => request.key === 'viewer-key'));
+  assert.deepEqual(viewer.map(({ request }) => request.args.mode), ['copy', 'update']);
+  // The view-only update names the restored page, so the target's own access is what refuses it.
+  assert.deepEqual(viewer[1].request.args.idMap, { archivePage: 'page' });
   assert.equal(Object.keys(requests.find(({ request }) => request.args.idMap?.old0).request.args.idMap).length, 10_001);
   assert.deepEqual(state.restoreUpdated, results.restoreUpdated);
 });

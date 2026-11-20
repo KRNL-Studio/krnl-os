@@ -547,9 +547,9 @@ fn a_project_being_deleted_takes_no_run_even_one_asked_for_by_its_channel_alone(
     assert!(x.gone(Table::Projects, &x.vale));
 }
 
-// TS: hub/convex/deleteForever.test.ts:682: the run is kept but listed nowhere (runs:list, the agent's runs), and the
-// database, if still there, is not opened. exports:page (not in the core yet) is left out, and the failed batch is made
-// by marking the step's job failed.
+// TS: hub/convex/deleteForever.test.ts:682: the run is kept but listed nowhere (runs:list, the agent's runs, the
+// workspace export), and the database, if still there, is not opened. The failed batch is made by marking the step's
+// job failed.
 #[test]
 fn a_finished_run_and_a_database_show_nothing_once_their_project_is_being_deleted() {
     let x = Fx::new("df-finished-run");
@@ -579,6 +579,8 @@ fn a_finished_run_and_a_database_show_nothing_once_their_project_is_being_delete
     assert!(!listed.as_array().unwrap().iter().any(|r| r["run"]["_id"] == json!(run)), "{listed}");
     let runs = x.w.ok(&key, agent, "runs", json!({}));
     assert!(!runs.to_string().contains(&run), "{runs}");
+    let exported = x.ok(&x.rohit, "exports:page", json!({ "workspaceId": x.s.ws, "table": "runs", "cursor": null }));
+    assert!(!exported["rows"].as_array().unwrap().iter().any(|r| r["_id"] == json!(run)), "{exported}");
     if !x.gone(Table::Databases, &database) {
         let refusal = x.no(&x.rohit, "databases:open", json!({ "databaseId": database }));
         assert!(refusal.contains("No such database"), "{refusal}");

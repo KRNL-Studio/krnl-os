@@ -2,7 +2,7 @@
    refusal, on this script's own workspace,
    database, page and views. lko owns it; lkv has view access; lkx has no membership.
    Descriptions are reached through knowledge:exportPage, since describe is internal.
-   Agent doc_write transport is unported; guarded round trips use the human docs:write action.
+   Guarded round trips here use the human docs:write action; agentDocumentWrites.mjs compares agent doc_write.
    No timed lease expiry is compared. Calendar/timeline answers use today's UTC day on both sides. */
 import { agent, by, jobs, m, mayFail, missing, q, signIn, step } from './lib.mjs';
 
