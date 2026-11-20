@@ -97,6 +97,7 @@ mod notify;
 mod project_keys;
 mod projects;
 mod purge;
+mod release_feeds;
 mod run_limits;
 mod run_policy;
 mod runs;
@@ -241,6 +242,7 @@ const MODULES: &[Functions] = &[
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
+    release_feeds::FUNCTIONS,
     reviews::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
@@ -277,6 +279,7 @@ const MODULE_JOBS: &[Jobs] = &[
     mcp_oauth::JOBS,
     move_knowledge::JOBS,
     prosemirror::JOBS,
+    release_feeds::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
     whats_true_move_in::JOBS,
@@ -286,8 +289,7 @@ const MODULE_JOBS: &[Jobs] = &[
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
-/// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
-/// before the digest.
+/// Each is in a module's `JOBS`, added by that module's owner.
 /// - `files:sweep` (handler.ts:421 `sweepFiles`, its steps 1 and 4): first, as it runs before the due jobs.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
@@ -299,6 +301,7 @@ const MODULE_JOBS: &[Jobs] = &[
 /// - `whatsTrue:moveIn` (core only): project docs links an earlier import kept aside (whats_true_move_in.rs).
 pub const PERIODIC: &[&str] = &[
     "files:sweep",
+    "releaseFeeds:sweep",
     "clientErrors:digest",
     "issueAging:digest",
     "docContent:moveIn",

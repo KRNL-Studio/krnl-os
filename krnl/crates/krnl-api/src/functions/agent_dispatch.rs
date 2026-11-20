@@ -254,7 +254,16 @@ fn dispatched(app: &App, d: &Dispatch) -> Result<Reply, Reply> {
         let reads = action == "release_products" || action == "release_drafts";
         take(if reads { Limit::AgentRead } else { Limit::AgentWrite }, token_hash, reads)?;
         read_only_refusal()?;
-        return Ok(reply_of(AppError::Unported("whatChanged:agentCall")));
+        let nobody = nobody();
+        let by = super::what_changed::Caller {
+            token_hash: token_hash.to_owned(),
+            agent: d.agent.to_owned(),
+            grant_token_hash: d.grant_token_hash.map(str::to_owned),
+        };
+        return Ok(match super::what_changed::agent_call(&ActionCtx::new(app, Some(&nobody)), &by, action, d.args) {
+            Ok(v) => Reply::Result(v),
+            Err(e) => reply_of(e),
+        });
     }
     if RICH.contains(&action) {
         let reads = action == "doc_read" || action == "knowledge_export";

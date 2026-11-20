@@ -17,11 +17,55 @@ which runs at start and every five minutes with the other periodic jobs
 goes through the change log, so sync sends it as it sends an import. Until a row has moved, an export
 reads it with the live rows and deleting for good takes it with its project, issue or workspace.
 
-Which rows sync (D9): installations, repositories, release feeds and the pull requests no connected
-repository sent go with the workspace's structure; pull request links, changelog entries and proposals
-go with its issues. Handled webhook deliveries, the changes waiting for what changed? and the tries on
-their way there stay on the device that handled the delivery, so a project's "still sending" hold is
-seen only on that device.
+Which rows sync (D9): installations, repositories, release feeds, the records of the tries on their way
+to what changed? (`releaseSends`) and the pull requests no connected repository sent go with the
+workspace's structure; pull request links, changelog entries and proposals go with its issues. Handled
+webhook deliveries and the changes waiting for what changed? stay on the device that handled the
+delivery and sends them. The tries' records sync so that no device deletes a project for good while a
+try another device began may still reach what changed? (decided by the orchestrator during R4).
+
+On `main` a feed takes its changes with it in the same write (`hub/convex/lib/releaseFeeds.ts`
+`dropFeed`). Here a feed turned off or disconnected on another device arrives by sync without the
+changes this device holds for it. One still waiting is forgotten when its next try begins, as `main`
+forgets a change whose feed went first (`hub/convex/releaseFeeds.ts` `begin` and `forward`). One that
+had stopped would never be sent or shown again, so `releaseFeeds:sweep` also forgets the stopped
+changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
+need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`).
+
+## 20 Nov 2026: Enable releases is off in the core
+
+Decided in the KOB-187 port plan (D4).
+
+On `main`, Enable releases makes a what changed? product and its token for a project, and unlinking
+revokes that token, through `hub/convex/lib/provision.ts`, when the deployment has
+`WHAT_CHANGED_ORIGIN`, `WHAT_CHANGED_SECRET`, `WORKOS_API_KEY` and `ATLAS_PUBLIC_URL`. The desktop
+cannot hold that shared secret or ask WorkOS, so the core answers as `main` does without them.
+`whatChanged:status` has `provisioning: null`. `whatChanged:products` checks the person's rights, then
+answers `not_configured` "Enable releases is not set up on this KRNL OS. Use Self-hosted what changed?
+instead." `whatChanged:enable` checks the rights and its arguments, then the sealing key, which the core
+does not have yet (next section), so it answers that key's `not_configured`; given a key, it takes the
+project's lease, answers as products does and gives the lease back. Unlinking drops the link without
+revoking its token and says so: `{ revoked: false, notice }` with `PROVISION_MESSAGES.notRevoked`. The
+agent tools `release_products`, `release_enable` and `release_unlink` answer the same. A product is
+linked by hand with a scoped token (Self-hosted what changed?, `whatChanged:link`).
+
+The configured paths (`openSession` onwards, `spend`, the opened/settled records) are not in the core;
+porting them is unit R5 of the plan, which waits for this decision to change.
+
+## 20 Nov 2026: the core has no key to seal what changed? tokens yet
+
+Decided in the KOB-187 port plan (D5).
+
+On `main`, a linked product's token is sealed with AES-256-GCM under `WHAT_CHANGED_ENCRYPTION_KEY`,
+bound to its project (`hub/convex/lib/whatChanged.ts:133-151`). The core seals and opens the same way,
+`iv.tag.body` in base64, but takes the key from one seam, `key` in
+`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, which gives none today. So every seal and
+open answers as `main` does with the key unset: `not_configured` "what changed? encryption is not
+configured on this KRNL OS". A link by hand is refused that way after what changed? has accepted its
+token, enable stops there before it takes the project's lease, and a command or capture through a link
+saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
+scope key, so that every member's device can open a link, and the seam is where that goes. The core's
+tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
 
 ## 20 Nov 2026: what's true? on the desktop holds no token and enables nothing
 

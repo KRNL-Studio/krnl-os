@@ -118,11 +118,12 @@ impl Scope {
             Table::GithubLinks => Some(Scope::Issues),
             Table::ChangelogEntries => Some(Scope::Issues),
             Table::GithubProposals => Some(Scope::Issues),
-            // Webhook deliveries already handled, and the changes and tries on their way to what changed?, stay
-            // with the device that handled the delivery and sends them.
+            // Webhook deliveries already handled, and the changes on their way to what changed?, stay with the
+            // device that handled the delivery and sends them. Each try's record goes with the workspace, so a
+            // project is not deleted for good on another device while a try may still reach what changed?.
             Table::GithubDeliveries => None,
             Table::ReleaseFeedQueue => None,
-            Table::ReleaseSends => None,
+            Table::ReleaseSends => Some(Scope::Workspace),
         }
     }
 
@@ -149,6 +150,14 @@ mod tests {
             assert_eq!(Scope::of(table), Some(Scope::Issues));
         }
         assert_eq!(Scope::of(Table::SiteConnections), None);
+    }
+
+    #[test]
+    fn tries_on_their_way_to_what_changed_go_with_the_workspace_and_the_changes_stay() {
+        assert_eq!(Scope::of(Table::ReleaseSends), Some(Scope::Workspace));
+        assert_eq!(Scope::of(Table::ReleaseFeeds), Some(Scope::Workspace));
+        assert_eq!(Scope::of(Table::ReleaseFeedQueue), None);
+        assert_eq!(Scope::of(Table::GithubDeliveries), None);
     }
 
     /// A table whose rows stay on their device (krnl-store never logs their changes) is in no scope,
