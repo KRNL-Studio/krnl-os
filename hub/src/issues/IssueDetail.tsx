@@ -41,6 +41,7 @@ import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
+import { Card } from '@/components/ui/card';
 
 /** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
 function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt: number } }) {
@@ -305,7 +306,7 @@ function IssueDetailView() {
                 onChange={(e) => setTitle(e.target.value)}
                 onBlur={() => title.trim() && title !== issue.title && void set({ title })}
                 onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-                className="w-full rounded-md bg-transparent font-display text-[1.5rem] leading-tight font-bold tracking-[-0.03em] sm:text-[1.75rem]"
+                className="w-full rounded-md bg-transparent font-display text-xl leading-tight font-bold tracking-[-0.03em] sm:text-2xl"
               />
             </h1>
 
@@ -391,7 +392,7 @@ function IssueDetailView() {
                       )}
                     </li>
                   ) : (
-                    <li key={entry._id} className="rounded-xl bg-card p-3 shadow-raised">
+                    <Card render={<li />} key={entry._id} className="p-3">
                       <div className="issue-activity-heading mb-1 flex items-center gap-2 text-base">
                         <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={20} />
                         <b className="font-medium">{author?.name}</b>
@@ -401,7 +402,7 @@ function IssueDetailView() {
                         </time>
                       </div>
                       <Markdown body={entry.body} names={names} className="text-base" />
-                    </li>
+                    </Card>
                   ),
                 )}
               </ol>

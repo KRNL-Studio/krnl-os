@@ -12,6 +12,7 @@ import { NativeSelect } from '@/components/NativeSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { rowAction } from '@/lib/labels';
+import { confirmAction } from '@/lib/confirm';
 
 type Device = FunctionReturnType<typeof api.runLimits.devices>[number];
 type Member = FunctionReturnType<typeof api.members.list>[number];
@@ -51,7 +52,8 @@ function HeldRuns({ device }: { device: Device }) {
   const releaseAll = useMutation(api.runs.releaseDevice);
   const held = device.held;
   if (!held || (!held.unreadable && held.runs.length === 0)) return null;
-  const ask = (what: string) => confirm(`Release ${what}?\n\n${RELEASE_WARNING}`);
+  const ask = (what: string) =>
+    confirmAction({ title: `Release ${what}?`, description: RELEASE_WARNING, confirmLabel: 'Release', destructive: true });
   return <div className="space-y-2 border-t border-border/70 px-3 py-3 text-xs">
     <p className="text-base font-medium">Held to runs</p>
     <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
@@ -70,13 +72,13 @@ function HeldRuns({ device }: { device: Device }) {
             ]} />
           </span>
         </span>
-        <Button type="button" variant="outline" size="sm" onClick={() => {
-          if (ask(`${r.agent}'s run, started by ${r.startedBy}`)) void release({ runId: r.runId }).then(() => toast.success('Run released'), (e) => toast.error(errorText(e)));
+        <Button type="button" variant="outline" size="sm" onClick={async () => {
+          if (await ask(`${r.agent}'s run, started by ${r.startedBy}`)) void release({ runId: r.runId }).then(() => toast.success('Run released'), (e) => toast.error(errorText(e)));
         }} aria-label={rowAction('Release', `${r.agent}, started by ${r.foreign ? r.startedBy : 'you'}`)}>Release</Button>
       </li>)}
     </ul>
-    {(held.unreadable || held.runs.length > 1) && <Button type="button" variant="outline" size="sm" onClick={() => {
-      if (ask(`every run held on ${device.label}`)) void releaseAll({ keyId: device.keyId }).then((n) => toast.success(`${n} ${n === 1 ? 'run' : 'runs'} released`), (e) => toast.error(errorText(e)));
+    {(held.unreadable || held.runs.length > 1) && <Button type="button" variant="outline" size="sm" onClick={async () => {
+      if (await ask(`every run held on ${device.label}`)) void releaseAll({ keyId: device.keyId }).then((n) => toast.success(`${n} ${n === 1 ? 'run' : 'runs'} released`), (e) => toast.error(errorText(e)));
     }}>Release all</Button>}
   </div>;
 }

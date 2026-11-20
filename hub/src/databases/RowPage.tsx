@@ -21,7 +21,7 @@ import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { errorText } from '@/lib/errors';
 import { Cell } from './Cell';
 import { RowMenu } from './Subitems';
-import { ConfirmDialog } from './Confirm';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { PropertyIcon } from './PropertyIcon';
 import { formatStamp, isPinned, leadProperty, presentValue, recordBlock, undoLabel, withPin } from './presentation';
 import { requestForView } from '../../shared/databaseViewRequest';
@@ -775,7 +775,7 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
                 {c.author}
                 <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
               </p>
-              <div className="text-[15px] leading-6">
+              <div className="text-md leading-6">
                 <Markdown body={c.body} />
               </div>
               {c.canRemove && (

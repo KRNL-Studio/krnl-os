@@ -6,6 +6,7 @@ import { ThemeProvider } from '@/lib/theme';
 import { ConvexProviderWithAuthKit } from './ConvexProviderWithAuthKit';
 import { ErrorBoundary } from './ErrorBoundary';
 import { AppToaster } from '@/shell/AppToaster';
+import { ConfirmHost } from '@/components/ConfirmDialog';
 import { App } from './app/App';
 
 export function boot() {
@@ -21,6 +22,7 @@ export function boot() {
             <BrowserRouter>
               <App />
               <AppToaster />
+              <ConfirmHost />
             </BrowserRouter>
           </ConvexProviderWithAuthKit>
         </AuthProvider>

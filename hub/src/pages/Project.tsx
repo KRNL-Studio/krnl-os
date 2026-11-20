@@ -32,6 +32,7 @@ import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { FolderPage } from '@/folders/FolderPage';
 import { FolderLock, FolderNameDialog } from '@/folders/FolderUI';
 import { useCanOrganise, useFolders } from '@/folders/model';
+import { Card } from '@/components/ui/card';
 
 const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
 const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
@@ -121,7 +122,7 @@ function Overview() {
       </PageHeader>
       <div className="animate-rise mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
         <div className="flex items-center gap-3.5">
-          <span className="flex size-11 shrink-0 items-center justify-center rounded-xl font-display text-xl font-bold text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.25),0_4px_12px_-6px_rgb(0_0_0/0.35)]" style={{ background: `linear-gradient(155deg, color-mix(in oklch, ${project.color}, white 20%), ${project.color})` }} aria-hidden>
+          <span className="flex size-11 shrink-0 items-center justify-center rounded-xl font-display text-xl font-bold text-white" style={{ background: project.color }} aria-hidden>
             {project.name[0]}
           </span>
           <div className="min-w-0">
@@ -188,7 +189,7 @@ function HomeCard({
   children: React.ReactNode;
 }) {
   return (
-    <section aria-label={title} className="flex min-w-0 flex-col rounded-xl bg-card shadow-raised">
+    <Card render={<section />} aria-label={title} className="flex min-w-0 flex-col">
       <header className="flex h-10 shrink-0 items-center gap-2 px-4">
         <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
         {count !== undefined && <span className="font-mono text-xs text-muted-foreground tabular-nums">{count}</span>}
@@ -200,7 +201,7 @@ function HomeCard({
         )}
       </header>
       <div className="flex min-w-0 flex-col px-2 pb-2">{children}</div>
-    </section>
+    </Card>
   );
 }
 
@@ -511,14 +512,14 @@ function PersonRow({ p }: { p: Person }) {
     <li className="flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2">
       <span className="relative shrink-0">
         <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={30} />
-        <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card', p.live ? 'bg-emerald-500' : 'bg-muted-foreground/35')} aria-hidden />
+        <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card', p.live ? 'bg-success-fg' : 'bg-muted-foreground/35')} aria-hidden />
       </span>
       <div className="min-w-16 flex-1">
         <p className="truncate text-base font-medium">
           {p.name}
           {p.id === w.me._id && <span className="font-normal text-muted-foreground"> (you)</span>}
         </p>
-        <p className={cn('truncate text-xs', p.live ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground')}>
+        <p className={cn('truncate text-xs', p.live ? 'text-success-fg' : 'text-muted-foreground')}>
           <span className="sr-only">{p.live ? 'Online. ' : 'Not online. '}</span>
           {status}
         </p>

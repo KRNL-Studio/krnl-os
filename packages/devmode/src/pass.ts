@@ -6,15 +6,20 @@ import { createRemoteJWKSet, errors, jwtVerify, type JWK, type JWTPayload } from
  *
  * The contract KRNL OS signs to (ES256 JWT):
  *   iss   the KRNL OS origin, e.g. https://os.krnl.studio
- *   aud   the app's origin, exactly as the browser sends it
+ *   aud   the app's origin, exactly as the browser sends it (one string)
  *   sub   the KRNL OS member's id
  *   site  the KRNL OS dev mode site id
  *   scope "devmode"
+ *   jti   the pass's own random id: the app accepts each pass once (see ReplayStore)
  *   iat, exp  at most MAX_PASS_SECONDS apart
  */
 export interface Pass {
   member: string;
   site: string;
+  /** The app origin this pass was signed for: one of the handler's `origin`s, exactly. */
+  origin: string;
+  /** The pass's own id. A pass without one is refused. */
+  jti: string;
   expiresAt: Date;
 }
 
@@ -32,31 +37,38 @@ export interface PassIssuer {
 
 export interface PassCheck {
   krnl: PassIssuer;
-  origin: string;
+  /** The app origin a pass may name, or a list of them, each matched exactly against its `aud`. */
+  origin: string | readonly string[];
   site: string;
 }
+
+/** A pass id is a random UUID; this only keeps a stored one from being unbounded. */
+const MAX_JTI_LENGTH = 200;
 
 type KeyInput = Parameters<typeof jwtVerify>[1];
 
 export function passVerifier(check: PassCheck): (token: string) => Promise<Pass | null> {
+  const origins = typeof check.origin === 'string' ? [check.origin] : check.origin;
   const key: KeyInput =
     check.krnl.key ??
     createRemoteJWKSet(new URL(check.krnl.jwksUrl ?? '/.well-known/devmode-jwks.json', check.krnl.issuer));
   return async (token) => {
     let payload: JWTPayload;
     try {
+      // `aud` is checked below, against the list: exactly one string, never an array that merely contains one.
       ({ payload } = await jwtVerify(token, key, {
         issuer: check.krnl.issuer,
-        audience: check.origin,
         algorithms: ['ES256'],
-        requiredClaims: ['sub', 'iat', 'exp'],
+        requiredClaims: ['sub', 'iat', 'exp', 'aud', 'jti'],
       }));
     } catch (error) {
       if (error instanceof errors.JOSEError) return null;
       throw error;
     }
     if (payload.scope !== 'devmode' || payload.site !== check.site) return null;
+    if (typeof payload.aud !== 'string' || !origins.includes(payload.aud)) return null;
+    if (typeof payload.jti !== 'string' || payload.jti === '' || payload.jti.length > MAX_JTI_LENGTH) return null;
     if (payload.exp! - payload.iat! > MAX_PASS_SECONDS) return null;
-    return { member: payload.sub!, site: check.site, expiresAt: new Date(payload.exp! * 1000) };
+    return { member: payload.sub!, site: check.site, origin: payload.aud, jti: payload.jti, expiresAt: new Date(payload.exp! * 1000) };
   };
 }

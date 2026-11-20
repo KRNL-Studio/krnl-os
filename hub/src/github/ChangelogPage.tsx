@@ -13,6 +13,7 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { GitHubDialog } from './GitHubDialog';
+import { Card } from '@/components/ui/card';
 
 const RETURNED: Record<string, () => void> = {
   'connected': () => toast.success('GitHub is connected. Pick the repositories for this project.'),
@@ -138,9 +139,9 @@ export function ChangelogPage() {
                     </ul>
                   )}
                   {e.notes.trim() && (
-                    <div className="mt-3 rounded-xl bg-card p-4 shadow-raised">
+                    <Card variant="padded" className="mt-3">
                       <Markdown body={e.notes} className="text-sm" />
-                    </div>
+                    </Card>
                   )}
                 </article>
               </li>

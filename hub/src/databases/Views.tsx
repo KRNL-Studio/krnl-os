@@ -143,7 +143,7 @@ function GalleryCard({ row, props }: { row: DatabaseRow; props: ViewProps }) {
         <footer className="flex items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
           <span
             aria-hidden
-            className="grid size-5 place-items-center rounded-full bg-muted text-[10px] font-medium text-foreground"
+            className="grid size-5 place-items-center rounded-full bg-muted text-3xs font-medium text-foreground"
           >
             {ownerName ? ownerName.slice(0, 1).toUpperCase() : '–'}
           </span>
@@ -585,7 +585,7 @@ function Board(props: ViewProps) {
       </div>
       <DragOverlay>
         {active && (
-          <div className="rounded-lg border bg-background p-4 shadow-lg text-base w-64">{title(active, props)}</div>
+          <div className="rounded-lg border bg-background p-4 shadow-float text-base w-64">{title(active, props)}</div>
         )}
       </DragOverlay>
     </DndContext>
@@ -803,7 +803,7 @@ function Calendar(props: ViewProps) {
           </aside>
         </div>
         <DragOverlay>
-          {active && <div className="rounded border p-3 bg-background shadow-lg text-base">{title(active, props)}</div>}
+          {active && <div className="rounded border p-3 bg-background shadow-float text-base">{title(active, props)}</div>}
         </DragOverlay>
       </DndContext>
     </>

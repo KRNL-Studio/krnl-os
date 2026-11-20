@@ -77,7 +77,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
               <ul className="space-y-1.5 text-base" role="status" aria-label="What the device found">
                 {status.found.map((f) => (
                   <li key={f.name} className="flex items-center gap-2">
-                    {f.ready ? <Check className="size-4 text-emerald-600" aria-hidden /> : <CircleAlert className="size-4 text-amber-600" aria-hidden />}
+                    {f.ready ? <Check className="size-4 text-success-fg" aria-hidden /> : <CircleAlert className="size-4 text-warning-fg" aria-hidden />}
                     <span className="font-medium">{f.name}@{status.device}</span>
                     <span className="text-muted-foreground">
                       {f.note}

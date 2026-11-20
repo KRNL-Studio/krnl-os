@@ -1,8 +1,13 @@
 /* The landing page: Atlas's own light theme. Warm paper, ink, an iris
    accent and one bright colour per room. Always light, whatever the app's
-   theme. Everything that moves settles under prefers-reduced-motion. */
+   theme. Everything that moves settles under prefers-reduced-motion.
+   Its two display faces are its own: the app is set in Geist alone. */
+@import "@fontsource-variable/bricolage-grotesque";
+@import "@fontsource/instrument-serif/latin-400-italic.css";
 
 .landing {
+  --font-display: 'Bricolage Grotesque Variable', 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-serif: 'Instrument Serif', Georgia, 'Times New Roman', serif;
   --paper: #fbf8f3;
   --paper-2: #f5f1ea;
   --white: #ffffff;
@@ -35,6 +40,11 @@
   background: var(--paper);
   color: var(--ink);
   font-family: var(--font-sans);
+}
+/* The app's font-display utility is written as var(--font-sans) (@theme inline in src/index.css), so it never
+   reads the --font-display above: the wordmarks in the header and footer take Bricolage from here. */
+.landing .font-display {
+  font-family: var(--font-display);
 }
 .landing ::selection { background: var(--sun); color: var(--ink); }
 

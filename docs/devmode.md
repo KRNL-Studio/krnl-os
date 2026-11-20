@@ -16,9 +16,9 @@ Dev mode puts a pencil on the apps a project builds. A team member opens it on t
    ></script>
    ```
 
-   Add `data-build="<commit>"` to record which build a pin was left on. If the app sets a Content-Security-Policy, allow `https://os.krnl.studio` in `script-src` and `frame-src`.
+   Add `data-build="<commit>"` to record which build a pin was left on. If the app sets a Content-Security-Policy, it needs `script-src` for KRNL OS's origin on every page (the snippet's file, and the overlay it adds), and while dev mode is open `frame-src` for it too (the frame that holds the connection), `connect-src 'self'` (its own `/krnl-devmode` route, for the Test panel), `style-src 'unsafe-inline'` (the toolbar's own styles) and `img-src data:` (screenshots). The Dev mode page shows them (`src/devmode/install.ts`), and `features/devmode/open.mjs` runs a test app with exactly that policy through connecting and filing a pin, failing on any violation.
 
-The snippet does nothing until someone opens dev mode in that tab: `#krnl` at the end of the address, or Alt+Shift+K (Option+Shift+K on a Mac). Each site on the Dev mode page has an **Open with dev mode** link that does the first, and shows the shortcut for the viewer's keyboard. It stays open for the tab until closed.
+The snippet does nothing until someone opens dev mode in that tab: `#krnl` at the end of the address (on a full load, or when only the hash changes), or Alt+Shift+K (Option+Shift+K on a Mac). It reads nothing from the page and sends nothing before then. Each site on the Dev mode page has an **Open with dev mode** link that does the first, and shows the shortcut for the viewer's keyboard. Dev mode stays open for the tab, even across a redirect that drops the `#krnl`, until it is closed from its bar (or by the shortcut); closing it makes the tab forget it. An overlay file that does not arrive is forgotten too, and asking again tries again.
 
 ## Using it
 
@@ -40,7 +40,7 @@ The panel calls the app at `/krnl-devmode` on the page's own origin. An app that
 
 ### The pass
 
-Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for one member, one site and one exact origin, valid for 300 seconds. The overlay asks the frame for one (`pass`) when it needs it and keeps it until a minute before it runs out.
+Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for one member, one site and one exact origin, valid for 300 seconds. The overlay asks the frame for a new one (`pass`) for every call it makes to the app, because the app accepts each pass once.
 
 | Claim | Value |
 | --- | --- |
@@ -50,11 +50,12 @@ Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for o
 | `site` | the dev mode site's id |
 | `scope` | `devmode` |
 | `iat`, `exp` | 300 seconds apart |
-| `jti` | a new id for each pass |
+| `jti` | a new random id for each pass (a UUID); the app refuses one it has already seen |
 
 The header names the key (`kid`). Apps check passes against `GET /.well-known/devmode-jwks.json`, which holds only the public halves.
 
-- **Who gets one**: a connected browser's member, while they can still edit issues where the site files (the same check as filing a pin), for the origin they connected on. A member who can only view sees pins but not **Test as**. Removing the member, the address or the site, or moving the site's issues into a folder they cannot open, stops passes at once. At most 30 a minute per member.
+- **Each pass is used once.** The package's handler remembers every `jti` until its pass expires (at most 300 seconds) and answers a second use with the same 404 as no pass. The default store is the server's memory, bounded at 10 000 live passes (it refuses the next one when full, rather than forget one). An app on many serverless instances gives the handler a shared `replay` store; the package README says how. A pass without a `jti` is refused. `origin` takes a list, each matched exactly against `aud`.
+- **Who gets one**: a connected browser's member, while they can still edit issues where the site files (the same check as filing a pin), for the origin they connected on. A member who can only view sees pins but not **Test as**. Removing the member, the address or the site, or moving the site's issues into a folder they cannot open, stops passes at once. At most 30 a minute per member, which is enough for a pass per call.
 - **What it can do**: only what the app's own dev mode allows, at that one origin, for five minutes. It means nothing to KRNL OS, which never accepts one. Like the frame's other calls, any script on an approved address can ask for one, so the warning under **What it cannot stop** covers it too.
 - **The keys**: `ATLAS_DEVMODE_KEYS` holds a JWK set of ES256 private keys, each with its own `kid`. The first one signs; all are published. Without it, KRNL OS issues no passes (the panel says so, and so does the Dev mode page: "Signing is not configured on this server") and the key set is empty. `npm run deploy` refuses to deploy when it is missing or has no keys. A set that is there but unusable makes the key set answer 503 and is logged, never printed. The value is in Vault OS (project Atlas).
 - **Rotating**: make a new key, put it first, deploy. Apps that meet a pass with an unknown `kid` fetch the set again. Drop the old key once its last passes have run out and apps have refetched: ten minutes is plenty.
@@ -114,11 +115,12 @@ The new indexes need `npm run db:migrate`.
 
 - `hub/convex/devmode.ts`: sites, connecting, the frame's calls, filing, and an issue's pins. `hub/convex/lib/devmode.ts`: origin and address cleaning, limits, how an element is named.
 - `hub/convex/http.ts`: `GET /api/devmode/frame`, `POST /api/devmode/call` (signing passes after `devmode.framePass` checks the member) and `GET /.well-known/devmode-jwks.json`. `hub/convex/lib/devmodePass.ts`: the keys and minting.
-- `hub/src/devmode/embed/`: the three scripts, built by `devmodeScripts()` in `hub/server/vite.ts` to `/devmode.js` (the loader apps include), `/devmode-overlay.js` (toolbar, pencil, pins, evidence, screenshots) and `/devmode-frame.js` (the frame).
+- `hub/src/devmode/embed/`: the three scripts, built by `devmodeScripts()` in `hub/server/vite.ts` to `/devmode.js` (the loader apps include), `/devmode-overlay.js` (toolbar, pencil, pins, evidence, screenshots) and `/devmode-frame.js` (the frame). The overlay is also released as a pinned file (below).
+- `packages/devmode/src/loader.ts` (`startDevmode`) and `script.ts` (the entry of the prebuilt `dist/devmode-loader.js`): the package's loader, which adds the pinned overlay with its hash. Apps include the hosted `/devmode.js` until the package is published. `pinned.ts` holds the overlay's address and hash, written by the release. `hub/src/devmode/install.ts`: the Content-Security-Policy the Dev mode page shows.
 - `hub/public/devmode/v/<version>/overlay.js`: the released overlays, which never change. `hub/src/devmode/releases.json`: every released version with its hash and the commit it was built from. `hub/server/devmodeRelease.ts` and `hub/scripts/devmode-release.ts`: the release. `hub/server/devmodeBundle.ts` and `devmodeCheck.ts`: how the scripts are built, and what a bundle must not contain.
 - `hub/src/devmode/embed/app.ts` and `panel.ts`: the Test panel, and its calls to the app's `@krnl/devmode`.
 - `hub/src/devmode/`: the approval window, the sites page and the issue's pins.
-- Tests: `hub/tests/devmode-bundle.test.ts` (the bundle is self-contained, markup comes only from fixed strings), `hub/tests/devmode-release.test.ts` (each listed file is there and matches its hash, the release script), `hub/tests/devmode-protocol.test.ts`, `hub/convex/devmode.test.ts`, `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
+- Tests: `hub/tests/devmode-bundle.test.ts` (the bundle is self-contained, markup comes only from fixed strings), `hub/tests/devmode-release.test.ts` (each listed file is there and matches its hash, the release script), `hub/tests/devmode-protocol.test.ts`, `hub/convex/devmode.test.ts`, `hub/tests/devmode-install.test.ts` (the policy the Dev mode page shows), `hub/tests/devmode-loader.test.ts` (when the hosted `/devmode.js` shows dev mode and forgets a file that failed), `packages/devmode/test/loader.test.ts` (when the loader opens, forgets and listens; what it may touch), `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
 - In a real browser: `.claude/skills/verify/features/devmode.md` runs a cross-site test app through connecting, pinning, the edges, phone width, dark mode and the Test panel.
 
 ## Decided (19 October 2026, Rohit)

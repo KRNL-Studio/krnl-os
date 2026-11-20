@@ -12,6 +12,7 @@ import terms from './legal/terms.md?raw';
 import security from './legal/security.md?raw';
 import pricing from './legal/pricing.md?raw';
 import contact from './legal/contact.md?raw';
+import { withoutFrontMatter } from './legal/frontMatter';
 
 const TEXT: Record<LegalSlug, string> = { privacy, terms, security, pricing, contact };
 
@@ -48,7 +49,7 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
             Draft, not published. The highlighted facts are still to be confirmed.
           </p>
         )}
-        <h1 className="font-display text-[2rem] leading-tight font-bold tracking-[-0.03em]">{page.title}</h1>
+        <h1 className="font-display text-2xl leading-tight font-bold tracking-[-0.03em]">{page.title}</h1>
         <div className="legal-text mt-6 space-y-4 text-base leading-7 text-foreground/90">
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
@@ -60,7 +61,7 @@ export function LegalPage({ slug }: { slug: LegalSlug }) {
               code: ({ children }) => <code className="rounded bg-muted px-1 font-mono text-[0.9em]">{children}</code>,
             }}
           >
-            {marked(TEXT[slug])}
+            {marked(withoutFrontMatter(TEXT[slug]))}
           </ReactMarkdown>
         </div>
       </main>

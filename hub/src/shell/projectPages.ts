@@ -5,22 +5,21 @@ export type ProjectPage = {
   key: string;
   label: string;
   icon: LucideIcon;
-  tone: string;
   /** Whether the person with these permissions is offered the page. */
   show: boolean;
   to: string;
 };
 
-/** The pages in a project's own navigation, in order, and who is offered each one. */
+/** The pages in a project's own navigation, in order, and who is offered each one. Their icons stay grey:
+ *  the sidebar is quiet so that what waits on you stands out. */
 export function projectPages(root: string, perms: Perms): ProjectPage[] {
   return [
-    { key: 'overview', label: 'Overview', icon: LayoutDashboard, tone: 'text-primary!', show: true, to: root },
-    { key: 'chat', label: 'Chat', icon: Hash, tone: 'text-room-chat!', show: perms.chat !== 'none', to: `${root}/chat` },
+    { key: 'overview', label: 'Overview', icon: LayoutDashboard, show: true, to: root },
+    { key: 'chat', label: 'Chat', icon: Hash, show: perms.chat !== 'none', to: `${root}/chat` },
     {
       key: 'issues',
       label: 'Issues',
       icon: CircleDot,
-      tone: 'text-room-issues!',
       show: perms.issues !== 'none',
       to: `${root}/issues`,
     },
@@ -29,7 +28,6 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
       key: 'product-docs',
       label: 'Product docs',
       icon: FileCheck2,
-      tone: 'text-room-docs!',
       show: perms.docs !== 'none',
       to: `${root}/product-docs`,
     },
@@ -37,7 +35,6 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
       key: 'releases',
       label: 'Releases',
       icon: ScrollText,
-      tone: 'text-room-issues!',
       show: perms.issues !== 'none' && perms.docs !== 'none',
       to: `${root}/releases`,
     },
@@ -46,7 +43,6 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
       key: 'devmode',
       label: 'Dev mode',
       icon: MapPin,
-      tone: 'text-room-issues!',
       show: perms.issues !== 'none',
       to: `${root}/devmode`,
     },
@@ -54,7 +50,6 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
       key: 'changelog',
       label: 'Changelog',
       icon: ScrollText,
-      tone: 'text-room-issues!',
       show: perms.issues !== 'none',
       to: `${root}/changelog`,
     },
@@ -62,7 +57,6 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
       key: 'docs',
       label: 'Knowledge',
       icon: FileText,
-      tone: 'text-room-docs!',
       show: perms.docs !== 'none',
       to: `${root}/docs`,
     },
@@ -70,7 +64,6 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
       key: 'boards',
       label: 'Boards',
       icon: Waypoints,
-      tone: 'text-room-boards!',
       show: perms.boards !== 'none',
       to: `${root}/boards`,
     },

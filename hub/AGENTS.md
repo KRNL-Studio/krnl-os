@@ -55,6 +55,10 @@ run `npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and
 - Copy and comments: plain British English, short sentences, no em dashes.
 - UI: shadcn/ui components and the existing tokens; no decorative shadows or coloured left
   accent bars. Check new screens at phone width too (`src/mobile.css`).
+- The look is D · Kernel (KOB-166): one sidebar and one inset panel, Geist and
+  Geist Mono only, hairlines instead of shadows, orange only for what waits on you, and a muted identity
+  hue per person or agent (`src/lib/identity.ts`). Boxes are `Card`, rows of facts are `Table`, questions
+  before an irreversible action are `ConfirmDialog` or `confirmAction`.
 - Before a PR: `npm run lint` (it typechecks), `npm test` and `npm run build`. Don't run
   `npm run format` over the repo; format only the files you touch.
 - `npm run lint` gives eslint a 4 GB heap. Its type-aware rules passed the 2 GB Node allows on CI's runner
@@ -81,6 +85,9 @@ structure, types, lint, test, and only then words.
 | A person is marked removed only by `endMembership` (`convex/members.ts`), for leaving and for being removed alike | Removing someone left their device keys working, and a person let back in with a room code got their old keys, MCP connections and dev mode sign-ins back (KOB-17) | `tests/membership-gate.test.ts` fails when another file marks a member removed; `convex/leave.test.ts` |
 | Generated API and module list match `convex/` | New functions were left out of the generated types (c2f005b) | A test fails on drift; `npm run codegen` fixes it |
 | The repository is private: nothing a visitor reads says open source, MIT, fork or self-hosting, or links the repo | The landing page promised an open source release that was never made (KOB-27) | `tests/public-copy.test.ts` |
+| Font sizes in class names come from the type scale in `src/index.css` (`text-2xs` to `text-2xl`), never `text-[Npx]`. CSS files and inline styles take the same sizes, unchecked | Pages had drifted to 26 sizes (KOB-166), so no two screens set the same line the same way | `atlas/type-scale` (`eslint/atlas.js`) reads strings in `src/**/*.{ts,tsx}` only, tested in `tests/lint-rules.test.ts` |
+| Colours in class names are tokens from `src/index.css`, never a Tailwind palette colour (`text-orange-500`) or a literal (`bg-[#…]`). CSS files use the tokens too, unchecked | A palette class has one value for both themes and no contrast check; the releases pages wrote one orange six ways (KOB-166) | `atlas/token-colours` (`eslint/atlas.js`), tested in `tests/lint-rules.test.ts`; `tests/contrast-tokens.test.ts` checks the tokens |
+| Ask before an irreversible action with `confirmAction` (`src/lib/confirm.ts`) or `<ConfirmDialog>`, never `window.confirm` | A native confirm blocks the page, cannot be styled, and some embedded views skip it and answer no at once | `no-alert` in `eslint.config.js` |
 | Plain British English, no em dashes, in copy and comments | House style | Review only |
 | MCP tools have bare names (`issue`, `doc_read`) on the `krnl-os` server; the old `atlas_` names are hidden aliases only | Claude shows "server: tool", so a prefix says the name twice, and the product is no longer Atlas (KOB-49) | `tests/tool-names.test.ts` fails if a page, message, prompt or doc names an old tool |
 

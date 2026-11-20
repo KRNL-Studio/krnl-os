@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils';
  * The one pill for status and labels. `tone` picks the hue; `variant` picks the shape:
  * `soft` is a tinted pill with a dot (status), `outline` a neutral bordered tag (step, kind, label).
  * Status tones use the status palette; teal, orange and pink are for database select options only.
+ * `accent` is a stronger neutral (a decision, an approved draft), not orange: orange is for what waits on you.
  */
 export const BADGE_TONES = [
   'neutral',
@@ -59,7 +60,7 @@ const badgeVariants = cva(
       { variant: 'soft', tone: 'orange', className: 'bg-hue-orange-bg text-hue-orange-fg' },
       { variant: 'soft', tone: 'pink', className: 'bg-hue-pink-bg text-hue-pink-fg' },
       { variant: 'outline', tone: 'neutral', className: 'border-ink-300 text-ink-700' },
-      { variant: 'outline', tone: 'accent', className: 'border-accent-500/30 text-accent-500' },
+      { variant: 'outline', tone: 'accent', className: 'border-foreground/30 text-foreground' },
       { variant: 'outline', tone: 'info', className: 'border-info-fg/30 text-info-fg' },
       { variant: 'outline', tone: 'backlog', className: 'border-status-backlog-fg/30 text-status-backlog-fg' },
       { variant: 'outline', tone: 'todo', className: 'border-status-todo-fg/30 text-status-todo-fg' },
@@ -81,7 +82,7 @@ const badgeVariants = cva(
 /** The dot that leads a soft pill; it takes the pill's text colour. */
 const dotTone: Partial<Record<BadgeTone, string>> = {
   neutral: 'bg-ink-500',
-  accent: 'bg-accent-500',
+  accent: 'bg-foreground',
   info: 'bg-info-fg',
   backlog: 'bg-status-backlog-fg',
   todo: 'bg-status-todo-fg',

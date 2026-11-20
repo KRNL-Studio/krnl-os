@@ -67,7 +67,7 @@
   padding-top: 0.75rem;
 }
 
-/* Links are the accent, underlined in a soft tint, never the browser blue. */
+/* Links are ink, underlined in a soft tint, never the browser blue: orange is kept for what waits on you. */
 .document-editor .bn-container a,
 .document-editor .bn-editor a {
   color: var(--primary);
@@ -79,7 +79,6 @@
 }
 .document-editor .bn-container a:hover,
 .document-editor .bn-editor a:hover {
-  color: var(--accent-ink);
   text-decoration-color: currentColor;
 }
 .document-editor .bn-container a:focus-visible {
