@@ -2,10 +2,6 @@
 //! App, a project's repositories and the one a name picks, and the feeds a repository sends to what changed?
 //! with the changes on their way there. TS: hub/convex/lib/releaseFeeds.ts:1-66, hub/convex/github.ts:37, :64-74 and
 //! :843-856.
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the GitHub and releases ports (G2 to G5, R2, R4) call these as they land")
-)]
 
 use std::collections::HashMap;
 

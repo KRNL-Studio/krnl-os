@@ -4,7 +4,7 @@
 //! hours; then it stops, and an owner or admin can send it again. A try lost with the job that ran it is sent again
 //! by the sweep (`releaseFeeds:sweep`, every five minutes).
 //!
-//! Nothing here produces a change until the App's webhook is ported (G5), which calls `forward_to_releases`. The
+//! The App's webhook (github_ingest.rs) hands each pull request and push to `forward_to_releases`. The
 //! changes and their tries are kept on the device that handled the delivery, while the feeds and the records of the
 //! tries sync with the workspace (krnl/DECISIONS.md, the GitHub and release tables).
 use std::cell::RefCell;
@@ -96,7 +96,7 @@ fn first(r: &Read, range: &IndexRange, n: usize) -> AppResult<Vec<Doc>> {
 
 /// lib/scan.ts takeVisible over `range` with a `keep` that reads the store: up to `limit` rows it keeps, and
 /// whether more may follow.
-fn take_kept(
+pub(crate) fn take_kept(
     r: &Read,
     range: &IndexRange,
     limit: usize,
@@ -387,7 +387,6 @@ fn cut(text: &str, max: usize) -> String {
 // TS: releaseFeeds.ts:222-245 forwardToReleases: called from the App's webhook for every pull request and push (the
 // digest, lib/github.ts `Digest`): queues the change for each product that asked for this kind of change from this
 // repository.
-#[cfg_attr(not(test), expect(dead_code, reason = "the App's webhook (G5) calls it"))]
 pub(crate) fn forward_to_releases(w: &Write, d: &Value) -> AppResult<()> {
     let repo = d.get("repo");
     let repo_id = repo.and_then(|r| r.get("id")).cloned().unwrap_or(Value::Null);

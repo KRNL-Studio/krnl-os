@@ -1,7 +1,11 @@
 //! What a project has connected to GitHub and what connecting found, as the page and an agent read and decide them:
-//! hub/convex/github.test.ts, agentBranchNames.test.ts, agentDecisions.test.ts. Rows GitHub's webhook writes today are
-//! put in the store directly, with the fields of hub/convex/schema.ts:849-990, as the TypeScript tests do with `t.run`,
-//! and what linkRepo and importIssues save once GitHub has answered is saved by calling the function that saves it.
+//! hub/convex/github.test.ts, agentBranchNames.test.ts, agentDecisions.test.ts. Where a test here needs a row GitHub's
+//! webhook writes and is not about the webhook, the row is put in the store directly, with the fields of
+//! hub/convex/schema.ts:849-990, as the TypeScript tests do with `t.run`; what linkRepo and importIssues save once GitHub
+//! has answered is saved by calling the function that saves it. `G::send` posts a delivery through the webhook
+//! (github_http.rs), as the TypeScript tests' `send` does.
+
+use std::cell::Cell;
 
 use krnl_core::{AppResult, Table};
 use krnl_store::Write;
@@ -17,7 +21,7 @@ use crate::Identity;
 
 pub(crate) const AS: &str = "codex@mac";
 pub(crate) const INSTALLATION: i64 = 77;
-const ENV: [(&str, &str); 6] = [
+pub(crate) const ENV: [(&str, &str); 6] = [
     ("GITHUB_APP_ID", "123"),
     ("GITHUB_APP_SLUG", "atlas-krnl"),
     ("GITHUB_APP_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----\\nkey\\n-----END PRIVATE KEY-----"),
@@ -35,6 +39,8 @@ pub(crate) struct G {
     pub(crate) one: String,
     pub(crate) two: String,
     pub(crate) hash: String,
+    /// The deliveries sent so far, which name the next one. TS: github.test.ts:80 `n`
+    sent: Cell<u32>,
 }
 
 impl G {
@@ -49,7 +55,7 @@ impl G {
         let one = id(w.issue(&s, json!({ "projectId": project, "title": "Webhooks" })));
         let two = id(w.issue(&s, json!({ "projectId": project, "title": "Changelog" })));
         let (_, hash) = w.key(&s, "MacBook");
-        G { w, s, project, one, two, hash }
+        G { w, s, project, one, two, hash, sent: Cell::new(0) }
     }
 
     /// The App installed on krnl, and krnl/atlas connected to `project`, as linking it does.
@@ -79,6 +85,25 @@ impl G {
         )
     }
 
+    /// A delivery GitHub signs and posts: `payload` over the installation and krnl/atlas. Answers its status.
+    // TS: hub/convex/github.test.ts:81-96 (send)
+    pub(crate) fn send(&self, event: &str, payload: Value) -> u16 {
+        self.send_as(event, payload, None, None)
+    }
+
+    pub(crate) fn send_as(&self, event: &str, payload: Value, delivery: Option<&str>, secret: Option<&str>) -> u16 {
+        use crate::functions::github_http::tests::{delivery as body_of, webhook, SECRET};
+        self.sent.set(self.sent.get() + 1);
+        let delivery = delivery.map_or_else(|| format!("d-{}", self.sent.get()), str::to_owned);
+        let body = body_of(INSTALLATION, &repo_sent(), &payload);
+        webhook(&self.w.app, event, &delivery, secret.unwrap_or(SECRET), &body).status
+    }
+
+    pub(crate) fn links(&self, issue: &str) -> Vec<Value> {
+        let links = self.w.ui("github:issueLinks", json!({ "issueId": issue }));
+        links.as_array().unwrap().clone()
+    }
+
     pub(crate) fn agent(&self, action: &str, args: Value) -> Value {
         self.w.ok(&self.hash, AS, action, args)
     }
@@ -92,6 +117,57 @@ impl G {
         let id = self.w.member(&self.s, "Priya");
         (priya, id)
     }
+}
+
+/// krnl/atlas as GitHub names it in a delivery. TS: github.test.ts:12 REPO
+pub(crate) fn repo_sent() -> Value {
+    json!({ "id": 501, "full_name": "krnl/atlas", "default_branch": "main", "private": true })
+}
+
+/// What `pr` is given. TS: github.test.ts:100-111
+#[derive(Clone, Copy)]
+pub(crate) struct Pr<'a> {
+    pub(crate) action: &'a str,
+    pub(crate) number: i64,
+    pub(crate) title: &'a str,
+    pub(crate) branch: &'a str,
+    pub(crate) body: &'a str,
+    pub(crate) merged: bool,
+    pub(crate) state: &'a str,
+    pub(crate) draft: bool,
+    pub(crate) sha: &'a str,
+    pub(crate) merged_at: Option<&'a str>,
+}
+
+/// pull request 9, Add webhooks, opened on atl-1-webhooks by priya: `pr` with nothing given but `action: 'opened'`.
+pub(crate) const PR: Pr = Pr {
+    action: "opened",
+    number: 9,
+    title: "Add webhooks",
+    branch: "atl-1-webhooks",
+    body: "",
+    merged: false,
+    state: "open",
+    draft: false,
+    sha: "aaa",
+    merged_at: None,
+};
+
+/// The same, merged: `pr({ action: 'closed', merged: true, state: 'closed' })`.
+pub(crate) const MERGED: Pr = Pr { action: "closed", merged: true, state: "closed", ..PR };
+
+/// A pull_request delivery's payload. TS: github.test.ts:100-127 (pr)
+pub(crate) fn pr(o: Pr) -> Value {
+    let merged_at = o.merged_at.or(o.merged.then_some("2026-10-10T10:00:00Z"));
+    json!({
+        "action": o.action,
+        "pull_request": {
+            "number": o.number, "title": o.title, "body": o.body,
+            "html_url": format!("https://github.com/krnl/atlas/pull/{}", o.number), "user": { "login": "priya" },
+            "head": { "ref": o.branch, "sha": o.sha }, "draft": o.draft, "merged": o.merged, "merged_at": merged_at,
+            "state": o.state, "updated_at": "2026-10-10T10:00:00Z",
+        },
+    })
 }
 
 fn perms(issues: &str) -> Value {
@@ -244,13 +320,13 @@ fn linked_work_is_shown_only_to_those_who_can_see_the_issue() {
     assert_eq!(g.w.app.store.read(|r| r.count(Table::GithubLinks, &[])).unwrap(), 1);
 }
 
-// TS: hub/convex/github.test.ts:605-637. The webhook's link is put in the store; the activity lines it writes are the
-// webhook's (G5), so they are left out here.
+// TS: hub/convex/github.test.ts:605-637
 #[test]
 fn agents_see_where_a_projects_code_is_and_what_is_linked_to_an_issue() {
     let g = G::new("github-agent-reads");
+    g.w.app.outbound.set_env(&ENV);
     g.connect(&g.project, true);
-    g.link_pull(&g.one);
+    assert_eq!(g.send("pull_request", pr(PR)), 200);
     let projects = g.agent("projects", json!({}));
     let atl = projects.as_array().unwrap().iter().find(|p| p["key"] == "ATL").unwrap();
     assert_eq!(
@@ -264,6 +340,8 @@ fn agents_see_where_a_projects_code_is_and_what_is_linked_to_an_issue() {
                  "url": "https://github.com/krnl/atlas/pull/9", "state": "open", "branch": "atl-1-webhooks",
                  "author": "priya" }])
     );
+    let by: Vec<&Value> = issue["activity"].as_array().unwrap().iter().map(|a| &a["by"]).collect();
+    assert_eq!(by, [&json!("priya on GitHub"), &json!("priya on GitHub")]);
     // An issue with nothing linked yet still says where its project's code is.
     let two = g.agent("issue", json!({ "id": "ATL-2" }));
     assert_eq!((&two["repos"][0]["repo"], &two["github"]), (&json!("krnl/atlas"), &json!([])));
@@ -452,7 +530,7 @@ impl G {
         self.w.ui("issues:get", json!({ "issueId": issue }))["issue"]["status"].clone()
     }
 
-    fn lines(&self, issue: &str) -> Vec<String> {
+    pub(crate) fn lines(&self, issue: &str) -> Vec<String> {
         let a = json!({ "issueId": issue, "paginationOpts": { "numItems": 50, "cursor": null } });
         let page = self.w.ui("issues:activity", a);
         page["page"].as_array().unwrap().iter().map(|x| x["entry"]["body"].as_str().unwrap().to_owned()).collect()
@@ -470,7 +548,7 @@ impl G {
 }
 
 // TS: hub/convex/github.test.ts:639-682. The rows the webhook keeps for a repository no project is connected to are
-// put in the store: which pull requests make one is the webhook's (G5).
+// put in the store; the deliveries that make them are in github_ingest/tests.rs.
 #[test]
 fn a_pull_request_in_an_installed_repository_no_project_is_connected_to_shows_on_the_project_it_names() {
     let g = G::new("github-strays");
@@ -800,8 +878,8 @@ fn an_agent_accepts_and_dismisses_proposals_by_the_ids_github_proposals_gives() 
     assert_eq!(g.agent("github_proposals", json!({ "project": "Atlas" }))["proposals"], json!([]));
 }
 
-// TS: hub/convex/github.ts:185-218 (saveInstallation) and :328-371 (saveRepo), which /api/github/setup (G5) and
-// linkRepo (G4) call once GitHub has answered.
+// TS: hub/convex/github.ts:185-218 (saveInstallation) and :328-371 (saveRepo), which /api/github/setup and
+// linkRepo call once GitHub has answered.
 #[test]
 fn connecting_saves_an_installation_for_one_workspace_and_a_repository_once() {
     let g = G::new("github-save");

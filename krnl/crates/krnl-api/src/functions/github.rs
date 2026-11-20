@@ -59,7 +59,7 @@ struct ProjectArgs {
 }
 
 /// `{ projectId: v.id('projects') }`, checked as the validator checks it.
-fn project_args(a: Value) -> AppResult<String> {
+pub(crate) fn project_args(a: Value) -> AppResult<String> {
     let ProjectArgs { project_id } = args(a)?;
     id_arg(&project_id, Table::Projects, "projectId")?;
     Ok(project_id)
@@ -269,7 +269,6 @@ struct IdsArgs {
 }
 
 /// An installation GitHub has said the person may use, as /api/github/setup passes it. TS: github.ts:187-193
-#[cfg_attr(not(test), allow(dead_code, reason = "/api/github/setup (G5) calls these"))]
 pub(crate) struct Installed<'a> {
     pub(crate) workspace_id: &'a str,
     pub(crate) member_id: &'a str,
@@ -280,7 +279,6 @@ pub(crate) struct Installed<'a> {
 
 /// Called from /api/github/setup once GitHub has said the person may use this installation.
 // TS: github.ts:185-218 (saveInstallation)
-#[cfg_attr(not(test), allow(dead_code, reason = "/api/github/setup (G5) calls these"))]
 pub(crate) fn save_installation(w: &Write, a: &Installed) -> AppResult<()> {
     let workspace_id = is_id_of(a.workspace_id, Table::Workspaces).then_some(a.workspace_id);
     let me = if is_id_of(a.member_id, Table::Members) { w.get(Table::Members, a.member_id)? } else { None };
@@ -449,7 +447,7 @@ fn linked_pull(r: &Read, issue_id: &str, repo_id: &Value, number: &Value) -> App
 }
 
 /// `/^(.+)-(\d+)$/` on a key: its project key and its number. `.` takes no line terminator, and `\d` is ASCII.
-fn key_parts(k: &str) -> Option<(&str, &str)> {
+pub(crate) fn key_parts(k: &str) -> Option<(&str, &str)> {
     let (key, number) = k.rsplit_once('-')?;
     let breaks = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
     let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());

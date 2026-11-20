@@ -34,7 +34,7 @@ pub const FUNCTIONS: Functions = &[
 ];
 
 /// What every function that asks GitHub says when the App is not set up here. TS: github.ts:174, :256, :298, :730
-const NOT_SET_UP: &str = "GitHub is not set up here yet";
+pub(crate) const NOT_SET_UP: &str = "GitHub is not set up here yet";
 /// TS: github.ts:444-446
 const DAY: f64 = 24.0 * 60.0 * 60_000.0;
 const BACKFILL_DAYS: f64 = 30.0;

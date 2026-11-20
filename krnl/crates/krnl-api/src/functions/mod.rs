@@ -81,6 +81,8 @@ mod folders;
 mod form_turnstile;
 mod github;
 mod github_actions;
+pub(crate) mod github_http;
+mod github_ingest;
 mod github_issue_links;
 mod github_lib;
 mod github_management;
@@ -227,6 +229,7 @@ const MODULES: &[Functions] = &[
     folders::FUNCTIONS,
     github::FUNCTIONS,
     github_actions::FUNCTIONS,
+    github_http::FUNCTIONS,
     github_issue_links::FUNCTIONS,
     github_management::FUNCTIONS,
     github_read::FUNCTIONS,

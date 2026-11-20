@@ -1,8 +1,11 @@
 /* github: what the issues page and an issue ask for, with no repository connected (github.ts:96-166, 565-614,
-   1352-1361), and the actions that ask GitHub (github.ts:247-326, 721-773, 858-884). Nothing is configured on either
-   side, so `configured` is false on both and every action that asks GitHub says it is not set up here (D1). */
+   1352-1361), the actions that ask GitHub (github.ts:247-326, 721-773, 858-884), connecting the App (github.ts:167-183)
+   and its two routes, GET /api/github/setup and POST /api/github/webhook (http.ts:215-281). Nothing is configured on
+   either side, so `configured` is false on both, every action that asks GitHub says it is not set up here, the setup
+   page sends the person home and the webhook answers 503 before it reads anything (D1). What a delivery does once
+   the App is set up is covered by the Rust tests (github_ingest/tests.rs). */
 
-import { agent, by, m, missing, NO_PROJECT, q, signIn, step } from './lib.mjs';
+import { agent, by, http, m, missing, NO_PROJECT, q, signIn, step } from './lib.mjs';
 
 const NO_REPO = missing(10181);
 const act = (path, args) => step('action', path, args);
@@ -10,6 +13,22 @@ const tool = (action, args) =>
   agent(action, (s) => ({ key: s.ghaKey.key, agent: 'codex@gha', args: args(s) }), undefined, (value) => value.result);
 
 const both = (args) => [q('github:forProject', args), q('github:proposals', args)];
+/** A request to one of the App's routes, its redirect left unfollowed so its `location` is compared. */
+const route = (fn, url, { method = 'GET', body } = {}) =>
+  http(fn, () => ({
+    url,
+    method,
+    headers: {
+      'content-type': 'application/json',
+      'x-github-event': 'pull_request',
+      'x-github-delivery': 'd-1',
+      'x-hub-signature-256': `sha256=${'0'.repeat(64)}`,
+    },
+    body,
+    redirect: 'manual',
+    compare: ['location'],
+  }));
+const delivery = JSON.stringify({ installation: { id: 77 }, repository: { id: 501, full_name: 'krnl/atlas' }, action: 'opened' });
 
 export default [
   ...both((s) => ({ projectId: s.project })),
@@ -65,4 +84,23 @@ export default [
   ]),
   m('keys:revoke', (s) => ({ keyId: s.ghaKey.id })),
   tool('github_repos', (s) => ({ project: s.project })),
+  // Connecting the App: the arguments, the project and who decides come first, then not set up here.
+  m('github:connectUrl', (s) => ({ projectId: s.project })),
+  m('github:connectUrl', () => ({ projectId: NO_PROJECT })),
+  m('github:connectUrl', (s) => ({ projectId: s.ws })),
+  m('github:connectUrl', (s) => ({ projectId: s.project, extra: 1 })),
+  m('github:connectUrl', () => ({})),
+  by('gh', m('github:connectUrl', (s) => ({ projectId: s.project }))),
+  // The setup page sends the person home, whatever GitHub sent back; the webhook is not set up, signed or not.
+  route('github:saveInstallation', '/api/github/setup?installation_id=77&setup_action=install&code=abc&state=x.y'),
+  route('github:saveInstallation', '/api/github/setup'),
+  route('github:saveInstallation', '/api/github/setup/'),
+  route('github:ingest', '/api/github/webhook', { method: 'POST', body: delivery }),
+  route('github:ingest', '/api/github/webhook', { method: 'POST', body: '{' }),
+  route('github:ingest', '/api/github/webhook//', { method: 'POST', body: delivery }),
+  // Other methods, and paths under them, are no route.
+  route('github:saveInstallation', '/api/github/setup', { method: 'POST', body: delivery }),
+  route('github:saveInstallation', '/api/github/setup/more'),
+  route('github:ingest', '/api/github/webhook'),
+  route('github:ingest', '/api/github/webhook/more', { method: 'POST', body: delivery }),
 ];

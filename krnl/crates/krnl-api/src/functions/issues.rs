@@ -871,7 +871,6 @@ pub(crate) fn add_activity(w: &Write, issue_id: &str, author_id: &str, kind: &st
 
 /// Who wrote a line on an issue's activity (lib/issueActivity.ts `ActivityLine`): a member (`authorId`), or with
 /// no member GitHub (`github`, docs/github.md) or a linked service (`source`, docs/whats-true.md).
-#[cfg_attr(not(test), allow(dead_code, reason = "G3 (the GitHub webhook) and W5 (what's true?'s events) call these"))]
 pub(crate) enum By<'a> {
     Member(&'a str),
     GitHub { login: Option<&'a str>, url: &'a str },
@@ -906,7 +905,6 @@ pub(crate) fn add_activity_by(w: &Write, issue_id: &str, by: By, kind: &str, bod
 }
 
 /// Where a change GitHub made came from: the person on GitHub, and the pull request (TS `GitHubCause`).
-#[cfg_attr(not(test), allow(dead_code, reason = "G3 (the GitHub webhook) and W5 (what's true?'s events) call these"))]
 pub(crate) struct GitHubCause<'a> {
     pub login: Option<&'a str>,
     pub url: &'a str,
@@ -916,7 +914,6 @@ pub(crate) struct GitHubCause<'a> {
 /// GitHub moves an issue (docs/github.md): a linked pull request opened or merged. Written on the activity as
 /// GitHub's, with no member. The caller decides the move is forward only.
 // TS: issues.ts:825-827
-#[cfg_attr(not(test), allow(dead_code, reason = "G3 (the GitHub webhook) and W5 (what's true?'s events) call these"))]
 pub(crate) fn move_from_github(w: &Write, issue: &Doc, status: &str, cause: &GitHubCause) -> AppResult<()> {
     let by = By::GitHub { login: cause.login, url: cause.url };
     move_from_outside(w, issue, status, by, cause.what, "on GitHub")
@@ -925,7 +922,6 @@ pub(crate) fn move_from_github(w: &Write, issue: &Doc, status: &str, cause: &Git
 /// A linked service moves an issue it opened (what's true?, docs/whats-true.md). Written on the activity as the
 /// service's, with no member, and linked to the record that moved it.
 // TS: issues.ts:831-833
-#[cfg_attr(not(test), allow(dead_code, reason = "G3 (the GitHub webhook) and W5 (what's true?'s events) call these"))]
 pub(crate) fn move_from_service(
     w: &Write,
     issue: &Doc,
@@ -938,7 +934,6 @@ pub(crate) fn move_from_service(
 }
 
 // TS: issues.ts:835-873
-#[cfg_attr(not(test), allow(dead_code, reason = "G3 (the GitHub webhook) and W5 (what's true?'s events) call these"))]
 fn move_from_outside(w: &Write, issue: &Doc, status: &str, by: By, what: &str, place: &str) -> AppResult<()> {
     // A pull request event cannot stand in for the queue's independent review.
     if open_queue_job(issue) {
