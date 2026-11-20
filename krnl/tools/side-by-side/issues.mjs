@@ -16,6 +16,14 @@ function basics() {
     q('issues:list', (s) => ({ projectId: s.project, closedLimit: 200 })),
     q('issues:get', (s) => ({ issueId: s.i1 })),
     q('issues:activity', (s) => ({ issueId: s.i1, paginationOpts: { cursor: null, numItems: 50 } })),
+    // Fresh description cleanup, captured clean history and literal escape text.
+    m('issues:create', (s) => ({ projectId: s.project, title: 'Fresh history', description: 'A\0B' }), 'freshHistory', idOf),
+    m('issues:update', (s) => ({ issueId: s.freshHistory, description: 'C\0D', descriptionRevision: 0 })),
+    q('issues:get', (s) => ({ issueId: s.freshHistory })),
+    q('issues:descriptionHistory', (s) => ({ issueId: s.freshHistory })),
+    m('issues:update', (s) => ({ issueId: s.freshHistory, description: String.raw`literal\u0000` })),
+    q('issues:get', (s) => ({ issueId: s.freshHistory })),
+    q('issues:descriptionHistory', (s) => ({ issueId: s.freshHistory })),
     // A well-formed id from another database.
     m('issues:update', () => ({ issueId: 'k17fnzcp53v1ngh3aq3nt2qbqdeh0bw1', status: 'done' })),
   ];

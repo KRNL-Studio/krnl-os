@@ -79,4 +79,21 @@ export default [
   owner(m('databases:create', (s) => ({ workspaceId: s.formulaWs, projectId: s.formulaProject, folderId: s.formulaFolder,
     name: 'Private preview' }), 'formulaPrivateDb')),
   viewer(q('databaseFormulas:preview', (s) => args(s, 'eval("1")', 'number', { databaseId: s.formulaPrivateDb }))),
+  // storedJson cleans decoded NUL output when materialising or converting a formula.
+  owner(m('databases:create', (s) => ({ workspaceId: s.formulaWs, name: 'Fresh computation', properties: [
+    { id: 'title', name: 'Name', type: 'title' }, { id: 'notes', name: 'Notes', type: 'text' },
+    { id: 'calc', name: 'Computed', type: 'formula', settings: { formula: {
+      expression: 'prop("Notes") + "\\u0000!"', resultType: 'text',
+    } } },
+  ] }), 'formulaFreshDb')),
+  owner(m('databases:rowsAdd', (s) => ({ databaseId: s.formulaFreshDb, batchId: 'fresh-formula-rows', rows: [{ title: 'Fresh', notes: 'A' }] }),
+    'formulaFreshRows', (v) => v.ids)),
+  owner(m('databases:saveView', (s) => ({ databaseId: s.formulaFreshDb, name: 'Computed', type: 'table',
+    config: { sorts: [{ propertyId: 'calc', direction: 'asc' }] } }), 'formulaFreshView')),
+  owner(m('databases:saveView', (s) => ({ databaseId: s.formulaFreshDb, viewId: s.formulaFreshView,
+    name: 'Computed', type: 'table', config: {} }))),
+  owner(m('databases:convertProperty', (s) => ({ databaseId: s.formulaFreshDb,
+    property: { id: 'calc', name: 'Computed', type: 'text' }, batchId: 'fresh-formula-output' }))),
+  owner(q('databases:row', (s) => ({ databaseId: s.formulaFreshDb, rowId: s.formulaFreshRows[0] }))),
+  owner(q('databases:history', (s) => ({ databaseId: s.formulaFreshDb, rowId: s.formulaFreshRows[0] }))),
 ];
