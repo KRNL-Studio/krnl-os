@@ -285,7 +285,7 @@ export const Composer = forwardRef<
         )}
         <Button
           type="button"
-          className={cn('composer-send group/send ml-auto md:ml-0 md:disabled:bg-muted md:disabled:text-muted-foreground md:disabled:opacity-100', onCancel && 'disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100 max-md:border-y-4 max-md:px-3 max-md:shadow-none', !onCancel && 'max-md:order-last max-md:size-11 max-md:rounded-full max-md:bg-transparent max-md:bg-none max-md:p-0 max-md:shadow-none max-md:hover:bg-transparent max-md:disabled:opacity-100')}
+          className={cn('composer-send group/send ml-auto md:ml-0', onCancel && 'max-md:border-y-4 max-md:px-3 max-md:shadow-none', !onCancel && 'max-md:order-last max-md:size-11 max-md:rounded-full max-md:bg-transparent max-md:bg-none max-md:p-0 max-md:shadow-none max-md:hover:bg-transparent max-md:disabled:bg-transparent')}
           size={onCancel ? 'sm' : 'icon-sm'}
           aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
           onClick={() => void send()}

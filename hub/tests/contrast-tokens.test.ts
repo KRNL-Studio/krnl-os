@@ -111,6 +111,9 @@ const pairs: Pair[] = [
   ['foreground', 'raised', TEXT],
   // The main button and the unread badge: white on the orange fill.
   ['primary-foreground', 'primary-fill', TEXT],
+  // A disabled button of any variant: muted text on the muted fill, never orange, on a page and on a dialog footer.
+  ['muted-foreground', 'background', TEXT, [['muted', 1]]],
+  ['muted-foreground', 'raised', TEXT, [['muted', 1]]],
   // Checked boxes, radios and switches: ink fill, the tick or thumb in the page colour. BlockNote's file panel
   // button fills with --primary and index.css gives its label the page colour too (.bn-button.bg-primary).
   ['background', 'foreground', TEXT],
