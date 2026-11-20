@@ -14,7 +14,7 @@
 .db-view-tab {
   flex-shrink: 0;
   padding: 8px 12px;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   color: var(--muted-foreground);
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
@@ -37,13 +37,13 @@
   border-radius: 999px;
   padding: 0 0.375rem;
   font-size: 0.75rem;
-  background: var(--accent-50);
-  color: var(--accent-500);
+  background: var(--accent);
+  color: var(--foreground);
 }
 .db-panel {
   max-height: min(70dvh, 640px);
   overflow-y: auto;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
 }
 .db-view-tile {
   display: flex;
@@ -77,7 +77,7 @@
   gap: 8px;
   padding: 6px 10px;
   border-radius: 8px;
-  background: var(--accent-50);
+  background: var(--accent);
   color: var(--foreground);
   font-size: 0.8125rem;
 }
@@ -312,7 +312,8 @@
   color: var(--foreground);
 }
 .db-tool-active {
-  color: var(--accent-500);
+  color: var(--foreground);
+  font-weight: 600;
 }
 .db-tool-summary {
   max-width: 12rem;
@@ -420,7 +421,7 @@
 .db-segmented button[aria-pressed='true'] {
   background: var(--background);
   color: var(--foreground);
-  box-shadow: 0 1px 2px #0002;
+  box-shadow: var(--elev-1);
 }
 .db-filter-chips {
   display: flex;
@@ -436,7 +437,7 @@
   padding: 2px 4px 2px 10px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--accent-50);
+  background: var(--accent);
   font-size: 0.8125rem;
 }
 .db-filter-chip > span {
@@ -518,8 +519,8 @@
   width: 40px;
   height: 40px;
   border-radius: 10px;
-  background: var(--accent-50);
-  color: var(--accent-500);
+  background: var(--accent);
+  color: var(--foreground);
   font-size: 1.25rem;
 }
 .db-title-open {
@@ -550,7 +551,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  font-size: clamp(1.375rem, 2.4vw, 1.75rem);
+  font-size: 1.75rem;
   font-weight: 700;
   letter-spacing: -0.01em;
   line-height: 1.2;
@@ -558,7 +559,7 @@
   outline: none;
 }
 .db-title:focus-visible {
-  box-shadow: 0 0 0 2px var(--accent-500);
+  box-shadow: 0 0 0 2px var(--ring);
   border-radius: 6px;
 }
 .db-description {
@@ -583,7 +584,7 @@
     display: none;
   }
   .db-title {
-    font-size: 1.375rem;
+    font-size: 1.25rem;
   }
   .db-database-toolbar {
     margin-top: 8px;
@@ -629,9 +630,9 @@
   }
 }
 .db-view-tile[aria-pressed='true'] {
-  border-color: var(--accent-500);
-  background: var(--accent-50);
-  box-shadow: inset 0 0 0 1px var(--accent-500);
+  border-color: var(--foreground);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--foreground);
 }
 
 /* Timeline: rows without a date sit in an Undated lane with their name and status. Short bars keep
@@ -641,7 +642,7 @@
   align-items: center;
   gap: 12px;
   padding: 0 12px;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   border-bottom: 1px solid var(--border);
 }
 .db-timeline-undated-name {
@@ -718,7 +719,7 @@
   background: var(--background);
   color: var(--foreground);
   font-weight: 600;
-  box-shadow: 0 1px 2px #0002;
+  box-shadow: var(--elev-1);
 }
 .db-stage-tabs > button > .truncate {
   max-width: 9rem;
@@ -758,10 +759,10 @@
   height: 44px;
   padding: 0 10px;
   border-radius: 10px;
-  border: 1px solid var(--border-strong, rgb(23 20 31 / 0.13));
+  border: 1px solid var(--input);
   background: var(--background);
   color: var(--foreground);
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   font-weight: 600;
 }
 .db-dock-tool > svg {
