@@ -69,4 +69,5 @@ export default [
   endpoint('mcpOAuth:rewrite', '/api/rewritten?__path=mcp%2Ftoken'),
   endpoint('mcpOAuth:rewrite', '/api/rewritten?__path=.well-known/oauth-authorization-server'),
   endpoint('mcpOAuth:rewrite', '/api/mcp?__path=unknown'),
+  http('keys:pair', () => ({ url: '/api/pair////', method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' })),
 ];

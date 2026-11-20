@@ -367,7 +367,7 @@ fn content_type(path: &Path) -> &'static str {
 /// The UI: a file if there is one, a 404 for a missing asset (the UI reloads on it), and the app
 /// shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
-    if req.extensions().get::<FromMcpPath>().is_some() {
+    if req.extensions().get::<FromNormalizedApiPath>().is_some() {
         return no_route();
     }
     let Some(root) = &app.ui else { return (StatusCode::NOT_FOUND, "No UI").into_response() };
@@ -435,17 +435,21 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
     next.run(req).await
 }
 
-// An MCP request routed to a different path still gets the API's fallback when no route matches.
+// A normalized API request gets the API's fallback when no route matches.
 #[derive(Clone)]
-struct FromMcpPath;
+struct FromNormalizedApiPath;
 
 fn is_mcp_path(path: &str) -> bool {
     path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/.well-known/oauth-")
 }
 
+fn is_pair_path(path: &str) -> bool {
+    path.trim_end_matches('/') == "/api/pair"
+}
+
 // TS: hub/server/handler.ts:244-250,307. The parsed pathname or the rewrite selects the route.
 // Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
-async fn route_mcp(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
     let raw = req.uri().path();
     let mut url = url::Url::parse("http://localhost").expect("valid base for parsing a pathname");
     url.set_path(raw);
@@ -460,7 +464,7 @@ async fn route_mcp(State(app): State<Arc<App>>, mut req: Request, next: Next) ->
     });
     let path = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/');
     let mcp = is_mcp_path(path);
-    if !mcp && !is_mcp_path(raw) && !is_mcp_path(url.path()) {
+    if !mcp && !is_pair_path(path) && ![raw, url.path()].iter().any(|p| is_mcp_path(p) || is_pair_path(p)) {
         return next.run(req).await;
     }
 
@@ -479,7 +483,7 @@ async fn route_mcp(State(app): State<Arc<App>>, mut req: Request, next: Next) ->
     if mcp {
         return app.mcp_route(req).await;
     }
-    req.extensions_mut().insert(FromMcpPath);
+    req.extensions_mut().insert(FromNormalizedApiPath);
     next.run(req).await
 }
 
@@ -509,7 +513,7 @@ pub fn router(app: Arc<App>) -> Router {
         .with_state(app.clone());
     Router::new()
         .fallback_service(routes)
-        .layer(middleware::from_fn_with_state(app.clone(), route_mcp))
+        .layer(middleware::from_fn_with_state(app.clone(), normalize_api_path))
         .layer(middleware::from_fn_with_state(app, local_only))
 }
 

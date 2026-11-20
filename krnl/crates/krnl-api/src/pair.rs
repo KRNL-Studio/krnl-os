@@ -19,10 +19,10 @@ use crate::rpc::{Ctx, Identity};
 use crate::App;
 
 pub(crate) fn router() -> Router<Arc<App>> {
-    // Today's server answers any other method on the route as a path it does not have, and takes the
-    // path with a trailing slash as the same route. TS: hub/server/handler.ts:247
+    // TS: hub/server/handler.ts:247,459 and hub/convex/http.ts:168-171. Trailing slashes are
+    // stripped before routing, and any other method falls through.
     let not_found = || async { reply(404, &json!({ "error": "not_found" })) };
-    Router::new().route("/api/pair", post(pair).fallback(not_found)).route("/api/pair/", post(pair).fallback(not_found))
+    Router::new().route("/api/pair", post(pair).fallback(not_found))
 }
 
 fn reply(status: u16, body: &Value) -> Response {
