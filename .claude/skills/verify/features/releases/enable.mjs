@@ -59,6 +59,13 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const status = () => rpc('query', 'whatChanged:status', { projectId });
   const check = (ok, message) => { if (!ok) throw new Error(message); };
   const dialog = page.getByRole('dialog');
+  // Unlink asks first, on an alert dialog over the Enable releases dialog: Cancel has the focus, Escape is Cancel.
+  const ask = page.getByRole('alertdialog');
+  const unlinkConfirmed = async (name) => {
+    await dialog.getByRole('button', { name: `Unlink ${name}` }).click();
+    await ask.getByRole('heading', { name: `Unlink ${name}?` }).waitFor();
+    await ask.getByRole('button', { name: 'Unlink', exact: true }).click();
+  };
   const say = (text) => console.error(text);
   // Let the dialog and page finish fading in, so a screenshot shows the state and not the animation.
   const look = async (name) => { await page.waitForTimeout(400); return shot(name); };
@@ -209,9 +216,20 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await settle();
     check((await page.getByRole('combobox', { name: 'Product' }).textContent()).includes('Mobile app'), 'back on the board, the product changed');
 
-    // 8. Unlink takes out the product on screen, revoking only its token.
+    // 8. Unlink asks first. Escape keeps the product, and the focus goes back to Unlink.
     await page.getByRole('button', { name: 'Manage products' }).click();
-    await dialog.getByRole('button', { name: 'Unlink Mobile app' }).click();
+    const opener = dialog.getByRole('button', { name: 'Unlink Mobile app' });
+    await opener.click();
+    await ask.getByRole('heading', { name: 'Unlink Mobile app?' }).waitFor();
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel');
+    await look('10a-unlink-question');
+    await page.keyboard.press('Escape');
+    await ask.waitFor({ state: 'detached' });
+    check(await dialog.isVisible(), 'Escape on the question closed the Enable releases dialog too');
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Unlink Mobile app');
+    check((await status()).products.length === 2, 'Escape unlinked the product');
+    // Confirmed, Unlink takes out the product on screen, revoking only its token.
+    await unlinkConfirmed('Mobile app');
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
     const one = await status();
     check(one.products.length === 1 && one.products[0].productId === enabled.products[0].productId, 'unlink took out the wrong product');
@@ -219,7 +237,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check(calls('token.revoke').length === 1, 'unlink did not call revoke');
     await look('10-unlinked-one-product');
     await page.getByRole('button', { name: 'Manage products' }).click();
-    await dialog.getByRole('button', { name: 'Unlink Launch' }).click();
+    await unlinkConfirmed('Launch');
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
     await page.getByRole('button', { name: 'Enable releases' }).first().waitFor();
     check(!(await status()).linked, 'unlink left the link');
@@ -240,7 +258,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     // 10. An unlink whose revoke fails still drops the link and tells the person what to do.
     standin.override = (call) => (call.command === 'token.revoke' ? 'drop' : undefined);
     await page.getByRole('button', { name: 'Manage products' }).click();
-    await dialog.getByRole('button', { name: 'Unlink Launch' }).click();
+    await unlinkConfirmed('Launch');
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
     const notice = page.getByRole('status').filter({ hasText: 'could not be revoked' });
     await notice.waitFor();

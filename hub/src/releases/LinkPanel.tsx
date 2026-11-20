@@ -6,8 +6,24 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { productLabel, type LinkedProduct } from './model';
+
+/** Asks before Unlink, here and in the Enable releases dialog: revoking the product's token cannot be taken back. */
+export function UnlinkQuestion({ product, open, onOpenChange, onConfirm }: { product: LinkedProduct; open: boolean; onOpenChange: (open: boolean) => void; onConfirm: () => unknown }) {
+  return (
+    <ConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`Unlink ${productLabel(product)}?`}
+      description="Its token is revoked, so this project no longer reads or writes its log. The product and what it has published stay in what changed?."
+      confirmLabel="Unlink"
+      destructive
+      onConfirm={onConfirm}
+    />
+  );
+}
 
 /** What the server said when it refused (it writes these for people); our own words only when the call never got an answer. */
 const said = (e: unknown, fallback: string) => (e instanceof ConvexError ? errorText(e) : fallback);
@@ -24,6 +40,7 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [asking, setAsking] = useState(false);
 
   async function save() {
     setBusy(true);
@@ -92,10 +109,11 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
       {fields}
       <div className="flex flex-wrap gap-2">
         <Button disabled={busy || !origin || !product || !token} onClick={() => void save()}>{busy ? 'Saving…' : 'Save link'}</Button>
-        {current && <Button variant="outline" disabled={busy} onClick={() => void remove()}>Unlink {productLabel(current)}</Button>}
+        {current && <Button variant="outline" aria-haspopup="dialog" disabled={busy} onClick={() => setAsking(true)}>Unlink {productLabel(current)}</Button>}
         <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
       </div>
       {alert}
+      {current && <UnlinkQuestion product={current} open={asking} onOpenChange={setAsking} onConfirm={remove} />}
     </Card>
   );
 }

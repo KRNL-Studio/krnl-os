@@ -16,6 +16,7 @@ import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
+import { firstLine } from '@/chat/mentionText';
 import { DocumentAttachments } from '@/knowledge/DocumentAttachments';
 import { RevisionHistory } from '@/knowledge/DocumentDetails';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
@@ -725,6 +726,8 @@ function CommentBox({
   const comments = useQuery(api.databasePages.comments, { ...args, cursor });
   const add = useMutation(api.databasePages.comment);
   const remove = useMutation(api.databasePages.removeComment);
+  // Removing asks first, as deleting a chat message does: it goes for everyone.
+  const [removing, setRemoving] = useState<{ id: Id<'databaseComments'>; line: string; open: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const heading = `record-comments-${rowId}`;
   return (
@@ -800,8 +803,13 @@ function CommentBox({
                 {c.canRemove && (
                   <button
                     type="button"
+                    aria-haspopup="dialog"
                     className="mt-1 text-xs text-muted-foreground hover:text-destructive"
-                    onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
+                    onClick={(e) => {
+                      // Safari does not focus a tapped button, and the question returns the focus to it.
+                      e.currentTarget.focus({ preventScroll: true });
+                      setRemoving({ id: c._id, line: firstLine(c.body), open: true });
+                    }}
                   >
                     Remove comment
                   </button>
@@ -839,6 +847,20 @@ function CommentBox({
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={!!removing?.open}
+        onOpenChange={(open) => !open && setRemoving((r) => r && { ...r, open: false })}
+        title="Remove this comment?"
+        description={
+          <>
+            {removing?.line && <span className="mb-2 block rounded-md bg-muted px-2.5 py-1.5 break-words text-foreground">“{removing.line}”</span>}
+            It goes for everyone, and this can’t be undone.
+          </>
+        }
+        confirmLabel="Remove"
+        destructive
+        onConfirm={() => removing && remove({ commentId: removing.id })}
+      />
     </section>
   );
 }

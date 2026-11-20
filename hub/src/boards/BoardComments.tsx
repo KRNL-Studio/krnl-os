@@ -16,6 +16,8 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { Composer, useMentionables } from '@/chat/Composer';
 import { Markdown } from '@/chat/Markdown';
+import { decodeMentions, firstLine } from '@/chat/mentionText';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 
 type BoardCommentsData = NonNullable<FunctionReturnType<typeof api.boardComments.list>>;
 type Thread = BoardCommentsData['threads'][number];
@@ -145,6 +147,8 @@ function ThreadView({
   const resolve = useMutation(api.boardComments.resolve);
   const remove = useMutation(api.boardComments.remove);
   const [replying, setReplying] = useState(false);
+  // Removing asks first, as deleting a chat message does. The thread's first comment takes its replies with it.
+  const [removing, setRemoving] = useState<{ id: Id<'boardComments'>; line: string; replies: number; open: boolean } | null>(null);
   const first = thread.comments[0];
   const label = `Thread by ${first?.author ?? 'someone'}${cardName ? ` on ${cardName}` : ''}${thread.resolved ? ', resolved' : ''}`;
   return (
@@ -179,8 +183,14 @@ function ThreadView({
             {c.canRemove && (
               <button
                 type="button"
+                aria-haspopup="dialog"
                 className="mt-0.5 text-xs text-muted-foreground hover:text-destructive"
-                onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
+                onClick={(e) => {
+                  // Safari does not focus a tapped button, and the question returns the focus to it.
+                  e.currentTarget.focus({ preventScroll: true });
+                  const replies = c._id === thread._id ? thread.comments.length - 1 : 0;
+                  setRemoving({ id: c._id, line: firstLine(decodeMentions(c.body, names).text), replies, open: true });
+                }}
               >
                 {c._id === thread._id && thread.comments.length > 1 ? 'Remove thread' : 'Remove comment'}
               </button>
@@ -221,6 +231,22 @@ function ThreadView({
             </Button>
           </div>
         ))}
+      <ConfirmDialog
+        open={!!removing?.open}
+        onOpenChange={(open) => !open && setRemoving((r) => r && { ...r, open: false })}
+        title={removing?.replies ? 'Remove this thread?' : 'Remove this comment?'}
+        description={
+          <>
+            {removing?.line && <span className="mb-2 block rounded-md bg-muted px-2.5 py-1.5 break-words text-foreground">“{removing.line}”</span>}
+            {removing?.replies
+              ? `Its ${removing.replies === 1 ? 'reply goes' : `${removing.replies} replies go`} with it, for everyone, and this can’t be undone.`
+              : 'It goes for everyone, and this can’t be undone.'}
+          </>
+        }
+        confirmLabel="Remove"
+        destructive
+        onConfirm={() => removing && remove({ commentId: removing.id })}
+      />
     </Card>
   );
 }
