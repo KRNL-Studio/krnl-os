@@ -9,6 +9,8 @@ import { api } from '../../convex/_generated/api';
 import type { FunctionReturnType } from 'convex/server';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Avatar } from '@/shell/Avatar';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
@@ -146,7 +148,7 @@ function ThreadView({
   const first = thread.comments[0];
   const label = `Thread by ${first?.author ?? 'someone'}${cardName ? ` on ${cardName}` : ''}${thread.resolved ? ', resolved' : ''}`;
   return (
-    <article aria-label={label} className={cn('space-y-3 rounded-lg border p-3', thread.resolved && 'bg-muted/40')}>
+    <Card render={<article />} aria-label={label} className={cn('space-y-3 p-3', thread.resolved && 'bg-muted/40')}>
       {(onCard || thread.resolved) && (
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           {onCard && cardName ? (
@@ -165,12 +167,7 @@ function ThreadView({
       )}
       {thread.comments.map((c) => (
         <div key={c._id} className="flex items-start gap-2.5">
-          <span
-            aria-hidden
-            className="grid size-[26px] flex-none place-items-center rounded-full bg-muted text-3xs font-semibold text-muted-foreground"
-          >
-            {c.author.slice(0, 2).toUpperCase()}
-          </span>
+          <Avatar name={c.author} size={26} />
           <div className="min-w-0 flex-1">
             <p className="text-sm font-medium">
               {c.author}
@@ -224,6 +221,6 @@ function ThreadView({
             </Button>
           </div>
         ))}
-    </article>
+    </Card>
   );
 }

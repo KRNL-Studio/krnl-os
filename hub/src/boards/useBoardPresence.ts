@@ -20,7 +20,7 @@ const POINTER_MS = 80;
 const TAB = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
 /** Colours for people on a board, each readable under white initials and none the canvas's own selection purple. */
-const COLOURS = ['#c2410c', '#0b6bcb', '#1f7a4d', '#b4237a', '#0e7490', '#a16207', '#b91c1c', '#4d7c0f'];
+const COLOURS = ['#6d28d9', '#0b6bcb', '#1f7a4d', '#b4237a', '#0e7490', '#a16207', '#b91c1c', '#4d7c0f'];
 const hashOf = (memberId: string) => {
   let h = 0;
   for (const ch of memberId) h = (h * 31 + ch.charCodeAt(0)) >>> 0;

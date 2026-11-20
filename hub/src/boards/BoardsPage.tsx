@@ -8,6 +8,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -111,10 +112,10 @@ export function BoardsPage() {
           <ul className="board-library grid gap-3 sm:grid-cols-2 lg:grid-cols-3" data-selecting={checked.size ? '' : undefined}>
             {boards.map((b) => (
               <li key={b._id} className="relative" data-select-row>
-                <Link
-                  to={`${base}/${b._id}`}
+                <Card
+                  render={<Link to={`${base}/${b._id}`} />}
                   {...dragProps({ kind: 'board', id: b._id, projectId: projectId! }, data.canEdit && !!projectId)}
-                  className="board-library-row group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5"
+                  className="board-library-row group block h-full p-3 transition-colors hover:bg-muted/40"
                 >
                   <BoardThumbnail cards={b.preview} className="board-library-preview mb-3 h-32" />
                   <p className="board-library-title truncate px-1 text-base font-medium tracking-tight">{b.name}</p>
@@ -125,7 +126,7 @@ export function BoardsPage() {
                   {folder === 'all' && (
                     <FolderChip tree={tree} folderId={b.folderId} className="mt-1 max-w-full px-1" />
                   )}
-                </Link>
+                </Card>
                 {data.canEdit && projectId && (
                   <FolderPicker
                     compact
