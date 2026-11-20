@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
 use axum::Router;
@@ -877,6 +877,20 @@ impl krnl_mcp::Backend for Connections {
 /// The MCP paths, answered by krnl-mcp at the origin the app's configuration names, never the `Host` a
 /// request gives (D7). TS: handler.ts:307-309
 async fn mcp_route(State(app): State<Arc<App>>, req: Request) -> Response {
+    // TS: hub/server/handler.ts:307 only sends the oauth- prefix under /.well-known to MCP.
+    let path = req.uri().path();
+    if path.starts_with("/.well-known/") && !path.starts_with("/.well-known/oauth-") {
+        return crate::static_ui(State(app), req).await;
+    }
+    // TS: hub/server/handler.ts:259-263 refuses HEAD before checking configuration.
+    // The core's outer router already does this for /api/ paths.
+    if req.method() == Method::HEAD {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, POST, PUT, DELETE, OPTIONS"), (header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
+    }
     serve_mcp(app, req).await
 }
 
@@ -900,10 +914,8 @@ pub(super) async fn serve_mcp(app: Arc<App>, req: Request) -> Response {
         agent_tools: Some(krnl_mcp::agent_tools()),
         backend: &backend,
     };
-    match krnl_mcp::handle(req, &deps).await {
-        Some(res) => res,
-        None => (StatusCode::NOT_FOUND, "Not found").into_response(),
-    }
+    // TS: hub/server/handler.ts:359,482 falls through to the JSON 404 for an unknown MCP path.
+    krnl_mcp::handle(req, &deps).await.unwrap_or_else(crate::no_route)
 }
 
 /// `/api/agent` and the MCP paths, for krnl-api's router.
@@ -911,7 +923,9 @@ pub fn router() -> Router<Arc<App>> {
     // Today's server answers any other method on the route as a path it does not have.
     let not_found = || async { json_reply(404, &json!({ "error": "not_found" }), None) };
     let mut r = Router::new().route("/api/agent", post(agent_route).fallback(not_found));
-    for path in krnl_mcp::PATHS {
+    // TS: hub/server/handler.ts:307-309 checks MCP configuration for both prefixes before the
+    // protocol handler looks for an exact endpoint.
+    for path in ["/api/mcp", "/api/mcp/", "/api/mcp/{*path}", "/.well-known/{*path}"] {
         r = r.route(path, any(mcp_route));
     }
     r
@@ -920,6 +934,76 @@ pub fn router() -> Router<Arc<App>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::agent_api::tests::World;
+    use tower::ServiceExt;
+
+    async fn mcp_request(app: &Arc<App>, method: &str, path: &str) -> (axum::http::response::Parts, Bytes) {
+        let body = if method == "POST" { Body::from("grant_type=authorization_code") } else { Body::empty() };
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:0")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .unwrap();
+        let (parts, body) = crate::router(app.clone()).oneshot(req).await.unwrap().into_parts();
+        (parts, axum::body::to_bytes(body, 1 << 20).await.unwrap())
+    }
+
+    // TS: hub/server/handler.ts:244-250 trims every trailing slash before hub/server/mcp.ts:165-174.
+    #[tokio::test]
+    async fn mcp_router_normalizes_trailing_slashes() {
+        let w = World::new("mcp-routing-slashes");
+        w.app.set_mcp_origin("http://127.0.0.1:5173");
+        for path in krnl_mcp::PATHS {
+            let (method, status) = match path {
+                "/api/mcp" => ("GET", 401),
+                "/api/mcp/register" => ("GET", 405),
+                "/api/mcp/token" => ("POST", 400),
+                "/api/mcp/authorize" => ("GET", 302),
+                _ => ("GET", 200),
+            };
+            let (canonical, body) = mcp_request(&w.app, method, &format!("{path}?state=a%20b")).await;
+            assert_eq!(canonical.status, status, "{path}");
+            for suffix in ["/", "///"] {
+                let (with_slash, other_body) =
+                    mcp_request(&w.app, method, &format!("{path}{suffix}?state=a%20b")).await;
+                assert_eq!(with_slash.status, canonical.status, "{path}{suffix}");
+                assert_eq!(with_slash.headers, canonical.headers, "{path}{suffix}");
+                assert_eq!(other_body, body, "{path}{suffix}");
+            }
+        }
+    }
+
+    // TS: hub/server/handler.ts:259-263,307-309,482 and hub/server/mcp.ts:165-174.
+    #[tokio::test]
+    async fn mcp_router_checks_configuration_before_rejecting_unknown_paths() {
+        let w = World::new("mcp-routing-unknown");
+        for (origin, status, error) in
+            [(None, 503, "Remote MCP is not configured"), (Some("http://127.0.0.1:5173"), 404, "not_found")]
+        {
+            match origin {
+                Some(origin) => w.app.set_mcp_origin(origin),
+                None => w.app.mcp.set(|_| None),
+            }
+            for path in [
+                "/api/mcp/other",
+                "/.well-known/oauth-authorization-server/other",
+                "/.well-known/oauth-protected-resource/api/mcp/other",
+                "/.well-known/oauth-other",
+            ] {
+                let (res, body) = mcp_request(&w.app, "GET", path).await;
+                assert_eq!(res.status, status, "{path}");
+                assert_eq!(res.headers[header::CACHE_CONTROL], "no-store", "{path}");
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({ "error": error }), "{path}");
+            }
+            let (res, body) = mcp_request(&w.app, "HEAD", "/.well-known/oauth-authorization-server/").await;
+            assert_eq!(res.status, 405);
+            assert_eq!(res.headers[header::ALLOW], "GET, POST, PUT, DELETE, OPTIONS");
+            assert_eq!(res.headers[header::CACHE_CONTROL], "no-store");
+            assert!(body.is_empty());
+        }
+    }
 
     fn auth(v: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
