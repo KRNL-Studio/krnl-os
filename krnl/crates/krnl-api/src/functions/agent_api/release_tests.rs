@@ -62,8 +62,10 @@ fn refused(result: AppResult<Value>, code: &str, message: &str) {
     assert_eq!(result.unwrap_err().to_result()["errorData"], json!({ "code": code, "message": message }));
 }
 
-// TS: hub/convex/whatChangedEnable.test.ts:1105-1108, status only. Native has no provisioning;
-// enable, products, capture, drafts and unlink assertions in this TS test are outside this unit.
+// TS: hub/convex/whatChangedEnable.test.ts:1108, status only, which expects `canEnable: true` with
+// provisioning configured. TS answers `canEnable: r.canManage && !!provisioning()` (agentApi.ts:2501), and
+// native always answers as TS does with `provisioning()` unset. Enable, products, capture, drafts and
+// unlink assertions in this TS test are outside this unit.
 #[test]
 fn an_owners_agent_reads_unlinked_status_as_editor_on_both_dispatch_paths() {
     let f = Fixture::new("release-owner");
@@ -95,7 +97,7 @@ fn an_owners_agent_reads_unlinked_status_as_editor_on_both_dispatch_paths() {
     );
 }
 
-// TS: hub/convex/whatChangedEnable.test.ts:1121-1123; whatChanged.ts:80-83 (legacy/list links).
+// TS: hub/convex/whatChangedEnable.test.ts:1121-1123; whatChanged.ts:74-77 (legacy/list links).
 // Saved rows stand in for linking, which needs a remote service and is outside release_status.
 #[test]
 fn saved_links_keep_order_truthy_labels_and_addresses_without_credentials() {
@@ -155,7 +157,7 @@ fn the_agents_own_features_determine_role_independently_of_its_owners_management
     }
 }
 
-// TS: hub/convex/whatChangedEnable.test.ts:1125-1127 (ordinary member's agent status).
+// TS: hub/convex/whatChangedEnable.test.ts:1127 (ordinary member's agent status).
 #[test]
 fn the_current_device_owner_narrows_the_agent_and_is_not_the_ui_identity() {
     let f = Fixture::new("release-device-owner");
@@ -231,7 +233,7 @@ fn argument_project_visibility_and_live_rights_refuse_before_saved_links_are_rea
         .unwrap();
 }
 
-// TS: hub/convex/whatChangedEnable.test.ts:1141-1152 (status in a run), plus source rights :45-56.
+// TS: hub/convex/whatChangedEnable.test.ts:1152 (status in a run), plus source rights whatChanged.ts:45-56.
 #[test]
 fn a_verified_run_reads_as_its_starter_and_cannot_manage_even_on_the_owners_device() {
     let f = Fixture::new("release-run");

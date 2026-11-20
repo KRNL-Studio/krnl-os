@@ -92,7 +92,7 @@ fn native_status_has_no_provisioning_and_roles_follow_both_grants() {
     assert_eq!(f.read(&who).unwrap()["role"], "viewer");
 }
 
-// TS: whatChanged.ts:43-53 (rights), :96 (validation). Native refusal/order regression controls.
+// TS: whatChanged.ts:43-52 (rights), :92 (validation). Native refusal/order regression controls.
 #[test]
 fn validation_live_project_membership_and_human_checks_keep_their_order() {
     let f = Fixture::new("changed-order");
@@ -116,7 +116,7 @@ fn validation_live_project_membership_and_human_checks_keep_their_order() {
     refused(f.read(&f.w.owner), "not_found", "No such project");
 }
 
-// TS: whatChanged.test.ts:16-94, removed-member assertion :83-88; rights :50-54.
+// TS: whatChanged.test.ts:16-94, removed-member assertion :88-91 (through rights); rights :50-55.
 #[test]
 fn grants_in_other_projects_or_workspaces_do_not_lend_access() {
     let f = Fixture::new("changed-grants");
@@ -143,7 +143,7 @@ fn a_foreign_projects_saved_links_are_not_disclosed() {
     assert_eq!(f.read(&who).unwrap()["products"], json!([]));
 }
 
-// TS: whatChanged.test.ts:65-71 (public status), whatChanged.ts:80-83 (legacy/list linksOf).
+// TS: whatChanged.test.ts:69-71 (public status), whatChanged.ts:74-77 (legacy/list linksOf).
 #[test]
 fn legacy_and_array_links_preserve_order_labels_and_privacy() {
     let f = Fixture::new("changed-links");
@@ -183,25 +183,19 @@ fn legacy_and_array_links_preserve_order_labels_and_privacy() {
     assert_eq!(f.read(&who).unwrap()["linked"], false);
 }
 
+// TS: whatChanged.ts:97-99, the returns validator: `name` and `slug` are text or null, and a link's
+// `productId` and `origin` are text. A stored link that is neither fails the query.
 #[test]
-fn malformed_optional_fields_do_not_fabricate_labels_or_hide_corrupt_required_fields() {
+fn malformed_links_fail_as_the_returns_validator_fails_them() {
     let f = Fixture::new("changed-malformed");
-    let mut link = f.link();
-    link["name"] = json!({ "unexpected": true });
-    link["slug"] = json!(42);
-    link["tokenId"] = Value::Null;
-    f.w.patch(Table::Projects, &f.project, json!({ "whatChanged": link }));
-    assert_eq!(
-        f.read(&f.w.owner).unwrap()["products"],
-        json!([
-        { "productId": "product-a", "origin": "https://changes.example", "name": null, "slug": null } ])
-    );
     for corrupt in [
         Value::Null,
         json!(42),
         json!([false]),
         json!({ "productId": "a" }),
         json!({ "productId": false, "origin": "https://changes.example" }),
+        json!({ "productId": "a", "origin": "https://changes.example", "name": { "unexpected": true } }),
+        json!({ "productId": "a", "origin": "https://changes.example", "slug": 42 }),
     ] {
         // Store.patch(null) removes an optional field. Seed raw persisted corruption here so a
         // JSON null is tested as null, rather than accidentally testing an absent link again.
@@ -215,7 +209,7 @@ fn malformed_optional_fields_do_not_fabricate_labels_or_hide_corrupt_required_fi
                 Ok(())
             })
             .unwrap();
-        assert!(matches!(f.read(&f.w.owner), Err(AppError::Internal(_))));
+        assert!(matches!(f.read(&f.w.owner), Err(AppError::Internal(_))), "{corrupt}");
     }
     let (blocked, _, _) = f.member("blocked", "none", "none");
     refused(f.read(&blocked), "forbidden", "You need access to issues and knowledge in this project");
