@@ -218,6 +218,70 @@ fn purge_all(w: &World, root: Root) {
     panic!("the purge never finished");
 }
 
+#[test]
+fn rows_left_behind_by_a_project_purge_are_dropped_but_other_rows_move_in() {
+    let w = World::new("github-move-in-project-gone");
+    let (gone, gone_issue) = project_and_issue(&w, "Gone");
+    let (here, here_issue) = project_and_issue(&w, "Here");
+    purge_all(&w, Root { kind: RootKind::Project, id: gone.clone() });
+    // Recreate what an older purge left in importedRows.
+    let lost = kept_rows(&w, &gone, &gone_issue);
+    let alive = kept_rows(&w, &here, &here_issue);
+    let never_imported = kept_rows(&w, &new_id(Table::Projects), &new_id(Table::Issues));
+
+    run(&w, json!({}));
+
+    assert!(still_kept(&w).is_empty());
+    for (table, id) in [
+        (Table::GithubRepos, lost.repo),
+        (Table::ReleaseFeeds, lost.feed),
+        (Table::GithubLinks, lost.link),
+        (Table::ChangelogEntries, lost.entry),
+    ] {
+        assert!(w.app.store.read(|r| r.get(table, &id)).unwrap().is_none());
+        assert_eq!(logged(&w, &id), 0);
+    }
+    for (table, id) in [
+        (Table::GithubInstallations, lost.installation),
+        (Table::GithubRepos, alive.repo),
+        (Table::GithubLinks, alive.link),
+        (Table::GithubLinks, never_imported.link),
+    ] {
+        assert!(w.app.store.read(|r| r.get(table, &id)).unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_link_left_behind_by_an_issue_purge_is_dropped_in_a_live_project() {
+    let w = World::new("github-move-in-issue-gone");
+    let (project, issue) = project_and_issue(&w, "Atlas");
+    purge_all(&w, Root { kind: RootKind::Issue, id: issue.clone() });
+    let rows = kept_rows(&w, &project, &issue);
+
+    run(&w, json!({}));
+
+    assert!(still_kept(&w).is_empty());
+    assert!(w.app.store.read(|r| r.get(Table::GithubLinks, &rows.link)).unwrap().is_none());
+    assert_eq!(logged(&w, &rows.link), 0);
+    assert!(w.app.store.read(|r| r.get(Table::ChangelogEntries, &rows.entry)).unwrap().is_some());
+}
+
+#[test]
+fn a_kept_installation_whose_workspace_is_gone_is_dropped() {
+    let w = World::new("github-move-in-workspace-gone");
+    w.app.store.write(|t| t.delete(Table::Workspaces, &w.ws)).unwrap();
+    let id = new_id(Table::GithubInstallations);
+    let doc = json!({ "workspaceId": w.ws, "installationId": 70, "account": "krnl",
+        "accountType": "Organization", "addedBy": w.me });
+    kept(&w, "githubInstallations", &id, 1.0, &doc.to_string());
+
+    run(&w, json!({}));
+
+    assert!(still_kept(&w).is_empty());
+    assert!(w.app.store.read(|r| r.get(Table::GithubInstallations, &id)).unwrap().is_none());
+    assert_eq!(logged(&w, &id), 0);
+}
+
 /// Until they move in, kept rows still go with the project or issue they hang under, as a purge of their home
 /// takes the same rows in their tables: so what moves in later always has its home.
 #[test]

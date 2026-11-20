@@ -18,14 +18,14 @@ fn shop(name: &str) -> Shop {
     let w = World::new(name);
     let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Atlas" }));
     let project = project.as_str().unwrap().to_owned();
-    let repo = w.put(Table::GithubRepos, repo_row(&w.ws, &project, "krnl/atlas", 1));
+    let repo = w.put(Table::GithubRepos, repo_row(&w, &project, "krnl/atlas", 1));
     Shop { w, project, repo }
 }
 
-fn repo_row(ws: &str, project: &str, name: &str, repo_id: u64) -> Value {
+fn repo_row(w: &World, project: &str, name: &str, repo_id: u64) -> Value {
     json!({
-        "workspaceId": ws, "projectId": project, "installationId": 7, "repoId": repo_id, "fullName": name,
-        "defaultBranch": "main", "connectedBy": "someone", "connectedAt": 1, "autoClose": true,
+        "workspaceId": w.ws, "projectId": project, "installationId": 7, "repoId": repo_id, "fullName": name,
+        "defaultBranch": "main", "addedBy": w.me, "automation": true, "private": false,
     })
 }
 
@@ -35,7 +35,7 @@ impl Shop {
             Table::ReleaseFeeds,
             json!({
                 "workspaceId": self.w.ws, "projectId": self.project, "githubRepoId": repo, "repoId": 1,
-                "productId": product, "send": "pulls", "setBy": "someone", "setAt": 1,
+                "productId": product, "mode": "pulls", "addedBy": self.w.me,
             }),
         )
     }
@@ -43,7 +43,10 @@ impl Shop {
     fn queue(&self, feed: &str, state: &str) -> String {
         self.w.put(
             Table::ReleaseFeedQueue,
-            json!({ "workspaceId": self.w.ws, "feedId": feed, "state": state, "due": 1, "tries": 0, "change": {} }),
+            json!({
+                "workspaceId": self.w.ws, "projectId": self.project, "feedId": feed,
+                "state": state, "due": 1, "tries": 0, "capture": {},
+            }),
         )
     }
 
@@ -116,7 +119,7 @@ fn a_feed_goes_with_its_changes_and_one_waiting_holds_the_project() {
 #[test]
 fn a_repository_goes_with_its_feeds_and_a_product_with_its_own() {
     let x = shop("store-drop-repo");
-    let docs = x.w.put(Table::GithubRepos, repo_row(&x.w.ws, &x.project, "krnl/docs", 2));
+    let docs = x.w.put(Table::GithubRepos, repo_row(&x.w, &x.project, "krnl/docs", 2));
     let tool = x.feed(&x.repo, "tool-product");
     let site = x.feed(&x.repo, "site-product");
     let docs_tool = x.feed(&docs, "tool-product");
@@ -152,7 +155,7 @@ fn installations_and_repositories_are_read_twenty_at_most() {
     let x = shop("store-lists");
     let mut repos = vec![x.repo.clone()];
     for n in 2..=21 {
-        repos.push(x.w.put(Table::GithubRepos, repo_row(&x.w.ws, &x.project, &format!("krnl/r{n}"), n)));
+        repos.push(x.w.put(Table::GithubRepos, repo_row(&x.w, &x.project, &format!("krnl/r{n}"), n)));
     }
     let read = x.read(|r| project_repos(r, &x.project)).unwrap();
     assert_eq!(read.iter().map(|d| str_of(d, "_id").to_owned()).collect::<Vec<_>>(), repos[..20]);
@@ -177,7 +180,7 @@ fn a_repository_is_found_by_its_name_in_any_case() {
     let x = shop("store-connected");
     let found = x.read(|r| connected_repo(r, &x.project, " KRNL/Atlas ")).unwrap();
     assert_eq!(str_of(&found, "_id"), x.repo);
-    x.w.put(Table::GithubRepos, repo_row(&x.w.ws, &x.project, "krnl/docs", 2));
+    x.w.put(Table::GithubRepos, repo_row(&x.w, &x.project, "krnl/docs", 2));
     let missing = x.read(|r| connected_repo(r, &x.project, "krnl/site")).unwrap_err();
     assert!(matches!(&missing, AppError::App { code: "not_found", .. }), "{missing:?}");
     assert_eq!(missing.to_string(), "krnl/site is not connected to this project. Connected: krnl/atlas, krnl/docs.");

@@ -24,6 +24,7 @@ use krnl_store::{Doc, Write};
 use serde_json::{json, Value};
 
 use super::database_computed::schedule_time_refresh;
+use super::purge::RootKind;
 use super::{Job, Jobs};
 use crate::App;
 
@@ -66,7 +67,9 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     for (id, created, doc) in databases {
         looked += 1;
         // One here already (moved in, or arrived by sync) is `move_one`'s to settle, wherever it is now.
-        if !w.moved_in_already(&id)? && homeless(w, &doc)? {
+        if !w.moved_in_already(&id)?
+            && serde_json::from_str::<Doc>(&doc).map_or(Ok(false), |fields| homeless(w, &fields))?
+        {
             drop_kept(w, &id)?;
             continue;
         }
@@ -141,26 +144,23 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
-/// Whether a kept database's workspace, or the project it is in, has been deleted for good while it was
-/// kept. Purging a project or a workspace walks the core's tables, not `importedRows`, so the database
-/// would come back without them; today it went with them (TS: hub/convex/lib/purge.ts:365, a database
-/// is found from its workspace and its project). A project counts as deleted only when the deletions log
-/// says it was purged: an earlier import may have kept a database naming a project it never brought, and
-/// that database still moves in. A kept database whose fields do not read is left to `move_one`, which
-/// keeps it.
-fn homeless(w: &Write, doc: &str) -> AppResult<bool> {
-    let Ok(fields) = serde_json::from_str::<Doc>(doc) else { return Ok(false) };
-    let named = |field: &str| fields.get(field).and_then(Value::as_str);
-    if let Some(ws) = named("workspaceId") {
+/// Whether a kept row has lost its workspace or project to a purge. An earlier import may have kept a row
+/// naming a project it never brought, so a missing project only counts when the deletions log names it.
+pub(super) fn homeless(w: &Write, fields: &Doc) -> AppResult<bool> {
+    if let Some(ws) = fields.get("workspaceId").and_then(Value::as_str) {
         if w.get(Table::Workspaces, ws)?.is_none() {
             return Ok(true);
         }
     }
-    let Some(project) = named("projectId") else { return Ok(false) };
-    if w.get(Table::Projects, project)?.is_some() {
+    purged_parent(w, fields, "projectId", RootKind::Project)
+}
+
+pub(super) fn purged_parent(w: &Write, fields: &Doc, field: &str, kind: RootKind) -> AppResult<bool> {
+    let Some(id) = fields.get(field).and_then(Value::as_str) else { return Ok(false) };
+    if w.get(kind.table(), id)?.is_some() {
         return Ok(false);
     }
-    Ok(w.first(Table::Deletions, &[("kind", json!("project")), ("rootId", json!(project))])?.is_some())
+    Ok(w.first(Table::Deletions, &[("kind", json!(kind)), ("rootId", json!(id))])?.is_some())
 }
 
 /// A kept database goes, with every kept row of its own, as a purge of its home would have taken them.
