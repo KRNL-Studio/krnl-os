@@ -334,19 +334,6 @@
   gap: 10px;
   align-items: flex-start;
 }
-.record-avatar {
-  display: grid;
-  width: 26px;
-  height: 26px;
-  flex: none;
-  place-items: center;
-  border-radius: 999px;
-  background: var(--muted);
-  color: var(--muted-foreground);
-  font-size: 10px;
-  font-weight: 600;
-}
-
 /* Long text on a row page wraps; the grid's one-line text style does not apply. */
 .db-wrap-text {
   font-size: inherit;
@@ -400,12 +387,41 @@
   }
 }
 
-/* Checkboxes: the accent colour, a 16px box. Used by cells across the database and the record page. */
+/* Checkboxes, drawn as the table's canvas draws them: a hairline box that fills with ink and shows a tick
+   in the page colour when on. The same in both themes, and never the browser's own box. */
 .db-check {
+  appearance: none;
+  display: inline-grid;
+  flex: none;
+  place-content: center;
   width: 16px;
   height: 16px;
-  accent-color: var(--primary);
+  margin: 0;
+  border: 1px solid var(--muted-foreground);
+  border-radius: 4px;
+  background: transparent;
   cursor: pointer;
+}
+.db-check::before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  background: var(--background);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.2 5 8.6 9.6 3.6' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  visibility: hidden;
+}
+.db-check:indeterminate::before {
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 6h6' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+.db-check:checked,
+.db-check:indeterminate {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+.db-check:checked::before,
+.db-check:indeterminate::before {
+  visibility: visible;
 }
 .db-check:disabled {
   cursor: default;

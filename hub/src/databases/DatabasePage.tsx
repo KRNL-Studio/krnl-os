@@ -34,6 +34,7 @@ import { mayDeleteForever } from '@/lib/deleteForever';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
 import { ChoiceSelect } from './ChoiceSelect';
+import { cellMembers } from './presentation';
 import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
@@ -339,7 +340,9 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
               action={action}
               setAction={setAction}
               onDelete={() =>
-                onDelete(`/w/${data.database.workspaceId}${data.database.projectId ? `/p/${data.database.projectId}` : ''}/docs`)
+                onDelete(
+                  `/w/${data.database.workspaceId}${data.database.projectId ? `/p/${data.database.projectId}` : ''}/docs`,
+                )
               }
               onViewActions={
                 canEdit || view.visibility === 'personal'
@@ -478,7 +481,15 @@ function databaseTrail(w: WorkspaceData, database: Doc<'databases'>): Crumb[] {
 }
 
 /** The database name. A live update from another session does not replace a name the user is typing. */
-function DatabaseName({ databaseId, name, readOnly }: { databaseId: Id<'databases'>; name: string; readOnly: boolean }) {
+function DatabaseName({
+  databaseId,
+  name,
+  readOnly,
+}: {
+  databaseId: Id<'databases'>;
+  name: string;
+  readOnly: boolean;
+}) {
   const rename = useMutation(api.databases.update);
   const [draft, setDraft] = useState(name);
   const editing = useRef(false);
@@ -587,8 +598,9 @@ export function DatabaseView({
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
   // Archived agents still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
   const members = [
-    ...(membersData ?? []).map((m) => ({ id: m.member._id, name: m.member.name })),
-    ...(archivedNames ?? []).map((a) => ({ ...a, archived: true })),
+    ...cellMembers(membersData),
+    // Only agents are archived.
+    ...(archivedNames ?? []).map((a) => ({ ...a, agent: true, archived: true })),
   ];
   const duplicateRows = useMutation(api.databaseRowCopies.duplicate);
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
@@ -792,7 +804,14 @@ export function DatabaseView({
         const why = r.skipped.length ? `Skipped ${rowCount(r.skipped.length)}: ${r.skipped[0].reason}` : undefined;
         (r.done ? toast.success : toast.error)(`Duplicated ${rowCount(r.done)}`, {
           description: why,
-          ...(r.done ? { action: { label: 'Undo', onClick: () => void undoBatch(r.batchId).catch((e) => toast.error(errorText(e))) } } : {}),
+          ...(r.done
+            ? {
+                action: {
+                  label: 'Undo',
+                  onClick: () => void undoBatch(r.batchId).catch((e) => toast.error(errorText(e))),
+                },
+              }
+            : {}),
         });
       } catch (e) {
         toast.error(errorText(e));

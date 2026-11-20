@@ -1,4 +1,6 @@
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
+import type { FunctionReturnType } from 'convex/server';
+import type { api } from '../../convex/_generated/api';
 import {
   automatic,
   displayValue,
@@ -178,3 +180,17 @@ export function undoLabel(change: { batchRows: number; batchMore: boolean }) {
   const count = `${change.batchRows.toLocaleString('en-IN')}${change.batchMore ? '+' : ''}`;
   return { button: `Undo for all ${count} rows`, note: `Made to ${count} rows at once.` };
 }
+
+/**
+ * A workspace member as a person cell names them. `agent` picks the avatar's shape; `archived` members name the
+ * values they are already in, and are offered only there, to be taken out.
+ */
+export type CellMember = { id: string; name: string; agent?: boolean; url?: string; archived?: boolean };
+
+export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | undefined): CellMember[] =>
+  (list ?? []).map((m) => ({
+    id: m.member._id,
+    name: m.member.name,
+    agent: m.member.kind === 'agent',
+    url: m.avatarUrl,
+  }));

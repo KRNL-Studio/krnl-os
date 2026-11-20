@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
 import { ChoiceSelect } from './ChoiceSelect';
+import { cellMembers } from './presentation';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
@@ -198,7 +199,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
                   property={p}
                   value={values[p.id]}
                   editable
-                  members={(members ?? []).map((m) => ({ id: m.member._id, name: m.member.name }))}
+                  members={cellMembers(members)}
                   commit={(v) => setValues({ ...values, [p.id]: v })}
                   upload={
                     template.pageId
