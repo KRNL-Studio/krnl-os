@@ -153,11 +153,23 @@ async fn request(app: Arc<App>, method: Method, headers: &[(&str, &str)], body: 
         req = req.header(*key, *value);
     }
     let res = crate::router(app).oneshot(req.body(Body::from(body.to_owned())).unwrap()).await.unwrap();
-    assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
     let status = res.status().as_u16();
+    let json = res.headers().get(axum::http::header::CONTENT_TYPE).is_some_and(|t| t == "application/json");
+    // Every answer with a body the UI reads is the route's own, or the host check's, through json_answer.
+    if json {
+        assert_eq!(res.headers().get(axum::http::header::CACHE_CONTROL).unwrap(), "no-store");
+    }
     let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())))
 }
+/// The route's refusal, as the desktop adapter (hub/desktop/authkit.tsx) reads it.
+fn refused(status: u16, code: &str, message: &str) -> (u16, Value) {
+    (status, json!({ "error": { "code": code, "message": message } }))
+}
+const DID_NOT_COMPLETE: &str = "OS authentication did not complete. Try again.";
+const TIMED_OUT: &str = "OS authentication timed out. Try again.";
+const UNAVAILABLE: &str = "OS authentication is unavailable on this platform.";
+const NO_PROFILE: &str = "Open a valid local native profile before OS authentication.";
 async fn authenticate(app: Arc<App>) -> (u16, Value) {
     let bearer = format!("Bearer {}", app.token);
     request(app, Method::POST, &[("authorization", &bearer)], "{}").await
@@ -166,9 +178,7 @@ fn guard(app: &App) -> AppResult<()> {
     app.store.read(|r| Ok(require_recent(&Ctx::new(app, &app.identity), r))).unwrap()
 }
 fn assert_reauth(result: AppResult<()>) {
-    let error = result.unwrap_err();
-    assert_eq!(error.to_result()["errorData"]["code"], "reauth");
-    assert!(error.to_string().contains("OS authentication"));
+    assert_eq!(result.unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH }));
 }
 // Complete users/bindings/ops of these small fixtures only. No file-byte or HLC claim.
 fn rows(app: &App) -> Value {
@@ -189,7 +199,7 @@ async fn default_headless_is_unavailable_and_restart_has_no_proof() {
     let app = Arc::new(app);
     let before = rows(&app);
     assert_reauth(guard(&app));
-    assert_eq!(authenticate(app.clone()).await.0, 503);
+    assert_eq!(authenticate(app.clone()).await, refused(503, "unavailable", UNAVAILABLE));
     assert_reauth(guard(&app));
     assert_eq!(rows(&app), before);
     let (native, _, _) = installed();
@@ -202,7 +212,7 @@ async fn default_headless_is_unavailable_and_restart_has_no_proof() {
     assert_reauth(guard(&restart));
 }
 #[tokio::test]
-async fn route_rejects_untrusted_credentials_origins_methods_and_bodies_before_prompting() {
+async fn route_rejects_untrusted_credentials_people_hosts_methods_and_bodies_before_prompting() {
     let (app, _, fake) = installed();
     let before = rows(&app);
     for headers in [
@@ -211,37 +221,51 @@ async fn route_rejects_untrusted_credentials_origins_methods_and_bodies_before_p
         vec![("authorization", "Bearer atlas-device-key")],
         vec![("cookie", "krnl_signed_in=1")],
     ] {
-        assert_eq!(request(app.clone(), Method::POST, &headers, "{}").await.0, 401);
+        assert_eq!(
+            request(app.clone(), Method::POST, &headers, "{}").await,
+            refused(401, "unauthenticated", "Authenticate with this app's launch token.")
+        );
     }
     let bearer = format!("Bearer {}", app.token);
-    for extra in [
-        vec![("x-krnl-person", "bea")],
-        vec![("origin", "null")],
-        vec![("origin", "https://example.test")],
-        vec![("origin", "http://127.0.0.1:12346")],
-        vec![("host", "example.test:12345")],
-    ] {
-        let mut headers = vec![("authorization", bearer.as_str())];
-        headers.extend(extra);
-        assert!([400, 403].contains(&request(app.clone(), Method::POST, &headers, "{}").await.0));
+    let with = |extra: (&'static str, &'static str)| vec![("authorization", bearer.clone()), (extra.0, extra.1.into())];
+    let send = |headers: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            request(app, Method::POST, &headers, "{}").await
+        }
+    };
+    // The host check (lib.rs local_only) answers these before the route.
+    assert_eq!(send(with(("host", "example.test:12345"))).await, (403, json!("Wrong host")));
+    let person = send(with(("x-krnl-person", "bea"))).await;
+    if crate::SERVES_TEST_PEOPLE {
+        assert_eq!(person, refused(403, "forbidden", "Use this native profile's own window."));
+    } else {
+        assert_eq!(person, (400, json!({ "status": "error", "errorMessage": crate::ONE_PERSON })));
     }
     for body in
         ["", "null", "[]", "{", "{\"proof\":true}", "{\"timestamp\":0}", "{\"userId\":\"someone\"}", "{\"unknown\":1}"]
     {
-        assert_eq!(request(app.clone(), Method::POST, &[("authorization", &bearer)], body).await.0, 400);
+        assert_eq!(
+            request(app.clone(), Method::POST, &[("authorization", &bearer)], body).await,
+            refused(400, "bad_request", "Send only an empty JSON object.")
+        );
     }
-    assert_eq!(request(app.clone(), Method::POST, &[("authorization", &bearer)], &" ".repeat(2048)).await.0, 413);
+    assert_eq!(
+        request(app.clone(), Method::POST, &[("authorization", &bearer)], &" ".repeat(2048)).await,
+        refused(413, "bad_request", "Send only an empty JSON object.")
+    );
     for method in [Method::GET, Method::HEAD] {
         assert_eq!(request(app.clone(), method, &[("authorization", &bearer)], "{}").await.0, 405);
     }
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     assert_reauth(guard(&app));
     assert_eq!(rows(&app), before);
+    // The launch bearer is the proof of the caller: an Origin header neither helps nor hinders.
     assert_eq!(
         request(app.clone(), Method::POST, &[("authorization", &bearer), ("origin", "http://127.0.0.1:12345")], "{}")
-            .await
-            .0,
-        200
+            .await,
+        (200, json!({ "ok": true }))
     );
     assert!(guard(&app).is_ok());
     assert_eq!(rows(&app), before);
@@ -268,7 +292,7 @@ async fn missing_binding_live_user_or_matching_native_subject_never_prompts() {
             .unwrap();
         let app = Arc::new(app);
         let before = rows(&app);
-        assert_eq!(authenticate(app.clone()).await.0, 403);
+        assert_eq!(authenticate(app.clone()).await, refused(403, "reauth", NO_PROFILE));
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
         assert_reauth(guard(&app));
         assert_eq!(rows(&app), before);
@@ -304,17 +328,17 @@ async fn proof_is_profile_bound_and_actual_guard_refuses_agent_credentials_and_o
 async fn failure_cancel_unavailable_and_panic_clear_previous_proof() {
     let (app, _, fake) = installed();
     let before = rows(&app);
-    for step in [
-        Step::Error(VerificationError::Failed),
-        Step::Error(VerificationError::Cancelled),
-        Step::Error(VerificationError::Unavailable),
-        Step::Error(VerificationError::TimedOut),
-        Step::Panic,
+    for (step, answer) in [
+        (Step::Error(VerificationError::Failed), refused(403, "reauth", DID_NOT_COMPLETE)),
+        (Step::Error(VerificationError::Cancelled), refused(403, "reauth", DID_NOT_COMPLETE)),
+        (Step::Error(VerificationError::Unavailable), refused(503, "unavailable", UNAVAILABLE)),
+        (Step::Error(VerificationError::TimedOut), refused(408, "reauth", TIMED_OUT)),
+        (Step::Panic, refused(403, "reauth", DID_NOT_COMPLETE)),
     ] {
         assert_eq!(authenticate(app.clone()).await.0, 200);
         assert!(guard(&app).is_ok());
         fake.push(step);
-        assert_ne!(authenticate(app.clone()).await.0, 200);
+        assert_eq!(authenticate(app.clone()).await, answer);
         assert_reauth(guard(&app));
         assert!(!app.native_auth.state.lock().unwrap().pending);
         assert_eq!(rows(&app), before);
@@ -327,7 +351,7 @@ async fn one_challenge_per_app_busy_response_cannot_publish_proof_or_cancel_the_
     let (started, reply) = fake.defer();
     let request = tokio::spawn(authenticate(app.clone()));
     let challenge = started.await.unwrap();
-    assert_eq!(authenticate(app.clone()).await.0, 409);
+    assert_eq!(authenticate(app.clone()).await, refused(409, "busy", "OS authentication is already in progress."));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     assert_reauth(guard(&app));
     assert!(!challenge.is_cancelled());
@@ -365,7 +389,7 @@ async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
     let (started, reply) = fake.defer();
     let request = tokio::spawn(authenticate(app.clone()));
     let challenge = started.await.unwrap();
-    assert_eq!(request.await.unwrap().0, 408);
+    assert_eq!(request.await.unwrap(), refused(408, "reauth", TIMED_OUT));
     assert!(challenge.is_cancelled());
     assert!(reply.send(Ok(Authenticated::now())).is_err());
     assert_reauth(guard(&app));
@@ -377,7 +401,7 @@ async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
     let request = tokio::spawn(authenticate(app.clone()));
     started.await.unwrap();
     reply.send(Ok(old)).unwrap();
-    assert_eq!(request.await.unwrap().0, 403);
+    assert_eq!(request.await.unwrap(), refused(403, "reauth", DID_NOT_COMPLETE));
     assert_reauth(guard(&app));
     assert!(!app.native_auth.state.lock().unwrap().pending);
     assert_eq!(rows(&app), before);
@@ -405,7 +429,7 @@ async fn profile_change_during_prompt_refuses_without_holding_the_store() {
             .unwrap();
         let after_write = rows(&app);
         reply.send(Ok(Authenticated::now())).unwrap();
-        assert_eq!(request.await.unwrap().0, 403);
+        assert_eq!(request.await.unwrap(), refused(403, "reauth", "The native profile changed. Authenticate again."));
         assert_reauth(guard(&app));
         assert_eq!(rows(&app), after_write);
     }
@@ -472,7 +496,10 @@ async fn a_live_device_key_for_this_profile_cannot_replace_the_launch_bearer() {
     assert!(app.store.read(|r| Ok(crate::rpc::agent_topic_access(r, &key)?.is_some())).unwrap());
     let before = rows(&app);
     let bearer = format!("Bearer {key}");
-    assert_eq!(request(app.clone(), Method::POST, &[("authorization", &bearer)], "{}").await.0, 401);
+    assert_eq!(
+        request(app.clone(), Method::POST, &[("authorization", &bearer)], "{}").await,
+        refused(401, "unauthenticated", "Authenticate with this app's launch token.")
+    );
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     assert_reauth(guard(&app));
     assert_eq!(rows(&app), before);
@@ -559,18 +586,15 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
     for (path, args) in schedule_calls(&workspace) {
         let before = lifecycle_rows(&app);
         assert_eq!(
-            lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"]
-                ["code"],
-            "reauth"
+            lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"],
+            json!({ "code": "reauth", "message": REAUTH })
         );
         assert_eq!(lifecycle_rows(&app), before);
         assert_eq!(authenticate(app.clone()).await.0, 200);
         for (who, credential) in [(&other, false), (&app.identity, true)] {
             let before = lifecycle_rows(&app);
             assert_eq!(
-                lifecycle_mutation(&app, who, credential, path, args.clone()).unwrap_err().to_result()["errorData"]
-                    ["code"],
-                "reauth"
+                lifecycle_mutation(&app, who, credential, path, args.clone()).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
             );
             assert_eq!(lifecycle_rows(&app), before);
         }
@@ -585,9 +609,8 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
         }
         let before = lifecycle_rows(&app);
         assert_eq!(
-            lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"]
-                ["code"],
-            "reauth"
+            lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"],
+            json!({ "code": "reauth", "message": REAUTH })
         );
         assert_eq!(lifecycle_rows(&app), before);
         assert_eq!(authenticate(app.clone()).await.0, 200);
@@ -602,14 +625,13 @@ async fn actual_schedules_refuse_missing_foreign_agent_stale_and_changed_profile
             .unwrap();
         let before = lifecycle_rows(&app);
         assert_eq!(
-            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"]["code"],
-            "reauth"
+            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
         );
         assert_eq!(lifecycle_rows(&app), before);
     }
 }
 
-// TS: hub/convex/lib/signIns.ts:10-22, native timing equivalent through BOTH registered schedules.
+// TS: hub/convex/lib/signIns.ts:10-23, native timing equivalent through BOTH registered schedules.
 // Route authentication establishes real private proof; only the OS clock is scoped under cfg(test).
 #[tokio::test]
 async fn actual_schedules_enforce_exact_non_sliding_deadline_and_sleep_inclusive_time() {
@@ -644,13 +666,11 @@ async fn actual_schedules_enforce_exact_non_sliding_deadline_and_sleep_inclusive
                 }));
                 let before = lifecycle_rows(&app);
                 assert_eq!(
-                    lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()
-                        ["errorData"]["code"],
-                    "reauth"
+                    lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
                 );
                 assert_eq!(lifecycle_rows(&app), before);
             } else {
-                assert_eq!(out.unwrap_err().to_result()["errorData"]["code"], "reauth");
+                assert_eq!(out.unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH }));
                 assert_eq!(lifecycle_rows(&app), before);
                 assert!(app.native_auth.state.lock().unwrap().proof.is_none());
             }
@@ -693,7 +713,7 @@ async fn actual_schedules_sample_after_profile_reads_and_mutex_waits() {
                     .with_borrow_mut(|hook| *hook = Some(Box::new(move || *time.lock().unwrap() = Ok(expired))));
                 lifecycle_mutation(&app, &app.identity, false, path, args.clone())
             };
-            assert_eq!(result.unwrap_err().to_result()["errorData"]["code"], "reauth");
+            assert_eq!(result.unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH }));
             assert_eq!(lifecycle_rows(&app), before);
             assert!(app.native_auth.state.lock().unwrap().proof.is_none());
         }
@@ -716,9 +736,7 @@ async fn failed_or_reversed_clock_cannot_grant_or_revive_proof() {
             });
             let before = lifecycle_rows(&app);
             assert_eq!(
-                lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()
-                    ["errorData"]["code"],
-                "reauth"
+                lifecycle_mutation(&app, &app.identity, false, path, args.clone()).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
             );
             assert_eq!(lifecycle_rows(&app), before);
             clock.set(Ok(at));
@@ -728,11 +746,11 @@ async fn failed_or_reversed_clock_cannot_grant_or_revive_proof() {
     let valid = Moment::now().unwrap();
     clock.set(Err(VerificationError::Unavailable));
     let unusable = Authenticated::now();
-    assert_eq!(authenticate(app.clone()).await.0, 503);
+    assert_eq!(authenticate(app.clone()).await, refused(503, "unavailable", UNAVAILABLE));
     assert!(!app.native_auth.state.lock().unwrap().pending);
     clock.set(Ok(valid));
     fake.push(Step::Receipt(unusable));
-    assert_eq!(authenticate(app.clone()).await.0, 403);
+    assert_eq!(authenticate(app.clone()).await, refused(403, "reauth", DID_NOT_COMPLETE));
     assert_reauth(guard(&app));
     assert_eq!(authenticate(app.clone()).await.0, 200);
 }
@@ -750,7 +768,7 @@ async fn late_final_profile_read_cannot_publish_and_expired_challenges_stay_canc
         }))
     });
     let before = rows(&app);
-    assert_eq!(authenticate(app.clone()).await.0, 408);
+    assert_eq!(authenticate(app.clone()).await, refused(408, "reauth", TIMED_OUT));
     assert_reauth(guard(&app));
     assert!(!app.native_auth.state.lock().unwrap().pending);
     assert_eq!(rows(&app), before);
@@ -789,15 +807,14 @@ async fn headless_actual_schedules_stay_unavailable_after_ensure_and_caller_proo
     crate::functions::agent_api::tests::World { app: app.clone() }.ui("users:ensure", json!({}));
     let workspace = proof_workspace(&app);
     let before = lifecycle_rows(&app);
-    assert_eq!(authenticate(app.clone()).await.0, 503);
+    assert_eq!(authenticate(app.clone()).await, refused(503, "unavailable", UNAVAILABLE));
     for (path, args) in schedule_calls(&workspace) {
         let mut forged = args.clone();
         forged["authenticatedAt"] = json!(crate::functions::now_ms());
         forged["proof"] = json!(true);
         assert!(matches!(lifecycle_mutation(&app, &app.identity, false, path, forged), Err(AppError::BadArgs(_))));
         assert_eq!(
-            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"]["code"],
-            "reauth"
+            lifecycle_mutation(&app, &app.identity, false, path, args).unwrap_err().to_result()["errorData"], json!({ "code": "reauth", "message": REAUTH })
         );
     }
     assert_eq!(lifecycle_rows(&app), before);

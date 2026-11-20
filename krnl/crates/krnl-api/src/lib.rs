@@ -401,7 +401,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/rpc", post(rpc))
         .route("/api/realtime-token", post(realtime_token))
-        .route("/api/native/reauthenticate", post(native_auth::reauthenticate))
+        .route(native_auth::PATH, post(native_auth::reauthenticate))
         .route("/api/config", any(config))
         .route("/api/client-error", post(functions::client_errors::handle))
         // TS: hub/server/handler.ts:413-414. A GET of the upload path is a download like any other.
@@ -419,7 +419,6 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(side_by_side::router())
         .fallback(static_ui)
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
-        .layer(middleware::from_fn(native_auth::no_store))
         .with_state(app)
 }
 
