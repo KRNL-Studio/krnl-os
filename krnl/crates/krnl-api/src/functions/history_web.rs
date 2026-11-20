@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::args::{args, no_args, optional};
-use super::history::{cut, index, ingest, map_item, objects_where, owner, walk_own, MessageIn, SessionIn, SESSIONS};
+use super::history::{cut, index, ingest, map_item, owner, validate, walk_own, MessageIn, SessionIn, MESSAGES, V};
 use super::{str_of, Functions, Run};
 use crate::access::require_user;
 use crate::rpc::{Ctx, Reply};
@@ -105,10 +105,25 @@ struct IngestArgs {
     sessions: Vec<WebSession>,
 }
 
+/// TS: historyWeb.ts:56-68
+const INGEST_MINE: V = V::Object(&[(
+    "sessions",
+    false,
+    V::Array(&V::Object(&[
+        ("source", false, V::String),
+        ("id", false, V::String),
+        ("title", true, V::String),
+        ("project", true, V::String),
+        ("startedAt", false, V::Number),
+        ("from", false, V::Number),
+        ("messages", false, MESSAGES),
+    ])),
+)]);
+
 /// The same as the CLI's upload, as the signed-in user. Idempotent: what the server holds is skipped.
 /// TS: historyWeb.ts:54 ingestMine
 fn ingest_mine(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    objects_where(&a, SESSIONS)?;
+    validate(&INGEST_MINE, &a, "")?;
     let IngestArgs { sessions } = args(a)?;
     let user = require_user(ctx, w)?;
     let sessions = sessions

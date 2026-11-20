@@ -1,5 +1,5 @@
-//! Actual native router coverage of hub/convex/http.ts:99-164. Only owned World fixtures are used.
-//! Existing history tests remain unchanged; these add the HTTP boundary they previously bypassed.
+//! The device history route (hub/convex/http.ts:94-162) through the app's router, with the
+//! history jobs it calls.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,10 +224,11 @@ async fn watcher_forwards_only_booleans_and_stays_private() {
     assert_eq!(h.w.ok(&h.peer, "history:watcher", json!({})), Value::Null);
 }
 
-// TS: hub/convex/http.ts:100-125,146-162. Auth syntax, JSON, sessions, then mutation validation,
-// then current key/owner, then op dispatch. Keep existing native validator text explicit.
+// TS: hub/convex/http.ts:98-160. Auth syntax, JSON, sessions, then the arguments (convexToJson's
+// field names, then checkArgs, hub/server/engine/runtime.ts:1006-1012 and validate.ts:25-107),
+// then current key/owner, then op dispatch.
 #[tokio::test]
-async fn refusals_keep_the_source_order_and_native_validator_messages() {
+async fn refusals_keep_the_source_order_and_validator_messages() {
     let h = world("history-http-order");
     let unauth = (401, error("unauthorized", "Send the key as \"Authorization: Bearer <key>\""));
     for auth in [None, Some("Basic abc"), Some("Bearer"), Some("Bearer "), Some("Bearer a b"), Some("Bearer x ")] {
@@ -255,13 +256,28 @@ async fn refusals_keep_the_source_order_and_native_validator_messages() {
         post(&h, "not-a-key", json!({ "sessions": [] })).await,
         (401, error("unauthorized", "That key is not valid"))
     );
+    let refused = |message: &str| (400, error("bad_request", &format!("ArgumentValidationError: {message}")));
     assert_eq!(
         post(&h, "not-a-key", json!({ "op": 3 })).await,
-        (400, error("bad_request", "ArgumentValidationError: invalid type: integer `3`, expected a string"))
+        refused("Validator error at .op: expected string, got 3 (in history:labelOp)")
     );
     assert_eq!(
         post(&h, "not-a-key", json!({ "op": "nope", "limit": null })).await,
-        (400, error("bad_request", "ArgumentValidationError: invalid type: null, expected f64"))
+        refused("Validator error at .limit: expected number, got null (in history:labelOp)")
+    );
+    assert_eq!(
+        post(&h, "not-a-key", json!({ "sessions": [{ "$id": 1 }] })).await,
+        (400, error("bad_request", "Field name $id starts with a '$', which is reserved."))
+    );
+    assert_eq!(
+        post(&h, "not-a-key", json!({ "op": "written", "written": [{ "café": 1 }] })).await,
+        (
+            400,
+            error(
+                "bad_request",
+                "Field name café has invalid character 'é': Field names can only contain non-control ASCII characters"
+            )
+        )
     );
     assert_eq!(
         post(&h, "not-a-key", json!({ "op": "nope" })).await,
@@ -270,10 +286,35 @@ async fn refusals_keep_the_source_order_and_native_validator_messages() {
     assert_eq!(post(&h, &h.key, json!({ "op": "nope" })).await, (400, error("bad_request", "Unknown op nope")));
     assert_eq!(
         post(&h, &h.key, json!({ "sessions": [[]] })).await,
-        (
-            400,
-            error("bad_request", "ArgumentValidationError: Validator error at .sessions[0]: expected object, got []")
+        refused("Validator error at .sessions[0]: expected object, got [] (in history:ingestWithKey)")
+    );
+    let mut extra = session("s1");
+    extra["messages"][1]["seen"] = json!(true);
+    assert_eq!(
+        post(&h, &h.key, json!({ "sessions": [extra] })).await,
+        refused(
+            r#"Validator error at .sessions[0].messages[1]: expected no field "seen", got {"at":1760000000001,"role":"assistant","seen":true,"text":"Owned rounding answer"} (in history:ingestWithKey)"#
         )
+    );
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "written", "written": [{ "source": "claude", "count": 2.0 }] })).await,
+        refused(
+            r#"Validator error at .written[0]: expected a value for required field "id", got {"count":2,"source":"claude"} (in history:labelOp)"#
+        )
+    );
+    let item = krnl_core::new_id(Table::HistoryItems);
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "item_states", "states": [{ "id": item, "state": "open" }] })).await,
+        refused(
+            r#"Validator error at .states[0].state: expected one of "superseded", "resolved", got "open" (in history:labelOp)"#
+        )
+    );
+    assert_eq!(
+        post(&h, &h.key, json!({ "op": "item_states", "states": [{ "id": h.key_id, "state": "resolved" }] })).await,
+        refused(&format!(
+            r#"Validator error at .states[0].id: expected an ID for historyItems, got "{}" (in history:labelOp)"#,
+            h.key_id
+        ))
     );
     assert_eq!(
         post(&h, &h.key, json!({ "op": "reproject" })).await,
@@ -320,7 +361,13 @@ async fn nullish_defaults_and_selected_fields_do_not_forward_caller_authority() 
     let invalid = post(&h, &h.key, json!({ "op": "watching", "written": null })).await;
     assert_eq!(
         invalid,
-        (400, error("bad_request", "ArgumentValidationError: invalid type: null, expected a sequence"))
+        (
+            400,
+            error(
+                "bad_request",
+                "ArgumentValidationError: Validator error at .written: expected array, got null (in history:labelOp)"
+            )
+        )
     );
 }
 
@@ -488,14 +535,33 @@ async fn methods_paths_host_person_and_existing_native_body_bounds_are_preserved
         );
     }
     let auth = format!("Bearer {}", h.key);
+    // handler.ts:247 removes every trailing slash; a path under the route is still no route.
+    for path in ["/api/history/?owned=1", "/api/history//", "/api/history///?owned=1"] {
+        assert_eq!(
+            send(&h.w.app, request(&h.w.app, Method::POST, path, &[("authorization", &auth)], r#"{"sessions":[]}"#))
+                .await,
+            (200, json!({ "result": [] })),
+            "{path}"
+        );
+    }
     assert_eq!(
-        send(
-            &h.w.app,
-            request(&h.w.app, Method::POST, "/api/history/?owned=1", &[("authorization", &auth)], r#"{"sessions":[]}"#)
-        )
-        .await,
-        (200, json!({ "result": [] }))
+        send(&h.w.app, request(&h.w.app, Method::GET, "/api/history//", &[], "")).await,
+        (404, json!({ "error": "not_found" }))
     );
+    for path in ["/api/history/x", "/api/history/%2F", "/api/history//x/"] {
+        let missing = crate::router(h.w.app.clone())
+            .oneshot(request(&h.w.app, Method::POST, path, &[("authorization", &auth)], r#"{"sessions":[]}"#))
+            .await
+            .unwrap();
+        assert_eq!(missing.status().as_u16(), 404, "{path}");
+        assert_ne!(missing.headers()[header::CONTENT_TYPE], "application/json", "{path}");
+    }
+    let large = format!("{{\"sessions\":[],\"ignored\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
+    let response = crate::router(h.w.app.clone())
+        .oneshot(request(&h.w.app, Method::POST, "/api/history//", &[("authorization", &auth)], &large))
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 413);
     let wrong = crate::router(h.w.app.clone())
         .oneshot(request(
             &h.w.app,
@@ -583,20 +649,24 @@ async fn errors_keep_the_http_envelope_status_table_and_first_line_cap() {
         ("rate_limited", 429),
         ("read_only", 400),
     ] {
-        let response = super::failed(AppError::app(code, "Owned refusal"));
+        let response = super::failed(AppError::app(code, "Owned refusal"), "history:labelOp");
         assert_eq!(response.status().as_u16(), status);
         assert!(!response.headers().contains_key(header::RETRY_AFTER));
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), error(code, "Owned refusal"));
     }
-    let response = super::failed(AppError::AppWithData {
-        code: "conflict",
-        message: "Owned refusal".into(),
-        data: vec![("privateExtra", json!("not forwarded"))],
-    });
+    let response = super::failed(
+        AppError::AppWithData {
+            code: "conflict",
+            message: "Owned refusal".into(),
+            data: vec![("privateExtra", json!("not forwarded"))],
+        },
+        "history:labelOp",
+    );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), error("conflict", "Owned refusal"));
-    let response = super::failed(AppError::Internal(anyhow::anyhow!("{}\nsecond line", "é".repeat(301))));
+    let response =
+        super::failed(AppError::Internal(anyhow::anyhow!("{}\nsecond line", "é".repeat(301))), "history:labelOp");
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), error("bad_request", &"é".repeat(300)));
 }
