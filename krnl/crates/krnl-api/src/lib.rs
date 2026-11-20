@@ -11,6 +11,7 @@ pub mod functions;
 mod history_http;
 pub mod live;
 pub mod native_auth;
+pub mod outbound;
 mod pair;
 pub mod presence;
 pub mod realtime;
@@ -121,6 +122,8 @@ pub struct App {
     pub(crate) stored_total: storage::StoredTotal,
     /// Fresh OS authentication belongs only to this running native profile.
     native_auth: native_auth::NativeAuth,
+    /// The network and the configuration other services need (`outbound`): a route table in tests.
+    pub outbound: outbound::Outbound,
 }
 
 impl App {
@@ -143,6 +146,7 @@ impl App {
             scheduler: Default::default(),
             stored_total: Default::default(),
             native_auth: Default::default(),
+            outbound: Default::default(),
         }
     }
 
