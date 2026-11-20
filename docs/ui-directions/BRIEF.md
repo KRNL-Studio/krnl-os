@@ -64,6 +64,8 @@ machine facts, a real terminal, quiet until something moves) and takes C's pulse
 one muted colour per agent, big numbers, a live work pill on issue rows). One sidebar and one inset
 work panel; Geist and Geist Mono only; six sizes (11, 12, 13, 15, 20, 28); no shadows. Orange means it
 is your move: the main button, and anything waiting for you.
+The system in the app (KOB-166, `hub/src/index.css`) ships seven sizes: 17 was added for doc prose
+(11, 12, 13, 15, 17, 20, 28).
 
 ## Round 2: desktop, offline, encryption and the daemon
 

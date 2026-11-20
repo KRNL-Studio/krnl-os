@@ -1,5 +1,8 @@
 # Mock data shapes (KOB-166 design directions)
 
+These are the mock shapes of 5 November 2026. They are not the daemon's protocol:
+`krnl/crates/krnld/src/protocol.rs` is the source of truth for what it sends.
+
 Everything the prototypes render comes from `data.js`. These are the shapes, kept flat so the
 desktop session can match them to what the Rust daemon and the local store will really send.
 "Today" names the hub table the field already comes from; "New" is something only the daemon or
