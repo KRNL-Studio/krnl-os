@@ -1,7 +1,7 @@
 //! What the app reads from and tells macOS itself, apart from signing in (native_auth).
 
 use objc2::rc::autoreleasepool;
-use objc2_foundation::{ns_string, NSUserDefaults};
+use objc2_foundation::{ns_string, NSFullUserName, NSUserDefaults};
 
 /// Turns off AppKit's window restoration for this app, before the app object starts. KRNL OS reopens
 /// nothing from a saved state, and with restoration on, a launch after a crash or a forced quit asks
@@ -13,4 +13,11 @@ pub fn ignore_saved_state() {
         defaults.setBool_forKey(true, ns_string!("ApplePersistenceIgnoreState"));
         defaults.setBool_forKey(false, ns_string!("NSQuitAlwaysKeepsWindows"));
     });
+}
+
+/// The full name of the account signed in to the Mac, or `None` when it has none.
+pub fn full_name() -> Option<String> {
+    let name = autoreleasepool(|_| NSFullUserName().to_string());
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }

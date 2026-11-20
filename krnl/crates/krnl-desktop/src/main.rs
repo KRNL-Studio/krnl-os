@@ -132,6 +132,10 @@ fn os_name() -> String {
     if let Ok(n) = std::env::var("KRNL_NAME") {
         return n;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(full) = macos::full_name() {
+        return full;
+    }
     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
     #[cfg(target_os = "linux")]
     if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
