@@ -233,7 +233,7 @@ fn publication_order_is_numeric_then_creation_then_id_with_retry_and_deletion() 
 }
 
 #[test]
-fn end_cursor_is_inclusive_scoped_and_survives_deleted_boundaries() {
+fn end_cursor_is_inclusive_and_survives_deleted_boundaries() {
     let (w, project) = world("changelog-end");
     let ids: Vec<_> = (1..=5).map(|n| seed(&w, &project, &w.ws, n as f64, n as f64, json!({}))).collect();
     let a = first(&w, &w.owner, &project, 1.0);

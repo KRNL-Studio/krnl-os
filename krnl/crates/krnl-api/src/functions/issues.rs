@@ -187,7 +187,7 @@ fn need_at(ctx: &Ctx, r: &Read, me: &Doc, issue: &Doc, need: Level, noun: &str) 
 /// A project the caller may read issues in, with their membership, their perms there and their access
 /// (issues.ts readableProject).
 pub(super) struct Readable<'a> {
-    pub(super) viewer: Viewer,
+    viewer: Viewer,
     me: Visible<Doc>,
     pub(super) project: Visible<Doc>,
     perms: Perms,

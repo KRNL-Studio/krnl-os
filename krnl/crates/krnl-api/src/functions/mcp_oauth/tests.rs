@@ -496,7 +496,7 @@ fn list_pages_all_own_grants_in_creation_order_and_honours_pinned_boundaries() {
     assert!(other_page["page"].as_array().unwrap().iter().all(|g| !expected.iter().any(|id| g["id"] == *id)));
 }
 
-// TS: mcpOAuth.ts:521-532, :545, :547-548, :553: argument validation precedes requireUser; requireUser precedes
+// TS: mcpOAuth.ts:521-527, :545, :547-548, :553: argument validation precedes requireUser; requireUser precedes
 // integer/size checks, which precede decoding either cursor. The custom opts accepts no extra fields.
 #[test]
 fn management_validation_and_authentication_keep_the_source_order() {

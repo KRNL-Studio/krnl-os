@@ -66,7 +66,7 @@ pub(crate) struct KnowledgeCaller {
     pub mcp_token_hash: Option<String>,
 }
 
-/// TS: hub/convex/knowledge.ts:96 memberFor. `record` is the actual final Write, never a cast.
+/// TS: hub/convex/knowledge.ts:97 memberFor. `record` is the actual final Write, never a cast.
 fn member_for(
     ctx: &Ctx,
     r: &Read,

@@ -111,7 +111,7 @@ fn validation_and_live_project_precede_membership_and_human_checks() {
     refused(f.read(&f.w.owner), "not_found", "No such project");
 }
 
-// TS: whatsTrue.test.ts:148 (status refusal), rights :55-56. No issue grant is required.
+// TS: whatsTrue.test.ts:149 (status refusal), rights :55-56. No issue grant is required.
 #[test]
 fn knowledge_permissions_are_project_scoped_and_membership_must_be_live() {
     let f = Fixture::new("true-permissions");
@@ -145,7 +145,7 @@ fn knowledge_permissions_are_project_scoped_and_membership_must_be_live() {
     refused(f.read(&who), "forbidden", "You are not in this workspace");
 }
 
-// TS: whatsTrue.test.ts:197 (a link without tokenId is not provisioned). An export leaves out every
+// TS: whatsTrue.test.ts:197-198 (a link without tokenId is not provisioned). An export leaves out every
 // link's tokenId, so a kept link is never provisioned. Reading never changes the kept row.
 #[test]
 fn retained_links_are_projected_without_private_fields_or_mutating_the_kept_data() {
