@@ -2,9 +2,10 @@
    refusal, on this script's own workspace,
    database, page and views. lko owns it; lkv has view access; lkx has no membership.
    Descriptions are reached through knowledge:exportPage, since describe is internal.
-   Agent doc_write transport is unported; guarded round trips use the human docs:write action.
+   The agent writes the described Markdown back with doc_write, as databaseLinked.test.ts:69 does;
+   the other guarded round trips use the human docs:write action.
    No timed lease expiry is compared. Calendar/timeline answers use today's UTC day on both sides. */
-import { agent, by, jobs, m, mayFail, missing, q, signIn, step } from './lib.mjs';
+import { agent, by, jobs, m, missing, q, signIn, step } from './lib.mjs';
 
 const owner = (step) => by('lko', step);
 const viewer = (step) => by('lkv', step);
@@ -58,9 +59,14 @@ export default [
   owner(q('docs:get', (s) => ({ docId: s.linkedDoc }))), // no derived names or URL are stored
   owner(write((s) => ({ markdown: s.linkedExport.markdown }), 'linkedVersion')),
   owner(exported()),
-  owner(mayFail(m('keys:create', (s) => ({ workspaceId: s.linkedWs, label: 'Linked side reads' }), 'linkedKey', (v) => v.key))),
-  agent('doc_read', (s) => ({ key: s.linkedKey, agent: 'Linked Side Bot', args: { id: s.linkedDoc } })),
+  owner(m('keys:create', (s) => ({ workspaceId: s.linkedWs, label: 'Linked side reads' }), 'linkedKey', (v) => v.key)),
+  agent('doc_read', (s) => ({ key: s.linkedKey, agent: 'Linked Side Bot', args: { id: s.linkedDoc } }), 'linkedAgentRead', (v) => v.result),
   agent('doc_read', (s) => ({ key: s.linkedKey, agent: 'Linked Side Bot', args: { id: s.linkedDoc, format: 'blocks' } })),
+  agent('doc_write', (s) => ({ key: s.linkedKey, agent: 'Linked Side Bot', args: {
+    id: s.linkedDoc, markdown: s.linkedAgentRead.markdown, expectedRevision: s.linkedAgentRead.revision,
+  } })),
+  owner(exported()), // the link survives the agent's write
+  owner(q('docs:get', (s) => ({ docId: s.linkedDoc }), 'linkedVersion', (v) => v.doc)),
   owner(picker()),
   owner(open()),
   owner(open(() => ({ config: { filters: { propertyId: 'title', op: 'equals', value: 'Acme' }, visibleProperties: ['title'] } }))),

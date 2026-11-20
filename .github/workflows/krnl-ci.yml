@@ -9,6 +9,16 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
+      # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
+      - 'hub/convex/lib/purge.ts'
+      - 'hub/convex/schema.ts'
+      - 'hub/package-lock.json'
+      - 'hub/server/engine/ids.ts'
+      - 'hub/server/engine/registry.ts'
+      - 'hub/server/engine/validate.ts'
+      - 'hub/shared/databases.ts'
+      - 'hub/shared/issueView.ts'
   # Also on main, so a pull request's first run starts from main's build cache instead of
   # compiling SQLCipher and OpenSSL from scratch.
   push:
@@ -16,6 +26,16 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
+      # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
+      # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
+      - 'hub/convex/lib/purge.ts'
+      - 'hub/convex/schema.ts'
+      - 'hub/package-lock.json'
+      - 'hub/server/engine/ids.ts'
+      - 'hub/server/engine/registry.ts'
+      - 'hub/server/engine/validate.ts'
+      - 'hub/shared/databases.ts'
+      - 'hub/shared/issueView.ts'
   # Mac and Windows build main once a night (02:00 IST) and on demand: Actions, Core CI, Run
   # workflow. Running them on every push to every pull request used up the organisation's GitHub
   # minutes in two days (5-6 Nov 2026).
@@ -67,17 +87,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --exclude krnl-desktop --all-targets --locked -- -D warnings
       - name: Test
-        # The fixtures leave temporary databases behind. Release each suite's files before the next build.
-        run: |
-          krnl_test_tmp=$(mktemp -d "$RUNNER_TEMP/krnl-tests.XXXXXX")
-          trap 'rm -rf -- "$krnl_test_tmp"' EXIT
-          TMPDIR="$krnl_test_tmp" cargo test --workspace --exclude krnl-desktop --locked
+        run: cargo test --workspace --exclude krnl-desktop --locked
       - name: The side-by-side build, which serves several people
         run: |
           cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
-          krnl_test_tmp=$(mktemp -d "$RUNNER_TEMP/krnl-tests.XXXXXX")
-          trap 'rm -rf -- "$krnl_test_tmp"' EXIT
-          TMPDIR="$krnl_test_tmp" cargo test -p krnl-api --features test-identities --lib --locked
+          cargo test -p krnl-api --features test-identities --lib --locked
 
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job: the core job above
   # does not wait for those packages.

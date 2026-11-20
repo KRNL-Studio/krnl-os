@@ -329,7 +329,7 @@ async function change(
   undoDatabaseId: Id<'databases'> = databaseId,
   undo = false,
 ) {
-  return await ctx.db.insert('databaseChanges', {
+  await ctx.db.insert('databaseChanges', {
     workspaceId: me.workspaceId,
     databaseId,
     rowId,
@@ -443,7 +443,6 @@ export async function addFor(
   batchId: string = crypto.randomUUID(),
   template?: string,
   actorId: Id<'members'> = me._id,
-  importGroup?: string,
 ) {
   const mark = databaseProfiler('add');
   const database = await databaseFor(ctx, me, databaseId, 'edit');
@@ -577,7 +576,7 @@ export async function addFor(
     }
   }
   mark('relations_templates');
-  await insertDocuments('databaseChanges', changes.map((c) => ({ ...c, ...(importGroup ? { importGroup } : {}) })));
+  await insertDocuments('databaseChanges', changes);
   mark('history');
   if (!preset?.pageId && !database.properties.some((p) => p.type === 'relation')) {
     await refreshInsertedComputed(
@@ -1140,43 +1139,14 @@ export const history = query({
   },
 });
 export const undo = mutation({
-  args: {
-    databaseId: v.id('databases'),
-    batchId: v.string(),
-    cursor: v.optional(v.string()),
-    undoId: v.string(),
-    importId: v.optional(v.id('databaseImports')),
-  },
+  args: { databaseId: v.id('databases'), batchId: v.string(), cursor: v.optional(v.string()), undoId: v.string() },
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId, 'edit');
     // A conversion writes the values it staged when it finishes, so a value put back now would be lost again.
     if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
-    let importGroup: string | undefined;
-    if (a.importId !== undefined) {
-      const job = await ctx.db.get('databaseImports', a.importId);
-      if (!job || job.workspaceId !== me.workspaceId || job.createdBy !== me._id || job.databaseId !== a.databaseId)
-        fail('not_found', 'No such import');
-      if (job.batchId !== a.batchId) fail('conflict', 'The import batch does not match');
-      if (job.status !== 'failed' && job.status !== 'done') fail('conflict', 'Only a finished import can be undone');
-      if (
-        typeof job.importGroup !== 'string' ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(job.importGroup)
-      )
-        fail('conflict', 'This import has no reliable Undo provenance. Use row history instead.');
-      importGroup = job.importGroup;
-    }
-    if (importGroup !== undefined) {
-      if (!a.undoId || a.undoId === a.batchId) fail('conflict', 'Choose a new Undo ID for this import');
-      const used = await ctx.db
-        .query('databaseChanges')
-        .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', a.undoId))
-        .filter((q) => q.and(q.neq(q.field('undo'), true), q.neq(q.field('derived'), true)))
-        .first();
-      if (used) fail('conflict', 'Choose a new Undo ID for this import');
-    }
     let restored = 0;
-    if (importGroup === undefined && !a.cursor && !database.properties.some((p) => p.type === 'relation')) {
+    if (!a.cursor && !database.properties.some((p) => p.type === 'relation')) {
       const creations = await archiveCreatedRows(database._id, a.batchId, a.undoId, me._id, database.properties);
       restored = creations.restored;
       if (restored) await ctx.db.patch('databases', database._id, { rowCount: database.rowCount - restored });
@@ -1197,17 +1167,6 @@ export const undo = mutation({
     const page = await selected.order('desc').paginate({ numItems: 500, cursor: a.cursor ?? null });
     let conflicts = 0;
     for (const c of page.page) {
-      // Keep the page bounded to 500 history records, including records of a reused batch.
-      if (importGroup !== undefined) {
-        if (c.importGroup !== importGroup) continue;
-        if (
-          c.databaseId !== a.databaseId ||
-          c.undoDatabaseId !== a.databaseId ||
-          c.workspaceId !== me.workspaceId ||
-          c.by !== me._id
-        )
-          fail('conflict', 'Import history provenance is invalid');
-      }
       if (c.undoneBy || c.pending || c.derived) continue;
       const changedDatabase = c.databaseId === database._id ? database : await ctx.db.get('databases', c.databaseId);
       if (!changedDatabase) continue;
@@ -1230,12 +1189,8 @@ export const undo = mutation({
           .filter((q) =>
             q.and(
               q.eq(q.field('propertyId'), c.propertyId),
-              importGroup === undefined
-                ? q.neq(q.field('batchId'), a.batchId)
-                : q.or(q.neq(q.field('importGroup'), importGroup), q.neq(q.field('batchId'), a.batchId)),
-              importGroup === undefined
-                ? q.neq(q.field('batchId'), a.undoId)
-                : q.or(q.neq(q.field('batchId'), a.undoId), q.neq(q.field('undo'), true)),
+              q.neq(q.field('batchId'), a.batchId),
+              q.neq(q.field('batchId'), a.undoId),
               q.neq(q.field('undo'), true),
               q.neq(q.field('pending'), true),
               q.neq(q.field('derived'), true),
@@ -1251,33 +1206,13 @@ export const undo = mutation({
       const creation = await ctx.db
         .query('databaseChanges')
         .withIndex('by_rowId', (q) => q.eq('rowId', c.rowId))
-        .filter((q) =>
-          q.and(
-            q.eq(q.field('batchId'), a.batchId),
-            ...(importGroup === undefined ? [] : [q.eq(q.field('importGroup'), importGroup)]),
-            q.eq(q.field('propertyId'), '__created'),
-          ),
-        )
+        .filter((q) => q.and(q.eq(q.field('batchId'), a.batchId), q.eq(q.field('propertyId'), '__created')))
         .first();
       if (creation) {
         const later = await ctx.db
           .query('databaseChanges')
           .withIndex('by_rowId', (q) => q.eq('rowId', c.rowId).gt('_creationTime', creation._creationTime))
-          .filter((q) =>
-            q.and(
-              importGroup === undefined
-                ? q.neq(q.field('batchId'), a.batchId)
-                : q.or(q.neq(q.field('importGroup'), importGroup), q.neq(q.field('batchId'), a.batchId)),
-              importGroup === undefined
-                ? q.neq(q.field('batchId'), a.undoId)
-                : q.or(
-                    q.neq(q.field('batchId'), a.undoId),
-                    q.neq(q.field('undoDatabaseId'), a.databaseId),
-                    q.neq(q.field('by'), me._id),
-                    q.neq(q.field('undo'), true),
-                  ),
-            ),
-          )
+          .filter((q) => q.and(q.neq(q.field('batchId'), a.batchId), q.neq(q.field('batchId'), a.undoId)))
           .first();
         if (later) {
           conflicts++;
@@ -1286,8 +1221,6 @@ export const undo = mutation({
       }
       const row = await ctx.db.get('databaseRows', c.rowId);
       if (!row) continue;
-      if (importGroup !== undefined && (row.databaseId !== a.databaseId || row.workspaceId !== me.workspaceId))
-        fail('conflict', 'Import history provenance is invalid');
       if (c.propertyId === '__created' && !row.archived && (await hasLaterRowWork(ctx, row))) {
         conflicts++;
         continue;
@@ -1306,23 +1239,6 @@ export const undo = mutation({
         conflicts++;
         continue;
       }
-      // Fence this transaction's helper history without treating a timestamp as ownership.
-      // Preserve any pre-existing future-dated records; a crowded reused ID safely refuses.
-      const fenceId =
-        importGroup === undefined
-          ? undefined
-          : await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id, true);
-      const fence = fenceId ? await ctx.db.get('databaseChanges', fenceId) : null;
-      const helpersAfter = (after: Doc<'databaseChanges'>) =>
-        ctx.db
-          .query('databaseChanges')
-          .withIndex('by_undoDatabaseId_and_batchId', (q) =>
-            q.eq('undoDatabaseId', a.databaseId).eq('batchId', a.undoId).gte('_creationTime', after._creationTime),
-          )
-          .filter((q) => q.or(q.gt(q.field('_creationTime'), after._creationTime), q.gt(q.field('_id'), after._id)));
-      const existingHelpers = fence ? await helpersAfter(fence).take(501) : [];
-      if (existingHelpers.length > 500) fail('conflict', 'Choose a new Undo ID for this import');
-      const existingHelperIds = new Set(existingHelpers.map((d) => d._id));
       if (c.propertyId === '__created') {
         if (!row.archived) {
           const { hierarchyUpdate } = await import('./databaseSubitems');
@@ -1373,29 +1289,12 @@ export const undo = mutation({
           archived: restoredRow.archived,
         });
       }
-      if (importGroup === undefined)
-        await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id, true);
+      await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id, true);
       await ctx.db.patch('databaseChanges', c._id, { undoneBy: a.undoId });
       await refreshComputed(ctx, [row._id]);
-      if (fence) {
-        let after = fence;
-        for (;;) {
-          const helpers = await helpersAfter(after).order('asc').take(100);
-          for (const helper of helpers) {
-            after = helper;
-            if (!existingHelperIds.has(helper._id) && !helper.undo)
-              await ctx.db.patch('databaseChanges', helper._id, { undo: true });
-          }
-          if (helpers.length < 100) break;
-        }
-      }
       restored++;
     }
-    return {
-      cursor: page.isDone ? null : page.continueCursor,
-      restored,
-      conflicts,
-    };
+    return { cursor: page.isDone ? null : page.continueCursor, restored, conflicts };
   },
 });
 

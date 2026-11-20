@@ -1,26 +1,24 @@
-/* databaseImports.ts: all six public functions, upload/replay/order/limits, owner-only access,
-   mapped properties, two-pass failures, key updates and a write-time duplicate-key failure.
-   Own people/workspace/project/databases/state; jobs() settles the action before reading endings.
-   Seeds equivalent parsed records and mapped properties: raw CSV/PapaParse, inference and client
-   importMapping are outside this server port. The 40-second worker reschedule branch is implemented
-   but not exercised here or by Rust tests. Internal process/stop, stale timers, 50-row scan budget,
-   100-error cap, member removal between steps, mid-write cancellation,
-   process rollback, template file copying, partial committed chunks, malformed carried members and
-   cleanup past 101 chunks need controlled storage/time and are covered in local regression tests.
-   Native interrupted-worker recovery differs from hosted restart recovery and is tested by reopening
-   the native store, not by this harness. Failed-import Undo needs separate visible UI verification.
-   Fresh NUL record/key storage, shared-batch scoped Undo and mapped-property removal before checking
-   are exercised below through public calls. Between-commit removal and native legacy collisions need
-   the controlled regression fixtures; hosted JSONB cannot carry raw legacy NUL names/keys.
-   Non-BMP character limits use direct Rust calls
-   so HTTP byte limits do not intercept them. No sleeps or direct internal calls here. */
-import { by, jobs, m, mayFail, missing, q, signIn } from './lib.mjs';
+/* databaseImports.ts: all six public functions, upload/replay/order/limits, owner-only access, an
+   outsider and a viewer, mapped properties, two-pass failures, key updates (one sent with U+0000), a
+   write-time duplicate-key failure, Undo of a failed import's batch, and mapped properties removed or
+   made automatic after start. Own people/workspace/project/databases/state; jobs() settles the action
+   before reading endings. Seeds equivalent parsed records and mapped properties: raw CSV/PapaParse,
+   inference and client importMapping are outside this server port. The 40-second worker hand-over is
+   implemented but not exercised here or by Rust tests. Internal process/stop, stale timers, the 50-row
+   scan budget, the 100-error cap, a member removed or a chunk lost before process, mid-write
+   cancellation, process rollback and template file copying need controlled storage/time and are
+   covered in Rust tests. Non-BMP character limits use direct Rust calls so HTTP byte limits do not
+   intercept them. No sleeps or direct internal calls here. */
+import { by, jobs, m, missing, q, signIn } from './lib.mjs';
 const own = (step) => by('importer', step);
 const other = (step) => by('imppeer', step);
 const start = (patch = {}, keep) => own(m('databaseImports:start', (s) => ({
   databaseId: s.importDb, batchId: 'import-batch', total: 2,
   columns: ['title', 'email', 'number'], newProperties: [], ...patch,
 }), keep));
+const startBy = (person) => by(person, m('databaseImports:start', (s) => ({
+  databaseId: s.importDb, batchId: 'not-mine', total: 1, columns: ['title'], newProperties: [],
+})));
 const upload = (offset, records, patch = {}) => own(m('databaseImports:addChunk', (s) => ({ importId: s.importJob, offset, records, ...patch })));
 const run = () => own(m('databaseImports:run', (s) => ({ importId: s.importJob })));
 const get = () => own(q('databaseImports:get', (s) => ({ importId: s.importJob })));
@@ -56,7 +54,7 @@ export default [
   start({ newProperties: [{ ...newNote[0], extra: true }] }),
   // Property creation must roll back when the mapping subsequently refuses.
   start({ columns: ['missing'], newProperties: newNote }),
-  mayFail(start({}, 'importJob')),
+  start({}, 'importJob'),
   start(),
   run(),
   upload(1, [['x']]),
@@ -71,6 +69,16 @@ export default [
   upload(-0.5, Array(501).fill(['too', 'many', 'cells', 'ignored'])),
   upload(1, [['Two', 'two@example.com', '']]),
   get(), latest(),
+  // Someone in no workspace, then a member who may only view docs.
+  signIn('impout'),
+  startBy('impout'),
+  by('impout', q('databaseImports:latest', (s) => ({ databaseId: s.importDb }))),
+  by('impout', q('databaseImports:get', (s) => ({ importId: s.importJob }))),
+  own(m('rooms:createCode', (s) => ({ workspaceId: s.importWs, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } }), 'importViewCode', (v) => v.display)),
+  signIn('impview'),
+  by('impview', m('rooms:enter', (s) => ({ code: s.importViewCode }))),
+  startBy('impview'),
+  by('impview', q('databaseImports:latest', (s) => ({ databaseId: s.importDb }))),
   own(m('rooms:createCode', (s) => ({ workspaceId: s.importWs }), 'importCode')),
   signIn('imppeer'),
   other(m('rooms:enter', (s) => ({ code: s.importCode.display }))),
@@ -83,71 +91,67 @@ export default [
   run(), jobs(), get(), latest(), run(),
   upload(0, []), cancel(), get(),
   // Key updates plus one new mapped property.
-  mayFail(start({ keyProperty: 'email', columns: ['title', 'email', 'number', 'notes'], newProperties: newNote }, 'importJob')),
+  start({ keyProperty: 'email', columns: ['title', 'email', 'number', 'notes'], newProperties: newNote }, 'importJob'),
   upload(0, [['Changed', 'one@example.com', '2', 'note'], ['Three', 'three@example.com', '3', 'new']]),
   run(), jobs(), get(),
   own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
-  // Fresh staging must clean a key before the worker looks it up, without adding a duplicate.
+  // The stored chunk loses U+0000, so this key finds the row keyed "ab" instead of adding one.
   own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, rows: [{ title: 'Clean key', notes: 'ab' }], batchId: 'clean-key' }))),
-  mayFail(start({ total: 1, columns: ['title', 'notes'], keyProperty: 'notes', batchId: 'fresh-nul-key' }, 'importJob')),
+  start({ total: 1, columns: ['title', 'notes'], keyProperty: 'notes', batchId: 'nul-key' }, 'importJob'),
   upload(0, [['U\0pdated clean key', 'a\0b']]),
   run(), jobs(), get(),
   own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
   // Check pass collects errors and writes no rows, even though the first chunk is valid.
-  mayFail(start({}, 'importJob')),
+  start({}, 'importJob'),
   upload(0, [['Fine', 'fine@example.com', '1']]),
   upload(1, [['Bad', 'bad@example.com', 'abc']]), run(), jobs(), get(), latest(),
   // A key matches two existing rows: checking succeeds, writing fails in addFor.
   own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, rows: [
     { title: 'Duplicate one', email: 'duplicate@example.com' }, { title: 'Duplicate two', email: 'duplicate@example.com' },
   ] }))),
-  mayFail(start({ total: 1, keyProperty: 'email' }, 'importJob')),
+  start({ total: 1, keyProperty: 'email' }, 'importJob'),
   upload(0, [['Duplicate three', 'duplicate@example.com', '1']]), run(), jobs(), get(),
   // Cancellation drops uploads, run is then a no-op and a fresh job is accepted.
-  mayFail(start({}, 'importJob')), upload(0, [['Cancelled']]), cancel(), get(), run(), cancel(),
-  mayFail(start({}, 'importJob')), cancel(),
+  start({}, 'importJob'), upload(0, [['Cancelled']]), cancel(), get(), run(), cancel(),
+  start({}, 'importJob'), cancel(),
   own(q('databaseImports:get', (s) => ({ importId: s.importDb }))),
   own(q('databaseImports:latest', (s) => ({ databaseId: s.importDb, extra: 1 }))),
   own(m('databaseImports:cancel', (s) => ({ importId: s.importJob, extra: 1 }))),
 
-  // A completed import and ordinary writes may reuse the same caller-supplied batch.
-  mayFail(start({ total: 1, columns: ['title'], batchId: 'shared-scope' }, 'sharedComplete')),
+  // A finished import, ordinary rows and an import that fails after writing its first chunk share one
+  // batch. Undo of that batch takes back what nothing changed since.
+  start({ total: 1, columns: ['title'], batchId: 'shared-batch' }, 'sharedComplete'),
   own(m('databaseImports:addChunk', (s) => ({ importId: s.sharedComplete, offset: 0, records: [['Earlier shared import']] }))),
   own(m('databaseImports:run', (s) => ({ importId: s.sharedComplete }))), jobs(),
-  own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', rows: [
-    { title: 'Ordinary shared row' }, { title: 'Scope duplicate' }, { title: 'Scope duplicate' },
+  own(m('databases:rowsAdd', (s) => ({ databaseId: s.importDb, batchId: 'shared-batch', rows: [
+    { title: 'Ordinary shared row' }, { title: 'Duplicate title' }, { title: 'Duplicate title' },
   ] }))),
-  mayFail(start({ total: 2, columns: ['title', 'number'], keyProperty: 'title', batchId: 'shared-scope' }, 'sharedFailed')),
+  start({ total: 2, columns: ['title', 'number'], keyProperty: 'title', batchId: 'shared-batch' }, 'sharedFailed'),
   own(m('databaseImports:addChunk', (s) => ({ importId: s.sharedFailed, offset: 0, records: [['Partial shared import', '1']] }))),
-  own(m('databaseImports:addChunk', (s) => ({ importId: s.sharedFailed, offset: 1, records: [['Scope duplicate', '2']] }))),
+  own(m('databaseImports:addChunk', (s) => ({ importId: s.sharedFailed, offset: 1, records: [['Duplicate title', '2']] }))),
   own(m('databaseImports:run', (s) => ({ importId: s.sharedFailed }))), jobs(),
   own(q('databaseImports:get', (s) => ({ importId: s.sharedFailed }))),
-  other(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'foreign-scope', importId: s.sharedFailed }))),
-  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'wrong-scope', undoId: 'wrong-scope', importId: s.sharedFailed }))),
-  // Scoped Undo refuses identities already used by ordinary work or by the source batch.
-  ...['', 'shared-scope', 'clean-key'].map((undoId) => own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId, importId: s.sharedFailed })))),
-  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'undo-shared-import', importId: s.sharedFailed }))),
+  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-batch', undoId: 'undo-shared-batch' }))),
   own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
-  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'retry-shared-import', importId: s.sharedFailed }))),
-  // The ordinary API retains its established batch grouping after the scoped action.
-  own(m('databases:undo', (s) => ({ databaseId: s.importDb, batchId: 'shared-scope', undoId: 'generic-shared' }))),
-  own(q('databases:view', (s) => ({ databaseId: s.importDb, request: { limit: 50 } }))),
+  // process maps the columns against the properties as they stand: a property removed after start
+  // leaves its column out.
   own(m('databases:create', (s) => ({ workspaceId: s.importWs, name: 'Removed mapping', properties: [
     { id: 'title', name: 'Name', type: 'title' }, { id: 'note', name: 'Note', type: 'text' },
   ] }), 'mappingDb')),
   own(m('databaseImports:start', (s) => ({ databaseId: s.mappingDb, batchId: 'lost-mapping', total: 1, columns: ['title', 'note'], newProperties: [] }), 'mappingJob')),
-  own(m('databaseImports:addChunk', (s) => ({ importId: s.mappingJob, offset: 0, records: [['Lost column', 'Do not omit']] }))),
+  own(m('databaseImports:addChunk', (s) => ({ importId: s.mappingJob, offset: 0, records: [['Lost column', 'Left out']] }))),
   own(m('databases:properties', (s) => ({ databaseId: s.mappingDb, properties: [{ id: 'title', name: 'Name', type: 'title' }] }))),
   own(m('databaseImports:run', (s) => ({ importId: s.mappingJob }))), jobs(),
   own(q('databaseImports:get', (s) => ({ importId: s.mappingJob }))),
   own(q('databases:view', (s) => ({ databaseId: s.mappingDb, request: {} }))),
-  // A mapped ID that still exists must also remain importable after a public conversion.
+  // A mapped property converted to an automatic one after start: its column is skipped and the row
+  // gets its creation time (databases.ts automaticValues), so the property has the harness's clock name.
   own(m('databases:create', (s) => ({ workspaceId: s.importWs, name: 'Automatic mapping', properties: [
-    { id: 'title', name: 'Name', type: 'title' }, { id: 'note', name: 'Note', type: 'text' },
+    { id: 'title', name: 'Name', type: 'title' }, { id: 'createdAt', name: 'Note', type: 'text' },
   ] }), 'automaticDb')),
-  own(m('databaseImports:start', (s) => ({ databaseId: s.automaticDb, batchId: 'automatic-map', total: 1, columns: ['title', 'note'], newProperties: [] }), 'automaticJob')),
-  own(m('databaseImports:addChunk', (s) => ({ importId: s.automaticJob, offset: 0, records: [['Keep the column', 'Do not omit']] }))),
-  own(m('databases:convertProperty', (s) => ({ databaseId: s.automaticDb, property: { id: 'note', name: 'Note', type: 'created_time' }, batchId: 'make-automatic' }))),
+  own(m('databaseImports:start', (s) => ({ databaseId: s.automaticDb, batchId: 'automatic-map', total: 1, columns: ['title', 'createdAt'], newProperties: [] }), 'automaticJob')),
+  own(m('databaseImports:addChunk', (s) => ({ importId: s.automaticJob, offset: 0, records: [['Made automatic', 'Left out']] }))),
+  own(m('databases:convertProperty', (s) => ({ databaseId: s.automaticDb, property: { id: 'createdAt', name: 'Note', type: 'created_time' }, batchId: 'make-automatic' }))),
   own(m('databaseImports:run', (s) => ({ importId: s.automaticJob }))), jobs(),
   own(q('databaseImports:get', (s) => ({ importId: s.automaticJob }))),
   own(q('databases:view', (s) => ({ databaseId: s.automaticDb, request: {} }))),

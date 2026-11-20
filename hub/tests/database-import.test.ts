@@ -26,16 +26,3 @@ test('Sheets and CSV share inference, header mapping, title fallback and typed v
   const fallback = importMapping(readCsv('Student Name,Amount\nAlex,1'), properties, () => 'fresh');
   expect(fallback.map((p) => p.id)).toEqual(['title', 'amount']);
 });
-
-test('a carried member without a name cannot claim a blank CSV token, and IDs match first', () => {
-  const mapping: Property[] = [{ id: 'person', name: 'Person', type: 'person' }];
-  const members = [{ id: 'nameless' }, { id: 'named', name: 'Known' }, { id: 'ambiguous-name', name: 'nameless' }] as {
-    id: string;
-    name: string;
-  }[];
-  expect(csvValues(['Known,'], mapping, members)).toEqual({ person: ['named', ''] });
-  expect(csvValues(['nameless'], mapping, members)).toEqual({ person: ['nameless'] });
-  expect(csvValues(['kNoWn'], mapping, members)).toEqual({ person: ['named'] });
-  expect(csvValues([''], mapping, members)).toEqual({ person: null });
-  expect(csvValues(['Unknown'], mapping, members)).toEqual({ person: ['Unknown'] });
-});

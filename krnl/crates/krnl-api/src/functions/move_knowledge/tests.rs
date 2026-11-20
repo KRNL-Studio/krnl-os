@@ -1,6 +1,7 @@
 //! Move answers through the public RPC dispatcher; scheduled continuations use the real scheduler.
 use krnl_core::id::new_id;
 use krnl_core::Table;
+use krnl_store::rusqlite::params;
 use krnl_store::{Doc, Index, Order};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -78,9 +79,51 @@ fn settled(x: &Fx, to: &str) {
     assert!(!x.row(Table::Projects, to).unwrap().contains_key("movingIn"));
     assert_eq!(pending_move_jobs(x), 0);
 }
+/// A row krnl-import kept aside in `importedRows`, as it keeps one: its fields, without `_id` and `_creationTime`.
+fn keep(x: &Fx, table: &str, id: &str, created: f64, doc: Value) {
+    x.w.app
+        .store
+        .write(|w| {
+            w.conn().execute(
+                "insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, ?2, ?3, ?4, ?5)",
+                params![id, table, created, doc.to_string(), x.s.ws],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+/// A kept page of Vale, with `more` fields over the ones every page has.
+fn kept_page(x: &Fx, title: &str, more: Value) -> Value {
+    let mut doc = fields(json!({ "workspaceId": x.s.ws, "projectId": x.vale, "title": title, "markdown": "",
+        "archived": false, "createdBy": x.s.owner, "updatedAt": 0, "updatedBy": x.s.owner }));
+    doc.extend(fields(more));
+    Value::Object(doc)
+}
+fn kept(x: &Fx, id: &str) -> Value {
+    let doc: String =
+        x.w.app
+            .store
+            .read(|r| Ok(r.conn().query_row("select doc from importedRows where id = ?1", [id], |r| r.get(0))?))
+            .unwrap();
+    serde_json::from_str(&doc).unwrap()
+}
+/// Every kept row and every kept file's bytes.
+fn kept_state(x: &Fx) -> KeptSnapshot {
+    x.w.app
+        .store
+        .read(|r| {
+            let mut rows = r.conn().prepare("select id, doc from importedRows order by id")?;
+            let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            let mut files = r.conn().prepare("select id, content from importedFiles order by id")?;
+            let files = files.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((rows, files))
+        })
+        .unwrap()
+}
 
-// TS: hub/convex/deleteForever.test.ts:171, moveKnowledge answers and the survival after project deletion.
-// Its unrelated deleteForever permission/confirmation answers remain in delete_forever/tests.rs.
+// TS: hub/convex/deleteForever.test.ts:171, its moveKnowledge answers, Priya's reach (:238), what the deletion
+// takes (:241) and what outlives it. Its deleteForever refusals before the move are in delete_forever/tests.rs.
+// Sam's and the board's checks are extra.
 #[test]
 fn archived_project_moves_knowledge_under_restricted_folder_copies() {
     let x = Fx::new("mk-tree");
@@ -137,9 +180,11 @@ fn archived_project_moves_knowledge_under_restricted_folder_copies() {
     let b = x.row(Table::Boards, &board).unwrap();
     assert_eq!(b["projectId"], ridge);
     assert_eq!(b.get("folderId"), top.get("_id"));
-    assert!(!x.ok(&x.priya, "docs:get", json!({ "docId": salaries })).is_null());
+    assert_ne!(x.what_goes(&x.priya, "doc", &salaries), Value::Null);
     assert!(x.ok(&x.sam, "docs:get", json!({ "docId": salaries })).is_null());
     settled(&x, &ridge);
+    let goes = x.what_goes(&x.rohit, "project", &x.vale)["goes"].clone();
+    assert!(goes.as_array().unwrap().contains(&json!({ "count": 1, "words": "issue" })), "{goes}");
     assert_eq!(x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap(), json!({ "done": true }));
     x.settle();
     assert!(x.gone(Table::Projects, &x.vale));
@@ -236,7 +281,7 @@ fn missing_copies_are_recreated_with_current_restrictions() {
     settled(&x, &ridge);
 }
 
-// TS: hub/convex/deleteForever.test.ts:486, its move-into-deleting-project refusal only.
+// TS: hub/convex/deleteForever.test.ts:484, its move-into-deleting-project refusal (:499) only.
 #[test]
 fn deleting_target_is_refused_before_any_move() {
     let x = Fx::new("mk-deleting");
@@ -250,7 +295,7 @@ fn deleting_target_is_refused_before_any_move() {
     assert!(x.gone(Table::Projects, &x.vale));
 }
 
-// TS: hub/convex/moveKnowledge.ts:26-57, refusal branches without dedicated TS assertions.
+// TS: hub/convex/moveKnowledge.ts:26-47, refusal branches without dedicated TS assertions.
 #[test]
 fn source_and_target_refusals_keep_the_literal_order() {
     let x = Fx::new("mk-refusals");
@@ -324,7 +369,7 @@ fn source_and_target_refusals_keep_the_literal_order() {
     assert!(folders(&x, &ridge).is_empty());
 }
 
-// TS: hub/convex/moveKnowledge.ts:34-38 and lib/moves.ts:11, retry only the same stalled destination.
+// TS: hub/convex/moveKnowledge.ts:32-36 and lib/moves.ts:11, retry only the same stalled destination.
 #[test]
 fn failed_continuation_rolls_back_and_same_target_retry_resumes_it() {
     let x = Fx::new("mk-retry");
@@ -439,7 +484,7 @@ fn shared_budget_moves_docs_then_databases_then_boards_and_clears_inherited_fold
     settled(&y, &to);
 }
 
-// TS: hub/convex/moveKnowledge.ts:129-137, a vanished/foreign folder and recursion cutoff restrict to admins.
+// TS: hub/convex/moveKnowledge.ts:130-134, a vanished/foreign folder and recursion cutoff restrict to admins.
 #[test]
 fn unresolved_folders_are_placed_in_admin_only_copies() {
     let x = Fx::new("mk-unresolved");
@@ -472,7 +517,7 @@ fn unresolved_folders_are_placed_in_admin_only_copies() {
     }
 }
 
-// TS: hub/convex/moveKnowledge.ts:62-73. Source depth 20 refuses; 19 fits under the added top.
+// TS: hub/convex/moveKnowledge.ts:49-61. Source depth 20 refuses; 19 fits under the added top.
 #[test]
 fn folder_cap_and_depth_refuse_before_inserting_copies() {
     let x = Fx::new("mk-cap");
@@ -520,27 +565,32 @@ fn folder_cap_and_depth_refuse_before_inserting_copies() {
     assert_eq!(folders(&y, &to).len(), 20);
 }
 
-// Native transaction assertion: fail after copies, document moves and scheduling, while saving next.
+// Native transaction assertion: fail after copies, document and kept-row moves and scheduling, while saving next.
 #[test]
 fn failed_start_rolls_back_copies_moves_marks_and_its_scheduled_continuation() {
     let x = Fx::new("mk-rollback");
     let ridge = x.w.project(&x.s, "Ridge");
     folder(&x, &x.vale, "Kept", None);
-    x.crowded(&x.vale, 201);
+    x.crowded(&x.vale, MOVED_PER_CALL as i64 - 1);
+    let page = new_id(Table::Docs);
+    keep(&x, "docs", &page, 1.0, kept_page(&x, "Kept page", json!({})));
     x.archive_project(&x.vale);
     let source = x.row(Table::Projects, &x.vale).unwrap();
     let target = x.row(Table::Projects, &ridge).unwrap();
+    let before = kept_state(&x);
     x.w.app.store.write(|w| Ok(w.conn().execute_batch("create trigger move_start_fail before update on projects when json_extract(new.doc, '$.moving.next') is not null begin select raise(abort, 'move progress refused'); end;")?)).unwrap();
     let out = rpc(&x, &x.rohit, "moveKnowledge:start", json!({ "projectId": x.vale, "to": ridge }));
     assert_ne!(out["status"], "success", "{out}");
     assert_eq!(x.row(Table::Projects, &x.vale).unwrap(), source);
     assert_eq!(x.row(Table::Projects, &ridge).unwrap(), target);
-    assert_eq!(rows(&x, Table::Docs, &x.vale).len(), 201);
+    assert_eq!(rows(&x, Table::Docs, &x.vale).len(), MOVED_PER_CALL - 1);
     assert!(rows(&x, Table::Docs, &ridge).is_empty());
+    assert_eq!(kept_state(&x), before);
     assert!(folders(&x, &ridge).is_empty());
     assert_eq!(pending_move_jobs(&x), 0);
     x.w.app.store.write(|w| Ok(w.conn().execute_batch("drop trigger move_start_fail")?)).unwrap();
     assert_eq!(start(&x, &ridge), json!({ "done": false }));
+    assert_eq!(kept(&x, &page)["projectId"], ridge);
     x.settle();
     settled(&x, &ridge);
 }
@@ -568,160 +618,192 @@ fn internal_step_is_not_public_and_is_a_noop_after_completion() {
     assert!(matches!(crate::functions::job("moveKnowledge:step"), Some(crate::functions::Job::Mutation(_))));
 }
 
-// Native safety boundary: a kept-only board must not be silently left behind by a successful rescue.
-// Once it is materialised, kept claims beneath moved parents retain their exact ids and file bytes.
+// Native, no TS twin: docs, databases and boards krnl-import kept aside in `importedRows` move as moveSome
+// (moveKnowledge.ts:154-180) moves live ones: into the target, filed by the placer, a page that inherits losing
+// its folder. So deleting the source for good takes none of them, and a kept database moves in under the
+// target. Kept media and file bytes under moved parents, and a kept page of another project, stay as they were.
 #[test]
-fn kept_only_knowledge_refuses_a_move_until_materialised_and_preserves_its_files() {
-    use krnl_store::rusqlite::params;
-    let x = Fx::new("mk-kept-proof");
+fn kept_docs_databases_and_boards_move_with_the_project_and_outlive_it() {
+    let x = Fx::new("mk-kept");
     let ridge = x.w.project(&x.s, "Ridge");
+    let hr = folder(&x, &x.vale, "HR", None);
+    let pay = folder(&x, &x.vale, "Pay", Some(&hr));
+    x.ok(&x.rohit, "folders:setAccess", json!({ "folderId": pay, "members": [x.priya_id] }));
     let page = x.doc(&x.rohit, "Live page", None);
     let board =
         x.made(&x.rohit, "boards:create", json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Live board" }));
     x.settle();
-    let kept_board = new_id(Table::Boards);
+    let [salaries, child, row_page, other] = [(); 4].map(|_| new_id(Table::Docs));
+    let (db, kept_board) = (new_id(Table::Databases), new_id(Table::Boards));
+    keep(&x, "docs", &salaries, 1.0, kept_page(&x, "Kept salaries", json!({ "folderId": pay })));
+    keep(&x, "docs", &child, 2.0, kept_page(&x, "Kept child", json!({ "parentId": page, "folderId": hr })));
+    let row = new_id(Table::DatabaseRows);
+    keep(&x, "docs", &row_page, 3.0, kept_page(&x, "Kept row page", json!({ "databaseRowId": row, "folderId": hr })));
+    keep(&x, "docs", &other, 4.0, kept_page(&x, "Kept elsewhere", json!({ "projectId": ridge })));
+    keep(
+        &x,
+        "databases",
+        &db,
+        5.0,
+        json!({ "workspaceId": x.s.ws, "projectId": x.vale, "folderId": hr, "name": "Kept people",
+            "properties": [{ "id": "title", "name": "Name", "type": "title" }], "rowCount": 0, "nextSequence": 1,
+            "createdBy": x.s.owner }),
+    );
     let mut kept_board_doc = x.row(Table::Boards, &board).unwrap();
-    kept_board_doc.insert("_id".into(), json!(kept_board));
-    kept_board_doc.insert("_creationTime".into(), json!(1));
-    kept_board_doc.insert("name".into(), json!("Unmaterialised board"));
-    let live_doc_media = new_id(Table::DocMedia);
-    let live_board_media = new_id(Table::BoardMedia);
-    let kept_board_media = new_id(Table::BoardMedia);
+    kept_board_doc.retain(|k, _| !k.starts_with('_'));
+    kept_board_doc.insert("name".into(), json!("Kept map"));
+    keep(&x, "boards", &kept_board, 6.0, Value::Object(kept_board_doc));
+    let doc_media = new_id(Table::DocMedia);
+    let (board_media, kept_media) = (new_id(Table::BoardMedia), new_id(Table::BoardMedia));
     let files: Vec<_> = (0..3).map(|_| new_id(Table::Storage)).collect();
     let checksum = hex::encode(Sha256::digest([1, 2, 3]));
-    let keep = [
-        (kept_board.clone(), "boards", Value::Object(kept_board_doc)),
-        (
-            live_doc_media.clone(),
-            "docMedia",
-            json!({ "_id": live_doc_media, "_creationTime": 1,
-            "workspaceId": x.s.ws, "docId": page, "storageId": files[0], "createdBy": x.s.owner,
+    keep(
+        &x,
+        "docMedia",
+        &doc_media,
+        7.0,
+        json!({ "workspaceId": x.s.ws, "docId": page, "storageId": files[0], "createdBy": x.s.owner,
             "name": "010203.png", "contentType": "image/png", "size": 3 }),
-        ),
-        (
-            live_board_media.clone(),
-            "boardMedia",
-            json!({ "_id": live_board_media, "_creationTime": 1, "boardId": board,
-                "name": "010203.png", "storageId": files[1] }),
-        ),
-        (
-            kept_board_media.clone(),
-            "boardMedia",
-            json!({ "_id": kept_board_media, "_creationTime": 1, "boardId": kept_board,
-                "name": "010203.png", "storageId": files[2] }),
-        ),
-    ];
-    x.w.app.store.write(|w| {
-        for (id, table, doc) in &keep {
-            w.conn().execute("insert into importedRows(id,tbl,created,doc,workspaceId) values(?1,?2,1,?3,?4)", params![id, table, doc.to_string(), x.s.ws])?;
-        }
-        for file in &files {
-            let doc = json!({ "_id": file, "_creationTime": 1, "contentType": "image/png", "size": 3, "sha256": checksum });
-            w.conn().execute("insert into importedRows(id,tbl,created,doc,workspaceId) values(?1,'_storage',1,?3,?2)", params![file, x.s.ws, doc.to_string()])?;
-            w.conn().execute("insert into importedFiles(id,workspaceId,contentType,size,sha256,content) values(?1,?2,'image/png',3,?3,x'010203')", params![file, x.s.ws, checksum])?;
-        }
-        Ok(())
-    }).unwrap();
-    let kept_state = || -> KeptSnapshot {
+    );
+    keep(&x, "boardMedia", &board_media, 8.0, json!({ "boardId": board, "name": "010203.png", "storageId": files[1] }));
+    keep(
+        &x,
+        "boardMedia",
+        &kept_media,
+        9.0,
+        json!({ "boardId": kept_board, "name": "010203.png", "storageId": files[2] }),
+    );
+    for file in &files {
+        keep(&x, "_storage", file, 1.0, json!({ "contentType": "image/png", "size": 3, "sha256": checksum }));
         x.w.app
             .store
-            .read(|r| {
-                let mut rows = r.conn().prepare("select id,doc from importedRows order by id")?;
-                let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-                let mut files = r.conn().prepare("select id,content from importedFiles order by id")?;
-                let files = files.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-                Ok((rows, files))
+            .write(|w| {
+                w.conn().execute(
+                    "insert into importedFiles (id, workspaceId, contentType, size, sha256, content)
+                     values (?1, ?2, 'image/png', 3, ?3, x'010203')",
+                    params![file, x.s.ws, checksum],
+                )?;
+                Ok(())
             })
-            .unwrap()
-    };
-    let before = kept_state();
+            .unwrap();
+    }
+    let unmoved = [&other, &doc_media, &board_media, &kept_media, &files[0], &files[1], &files[2]];
+    let before: Vec<_> = unmoved.iter().map(|id| kept(&x, id)).collect();
     x.archive_project(&x.vale);
-    let source = x.row(Table::Projects, &x.vale).unwrap();
-    let target = x.row(Table::Projects, &ridge).unwrap();
-    refused(
-        &x,
-        &x.rohit,
-        &x.vale,
-        &ridge,
-        "bad_request",
-        "This project has imported docs, databases or boards that are not ready to move.",
-    );
-    assert_eq!(kept_state(), before);
-    assert_eq!(x.row(Table::Projects, &x.vale).unwrap(), source);
-    assert_eq!(x.row(Table::Projects, &ridge).unwrap(), target);
-    assert_eq!(x.row(Table::Docs, &page).unwrap()["projectId"], x.vale);
-    assert_eq!(x.row(Table::Boards, &board).unwrap()["projectId"], x.vale);
-    assert!(folders(&x, &ridge).is_empty(), "copied folders roll back with the refusal");
-    assert_eq!(pending_move_jobs(&x), 0);
-    // Use the store's ordinary move-in primitive to make the exact retained board live. The move
-    // then needs no special kept-row writer: media still names the same board id.
-    let mut body = keep[0].2.as_object().unwrap().clone();
-    body.remove("_id");
-    body.remove("_creationTime");
-    x.w.app
-        .store
-        .write(|w| {
-            w.insert_moved(Table::Boards, &kept_board, 1.0, body)?;
-            w.conn().execute("delete from importedRows where id = ?1", [&kept_board])?;
-            Ok(())
-        })
-        .unwrap();
-    let ready = kept_state();
     assert_eq!(start(&x, &ridge), json!({ "done": true }));
-    assert_eq!(kept_state(), ready, "moving live parents never edits their kept claims/files");
-    assert_eq!(x.row(Table::Docs, &page).unwrap()["projectId"], ridge);
-    assert_eq!(x.row(Table::Boards, &board).unwrap()["projectId"], ridge);
-    assert_eq!(x.row(Table::Boards, &kept_board).unwrap()["projectId"], ridge);
+    settled(&x, &ridge);
+    let copies = folders(&x, &ridge);
+    let copy = |name: &str| copies.iter().find(|f| str_of(f, "name") == name).unwrap()["_id"].clone();
+    assert_eq!(kept(&x, &salaries)["projectId"], ridge);
+    assert_eq!(kept(&x, &salaries)["folderId"], copy("Pay"));
+    for id in [&child, &row_page] {
+        let page = kept(&x, id);
+        assert_eq!(page["projectId"], ridge);
+        assert!(page.get("folderId").is_none(), "{page}");
+    }
+    assert_eq!(kept(&x, &child)["parentId"], page);
+    assert_eq!(kept(&x, &row_page)["databaseRowId"], row);
+    assert_eq!(kept(&x, &db)["projectId"], ridge);
+    assert_eq!(kept(&x, &db)["folderId"], copy("HR"));
+    assert_eq!(kept(&x, &kept_board)["projectId"], ridge);
+    assert_eq!(kept(&x, &kept_board)["folderId"], copy("Vale"));
+    assert_eq!(unmoved.iter().map(|id| kept(&x, id)).collect::<Vec<_>>(), before);
+    // A second start copies Vale's folders again, as TS does, and finds nothing kept to move.
+    let moved = kept_state(&x);
+    assert_eq!(start(&x, &ridge), json!({ "done": true }));
+    assert_eq!(kept_state(&x), moved);
     x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
     x.settle();
-    let after = kept_state();
-    for id in [&live_doc_media, &live_board_media, &kept_board_media, &files[0], &files[1], &files[2]] {
-        assert!(after.0.iter().any(|(kept, _)| kept == id));
-    }
-    assert_eq!(after.1.len(), 3);
-    for file in &files {
-        assert!(after.1.contains(&(file.clone(), vec![1, 2, 3])));
-    }
-    assert!(!x.gone(Table::Boards, &kept_board));
-    assert!(!x.gone(Table::Docs, &page));
-    assert!(!x.gone(Table::Boards, &board));
+    assert!(x.gone(Table::Projects, &x.vale));
+    assert_eq!(kept_state(&x), moved);
+    let Some(crate::functions::Job::Mutation(move_in)) = crate::functions::job("databases:moveIn") else {
+        panic!("databases:moveIn is a mutation job")
+    };
+    x.w.app.store.write(|w| move_in(&x.w.app, w, json!({})).map_err(anyhow::Error::from)).unwrap();
+    let database = x.row(Table::Databases, &db).unwrap();
+    assert_eq!(database.get("projectId"), Some(&json!(ridge)));
+    assert_eq!(database.get("folderId"), Some(&copy("HR")));
 }
 
+// Native, no TS twin: kept rows count against moveSome's one 200-item budget (moveKnowledge.ts:152-188), each
+// table's after its live ones and oldest first, and what does not fit waits for the next batch. A batch that
+// ends on exactly 200 hands on to one that finds nothing left. Once done, the continuation run again is a no-op.
 #[test]
-fn kept_knowledge_appearing_between_batches_keeps_both_projects_locked() {
+fn kept_rows_share_the_budget_and_wait_for_the_next_batch() {
+    let x = Fx::new("mk-kept-budget");
+    let ridge = x.w.project(&x.s, "Ridge");
+    x.crowded(&x.vale, MOVED_PER_CALL as i64 - 1);
+    let [first, second] = [(); 2].map(|_| new_id(Table::Docs));
+    let (db, board) = (new_id(Table::Databases), new_id(Table::Boards));
+    keep(&x, "docs", &second, 2.0, kept_page(&x, "Second", json!({})));
+    keep(&x, "docs", &first, 1.0, kept_page(&x, "First", json!({})));
+    keep(&x, "databases", &db, 0.5, json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Kept" }));
+    keep(&x, "boards", &board, 0.5, json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Kept" }));
+    x.archive_project(&x.vale);
+    assert_eq!(start(&x, &ridge), json!({ "done": false }));
+    assert_eq!(rows(&x, Table::Docs, &ridge).len(), MOVED_PER_CALL - 1);
+    assert_eq!(kept(&x, &first)["projectId"], ridge);
+    for id in [&second, &db, &board] {
+        assert_eq!(kept(&x, id)["projectId"], x.vale);
+    }
+    assert_eq!(pending_move_jobs(&x), 1);
+    x.settle();
+    for id in [&first, &second, &db, &board] {
+        assert_eq!(kept(&x, id)["projectId"], ridge);
+    }
+    settled(&x, &ridge);
+    let done = (kept_state(&x), folders(&x, &ridge));
+    let job =
+        x.w.app
+            .store
+            .write(|w| {
+                crate::scheduler::run_after(w, 0.0, "moveKnowledge:step", json!({ "projectId": x.vale }))
+                    .map_err(anyhow::Error::from)
+            })
+            .unwrap();
+    x.settle();
+    assert_eq!(x.row(Table::ScheduledFunctions, &job).unwrap()["state"]["kind"], "success");
+    assert_eq!((kept_state(&x), folders(&x, &ridge)), done);
+
+    let y = Fx::new("mk-kept-exact");
+    let to = y.w.project(&y.s, "Ridge");
+    y.crowded(&y.vale, MOVED_PER_CALL as i64 - 2);
+    let pair = [(); 2].map(|_| new_id(Table::Docs));
+    for (i, id) in pair.iter().enumerate() {
+        keep(&y, "docs", id, i as f64, kept_page(&y, "Kept", json!({})));
+    }
+    y.archive_project(&y.vale);
+    assert_eq!(start(&y, &to), json!({ "done": false }));
+    assert!(rows(&y, Table::Docs, &y.vale).is_empty());
+    for id in &pair {
+        assert_eq!(kept(&y, id)["projectId"], to);
+    }
+    y.settle();
+    settled(&y, &to);
+}
+
+// Native, no TS twin: a kept row that appears in the source between batches moves with the next one.
+#[test]
+fn kept_rows_appearing_between_batches_move_with_the_next() {
     let x = Fx::new("mk-late-kept");
     let ridge = x.w.project(&x.s, "Ridge");
-    x.crowded(&x.vale, 201);
+    x.crowded(&x.vale, MOVED_PER_CALL as i64 + 1);
     x.archive_project(&x.vale);
     assert_eq!(start(&x, &ridge), json!({ "done": false }));
     let job = next(&x);
-    let source = x.row(Table::Projects, &x.vale).unwrap();
-    let target = x.row(Table::Projects, &ridge).unwrap();
-    let kept = new_id(Table::Boards);
-    let body = json!({ "_id": kept, "_creationTime": 1,
-        "workspaceId": x.s.ws, "projectId": x.vale, "name": "Waiting board" })
-    .to_string();
-    x.w.app
-        .store
-        .write(|w| {
-            w.conn().execute(
-                "insert into importedRows(id,tbl,created,doc,workspaceId) values(?1,'boards',1,?2,?3)",
-                krnl_store::rusqlite::params![kept, body, x.s.ws],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    let top = moving(&x)["top"].clone();
+    let board = new_id(Table::Boards);
+    keep(&x, "boards", &board, 1.0, json!({ "workspaceId": x.s.ws, "projectId": x.vale, "name": "Waiting board" }));
     x.settle();
-    assert_eq!(x.row(Table::ScheduledFunctions, &job).unwrap()["state"]["kind"], "failed");
-    assert_eq!(x.row(Table::Projects, &x.vale).unwrap(), source);
-    assert_eq!(x.row(Table::Projects, &ridge).unwrap(), target);
-    assert_eq!(rows(&x, Table::Docs, &x.vale).len(), 1);
-    assert_eq!(rows(&x, Table::Docs, &ridge).len(), 200);
-    let retained: String =
-        x.w.app
-            .store
-            .read(|r| Ok(r.conn().query_row("select doc from importedRows where id = ?1", [&kept], |r| r.get(0))?))
-            .unwrap();
-    assert_eq!(retained, body);
-    assert!(x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap_err().to_string().contains("still moving"));
+    assert_eq!(x.row(Table::ScheduledFunctions, &job).unwrap()["state"]["kind"], "success");
+    assert_eq!(
+        kept(&x, &board),
+        json!({ "workspaceId": x.s.ws, "projectId": ridge, "name": "Waiting board", "folderId": top })
+    );
+    assert!(rows(&x, Table::Docs, &x.vale).is_empty());
+    settled(&x, &ridge);
+    x.remove(&x.rohit, "project", &x.vale, "Vale").unwrap();
+    x.settle();
+    assert!(x.gone(Table::Projects, &x.vale));
+    assert_eq!(kept(&x, &board)["projectId"], ridge);
 }

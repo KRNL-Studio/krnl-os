@@ -1,14 +1,18 @@
 /* moveKnowledge:start: own workspace, people, projects, nested/restricted folders, docs, database and
    board. Public success/refusals and jobs() settlement, then compare the moved contents and access.
    No clocks or ids are dropped beyond lib.mjs's existing naming policy. No files or runs are made.
+   The 2,000-folder cap is reached by starting a moved source again: each start copies its folders
+   and a top once more, so with 68 folders the 28th start fills exactly 2,000 and the 29th is refused.
    Native tests cover controlled pending/failed/cancelled/missing continuations, >200 combined batches,
-   deleting/moving/movingIn refusals, missing-copy repair, depth cutoff, the 2000-folder census and
-   transaction rollback. Those require controlled store/job state, unavailable through public RPC.
+   deleting/moving/movingIn refusals, missing-copy repair, depth cutoff and transaction rollback. Those
+   need a batch held unfinished or controlled store state: a continuation runs by itself on each side,
+   so a public call after an unfinished start would race it.
    An invisible target is unreachable for an ordinary human owner/admin (visibleProjectIds is all);
    missing/cross-workspace targets exercise the public not_found result. No local harness run claimed. */
 import { by, jobs, m, missing, q, signIn } from './lib.mjs';
 const own = (s) => by('mover', s);
 const peer = (s) => by('mvpeer', s);
+const cap = (s) => by('mvcap', s);
 const start = (from = 'moveFrom', to = 'moveTo') => own(m('moveKnowledge:start', (s) => ({ projectId: s[from], to: s[to] })));
 const page = (name, keep, extra = () => ({})) => own(m('docs:create', (s) => ({ workspaceId: s.moveWs, projectId: s.moveFrom, title: name, ...extra(s) }), keep));
 const archive = (key) => own(m('projects:update', (s) => ({ projectId: s[key], status: 'archived' })));
@@ -62,4 +66,12 @@ export default [
   own(m('projects:create', (s) => ({ workspaceId: s.moveWs, name: 'Move deep source' }), 'moveDeep')),
   ...Array.from({ length: 20 }, (_, i) => own(m('folders:create', (s) => ({ projectId: s.moveDeep, name: `Level ${i}`, ...(i ? { parentId: s[`moveLevel${i - 1}`] } : {}) }), `moveLevel${i}`))),
   archive('moveDeep'), start('moveDeep'),
+  // The folder cap (moveKnowledge.ts:52), in a workspace with no other folders.
+  signIn('mvcap'),
+  cap(m('workspaces:create', () => ({ name: 'Move folder cap' }), 'capWs')),
+  cap(m('projects:create', (s) => ({ workspaceId: s.capWs, name: 'Cap source' }), 'capFrom')),
+  cap(m('projects:create', (s) => ({ workspaceId: s.capWs, name: 'Cap target' }), 'capTo')),
+  ...Array.from({ length: 68 }, (_, i) => cap(m('folders:create', (s) => ({ projectId: s.capFrom, name: `Cap ${i}` })))),
+  cap(m('projects:update', (s) => ({ projectId: s.capFrom, status: 'archived' }))),
+  ...Array.from({ length: 29 }, () => cap(m('moveKnowledge:start', (s) => ({ projectId: s.capFrom, to: s.capTo })))),
 ];

@@ -386,7 +386,7 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
 /// interrupted here. The rows are found and changed under one write, so nothing changes them
 /// between. TS: runtime.ts:1326 recoverJobs
 fn recover(app: &App) -> anyhow::Result<usize> {
-    let (count, writes) = app.store.write_tracked(|w| {
+    app.store.write(|w| {
         let running: Vec<String> = {
             let mut stmt = w
                 .conn()
@@ -396,14 +396,11 @@ fn recover(app: &App) -> anyhow::Result<usize> {
         };
         for id in &running {
             let Some(job) = w.get(Table::ScheduledFunctions, id)? else { continue };
-            functions::recover_database_import(w, &job)?;
             tracing::warn!("[jobs] {} was interrupted; marked failed", str_of(&job, "name"));
             set_state(w, id, json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." }))?;
         }
         Ok(running.len())
-    })?;
-    announce(app, &writes);
-    Ok(count)
+    })
 }
 
 /// Remove finished jobs older than a week, a batch at a time. TS: runtime.ts:1358 purgeJobs
@@ -461,187 +458,3 @@ pub(crate) const TEST_FUNCTIONS: functions::Functions = &[];
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod import_recovery_tests {
-    use super::*;
-    use crate::functions::world::World;
-
-    fn call(w: &World, name: &str, args: Value) -> Value {
-        w.ok(&w.owner, name, args)
-    }
-    fn step(w: &World, id: &str) {
-        let Some(Job::Mutation(f)) = functions::job("databaseImports:process") else { panic!("registered process") };
-        ActionCtx::new(&w.app, None).write(|tx| f(&w.app, tx, json!({"importId":id}))).unwrap();
-    }
-    fn reopen(w: World) -> World {
-        let path = w.app.store.path().to_owned();
-        let World { app, owner, ws, general, me } = w;
-        drop(app);
-        let app = Arc::new(App::new(krnl_store::Store::open(&path, &[6; 32]).unwrap(), owner.clone(), None));
-        World { app, owner, ws, general, me }
-    }
-    fn snapshot(w: &World) -> (String, String, i64) {
-        w.app
-            .store
-            .read(|r| {
-                let rows: String = r.conn().query_row(
-                    "select coalesce(group_concat(doc),'') from (select doc from databaseRows order by id)",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let history: String = r.conn().query_row(
-                    "select coalesce(group_concat(doc),'') from (select doc from databaseChanges order by id)",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let ops = r.conn().query_row("select count(*) from ops", [], |r| r.get(0))?;
-                Ok((rows, history, ops))
-            })
-            .unwrap()
-    }
-    #[test]
-    fn import_repair_c_interrupted_committed_chunk_is_failed_atomically_after_reopen() {
-        let w = World::new("import-recovery");
-        let db = call(&w, "databases:create", json!({"workspaceId":w.ws,"name":"Recover"}));
-        let id = call(
-            &w,
-            "databaseImports:start",
-            json!({"databaseId":db,"batchId":"partial","total":2,"columns":["title"],"newProperties":[]}),
-        );
-        for (offset, title) in ["Committed", "Not yet written"].into_iter().enumerate() {
-            call(&w, "databaseImports:addChunk", json!({"importId":id,"offset":offset,"records":[[title]]}));
-        }
-        call(&w, "databaseImports:run", json!({"importId":id}));
-        step(&w, id.as_str().unwrap());
-        step(&w, id.as_str().unwrap());
-        step(&w, id.as_str().unwrap());
-        let scheduled = w
-            .app
-            .store
-            .read(|r| Ok(r.first(Table::ScheduledFunctions, &[("name", json!("databaseImports:work"))])?.unwrap()))
-            .unwrap();
-        w.patch(Table::ScheduledFunctions, str_of(&scheduled, "_id"), json!({"state":{"kind":"inProgress"}}));
-        let before = snapshot(&w);
-        let w = reopen(w);
-        // The action's failure and the import's failure must commit together.
-        w.app.store.write(|tx| Ok(tx.conn().execute_batch("create trigger recovery_refusal before update on databaseImports when new.doc ->> '$.status' = 'failed' begin select raise(abort, 'recovery refused'); end;")?)).unwrap();
-        let refused = recover(&w.app);
-        let observed = call(&w, "databaseImports:get", json!({"importId":id}));
-        eprintln!("recovery with failure trigger: {refused:?}, partial import={observed}, persisted={before:?}");
-        assert!(refused.is_err(), "recovery must reach the actual import failure write");
-        let state = w.app.store.read(|r| r.get(Table::ScheduledFunctions, str_of(&scheduled, "_id"))).unwrap().unwrap();
-        assert_eq!(state_of(&state), "inProgress");
-        assert_eq!(snapshot(&w), before);
-        w.app.store.write(|tx| Ok(tx.conn().execute_batch("drop trigger recovery_refusal")?)).unwrap();
-        assert_eq!(recover(&w.app).unwrap(), 1);
-        let settled =
-            w.app.store.read(|r| r.get(Table::ScheduledFunctions, str_of(&scheduled, "_id"))).unwrap().unwrap();
-        assert_eq!(state_of(&settled), "failed");
-        assert_eq!(
-            settled.get("state").and_then(|s| s.get("error")),
-            Some(&json!("Interrupted: the job stopped before it finished."))
-        );
-        let job = call(&w, "databaseImports:get", json!({"importId":id}));
-        assert_eq!(job["status"], "failed");
-        assert_eq!((job["done"].clone(), job["added"].clone(), job["updated"].clone()), (json!(1), json!(1), json!(0)));
-        assert_eq!(
-            job["message"],
-            "The import stopped before it finished. 1 rows were already added; Undo removes them."
-        );
-        assert!(job.get("finishedAt").is_some());
-        assert_eq!(snapshot(&w), before);
-        assert_eq!(recover(&w.app).unwrap(), 0);
-        call(&w, "databaseImports:run", json!({"importId":id}));
-        for action in run_due(&w.app, now_ms() + 1000.0).unwrap().actions {
-            action.join().unwrap();
-        }
-        let w = reopen(w);
-        assert_eq!(recover(&w.app).unwrap(), 0);
-        assert_eq!(snapshot(&w), before);
-        assert_eq!(w.app.store.read(|r| r.count(Table::DatabaseImportChunks, &[])).unwrap(), 0);
-        let undo =
-            call(&w, "databases:undo", json!({"databaseId":db,"batchId":job["batchId"],"undoId":"recovery-undo"}));
-        assert_eq!(undo["restored"], 1);
-    }
-
-    #[test]
-    fn import_repair_c_pending_work_runs_normally_and_removed_starter_can_be_settled() {
-        let w = World::new("import-recovery-controls");
-        let db = call(&w, "databases:create", json!({"workspaceId":w.ws,"name":"Controls"}));
-        let begin = |batch: &str| {
-            let id = call(
-                &w,
-                "databaseImports:start",
-                json!({"databaseId":db,"batchId":batch,"total":1,"columns":["title"],"newProperties":[]}),
-            );
-            call(&w, "databaseImports:addChunk", json!({"importId":id,"offset":0,"records":[[batch]]}));
-            call(&w, "databaseImports:run", json!({"importId":id}));
-            id
-        };
-        let pending = begin("pending");
-        assert_eq!(recover(&w.app).unwrap(), 0);
-        assert_eq!(call(&w, "databaseImports:get", json!({"importId":pending}))["status"], "checking");
-        for action in run_due(&w.app, now_ms() + 1000.0).unwrap().actions {
-            action.join().unwrap();
-        }
-        assert_eq!(call(&w, "databaseImports:get", json!({"importId":pending}))["status"], "done");
-        let removed = begin("removed");
-        let scheduled = w
-            .app
-            .store
-            .read(|r| {
-                Ok(r.first(
-                    Table::ScheduledFunctions,
-                    &[("name", json!("databaseImports:work")), ("args", json!([{"importId":removed}]))],
-                )?
-                .unwrap())
-            })
-            .unwrap();
-        w.patch(Table::ScheduledFunctions, str_of(&scheduled, "_id"), json!({"state":{"kind":"inProgress"}}));
-        w.patch(Table::Members, &w.me, json!({"removed":true}));
-        let before = snapshot(&w);
-        assert_eq!(recover(&w.app).unwrap(), 1);
-        let job = w.app.store.read(|r| r.get(Table::DatabaseImports, removed.as_str().unwrap())).unwrap().unwrap();
-        assert_eq!(str_of(&job, "status"), "failed");
-        assert_eq!(str_of(&job, "message"), "The import stopped before it finished.");
-        assert_eq!(snapshot(&w), before);
-    }
-
-    #[test]
-    fn import_repair_c_malformed_unrelated_and_unstarted_jobs_do_not_choose_an_import() {
-        let w = World::new("import-recovery-malformed");
-        let db = call(&w, "databases:create", json!({"workspaceId":w.ws,"name":"Malformed"}));
-        let id = call(
-            &w,
-            "databaseImports:start",
-            json!({"databaseId":db,"batchId":"upload","total":1,"columns":["title"],"newProperties":[]}),
-        );
-        let running = |path: &str, args: Value| {
-            let scheduled = w.app.store.write(|tx| Ok(run_after(tx, 0.0, path, args)?)).unwrap();
-            w.patch(Table::ScheduledFunctions, &scheduled, json!({"state":{"kind":"inProgress"}}));
-            scheduled
-        };
-        running("databaseImports:work", json!({"importId":id}));
-        assert_eq!(recover(&w.app).unwrap(), 1);
-        assert_eq!(call(&w, "databaseImports:get", json!({"importId":id}))["status"], "uploading");
-        w.patch(Table::DatabaseImports, id.as_str().unwrap(), json!({"status":"checking"}));
-        let unchanged = call(&w, "databaseImports:get", json!({"importId":id}));
-        running("schedulerTest:act", json!({"importId":id}));
-        running("databaseImports:work", json!({"importId":db}));
-        running("databaseImports:work", json!({"importId":id,"extra":true}));
-        running("databaseImports:work", json!({"importId":krnl_core::new_id(Table::DatabaseImports)}));
-        let component = running("databaseImports:work", json!({"importId":id}));
-        w.patch(Table::ScheduledFunctions, &component, json!({"component":"foreign"}));
-        let args = running("databaseImports:work", json!({"importId":id}));
-        w.patch(Table::ScheduledFunctions, &args, json!({"args":[{"importId":id},{"importId":id}]}));
-        assert_eq!(recover(&w.app).unwrap(), 6);
-        assert_eq!(call(&w, "databaseImports:get", json!({"importId":id})), unchanged);
-        // A malformed progress count is not authority to fabricate a partial-write message.
-        w.patch(Table::DatabaseImports, id.as_str().unwrap(), json!({"status":"writing","added":"bad"}));
-        let malformed = call(&w, "databaseImports:get", json!({"importId":id}));
-        running("databaseImports:work", json!({"importId":id}));
-        assert_eq!(recover(&w.app).unwrap(), 1);
-        assert_eq!(call(&w, "databaseImports:get", json!({"importId":id})), malformed);
-    }
-}

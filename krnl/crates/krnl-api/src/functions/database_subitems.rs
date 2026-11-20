@@ -273,18 +273,12 @@ fn add(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let me = require_member(ctx, w, str_of(&database, "workspaceId"))?;
     database_for(ctx, w, &me, &a.database_id, Level::Edit)?;
     let result = add_for(ctx, w, &me, &a.database_id, &json!([{}]), AddRows::default())?;
-    let row_id = result
-        .get("ids")
-        .and_then(Value::as_array)
-        .and_then(|ids| ids.first())
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("addFor returned no row")))?;
     set_parent_for(
         ctx,
         w,
         &me,
         &a.database_id,
-        row_id,
+        result["ids"][0].as_str().unwrap_or_default(),
         Some(&a.row_id),
         field(&result, "batchId").as_str().unwrap_or_default(),
     )?;

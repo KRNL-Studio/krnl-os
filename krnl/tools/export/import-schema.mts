@@ -1,6 +1,8 @@
 /** Importer-only metadata and SDK/engine controls. No registry handlers or services are loaded.
  * node krnl/tools/export/import-schema.mts --deps /path/to/hub/node_modules [--check]
  * Existing locked dependencies are read only; bundling/resolution stays in memory.
+ * krnl-import's drift test hashes the files the snapshot is made from (`sources`) and fails when one changes;
+ * Core CI runs on a change to each of their hub paths (.github/workflows/krnl-ci.yml).
  */
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -8,6 +10,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { carriedType, schemaDigest } from './schema-digest.mts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const depArg = process.argv.indexOf('--deps');
@@ -72,14 +75,12 @@ for (const key of selected) {
   else assert(['_storage', '_scheduled_functions'].includes(key));
   tables[key] = { number: t.number, documentType: t.documentType, omitted: omissions[key] ?? [] };
 }
+// What the snapshot is made from: the bundle's own files (below), the omissions read from purge.ts, the locked
+// dependencies, and the exporter's people fields and digest, which the snapshot's digest must equal.
 const inputs = new Set(['hub/convex/schema.ts', 'hub/shared/databases.ts', 'hub/shared/issueView.ts',
   'hub/server/engine/registry.ts', 'hub/server/engine/validate.ts', 'hub/server/engine/ids.ts',
   'hub/convex/lib/purge.ts', 'hub/package-lock.json', 'krnl/tools/export/export.mts',
-  'hub/convex/lib/access.ts', 'hub/convex/rooms.ts', 'hub/convex/workingRules.ts', 'hub/convex/knowledge.ts',
-  'hub/convex/docs.ts', 'hub/convex/databases.ts', 'hub/convex/filesAccess.ts', 'hub/convex/lib/media.ts',
-  'hub/convex/boards.ts', 'hub/convex/github.ts', 'hub/convex/releaseFeeds.ts', 'hub/convex/whatsTrue.ts',
-  'hub/convex/lib/databaseRelations.ts', 'hub/convex/lib/issueKeys.ts', 'hub/convex/issues.ts',
-  'hub/convex/issueBulk.ts', 'hub/convex/lib/projectKeys.ts', 'hub/server/engine/sql.ts']);
+  'krnl/tools/export/schema-digest.mts']);
 for (const input of Object.keys(bundle.metafile.inputs)) {
   if (input === '<stdin>') continue;
   const absolute = path.resolve(root, input);
@@ -92,7 +93,11 @@ for (const p of ['convex/src/values/value.ts', 'convex/src/values/base64.ts',
   '@convex-dev/prosemirror-sync/dist/component/schema.js', '@convex-dev/rate-limiter/dist/component/schema.js']) {
   dependencySources[p] = createHash('sha256').update(await readFile(path.join(deps, p))).digest('hex');
 }
-const snapshot = { versions, sources, dependencySources, numbers, tables };
+// The export header's schemaDigest (export.mts SCHEMA_DIGEST): every table an export carries, which is every
+// selected table but the scheduled jobs, which no export carries.
+const carried = Object.entries(tables).filter(([key]) => key !== '_scheduled_functions');
+const digest = schemaDigest(Object.fromEntries(carried.map(([key, t]) => [key, carriedType(t.documentType, t.omitted)])));
+const snapshot = { versions, sources, dependencySources, digest, numbers, tables };
 const cases = [];
 function control(name, validator, encoded) {
   const d = validator.json;
@@ -141,9 +146,8 @@ if (controlsArg >= 0) {
   for (const row of lines.filter(l => l.kind === 'row')) {
     const t = tables[row.table];
     assert(t, row.table);
-    const d = t.documentType;
-    if (d === null) continue;
-    const projected = { ...d, value: Object.fromEntries(Object.entries(d.value).filter(([k]) => !t.omitted.includes(k))) };
+    const projected = carriedType(t.documentType, t.omitted);
+    if (projected === null) continue;
     validate(projected, jsonToConvex(row.doc), row.table);
     checked++;
   }
