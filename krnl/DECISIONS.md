@@ -4,6 +4,20 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 21 Nov 2026: local sign-in adoption follows the last assignment
+
+Decided for KOB-391. Native adoption replays the original user log in clock order. A token
+must still be on the unique live user row selected by the last surviving local assignment.
+A later clear, reassignment or deletion prevents fallback to an earlier assignment. Adoption
+also requires a recorded creation clock to distinguish import from ensure. Corrected bindings
+carry `adoption: "replayed"` in the encrypted device-local binding.
+
+The old adoption migration wrote a whole-millisecond creation time and used either
+`via: "ensure"` or `via: "import"`. Existing unmarked bindings with that shape keep their
+person and carry `adoption: "legacy_unverified"`. Shared-write activation must ask for a local
+selection for those bindings. A fractional creation time or a sync binding supplies evidence
+of a separate binding write. Standalone sign-in uses the same existing row.
+
 ## 21 Nov 2026: native sync v2 addresses and operation identity
 
 Decided for KOB-445, KOB-449 and KOB-510. Native v2 reserves `krnl/sync/2`, `krnl/join/2`

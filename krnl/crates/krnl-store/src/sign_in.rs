@@ -2,6 +2,8 @@
 //! cannot change a binding. Only an ensure binding, including one adopted at the upgrade, may
 //! give way to another person.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{bail, Result};
 use krnl_core::{new_id, Hlc, Table};
 use rusqlite::{Connection, OptionalExtension};
@@ -37,6 +39,14 @@ struct Row {
     #[serde(rename = "userId")]
     user_id: String,
     via: Via,
+    adoption: Option<Adoption>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Adoption {
+    Replayed,
+    LegacyUnverified,
 }
 
 fn row(r: &Read, token: &str) -> Result<Option<Row>> {
@@ -53,13 +63,14 @@ pub fn bound_user(r: &Read, token: &str) -> Result<Binding> {
     Ok(Binding::Unbound)
 }
 
-/// Adopt this device's own sign-ins once, when an existing database gains bindings
-/// (`deviceSignIns/002-adopt`). The migration's transaction owns these writes; a store and its
-/// clock have not been opened yet. A person is adopted when their token is theirs alone, no
-/// binding holds it yet, and this device itself once wrote that token on their row. A person
-/// whose row this device made (users:ensure) is bound via "ensure". One whose row came from a
-/// file and whose token this device wrote afterwards (an import from before bindings) is bound
-/// via "import", so a sync join can never take their place.
+/// Shared writes must wait for an explicit local selection if an older binding could have come
+/// from the original adoption migration. Standalone sign-in continues using the existing binding.
+pub fn needs_shared_reselection(r: &Read, token: &str) -> Result<bool> {
+    Ok(row(r, token)?.is_some_and(|row| row.adoption == Some(Adoption::LegacyUnverified)))
+}
+
+/// Adopt this device's own sign-ins once, inside the migration transaction. A local assignment
+/// still has to hold on the unambiguous live user row.
 pub(crate) fn adopt(conn: &Connection, migration: &str, existing: bool) -> Result<()> {
     if migration != "deviceSignIns/002-adopt" || !existing {
         return Ok(());
@@ -68,6 +79,38 @@ pub(crate) fn adopt(conn: &Connection, migration: &str, existing: bool) -> Resul
         conn.query_row("select value from meta where key = 'device'", [], |r| r.get(0)).optional()?;
     let Some(device) = device.and_then(|d| u64::from_str_radix(&d, 16).ok()) else { return Ok(()) };
     let ours = |hlc: &str| Hlc::decode(hlc).is_some_and(|h| h.device == device);
+    // Clearing a row can revoke its own claim, but cannot reinstate an older claim on another row.
+    let mut on_row = HashMap::<String, String>::new();
+    let mut claims = HashMap::<String, String>::new();
+    let mut deleted = HashSet::new();
+    let mut history = conn.prepare(
+        "select hlc, id, field, value from ops
+          where tbl = ?1 and field in ('tokenIdentifier', '_deleted') order by hlc",
+    )?;
+    let mut history = history.query([Table::Users.number()])?;
+    while let Some(row) = history.next()? {
+        let id: String = row.get(1)?;
+        let field: String = row.get(2)?;
+        let token = if field == crate::TOMBSTONE {
+            deleted.insert(id.clone());
+            None
+        } else {
+            let value: Option<String> = row.get(3)?;
+            value.and_then(|s| serde_json::from_str::<String>(&s).ok())
+        };
+        let gone = deleted.contains(&id);
+        if let Some(previous) = on_row.get(&id).filter(|previous| gone || token.as_ref() != Some(*previous)) {
+            if claims.get(previous) == Some(&id) {
+                claims.remove(previous);
+            }
+            on_row.remove(&id);
+        }
+        let hlc: String = row.get(0)?;
+        if let Some(token) = token.filter(|token| !gone && !token.contains('\0') && ours(&hlc)) {
+            on_row.insert(id.clone(), token.clone());
+            claims.insert(token, id);
+        }
+    }
     let people: Vec<(String, String)> = conn
         .prepare(
             "select u.id, u.doc ->> '$.tokenIdentifier' from users u
@@ -79,28 +122,18 @@ pub(crate) fn adopt(conn: &Connection, migration: &str, existing: bool) -> Resul
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut writes =
-        conn.prepare("select hlc, value from ops where tbl = ?1 and id = ?2 and field = 'tokenIdentifier'")?;
     let mut first_created = conn.prepare(
         "select hlc from ops where tbl = ?1 and id = ?2 and field = '_creationTime' order by hlc asc limit 1",
     )?;
     for (user_id, token) in people {
-        // This device wrote this very token on this row, whichever change won the field since.
-        let wrote: Vec<(String, Option<String>)> = writes
-            .query_map(rusqlite::params![Table::Users.number(), user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mine = wrote.iter().any(|(hlc, value)| {
-            ours(hlc)
-                && value.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok())
-                    == Some(Value::String(token.clone()))
-        });
-        if !mine {
+        if claims.get(&token) != Some(&user_id) {
             continue;
         }
         let created: Option<String> =
             first_created.query_row(rusqlite::params![Table::Users.number(), user_id], |r| r.get(0)).optional()?;
-        let via = if created.as_deref().is_none_or(ours) { Via::Ensure } else { Via::Import };
-        let doc = json!({ "tokenIdentifier": token, "userId": user_id, "via": via });
+        let Some(created) = created.as_deref().and_then(Hlc::decode) else { continue };
+        let via = if created.device == device { Via::Ensure } else { Via::Import };
+        let doc = json!({ "tokenIdentifier": token, "userId": user_id, "via": via, "adoption": "replayed" });
         conn.execute(
             "insert into deviceSignIns (id, created, doc) values (?1, ?2, ?3)",
             rusqlite::params![new_id(Table::DeviceSignIns), crate::now_ms(), doc.to_string()],
@@ -296,8 +329,9 @@ mod tests {
                     w.insert(Table::Users, json!({ "tokenIdentifier": token }).as_object().unwrap().clone())
                 };
                 let me = person(&token)?;
-                let bea = person("test|bea")?;
-                // Bea called users:ensure under the first round, which bound her.
+                let bea = w.insert(Table::Users, Doc::new())?;
+                person("test|bea")?;
+                // Bea has an explicit binding even though the legacy user data suggests a different row.
                 bind(w, "test|bea", &bea, Via::Ensure)?;
                 Ok((me, bea))
             })
@@ -325,6 +359,104 @@ mod tests {
     }
 
     #[test]
+    fn adoption_replays_clears_reassignments_and_deletions_without_fallback() {
+        let path = temp_db("adopt-replay");
+        let key = [9u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        let moved_to = store
+            .write(|w| {
+                w.conn().execute("delete from migrations where name glob 'deviceSignIns/00[23]-*'", [])?;
+                let person = |token: &str| {
+                    w.insert(Table::Users, json!({"tokenIdentifier": token}).as_object().unwrap().clone())
+                };
+                let clear = |user: &str| {
+                    w.patch(Table::Users, user, json!({"tokenIdentifier": null}).as_object().unwrap().clone())
+                };
+                let cleared = person("test|cleared")?;
+                clear(&cleared)?;
+                let moved_from = person("test|moved")?;
+                clear(&moved_from)?;
+                let moved_to = person("test|moved")?;
+                person("test|deleted")?;
+                let deleted = person("test|deleted")?;
+                w.delete(Table::Users, &deleted)?;
+
+                let latest: String = w.conn().query_row("select max(hlc) from ops", [], |row| row.get(0))?;
+                let hlc = Hlc { millis: Hlc::decode(&latest).unwrap().millis + 1, counter: 0, device: 42 };
+                w.apply(&[Op {
+                    hlc: hlc.encode(),
+                    table: Table::Users.number(),
+                    id: cleared,
+                    field: "tokenIdentifier".into(),
+                    value: Some(json!("test|cleared")),
+                }])?;
+                Ok(moved_to)
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        store
+            .read(|r| {
+                assert_eq!(bound_user(r, "test|cleared")?, Binding::Unbound);
+                assert_eq!(bound_user(r, "test|deleted")?, Binding::Unbound);
+                assert_eq!(bound_user(r, "test|moved")?, Binding::Bound { user_id: moved_to, via: Via::Ensure });
+                assert!(!needs_shared_reselection(r, "test|moved")?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(binding_row(&store, "test|moved")["adoption"], "replayed");
+    }
+
+    #[test]
+    fn audit_preserves_bindings_and_flags_only_unprovable_adoptions() {
+        let path = temp_db("audit-adoption");
+        let key = [9u8; 32];
+        let store = Store::open(&path, &key).unwrap();
+        let user = new_id(Table::Users);
+        store
+            .write(|w| {
+                for (token, created, via) in [
+                    ("test|ambiguous", 10.0, Via::Import),
+                    ("test|explicit", 10.25, Via::Ensure),
+                    ("test|sync", 10.0, Via::Sync),
+                ] {
+                    let doc = json!({"tokenIdentifier": token, "userId": user, "via": via});
+                    w.conn().execute(
+                        "insert into deviceSignIns values (?1, ?2, ?3)",
+                        (new_id(Table::DeviceSignIns), created, doc.to_string()),
+                    )?;
+                }
+                w.conn().execute("delete from migrations where name = 'deviceSignIns/003-audit-adoption'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let explicit = binding_row(&store, "test|explicit");
+        let sync = binding_row(&store, "test|sync");
+        let ambiguous = binding_row(&store, "test|ambiguous");
+        drop(store);
+        for _ in 0..2 {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .read(|r| {
+                    assert!(needs_shared_reselection(r, "test|ambiguous")?);
+                    assert!(!needs_shared_reselection(r, "test|explicit")?);
+                    assert!(!needs_shared_reselection(r, "test|sync")?);
+                    assert_eq!(
+                        bound_user(r, "test|ambiguous")?,
+                        Binding::Bound { user_id: user.clone(), via: Via::Import }
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(binding_row(&store, "test|explicit"), explicit);
+            assert_eq!(binding_row(&store, "test|sync"), sync);
+            let mut audited = binding_row(&store, "test|ambiguous");
+            assert_eq!(audited.remove("adoption"), Some(json!("legacy_unverified")));
+            assert_eq!(audited, ambiguous);
+        }
+    }
+
+    #[test]
     fn a_new_database_adopts_no_one() {
         let store = store("adopt-new");
         store
@@ -335,7 +467,7 @@ mod tests {
                     [],
                     |row| row.get(0),
                 )?;
-                assert_eq!(ran, 2);
+                assert_eq!(ran, 3);
                 Ok(())
             })
             .unwrap();
