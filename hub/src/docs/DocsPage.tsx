@@ -153,7 +153,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
           </>
         )}
       </PageHeader>
-      <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-5 sm:px-6">
+      <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-6 sm:px-6">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative min-w-0 flex-1 basis-56">
             <Search

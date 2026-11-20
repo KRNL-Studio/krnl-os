@@ -116,7 +116,7 @@ function Overview() {
           </Button>
         )}
       </PageHeader>
-      <div className="animate-rise mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
+      <div className="animate-rise mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
         <div className="flex items-center gap-3.5">
           <span className="flex size-10 shrink-0 items-center justify-center rounded-lg text-lg font-semibold text-white" style={{ background: project.color }} aria-hidden>
             {project.name[0]}

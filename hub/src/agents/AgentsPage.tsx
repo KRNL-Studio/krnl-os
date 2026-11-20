@@ -181,7 +181,7 @@ export function AgentsPage() {
           </>
         )}
       </PageHeader>
-      <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-6 px-3 py-4 lg:grid-cols-[320px_1fr]">
+      <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[320px_1fr]">
         {canUse && runBlocked && availability && (
           <p id="run-unavailable" className="flex items-start gap-2 text-xs text-muted-foreground lg:col-span-2">
             <Info className="mt-px size-3.5 shrink-0" aria-hidden />

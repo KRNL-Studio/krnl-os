@@ -18,7 +18,7 @@ export function MyIssues() {
   return (
     <>
       <PageHeader title="My issues" />
-      <div className="mx-auto w-full max-w-4xl px-3 py-4">
+      <div className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6">
         {rows && !rows.length ? (
           <Empty title="Nothing assigned to you">Issues you own, in every project, show up here.</Empty>
         ) : (

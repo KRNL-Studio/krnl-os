@@ -83,7 +83,7 @@ export function BoardsPage() {
           </Button>
         )}
       </PageHeader>
-      <div className="mx-auto w-full max-w-5xl px-3 py-4">
+      <div className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-6">
         {data === undefined ? (
           <p className="text-base text-muted-foreground">Loading…</p>
         ) : data === null ? (

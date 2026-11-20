@@ -71,7 +71,7 @@ export function Settings() {
   return (
     <>
       <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: 'Settings' }]} />
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:flex-row">
+      <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6 md:flex-row">
         <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
           {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
             <NavLink

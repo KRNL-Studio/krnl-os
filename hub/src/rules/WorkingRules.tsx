@@ -302,7 +302,7 @@ export function ProjectRules() {
     <>
       <PageHeader trail={[homeCrumb(w, projectId), { label: 'Working rules' }]} />
       {/* The same sections as Settings → Working rules, so the two pages that edit rules look alike. */}
-      <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
+      <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
         <SettingsSection
           title="Working rules"
           desc={

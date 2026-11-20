@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Markdown } from '@/chat/Markdown';
 import { StatusIcon } from '@/issues/meta';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { cn } from '@/lib/utils';
 import { homeCrumb } from '@/shell/crumbs';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { GitHubDialog } from './GitHubDialog';
@@ -59,7 +60,8 @@ export function ChangelogPage() {
           </Button>
         )}
       </PageHeader>
-      <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
+      {/* With nothing to list, the empty state sits where every top-level empty state does, under the header. */}
+      <div className={cn('mx-auto w-full max-w-3xl px-4 sm:px-6', !repos.length && !entries.results.length ? 'pb-6' : 'py-6')}>
         {repos.length > 0 && (
           <p className="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span>Releases from</span>

@@ -90,7 +90,7 @@ function Browse({ base }: { base: string }) {
         <Button variant="ghost" size="sm" aria-label="History map" render={<Link to={`${base}/map`} />}><Network /> Map</Button>
       </PageHeader>
       {importing && <Suspense fallback={null}><ImportDialog open onOpenChange={setImporting} base={base} /></Suspense>}
-      <div className="mx-auto w-full max-w-3xl px-4 py-5">
+      <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
         <HistorySetup />
         {empty ? (
           <Empty title="No history yet" action={{ label: <><Upload /> Import from claude.ai / ChatGPT</>, main: true, 'aria-haspopup': 'dialog', onClick: () => setImporting(true) }}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, and only you can see it. KRNL OS removes text that looks like a password or key before saving. It can miss some, so don't rely on it alone.</Empty>
@@ -216,7 +216,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
       >
         <Button variant="ghost" size="sm" className="max-md:hidden" aria-label="Back to history" render={<Link to={base} />}><ArrowLeft /> Back</Button>
       </PageHeader>
-      <div className="mx-auto w-full max-w-3xl px-4 py-5">
+      <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
         {data === null && <Empty title="Not found">That session is not in your history.</Empty>}
         {data === undefined && [0, 1, 2].map((i) => <Skeleton key={i} className="my-3 h-16" />)}
         {data && (

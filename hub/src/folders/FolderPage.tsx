@@ -134,7 +134,7 @@ export function FolderPage() {
         <FolderMenu folder={folder} className="size-8 hover:bg-muted aria-expanded:bg-muted" onDeleted={() => navigate(folder.parentId ? `${base}/f/${folder.parentId}` : base, { replace: true })} />
       </PageHeader>
 
-      <div className="folder-page animate-rise mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-6" data-selecting={checked.size ? '' : undefined}>
+      <div className="folder-page animate-rise mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-6" data-selecting={checked.size ? '' : undefined}>
         {folder.restrictedTo && (
           <p className="flex items-center gap-2 text-base text-muted-foreground">
             <FolderLock own className="size-3.5" /> Only the people chosen for this folder, and owners and admins, can see it and everything in it.

@@ -176,7 +176,7 @@ function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; project
   }
 
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-5 sm:px-6">
+    <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-6 sm:px-6">
       {entries.length > 0 && (fresh.length ? (
         <Card render={<section />} className="animate-rise flex flex-wrap items-center gap-4 px-5 py-4" aria-label="Catch up">
           <div className="min-w-0 flex-1">
@@ -423,7 +423,7 @@ function DeliveriesTab({ wc }: { wc: WhatChanged }) {
     { label: 'Delivered', Icon: CheckCircle2, items: deliveries.filter((d) => d.state === 'published') },
   ];
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-6">
+    <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-6">
       {groups.filter((g) => g.items.length).map(({ label, Icon, items }) => (
         <section key={label} aria-label={label}>
           <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Icon className={cn('size-4', label === 'On the way' && 'animate-spin', label === 'Needs a look' && 'text-status-blocked-fg', label === 'Delivered' && 'text-status-done-fg')} aria-hidden />{label}<span className="text-xs font-normal text-muted-foreground">{items.length}</span></h2>

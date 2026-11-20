@@ -84,8 +84,8 @@ export function Inbox() {
   return (
     <>
       <PageHeader title="Inbox" />
-      <div className="mx-auto w-full max-w-3xl px-3 py-4">
-        <div className="animate-rise px-1 pt-3 pb-5 sm:pt-5">
+      <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
+        <div className="animate-rise px-1 pb-5">
           <p className="text-md font-medium">
             {greeting()}, {w.me.name.split(' ')[0]}
           </p>

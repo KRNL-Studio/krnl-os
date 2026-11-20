@@ -95,7 +95,7 @@ export function ProjectArchive() {
   return (
     <>
       <PageHeader trail={[homeCrumb(w, pid), { label: 'Archive' }]} />
-      <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
+      <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
         <p className="text-base text-muted-foreground">
           What is archived in {entry.project.name}. Restore anything to put it back where it was. Deleting it forever
           cannot be undone.

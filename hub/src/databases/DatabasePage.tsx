@@ -190,7 +190,7 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
       data-fill={view && ['table', 'gallery', 'list'].includes(view.type) ? '' : undefined}
     >
       <PageHeader trail={databaseTrail(w, database)} />
-      <div className="db-page-body min-w-0 px-4 pt-4 sm:px-6 sm:pt-5">
+      <div className="db-page-body min-w-0 px-4 pt-6 sm:px-6">
         <div className="db-title-row">
           <span className="db-title-icon" aria-hidden>
             {database.icon ?? <Table2 />}
