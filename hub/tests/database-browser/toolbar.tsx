@@ -1,11 +1,16 @@
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
+import { BlockNoteEditor } from '@blocknote/core';
 import { ConvexProvider, ConvexReactClient } from '../../src/backend/react';
 import { DatabaseView, type DatabaseData } from '../../src/databases/DatabasePage';
+import { BlockNoteRender } from '../../src/docs/BlockNoteRender';
+import { atlasDocumentSchema, DatabaseBlockContext } from '../../src/docs/databaseBlock';
+import { ThemeProvider } from '../../src/lib/theme';
 import { WorkspaceContext, type WorkspaceData } from '../../src/shell/workspace';
 import '../../src/index.css';
 
 const table = new URLSearchParams(location.search).has('table');
+const doc = new URLSearchParams(location.search).has('doc');
 const database = {
   _id: 'database',
   workspaceId: 'workspace',
@@ -21,12 +26,24 @@ const view = {
 } as DatabaseData['views'][number];
 const workspace = { workspace: { _id: 'workspace' }, me: { role: 'owner' }, projects: [] } as WorkspaceData;
 const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });
+const editor = doc ? BlockNoteEditor.create({
+  schema: atlasDocumentSchema,
+  initialContent: [{ type: 'paragraph', content: 'Database notes' }, { type: 'databaseView' }],
+}) : undefined;
 
 createRoot(document.getElementById('root')!).render(
   <ConvexProvider client={client}>
     <MemoryRouter>
       <WorkspaceContext value={workspace}>
-        <DatabaseView data={{ database, views: [view], canEdit: true, canComment: true, request: {} }} view={view} />
+        {editor ? (
+          <ThemeProvider>
+            <DatabaseBlockContext.Provider value={{ docId: 'doc' as never, workspaceId: database.workspaceId, editable: true }}>
+              <BlockNoteRender editor={editor} editable projectId={null} onInsertLink={() => {}} linkPickerOpen={false} />
+            </DatabaseBlockContext.Provider>
+          </ThemeProvider>
+        ) : (
+          <DatabaseView data={{ database, views: [view], canEdit: true, canComment: true, request: {} }} view={view} />
+        )}
       </WorkspaceContext>
     </MemoryRouter>
   </ConvexProvider>,

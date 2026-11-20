@@ -41,7 +41,8 @@ after(async () => {
   if (assets) await rm(assets, { recursive: true, force: true });
 });
 
-async function openToolbar(t, width, table = false) {
+async function openToolbar(t, width, layout = '') {
+  const table = layout === 'table';
   const page = await browser.newPage({ viewport: { width, height: 850 } });
   t.after(() => page.close());
   const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: { title: i === 121 ? '' : `Row ${i}` } });
@@ -69,7 +70,7 @@ async function openToolbar(t, width, table = false) {
     const file = path.join(assets, pathname.startsWith('/assets/') ? pathname : entry);
     return route.fulfill({ path: file });
   });
-  await page.goto(`https://krnl.test/toolbar${table ? '?table' : ''}`);
+  await page.goto(`https://krnl.test/toolbar${layout ? `?${layout}` : ''}`);
   return page;
 }
 
@@ -102,7 +103,7 @@ test('the filter summary reads correctly when one row out of one matches', async
 });
 
 test('New scrolls to and edits a title past the currently loaded rows', async (t) => {
-  const page = await openToolbar(t, 1100, true);
+  const page = await openToolbar(t, 1100, 'table');
   const grid = page.getByRole('treegrid');
   await expect(grid).toBeVisible();
   await page.getByRole('button', { name: 'New', exact: true }).click();
@@ -111,4 +112,10 @@ test('New scrolls to and edits a title past the currently loaded rows', async (t
   await expect(title).toBeInViewport();
   await page.keyboard.type('New record');
   await expect(title).toHaveValue('New record');
+});
+
+test('one click opens the picker in an unfocused database block', async (t) => {
+  const page = await openToolbar(t, 1100, 'doc');
+  await page.getByRole('button', { name: /Link existing database/ }).click();
+  await expect(page.getByRole('textbox', { name: 'Find a database' })).toBeFocused();
 });
