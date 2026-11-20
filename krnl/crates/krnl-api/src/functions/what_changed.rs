@@ -140,8 +140,14 @@ mod agent;
 mod lib;
 mod links;
 
-pub(crate) use agent::agent_call;
-pub(crate) use links::Caller;
+pub(crate) use agent::{agent_call, product_named};
+pub(crate) use lib::{remote, unseal};
+pub(crate) use links::{js_string, must_manage, Caller};
+#[cfg(test)]
+pub(crate) use {
+    lib::seal,
+    links::{release, save, Save},
+};
 
 #[cfg(test)]
 mod agent_tests;

@@ -196,7 +196,7 @@ pub(super) fn proceed(ctx: &ActionCtx, project_id: &str, lease: &str, by: Option
 }
 
 // TS: whatChanged.ts:183-191 release
-fn release(w: &Write, project_id: &str, lease: &str) -> AppResult<()> {
+pub(crate) fn release(w: &Write, project_id: &str, lease: &str) -> AppResult<()> {
     let project = w.get(Table::Projects, project_id)?;
     let held = project.as_ref().and_then(|p| p.get("whatChangedLease")).and_then(|l| l.get("id"));
     if held.and_then(Value::as_str) == Some(lease) {
@@ -226,7 +226,7 @@ pub(super) fn leased<T>(
 }
 
 /// One write to a project's links, for the change holding `lease` (TS `save`'s arguments).
-pub(super) struct Save<'a> {
+pub(crate) struct Save<'a> {
     pub project_id: &'a str,
     pub lease: &'a str,
     /// What changed? has already made or revoked a token for this save.
@@ -241,7 +241,7 @@ pub(super) struct Save<'a> {
 // the switcher keeps its order), takes one out, or both. A change whose lease ran out and was taken
 // by another saves nothing. Unless what changed? already made or revoked a token for it, the
 // person's rights are checked again here, in the write.
-pub(super) fn save(ctx: &ActionCtx, s: Save, by: Option<&Caller>) -> AppResult<()> {
+pub(crate) fn save(ctx: &ActionCtx, s: Save, by: Option<&Caller>) -> AppResult<()> {
     ctx.mutation(|ctx, w| {
         let r = if s.changed_there {
             None
@@ -382,7 +382,7 @@ fn name_of(data: Option<&Value>, product_id: &str) -> Option<(String, String)> {
 }
 
 /// `${value}`, as a template literal writes it.
-pub(super) fn js_string(v: &Value) -> String {
+pub(crate) fn js_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.as_f64().map(js_number_text).unwrap_or_default(),

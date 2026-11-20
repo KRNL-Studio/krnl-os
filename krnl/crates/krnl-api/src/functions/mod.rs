@@ -92,6 +92,7 @@ mod notify;
 mod project_keys;
 mod projects;
 mod purge;
+mod release_feeds;
 mod run_limits;
 mod run_policy;
 mod runs;
@@ -233,6 +234,7 @@ const MODULES: &[Functions] = &[
     presence::FUNCTIONS,
     projects::FUNCTIONS,
     prosemirror::FUNCTIONS,
+    release_feeds::FUNCTIONS,
     reviews::FUNCTIONS,
     rooms::FUNCTIONS,
     run_limits::FUNCTIONS,
@@ -265,6 +267,7 @@ const MODULE_JOBS: &[Jobs] = &[
     issue_bulk::JOBS,
     move_knowledge::JOBS,
     prosemirror::JOBS,
+    release_feeds::JOBS,
     revision_maintenance::JOBS,
     runs::JOBS,
     workspace_deletion::JOBS,
@@ -273,14 +276,15 @@ const MODULE_JOBS: &[Jobs] = &[
 
 /// The jobs today's /api/jobs runs on its five-minute cron besides the due ones
 /// (hub/server/handler.ts:415), by path, in its order, then the core's own that run the same way.
-/// Each is in a module's `JOBS`, added by that module's owner. Still to come: `releaseFeeds:sweep`
-/// before the digest, `issueAging:digest` after.
+/// Each is in a module's `JOBS`, added by that module's owner. Still to come: `issueAging:digest` after
+/// the digest.
 /// - `docContent:moveIn` (core only): imported pages' content into `docUpdates` (doc_move_in.rs).
 /// - `databases:moveIn` (core only): database rows an earlier import kept aside, into their tables
 ///   (database_move_in.rs).
 /// - `github:moveIn` (core only): GitHub and release rows an earlier import kept aside, into their tables
 ///   (github_move_in.rs).
-pub const PERIODIC: &[&str] = &["clientErrors:digest", "docContent:moveIn", "databases:moveIn", "github:moveIn"];
+pub const PERIODIC: &[&str] =
+    &["releaseFeeds:sweep", "clientErrors:digest", "docContent:moveIn", "databases:moveIn", "github:moveIn"];
 
 /// The job at `path`, for the scheduler.
 pub fn job(path: &str) -> Option<Job> {

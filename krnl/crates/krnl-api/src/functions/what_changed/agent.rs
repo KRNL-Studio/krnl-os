@@ -26,7 +26,7 @@ fn bad(message: impl Into<String>) -> AppError {
 
 // TS: whatChanged.ts:765-771 productNamed: a product the project links, by its id, address or name.
 // One it does not link is passed on as named, for linkFor to refuse.
-fn product_named(links: &[Value], reference: &str) -> String {
+pub(crate) fn product_named(links: &[Value], reference: &str) -> String {
     let want = js_trim(reference).to_lowercase();
     let text = |l: &Value, k: &str| l.get(k).and_then(Value::as_str).map(str::to_owned);
     let hit = links

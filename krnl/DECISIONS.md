@@ -17,11 +17,20 @@ which runs at start and every five minutes with the other periodic jobs
 goes through the change log, so sync sends it as it sends an import. Until a row has moved, an export
 reads it with the live rows and deleting for good takes it with its project, issue or workspace.
 
-Which rows sync (D9): installations, repositories, release feeds and the pull requests no connected
-repository sent go with the workspace's structure; pull request links, changelog entries and proposals
-go with its issues. Handled webhook deliveries, the changes waiting for what changed? and the tries on
-their way there stay on the device that handled the delivery, so a project's "still sending" hold is
-seen only on that device.
+Which rows sync (D9): installations, repositories, release feeds, the records of the tries on their way
+to what changed? (`releaseSends`) and the pull requests no connected repository sent go with the
+workspace's structure; pull request links, changelog entries and proposals go with its issues. Handled
+webhook deliveries and the changes waiting for what changed? stay on the device that handled the
+delivery and sends them. The tries' records sync so that no device deletes a project for good while a
+try another device began may still reach what changed? (decided by the orchestrator during R4).
+
+On `main` a feed takes its changes with it in the same write (`hub/convex/lib/releaseFeeds.ts`
+`dropFeed`). Here a feed turned off or disconnected on another device arrives by sync without the
+changes this device holds for it. One still waiting is forgotten when its next try begins, as `main`
+forgets a change whose feed went first (`hub/convex/releaseFeeds.ts` `begin` and `forward`). One that
+had stopped would never be sent or shown again, so `releaseFeeds:sweep` also forgets the stopped
+changes whose feed is gone, looking at up to 1,000 stopped changes a run, which `main`'s sweep has no
+need to do (`forget_orphans` in `krnl/crates/krnl-api/src/functions/release_feeds.rs`).
 
 ## 20 Nov 2026: Enable releases is off in the core
 

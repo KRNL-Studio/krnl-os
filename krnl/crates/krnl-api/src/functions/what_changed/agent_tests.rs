@@ -199,3 +199,53 @@ fn each_releases_tool_is_served_and_names_what_it_needs() {
     let absent = tool(&w, &key, CODEX, "release_unlink", json!({ "project": "Nowhere" })).unwrap_err();
     assert_eq!(absent.0, "not_found");
 }
+
+// TS: hub/convex/whatChangedEnable.test.ts:1159-1175, with the product linked by hand where the TS enables it
+// (provisioning is off here, D4).
+#[test]
+fn an_agent_chooses_what_a_repository_sends_to_a_linked_product_as_its_device_owner_never_in_a_run() {
+    let w = World::new("release-feed-tools");
+    let s = w.studio("Studio");
+    let project = w.project(&s, "Cube Arena");
+    let (_, codex) = w.key(&s, "Asha mac");
+    configure(&w);
+    standin(&w);
+    w.ui(
+        "whatChanged:link",
+        json!({ "projectId": project, "origin": ORIGIN, "productId": "prod_cube", "token": "wc_cube" }),
+    );
+    w.put(
+        Table::GithubRepos,
+        json!({ "workspaceId": s.ws, "projectId": project, "installationId": 7, "repoId": 8, "fullName": "studio/arena",
+            "defaultBranch": "main", "private": true, "automation": true, "addedBy": s.owner }),
+    );
+    let on = json!({ "project": "Cube Arena" });
+    let arena = |more: Value| {
+        let mut a = json!({ "project": "Cube Arena", "repo": "studio/arena" });
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        a
+    };
+    assert_eq!(
+        tool(&w, &codex, CODEX, "release_feeds", on.clone()),
+        Ok(json!({ "canManage": true,
+            "repos": [{ "repo": "studio/arena", "branch": "main", "mode": "off", "waiting": 0, "stopped": 0 }] }))
+    );
+    assert_eq!(
+        tool(&w, &codex, CODEX, "release_feed_set", arena(json!({ "mode": "pulls" }))),
+        Ok(json!({ "repo": "studio/arena", "mode": "pulls" }))
+    );
+    let (_, all) = tool(&w, &codex, CODEX, "release_feed_set", arena(json!({ "mode": "all" }))).unwrap_err();
+    assert!(all.contains("mode must be off, pulls or pushes"), "{all}");
+    assert_eq!(
+        tool(&w, &codex, CODEX, "release_feed_retry", arena(json!({}))),
+        Ok(json!({ "repo": "studio/arena", "sent": 0 }))
+    );
+    let named = tool(&w, &codex, CODEX, "release_feeds", json!({ "project": "Cube Arena", "product": "cube-arena" }));
+    assert_eq!(named.unwrap()["repos"][0]["mode"], "pulls");
+    let claude = eli(&w, &s, &project);
+    assert_eq!(tool(&w, &claude, CLAUDE, "release_feeds", on).unwrap()["canManage"], false);
+    assert_eq!(
+        tool(&w, &claude, CLAUDE, "release_feed_set", arena(json!({ "mode": "off" }))),
+        Err(("forbidden".to_owned(), "Only an owner or admin can choose what GitHub sends".to_owned()))
+    );
+}
